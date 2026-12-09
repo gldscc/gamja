@@ -46,6 +46,7 @@ Usage:
   gamja-edge probe <http://host:port/livez|readyz>
   gamja-edge --help";
 
+#[derive(Debug)]
 enum CliCommand {
     Serve {
         role: EdgeRole,
@@ -93,8 +94,9 @@ fn load_config(role: EdgeRole, config_path: Option<&std::path::Path>) -> Result<
     }
 }
 
+/// `args` excludes argv[0]: `gateway_kit::run_daemon` already strips the program name.
 fn parse_cli(args: &[OsString]) -> Result<CliCommand> {
-    let mut it = args.iter().skip(1);
+    let mut it = args.iter();
     let Some(cmd) = it.next().and_then(|s| s.to_str()) else {
         return Ok(CliCommand::Help);
     };
@@ -505,30 +507,51 @@ pub fn serve_with_shutdown(
 mod tests {
     use super::*;
 
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn cli_requires_explicit_role_and_rejects_combined() {
-        let missing = parse_cli(&[OsString::from("gamja-edge"), OsString::from("serve")]);
-        assert!(missing.is_err());
-
-        let combined = parse_cli(&[
-            OsString::from("gamja-edge"),
-            OsString::from("serve"),
-            OsString::from("--role"),
-            OsString::from("both"),
-        ]);
-        assert!(combined.is_err());
-
-        let ok = parse_cli(&[
-            OsString::from("gamja-edge"),
-            OsString::from("check-config"),
-            OsString::from("--role=control"),
-        ]);
+        assert!(parse_cli(&argv(&["serve"])).is_err());
+        assert!(parse_cli(&argv(&["serve", "--role", "both"])).is_err());
         assert!(matches!(
-            ok,
+            parse_cli(&argv(&["check-config", "--role=control"])),
             Ok(CliCommand::CheckConfig {
                 role: EdgeRole::Control,
                 config_path: None
             })
         ));
+    }
+
+    /// Regression (#646 deploy smoke): `run_daemon` hands `run` the args without argv[0], so the
+    /// Dockerfile CMD / Compose `command` / Helm `args` must parse as-is, never with `serve` dropped.
+    #[test]
+    fn cli_parses_deployed_argv_without_program_name() {
+        assert!(matches!(
+            parse_cli(&argv(&["serve", "--role", "data"])),
+            Ok(CliCommand::Serve {
+                role: EdgeRole::Data,
+                config_path: None
+            })
+        ));
+        match parse_cli(&argv(&[
+            "serve",
+            "--role",
+            "data",
+            "/etc/gamja/edge-data.toml",
+        ])) {
+            Ok(CliCommand::Serve {
+                role: EdgeRole::Data,
+                config_path: Some(path),
+            }) => assert_eq!(path, PathBuf::from("/etc/gamja/edge-data.toml")),
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert!(matches!(parse_cli(&argv(&[])), Ok(CliCommand::Help)));
+        assert!(matches!(
+            parse_cli(&argv(&["probe", "http://127.0.0.1:9090/readyz"])),
+            Ok(CliCommand::Probe { .. })
+        ));
+        assert!(parse_cli(&argv(&["--role", "data"])).is_err());
     }
 }

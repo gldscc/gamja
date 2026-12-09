@@ -126,6 +126,7 @@ build_msa_bins() {
     -p gamja-gw-webdav \
     -p gamja-gw-table \
     -p gamja-gw-sqs \
+    -p gamja-edge \
     -p gamja-gw-function \
     -p gamja-gw-rdb \
     -p gamja-id \

@@ -1,10 +1,18 @@
 """#646 deploy assertions: the cluster-mTLS API gateways are reachable only through gamja-edge-data.
 
 Used by deploy.py for the Compose (Caddyfile + rendered services) and Helm (Ingress, edge-data
-config, NetworkPolicy) checks.
+config, NetworkPolicy) checks, and to run every deployed gamja-edge argv through the real binary.
 """
+from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+EDGE_BIN = "/usr/local/bin/gamja-edge"
+EDGE_DOCKERFILE = Path(__file__).resolve().parents[2] / "deploy" / "docker" / "edge" / "Dockerfile"
 
 # #646: these routes reach their cluster-mTLS-only gateways exclusively through gamja-edge-data.
 EDGE_DATA_UPSTREAM = "gamja-edge-data:8443"
@@ -81,7 +89,7 @@ def check_edge_data_only_ingress(by_id: dict, component: str, port: int):
         raise SystemExit(f"Helm {component}-from-edge-data must admit only TCP {port}, got {ports}")
 
 
-def check_helm_edge_data(render_helm_docs):
+def check_helm_edge_data(render_helm_docs, bin_dir: Path):
     """#646: API ingress hosts reach the cluster-mTLS gateways only through gamja-edge-data."""
     hosts = {
         "tableHost": ("table", "table.gamja.example.invalid", "gw-table"),
@@ -124,4 +132,65 @@ def check_helm_edge_data(render_helm_docs):
     for name in ("gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
         if "trusted_proxy" in gateway_cm.get(name, ""):
             raise SystemExit(f"Helm {name} must not trust proxy CIDRs (forwarded headers come only from PeerRole::Edge)")
-    print("Helm edge-data ingress routing (5 hosts -> edge-data, mTLS upstreams, no gateway CIDR trust) verified.")
+    check_helm_edge_argv(bin_dir, docs)
+    print("Helm edge-data ingress routing (5 hosts -> edge-data, mTLS upstreams, no gateway CIDR trust, real-binary argv) verified.")
+
+
+def check_edge_argv(bin_dir: Path, label: str, argv: list, env: dict, config: str | None = None):
+    """Parse a deployed gamja-edge argv with the real binary, `serve` swapped for `check-config`.
+
+    A static match is not enough: the #646 smoke crash-looped on a correct `serve --role data`
+    because the binary dropped `serve`. Running the real parser catches that whole class.
+    """
+    if not argv or argv[0] != "serve" or "--role" not in argv:
+        raise SystemExit(f"{label}: gamja-edge argv must be `serve --role <control|data> [config]`, got {argv}")
+    args = list(argv[1:])
+    tmp = None
+    if config is not None:
+        path = next((a for a in args if a.endswith(".toml")), None)
+        if path is None:
+            raise SystemExit(f"{label}: gamja-edge argv must pass its mounted config path, got {argv}")
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False)
+        tmp.write(config)
+        tmp.close()
+        args[args.index(path)] = tmp.name
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GAMJA_")}
+    try:
+        result = subprocess.run([str(bin_dir / "gamja-edge"), "check-config", *args],
+                                env={**clean, **env}, text=True, capture_output=True)
+    finally:
+        if tmp is not None:
+            os.unlink(tmp.name)
+    if result.returncode != 0:
+        raise SystemExit(f"{label}: real gamja-edge rejected deployed argv {argv}: {result.stderr.strip()}")
+
+
+def dockerfile_cmd(path: Path) -> list:
+    lines = [line for line in path.read_text().splitlines() if line.startswith("CMD ")]
+    if len(lines) != 1:
+        raise SystemExit(f"{path}: expected exactly one exec-form CMD, got {lines}")
+    return json.loads(lines[0][len("CMD "):])
+
+
+def check_edge_compose_argv(bin_dir: Path, label: str, services: dict):
+    """Every Compose gamja-edge container (command or image CMD) must parse with the real binary."""
+    for name, svc in services.items():
+        if "gamja-edge" not in str(svc.get("image", "")):
+            continue
+        entrypoint = svc.get("entrypoint")
+        if entrypoint not in (None, [EDGE_BIN]):
+            raise SystemExit(f"Compose {label}: {name} must keep the {EDGE_BIN} entrypoint, got {entrypoint}")
+        argv = svc.get("command") or dockerfile_cmd(EDGE_DOCKERFILE)
+        env = {k: str(v) for k, v in (svc.get("environment") or {}).items() if v is not None}
+        check_edge_argv(bin_dir, f"Compose {label} {name}", argv, env)
+
+
+def check_helm_edge_argv(bin_dir: Path, docs: list):
+    """The Helm edge-data container argv must parse with the real binary against its rendered ConfigMap."""
+    by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+    containers = by_id[("Deployment", "test-gamja-edge-data")]["spec"]["template"]["spec"]["containers"]
+    container = next(c for c in containers if c["name"] == "edge-data")
+    if container.get("command") != [EDGE_BIN]:
+        raise SystemExit(f"Helm edge-data command must be [{EDGE_BIN}], got {container.get('command')}")
+    config = by_id[("ConfigMap", "test-gamja-edge-data")]["data"]["edge-data.toml"]
+    check_edge_argv(bin_dir, "Helm edge-data", container["args"], {}, config=config)

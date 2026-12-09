@@ -144,10 +144,28 @@ init_run() {
   compose --profile init run --rm "${svc}" >"${WORK}/${svc}.log" 2>&1 || fail "${svc} failed (see diagnostics below)"
 }
 
+# Fail fast (before any curl) naming every long-running service that is restarting, dead, or exited
+# non-zero; `up --wait` alone only reports the first unhealthy dependency.
+assert_stack_running() {
+  local svc state status bad=()
+  while IFS=$'\t' read -r svc state status; do
+    case "${state}" in
+      restarting | dead) bad+=("${svc} (${status})") ;;
+      exited) [[ "${status}" == "Exited (0)"* ]] || bad+=("${svc} (${status})") ;;
+    esac
+  done < <(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+    --filter "label=com.docker.compose.oneoff=False" \
+    --format '{{.Label "com.docker.compose.service"}}{{"\t"}}{{.State}}{{"\t"}}{{.Status}}')
+  [[ ${#bad[@]} -eq 0 ]] || fail "services crash-looping or exited non-zero: ${bad[*]}"
+}
+
 start_stack() {
   init_run init-storage
   init_run init-controller
-  compose up -d --wait --wait-timeout 120 gamja-controller
+  if ! compose up -d --wait --wait-timeout 120 gamja-controller; then
+    assert_stack_running
+    fail "gamja-controller did not become healthy (see diagnostics below)"
+  fi
   local entry svc role node key token
   for entry in "${ENROLL[@]}"; do
     IFS=: read -r svc role node key <<<"${entry}"
@@ -157,7 +175,12 @@ start_stack() {
     [[ -n "${token}" ]] || fail "no join token issued for ${svc} (${role})"
     set_env "${key}" "${token}"
   done
-  compose up -d --wait --wait-timeout 240
+  if ! compose up -d --wait --wait-timeout 240; then
+    assert_stack_running
+    fail "compose up --wait failed (see diagnostics below)"
+  fi
+  assert_stack_running
+  log "all long-running services up; none restarting or exited non-zero"
 }
 
 # Busybox wget from the pinned Caddy image, attached to the internal network only.

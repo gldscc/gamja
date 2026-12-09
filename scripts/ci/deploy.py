@@ -14,6 +14,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deploy_edge import (  # noqa: E402
     check_caddy_edge_data_routes,
+    check_edge_compose_argv,
     check_edge_data_only_ingress,
     check_edge_data_service,
     check_helm_edge_data,
@@ -57,6 +58,7 @@ REQUIRED_BINARIES = (
     "gamja-id",
     "gamja-csi",
     "gamja",
+    "gamja-edge",
 )
 
 
@@ -243,6 +245,7 @@ def check_docker(bin_dir: Path):
             check_service_env_config(bin_dir, svc_name, svc, label)
 
         check_edge_data_service(label, services)
+        check_edge_compose_argv(bin_dir, label, services)
         check_compose_seccomp(label, services)
 
         if label == "autopilot":
@@ -577,7 +580,7 @@ def check_helm(bin_dir: Path):
     check_helm_autopilot(bin_dir)
     check_helm_id_vault(bin_dir)
     check_helm_function(bin_dir)
-    check_helm_edge_data(render_helm_docs)
+    check_helm_edge_data(render_helm_docs, bin_dir)
 
 
 def main():
