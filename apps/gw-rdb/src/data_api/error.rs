@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use contracts::rdb::{RdbError, RdbErrorCode};
+use gateway_kit::http::{BodyCollectError, BodyReadError};
 use http::{HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 use serde::Serialize;
@@ -109,21 +110,54 @@ struct AwsErrorBody<'a> {
 
 /// Render a [`DataApiError`] into an AWS REST JSON HTTP response.
 pub fn to_http_error(err: &DataApiError, req_id: &str) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(&AwsErrorBody {
-        message: &err.message,
-    })
-    .unwrap_or_else(|_| b"{\"message\":\"internal error\"}".to_vec());
+    to_http_error_with_status(
+        err.kind.status_code(),
+        err.kind.aws_type(),
+        &err.message,
+        req_id,
+    )
+}
+
+/// Render a [`BodyCollectError`] into an AWS REST JSON HTTP response with canonical status
+/// (`413` oversize, `429` shared budget exhausted, `408` stalled body timeout, `400` stream error).
+pub fn body_collect_error_response(err: BodyCollectError, req_id: &str) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(err.request_status()).unwrap_or(StatusCode::BAD_REQUEST);
+    let (aws_type, message) = match err {
+        BodyCollectError::Read(BodyReadError::TooLarge) => (
+            "BadRequestException",
+            "request body exceeds maximum gateway limit",
+        ),
+        BodyCollectError::Read(BodyReadError::TimedOut) => {
+            ("RequestTimeoutException", "request body read timed out")
+        }
+        BodyCollectError::Read(BodyReadError::StreamFailed) => {
+            ("BadRequestException", "failed to read request body")
+        }
+        BodyCollectError::BudgetExhausted => (
+            "TooManyRequestsException",
+            "gateway in-flight request body memory budget exhausted",
+        ),
+    };
+    to_http_error_with_status(status, aws_type, message, req_id)
+}
+
+fn to_http_error_with_status(
+    status: StatusCode,
+    aws_type: &'static str,
+    message: &str,
+    req_id: &str,
+) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(&AwsErrorBody { message })
+        .unwrap_or_else(|_| b"{\"message\":\"internal error\"}".to_vec());
 
     let mut resp = Response::new(Full::new(Bytes::from(body)));
-    *resp.status_mut() = err.kind.status_code();
+    *resp.status_mut() = status;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    resp.headers_mut().insert(
-        "x-amzn-errortype",
-        HeaderValue::from_static(err.kind.aws_type()),
-    );
+    resp.headers_mut()
+        .insert("x-amzn-errortype", HeaderValue::from_static(aws_type));
     if let Ok(v) = HeaderValue::from_str(req_id) {
         resp.headers_mut().insert("x-amzn-requestid", v);
     }

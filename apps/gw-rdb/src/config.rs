@@ -39,6 +39,9 @@ const fn default_blocking_workers() -> usize {
 const fn default_max_body_bytes() -> usize {
     20 * 1024 * 1024
 }
+const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
+const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
 const fn default_clock_skew_secs() -> u64 {
     300
 }
@@ -151,6 +154,10 @@ pub struct RdbGatewayConfig {
     pub io_worker_threads: Option<usize>,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inflight_body_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_read_timeout_seconds: Option<u64>,
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
     #[serde(default = "default_drain_secs")]
@@ -181,6 +188,8 @@ impl Default for RdbGatewayConfig {
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
             max_body_bytes: default_max_body_bytes(),
+            max_inflight_body_bytes: None,
+            body_read_timeout_seconds: None,
             request_timeout_seconds: default_timeout_secs(),
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
@@ -202,6 +211,32 @@ impl RdbGatewayConfig {
 
     pub const fn runtime_limits(&self) -> RuntimeLimits {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    pub const fn effective_max_inflight_body_bytes(&self) -> usize {
+        match self.max_inflight_body_bytes {
+            Some(v) => v,
+            None => {
+                if self.max_body_bytes > DEFAULT_MAX_INFLIGHT_BODY_BYTES {
+                    self.max_body_bytes
+                } else {
+                    DEFAULT_MAX_INFLIGHT_BODY_BYTES
+                }
+            }
+        }
+    }
+
+    pub const fn effective_body_read_timeout_seconds(&self) -> u64 {
+        match self.body_read_timeout_seconds {
+            Some(v) => v,
+            None => {
+                if self.request_timeout_seconds < DEFAULT_BODY_READ_TIMEOUT_SECS {
+                    self.request_timeout_seconds
+                } else {
+                    DEFAULT_BODY_READ_TIMEOUT_SECS
+                }
+            }
+        }
     }
 
     fn base_mut(&mut self) -> BaseViewMut<'_> {
@@ -331,6 +366,10 @@ impl RdbGatewayConfig {
             || self.max_active_requests > 512
             || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
             || self.request_timeout_seconds == 0
+            || self.effective_max_inflight_body_bytes() < self.max_body_bytes
+            || self.effective_max_inflight_body_bytes() > MAX_INFLIGHT_BODY_BYTES_CEILING
+            || self.effective_body_read_timeout_seconds() == 0
+            || self.effective_body_read_timeout_seconds() > self.request_timeout_seconds
         {
             return Err(Error::InvalidArgument(
                 BaseSpec::RDB.invalid_limits_err.into(),

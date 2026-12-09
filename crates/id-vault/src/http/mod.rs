@@ -8,10 +8,13 @@ mod idp_oauth;
 use crate::IdVaultService;
 use auth::sigv4::SigV4Request;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use gateway_kit::http::{
+    BodyCollectError, BodyReadError, collect_budgeted_body, parse_content_length,
+};
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use serde_json::{Value, json};
 use std::{
@@ -20,25 +23,52 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
-
 pub async fn handle_hyper_request(
     svc: Arc<IdVaultService>,
     req: Request<Incoming>,
     remote_ip: Option<IpAddr>,
 ) -> Response<Full<Bytes>> {
+    handle_http_body(svc, req, remote_ip).await
+}
+
+pub async fn handle_http_body<B>(
+    svc: Arc<IdVaultService>,
+    req: Request<B>,
+    remote_ip: Option<IpAddr>,
+) -> Response<Full<Bytes>>
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+{
     let (parts, body) = req.into_parts();
-    let collected = match collect_limited(body, MAX_HTTP_BODY_BYTES).await {
+    let collected = match collect_budgeted_body(
+        body,
+        parse_content_length(&parts.headers),
+        svc.max_http_body_bytes,
+        &svc.http_body_budget,
+        svc.body_read_timeout,
+    )
+    .await
+    {
         Ok(b) => b,
-        Err(e) => return json_error_response(&e),
+        Err(err) => return body_collect_error_response(err),
     };
     let pq = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or(parts.uri.path());
-    svc.handle_raw(&parts.method, pq, &parts.headers, collected, remote_ip)
-        .await
+    let resp = svc
+        .handle_raw(
+            &parts.method,
+            pq,
+            &parts.headers,
+            collected.clone_bytes(),
+            remote_ip,
+        )
+        .await;
+    drop(collected);
+    resp
 }
 
 pub async fn dispatch_raw(
@@ -409,8 +439,25 @@ pub(crate) fn status_for_error(err: &Error) -> StatusCode {
     StatusCode::from_u16(err.kind().rpc_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn collect_limited(body: Incoming, max_bytes: usize) -> Result<Bytes> {
-    transport::read_bounded_body(body, max_bytes)
-        .await
-        .map_err(|_| Error::InvalidArgument("HTTP body exceeds size limit".into()))
+fn body_collect_error_response(err: BodyCollectError) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(err.request_status()).unwrap_or(StatusCode::BAD_REQUEST);
+    let (code, message) = match err {
+        BodyCollectError::Read(BodyReadError::TooLarge) => {
+            ("PayloadTooLarge", "HTTP body exceeds size limit")
+        }
+        BodyCollectError::Read(BodyReadError::TimedOut) => {
+            ("RequestTimeout", "HTTP body read timed out")
+        }
+        BodyCollectError::Read(BodyReadError::StreamFailed) => {
+            ("InvalidArgument", "failed to read HTTP request body")
+        }
+        BodyCollectError::BudgetExhausted => (
+            "ResourceExhausted",
+            "in-flight HTTP request body memory budget exhausted",
+        ),
+    };
+    json_resp(
+        status,
+        &json!({ "__type": code, "message": message, "error": message }),
+    )
 }

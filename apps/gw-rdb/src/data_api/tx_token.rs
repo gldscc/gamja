@@ -19,9 +19,16 @@ use model::{
 pub const TX_TOKEN_DOMAIN: &[u8] = b"gamja-gw-rdb:data-api:tx-token:v1";
 
 const TOKEN_PREFIX: &str = "tx-";
-const TOKEN_VERSION: u8 = 1;
+const TOKEN_VERSION: u8 = 2;
 const MAX_TOKEN_CHARS: usize = 2048;
 const MAX_FIELD_BYTES: usize = 256;
+
+/// Verified IAM caller identity bound to a stateless RDS Data API transaction token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxCallerIdentity<'a> {
+    pub principal: &'a str,
+    pub namespace: &'a str,
+}
 
 /// Self-contained stateless transaction metadata carried inside an authenticated `transactionId`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +39,8 @@ pub struct StatelessTxToken {
     pub schema: String,
     pub user: String,
     pub node_hint: String,
+    pub caller_principal: String,
+    pub caller_namespace: String,
 }
 
 fn write_str(w: &mut BinaryWriter, s: &str) -> std::result::Result<(), DataApiError> {
@@ -57,7 +66,12 @@ pub fn encode_tx_token(
     key: &[u8; 32],
     token: &StatelessTxToken,
 ) -> std::result::Result<String, DataApiError> {
-    let mut w = BinaryWriter::with_capacity(96);
+    if token.caller_principal.is_empty() || token.caller_namespace.is_empty() {
+        return Err(DataApiError::access_denied(
+            "transaction token requires verified IAM caller principal and namespace",
+        ));
+    }
+    let mut w = BinaryWriter::with_capacity(128);
     w.write_u8(TOKEN_VERSION);
     w.write_u64_be(token.tx_id.get());
     write_str(&mut w, &token.cluster)?;
@@ -65,6 +79,8 @@ pub fn encode_tx_token(
     write_str(&mut w, &token.schema)?;
     write_str(&mut w, &token.user)?;
     write_str(&mut w, &token.node_hint)?;
+    write_str(&mut w, &token.caller_principal)?;
+    write_str(&mut w, &token.caller_namespace)?;
     let payload = w.into_bytes();
     let mac = hmac_sha256(key, &payload);
     Ok(format!(
@@ -74,11 +90,13 @@ pub fn encode_tx_token(
     ))
 }
 
-/// Verify HMAC-SHA256 in constant time, decode `raw`, and assert it targets `expected_cluster`.
+/// Verify HMAC-SHA256 in constant time, decode `raw`, and assert it targets `expected_cluster`
+/// and belongs to `expected_caller` (failing closed with `403 AccessDeniedException` on mismatch).
 pub fn decode_tx_token(
     key: &[u8; 32],
     raw: &str,
     expected_cluster: &str,
+    expected_caller: TxCallerIdentity<'_>,
 ) -> std::result::Result<StatelessTxToken, DataApiError> {
     if raw.len() > MAX_TOKEN_CHARS {
         return Err(DataApiError::bad_request(
@@ -125,12 +143,29 @@ pub fn decode_tx_token(
     let schema = read_str(&mut r)?;
     let user = read_str(&mut r)?;
     let node_hint = read_str(&mut r)?;
+    let caller_principal = read_str(&mut r)?;
+    let caller_namespace = read_str(&mut r)?;
     r.finish()
         .map_err(|_| DataApiError::bad_request("trailing bytes in transactionId payload"))?;
 
     if cluster != expected_cluster {
         return Err(DataApiError::bad_request(
             "transactionId does not belong to target cluster",
+        ));
+    }
+    if caller_principal.is_empty()
+        || caller_namespace.is_empty()
+        || !ct_eq(
+            caller_principal.as_bytes(),
+            expected_caller.principal.as_bytes(),
+        )
+        || !ct_eq(
+            caller_namespace.as_bytes(),
+            expected_caller.namespace.as_bytes(),
+        )
+    {
+        return Err(DataApiError::access_denied(
+            "transactionId does not belong to calling IAM principal",
         ));
     }
     Ok(StatelessTxToken {
@@ -140,16 +175,23 @@ pub fn decode_tx_token(
         schema,
         user,
         node_hint,
+        caller_principal,
+        caller_namespace,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_api::error::DataApiErrorKind;
 
     #[test]
-    fn stateless_tx_token_roundtrips_and_rejects_tamper_wrong_key_and_wrong_cluster() {
+    fn stateless_tx_token_roundtrips_and_rejects_tamper_wrong_key_cluster_and_caller() {
         let key = [0x42u8; 32];
+        let owner = TxCallerIdentity {
+            principal: "arn:aws:iam::tenant-a:user/alice",
+            namespace: "tenant-a",
+        };
         let sample = StatelessTxToken {
             tx_id: RdbTxId(99),
             cluster: "default".into(),
@@ -157,26 +199,62 @@ mod tests {
             schema: "analytics".into(),
             user: "svc_user".into(),
             node_hint: "agent-01".into(),
+            caller_principal: owner.principal.into(),
+            caller_namespace: owner.namespace.into(),
         };
         let encoded = encode_tx_token(&key, &sample).expect("encode");
         assert!(encoded.starts_with("tx-"));
 
-        let decoded = decode_tx_token(&key, &encoded, "default").expect("decode");
+        let decoded = decode_tx_token(&key, &encoded, "default", owner).expect("decode");
         assert_eq!(decoded, sample);
 
         // Wrong cluster must fail closed.
-        assert!(decode_tx_token(&key, &encoded, "other-cluster").is_err());
+        assert!(decode_tx_token(&key, &encoded, "other-cluster", owner).is_err());
+
+        // Different principal in same namespace must fail closed with 403 AccessDeniedException.
+        let other_user = TxCallerIdentity {
+            principal: "arn:aws:iam::tenant-a:user/bob",
+            namespace: "tenant-a",
+        };
+        let err = decode_tx_token(&key, &encoded, "default", other_user).unwrap_err();
+        assert_eq!(err.kind, DataApiErrorKind::AccessDeniedException);
+
+        // Same principal in different namespace must fail closed with 403 AccessDeniedException.
+        let other_ns = TxCallerIdentity {
+            principal: owner.principal,
+            namespace: "tenant-b",
+        };
+        let err = decode_tx_token(&key, &encoded, "default", other_ns).unwrap_err();
+        assert_eq!(err.kind, DataApiErrorKind::AccessDeniedException);
 
         // Wrong HMAC key must fail closed.
-        assert!(decode_tx_token(&[0x99u8; 32], &encoded, "default").is_err());
+        assert!(decode_tx_token(&[0x99u8; 32], &encoded, "default", owner).is_err());
 
         // Tampered signature must fail closed.
         let mut bad_sig = encoded.clone();
         let last = bad_sig.pop().unwrap();
         bad_sig.push(if last == 'a' { 'b' } else { 'a' });
-        assert!(decode_tx_token(&key, &bad_sig, "default").is_err());
+        assert!(decode_tx_token(&key, &bad_sig, "default", owner).is_err());
 
         // Plain unsigned "tx-99" must fail closed.
-        assert!(decode_tx_token(&key, "tx-99", "default").is_err());
+        assert!(decode_tx_token(&key, "tx-99", "default", owner).is_err());
+
+        // Legacy v1 token without IAM binding must fail closed.
+        let mut w = BinaryWriter::with_capacity(96);
+        w.write_u8(1);
+        w.write_u64_be(99);
+        write_str(&mut w, "default").unwrap();
+        write_str(&mut w, "appdb").unwrap();
+        write_str(&mut w, "analytics").unwrap();
+        write_str(&mut w, "svc_user").unwrap();
+        write_str(&mut w, "agent-01").unwrap();
+        let v1_payload = w.into_bytes();
+        let v1_mac = hmac_sha256(&key, &v1_payload);
+        let v1_raw = format!(
+            "{TOKEN_PREFIX}{}.{}",
+            URL_SAFE_NO_PAD.encode(&v1_payload),
+            hex_encode(&v1_mac)
+        );
+        assert!(decode_tx_token(&key, &v1_raw, "default", owner).is_err());
     }
 }

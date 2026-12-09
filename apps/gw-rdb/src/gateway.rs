@@ -123,6 +123,10 @@ impl RdbGatewayNode {
                 tx_token_key,
                 max_active_requests: config.max_active_requests,
                 max_body_bytes: config.max_body_bytes,
+                max_inflight_body_bytes: config.effective_max_inflight_body_bytes(),
+                body_read_timeout: Duration::from_secs(
+                    config.effective_body_read_timeout_seconds(),
+                ),
                 request_timeout: req_timeout,
             },
         );

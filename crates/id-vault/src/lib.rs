@@ -25,6 +25,7 @@ use auth::Authority;
 use authz_bridge::IamBridge;
 use bytes::Bytes;
 use crypto::{KeyHierarchy, UnsealProvider};
+use gateway_kit::http::BodyByteBudget;
 use http_body_util::Full;
 use idp::{DirectoryService, OidcIdp, verify_email::EmailVerifier};
 use kms::KmsService;
@@ -37,10 +38,15 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use sts::StsService;
 use tables::VaultStore;
 use zeroize::Zeroizing;
+
+pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct IdVaultConfig {
@@ -48,6 +54,9 @@ pub struct IdVaultConfig {
     pub region: String,
     pub admin_token: Option<Zeroizing<String>>,
     pub allow_loopback_webhooks: bool,
+    pub max_http_body_bytes: usize,
+    pub max_inflight_body_bytes: usize,
+    pub body_read_timeout: Duration,
 }
 
 impl Default for IdVaultConfig {
@@ -57,6 +66,9 @@ impl Default for IdVaultConfig {
             region: "us-east-1".to_owned(),
             admin_token: None,
             allow_loopback_webhooks: false,
+            max_http_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+            max_inflight_body_bytes: DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
     }
 }
@@ -77,6 +89,9 @@ pub struct IdVaultService {
     pub kms: Arc<KmsService>,
     pub pki_ssh: Arc<PkiSshService>,
     pub password_guard: Arc<idp::password_guard::PasswordGuard>,
+    pub http_body_budget: Arc<BodyByteBudget>,
+    pub max_http_body_bytes: usize,
+    pub body_read_timeout: Duration,
     pub admin_token: Option<Zeroizing<String>>,
     pub ready_flag: Arc<AtomicBool>,
 }
@@ -136,6 +151,13 @@ impl IdVaultService {
             Arc::clone(&audit),
             &cfg.region,
         ));
+        let max_http_body_bytes = cfg.max_http_body_bytes.max(1);
+        let budget_limit = cfg.max_inflight_body_bytes.max(max_http_body_bytes);
+        let body_read_timeout = if cfg.body_read_timeout.is_zero() {
+            DEFAULT_BODY_READ_TIMEOUT
+        } else {
+            cfg.body_read_timeout
+        };
         Arc::new(Self {
             store,
             authority,
@@ -150,6 +172,9 @@ impl IdVaultService {
             kms,
             pki_ssh,
             password_guard: Arc::new(idp::password_guard::PasswordGuard::default()),
+            http_body_budget: Arc::new(BodyByteBudget::new(budget_limit)),
+            max_http_body_bytes,
+            body_read_timeout,
             admin_token: cfg.admin_token,
             ready_flag: Arc::new(AtomicBool::new(true)),
         })
@@ -177,6 +202,8 @@ impl IdVaultService {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_http_budget;
 #[cfg(test)]
 mod tests_security;
 #[cfg(test)]

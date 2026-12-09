@@ -1,12 +1,15 @@
 //! HTTP/1.1 listener and bounded body collection for `:8086` AWS RDS Data API
 //! delegated to canonical [`gateway_kit::http`].
 
-use super::{RdsDataApiApp, error::DataApiError};
-use bytes::Bytes;
-use gateway_kit::http::{Http1ServerConfig, serve_http1};
-use http::{HeaderValue, Response, StatusCode, header};
+use super::RdsDataApiApp;
+use bytes::{Buf, Bytes};
+use gateway_kit::http::{
+    BodyByteBudget, BodyCollectError, BudgetedBody, Http1ServerConfig,
+    collect_budgeted_body as kit_collect_budgeted_body, parse_content_length, serve_http1,
+};
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::body::Incoming;
+use hyper::body::Body;
 use model::Result;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
@@ -24,13 +27,19 @@ pub(super) fn ok_json_response(body: Vec<u8>, req_id: &str) -> Response<Full<Byt
     resp
 }
 
-pub(super) async fn collect_limited_body(
-    body: Incoming,
+pub(super) async fn collect_budgeted_body<B>(
+    body: B,
+    headers: &HeaderMap,
     max_bytes: usize,
-) -> std::result::Result<Bytes, DataApiError> {
-    gateway_kit::http::collect_limited_body(body, max_bytes)
-        .await
-        .map_err(|_| DataApiError::bad_request("request body exceeds maximum gateway limit"))
+    budget: &Arc<BodyByteBudget>,
+    timeout: Duration,
+) -> std::result::Result<BudgetedBody, BodyCollectError>
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+{
+    let declared_len = parse_content_length(headers);
+    kit_collect_budgeted_body(body, declared_len, max_bytes, budget, timeout).await
 }
 
 /// Serve `:8086` HTTP/1.1 RDS Data API connections until `stopping` fires.

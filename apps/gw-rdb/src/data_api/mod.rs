@@ -12,21 +12,22 @@ pub mod tx_token;
 pub mod types;
 
 pub use http_server::serve_data_api;
-pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN};
+pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN, TxCallerIdentity};
 
 use crate::auth::RdsDataVerifier;
 use auth::sigv4::SigV4Request;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use contracts::{
     authz::parse_arn,
     iam_actions::rds_data as iam,
     rdb::{RdbCommandTag, RdbIsolationLevel, RdbPort, RdbSessionContext},
 };
-use error::{DataApiError, to_http_error};
+use error::{DataApiError, body_collect_error_response, to_http_error};
+use gateway_kit::http::BodyByteBudget;
 use http::{Method, Request, Response};
 use http_body_util::Full;
-use http_server::{collect_limited_body, ok_json_response};
-use hyper::body::Incoming;
+use http_server::{collect_budgeted_body, ok_json_response};
+use hyper::body::{Body, Incoming};
 use params::{bind_parameters, rewrite_named_sql};
 use secret::{SecretResolver, resolve_and_verify_db_user, validate_secret_arn};
 use serde::Serialize;
@@ -54,6 +55,8 @@ pub struct DataApiOptions {
     pub tx_token_key: Zeroizing<[u8; 32]>,
     pub max_active_requests: usize,
     pub max_body_bytes: usize,
+    pub max_inflight_body_bytes: usize,
+    pub body_read_timeout: Duration,
     pub request_timeout: Duration,
 }
 
@@ -65,7 +68,9 @@ pub struct RdsDataApiApp {
     default_cluster: String,
     tx_token_key: Zeroizing<[u8; 32]>,
     active_limit: Arc<Semaphore>,
+    body_budget: Arc<BodyByteBudget>,
     max_body_bytes: usize,
+    body_read_timeout: Duration,
     request_timeout: Duration,
     req_seq: AtomicU64,
 }
@@ -77,6 +82,9 @@ impl RdsDataApiApp {
         secret_resolver: Option<Arc<dyn SecretResolver>>,
         options: DataApiOptions,
     ) -> Arc<Self> {
+        let budget_limit = options
+            .max_inflight_body_bytes
+            .max(options.max_body_bytes.max(1));
         Arc::new(Self {
             backend,
             verifier,
@@ -84,13 +92,27 @@ impl RdsDataApiApp {
             default_cluster: options.default_cluster,
             tx_token_key: options.tx_token_key,
             active_limit: Arc::new(Semaphore::new(options.max_active_requests.max(1))),
+            body_budget: Arc::new(BodyByteBudget::new(budget_limit)),
             max_body_bytes: options.max_body_bytes,
+            body_read_timeout: options.body_read_timeout,
             request_timeout: options.request_timeout,
             req_seq: AtomicU64::new(1),
         })
     }
 
+    pub fn body_budget(&self) -> &Arc<BodyByteBudget> {
+        &self.body_budget
+    }
+
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        self.handle_http_body(req).await
+    }
+
+    pub async fn handle_http_body<B>(self: Arc<Self>, req: Request<B>) -> Response<Full<Bytes>>
+    where
+        B: Body + Unpin,
+        B::Data: Buf,
+    {
         let req_id = format!("gjrdb-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
         let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);
@@ -109,9 +131,17 @@ impl RdsDataApiApp {
             );
         };
 
-        let body_bytes = match collect_limited_body(body, self.max_body_bytes).await {
+        let body_bytes = match collect_budgeted_body(
+            body,
+            &parts.headers,
+            self.max_body_bytes,
+            &self.body_budget,
+            self.body_read_timeout,
+        )
+        .await
+        {
             Ok(b) => b,
-            Err(err) => return to_http_error(&err, &req_id),
+            Err(err) => return body_collect_error_response(err, &req_id),
         };
 
         let path = parts.uri.path();
@@ -121,22 +151,35 @@ impl RdsDataApiApp {
             path,
             query,
             headers: &parts.headers,
-            body: &body_bytes,
+            body: body_bytes.as_bytes(),
         };
 
         let result = match path {
-            "/Execute" => self.handle_execute(sig_req, &body_bytes, peer_ip).await,
-            "/BatchExecute" => {
-                self.handle_batch_execute(sig_req, &body_bytes, peer_ip)
+            "/Execute" => {
+                self.handle_execute(sig_req, body_bytes.as_bytes(), peer_ip)
                     .await
             }
-            "/BeginTransaction" => self.handle_begin_tx(sig_req, &body_bytes, peer_ip).await,
-            "/CommitTransaction" => self.handle_commit_tx(sig_req, &body_bytes, peer_ip).await,
-            "/RollbackTransaction" => self.handle_rollback_tx(sig_req, &body_bytes, peer_ip).await,
+            "/BatchExecute" => {
+                self.handle_batch_execute(sig_req, body_bytes.as_bytes(), peer_ip)
+                    .await
+            }
+            "/BeginTransaction" => {
+                self.handle_begin_tx(sig_req, body_bytes.as_bytes(), peer_ip)
+                    .await
+            }
+            "/CommitTransaction" => {
+                self.handle_commit_tx(sig_req, body_bytes.as_bytes(), peer_ip)
+                    .await
+            }
+            "/RollbackTransaction" => {
+                self.handle_rollback_tx(sig_req, body_bytes.as_bytes(), peer_ip)
+                    .await
+            }
             _ => Err(DataApiError::not_found(format!(
                 "unknown RDS Data API route '{path}'"
             ))),
         };
+        drop(body_bytes);
 
         match result {
             Ok(json_bytes) => ok_json_response(json_bytes, &req_id),
@@ -163,6 +206,15 @@ impl RdsDataApiApp {
                 peer_ip,
             )
             .await?;
+        let caller = TxCallerIdentity {
+            principal: &id.principal,
+            namespace: &id.namespace,
+        };
+        let tx_token = req
+            .transaction_id
+            .as_deref()
+            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster, caller))
+            .transpose()?;
         let db_user = resolve_and_verify_db_user(
             self.secret_resolver.as_deref(),
             self.backend.as_ref(),
@@ -171,12 +223,6 @@ impl RdsDataApiApp {
             &id.secret_creds,
         )
         .await?;
-
-        let tx_token = req
-            .transaction_id
-            .as_deref()
-            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster))
-            .transpose()?;
         let session = build_session(
             cluster,
             req.database,
@@ -277,6 +323,15 @@ impl RdsDataApiApp {
                 peer_ip,
             )
             .await?;
+        let caller = TxCallerIdentity {
+            principal: &id.principal,
+            namespace: &id.namespace,
+        };
+        let tx_token = req
+            .transaction_id
+            .as_deref()
+            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster, caller))
+            .transpose()?;
         let db_user = resolve_and_verify_db_user(
             self.secret_resolver.as_deref(),
             self.backend.as_ref(),
@@ -285,12 +340,6 @@ impl RdsDataApiApp {
             &id.secret_creds,
         )
         .await?;
-
-        let tx_token = req
-            .transaction_id
-            .as_deref()
-            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster))
-            .transpose()?;
         let session = build_session(
             cluster,
             req.database,
@@ -376,6 +425,8 @@ impl RdsDataApiApp {
                 schema: session.schema,
                 user: session.user,
                 node_hint: String::new(),
+                caller_principal: id.principal,
+                caller_namespace: id.namespace,
             },
         )?;
         to_json_vec(&BeginTransactionResponse { transaction_id })
@@ -395,7 +446,7 @@ impl RdsDataApiApp {
             .filter(|s| !s.trim().is_empty())
             .map(|s| validate_secret_arn(Some(s)))
             .transpose()?;
-        let _id = self
+        let id = self
             .verifier
             .verify_and_authorize(
                 sig_req,
@@ -406,7 +457,11 @@ impl RdsDataApiApp {
             )
             .await?;
 
-        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster)?;
+        let caller = TxCallerIdentity {
+            principal: &id.principal,
+            namespace: &id.namespace,
+        };
+        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
         let session = build_session(cluster, None, None, None, Some(&tx_token));
         tokio::time::timeout(
             self.request_timeout,
@@ -435,7 +490,7 @@ impl RdsDataApiApp {
             .filter(|s| !s.trim().is_empty())
             .map(|s| validate_secret_arn(Some(s)))
             .transpose()?;
-        let _id = self
+        let id = self
             .verifier
             .verify_and_authorize(
                 sig_req,
@@ -446,7 +501,11 @@ impl RdsDataApiApp {
             )
             .await?;
 
-        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster)?;
+        let caller = TxCallerIdentity {
+            principal: &id.principal,
+            namespace: &id.namespace,
+        };
+        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
         let session = build_session(cluster, None, None, None, Some(&tx_token));
         tokio::time::timeout(
             self.request_timeout,

@@ -119,6 +119,7 @@ impl IdVaultNode {
             region: config.region.clone(),
             admin_token: config.admin_token.clone().map(Zeroizing::new),
             allow_loopback_webhooks: config.allow_loopback_webhooks,
+            ..IdVaultConfig::default()
         };
 
         let ready = Arc::new(AtomicBool::new(true));
