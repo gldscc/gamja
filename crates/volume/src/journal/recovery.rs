@@ -58,6 +58,9 @@ impl Shard {
     }
 
     fn read_approval(&self, sequence: u64, checkpoint: u64) -> Result<Option<Record>> {
+        self.barriers
+            .proof_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let minimum = checkpoint.max(sequence.saturating_sub(SLOTS));
         let result = proof::read(&self.io.log, offsets(sequence)[0], self.identity, minimum)?;
         if result

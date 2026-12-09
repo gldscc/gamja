@@ -27,6 +27,30 @@ impl<'a> Replay<'a> {
         })
     }
 
+    pub(super) fn from_cursor(shard: &'a Shard, start: Cursor, end: u64) -> Result<Self> {
+        let state = shard.state()?;
+        if !(state.checkpointed.sequence..=state.committed.sequence).contains(&end)
+            || !(state.checkpointed.sequence..=end).contains(&start.sequence)
+        {
+            return Err(Error::Corruption(
+                "approval cursor outside durable prefix".into(),
+            ));
+        }
+        if (start.sequence == state.checkpointed.sequence && start.tail != state.checkpointed.tail)
+            || (start.sequence == state.committed.sequence && start.tail != state.committed.tail)
+        {
+            return Err(Error::Corruption(
+                "approval cursor tail disagrees with lane boundary".into(),
+            ));
+        }
+        Ok(Self {
+            shard,
+            checkpoint: state.checkpointed.sequence,
+            cursor: start,
+            end,
+        })
+    }
+
     fn read(&mut self) -> Result<Option<Record>> {
         if self.cursor.sequence == self.end {
             return Ok(None);
@@ -46,13 +70,23 @@ impl<'a> Replay<'a> {
 pub(super) fn merge(
     streams: &mut [Replay<'_>; 2],
     maximum: usize,
+    apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
+) -> Result<(usize, u64, u64, [Cursor; 2])> {
+    merge_from(streams, maximum, 0, 0, apply)
+}
+
+pub(super) fn merge_from(
+    streams: &mut [Replay<'_>; 2],
+    maximum: usize,
+    start_order: u64,
+    start_term: u64,
     mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
 ) -> Result<(usize, u64, u64, [Cursor; 2])> {
     let mut ends = streams.each_ref().map(|stream| stream.cursor);
     let mut heads = [streams[0].read()?, streams[1].read()?];
     let mut count = 0;
-    let mut last_order = 0;
-    let mut last_term = 0;
+    let mut last_order = start_order;
+    let mut last_term = start_term;
     while count < maximum {
         let Some(lane) = next_lane(&heads)? else {
             break;

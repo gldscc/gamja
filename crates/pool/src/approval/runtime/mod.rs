@@ -37,7 +37,9 @@ pub(crate) use types::Job;
 use types::{Control, QuorumMode, Reply, SLOTS};
 use volume::{
     Limits,
-    journal::approval::{ApprovalJournal, BarrierGuard, LogEntry, PendingStatus, ReplicatedRecord},
+    journal::approval::{
+        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, PendingStatus, ReplicatedRecord,
+    },
 };
 
 /// Decoded payload and identity of a committed `GJS1` secondary-shard decision forwarded from Shard 0.
@@ -215,16 +217,18 @@ impl Runtime {
         self.bound.shared.executor.truncate_after(order)
     }
 
-    /// Read held replicated log entries after `after_order`.
+    /// Read held replicated log entries after `after_order`, resuming from `cursor` when valid.
     pub fn read_replicated_log(
         &self,
         after_order: u64,
+        cursor: Option<LogReadCursor>,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<Vec<LogEntry>> {
+    ) -> Result<LogRead> {
         self.bound.shared.executor.read_log(
             after_order,
+            cursor,
             max_entries,
             max_payload_bytes,
             with_payload,

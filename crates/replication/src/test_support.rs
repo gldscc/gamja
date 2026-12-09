@@ -343,11 +343,12 @@ impl ApprovalApplyPort for MemoryJournal {
     fn read_log(
         &self,
         after_order: u64,
+        _cursor: Option<volume::journal::approval::LogReadCursor>,
         max_entries: usize,
         _max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<Vec<volume::journal::approval::LogEntry>> {
-        Ok(self
+    ) -> Result<volume::journal::approval::LogRead> {
+        let entries = self
             .entries
             .lock()
             .iter()
@@ -360,7 +361,11 @@ impl ApprovalApplyPort for MemoryJournal {
                 }
                 entry
             })
-            .collect())
+            .collect();
+        Ok(volume::journal::approval::LogRead {
+            entries,
+            cursor: None,
+        })
     }
 
     fn term_at(&self, order: u64) -> Result<Option<u64>> {

@@ -27,7 +27,9 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
-use volume::journal::approval::{ApprovalJournal, LogEntry, ReplicatedRecord};
+use volume::journal::approval::{
+    ApprovalJournal, LogEntry, LogRead, LogReadCursor, ReplicatedRecord,
+};
 
 /// One logical mutation emitted by a secondary `MicroStoreShard` (`shard_id > 0`)
 /// to be sequenced and quorum-replicated through Shard 0's Raft log.
@@ -69,14 +71,16 @@ pub trait ApprovalApplyPort: Send + Sync {
     /// Remove the uncommitted suffix after `order`; refuses to cross the projected order.
     fn truncate_after(&self, order: u64) -> Result<()>;
 
-    /// Read held entries after `after_order` (entries below the checkpoint are not held).
+    /// Read held entries after `after_order` (entries below the checkpoint are not held),
+    /// resuming from `cursor` when it still points into the current journal window.
     fn read_log(
         &self,
         after_order: u64,
+        cursor: Option<LogReadCursor>,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<Vec<LogEntry>>;
+    ) -> Result<LogRead>;
 
     /// Creation term of the held entry at `order` (`Some(0)` for order `0`).
     fn term_at(&self, order: u64) -> Result<Option<u64>>;
@@ -91,6 +95,11 @@ pub trait ApprovalApplyPort: Send + Sync {
     fn notify_checkpoint_if_needed(&self);
 }
 
+#[derive(Default)]
+struct ArchiveState {
+    cursor: Option<LogReadCursor>,
+}
+
 /// The replicated log of one replica: the journal authority plus its committed archive.
 pub struct ReplicatedLog {
     group: ReplicaGroupId,
@@ -98,8 +107,9 @@ pub struct ReplicatedLog {
     /// `Weak` because the runtime owns the coordinator that owns this log.
     journal: Weak<dyn ApprovalApplyPort>,
     archive: Arc<CatchupLog>,
-    /// Serializes archive extension and projection so commit progresses in one order.
-    commit: Mutex<()>,
+    /// Serializes archive extension and projection so commit progresses in one order,
+    /// and holds the sequential journal read cursor at the archive tail.
+    commit: Mutex<ArchiveState>,
 }
 
 impl ReplicatedLog {
@@ -116,7 +126,7 @@ impl ReplicatedLog {
             replica,
             journal: Arc::downgrade(journal),
             archive,
-            commit: Mutex::new(()),
+            commit: Mutex::new(ArchiveState::default()),
         }))
     }
 
@@ -151,20 +161,24 @@ impl ReplicatedLog {
             .max(self.archive.last_order()))
     }
 
-    /// Creation term of the entry at `order`, from the journal or else the archive.
+    /// Creation term of the entry at `order`, from the committed archive or else the journal.
     pub fn term_at(&self, order: u64) -> Result<Option<AuthorityTerm>> {
-        if let Some(term) = self.journal()?.term_at(order)? {
-            return Ok(Some(AuthorityTerm(term)));
+        let journal = self.journal()?;
+        if order == 0 {
+            return Ok(Some(AuthorityTerm(0)));
         }
-        Ok(self.archive.term_at(order))
+        if let Some(term) = self.archive.term_at(order) {
+            return Ok(Some(term));
+        }
+        Ok(journal.term_at(order)?.map(AuthorityTerm))
     }
 
     /// Archive committed journal entries through `order`, which this log must hold.
     ///
     /// The leader calls this once quorum is reached, before its entries become visible.
     pub fn archive_through(&self, order: u64) -> Result<u64> {
-        let _commit = self.commit.lock();
-        self.archive_locked(order)
+        let mut commit = self.commit.lock();
+        self.archive_locked(&mut commit, order)
     }
 
     /// Append a leadership barrier created in `term` after the held log end.
@@ -191,8 +205,8 @@ impl ReplicatedLog {
 
     /// Commit every held entry through `order`: archive it, then project it into read views.
     pub fn commit_through(&self, order: u64) -> Result<u64> {
-        let _commit = self.commit.lock();
-        self.archive_locked(order)?;
+        let mut commit = self.commit.lock();
+        self.archive_locked(&mut commit, order)?;
         self.journal()?.project_through(order)
     }
 
@@ -273,7 +287,7 @@ impl ReplicatedLog {
 
     /// Remove the uncommitted suffix after `order`. Committed entries are never removed.
     pub fn truncate_after(&self, order: u64) -> Result<()> {
-        let _commit = self.commit.lock();
+        let mut commit = self.commit.lock();
         let floor = self.committed_floor()?;
         if order < floor {
             return Err(Error::Conflict(
@@ -283,10 +297,13 @@ impl ReplicatedLog {
                 .into(),
             ));
         }
+        if commit.cursor.is_some_and(|cursor| cursor.order() > order) {
+            commit.cursor = None;
+        }
         self.journal()?.truncate_after(order)
     }
 
-    fn archive_locked(&self, order: u64) -> Result<u64> {
+    fn archive_locked(&self, state: &mut ArchiveState, order: u64) -> Result<u64> {
         let journal = self.journal()?;
         let target = order;
         if target > journal.last_order() {
@@ -298,14 +315,17 @@ impl ReplicatedLog {
                 .into(),
             ));
         }
+        let mut carried_prev_term: Option<AuthorityTerm> = None;
         loop {
             let archived = self.archive.last_order();
             if archived >= target {
                 return Ok(archived);
             }
-            let mut entries: VecDeque<LogEntry> = journal
-                .read_log(archived, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES, true)?
-                .into();
+            let remaining = usize::try_from(target - archived).unwrap_or(usize::MAX);
+            let limit = remaining.min(MAX_BATCH_ENTRIES);
+            let hint = state.cursor.filter(|cursor| cursor.order() == archived);
+            let read = journal.read_log(archived, hint, limit, MAX_BATCH_BYTES, true)?;
+            let mut entries: VecDeque<LogEntry> = read.entries.into();
             let Some(first) = entries.front() else {
                 return Err(Error::Corruption(
                     "approval journal lost entries the replicated archive still needs".into(),
@@ -316,12 +336,49 @@ impl ReplicatedLog {
                     "approval journal retired entries the replicated archive does not hold".into(),
                 ));
             }
-            let prev_order = first.order - 1;
-            let prev_term = self.prev_term(prev_order)?;
-            let mut batch = self.batch_from(prev_order, prev_term, &mut entries, target)?;
-            batch.leader_commit = batch.last_order();
-            self.archive.append(&batch)?;
+            let mut prev_order = first.order - 1;
+            let mut prev_term = match carried_prev_term {
+                Some(term) if prev_order == archived => term,
+                _ => self.archive_prev_term(prev_order, hint)?,
+            };
+            state.cursor = None;
+            while entries.front().is_some_and(|entry| entry.order <= target) {
+                let mut batch = self.batch_from(prev_order, prev_term, &mut entries, target)?;
+                batch.leader_commit = batch.last_order();
+                self.archive.append(&batch)?;
+                prev_order = batch.last_order();
+                prev_term = batch.entry_term;
+            }
+            carried_prev_term = Some(prev_term);
+            if entries.is_empty()
+                && let Some(next_cursor) = read.cursor
+                && next_cursor.order() == prev_order
+            {
+                state.cursor = Some(next_cursor);
+            }
         }
+    }
+
+    fn archive_prev_term(
+        &self,
+        prev_order: u64,
+        hint: Option<LogReadCursor>,
+    ) -> Result<AuthorityTerm> {
+        let term = self.prev_term(prev_order)?;
+        if let Some(cursor) = hint
+            && cursor.order() == prev_order
+            && AuthorityTerm(cursor.term()) != term
+        {
+            return Err(Error::Corruption(
+                format!(
+                    "archive cursor term {} disagrees with authoritative term {} at order {prev_order}",
+                    cursor.term(),
+                    term.get()
+                )
+                .into(),
+            ));
+        }
+        Ok(term)
     }
 
     fn prev_term(&self, prev_order: u64) -> Result<AuthorityTerm> {
@@ -404,10 +461,12 @@ impl ReplicatedLog {
         let mut entries: VecDeque<LogEntry> = journal
             .read_log(
                 after_order,
+                None,
                 max_batches.saturating_mul(MAX_BATCH_ENTRIES),
                 max_bytes,
                 true,
             )?
+            .entries
             .into();
         match entries.front() {
             Some(first) if first.order == after_order + 1 => {}

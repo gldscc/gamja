@@ -123,6 +123,7 @@ impl ApprovalJournal {
             term: AtomicU64::new(last_term),
             projected: AtomicU64::new(projected),
             visible: ends.map(|cut| AtomicU64::new(cut.sequence)),
+            truncation_generation: AtomicU64::new(0),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal checkpointing.
             checkpoint: Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for replication ordering.
@@ -338,6 +339,11 @@ impl ApprovalJournal {
             self.lanes[0].barrier_counts(),
             self.lanes[1].barrier_counts(),
         ]
+    }
+
+    /// Cumulative proof records read across both physical journal lanes.
+    pub fn proof_read_count(&self) -> u64 {
+        self.lanes[0].proof_read_count() + self.lanes[1].proof_read_count()
     }
 
     pub fn belongs_to(&self, store: &crate::Store) -> bool {

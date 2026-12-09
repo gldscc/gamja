@@ -10,8 +10,8 @@ pub use barrier::BarrierGuard;
 pub use publication::{BatchOutcomes, BatchPublication, Work};
 
 use super::{
-    Access, ApprovalJournal, Checkpoint, Decision, LogEntry, Payload, PendingStatus, Receipt,
-    ReplicatedRecord, Schedule, check_footprint,
+    Access, ApprovalJournal, Checkpoint, Decision, LogRead, LogReadCursor, Payload, PendingStatus,
+    Receipt, ReplicatedRecord, Schedule, check_footprint,
 };
 #[cfg(test)]
 use super::{BatchRecord, MAX_BATCH};
@@ -119,6 +119,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         self.journal.barrier_counts()
     }
 
+    /// Cumulative proof records read across both physical journal lanes.
+    pub fn proof_read_count(&self) -> u64 {
+        self.journal.proof_read_count()
+    }
+
     pub fn last_order(&self) -> u64 {
         self.journal.last_order()
     }
@@ -173,12 +178,18 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn read_log(
         &self,
         after_order: u64,
+        cursor: Option<LogReadCursor>,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<Vec<LogEntry>> {
-        self.journal
-            .read_log(after_order, max_entries, max_payload_bytes, with_payload)
+    ) -> Result<LogRead> {
+        self.journal.read_log(
+            after_order,
+            cursor,
+            max_entries,
+            max_payload_bytes,
+            with_payload,
+        )
     }
 
     /// Creation term of the held entry at `order` (see [`ApprovalJournal::term_at`]).

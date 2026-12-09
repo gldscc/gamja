@@ -5,7 +5,7 @@ mod lane;
 mod log;
 mod merge;
 
-pub use log::LogEntry;
+pub use log::{LogEntry, LogRead, LogReadCursor};
 
 use crate::journal::format::Identity;
 use crate::journal::{Extent, Record, Shard};
@@ -63,6 +63,9 @@ pub struct ApprovalJournal {
     /// entries awaiting commit: never visible, never checkpointed, and still removable.
     projected: AtomicU64,
     visible: [AtomicU64; 2],
+    /// Monotonic counter bumped whenever uncommitted records are truncated so pre-truncation
+    /// sequential read cursors cannot be reused across a leader change.
+    truncation_generation: AtomicU64,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for journal checkpointing.
     checkpoint: Mutex<()>,

@@ -252,13 +252,15 @@ impl replication::ApprovalApplyPort for Runtime {
     fn read_log(
         &self,
         after_order: u64,
+        cursor: Option<volume::journal::approval::LogReadCursor>,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<Vec<volume::journal::approval::LogEntry>> {
+    ) -> Result<volume::journal::approval::LogRead> {
         Runtime::read_replicated_log(
             self,
             after_order,
+            cursor,
             max_entries,
             max_payload_bytes,
             with_payload,

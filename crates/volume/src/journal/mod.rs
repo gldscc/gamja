@@ -92,6 +92,7 @@ struct ShardSync {
 struct ShardBarriers {
     payload: AtomicU64,
     proof: AtomicU64,
+    proof_reads: AtomicU64,
     #[cfg(test)]
     fail_proof_write: AtomicBool,
 }
@@ -101,6 +102,7 @@ impl ShardBarriers {
         Self {
             payload: AtomicU64::new(0),
             proof: AtomicU64::new(0),
+            proof_reads: AtomicU64::new(0),
             #[cfg(test)]
             fail_proof_write: AtomicBool::new(false),
         }
@@ -212,6 +214,11 @@ impl Shard {
             payload: self.barriers.payload.load(Ordering::Relaxed),
             proof: self.barriers.proof.load(Ordering::Relaxed),
         }
+    }
+
+    /// Cumulative proof records read from this shard's proof ring.
+    pub fn proof_read_count(&self) -> u64 {
+        self.barriers.proof_reads.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
