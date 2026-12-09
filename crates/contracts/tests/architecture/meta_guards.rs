@@ -780,111 +780,330 @@ fn extract_quoted_string_literals(line: &str) -> Vec<String> {
     out
 }
 
-/// Find all `alias = ...` entries inside any `#[serde(...)]` attribute (single-line or multiline,
-/// regardless of option order or whitespace). Returns `(line_no, trimmed_line, extracted_literal)`.
-fn extract_serde_aliases(
-    cleaned_lines: &[(usize, String)],
-) -> Vec<(usize, String, Option<String>)> {
-    let mut hits = Vec::new();
-    let mut serde_paren_depth = 0usize;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustTokenKind {
+    Ident(String),
+    StringLit(String),
+    Punct(char),
+}
 
-    for (line_no, code) in cleaned_lines {
+struct RustToken {
+    kind: RustTokenKind,
+    line_idx: usize,
+}
+
+fn detect_raw_string_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    let start =
+        if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+            i + 2
+        } else if bytes[i] == b'r' {
+            i + 1
+        } else {
+            return None;
+        };
+    let mut k = start;
+    while k < bytes.len() && bytes[k] == b'#' {
+        k += 1;
+    }
+    if k < bytes.len() && bytes[k] == b'"' {
+        Some((k + 1 - i, k - start))
+    } else {
+        None
+    }
+}
+
+fn detect_char_lit_len(code: &str, i: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let quote_idx = if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'\'') {
+        i + 1
+    } else if bytes.get(i) == Some(&b'\'') {
+        i
+    } else {
+        return None;
+    };
+    let rest = &code[quote_idx + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\\' {
+        let (_, _) = chars.next()?;
+        let mut count = 0usize;
+        for (offset, ch) in chars {
+            count += 1;
+            if ch == '\'' {
+                return Some((quote_idx + 1 - i) + offset + 1);
+            }
+            if count > 12 {
+                return None;
+            }
+        }
+        None
+    } else if first != '\'' && first != '\n' && first != '\r' {
+        let (offset, next) = chars.next()?;
+        if next == '\'' {
+            Some((quote_idx + 1 - i) + offset + 1)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tokenize comment-stripped Rust lines into identifiers, string literals, and punctuation
+/// while preserving multiline and raw string literal state across line boundaries and always
+/// advancing on UTF-8 character boundaries.
+fn tokenize_rust_lines(cleaned_lines: &[(usize, String)]) -> Vec<RustToken> {
+    enum LitState {
+        Code,
+        NormalString {
+            start_line_idx: usize,
+            value: String,
+        },
+        RawString {
+            start_line_idx: usize,
+            hashes: usize,
+            value: String,
+        },
+    }
+
+    let mut tokens = Vec::new();
+    let mut state = LitState::Code;
+
+    for (line_idx, (_, code)) in cleaned_lines.iter().enumerate() {
+        match &mut state {
+            LitState::NormalString {
+                start_line_idx,
+                value,
+            } if *start_line_idx != line_idx => value.push('\n'),
+            LitState::RawString {
+                start_line_idx,
+                value,
+                ..
+            } if *start_line_idx != line_idx => value.push('\n'),
+            _ => {}
+        }
+
         let bytes = code.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
 
         while i < len {
-            if serde_paren_depth == 0 {
-                // Match `#[` optional-ws `serde` optional-ws `(`
-                if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
-                    let mut j = i + 2;
-                    while j < len && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if code[j..].starts_with("serde")
-                        && !bytes
-                            .get(j + 5)
-                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            match &mut state {
+                LitState::RawString {
+                    start_line_idx,
+                    hashes,
+                    value,
+                } => {
+                    let ch = code[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                    if ch == '"'
+                        && i + *hashes <= len
+                        && bytes[i..i + *hashes].iter().all(|&b| b == b'#')
                     {
-                        j += 5;
-                        while j < len && bytes[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                        if j < len && bytes[j] == b'(' {
-                            serde_paren_depth = 1;
-                            i = j + 1;
-                            continue;
-                        }
-                    }
-                }
-                // Skip string literals outside attributes so `"#[serde(alias = ...)]"` is ignored.
-                if bytes[i] == b'"' {
-                    i += 1;
-                    while i < len {
-                        if bytes[i] == b'\\' && i + 1 < len {
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i] == b'"' {
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
+                        i += *hashes;
+                        let lit_line = *start_line_idx;
+                        let lit_val = std::mem::take(value);
+                        tokens.push(RustToken {
+                            kind: RustTokenKind::StringLit(lit_val),
+                            line_idx: lit_line,
+                        });
+                        state = LitState::Code;
+                    } else {
+                        value.push(ch);
                     }
                     continue;
                 }
-                i += 1;
+                LitState::NormalString {
+                    start_line_idx,
+                    value,
+                } => {
+                    let ch = code[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                    if ch == '\\' {
+                        if i < len {
+                            let next = code[i..].chars().next().unwrap_or('\0');
+                            i += next.len_utf8();
+                            value.push('\\');
+                            value.push(next);
+                        }
+                    } else if ch == '"' {
+                        let lit_line = *start_line_idx;
+                        let lit_val = std::mem::take(value);
+                        tokens.push(RustToken {
+                            kind: RustTokenKind::StringLit(lit_val),
+                            line_idx: lit_line,
+                        });
+                        state = LitState::Code;
+                    } else {
+                        value.push(ch);
+                    }
+                    continue;
+                }
+                LitState::Code => {}
+            }
+
+            let ch = code[i..].chars().next().unwrap_or('\0');
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
                 continue;
             }
 
-            // Inside `#[serde(...)]`: skip string literals so parens inside strings don't confuse depth.
+            if let Some((prefix_len, hashes)) = detect_raw_string_prefix(bytes, i) {
+                i += prefix_len;
+                state = LitState::RawString {
+                    start_line_idx: line_idx,
+                    hashes,
+                    value: String::new(),
+                };
+                continue;
+            }
+
+            if (bytes[i] == b'b' || bytes[i] == b'c')
+                && i + 1 < len
+                && bytes[i + 1] == b'"'
+                && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+            {
+                i += 2;
+                state = LitState::NormalString {
+                    start_line_idx: line_idx,
+                    value: String::new(),
+                };
+                continue;
+            }
+
             if bytes[i] == b'"' {
                 i += 1;
+                state = LitState::NormalString {
+                    start_line_idx: line_idx,
+                    value: String::new(),
+                };
+                continue;
+            }
+
+            if let Some(char_len) = detect_char_lit_len(code, i) {
+                i += char_len;
+                continue;
+            }
+
+            if bytes[i] == b'r'
+                && i + 1 < len
+                && bytes[i + 1] == b'#'
+                && code[i + 2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+            {
+                i += 2;
+                let start = i;
                 while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
+                    let c = code[i..].chars().next().unwrap_or('\0');
+                    if c.is_alphanumeric() || c == '_' {
+                        i += c.len_utf8();
+                    } else {
                         break;
                     }
-                    i += 1;
                 }
+                tokens.push(RustToken {
+                    kind: RustTokenKind::Ident(code[start..i].to_owned()),
+                    line_idx,
+                });
                 continue;
             }
-            if bytes[i] == b'(' {
-                serde_paren_depth += 1;
-                i += 1;
+
+            if ch.is_alphabetic() || ch == '_' {
+                let start = i;
+                i += ch.len_utf8();
+                while i < len {
+                    let c = code[i..].chars().next().unwrap_or('\0');
+                    if c.is_alphanumeric() || c == '_' {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(RustToken {
+                    kind: RustTokenKind::Ident(code[start..i].to_owned()),
+                    line_idx,
+                });
                 continue;
             }
-            if bytes[i] == b')' {
-                serde_paren_depth -= 1;
-                i += 1;
-                continue;
-            }
-            if serde_paren_depth == 1
-                && code[i..].starts_with("alias")
-                && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
-                && !bytes
-                    .get(i + 5)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            {
-                let mut j = i + 5;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'=' {
-                    let literal = extract_quoted_string_literals(&code[j + 1..])
-                        .into_iter()
-                        .next();
-                    hits.push((*line_no, code.trim().to_owned(), literal));
-                    i = j + 1;
-                    continue;
-                }
-            }
-            i += 1;
+
+            tokens.push(RustToken {
+                kind: RustTokenKind::Punct(ch),
+                line_idx,
+            });
+            i += ch.len_utf8();
         }
+    }
+
+    tokens
+}
+
+/// Find all `alias = ...` entries inside any `#[serde(...)]` attribute (single-line or multiline,
+/// including split attribute openers and split assignments, regardless of option order or
+/// whitespace). Returns `(line_no, trimmed_line, extracted_literal)`.
+fn extract_serde_aliases(
+    cleaned_lines: &[(usize, String)],
+) -> Vec<(usize, String, Option<String>)> {
+    let tokens = tokenize_rust_lines(cleaned_lines);
+    let mut hits = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        if matches!(tokens[idx].kind, RustTokenKind::Punct('#')) {
+            let mut cursor = idx + 1;
+            if cursor < tokens.len() && matches!(tokens[cursor].kind, RustTokenKind::Punct('!')) {
+                cursor += 1;
+            }
+            if cursor + 2 < tokens.len()
+                && matches!(tokens[cursor].kind, RustTokenKind::Punct('['))
+                && matches!(&tokens[cursor + 1].kind, RustTokenKind::Ident(id) if id == "serde")
+                && matches!(tokens[cursor + 2].kind, RustTokenKind::Punct('('))
+            {
+                let mut depth = 1usize;
+                let mut k = cursor + 3;
+                while k < tokens.len() && depth > 0 {
+                    match &tokens[k].kind {
+                        RustTokenKind::Punct('(') => {
+                            depth += 1;
+                            k += 1;
+                        }
+                        RustTokenKind::Punct(')') => {
+                            depth -= 1;
+                            k += 1;
+                        }
+                        RustTokenKind::Ident(id)
+                            if depth == 1
+                                && id == "alias"
+                                && k + 1 < tokens.len()
+                                && matches!(tokens[k + 1].kind, RustTokenKind::Punct('=')) =>
+                        {
+                            let (line_no, ref code) = cleaned_lines[tokens[k].line_idx];
+                            let literal = match tokens.get(k + 2).map(|t| &t.kind) {
+                                Some(RustTokenKind::StringLit(val)) => {
+                                    k += 3;
+                                    Some(val.clone())
+                                }
+                                _ => {
+                                    k += 2;
+                                    None
+                                }
+                            };
+                            hits.push((line_no, code.trim().to_owned(), literal));
+                        }
+                        _ => {
+                            k += 1;
+                        }
+                    }
+                }
+                idx = k;
+                continue;
+            }
+        }
+        idx += 1;
     }
 
     hits
@@ -1152,7 +1371,7 @@ fn wave18_constitutional_lockdown_meta_guards() {
 fn wave18_meta_guard_detectors_catch_synthetic_violations() {
     // 1. Phase 1 legacy residue & `"__*"` sentinel detector.
     let legacy_sample = format!(
-        r##"
+        r####"
         // {BANNED_LOCAL_TRANSPORT}, "{BANNED_SLAB_META_WAL}", "{BANNED_OVERLAY_WAL}", "__quota__" in comments are ignored.
         use replication::{BANNED_LOCAL_TRANSPORT};
         const WAL_A: &str = "dir/{BANNED_SLAB_META_WAL}";
@@ -1173,13 +1392,39 @@ fn wave18_meta_guard_detectors_catch_synthetic_violations() {
                 alias = "data_api_addr"
             )]
             data_api_bind: String,
+            #
+            [
+                serde
+                (
+                    alias = "split_opener_alias"
+                )
+            ]
+            split_opener_field: String,
+            #[serde(
+                alias // comment after alias survives rustfmt
+                =
+                "split_assign_alias"
+            )]
+            split_assign_field: String,
+            #[serde(rename = r#"quote: " café"#)]
+            unicode_raw_rename: String,
             #[serde(default)]
             alias: String,
         }}
         const NOT_AN_ATTR: &str = "#[serde(default, alias = \"ignored_string\")]";
+        const RAW_NOT_AN_ATTR: &str = r###"quote: " #[serde(alias = "ignored_raw")]"###;
+        const MULTILINE_RAW_NOT_AN_ATTR: &str = r###"
+            #[serde(alias = "ignored_multiline_raw")]
+        "###;
+        const MULTILINE_STR_NOT_AN_ATTR: &str = "line 1
+            #[serde(alias = \"ignored_multiline_str\")]
+        ";
+        const CHAR_QUOTE: char = '"';
+        #[serde(alias = "after_char_quote")]
+        struct AfterCharQuote;
         #[cfg(test)]
         const TEST_ONLY_SENTINEL: &str = "__gc__";
-    "##
+    "####
     );
     let legacy_cleaned = strip_rust_comments(&extract_production_lines(&legacy_sample));
     let (legacy_hits, matched_allow) =
@@ -1187,8 +1432,55 @@ fn wave18_meta_guard_detectors_catch_synthetic_violations() {
     assert!(!matched_allow);
     assert_eq!(
         legacy_hits.len(),
-        8,
-        "expected 8 legacy residue hits (legacy transport, meta-WAL, overlay-WAL, 2 __* sentinels, 3 serde aliases): {legacy_hits:?}"
+        11,
+        "expected 11 legacy residue hits (legacy transport, meta-WAL, overlay-WAL, 2 __* sentinels, 6 serde aliases): {legacy_hits:?}"
+    );
+
+    // 1b. Verify allowlisted enum shorthand aliases match their exact values across line breaks
+    //     while rejecting mixed disallowed aliases in the same attribute.
+    let allowlist_sample = r#"
+        #[derive(Deserialize)]
+        enum Op {
+            #[serde(
+                alias // comment
+                =
+                ">=",
+                alias = "=="
+            )]
+            Gte,
+        }
+    "#;
+    let allowlist_cleaned = strip_rust_comments(&extract_production_lines(allowlist_sample));
+    let (allow_hits, allow_matched) = scan_wave18_legacy_residue(
+        "crates/autopilot/src/decision/rules/eval.rs",
+        &allowlist_cleaned,
+    );
+    assert!(
+        allow_matched,
+        "expected allowlist match for split shorthand aliases"
+    );
+    assert!(
+        allow_hits.is_empty(),
+        "expected no violations for allowlisted split shorthand aliases: {allow_hits:?}"
+    );
+
+    let mixed_sample = r#"
+        #[derive(Deserialize)]
+        enum Op {
+            #[serde(alias = ">=", alias = "legacy_gte")]
+            Gte,
+        }
+    "#;
+    let mixed_cleaned = strip_rust_comments(&extract_production_lines(mixed_sample));
+    let (mixed_hits, mixed_matched) = scan_wave18_legacy_residue(
+        "crates/autopilot/src/decision/rules/eval.rs",
+        &mixed_cleaned,
+    );
+    assert!(mixed_matched);
+    assert_eq!(
+        mixed_hits.len(),
+        1,
+        "only the non-allowlisted alias in a multi-alias attribute should fail: {mixed_hits:?}"
     );
 
     // 2. Phase 2 helper: TablePort scan-ban detector.
