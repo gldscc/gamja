@@ -137,6 +137,13 @@ impl SplitBlockFilter {
         !self.saturated && self.items == 0
     }
 
+    fn blocks_for_items(&self) -> usize {
+        self.items
+            .div_ceil(TARGET_ITEMS_PER_BLOCK)
+            .clamp(MIN_BLOCKS, self.max_blocks)
+            .next_power_of_two()
+    }
+
     /// Returns `false` if inserting pushed past capacity and the filter can still grow.
     #[inline]
     fn insert_hash(&mut self, h: u64) -> bool {
@@ -348,11 +355,14 @@ impl PrefixFilter {
             if !grow_points && !grow_prefixes {
                 return Ok(filter);
             }
+            // A filter that can grow counts every insertion, even after exceeding
+            // its current capacity. Size both overflowing filters from the complete
+            // pass so the next pass either fits or saturates at the cap.
             if grow_points {
-                point_blocks = (filter.points.blocks.len() * 2).min(max_blocks_each);
+                point_blocks = filter.points.blocks_for_items();
             }
             if grow_prefixes {
-                prefix_blocks = (filter.prefixes.blocks.len() * 2).min(max_blocks_each);
+                prefix_blocks = filter.prefixes.blocks_for_items();
             }
         }
     }
@@ -449,7 +459,69 @@ impl PrefixFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{device::Group, test_support::allocation::count_requests};
+    use crate::{Address, PAGE_BYTES, device::Group, test_support::allocation::count_requests};
+    use std::cell::Cell;
+
+    struct RootReadCounter<'a> {
+        pages: &'a Group,
+        root: Address,
+        reads: Cell<usize>,
+    }
+
+    impl PageRead for RootReadCounter<'_> {
+        fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+            if address == self.root {
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.pages.read_page(address)
+        }
+    }
+
+    #[test]
+    fn large_tree_filter_growth_takes_at_most_two_passes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pages = Group::create_image(dir.path().join("filter-growth"), 64 << 20)?;
+        let keys: Vec<_> = (0..24_000u16)
+            .map(|index| {
+                let mut key = index.to_be_bytes().to_vec();
+                if index.is_multiple_of(64) {
+                    key.resize(super::super::node::INLINE + 1, b'x');
+                }
+                key
+            })
+            .collect();
+        let tree = Tree::bulk_load(
+            &mut pages,
+            keys.iter().map(|key| Ok((key.clone(), vec![b'v']))),
+        )?;
+        let reader = RootReadCounter {
+            pages: &pages,
+            root: tree.root().expect("non-empty fixture"),
+            reads: Cell::new(0),
+        };
+
+        for (max_bytes, saturated) in [(512 << 10, false), (16 << 10, true)] {
+            reader.reads.set(0);
+            let filter = PrefixFilter::build_from_tree(&reader, &tree, max_bytes)?;
+            // Each sorted traversal starts by reading the root.
+            assert_eq!(reader.reads.get(), 2, "budget {max_bytes}");
+            assert_eq!(filter.approx_keys, keys.len());
+            assert_eq!(filter.points.saturated, saturated);
+            assert_eq!(filter.prefixes.saturated, saturated);
+            let block_bytes = size_of::<[u32; 8]>();
+            assert!(
+                (filter.points.blocks.capacity() + filter.prefixes.blocks.capacity()) * block_bytes
+                    <= max_bytes
+            );
+            for key in &keys {
+                assert!(filter.may_contain_key(key));
+                for len in 0..=key.len().min(MAX_INDEXED_PREFIX_LEN + 1) {
+                    assert!(filter.may_contain_prefix(&key[..len]));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn repeated_rebuilds_preserve_membership_without_allocating_prefix_buffers() -> Result<()> {
