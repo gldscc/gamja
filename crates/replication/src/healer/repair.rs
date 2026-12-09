@@ -157,6 +157,7 @@ pub(super) fn reconstruct_and_push_slab(
     stripes: &[Arc<StripeRecord>],
     probe: &SlabProbe,
     assignments: &[HealAssignment],
+    mut charge_write_attempt: impl FnMut(u64),
 ) -> Result<Option<PushedSlab>> {
     let Some(first) = stripes.first() else {
         return Ok(None);
@@ -230,6 +231,7 @@ pub(super) fn reconstruct_and_push_slab(
                     ok_all = false;
                     break;
                 };
+                charge_write_attempt(shard_data.len() as u64);
                 if transport
                     .repair_range(
                         assignment.replica,
@@ -251,6 +253,7 @@ pub(super) fn reconstruct_and_push_slab(
                 } else {
                     &[]
                 };
+                charge_write_attempt(shard_data.len() as u64);
                 match transport.append_stripe(
                     assignment.replica,
                     slab_id,
