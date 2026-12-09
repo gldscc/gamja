@@ -11,7 +11,7 @@ use model::{LockDomain, OrderedMutex};
 use crate::{
     Address, Error, Result,
     budget::{Budget, BudgetTelemetry, Class, Limits, Stats},
-    device::Group,
+    device::{AlignedPair, Group},
 };
 
 use super::{
@@ -220,7 +220,7 @@ impl Store {
     ) -> Result<Option<crate::budget::Lease>> {
         // Optional optimization: leave the original mandatory working/result headroom intact.
         let mandatory = Limits::min_memory_bytes();
-        let pair_bytes = 2 * crate::PAGE_BYTES;
+        let pair_bytes = AlignedPair::BYTES;
         if budget
             .limits()
             .memory_bytes

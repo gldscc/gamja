@@ -60,11 +60,16 @@ impl DerefMut for AlignedPage {
 /// 4 KiB-aligned contiguous two-page (8 KiB) buffer for dual-copy proofs, witnesses, and metadata pairs.
 #[repr(C, align(4096))]
 #[derive(Clone)]
-pub(crate) struct AlignedPair(pub(crate) [u8; 2 * PAGE_BYTES]);
+pub(crate) struct AlignedPair(pub(crate) [u8; AlignedPair::BYTES]);
+
+const _: () = assert!(std::mem::size_of::<AlignedPair>() == AlignedPair::BYTES);
 
 impl AlignedPair {
+    /// Payload capacity and the byte charge for a Store-owned metadata pair.
+    pub(crate) const BYTES: usize = 2 * PAGE_BYTES;
+
     pub(crate) const fn zeroed() -> Self {
-        Self([0; 2 * PAGE_BYTES])
+        Self([0; Self::BYTES])
     }
 
     pub(crate) fn from_pair(page: &[u8; PAGE_BYTES]) -> Self {
@@ -89,7 +94,7 @@ impl AlignedPair {
 }
 
 impl Deref for AlignedPair {
-    type Target = [u8; 2 * PAGE_BYTES];
+    type Target = [u8; Self::BYTES];
 
     fn deref(&self) -> &Self::Target {
         &self.0

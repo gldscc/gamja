@@ -65,7 +65,7 @@ impl Group {
             }
             pair.bytes[pair.used..pair.used + PAGE_BYTES].copy_from_slice(page);
             pair.used += PAGE_BYTES;
-            let full = pair.used == metadata_pair::BYTES;
+            let full = pair.used == AlignedPair::BYTES;
             self.finish_allocation(index, offset + PAGE_BYTES as u64);
             if full {
                 self.flush_metadata_pair()?;
