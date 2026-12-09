@@ -24,7 +24,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use streaming::http::{BodyReadError, collect_limited_body};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, timeout, timeout_at},
 };
 
@@ -175,8 +175,8 @@ impl FunctionGatewayApp {
         // Keep tracking invocations and writes if the connection drops or the response times out.
         let task = tokio::spawn(async move {
             let _permit = permit;
-            let _body_permit = body_permit;
-            self.dispatch(req, peer).await
+            let mut body_permit = body_permit;
+            self.dispatch(req, peer, &mut body_permit).await
         });
         match timeout_at(deadline, task).await {
             Ok(Ok(response)) => response,
@@ -191,6 +191,7 @@ impl FunctionGatewayApp {
         &self,
         req: LambdaHttpRequest,
         peer: Option<SocketAddr>,
+        body_permit: &mut OwnedSemaphorePermit,
     ) -> LambdaHttpResponse {
         let transport =
             self.verifier
@@ -246,6 +247,16 @@ impl FunctionGatewayApp {
         .await
         {
             return LambdaHttpResponse::error(&error, &req.request_id);
+        }
+        if classified.authorization().s3_code_arn.is_some() {
+            // The parsed S3 route owns its inputs. Free the raw JSON and keep a charge for
+            // the parsed request at its wire size while the ZIP uses the same budget.
+            let used = req.body.len().div_ceil(BODY_PERMIT_BYTES);
+            drop(req);
+            let reserved = body_permit.num_permits();
+            if used < reserved {
+                drop(body_permit.split(reserved - used));
+            }
         }
         let s3_fetcher = self.s3_client.for_session(&session);
         execute(&self.service, classified, s3_fetcher).await

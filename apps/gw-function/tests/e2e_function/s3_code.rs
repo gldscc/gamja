@@ -1,3 +1,4 @@
+use super::defenses::{begin_body, read_head};
 use crate::support::{
     FUNCTIONS, Fixture, PassRole, ROLE, assert_status, json_body, spawn_chunked_oversized_s3,
     spawn_oversized_content_length_s3, zip_bytes,
@@ -6,6 +7,30 @@ use function::aws::{validation::MAX_ZIP_BYTES, wire::X_AMZN_ERROR_TYPE};
 use http::{Method, StatusCode};
 use serde_json::json;
 use std::sync::atomic::Ordering;
+use tokio::io::AsyncWriteExt;
+
+async fn assert_chunked_code_request(
+    fixture: &Fixture,
+    method: Method,
+    path: &str,
+    payload: serde_json::Value,
+    expected: StatusCode,
+) {
+    let mut request = fixture.prepare(method, path, Some(payload));
+    fixture.sign(&mut request, path);
+    let mut stream = begin_body(fixture, &request, path, None).await;
+    let (status, _) = read_head(&mut stream).await;
+    assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
+    let mut chunk = format!("{:x}\r\n", request.body.len()).into_bytes();
+    chunk.extend_from_slice(&request.body);
+    chunk.extend_from_slice(b"\r\n0\r\n\r\n");
+    stream.get_mut().write_all(&chunk).await.unwrap();
+    let (status, _) = read_head(&mut stream).await;
+    assert_eq!(
+        status.split_ascii_whitespace().nth(1),
+        Some(expected.as_str())
+    );
+}
 
 #[tokio::test]
 async fn s3_code_requires_caller_get_object_permission_before_any_bundle_write() {
@@ -460,11 +485,12 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
             async move {
                 let path = req.uri().path().to_owned();
                 if path.ends_with("/held-ok.zip") || path.ends_with("/held-404.zip") {
+                    let released = release.notified();
                     let count = arrived.fetch_add(1, Ordering::SeqCst) + 1;
                     if count == 2 {
                         two_arrived.notify_one();
                     }
-                    release.notified().await;
+                    released.await;
                 } else {
                     arrived.fetch_add(1, Ordering::SeqCst);
                 }
@@ -489,21 +515,20 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     );
     fixture.register_bucket_owner("deploy-bucket", "root");
 
-    let create_req = |fixture: Arc<Fixture>, name: &'static str, key: &'static str| {
+    let create_payload = |name, key| {
+        json!({
+            "FunctionName": name,
+            "Runtime": "nodejs22.x",
+            "Handler": "index.handler",
+            "Role": ROLE,
+            "Code": { "S3Bucket": "deploy-bucket", "S3Key": key },
+        })
+    };
+    let create_req = |fixture: Arc<Fixture>, name, key| {
+        let payload = create_payload(name, key);
         tokio::spawn(async move {
             fixture
-                .request(
-                    Method::POST,
-                    FUNCTIONS,
-                    Some(json!({
-                        "FunctionName": name,
-                        "Runtime": "nodejs22.x",
-                        "Handler": "index.handler",
-                        "Role": ROLE,
-                        "Code": { "S3Bucket": "deploy-bucket", "S3Key": key },
-                    })),
-                    &[],
-                )
+                .request(Method::POST, FUNCTIONS, Some(payload), &[])
                 .await
         })
     };
@@ -520,18 +545,24 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
         .request(
             Method::POST,
             FUNCTIONS,
-            Some(json!({
-                "FunctionName": "budget-3",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "deploy-bucket", "S3Key": "fast.zip" },
-            })),
+            Some(create_payload("budget-3", "fast.zip")),
             &[],
         )
         .await;
     assert_status(&third, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(third.headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
+
+    // An unknown-length ingress body still needs the full route limit before it can be read.
+    let mut chunked = fixture.prepare(
+        Method::POST,
+        FUNCTIONS,
+        Some(create_payload("chunked", "fast.zip")),
+    );
+    fixture.sign(&mut chunked, FUNCTIONS);
+    let mut stream = begin_body(&fixture, &chunked, FUNCTIONS, None).await;
+    let (status, headers) = read_head(&mut stream).await;
+    assert!(status.starts_with("HTTP/1.1 429 "), "{status}");
+    assert_eq!(headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
     assert_eq!(
         arrived.load(Ordering::SeqCst),
         2,
@@ -543,13 +574,25 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     assert_status(&first.await.unwrap(), StatusCode::CREATED);
     assert_status(&second.await.unwrap(), StatusCode::BAD_REQUEST);
 
-    // All permits (from both completed and failed fetches) must be released cleanly.
-    let (fourth, fifth) = tokio::join!(
-        create_req(Arc::clone(&fixture), "budget-4", "fast.zip"),
-        create_req(Arc::clone(&fixture), "budget-5", "fast.zip"),
-    );
-    assert_status(&fourth.unwrap(), StatusCode::CREATED);
-    assert_status(&fifth.unwrap(), StatusCode::CREATED);
+    // Each chunked request needs the entire 128 MiB budget at admission. This also verifies
+    // that every permit from the previous successful and failed downloads was released.
+    assert_chunked_code_request(
+        &fixture,
+        Method::POST,
+        FUNCTIONS,
+        create_payload("chunked", "fast.zip"),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_chunked_code_request(
+        &fixture,
+        Method::PUT,
+        &format!("{FUNCTIONS}/chunked/code"),
+        json!({ "S3Bucket": "deploy-bucket", "S3Key": "fast.zip" }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(arrived.load(Ordering::SeqCst), 4);
 
     let _ = stop.send(true);
     server.abort();

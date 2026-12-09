@@ -68,7 +68,7 @@ async fn memory_failures_leave_http_gateway_ready_for_healthy_invocations() {
 }
 
 /// Send only headers. Hyper sends 100 Continue when the gateway first polls the body.
-async fn begin_body(
+pub(super) async fn begin_body(
     fixture: &Fixture,
     request: &HttpRequest,
     path: &str,
@@ -95,7 +95,7 @@ async fn begin_body(
     BufReader::new(stream)
 }
 
-async fn read_head(stream: &mut BufReader<TcpStream>) -> (String, http::HeaderMap) {
+pub(super) async fn read_head(stream: &mut BufReader<TcpStream>) -> (String, http::HeaderMap) {
     timeout(Duration::from_secs(3), async {
         let mut status = String::new();
         assert_ne!(stream.read_line(&mut status).await.unwrap(), 0);

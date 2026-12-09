@@ -124,22 +124,18 @@ impl Drop for Fixture {
 
 impl Fixture {
     pub async fn start(pass_role: PassRole) -> Self {
-        Self::start_with_caller(pass_role, "root", None, &[], None).await
+        Self::start_with_s3_access(pass_role, &[]).await
     }
 
     pub async fn start_with_s3_access(pass_role: PassRole, s3_resources: &[&str]) -> Self {
-        Self::start_with_caller(pass_role, "root", None, s3_resources, None).await
+        Self::start_with_caller(pass_role, "root", None, s3_resources, Default::default()).await
     }
 
     pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
-        Self::start_with_caller(
-            PassRole::Lambda,
-            "root",
-            None,
-            s3_resources,
-            Some(s3_endpoint),
-        )
-        .await
+        let mut config = FunctionGatewayConfig::default();
+        config.internal_gateways.s3_endpoint = Some(s3_endpoint);
+        config.max_body_bytes = 128 * 1024 * 1024;
+        Self::start_with_caller(PassRole::Lambda, "root", None, s3_resources, config).await
     }
 
     pub async fn start_in_namespace(
@@ -152,7 +148,7 @@ impl Fixture {
             namespace,
             boundary_policy,
             s3_resources,
-            None,
+            Default::default(),
         )
         .await
     }
@@ -162,7 +158,7 @@ impl Fixture {
         namespace: &str,
         boundary_policy: Option<Value>,
         s3_resources: &[&str],
-        s3_endpoint_override: Option<String>,
+        mut config: FunctionGatewayConfig,
     ) -> Self {
         let table = Arc::new(MemTable::new());
         let tables = PlatformTableClient::from_unified(table.clone());
@@ -185,11 +181,12 @@ impl Fixture {
         .await;
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
-        let mut config = FunctionGatewayConfig::default();
         config.runtime.max_isolates = 1;
         config.runtime.max_async_workers = 1;
-        config.internal_gateways.s3_endpoint =
-            Some(s3_endpoint_override.unwrap_or_else(|| format!("http://{}", s3.addr)));
+        config
+            .internal_gateways
+            .s3_endpoint
+            .get_or_insert_with(|| format!("http://{}", s3.addr));
         config.internal_gateways.sqs_endpoint = Some(format!("http://{}", sqs_srv.addr));
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
