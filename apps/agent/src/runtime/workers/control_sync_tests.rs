@@ -42,6 +42,7 @@ struct MockSyncBackend {
     counts: Arc<SyncCounts>,
     block_policy_started: Option<Arc<Gate>>,
     block_policy_release: Option<Arc<Gate>>,
+    fail_first_policy_sync: bool,
     fail_shield: Arc<AtomicBool>,
     done_gate: Arc<Gate>,
     expected_policy_calls: usize,
@@ -66,6 +67,9 @@ impl ControlSyncBackend for MockSyncBackend {
             let _ = release.wait(Duration::from_secs(5));
         }
         let n = self.counts.policy.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.fail_first_policy_sync && n == 1 {
+            return false;
+        }
         if n >= self.expected_policy_calls {
             self.done_gate.open();
         }
@@ -165,6 +169,7 @@ fn heartbeat_loop_never_blocks_on_slow_sync_and_sync_fetches_only_dirty_domain()
             counts: Arc::clone(&counts),
             block_policy_started: Some(Arc::clone(&policy_started)),
             block_policy_release: Some(Arc::clone(&policy_release)),
+            fail_first_policy_sync: false,
             fail_shield: Arc::new(AtomicBool::new(false)),
             done_gate: Arc::clone(&done_gate),
             expected_policy_calls: 1,
@@ -253,6 +258,7 @@ fn control_sync_retries_failed_dirty_domain_without_touching_clean_domains() {
             counts: Arc::clone(&counts),
             block_policy_started: None,
             block_policy_release: None,
+            fail_first_policy_sync: false,
             fail_shield: Arc::clone(&fail_shield),
             done_gate: Arc::clone(&done_gate),
             expected_policy_calls: usize::MAX,
@@ -304,6 +310,56 @@ fn control_sync_retries_failed_dirty_domain_without_touching_clean_domains() {
 }
 
 #[test]
+fn control_sync_retries_failed_policy_at_same_revision() {
+    let desired = ControlDomainRevisions {
+        policy: 1,
+        ..Default::default()
+    };
+    let mut applied = ControlDomainRevisions::default();
+    let mailbox = ControlSyncMailbox::new(
+        desired,
+        ControlSyncInit {
+            topology: true,
+            limits: true,
+            policy: false,
+            quota: true,
+            shield: true,
+        },
+    );
+    let counts = Arc::new(SyncCounts::default());
+    let mut backend = MockSyncBackend {
+        counts: Arc::clone(&counts),
+        block_policy_started: None,
+        block_policy_release: None,
+        fail_first_policy_sync: true,
+        fail_shield: Arc::new(AtomicBool::new(false)),
+        done_gate: Arc::new(Gate::default()),
+        expected_policy_calls: 2,
+    };
+    let signal = ShutdownSignal::new();
+
+    assert!(sync_dirty_domains(
+        &mut backend,
+        &mailbox,
+        &mut applied,
+        &signal
+    ));
+    assert_eq!(applied.policy, 0);
+    assert!(!mailbox.synced_flags().policy);
+    assert_eq!(counts.policy.load(Ordering::Acquire), 1);
+
+    assert!(!sync_dirty_domains(
+        &mut backend,
+        &mailbox,
+        &mut applied,
+        &signal
+    ));
+    assert_eq!(applied.policy, desired.policy);
+    assert!(mailbox.synced_flags().policy);
+    assert_eq!(counts.policy.load(Ordering::Acquire), 2);
+}
+
+#[test]
 fn heartbeat_and_control_sync_deterministic_jitter_schedules_run_and_stop_cleanly() {
     use model::{DEFAULT_JITTER_BPS, JitterSchedule};
 
@@ -335,6 +391,7 @@ fn heartbeat_and_control_sync_deterministic_jitter_schedules_run_and_stop_cleanl
             counts: Arc::clone(&counts),
             block_policy_started: None,
             block_policy_release: None,
+            fail_first_policy_sync: false,
             fail_shield: Arc::clone(&fail_shield),
             done_gate: Arc::clone(&done_gate),
             expected_policy_calls: usize::MAX,
