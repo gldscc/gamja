@@ -150,6 +150,7 @@ impl Failover {
     }
 
     pub async fn watch(self: Arc<Self>) {
+        let mut schedule = model::JitterSchedule::new_default(self.interval);
         loop {
             let this = self.clone();
             match tokio::task::spawn_blocking(move || this.observe_workers()).await {
@@ -192,7 +193,7 @@ impl Failover {
                 Ok(Ok(_)) => {}
                 _ => model::log::warn("csi_failover", "observation_failed", &[]),
             }
-            tokio::time::sleep(self.interval).await;
+            tokio::time::sleep(schedule.next_interval()).await;
         }
     }
 

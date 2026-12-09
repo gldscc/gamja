@@ -64,10 +64,13 @@ impl Dashboard {
         });
         this.refresh().await?;
         let weak = Arc::downgrade(&this);
-        let interval = this.settings.interval;
+        let mut schedule = model::JitterSchedule::new_default(this.settings.interval);
         let task = tokio::spawn(async move {
+            // First refresh ran synchronously above; desynchronize the periodic cadence.
+            let mut wait = schedule.initial_phase();
             loop {
-                tokio::select! {_ = tokio::time::sleep(interval)=>{},_ = stopping.changed()=>break}
+                tokio::select! {_ = tokio::time::sleep(wait)=>{},_ = stopping.changed()=>break}
+                wait = schedule.next_interval();
                 if *stopping.borrow() {
                     break;
                 }

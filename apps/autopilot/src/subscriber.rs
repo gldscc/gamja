@@ -12,6 +12,13 @@ use transport::ControllerClient;
 
 const OUTBOX_BATCH_LIMIT: usize = 128;
 const MAX_TAIL_INIT_PAGES: usize = 64;
+/// Lower bound on the nominal outbox poll interval before `±20%` jitter is applied.
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Nominal outbox poll base interval, floored at [`MIN_POLL_INTERVAL`].
+fn poll_base_interval(poll_interval: Duration) -> Duration {
+    poll_interval.max(MIN_POLL_INTERVAL)
+}
 
 /// Returns `true` only for cluster anomaly events (`Warning`/`Critical` or explicit
 /// node/disk/quorum fault indicators). Routine `Info` heartbeats are ignored so the
@@ -83,7 +90,7 @@ impl EventSubscriberHandle {
         let fetch_batch = move |since: u64, limit: usize| ctrl.list_outbox_events(since, limit);
         let mut state = initialize_subscriber_state(&state_store, fetch_batch.clone()).await;
 
-        let interval = poll_interval.max(Duration::from_millis(20));
+        let mut schedule = model::JitterSchedule::new_default(poll_base_interval(poll_interval));
         let task = tokio::spawn(async move {
             loop {
                 if *stopping.borrow() {
@@ -93,7 +100,7 @@ impl EventSubscriberHandle {
 
                 tokio::select! {
                     _ = stopping.changed() => break,
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep(schedule.next_interval()) => {}
                 }
             }
         });
