@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Compose deploy smoke for #646: the five cluster-mTLS API routes reach their gateways only via
+# gamja-proxy (:443, public TLS) -> gamja-edge-data (h2c in, HTTP/2 mTLS out as PeerRole::Edge).
+#
+#   1. Compile all images' binaries ONCE inside the pinned bookworm Rust image (the runner's
+#      glibc is newer than the bookworm runtime), then wrap each binary in its component's real
+#      Dockerfile `runtime` stage (the build stage is swapped for a `COPY` of the prebuilt binary).
+#   2. init-storage / init-controller, issue one join token per service, `up --wait`.
+#   3. Assert: one request per route through Caddy :443 is non-5xx (DynamoDB ListTables, SQS
+#      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); the
+#      edge-data mTLS upstream metric is > 0; a direct plaintext request from inside the Compose
+#      network to a migrated gateway port is rejected.
+#
+# Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized build, cached by CI),
+#      GAMJA_SMOKE_SKIP_BUILD=1 (reuse existing gamja-*:local images), GAMJA_SMOKE_KEEP=1.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DOCKER_DIR="${ROOT}/deploy/docker"
+TARGET_DIR="${GAMJA_SMOKE_TARGET_DIR:-${ROOT}/target/smoke-bookworm}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
+PROJECT="gamja-smoke"
+HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
+# component dir -> binary (image tag = <binary>:local, matching compose.yaml defaults).
+COMPONENTS=(controller:gamja-controller agent:gamja-agent console:gamja-console gw-s3:gamja-gw-s3
+  edge:gamja-edge gw-table:gamja-gw-table gw-sqs:gamja-gw-sqs gw-function:gamja-gw-function
+  gw-rdb:gamja-gw-rdb id-vault:gamja-id)
+# service -> PeerRole join-token role : node id : .env token key.
+ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
+  gamja-console:console:gamja-console-1:GAMJA_CONSOLE_JOIN_TOKEN
+  gamja-gw-s3:gateway-s3:gamja-gw-s3-1:GAMJA_GW_S3_JOIN_TOKEN
+  gamja-edge-data:edge:gamja-edge-data-1:GAMJA_EDGE_DATA_JOIN_TOKEN
+  gamja-gw-table:gateway-table:gamja-gw-table-1:GAMJA_GW_TABLE_JOIN_TOKEN
+  gamja-gw-sqs:gateway-sqs:gamja-gw-sqs-1:GAMJA_GW_SQS_JOIN_TOKEN
+  gamja-gw-function:gateway-function:gamja-gw-function-1:GAMJA_GW_FUNCTION_JOIN_TOKEN
+  gamja-gw-rdb:gateway-rdb:gamja-gw-rdb-1:GAMJA_GW_RDB_JOIN_TOKEN
+  gamja-id:id-vault:gamja-id-vault-1:GAMJA_ID_VAULT_JOIN_TOKEN)
+
+log() { printf '[smoke-edge] %s\n' "$*" >&2; }
+fail() { log "FAIL: $*"; exit 1; }
+
+compose() {
+  docker compose -p "${PROJECT}" --env-file "${WORK}/.env" -f "${DOCKER_DIR}/compose.yaml" \
+    --profile table --profile sqs --profile function --profile rdb --profile id-vault "$@"
+}
+
+cleanup() {
+  local code=$?
+  if [[ ${code} -ne 0 ]]; then
+    compose ps -a >&2 || true
+    compose logs --no-color --tail 80 >&2 || true
+  fi
+  if [[ "${GAMJA_SMOKE_KEEP:-0}" != 1 ]]; then
+    compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
+    rm -rf "${WORK}"
+  fi
+  exit "${code}"
+}
+trap cleanup EXIT
+
+set_env() { sed -i.bak "/^$1=/d" "${WORK}/.env" && echo "$1=$2" >>"${WORK}/.env"; }
+
+dockerfile_arg() { sed -n "s/^ARG $2=//p" "${DOCKER_DIR}/$1/Dockerfile" | head -n1; }
+
+build_images() {
+  local rust_image pkgs=() entry comp bin ctx
+  rust_image="$(dockerfile_arg controller RUST_IMAGE)"
+  for entry in "${COMPONENTS[@]}"; do pkgs+=(--package "${entry#*:}"); done
+  log "building ${#COMPONENTS[@]} binaries once in ${rust_image%@*}"
+  mkdir -p "${TARGET_DIR}" "${HOME}/.cargo/registry"
+  docker run --rm -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
+    -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR=/target \
+    -w /source "${rust_image}" cargo build --locked --release "${pkgs[@]}"
+  for entry in "${COMPONENTS[@]}"; do
+    comp="${entry%%:*}" bin="${entry#*:}" ctx="${WORK}/img-${comp}"
+    mkdir -p "${ctx}"
+    cp "${TARGET_DIR}/release/${bin}" "${ctx}/${bin}"
+    # Keep the ARG header and the real runtime stage; replace only the build stage.
+    awk -v bin="${bin}" '
+      /^FROM .* AS build$/ { print "FROM scratch AS build"; print "COPY " bin " /out/" bin; skip=1; next }
+      /^FROM .* AS runtime$/ { skip=0 }
+      /^FROM .* AS web-build$/ { skip=1; next }
+      !skip { print }
+    ' "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
+    docker build --quiet -t "${bin}:local" "${ctx}" >/dev/null
+    log "image ${bin}:local"
+  done
+}
+
+write_env() {
+  cp "${DOCKER_DIR}/.env.example" "${WORK}/.env"
+  install -d -m 0700 "${WORK}/secrets"
+  openssl rand -base64 32 >"${WORK}/secrets/admin-password"
+  chmod 0444 "${WORK}/secrets/admin-password"
+  set_env GAMJA_BOOTSTRAP_PASSWORD_FILE "${WORK}/secrets/admin-password"
+  set_env GAMJA_HTTPS_PORT "${HTTPS_PORT}"
+  set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
+}
+
+start_stack() {
+  compose --profile init run --rm init-storage >/dev/null
+  compose --profile init run --rm init-controller >/dev/null
+  compose up -d --wait --wait-timeout 120 gamja-controller
+  local entry svc role node key token
+  for entry in "${ENROLL[@]}"; do
+    IFS=: read -r svc role node key <<<"${entry}"
+    token="$(compose exec -T gamja-controller /usr/local/bin/gamja-controller join-token issue \
+      https://gamja-controller:7443 /var/lib/gamja/controller/pki "${role}" "${node}" 900 1 \
+      | grep -Eo 'gjt1\.[A-Za-z0-9._-]+' | head -n1)"
+    [[ -n "${token}" ]] || fail "no join token issued for ${svc} (${role})"
+    set_env "${key}" "${token}"
+  done
+  compose up -d --wait --wait-timeout 240
+}
+
+# Busybox wget from the pinned Caddy image, attached to the internal network only.
+internal_wget() {
+  local caddy_image
+  caddy_image="$(compose config --images | grep '^caddy:' | head -n1)"
+  docker run --rm --network "${PROJECT}_gamja-internal" --entrypoint wget "${caddy_image}" "$@"
+}
+
+route() {
+  local name="$1"; shift
+  local code
+  code="$(curl -sk -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
+  log "${name}: HTTP ${code}"
+  [[ "${code}" =~ ^[1-4][0-9][0-9]$ ]] || fail "${name} via :${HTTPS_PORT} returned ${code}: $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
+}
+
+assert_routes() {
+  local base="https://localhost:${HTTPS_PORT}" creds="AKIASMOKEEDGE0000000:smoke-secret-key"
+  local sig=(--user "${creds}")
+  route dynamodb-list-tables "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:dynamodb" \
+    -H 'X-Amz-Target: DynamoDB_20120810.ListTables' -H 'Content-Type: application/x-amz-json-1.0' \
+    --data '{}' "${base}/"
+  route sqs-list-queues "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:sqs" \
+    -H 'X-Amz-Target: AmazonSQS.ListQueues' -H 'Content-Type: application/x-amz-json-1.0' \
+    --data '{}' "${base}/"
+  route lambda-list-functions "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:lambda" \
+    "${base}/2015-03-31/functions/"
+  route rds-data-execute-statement "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:rds-data" \
+    -H 'Content-Type: application/json' \
+    --data '{"resourceArn":"arn:aws:rds:us-east-1:000000000000:cluster:default","secretArn":"arn:aws:secretsmanager:us-east-1:000000000000:secret:smoke","sql":"SELECT 1"}' \
+    "${base}/Execute"
+  route oidc-discovery "${base}/.well-known/openid-configuration"
+}
+
+assert_edge_metric() {
+  local metrics count
+  metrics="$(internal_wget -qO- http://gamja-edge-data:9090/metrics)" || fail "edge-data metrics unreachable"
+  count="$(awk '/^gamja_edge_upstream_mtls_handshakes_total/ { s += $2 } END { print s + 0 }' <<<"${metrics}")"
+  log "gamja_edge_upstream_mtls_handshakes_total=${count}"
+  awk -v c="${count}" 'BEGIN { exit !(c > 0) }' || fail "edge-data established no mTLS upstream connections"
+}
+
+assert_plaintext_rejected() {
+  if internal_wget -qO- -T 5 http://gamja-gw-table:8000/ >/dev/null 2>&1; then
+    fail "plaintext HTTP to gamja-gw-table:8000 from the Compose network was served"
+  fi
+  log "plaintext HTTP to gamja-gw-table:8000 rejected (cluster mTLS only)"
+}
+
+main() {
+  command -v docker >/dev/null || fail "docker is required"
+  [[ "${GAMJA_SMOKE_SKIP_BUILD:-0}" == 1 ]] || build_images
+  write_env
+  start_stack
+  assert_routes
+  assert_edge_metric
+  assert_plaintext_rejected
+  log "PASS: 5 routes via gamja-proxy -> gamja-edge-data mTLS, metric > 0, plaintext rejected"
+}
+
+main "$@"
