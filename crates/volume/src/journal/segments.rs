@@ -3,7 +3,7 @@
 //! [`Segments::rewind_tail`].
 use super::{Identity, LOG_LENGTH, format::HEADER};
 use crate::block_container::RegionBounds;
-use crate::device::{DeviceIoStats, IoFile, IoLimits};
+use crate::device::{DeviceIoStats, IoFile};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
 use crate::{Address, Error, PAGE_BYTES, Result, Store};
@@ -141,8 +141,8 @@ impl Segments {
         Ok(())
     }
 
-    pub(crate) fn enable_io_queue(&self, limits: IoLimits) -> Result<()> {
-        self.window.enable_queue(limits)
+    pub(crate) fn io_file(&self) -> &IoFile {
+        &self.window
     }
 
     pub(crate) fn device_io_stats(&self) -> Option<DeviceIoStats> {

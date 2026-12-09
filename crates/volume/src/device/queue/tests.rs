@@ -1,14 +1,88 @@
 use super::{
+    DeviceQueueRegistry,
     io_file::IoFile,
     scheduler::{DeviceQueue, FILES_FLUSH, IoDomain, IoLimits, IoOp, State},
 };
+use crate::{DeviceQueueLimits, Error, Limits, PAGE_BYTES, Store, device::Group};
 use model::io::{self as owner, Class};
 use std::{
     fs::File,
-    sync::{Arc, mpsc},
+    sync::{Arc, Barrier, mpsc},
     thread,
     time::{Duration, Instant},
 };
+
+#[test]
+fn store_queue_conflict_leaves_earlier_backing_unconfigured() {
+    let fixture = tempfile::tempdir().unwrap();
+    let first = DeviceQueueRegistry::new();
+    let second = DeviceQueueRegistry::new();
+    let create_group = |name| Group::create_image(fixture.path().join(name), 64 << 20).unwrap();
+    let limits = |depth| DeviceQueueLimits::new(depth, PAGE_BYTES);
+
+    // Distinct registry scopes model two backings on a single test filesystem.
+    let mut group = first.scope(|| create_group("first"));
+    let first_peer =
+        first.scope(|| Store::new(create_group("first-peer"), Limits::default()).unwrap());
+    let second_peer =
+        second.scope(|| Store::new(create_group("second-peer"), Limits::default()).unwrap());
+    second_peer
+        .enable_device_queue_with_queue_limits(limits(2))
+        .unwrap();
+    second.scope(|| {
+        group
+            .join_image(fixture.path().join("second"), 64 << 20)
+            .unwrap()
+    });
+    let store = Store::new(group, Limits::default()).unwrap();
+
+    assert!(first_peer.device_io_stats().unwrap().is_empty());
+    assert!(matches!(
+        store.enable_device_queue_with_queue_limits(limits(1)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(first_peer.device_io_stats().unwrap().is_empty());
+    assert_eq!(second_peer.device_io_stats().unwrap()[0].max_inflight, 2);
+
+    store
+        .enable_device_queue_with_queue_limits(limits(2))
+        .unwrap();
+    assert_eq!(first_peer.device_io_stats().unwrap()[0].max_inflight, 2);
+}
+
+#[test]
+fn concurrent_queue_activations_only_configure_the_winning_batch() {
+    let shared = DeviceQueue::new_for_test(IoDomain::Unknown);
+    let first = DeviceQueue::new_for_test(IoDomain::Unknown);
+    let second = DeviceQueue::new_for_test(IoDomain::Unknown);
+    let first_limits = IoLimits::new(1, PAGE_BYTES).unwrap();
+    let second_limits = IoLimits::new(2, PAGE_BYTES).unwrap();
+    let start = Barrier::new(2);
+
+    let (first_result, second_result) = thread::scope(|scope| {
+        let first_result = scope.spawn(|| {
+            start.wait();
+            DeviceQueue::enable_all(&[&first, &shared], first_limits)
+        });
+        start.wait();
+        let second_result = DeviceQueue::enable_all(&[&second, &shared], second_limits);
+        (first_result.join().unwrap(), second_result)
+    });
+
+    match (first_result, second_result) {
+        (Ok(()), Err(Error::Conflict(_))) => {
+            assert_eq!(shared.limits(), Some(first_limits));
+            assert_eq!(first.limits(), Some(first_limits));
+            assert_eq!(second.limits(), None);
+        }
+        (Err(Error::Conflict(_)), Ok(())) => {
+            assert_eq!(shared.limits(), Some(second_limits));
+            assert_eq!(first.limits(), None);
+            assert_eq!(second.limits(), Some(second_limits));
+        }
+        results => panic!("expected one successful activation and one conflict, got {results:?}"),
+    }
+}
 
 #[test]
 fn device_queue_fairness_foreground_headroom_draining_and_directory_sharing() {

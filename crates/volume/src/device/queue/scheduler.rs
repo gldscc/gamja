@@ -1,5 +1,7 @@
 //! Fair per-backing-device I/O submission scheduler, counters, and limits.
 
+mod configuration;
+
 #[cfg(target_os = "linux")]
 use super::trace::journal_thread_cpu_ns;
 use super::trace::{
@@ -367,15 +369,6 @@ impl DeviceQueue {
         DOMAINS
             .get_or_init(DeviceQueueRegistry::new)
             .for_domain(domain)
-    }
-
-    pub(super) fn enable(&self, limits: IoLimits) -> Result<()> {
-        if *self.limits.get_or_init(|| limits) != limits {
-            return Err(Error::Conflict(
-                "incompatible limits on a shared device queue".into(),
-            ));
-        }
-        Ok(())
     }
 
     pub(super) fn run(
