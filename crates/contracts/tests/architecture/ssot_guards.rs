@@ -28,6 +28,15 @@
 //!      in production code under `apps/console/src/`.
 //!    - `branch_overlay_write_uses_commit_kv_ops`: forbids `transaction_wait` and `begin_write_wait`
 //!      in production code of `crates/pool/src/branch/overlay/write.rs`.
+//!
+//! I. Phase 5 (#688) topology delta & jitter guards:
+//!    - `no_internal_discover_polling_or_full_snapshot_topology_fetch`: bans `/v1/ctrl/discover`,
+//!      legacy `Discover*` contracts and discover clients, leaf `cluster_snapshot` fetches, and
+//!      `watch_topology_delta` calls outside the `bootstrap::delta_state` shared-map owner.
+//!    - `control_plane_hot_paths_stay_binary`: heartbeat / watch-delta / liveness-delta handlers and
+//!      client calls never use JSON codecs.
+//!    - `periodic_sync_loops_use_jitter_schedule_ssot`: audited sync loops draw every wait from
+//!      `model::JitterSchedule`; fixed `tokio::time::interval*` timers are banned outside an allowlist.
 
 use super::{
     MAX_SOURCE_BYTES, collect_production_rs_files, collect_rs_files, extract_production_lines,
@@ -7457,4 +7466,470 @@ fn wave18a_scan_port_failclosed_guards() {
         4,
         "D3 regression: hot-path chained thread::scope/spawn must be caught: {hot_hits:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 5 (#688): binary topology delta & periodic-loop jitter SSOT guards.
+// ---------------------------------------------------------------------------------------------
+
+/// Identifiers and path literals of the hard-cut JSON full-snapshot discover polling API.
+const DISCOVER_PATH_LITERAL: &str = "/v1/ctrl/discover";
+const LEGACY_DISCOVER_IDENTIFIERS: &[&str] =
+    &["DiscoverRequest", "DiscoverReply", "DiscoverReplyView"];
+/// Leaf data-plane consumers that must read topology from the shared `SharedClusterMap`
+/// maintained by `crates/transport/src/bootstrap/delta_state.rs`.
+const LEAF_TOPOLOGY_CONSUMER_PREFIXES: &[&str] = &[
+    "apps/agent/src/",
+    "apps/gw-",
+    "crates/transport/src/bootstrap/",
+    "crates/gateway-kit/src/",
+];
+/// Sole owners allowed to issue `watch_topology_delta(` RPCs (client codec + shared map).
+const TOPOLOGY_DELTA_OWNERS: &[&str] = &[
+    "crates/transport/src/control/client/",
+    "crates/transport/src/bootstrap/delta_state.rs",
+    "apps/controller/src/",
+    "crates/contracts/src/",
+];
+const CONTROL_CLIENT_REL: &str = "crates/transport/src/control/client/mod.rs";
+const CONTROLLER_API_REL: &str = "apps/controller/src/api/mod.rs";
+/// Binary control-plane hot paths: `(route, decode token required on the router arm,
+/// handler file, handler fn)`. Every handler must reply via `ok_binary(` / `ok_binary_bytes(`
+/// and, like its router arm, must never touch a JSON codec.
+const HOT_PATH_HANDLERS: &[(&str, &str, &str, &str)] = &[
+    (
+        "/v1/ctrl/heartbeat",
+        "dispatch_binary_with_roles(",
+        "apps/controller/src/api/heartbeat.rs",
+        "handle_agent_heartbeat_batch",
+    ),
+    (
+        "/v1/ctrl/watch-delta",
+        "parse_binary_body(",
+        "apps/controller/src/api/discovery.rs",
+        "handle_watch_delta",
+    ),
+    (
+        "/v1/ctrl/liveness-delta",
+        "dispatch_binary_with_roles(",
+        "apps/controller/src/tree.rs",
+        "handle_liveness_delta",
+    ),
+];
+const BINARY_REPLY_TOKENS: &[&str] = &["ok_binary(", "ok_binary_bytes("];
+/// Binary-only internal control-plane hot-path routes.
+const BINARY_HOT_PATH_ROUTES: &[&str] = &[
+    "/v1/ctrl/heartbeat",
+    "/v1/ctrl/watch-delta",
+    "/v1/ctrl/liveness-delta",
+];
+const JSON_CODEC_TOKENS: &[&str] = &[
+    "parse_json_body",
+    "ok_json",
+    "serde_json",
+    "query_json",
+    "dispatch_with_roles(",
+    "dispatch_optional_with_roles(",
+];
+
+/// Periodic sync loops that must draw every wait from `model::jitter::JitterSchedule`.
+const JITTERED_SYNC_LOOPS: &[(&str, &str)] = &[
+    ("apps/console/src/auth_ops/mod.rs", "spawn_sync_loop"),
+    ("apps/console/src/router/sse_hub.rs", "run_poller_loop"),
+    ("crates/dashboard/src/sampler/mod.rs", "new"),
+    ("apps/csi/src/failover/mod.rs", "watch"),
+    ("apps/autopilot/src/subscriber.rs", "start"),
+    ("apps/id-vault/src/node.rs", "converge_cluster_loop"),
+    ("apps/controller/src/failover/mod.rs", "start"),
+    (
+        "apps/controller/src/svc/hooks.rs",
+        "run_outbox_dispatch_loop",
+    ),
+    (
+        "crates/transport/src/client/catalog/lease.rs",
+        "run_maintainer",
+    ),
+    (
+        "crates/gateway-kit/src/runtime.rs",
+        "spawn_periodic_blocking_task_with_schedule",
+    ),
+    (
+        "apps/agent/src/runtime/workers/mod.rs",
+        "heartbeat_loop_with_schedule",
+    ),
+    ("apps/agent/src/runtime/workers/mod.rs", "maintenance_loop"),
+];
+const JITTER_DRAW_TOKENS: &[&str] = &[
+    "initial_phase()",
+    "next_interval()",
+    "next_bounded_interval()",
+    "next_periodic_wait(",
+    "next_heartbeat_wait(",
+];
+/// Production prefixes hosting control-plane / leaf sync loops where fixed-period
+/// `tokio::time::interval*` timers are banned.
+const UNJITTERED_INTERVAL_PREFIXES: &[&str] = &[
+    "apps/",
+    "crates/transport/src/",
+    "crates/gateway-kit/src/",
+    "crates/dashboard/src/",
+];
+/// Process-local timers that never fan in to a shared service (exempt from jitter).
+const FIXED_INTERVAL_ALLOWLIST: &[(&str, &str)] = &[
+    // Local fatal-error watchdog for the agent process (no remote I/O).
+    ("apps/agent/src/lib.rs", "Duration::from_secs(1)"),
+    // Local finished-node watchdog for the controller process (no remote I/O).
+    ("apps/controller/src/lib.rs", "Duration::from_secs(1)"),
+    // Per-connection SSE keepalive frames written to an already-open stream.
+    ("apps/console/src/router/sse_hub.rs", "keepalive_interval"),
+    // Local QUIC accept-loop housekeeping timer.
+    (
+        "crates/transport/src/server/listener/accept.rs",
+        "Instant::now() + period",
+    ),
+];
+
+fn cleaned_prod_lines(content: &str) -> Vec<(usize, String)> {
+    strip_rust_comments(&extract_production_lines(content))
+}
+
+fn scan_discover_regressions(rel: &str, content: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let leaf = LEAF_TOPOLOGY_CONSUMER_PREFIXES
+        .iter()
+        .any(|p| rel.starts_with(p));
+    let delta_owner = TOPOLOGY_DELTA_OWNERS.iter().any(|p| rel.starts_with(p));
+    for (line_no, line) in cleaned_prod_lines(content) {
+        if let Some(pos) = line.find(DISCOVER_PATH_LITERAL) {
+            let next = line[pos + DISCOVER_PATH_LITERAL.len()..].chars().next();
+            if !matches!(next, Some(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                hits.push(format!(
+                    "{rel}:{line_no}: `/v1/ctrl/discover` is hard-cut; consume `SharedClusterMap`"
+                ));
+            }
+        }
+        let masked = mask_rust_string_literals(&line);
+        let idents = rust_identifiers(&masked);
+        for legacy in LEGACY_DISCOVER_IDENTIFIERS {
+            if idents.contains(legacy) {
+                hits.push(format!(
+                    "{rel}:{line_no}: legacy discover contract `{legacy}`"
+                ));
+            }
+        }
+        let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("ControllerClient::discover(")
+            || (rel.starts_with("crates/transport/src/control/") && compact.contains("fndiscover("))
+            || (leaf && compact.contains(".discover("))
+        {
+            hits.push(format!("{rel}:{line_no}: discover client reintroduced"));
+        }
+        if leaf && compact.contains(".cluster_snapshot(") {
+            hits.push(format!(
+                "{rel}:{line_no}: leaf consumer fetches full JSON `cluster_snapshot`; read `SharedClusterMap`"
+            ));
+        }
+        if !delta_owner && compact.contains(".watch_topology_delta(") {
+            hits.push(format!(
+                "{rel}:{line_no}: topology fetched outside `bootstrap::delta_state` binary delta path"
+            ));
+        }
+    }
+    hits
+}
+
+/// Arm body of `"<route>" =>` up to the next `"/v1/ctrl/...` match arm.
+fn route_arm_body(cleaned: &[(usize, String)], route: &str) -> Option<String> {
+    let head = format!("\"{route}\" =>");
+    let start = cleaned.iter().position(|(_, l)| l.contains(&head))?;
+    let mut body = cleaned[start].1.clone();
+    for (_, line) in &cleaned[start + 1..] {
+        let t = line.trim_start();
+        if (t.starts_with("\"/") || t.starts_with("| \"/") || t.starts_with("_ =>"))
+            && (line.contains("=>") || t.starts_with('|'))
+        {
+            break;
+        }
+        body.push('\n');
+        body.push_str(line);
+    }
+    Some(body)
+}
+
+fn json_codec_hits(label: &str, body: &str) -> Vec<String> {
+    JSON_CODEC_TOKENS
+        .iter()
+        .filter(|t| body.contains(**t))
+        .map(|t| format!("{label} uses JSON codec `{t}`"))
+        .collect()
+}
+
+/// Scan router arms, hot-path handlers (`handler_src(rel)` yields each handler file) and the
+/// control client for JSON codecs on the binary control-plane hot paths.
+fn scan_hot_path_json(
+    api: &str,
+    handler_src: &dyn Fn(&str) -> String,
+    client: &str,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    let api_lines = cleaned_prod_lines(api);
+    for (route, decode, rel, fn_name) in HOT_PATH_HANDLERS {
+        match route_arm_body(&api_lines, route) {
+            Some(body) => {
+                if !body.contains(decode) {
+                    hits.push(format!(
+                        "{CONTROLLER_API_REL}: `{route}` must decode via `{decode}`"
+                    ));
+                }
+                hits.extend(json_codec_hits(
+                    &format!("{CONTROLLER_API_REL}: `{route}` router arm"),
+                    &body,
+                ));
+            }
+            None => hits.push(format!("{CONTROLLER_API_REL}: missing `{route}` match arm")),
+        }
+        match extract_fn_body_from_prod(&cleaned_prod_lines(&handler_src(rel)), fn_name) {
+            Some(body) => {
+                if !BINARY_REPLY_TOKENS.iter().any(|t| body.contains(t)) {
+                    hits.push(format!(
+                        "{rel}: `{fn_name}` (`{route}`) must reply via `ok_binary` / `ok_binary_bytes`"
+                    ));
+                }
+                hits.extend(json_codec_hits(
+                    &format!("{rel}: `{fn_name}` (`{route}`)"),
+                    &body,
+                ));
+            }
+            None => hits.push(format!("{rel}: missing hot-path handler `fn {fn_name}`")),
+        }
+    }
+    let client_lines = cleaned_prod_lines(client);
+    for route in BINARY_HOT_PATH_ROUTES {
+        let literal = format!("\"{route}\"");
+        let mut seen = false;
+        for (idx, (line_no, line)) in client_lines.iter().enumerate() {
+            if !line.contains(&literal) {
+                continue;
+            }
+            seen = true;
+            let window = client_lines[idx.saturating_sub(2)..=idx]
+                .iter()
+                .map(|(_, l)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !window.contains("query_binary(") || window.contains("query_json(") {
+                hits.push(format!(
+                    "{CONTROL_CLIENT_REL}:{line_no}: `{route}` must be issued via `query_binary`"
+                ));
+            }
+        }
+        if !seen {
+            hits.push(format!(
+                "{CONTROL_CLIENT_REL}: missing binary client for `{route}`"
+            ));
+        }
+    }
+    hits
+}
+
+fn scan_unjittered_intervals(rel: &str, content: &str) -> Vec<String> {
+    if !UNJITTERED_INTERVAL_PREFIXES
+        .iter()
+        .any(|p| rel.starts_with(p))
+        || rel.starts_with("apps/bench/")
+    {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (line_no, line) in cleaned_prod_lines(content) {
+        let compact: String = mask_rust_string_literals(&line)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if !(compact.contains("time::interval(") || compact.contains("time::interval_at(")) {
+            continue;
+        }
+        let allowed = FIXED_INTERVAL_ALLOWLIST
+            .iter()
+            .any(|(file, marker)| *file == rel && line.contains(marker));
+        if !allowed {
+            hits.push(format!(
+                "{rel}:{line_no}: fixed-period `tokio::time::interval` sync loop; draw waits from `model::JitterSchedule`"
+            ));
+        }
+    }
+    hits
+}
+
+fn check_jittered_loop(rel: &str, fn_name: &str, content: &str) -> Option<String> {
+    let Some(body) = extract_fn_body_from_prod(&cleaned_prod_lines(content), fn_name) else {
+        return Some(format!(
+            "{rel}: missing expected periodic loop `fn {fn_name}`"
+        ));
+    };
+    if body.contains("MissedTickBehavior") || body.contains("time::interval") {
+        return Some(format!(
+            "{rel}: `fn {fn_name}` uses a fixed-period tokio interval"
+        ));
+    }
+    if !JITTER_DRAW_TOKENS.iter().any(|t| body.contains(t)) {
+        return Some(format!(
+            "{rel}: `fn {fn_name}` sleeps without drawing from `model::JitterSchedule`"
+        ));
+    }
+    None
+}
+
+#[test]
+fn no_internal_discover_polling_or_full_snapshot_topology_fetch() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    assert!(
+        files.len() > 100,
+        "expected >100 production files, found {}",
+        files.len()
+    );
+    let mut violations = Vec::new();
+    let mut saw_delta_owner = false;
+    for (rel, path) in &files {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if rel == "crates/transport/src/bootstrap/delta_state.rs" {
+            saw_delta_owner = content.contains(".watch_topology_delta(");
+        }
+        violations.extend(scan_discover_regressions(rel, &content));
+    }
+    assert!(
+        saw_delta_owner,
+        "bootstrap::delta_state must own `watch_topology_delta`"
+    );
+    assert!(
+        violations.is_empty(),
+        "discover / topology SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn control_plane_hot_paths_stay_binary() {
+    let root = workspace_root();
+    let read = |rel: &str| {
+        model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+    };
+    let hits = scan_hot_path_json(&read(CONTROLLER_API_REL), &read, &read(CONTROL_CLIENT_REL));
+    assert!(
+        hits.is_empty(),
+        "JSON on binary hot paths:\n  - {}",
+        hits.join("\n  - ")
+    );
+}
+
+#[test]
+fn periodic_sync_loops_use_jitter_schedule_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, fn_name) in JITTERED_SYNC_LOOPS {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(check_jittered_loop(rel, fn_name, &content));
+    }
+    for (rel, path) in collect_production_rs_files(&root) {
+        let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_unjittered_intervals(&rel, &content));
+    }
+    for (file, _) in FIXED_INTERVAL_ALLOWLIST {
+        assert!(
+            root.join(file).is_file(),
+            "stale fixed-interval allowlist entry `{file}`"
+        );
+    }
+    assert!(
+        violations.is_empty(),
+        "unjittered periodic loop violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn topology_and_jitter_guards_catch_synthetic_regressions() {
+    let discover = r#"
+        fn poll(c: &ControllerClient) {
+            let _ = c.query_json("/v1/ctrl/discover", &req, None);
+            let _: DiscoverReply = c.discover(&req)?;
+            let _ = c.cluster_snapshot();
+            let _ = c.watch_topology_delta(&req);
+        }
+    "#;
+    let hits = scan_discover_regressions("apps/gw-s3/src/topology.rs", discover);
+    assert_eq!(
+        hits.len(),
+        5,
+        "discover regressions must be caught: {hits:?}"
+    );
+    let benign = r#"fn f() { let _ = "/v1/ctrl/discovery-doc"; let _ = c.cluster_snapshot(); }"#;
+    assert!(scan_discover_regressions("apps/cli/src/remote/mod.rs", benign).is_empty());
+
+    let api = r#"
+        fn route() { match p {
+            "/v1/ctrl/watch-delta" => { parse_binary_body(&req, d)?; ok_json(&reply) }
+            "/v1/ctrl/liveness-delta" => { dispatch_with_roles(req, R, "x", f).await }
+            "/v1/ctrl/heartbeat" => { dispatch_binary_with_roles(req, R, "x", d, |p, b| ok_json(b)).await }
+            _ => error_json(404, "x"),
+        } }
+    "#;
+    let handlers = |rel: &str| -> String {
+        match rel {
+            "apps/controller/src/api/heartbeat.rs" => {
+                "fn handle_agent_heartbeat_batch() { ok_json(&reply) }".into()
+            }
+            "apps/controller/src/tree.rs" => {
+                "fn handle_liveness_delta() { ok_json(&reply) }".into()
+            }
+            _ => "fn handle_watch_delta() { ok_binary_bytes(frame); ok_json(&reply) }".into(),
+        }
+    };
+    let client = r#"fn hb(&self) { self.query_json("/v1/ctrl/heartbeat", &r, None) }"#;
+    let hits = scan_hot_path_json(api, &handlers, client);
+    for expected in [
+        "`/v1/ctrl/watch-delta` router arm uses JSON codec `ok_json`",
+        "`/v1/ctrl/heartbeat` router arm uses JSON codec `ok_json`",
+        "`/v1/ctrl/liveness-delta` must decode via `dispatch_binary_with_roles(`",
+        "`handle_agent_heartbeat_batch` (`/v1/ctrl/heartbeat`) must reply via",
+        "`handle_agent_heartbeat_batch` (`/v1/ctrl/heartbeat`) uses JSON codec `ok_json`",
+        "`handle_liveness_delta` (`/v1/ctrl/liveness-delta`) must reply via",
+        "`handle_liveness_delta` (`/v1/ctrl/liveness-delta`) uses JSON codec `ok_json`",
+        "`handle_watch_delta` (`/v1/ctrl/watch-delta`) uses JSON codec `ok_json`",
+        "`/v1/ctrl/heartbeat` must be issued via `query_binary`",
+    ] {
+        assert!(
+            hits.iter().any(|h| h.contains(expected)),
+            "hot-path JSON regression `{expected}` must be caught: {hits:?}"
+        );
+    }
+    assert!(
+        !hits
+            .iter()
+            .any(|h| h.contains("`handle_watch_delta` (`/v1/ctrl/watch-delta`) must reply")),
+        "binary watch-delta reply must be accepted: {hits:?}"
+    );
+
+    let fixed = r#"
+        async fn spawn_sync_loop() {
+            let mut t = tokio::time::interval(interval);
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        }
+        async fn plain_sleep() { loop { tokio::time::sleep(interval).await; } }
+    "#;
+    let rel = "apps/console/src/auth_ops/mod.rs";
+    assert!(check_jittered_loop(rel, "spawn_sync_loop", fixed).is_some());
+    assert!(check_jittered_loop(rel, "plain_sleep", fixed).is_some());
+    assert!(check_jittered_loop(rel, "missing", fixed).is_some());
+    assert_eq!(scan_unjittered_intervals(rel, fixed).len(), 1);
+    assert!(scan_unjittered_intervals("crates/s3/src/server/http.rs", fixed).is_empty());
+    let jittered = "async fn tick() { loop { sleep(schedule.next_interval()).await; } }";
+    assert!(check_jittered_loop(rel, "tick", jittered).is_none());
 }

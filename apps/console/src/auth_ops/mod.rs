@@ -117,16 +117,17 @@ impl ConsoleAuthService {
     pub fn spawn_sync_loop(self: &Arc<Self>, interval: Duration) -> ExternalAuthSyncHandle {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let svc = Arc::clone(self);
+        let mut schedule = model::JitterSchedule::new_default(interval);
         let task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Skip immediate zero-delay tick; initial startup sync runs synchronously.
-            ticker.tick().await;
+            // Initial startup sync runs synchronously; desynchronize the first periodic
+            // refresh with a randomized phase, then keep the `±20%` jittered cadence.
+            let mut wait = schedule.initial_phase();
             loop {
                 tokio::select! {
                     biased;
                     _ = transport::wait_for_shutdown_signal(&mut stop_rx) => break,
-                    _ = ticker.tick() => {
+                    () = tokio::time::sleep(wait) => {
+                        wait = schedule.next_interval();
                         if let Err(err) = svc.sync_from_backend().await {
                             model::log::warn(
                                 "gamja-console",

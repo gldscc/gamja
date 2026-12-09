@@ -350,9 +350,11 @@ async fn converge_cluster_loop(
         backoff = (backoff * 2).min(max_backoff);
     };
 
-    // Phase 3: Periodic unified quarantine + revocation-epoch + authz-epoch sync
-    let mut ticker = tokio::time::interval(DEFAULT_SECURITY_SYNC_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Phase 3: Periodic unified quarantine + revocation-epoch + authz-epoch sync.
+    // First sync is immediate; later ticks use deadline-bounded jitter (never exceeding the
+    // nominal interval) so security-state freshness is preserved while peers desynchronize.
+    let mut schedule = model::JitterSchedule::new_default(DEFAULT_SECURITY_SYNC_INTERVAL);
+    let mut wait = Duration::ZERO;
     loop {
         tokio::select! {
             _ = stop.changed() => {
@@ -360,7 +362,8 @@ async fn converge_cluster_loop(
                     return;
                 }
             }
-            _ = ticker.tick() => {
+            () = tokio::time::sleep(wait) => {
+                wait = schedule.next_bounded_interval();
                 let p = pool.clone();
                 let a = Arc::clone(&authority);
                 let t = Arc::clone(&tracker);

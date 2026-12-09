@@ -56,7 +56,12 @@ impl FailoverReconciler {
         let node_id = consensus.config().node_id.clone();
         let worker =
             SupervisedWorker::spawn(format!("gamja-ctrl-failover-{node_id}"), move |signal| {
-                while signal.wait_interval(interval) {
+                // Deadline-bounded jitter keeps detection latency `<= interval` while
+                // desynchronizing controller replicas.
+                let mut schedule = model::JitterSchedule::new_default(interval);
+                let mut wait = schedule.initial_phase();
+                while signal.wait_interval(wait) {
+                    wait = schedule.next_bounded_interval();
                     if let Err(err) = reconcile_once(&consensus) {
                         model::log::warn(
                             "gamja-controller",

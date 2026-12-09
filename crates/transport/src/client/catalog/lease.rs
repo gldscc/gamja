@@ -356,21 +356,29 @@ fn retire_and_release_slot(slot: &Arc<SharedLeaseSlot>) {
     }
 }
 
+/// Nominal maintainer tick: `min(grace/2, ttl/4)` clamped to `[5ms, 250ms]`.
+fn maintainer_tick(timings: &CatalogTimings) -> Duration {
+    let half_grace = timings.grace_period / 2;
+    let quarter_ttl = Duration::from_millis(u64::from(timings.lease_ttl_ms) / 4);
+    half_grace
+        .min(quarter_ttl)
+        .clamp(Duration::from_millis(5), Duration::from_millis(250))
+}
+
 async fn run_maintainer(
     weak_mgr: Weak<SharedLeaseManager>,
     notify: Arc<tokio::sync::Notify>,
     timings: CatalogTimings,
 ) {
-    let half_grace = timings.grace_period / 2;
-    let half_ttl = Duration::from_millis(u64::from(timings.lease_ttl_ms) / 4);
-    let tick = half_grace
-        .min(half_ttl)
-        .clamp(Duration::from_millis(5), Duration::from_millis(250));
+    let tick = maintainer_tick(&timings);
     let grace_ms = timings.grace_period.as_millis().min(u64::MAX as u128) as u64;
+    // Deadline-bounded jitter never exceeds `tick` (`<= ttl/4`), preserving the renewal
+    // safety margin while desynchronizing maintainers across nodes.
+    let mut schedule = model::JitterSchedule::new_default(tick);
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(tick) => {}
+            _ = tokio::time::sleep(schedule.next_bounded_interval()) => {}
             _ = notify.notified() => {}
         }
         let Some(mgr) = weak_mgr.upgrade() else {
@@ -528,5 +536,47 @@ mod tests {
         let after_release: usize = mgr.shards.iter().map(|shard| shard.read().len()).sum();
         assert_eq!(after_release, 0);
         Ok(())
+    }
+
+    #[test]
+    fn maintainer_jitter_never_exceeds_renewal_safety_margin() {
+        let defaults = CatalogTimings::default();
+        let cases = [
+            (0u32, Duration::ZERO),
+            (1, Duration::from_millis(1)),
+            (40, Duration::from_millis(30)),
+            (defaults.lease_ttl_ms, defaults.grace_period),
+            (u32::MAX, Duration::MAX),
+        ];
+        for (seed, (lease_ttl_ms, grace_period)) in cases.into_iter().enumerate() {
+            let timings = CatalogTimings {
+                lease_ttl_ms,
+                grace_period,
+                ..CatalogTimings::default()
+            };
+            let tick = maintainer_tick(&timings);
+            assert!((Duration::from_millis(5)..=Duration::from_millis(250)).contains(&tick));
+            let floor = tick * 8 / 10;
+            let mut a =
+                model::JitterSchedule::from_seed(tick, model::DEFAULT_JITTER_BPS, seed as u64);
+            let mut b =
+                model::JitterSchedule::from_seed(tick, model::DEFAULT_JITTER_BPS, seed as u64);
+            for _ in 0..2_000 {
+                let wait = a.next_bounded_interval();
+                assert_eq!(
+                    wait,
+                    b.next_bounded_interval(),
+                    "seeded schedule must be deterministic"
+                );
+                assert!(
+                    (floor..=tick).contains(&wait),
+                    "wait {wait:?} outside [{floor:?}, {tick:?}]"
+                );
+                if lease_ttl_ms >= 20 {
+                    let half_ttl = Duration::from_millis(u64::from(lease_ttl_ms) / 2);
+                    assert!(wait <= half_ttl, "wait {wait:?} breaks ttl/2 margin");
+                }
+            }
+        }
     }
 }

@@ -389,9 +389,9 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
 ) {
     drain_outbox_catchup(driver, signal).await;
 
-    let mut tick = tokio::time::interval(catchup_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let _ = tick.tick().await;
+    let mut schedule = model::JitterSchedule::new_default(catchup_interval);
+    let catchup = tokio::time::sleep(schedule.next_interval());
+    tokio::pin!(catchup);
 
     while !signal.is_stopped() {
         tokio::select! {
@@ -413,8 +413,11 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
-            _ = tick.tick() => {
+            () = &mut catchup => {
                 drain_outbox_catchup(driver, signal).await;
+                catchup
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + schedule.next_interval());
             }
         }
     }

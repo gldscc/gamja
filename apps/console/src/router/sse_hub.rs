@@ -17,7 +17,7 @@ use contracts::events::OutboxEventRecord;
 use http::{HeaderValue, Response};
 use http_body_util::Full;
 use hyper::body::Frame;
-use model::{BoundedRing, Error, Result};
+use model::{BoundedRing, Error, JitterSchedule, Result};
 use parking_lot::Mutex;
 use std::{
     convert::Infallible,
@@ -184,6 +184,7 @@ impl OutboxSseHub {
     async fn run_poller_loop(self: Arc<Self>) {
         let mut guard = PollerGuard::new(Arc::clone(&self));
         let mut stopping = self.stopping.clone();
+        let mut schedule = JitterSchedule::new_default(self.poll_interval);
 
         loop {
             if *stopping.borrow() {
@@ -217,7 +218,8 @@ impl OutboxSseHub {
                 continue;
             }
 
-            self.wait_next_poll_tick(&mut stopping).await;
+            self.wait_next_poll_tick(schedule.next_interval(), &mut stopping)
+                .await;
         }
     }
 
@@ -247,8 +249,8 @@ impl OutboxSseHub {
         }
     }
 
-    async fn wait_next_poll_tick(&self, stopping: &mut watch::Receiver<bool>) {
-        let sleep = tokio::time::sleep(self.poll_interval);
+    async fn wait_next_poll_tick(&self, wait: Duration, stopping: &mut watch::Receiver<bool>) {
+        let sleep = tokio::time::sleep(wait);
         tokio::pin!(sleep);
         loop {
             tokio::select! {

@@ -385,3 +385,36 @@ async fn fresh_start_with_absent_cursor_preserves_tail_init_skip() {
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(3));
     assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn poll_jitter_respects_minimum_interval_and_bounds() {
+    for (seed, configured) in [
+        Duration::ZERO,
+        Duration::from_millis(1),
+        Duration::from_secs(2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = poll_base_interval(configured);
+        assert_eq!(base, configured.max(MIN_POLL_INTERVAL));
+        let (lo, hi) = (base * 8 / 10, base * 12 / 10);
+        let mut a = model::JitterSchedule::from_seed(base, model::DEFAULT_JITTER_BPS, seed as u64);
+        let mut b = model::JitterSchedule::from_seed(base, model::DEFAULT_JITTER_BPS, seed as u64);
+        let samples: Vec<Duration> = (0..2_000).map(|_| a.next_interval()).collect();
+        assert!(samples.iter().all(|wait| (lo..=hi).contains(wait)));
+        assert!(
+            samples
+                .iter()
+                .all(|wait| *wait >= Duration::from_millis(16))
+        );
+        assert_eq!(
+            samples,
+            (0..2_000).map(|_| b.next_interval()).collect::<Vec<_>>()
+        );
+        assert!(
+            samples.iter().any(|w| *w != samples[0]),
+            "jitter must spread samples"
+        );
+    }
+}
