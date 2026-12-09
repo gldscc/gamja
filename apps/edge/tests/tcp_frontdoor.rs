@@ -630,25 +630,13 @@ fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pki = TestPki::generate();
     let cfg_path = dir.path().join("control-tcp.toml");
-    let ca_path = dir.path().join("ca.crt");
-    let cert_path = dir.path().join("edge.crt");
-    let key_path = dir.path().join("edge.key");
-    model::fs::atomic_write(&ca_path, &pki.ca_pem, None).expect("ca");
-    model::fs::atomic_write(&cert_path, &pki.edge_cert_pem, None).expect("cert");
-    model::fs::atomic_write(&key_path, &pki.edge_key_pem, None).expect("key");
 
-    let toml_body = format!(
-        "role = \"control\"\n\
-         upstream_ca_path = {:?}\n\
-         upstream_cert_path = {:?}\n\
-         upstream_key_path = {:?}\n\
+    let toml_body = "role = \"control\"\n\
          [tcp.pgwire]\n\
          bind = \"127.0.0.1:5432\"\n\
          [tcp.pgwire.default_upstream]\n\
          addr = \"gamja-gw-rdb:5432\"\n\
-         sni = \"gamja-gw-rdb\"\n",
-        ca_path, cert_path, key_path
-    );
+         sni = \"gamja-gw-rdb\"\n";
     model::fs::atomic_write(&cfg_path, toml_body.as_bytes(), None).expect("write toml");
 
     // 1. CLI `check-config --role control` fails closed
@@ -663,9 +651,6 @@ fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
 
     // 2. Runtime `build_proxy_server` and `TcpFrontdoorService::bind` fail closed on Control
     let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
-    cfg.upstream_ca_path = Some(ca_path);
-    cfg.upstream_cert_path = Some(cert_path);
-    cfg.upstream_key_path = Some(key_path);
     cfg.tcp.pgwire = Some(TcpListenerConfig::new(
         common::free_loopback_addr(),
         UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"),
@@ -693,14 +678,8 @@ fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
 async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pki = TestPki::generate();
-    let ca_path = dir.path().join("ca.crt");
-    let cert_path = dir.path().join("edge.crt");
-    let key_path = dir.path().join("edge.key");
     let ext_cert = dir.path().join("ext.crt");
     let ext_key = dir.path().join("ext.key");
-    model::fs::atomic_write(&ca_path, &pki.ca_pem, None).expect("ca");
-    model::fs::atomic_write(&cert_path, &pki.edge_cert_pem, None).expect("cert");
-    model::fs::atomic_write(&key_path, &pki.edge_key_pem, None).expect("key");
     model::fs::atomic_write(&ext_cert, &pki.ext_cert_pem, None).expect("ext cert");
     model::fs::atomic_write(&ext_key, &pki.ext_key_pem, None).expect("ext key");
 
@@ -728,9 +707,6 @@ async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
         auto_cert_dir: dir.path().join("auto"),
     };
     cfg.upstream_tls = true;
-    cfg.upstream_ca_path = Some(ca_path);
-    cfg.upstream_cert_path = Some(cert_path);
-    cfg.upstream_key_path = Some(key_path);
     cfg.drain_timeout_seconds = 3;
     cfg.tcp.pgwire = Some(TcpListenerConfig::new(
         pg_addr,
@@ -739,7 +715,9 @@ async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_bg = Arc::clone(&shutdown);
-    let server_thread = std::thread::spawn(move || serve_with_shutdown(cfg, Some(shutdown_bg)));
+    let cert_store = pki.cert_store();
+    let server_thread =
+        std::thread::spawn(move || serve_with_shutdown(cfg, Some(cert_store), Some(shutdown_bg)));
 
     // `/readyz` flips to 200 only once HTTP + TCP front-door listeners are serving.
     common::wait_for_readyz(probe_addr, StatusCode::OK).await;

@@ -1,19 +1,25 @@
 use super::*;
 
 fn valid_tls_config(role: EdgeRole) -> EdgeConfig {
-    let mut cfg = EdgeConfig::for_role(role);
-    cfg.upstream_ca_path = Some(PathBuf::from("/etc/gamja/ca.crt"));
-    cfg.upstream_cert_path = Some(PathBuf::from("/etc/gamja/edge.crt"));
-    cfg.upstream_key_path = Some(PathBuf::from("/etc/gamja/edge.key"));
-    cfg
+    EdgeConfig::for_role(role)
 }
 
 #[test]
-fn default_config_requires_upstream_pems_when_tls_enabled() {
-    assert!(EdgeConfig::for_role(EdgeRole::Control).validate().is_err());
-    assert!(EdgeConfig::for_role(EdgeRole::Data).validate().is_err());
+fn default_config_is_valid_and_targets_gateway_listener_ports() {
     assert!(valid_tls_config(EdgeRole::Control).validate().is_ok());
     assert!(valid_tls_config(EdgeRole::Data).validate().is_ok());
+    let upstreams = UpstreamEndpoints::default();
+    assert_eq!(upstreams.gw_sqs.addr, "gamja-gw-sqs:8085");
+    assert_eq!(upstreams.gw_function.addr, "gamja-gw-function:8087");
+    assert_eq!(upstreams.gw_table.addr, "gamja-gw-table:8000");
+    assert_eq!(upstreams.gw_rdb.addr, "gamja-gw-rdb:8086");
+    assert_eq!(upstreams.id_vault.addr, "gamja-id:8084");
+}
+
+#[test]
+fn removed_upstream_pem_fields_are_rejected() {
+    let raw = "role = \"data\"\nupstream_cert_path = \"/etc/gamja/edge.crt\"\n";
+    assert!(toml::from_str::<EdgeConfig>(raw).is_err());
 }
 
 #[test]
@@ -179,9 +185,6 @@ fn validate_max_tcp_connections_semaphore_upper_bound() {
 fn bind_env_override_preserves_strict_sni_routing() {
     let toml_cfg = r#"
 role = "data"
-upstream_ca_path = "/etc/gamja/ca.crt"
-upstream_cert_path = "/etc/gamja/edge.crt"
-upstream_key_path = "/etc/gamja/edge.key"
 
 [tcp.pgwire]
 bind = "127.0.0.1:5432"

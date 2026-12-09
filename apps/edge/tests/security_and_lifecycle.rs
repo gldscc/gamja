@@ -126,7 +126,7 @@ async fn daemon_lifecycle_bind_failure_readiness_and_graceful_drain() {
     bad_cfg.upstream_tls = false;
     bad_cfg.upstreams = loopback_upstreams(dummy_upstream);
     assert!(
-        serve_with_shutdown(bad_cfg, None).is_err(),
+        serve_with_shutdown(bad_cfg, None, None).is_err(),
         "serve must fail startup when listener address is already bound"
     );
     drop(occupied);
@@ -143,7 +143,7 @@ async fn daemon_lifecycle_bind_failure_readiness_and_graceful_drain() {
     cfg.drain_timeout_seconds = 1;
     cfg.upstreams = loopback_upstreams(dummy_upstream);
 
-    let daemon = RunningDaemon::start(cfg).await;
+    let daemon = RunningDaemon::start(cfg, None).await;
 
     // Verify /livez=200, /readyz=200, and /metrics shows gamja_edge_ready 1.
     let livez = send_h1_request(
@@ -272,7 +272,7 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
         "readiness must remain false when an unrelated listener occupies cfg.bind"
     );
     assert!(
-        serve_with_shutdown(conflict_cfg, None).is_err(),
+        serve_with_shutdown(conflict_cfg, None, None).is_err(),
         "serve_with_shutdown must surface bind conflict cleanly"
     );
 
@@ -319,7 +319,7 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
     cfg.drain_timeout_seconds = 1;
     cfg.upstreams = loopback_upstreams(upstream_addr);
 
-    let daemon = RunningDaemon::start(cfg).await;
+    let daemon = RunningDaemon::start(cfg, None).await;
 
     // This daemon holds the actual serving socket.
     let second_bind = StdTcpListener::bind(edge_addr);

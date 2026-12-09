@@ -20,10 +20,8 @@ use async_trait::async_trait;
 use model::{Error, Result};
 use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
-use pingora_core::prelude::background_service;
 use pingora_core::server::configuration::ServerConf;
-use pingora_core::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch, ShutdownWatch};
-use pingora_core::services::background::BackgroundService;
+use pingora_core::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
 use pingora_proxy::HttpProxy;
 use tokio::sync::{Notify, Semaphore};
 
@@ -35,7 +33,7 @@ use crate::router::EdgeRole;
 use crate::tcp_config::TcpProtocol;
 use crate::tcp_frontdoor::{PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared};
 use crate::tls::{
-    UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
+    UpstreamCertReloader, UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
     build_downstream_rustls_server_config, ensure_downstream_tls_files,
     install_rustls_ring_provider,
 };
@@ -212,45 +210,6 @@ fn run_probe(url: &str) -> Result<()> {
             )))
         }
     })
-}
-
-struct CertReloadService {
-    store: Arc<UpstreamCertStore>,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-    interval: Duration,
-    metrics: Arc<EdgeMetrics>,
-}
-
-#[async_trait]
-impl BackgroundService for CertReloadService {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                () = tokio::time::sleep(self.interval) => {
-                    match self.store.reload_if_changed(&self.cert_path, &self.key_path) {
-                        Ok(Some(gen_id)) => {
-                            self.metrics.set_cert_generation(gen_id);
-                            model::log::info(
-                                "gamja-edge",
-                                "rotated upstream mTLS certificate",
-                                &[model::log::Field::u64("cert_generation", gen_id)],
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            model::log::warn(
-                                "gamja-edge",
-                                "upstream mTLS cert reload failed; keeping last valid pair",
-                                &[model::log::Field::display("error", &err)],
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Custom signal watch that maps BOTH `SIGTERM` and `SIGINT` (plus an optional test trigger)
@@ -438,56 +397,52 @@ pub fn build_proxy_server(
         }
     }
 
-    if let (Some(store), Some(cert_path), Some(key_path)) = (
-        cert_store,
-        cfg.upstream_cert_path.clone(),
-        cfg.upstream_key_path.clone(),
-    ) {
-        server.add_service(background_service(
-            "upstream-cert-reload",
-            CertReloadService {
-                store,
-                cert_path,
-                key_path,
-                interval: Duration::from_millis(cfg.upstream_cert_reload_ms),
-                metrics,
-            },
-        ));
-    }
-
     Ok(server)
 }
 
 /// Start the `gamja-edge` Pingora server (and optional `:9090` probe server) and block until
 /// graceful shutdown on SIGTERM/SIGINT.
+///
+/// With `upstream_tls=true` the `PeerRole::Edge` upstream identity is enrolled with
+/// `gamja-controller` via `transport` bootstrap (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN` in
+/// Compose, the `<fullname>-edge` ServiceAccount JWT in Kubernetes); renewals rotate the live
+/// [`UpstreamCertStore`] in memory for as long as the returned bootstrap handle lives.
 pub fn serve(cfg: EdgeConfig) -> Result<()> {
-    serve_with_shutdown(cfg, None)
-}
-
-/// Same as [`serve`], with an optional programmatic shutdown trigger for lifecycle testing.
-pub fn serve_with_shutdown(cfg: EdgeConfig, shutdown_trigger: Option<Arc<Notify>>) -> Result<()> {
     cfg.validate()?;
     install_rustls_ring_provider();
-
-    let cert_store = if cfg.upstream_tls {
-        match (
-            &cfg.upstream_cert_path,
-            &cfg.upstream_key_path,
-            &cfg.upstream_ca_path,
-        ) {
-            (Some(c), Some(k), Some(ca)) => {
-                Some(Arc::new(UpstreamCertStore::from_pem_files(c, k, ca)?))
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "upstream_tls=true requires upstream_cert_path, upstream_key_path, and upstream_ca_path"
-                        .into(),
-                ));
-            }
-        }
+    let enrolled = if cfg.upstream_tls {
+        Some(enroll_upstream_identity()?)
     } else {
         None
     };
+    let cert_store = enrolled.as_ref().map(|(_, store)| Arc::clone(store));
+    let result = serve_with_shutdown(cfg, cert_store, None);
+    drop(enrolled);
+    result
+}
+
+fn enroll_upstream_identity() -> Result<(transport::BootstrapHandle, Arc<UpstreamCertStore>)> {
+    let boot_cfg = transport::BootstrapConfig::from_env()?;
+    let reloader = UpstreamCertReloader::new();
+    let handle = transport::bootstrap(boot_cfg, Some(reloader.callback()))?;
+    let store = reloader.install(&handle)?;
+    Ok((handle, store))
+}
+
+/// Same as [`serve`] with an already-installed upstream identity and an optional programmatic
+/// shutdown trigger for lifecycle testing.
+pub fn serve_with_shutdown(
+    cfg: EdgeConfig,
+    cert_store: Option<Arc<UpstreamCertStore>>,
+    shutdown_trigger: Option<Arc<Notify>>,
+) -> Result<()> {
+    cfg.validate()?;
+    install_rustls_ring_provider();
+    if cfg.upstream_tls && cert_store.is_none() {
+        return Err(Error::InvalidArgument(
+            "upstream_tls=true requires an enrolled upstream mTLS identity".into(),
+        ));
+    }
 
     let cert_gen = cert_store.as_ref().map_or(0, |s| s.generation());
     // Start not-ready; `BoundProxyService` publishes ready only once its own bound

@@ -184,12 +184,13 @@ pub struct RunningDaemon {
 }
 
 impl RunningDaemon {
-    pub async fn start(cfg: EdgeConfig) -> Self {
+    pub async fn start(cfg: EdgeConfig, cert_store: Option<Arc<UpstreamCertStore>>) -> Self {
         let addr = cfg.bind;
         let probe_addr = cfg.metrics_bind;
         let shutdown = Arc::new(Notify::new());
         let shutdown_clone = Arc::clone(&shutdown);
-        let thread = std::thread::spawn(move || serve_with_shutdown(cfg, Some(shutdown_clone)));
+        let thread =
+            std::thread::spawn(move || serve_with_shutdown(cfg, cert_store, Some(shutdown_clone)));
         if let Some(probe) = probe_addr {
             wait_for_readyz(probe, StatusCode::OK).await;
         } else {

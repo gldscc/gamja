@@ -1658,6 +1658,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "transport",
 ]
 
 [[package]]

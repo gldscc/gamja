@@ -3,6 +3,7 @@
 //! - One-time `rustls` `ring` crypto provider installation before `Server::new()`.
 //! - `ArcSwap<UpstreamCertEntry>` holding `(Arc<CertKey>, u64 generation)` for lock-free
 //!   mTLS cert rotation with Pingora `peer.group_key = generation` connection-pool isolation.
+//! - [`UpstreamCertReloader`] wiring controller-enrolled leaf renewals into the store.
 //! - Auto-generated self-signed downstream leaf cert persisted under `/run/gamja/edge-tls`
 //!   using workspace `pki` crates and crash-safe `model::fs::atomic_write`.
 
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use model::{Error, Result};
 use parking_lot::Mutex;
 use pingora_core::protocols::tls::CaType;
@@ -24,6 +25,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use transport::{BootstrapHandle, TlsReloadCallback};
 
 const MAX_PEM_BYTES: usize = 256 * 1024;
 
@@ -54,11 +56,11 @@ pub struct UpstreamCertStore {
     generation: AtomicU64,
     cluster_ca: Arc<CaType>,
     root_store: Arc<RootCertStore>,
-    last_pems: Mutex<(Vec<u8>, Vec<u8>)>,
+    rotate_lock: Mutex<()>,
 }
 
 impl UpstreamCertStore {
-    /// Load initial upstream mTLS cert chain, private key, and cluster Root CA from PEM bytes.
+    /// Load the initial upstream mTLS cert chain, private key, and cluster Root CA from PEM bytes.
     pub fn from_pem_slices(cert_pem: &[u8], key_pem: &[u8], ca_pem: &[u8]) -> Result<Self> {
         let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
         let cluster_ca = parse_ca_pem(ca_pem)?;
@@ -74,16 +76,8 @@ impl UpstreamCertStore {
             generation: AtomicU64::new(1),
             cluster_ca,
             root_store,
-            last_pems: Mutex::new((cert_pem.to_vec(), key_pem.to_vec())),
+            rotate_lock: Mutex::new(()),
         })
-    }
-
-    /// Load initial upstream mTLS cert chain, private key, and cluster Root CA from files.
-    pub fn from_pem_files(cert_path: &Path, key_path: &Path, ca_path: &Path) -> Result<Self> {
-        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
-        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-        let ca_pem = model::fs::read_bounded(ca_path, MAX_PEM_BYTES)?;
-        Self::from_pem_slices(&cert_pem, &key_pem, &ca_pem)
     }
 
     /// Lock-free snapshot of the current `(Arc<CertKey>, generation)` pair.
@@ -102,44 +96,74 @@ impl UpstreamCertStore {
     }
 
     /// Atomically swap in a rotated client certificate/key and bump `generation`.
+    ///
+    /// On parse, expiry, or key-mismatch error the last valid pair stays active.
     pub fn rotate_from_pem(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<u64> {
+        validate_leaf_not_expired(cert_pem, model::time::now_secs())?;
         let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
         let rustls_client_config =
             build_upstream_rustls_client_config(Arc::clone(&self.root_store), cert_pem, key_pem)?;
-        let mut last = self.last_pems.lock();
+        let _order = self.rotate_lock.lock();
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.active.store(Arc::new(UpstreamCertEntry {
             cert_key: Arc::new(cert_key),
             rustls_client_config,
             generation: next_gen,
         }));
-        *last = (cert_pem.to_vec(), key_pem.to_vec());
         Ok(next_gen)
     }
+}
 
-    /// Reload rotated client certificate/key from disk and bump `generation`.
-    pub fn rotate_from_files(&self, cert_path: &Path, key_path: &Path) -> Result<u64> {
-        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
-        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-        self.rotate_from_pem(&cert_pem, &key_pem)
+/// Rotation target feeding controller-enrolled `PeerRole::Edge` leaf renewals from `transport`
+/// bootstrap into the live [`UpstreamCertStore`] (no static cert files, no polling).
+///
+/// The cluster Root CA is pinned at install time; a CA rotation fails closed (upstream
+/// verification errors) until the edge restarts and re-enrolls.
+#[derive(Clone, Default)]
+pub struct UpstreamCertReloader {
+    target: Arc<ArcSwapOption<UpstreamCertStore>>,
+}
+
+impl UpstreamCertReloader {
+    /// Create an empty reloader; renewals before [`Self::install`] are picked up by `install`.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Reload client certificate/key from disk only when the PEM bytes have changed.
-    ///
-    /// On read, parse, expiry, or key-mismatch error, keeps the last valid pair active
-    /// and returns the error for logging.
-    pub fn reload_if_changed(&self, cert_path: &Path, key_path: &Path) -> Result<Option<u64>> {
-        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
-        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-        {
-            let last = self.last_pems.lock();
-            if last.0 == cert_pem && last.1 == key_pem {
-                return Ok(None);
+    /// Bootstrap rotation callback swapping the renewed leaf into the installed store.
+    pub fn callback(&self) -> TlsReloadCallback {
+        let target = Arc::clone(&self.target);
+        Arc::new(move |cert_pem, key_pem, _ca_pem| {
+            if let Some(store) = target.load_full() {
+                store.rotate_from_pem(cert_pem, key_pem)?;
             }
-        }
-        validate_leaf_not_expired(&cert_pem, model::time::now_secs())?;
-        let next_gen = self.rotate_from_pem(&cert_pem, &key_pem)?;
-        Ok(Some(next_gen))
+            Ok(())
+        })
+    }
+
+    /// Build the live store from the enrolled bootstrap PKI material. Fails closed when the
+    /// active bootstrap mode carries no cluster PKI (direct-agent mode).
+    pub fn install(&self, handle: &BootstrapHandle) -> Result<Arc<UpstreamCertStore>> {
+        let mat = handle.pki().ok_or_else(|| {
+            Error::InvalidArgument(
+                "gamja-edge upstream mTLS requires controller enrollment (GAMJA_CONTROLLER)".into(),
+            )
+        })?;
+        self.install_material(&mat.cert_pem, &mat.key_pem, &mat.ca_pem)
+    }
+
+    /// Build and publish the live store from one enrolled leaf generation.
+    pub fn install_material(
+        &self,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        ca_pem: &[u8],
+    ) -> Result<Arc<UpstreamCertStore>> {
+        let store = Arc::new(UpstreamCertStore::from_pem_slices(
+            cert_pem, key_pem, ca_pem,
+        )?);
+        self.target.store(Some(Arc::clone(&store)));
+        Ok(store)
     }
 }
 
@@ -479,38 +503,26 @@ mod tests {
     }
 
     #[test]
-    fn upstream_cert_store_reload_if_changed_keeps_last_valid_on_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ca_path = dir.path().join("ca.crt");
-        let cert_path = dir.path().join("edge.crt");
-        let key_path = dir.path().join("edge.key");
-
+    fn upstream_cert_reloader_callback_rotates_and_keeps_last_valid_on_failure() {
         let (ca, cert1, key1) = make_edge_cert_material(30, "edge-0");
-        model::fs::atomic_write(&ca_path, ca.cert_pem().as_bytes(), Some(0o644)).expect("ca");
-        model::fs::atomic_write(&cert_path, cert1.as_bytes(), Some(0o644)).expect("c1");
-        model::fs::atomic_write(&key_path, key1.as_bytes(), Some(0o600)).expect("k1");
-
-        let store = UpstreamCertStore::from_pem_files(&cert_path, &key_path, &ca_path).expect("s");
-        assert_eq!(
-            store
-                .reload_if_changed(&cert_path, &key_path)
-                .expect("noop"),
-            None
-        );
+        let ca_pem = ca.cert_pem();
+        let reloader = UpstreamCertReloader::new();
+        let callback = reloader.callback();
+        // Renewal before install is a no-op (install reads the current enrolled material).
+        callback(cert1.as_bytes(), key1.as_bytes(), ca_pem.as_bytes()).expect("pre-install");
+        let store = reloader
+            .install_material(cert1.as_bytes(), key1.as_bytes(), ca_pem.as_bytes())
+            .expect("install");
         assert_eq!(store.generation(), 1);
 
-        // Torn update: new cert with old key must fail and keep gen=1.
+        // Torn renewal: new cert with old key must fail and keep gen=1.
         let (cert2, key2) = issue_edge_cert(&ca, 31, "edge-0");
-        model::fs::atomic_write(&cert_path, cert2.as_bytes(), Some(0o644)).expect("c2");
-        assert!(store.reload_if_changed(&cert_path, &key_path).is_err());
+        assert!(callback(cert2.as_bytes(), key1.as_bytes(), ca_pem.as_bytes()).is_err());
         assert_eq!(store.generation(), 1);
 
-        // Completing the rotation succeeds and bumps gen=2.
-        model::fs::atomic_write(&key_path, key2.as_bytes(), Some(0o600)).expect("k2");
-        assert_eq!(
-            store.reload_if_changed(&cert_path, &key_path).expect("rot"),
-            Some(2)
-        );
+        // A complete renewal through the bootstrap callback bumps gen=2.
+        callback(cert2.as_bytes(), key2.as_bytes(), ca_pem.as_bytes()).expect("rotate");
         assert_eq!(store.generation(), 2);
+        assert_eq!(store.current().generation, 2);
     }
 }

@@ -27,7 +27,6 @@ pub const DEFAULT_H2_PING_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_MAX_H2_STREAMS: usize = 64;
 pub const DEFAULT_API_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_STREAMING_MAX_BODY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-pub const DEFAULT_UPSTREAM_CERT_RELOAD_MS: u64 = 5_000;
 const MAX_CONFIG_BYTES: usize = contracts::validation::MAX_CONFIG_BYTES;
 
 /// Downstream listener TLS mode.
@@ -103,8 +102,8 @@ impl Default for UpstreamEndpoints {
             gw_registry: UpstreamTarget::new("gamja-gw-registry:5000", "gamja-gw-registry"),
             gw_webdav: UpstreamTarget::new("gamja-gw-webdav:8081", "gamja-gw-webdav"),
             gw_table: UpstreamTarget::new("gamja-gw-table:8000", "gamja-gw-table"),
-            gw_sqs: UpstreamTarget::new("gamja-gw-sqs:9324", "gamja-gw-sqs"),
-            gw_function: UpstreamTarget::new("gamja-gw-function:9001", "gamja-gw-function"),
+            gw_sqs: UpstreamTarget::new("gamja-gw-sqs:8085", "gamja-gw-sqs"),
+            gw_function: UpstreamTarget::new("gamja-gw-function:8087", "gamja-gw-function"),
             gw_rdb: UpstreamTarget::new("gamja-gw-rdb:8086", "gamja-gw-rdb"),
             gw_kvstore: None,
             gw_rdb_mgmt: None,
@@ -282,11 +281,11 @@ pub struct EdgeConfig {
     pub bind: SocketAddr,
     pub metrics_bind: Option<SocketAddr>,
     pub downstream_tls: DownstreamTlsMode,
-    /// Use HTTP/2 + mTLS to upstream gateways (true in production; false strictly for local loopback tests).
+    /// Use HTTP/2 + mTLS to upstream gateways (true in production; false strictly for local
+    /// loopback tests). The `PeerRole::Edge` client identity is enrolled with
+    /// `gamja-controller` through `transport` bootstrap (`GAMJA_CONTROLLER` + join token or
+    /// Kubernetes ServiceAccount JWT) and hot-rotated in memory; there are no cert file paths.
     pub upstream_tls: bool,
-    pub upstream_ca_path: Option<PathBuf>,
-    pub upstream_cert_path: Option<PathBuf>,
-    pub upstream_key_path: Option<PathBuf>,
     pub router: RouterConfig,
     pub upstreams: UpstreamEndpoints,
     /// Optional IP CIDR allowlist enforced fail-closed (`403`) on `--role control`.
@@ -298,8 +297,6 @@ pub struct EdgeConfig {
     pub control_rate_limit_max_ips: usize,
     pub limits: RouteLimits,
     pub drain_timeout_seconds: u64,
-    /// Polling interval in milliseconds for reloading rotated upstream mTLS PEM files.
-    pub upstream_cert_reload_ms: u64,
     /// Multi-tenant TCP TLS front-door (`:5432` pgwire & `:6379` kvstore), strictly `--role data`.
     pub tcp: TcpFrontdoorConfig,
 }
@@ -322,9 +319,6 @@ impl EdgeConfig {
             )),
             downstream_tls: DownstreamTlsMode::default(),
             upstream_tls: true,
-            upstream_ca_path: None,
-            upstream_cert_path: None,
-            upstream_key_path: None,
             router: RouterConfig::unified_default(),
             upstreams: UpstreamEndpoints::default(),
             control_allowed_cidrs: Vec::new(),
@@ -334,7 +328,6 @@ impl EdgeConfig {
             control_rate_limit_max_ips: rl.max_tracked_ips,
             limits: RouteLimits::default(),
             drain_timeout_seconds: 30,
-            upstream_cert_reload_ms: DEFAULT_UPSTREAM_CERT_RELOAD_MS,
             tcp: TcpFrontdoorConfig::default(),
         }
     }
@@ -436,15 +429,6 @@ impl EdgeConfig {
         if let Some(raw) = get("GAMJA_EDGE_UPSTREAM_TLS").filter(|s| !s.trim().is_empty()) {
             self.upstream_tls = parse_bool_env(&raw)?;
         }
-        if let Some(v) = get("GAMJA_EDGE_UPSTREAM_CA").filter(|s| !s.trim().is_empty()) {
-            self.upstream_ca_path = Some(PathBuf::from(v));
-        }
-        if let Some(v) = get("GAMJA_EDGE_UPSTREAM_CERT").filter(|s| !s.trim().is_empty()) {
-            self.upstream_cert_path = Some(PathBuf::from(v));
-        }
-        if let Some(v) = get("GAMJA_EDGE_UPSTREAM_KEY").filter(|s| !s.trim().is_empty()) {
-            self.upstream_key_path = Some(PathBuf::from(v));
-        }
         if let Some(v) = get("GAMJA_EDGE_CONTROL_ALLOWED_CIDRS") {
             self.control_allowed_cidrs = parse_cidr_list("GAMJA_EDGE_CONTROL_ALLOWED_CIDRS", &v)?;
         }
@@ -454,14 +438,6 @@ impl EdgeConfig {
         if let Some(v) = get("GAMJA_EDGE_KVSTORE_UPSTREAM").filter(|s| !s.trim().is_empty()) {
             self.upstreams.gw_kvstore = Some(UpstreamTarget::new(v.trim(), "gamja-gw-kvstore"));
             self.router.kvstore_enabled = true;
-        }
-        if let Some(v) = get("GAMJA_EDGE_UPSTREAM_CERT_RELOAD_MS").filter(|s| !s.trim().is_empty())
-        {
-            self.upstream_cert_reload_ms = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(
-                    format!("invalid GAMJA_EDGE_UPSTREAM_CERT_RELOAD_MS: {e}").into(),
-                )
-            })?;
         }
         self.tcp.apply_env(&get)?;
         Ok(())
@@ -495,11 +471,6 @@ impl EdgeConfig {
         if self.limits.connect_timeout_secs == 0 || self.limits.total_connect_timeout_secs == 0 {
             return Err(Error::InvalidArgument(
                 "limits connect timeouts must be >= 1s".into(),
-            ));
-        }
-        if self.upstream_cert_reload_ms == 0 {
-            return Err(Error::InvalidArgument(
-                "upstream_cert_reload_ms must be >= 1".into(),
             ));
         }
         if self.router.kvstore_enabled && self.upstreams.gw_kvstore.is_none() {
@@ -548,21 +519,6 @@ impl EdgeConfig {
                     )
                     .into(),
                 ));
-            }
-        }
-        if self.upstream_tls {
-            match (
-                &self.upstream_ca_path,
-                &self.upstream_cert_path,
-                &self.upstream_key_path,
-            ) {
-                (Some(_), Some(_), Some(_)) => {}
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "upstream_tls=true requires upstream_ca_path, upstream_cert_path, and upstream_key_path"
-                            .into(),
-                    ));
-                }
             }
         }
         self.tcp.validate(
