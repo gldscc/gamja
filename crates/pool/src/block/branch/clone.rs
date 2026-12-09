@@ -50,9 +50,9 @@ pub fn clone_volume_cow_branch(
     let scope = Scope::new(shard, source_volume)?;
     let snap = store.snapshot()?;
     let state = load(snap.get(scope.key())?)?;
-    if matches!(state.status, Status::Retired | Status::MovingOut) {
+    if !matches!(state.status, Status::Detached | Status::Attached) {
         return Err(Error::Conflict(
-            "cannot clone retired or relocating block volume".into(),
+            "cannot clone staging, retired, or relocating block volume".into(),
         ));
     }
     drop(snap);

@@ -9,7 +9,10 @@ use crate::{
     branch::BranchStore,
 };
 use contracts::{
-    block::{SECTOR_BYTES, VolumeId},
+    block::{
+        Access, Attachment, BlockImport, BlockOwner, RelocationChange, RelocationImport,
+        SECTOR_BYTES, VolumeId,
+    },
     branch::{BranchId, BranchScope, CreateBranchReq},
     routing::{OwnerEpoch, ShardId},
 };
@@ -220,4 +223,102 @@ fn runtime_backed_branch_preflights_encoded_transfer_before_materialization() ->
     branch.discard(0, SECTOR_BYTES)?;
     assert_contents(&branch, [[0; SECTOR_BYTES], live].as_flattened())?;
     assert_contents(&child, all_live.as_flattened())
+}
+
+#[test]
+fn clone_rejects_staging_volume_during_incomplete_import() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("staging.img"), 128 << 20)?,
+        Limits::default(),
+    )?);
+    let owner = NativeBlockShard::new_for_test(Arc::clone(&store), SHARD);
+    let branches = BranchStore::new(Arc::clone(&store));
+    let import = RelocationImport {
+        volume: VOLUME,
+        epoch: OwnerEpoch(2),
+        source_pool: [9; 16],
+        bytes: CAPACITY as u64,
+        attachment: Attachment {
+            generation: 1,
+            writer: [7; 16],
+        },
+    };
+
+    let ticket = owner.begin_import(import, false)?;
+    assert!(matches!(
+        owner.clone_volume_cow_branch(VOLUME, BranchId::parse("staging-initial")?, None),
+        Err(Error::Conflict(_))
+    ));
+    assert!(branches.list_branches(None)?.is_empty());
+
+    let sector_zero = [0xA5; SECTOR_BYTES];
+    owner.import_batch(
+        import,
+        ticket.revision,
+        1,
+        &[RelocationChange {
+            index: 0,
+            data: Some(&sector_zero),
+        }],
+    )?;
+    assert!(matches!(
+        owner.clone_volume_cow_branch(VOLUME, BranchId::parse("staging-partial")?, None),
+        Err(Error::Conflict(_))
+    ));
+    assert!(branches.list_branches(None)?.is_empty());
+
+    let sector_one = [0x5A; SECTOR_BYTES];
+    owner.import_batch(
+        import,
+        ticket.revision,
+        2,
+        &[RelocationChange {
+            index: 1,
+            data: Some(&sector_one),
+        }],
+    )?;
+    owner.publish_import(import, ticket.revision, 2)?;
+
+    let branch = owner.clone_volume_cow_branch(VOLUME, BranchId::parse("post-publish")?, None)?;
+    assert_contents(&branch, [sector_zero, sector_one].as_flattened())
+}
+
+#[test]
+fn clone_allows_attached_and_detached_volumes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("attached-detached.img"), 128 << 20)?,
+        Limits::default(),
+    )?);
+    let owner = NativeBlockShard::new_for_test(Arc::clone(&store), SHARD);
+    let epoch = OwnerEpoch(1);
+    let attachment = Attachment {
+        generation: 1,
+        writer: [3; 16],
+    };
+    let access = Access {
+        volume: VOLUME,
+        shard: SHARD,
+        owner_epoch: epoch,
+        attachment,
+    };
+
+    owner.create_volume(VOLUME, epoch, CAPACITY as u64)?;
+    owner.attach(VOLUME, epoch, attachment)?;
+
+    let initial = [0x11; SECTOR_BYTES];
+    owner.write(access, 0, &initial)?;
+    let attached_branch =
+        owner.clone_volume_cow_branch(VOLUME, BranchId::parse("attached-snap")?, None)?;
+    assert_contents(&attached_branch, &initial)?;
+
+    let updated = [0x22; SECTOR_BYTES];
+    owner.write(access, 0, &updated)?;
+    assert_contents(&attached_branch, &initial)?;
+
+    owner.detach(VOLUME, epoch, attachment)?;
+    let detached_branch =
+        owner.clone_volume_cow_branch(VOLUME, BranchId::parse("detached-snap")?, None)?;
+    assert_contents(&detached_branch, &updated)
 }
