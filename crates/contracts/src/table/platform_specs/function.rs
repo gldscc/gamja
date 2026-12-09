@@ -78,6 +78,17 @@ pub fn function_event_source_mapping_claims_spec() -> EnsurePlatformTableSpec {
     )
 }
 
+pub fn function_policies_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Function,
+        "_gamja.function.policies",
+        ("function_key", AttributeType::String),
+        Some(("qualifier", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
 /// Complete ordered set of `_gamja.function.*` platform table specifications.
 pub fn function_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
     vec![
@@ -87,5 +98,6 @@ pub fn function_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
         function_event_invoke_configs_spec(),
         function_event_source_mappings_spec(),
         function_event_source_mapping_claims_spec(),
+        function_policies_spec(),
     ]
 }

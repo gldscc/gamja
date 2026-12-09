@@ -17,7 +17,8 @@ mod function;
 pub use function::{
     ESM_BY_POLL_STATE_INDEX, function_aliases_spec, function_event_invoke_configs_spec,
     function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
-    function_functions_spec, function_platform_table_specs, function_versions_spec,
+    function_functions_spec, function_platform_table_specs, function_policies_spec,
+    function_versions_spec,
 };
 
 fn spec(

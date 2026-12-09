@@ -193,6 +193,25 @@ impl EventInvokeConfigRecord {
     }
 }
 
+/// Per-qualifier resource-based IAM policy document, keyed by `(namespace/function_name, qualifier)`.
+/// Unqualified function policies use `qualifier = ""`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionPolicyRecord {
+    pub namespace: String,
+    pub function_name: String,
+    /// `""` for unqualified function policy, published version number, or alias name.
+    pub qualifier: String,
+    pub policy_json: String,
+    pub revision_id: String,
+    pub last_modified_ms: u64,
+}
+
+impl FunctionPolicyRecord {
+    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
+        check_revision(&self.revision_id, expected)
+    }
+}
+
 /// Durable envelope enqueued into `_gamja.function.async` for `InvocationType=Event`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsyncInvocationEnvelope {

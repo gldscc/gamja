@@ -1,4 +1,4 @@
-use auth::sigv4::SigV4ErrorKind;
+use auth::{authz::VerifiedServiceInvocation, sigv4::SigV4ErrorKind};
 use function::{
     FunctionError, FunctionResult,
     aws::router::{
@@ -14,14 +14,20 @@ pub(crate) async fn authorize(
     authorizer: &GatewaySigV4Authorizer,
     session: &VerifiedSigV4Session,
     route: RouteAuthorization,
+    resource_policy_json: Option<String>,
     transport: FrontDoorTransport,
 ) -> FunctionResult<()> {
+    let resource_policy_namespace = resource_policy_json
+        .as_ref()
+        .map(|_| session.namespace().to_owned());
     authorizer
         .authorize_session(
             session,
             SigV4AuthzInput {
                 action: route.action.into(),
                 resource_arn: route.resource_arn,
+                resource_policy_json,
+                resource_policy_namespace,
                 transport,
                 deny_message: "caller policy denies requested Lambda operation",
                 ..Default::default()
@@ -92,6 +98,37 @@ pub(crate) async fn authorize(
             .map_err(map_error)?;
     }
     Ok(())
+}
+
+pub(crate) async fn authorize_service(
+    authorizer: &GatewaySigV4Authorizer,
+    verified: &VerifiedServiceInvocation,
+    route: RouteAuthorization,
+    resource_policy_json: Option<String>,
+    transport: FrontDoorTransport,
+) -> FunctionResult<()> {
+    if resource_policy_json.is_none() {
+        return Err(FunctionError::AccessDenied(
+            "function resource policy denies service invocation".into(),
+        ));
+    }
+    authorizer
+        .authorize_principal(
+            verified.principal.clone(),
+            SigV4AuthzInput {
+                action: route.action.into(),
+                resource_arn: route.resource_arn,
+                source_arn: Some(verified.claims.source_arn.clone()),
+                source_account: Some(verified.claims.source_account.clone()),
+                resource_policy_json,
+                resource_policy_namespace: Some(verified.claims.source_account.clone()),
+                transport,
+                deny_message: "function resource policy denies service invocation",
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(map_error)
 }
 
 pub(crate) fn map_error(error: GatewaySigV4Error) -> FunctionError {

@@ -9,7 +9,7 @@ use contracts::table::{
     platform_specs::{
         function_aliases_spec, function_event_invoke_configs_spec,
         function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
-        function_functions_spec, function_versions_spec,
+        function_functions_spec, function_policies_spec, function_versions_spec,
     },
 };
 
@@ -37,6 +37,7 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) event_invoke_configs: RowTable,
     pub(super) event_source_mappings: RowTable,
     pub(super) event_source_mapping_claims: RowTable,
+    pub(super) policies: RowTable,
 }
 
 pub(super) struct FunctionKey {
@@ -77,6 +78,10 @@ impl FunctionKey {
             .event_invoke_configs
             .key(&self.child_partition, qualifier)
     }
+
+    pub fn policy(&self, store: &PlatformFunctionMetadataStore, qualifier: &str) -> TableKey {
+        store.policies.key(&self.child_partition, qualifier)
+    }
 }
 
 fn version_key(version: u64) -> String {
@@ -95,6 +100,7 @@ impl PlatformFunctionMetadataStore {
             event_invoke_configs: open(function_event_invoke_configs_spec())?,
             event_source_mappings: open(function_event_source_mappings_spec())?,
             event_source_mapping_claims: open(function_event_source_mapping_claims_spec())?,
+            policies: open(function_policies_spec())?,
             client,
         })
     }
@@ -449,22 +455,9 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         alias: &str,
     ) -> FunctionResult<()> {
         let key = FunctionKey::new(namespace, function_name);
-        let alias_key = key.alias(self, alias);
-        let cfg_key = key.event_invoke_config(self, alias);
-        self.blocking(move |store| {
-            store.retry(|| {
-                let parent = store.require_function(&key)?;
-                let committed = store.transact(
-                    vec![
-                        store.aliases.delete(alias_key.clone(), None),
-                        store.event_invoke_configs.delete(cfg_key.clone(), None),
-                    ],
-                    store.replace_parent(&key, &parent, &parent.record)?,
-                )?;
-                Ok(committed.then_some(()))
-            })
-        })
-        .await
+        let alias = alias.to_owned();
+        self.blocking(move |store| store.delete_alias_sync(&key, &alias))
+            .await
     }
 
     async fn tag_resource(

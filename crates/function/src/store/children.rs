@@ -10,7 +10,8 @@ use crate::{
     FunctionError, FunctionResult,
     ports::CleanupIntent,
     record::{
-        AliasRecord, EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionRef,
+        AliasRecord, EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord,
+        FunctionVersionRecord, VersionRef,
     },
 };
 
@@ -83,17 +84,38 @@ impl PlatformFunctionMetadataStore {
         }
         // A concurrent alias write changes the parent etag and invalidates the scan.
         let intent = key.cleanup_intent(vec![row.record.code.blob_key.clone()], vec![version])?;
-        let cfg_key = key.event_invoke_config(self, &version.to_string());
+        let version_str = version.to_string();
+        let cfg_key = key.event_invoke_config(self, &version_str);
+        let pol_key = key.policy(self, &version_str);
         let committed = self.transact(
             vec![
                 self.versions
                     .delete(version_key, Some(row.cas(&row.record.revision_id))),
                 self.event_invoke_configs.delete(cfg_key, None),
+                self.policies.delete(pol_key, None),
                 self.enqueue_cleanup(&intent)?,
             ],
             self.replace_parent(key, parent, &parent.record)?,
         )?;
         Ok(committed.then_some(intent))
+    }
+
+    pub(super) fn delete_alias_sync(&self, key: &FunctionKey, alias: &str) -> FunctionResult<()> {
+        let alias_key = key.alias(self, alias);
+        let cfg_key = key.event_invoke_config(self, alias);
+        let pol_key = key.policy(self, alias);
+        self.retry(|| {
+            let parent = self.require_function(key)?;
+            let committed = self.transact(
+                vec![
+                    self.aliases.delete(alias_key.clone(), None),
+                    self.event_invoke_configs.delete(cfg_key.clone(), None),
+                    self.policies.delete(pol_key.clone(), None),
+                ],
+                self.replace_parent(key, &parent, &parent.record)?,
+            )?;
+            Ok(committed.then_some(()))
+        })
     }
 
     pub(super) fn delete_all(
@@ -123,15 +145,26 @@ impl PlatformFunctionMetadataStore {
             capacity - versions.items.len() - aliases.items.len(),
             |_| true,
         )?;
-        if versions.has_more || aliases.has_more || configs.has_more {
+        let policies = self.policies.page::<FunctionPolicyRecord>(
+            &self.client,
+            &key.child_partition,
+            None,
+            capacity - versions.items.len() - aliases.items.len() - configs.items.len(),
+            |_| true,
+        )?;
+        if versions.has_more || aliases.has_more || configs.has_more || policies.has_more {
             // A series of independent deletes cannot fulfill the one-commit port contract.
             return Err(FunctionError::ResourceConflict(format!(
-                "Delete published versions or aliases (or event invoke configs) before deleting a function with more than {capacity} children"
+                "Delete published versions or aliases (or event invoke configs / policies) before deleting a function with more than {capacity} children"
             )));
         }
 
         let mut actions = Vec::with_capacity(
-            versions.items.len() + aliases.items.len() + configs.items.len() + 1,
+            versions.items.len()
+                + aliases.items.len()
+                + configs.items.len()
+                + policies.items.len()
+                + 1,
         );
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
         let mut deleted_versions = Vec::with_capacity(versions.items.len());
@@ -150,6 +183,12 @@ impl PlatformFunctionMetadataStore {
             actions.push(
                 self.event_invoke_configs
                     .delete(key.event_invoke_config(self, &config.qualifier), None),
+            );
+        }
+        for policy in policies.items {
+            actions.push(
+                self.policies
+                    .delete(key.policy(self, &policy.qualifier), None),
             );
         }
         let intent = key.cleanup_intent(deleted_blob_keys, deleted_versions)?;

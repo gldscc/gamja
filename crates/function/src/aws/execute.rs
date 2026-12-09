@@ -3,6 +3,7 @@
 use super::{
     error::{FunctionError, FunctionResult},
     esm_router::EsmRoute,
+    policy_router::PolicyRoute,
     router::{ClassifiedLambdaRequest, LambdaRoute, RouteAuthorization, classify_request},
     wire::{
         LambdaHttpRequest, LambdaHttpResponse, X_AMZ_EXECUTED_VERSION, X_AMZ_FUNCTION_ERROR,
@@ -226,6 +227,25 @@ where
             ),
             EsmRoute::List(filter) => {
                 Response::json(OK, &service.list_event_source_mappings(ns, filter).await?)
+            }
+        },
+        LambdaRoute::Policy(policy) => match policy {
+            PolicyRoute::AddPermission { target, request } => Response::json(
+                CREATED,
+                &service.add_permission(ns, &target, request).await?,
+            ),
+            PolicyRoute::GetPolicy(target) => {
+                Response::json(OK, &service.get_policy(ns, &target).await?)
+            }
+            PolicyRoute::RemovePermission {
+                target,
+                statement_id,
+                revision_id,
+            } => {
+                service
+                    .remove_permission(ns, &target, &statement_id, revision_id.as_deref())
+                    .await?;
+                Ok(Response::empty(NO_CONTENT))
             }
         },
     }

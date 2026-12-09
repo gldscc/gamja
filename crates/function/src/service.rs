@@ -11,6 +11,7 @@ mod cleanup;
 mod esm;
 mod event_invoke_config;
 mod invoke;
+mod policy;
 mod version;
 
 pub use event_invoke_config::EffectiveEventInvokeConfig;

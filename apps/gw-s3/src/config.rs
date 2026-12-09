@@ -191,6 +191,8 @@ pub struct S3GatewayConfig {
     pub authz: AuthzSettings,
     #[serde(default, skip_serializing_if = "KmsSettings::is_empty")]
     pub kms: KmsSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_endpoint: Option<String>,
     #[serde(flatten)]
     pub limits: S3TransferLimits,
 }
@@ -207,6 +209,8 @@ struct S3GatewayConfigWire {
     authz: AuthzSettings,
     #[serde(default)]
     kms: KmsSettings,
+    #[serde(default)]
+    function_endpoint: Option<String>,
     #[serde(flatten)]
     stream: TransferLimitsWire,
     #[serde(flatten)]
@@ -223,6 +227,7 @@ impl From<S3GatewayConfigWire> for S3GatewayConfig {
             access: w.access,
             authz: w.authz,
             kms: w.kms,
+            function_endpoint: w.function_endpoint,
             limits: w.limits.into_limits(w.stream),
         }
     }
@@ -236,6 +241,7 @@ impl Default for S3GatewayConfig {
             access: S3AuthAccessConfig::default(),
             authz: AuthzSettings::default(),
             kms: KmsSettings::default(),
+            function_endpoint: None,
             limits: S3TransferLimits::default(),
         }
     }
@@ -283,6 +289,7 @@ impl S3GatewayConfig {
             "invalid GAMJA_S3_MAX_CONNECTIONS",
         )?;
         self.kms.apply_env(&env)?;
+        env.set_opt_str(gamja_env::S3_FUNCTION_ENDPOINT, &mut self.function_endpoint);
         Ok(())
     }
 

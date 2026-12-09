@@ -8,6 +8,7 @@ mod esm;
 mod event_invoke_config;
 mod legacy_guard;
 mod metadata;
+mod policy;
 mod rows;
 mod sqs_queue;
 

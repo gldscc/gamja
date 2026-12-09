@@ -243,6 +243,9 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(lambda::UPDATE_EVENT_SOURCE_MAPPING, "esm", false, &[]),
     spec(lambda::DELETE_EVENT_SOURCE_MAPPING, "esm", false, &[]),
     spec(lambda::LIST_EVENT_SOURCE_MAPPINGS, "esm", true, &[]),
+    spec(lambda::ADD_PERMISSION, "function", false, &[]),
+    spec(lambda::REMOVE_PERMISSION, "function", false, &[]),
+    spec(lambda::GET_POLICY, "function", true, &[]),
     // dynamodb
     spec(dynamodb::CREATE_TABLE, "table", false, TAG_REQ_KEYS),
     spec(dynamodb::DESCRIBE_TABLE, "table", true, &[]),

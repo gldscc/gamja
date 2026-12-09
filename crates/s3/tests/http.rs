@@ -6,6 +6,8 @@ mod admission;
 mod authentication;
 #[path = "http/batch_delete.rs"]
 mod batch_delete;
+#[path = "http/function_notifications.rs"]
+mod function_notifications;
 #[path = "http/preflight.rs"]
 mod preflight;
 #[path = "http/upload_part_copy.rs"]
