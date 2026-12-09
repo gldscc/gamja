@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use super::KvOp;
+use super::{KvCommitFailure, KvOp};
 use crate::{
     Error, Limits, Result,
     transaction::{Inner, Store, fenced, lock_error, overlay_wal::MAX_WAL_FRAME_BODY},
@@ -77,7 +77,7 @@ impl ArenaBatch {
 }
 
 struct EpochSignal {
-    outcome: parking_lot::Mutex<Option<Result<()>>>,
+    outcome: parking_lot::Mutex<Option<std::result::Result<(), KvCommitFailure>>>,
 }
 
 impl EpochSignal {
@@ -87,23 +87,22 @@ impl EpochSignal {
         }
     }
 
-    fn set_result(&self, res: &Result<()>) {
+    fn set_result(&self, res: &std::result::Result<(), KvCommitFailure>) {
         let encoded = match res {
             Ok(()) => Ok(()),
-            // Waiters observe exactly what the leader observed: the leader's commit
-            // already applied the fence policy to this failure, so no rewrite is
-            // needed for fencing and any rewrite would only diverge their decisions.
-            Err(err) => Err(err.duplicate()),
+            // Waiters observe exactly what the leader observed: both the error and
+            // whether this epoch may have reached the WAL durability boundary.
+            Err(failure) => Err(failure.duplicate()),
         };
         let mut guard = self.outcome.lock();
         *guard = Some(encoded);
     }
 
-    fn try_get(&self) -> Option<Result<()>> {
+    fn try_get(&self) -> Option<std::result::Result<(), KvCommitFailure>> {
         let guard = self.outcome.lock();
         guard.as_ref().map(|r| match r {
             Ok(()) => Ok(()),
-            Err(err) => Err(err.duplicate()),
+            Err(failure) => Err(failure.duplicate()),
         })
     }
 }
@@ -169,13 +168,15 @@ impl GroupCommitter {
         ops: &[KvOp<'_>],
         added_bytes: usize,
         wal_bytes: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), KvCommitFailure> {
         if wal_bytes > MAX_WAL_FRAME_BODY {
-            return Err(Error::InvalidArgument(
-                "delta overlay WAL batch exceeds frame limit".into(),
+            return Err(KvCommitFailure::RejectedBeforeDurability(
+                Error::InvalidArgument("delta overlay WAL batch exceeds frame limit".into()),
             ));
         }
-        let mut queue = self.lock_queue(&store.inner)?;
+        let mut queue = self
+            .lock_queue(&store.inner)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         if !queue.leader_active && queue.pending.is_empty() {
             queue.leader_active = true;
             drop(queue);
@@ -195,19 +196,22 @@ impl GroupCommitter {
                 || queue.pending.op_count().saturating_add(ops.len()) > max_ops)
         {
             if store.is_fenced() {
-                return Err(fenced());
+                return Err(KvCommitFailure::RejectedBeforeDurability(fenced()));
             }
             queue = self.space_cv.wait(queue).map_err(|_| {
                 store.inner.fenced.store(true, Ordering::Release);
-                lock_error()
+                KvCommitFailure::RejectedBeforeDurability(lock_error())
             })?;
         }
         if store.is_fenced() {
-            return Err(fenced());
+            return Err(KvCommitFailure::RejectedBeforeDurability(fenced()));
         }
 
         let signal = Arc::clone(&queue.pending_signal);
-        queue.pending.push_ops(ops)?;
+        queue
+            .pending
+            .push_ops(ops)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         queue.pending.has_control |= model::io::current() == model::io::Class::Control;
         queue.pending_added_bytes = queue.pending_added_bytes.saturating_add(added_bytes);
         queue.pending_wal_bytes = queue.pending_wal_bytes.saturating_add(wal_bytes);
@@ -244,7 +248,7 @@ impl GroupCommitter {
             }
             queue = self.leader_cv.wait(queue).map_err(|_| {
                 store.inner.fenced.store(true, Ordering::Release);
-                lock_error()
+                KvCommitFailure::MayBeDurable(lock_error())
             })?;
         }
     }
@@ -270,7 +274,7 @@ struct LeaderGuard<'a> {
 }
 
 impl LeaderGuard<'_> {
-    fn finish(&mut self, res: &Result<()>) {
+    fn finish(&mut self, res: &std::result::Result<(), KvCommitFailure>) {
         if let Some(sig) = self.signal.take() {
             sig.set_result(res);
         }
@@ -291,7 +295,7 @@ impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
         if let Some(sig) = self.signal.take() {
             self.inner.fenced.store(true, Ordering::Release);
-            sig.set_result(&Err(fenced()));
+            sig.set_result(&Err(KvCommitFailure::MayBeDurable(fenced())));
             let mut queue = self
                 .committer
                 .queue
@@ -335,12 +339,20 @@ mod tests {
         let kinds: Vec<_> = failures.iter().map(Error::kind).collect();
         assert_eq!(kinds, ErrorKind::ALL.to_vec());
         for leader in failures {
-            let signal = EpochSignal::new();
-            signal.set_result(&Err(leader.duplicate()));
-            for _ in 0..2 {
-                let waiter = signal.try_get().expect("settled").expect_err("failed");
-                assert_eq!(waiter.kind(), leader.kind());
-                assert_eq!(waiter.to_string(), leader.to_string());
+            for may_be_durable in [false, true] {
+                let signal = EpochSignal::new();
+                let failure = if may_be_durable {
+                    KvCommitFailure::MayBeDurable(leader.duplicate())
+                } else {
+                    KvCommitFailure::RejectedBeforeDurability(leader.duplicate())
+                };
+                signal.set_result(&Err(failure));
+                for _ in 0..2 {
+                    let waiter = signal.try_get().expect("settled").expect_err("failed");
+                    assert_eq!(waiter.may_be_durable(), may_be_durable);
+                    assert_eq!(waiter.error().kind(), leader.kind());
+                    assert_eq!(waiter.error().to_string(), leader.to_string());
+                }
             }
         }
     }

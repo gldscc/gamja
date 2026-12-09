@@ -1258,10 +1258,12 @@ fn projection_late_encode_failure_cleans_staged_rows_and_retry_is_clean() -> Res
     let orphan_key = keys::proj_inode_key(&pid, 999);
     let raw_store = pool.raw_store();
     let guard = raw_store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
-    guard.commit_kv_ops(
-        &[volume::KvOp::Put(&orphan_key, b"stale")],
-        crate::WRITE_WAIT,
-    )?;
+    guard
+        .commit_kv_ops(
+            &[volume::KvOp::Put(&orphan_key, b"stale")],
+            crate::WRITE_WAIT,
+        )
+        .map_err(volume::KvCommitFailure::into_error)?;
 
     proj.create_projection(&clean_req)?;
     let post_retry =

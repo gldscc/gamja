@@ -86,7 +86,9 @@ fn encode_kv_ops_batch(ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
 fn apply_local_kv_ops(store: &Store, ops: &[KvOp<'_>], needs_cow: bool) -> Result<()> {
     if !needs_cow {
         let overlay_guard = store.begin_overlay_write_wait(WRITE_WAIT)?;
-        return overlay_guard.commit_kv_ops(ops, WRITE_WAIT);
+        return overlay_guard
+            .commit_kv_ops(ops, WRITE_WAIT)
+            .map_err(volume::KvCommitFailure::into_error);
     }
     store.transaction_wait(WRITE_WAIT, |tx| {
         for op in ops {

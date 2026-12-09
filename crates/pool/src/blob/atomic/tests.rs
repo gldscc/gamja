@@ -606,3 +606,281 @@ fn prepare_encoded_commit_failure_releases_puts_and_dedup_pins() -> Result<()> {
     assert_eq!(fabric.cas_index().live_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dataset = DatasetId(29);
+    let mut p1 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-pre-append-base")
+        .finalize_xof()
+        .fill(&mut p1);
+    let mut p2 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-pre-append-new")
+        .finalize_xof()
+        .fill(&mut p2);
+
+    // 1. Store fenced by another writer before this overlay batch reaches WAL append.
+    {
+        let path = dir.path().join("guard_overlay_fenced.img");
+        let store = Arc::new(volume::Store::new(
+            volume::device::Group::create_image(&path, 64 << 20)?,
+            volume::Limits::default(),
+        )?);
+        let base = NativeBlob::initialize(store.clone())?;
+        let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
+        let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
+        let blob =
+            NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+
+        let enc_base = blob.encode_small(dataset, &p1)?;
+        let mut tx0 = store.begin_write()?;
+        let receipt_base = blob.prepare_encoded_in(&mut tx0, &enc_base)?;
+        tx0.commit()?;
+        let mut base_ptrs = Vec::new();
+        let mut cursor = blob.manifest(&receipt_base)?;
+        while let Some((_, ptr)) = cursor.next_extent()? {
+            base_ptrs.push(ptr.unwrap());
+        }
+        drop(cursor);
+        let base_live_bytes = fabric.cas_index().live_bytes();
+        assert!(base_live_bytes > 0);
+
+        let enc_dup = blob.encode_small(dataset, &p1)?;
+        let enc_new = blob.encode_small(dataset, &p2)?;
+        let new_chunks = enc_new.chunks.len();
+        let dup_chunks = enc_dup.chunks.len();
+        let new_content_ids: Vec<ContentId> =
+            enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
+
+        let db = kv::Database::raw(store.clone(), b"issue830_fenced")?;
+        let (puts_before, pins_before, rel_before) = (
+            puts.load(Ordering::Relaxed),
+            pins.load(Ordering::Relaxed),
+            releases.load(Ordering::Relaxed),
+        );
+        let overlay_tx = db.begin_write()?;
+        overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
+        overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
+        assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
+        assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+
+        // Another writer fences the store before `overlay_tx` attempts WAL append.
+        store.inject_overlay_wal_sync_failure_after_write()?;
+        let fence_err = store
+            .put_kv(b"issue830/other-writer-fence", b"boom")
+            .unwrap_err();
+        assert_eq!(fence_err.kind(), model::ErrorKind::OutcomeUnknown);
+        assert!(store.is_fenced());
+
+        // `overlay_tx.commit()` sees the pre-existing fence (OutcomeUnknown) before its WAL append
+        // and must roll back every staged put and dedup pin.
+        let commit_err = overlay_tx.commit().unwrap_err();
+        assert_eq!(commit_err.kind(), model::ErrorKind::OutcomeUnknown);
+        assert_eq!(
+            releases.load(Ordering::Relaxed) - rel_before,
+            new_chunks + dup_chunks
+        );
+        assert!(
+            new_content_ids
+                .iter()
+                .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_none())
+        );
+        assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
+
+        blob.slab().release_batch(&base_ptrs)?;
+        assert_eq!(fabric.cas_index().live_bytes(), 0);
+    }
+
+    // 2. Prior-epoch ring-full preflush fails with OutcomeUnknown before incoming WAL append.
+    {
+        let path = dir.path().join("guard_overlay_preflush_fail.img");
+        let store = Arc::new(volume::Store::new(
+            volume::device::Group::create_image(&path, 64 << 20)?,
+            volume::Limits::default(),
+        )?);
+        let base = NativeBlob::initialize(store.clone())?;
+        let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
+        let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
+        let blob =
+            NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+
+        let enc_base = blob.encode_small(dataset, &p1)?;
+        let mut tx0 = store.begin_write()?;
+        let receipt_base = blob.prepare_encoded_in(&mut tx0, &enc_base)?;
+        tx0.commit()?;
+        let mut base_ptrs = Vec::new();
+        let mut cursor = blob.manifest(&receipt_base)?;
+        while let Some((_, ptr)) = cursor.next_extent()? {
+            base_ptrs.push(ptr.unwrap());
+        }
+        drop(cursor);
+        let base_live_bytes = fabric.cas_index().live_bytes();
+        assert!(base_live_bytes > 0);
+
+        // Keep prior epochs buffered in the overlay WAL until the ring is nearly full so the
+        // incoming batch deterministically hits the pre-append `flush_overlay_state` path.
+        store.set_overlay_flush_threshold_bytes(usize::MAX)?;
+        let ring_cap = store.overlay_wal_ring_capacity()?;
+        let filler_val = vec![0x5Au8; 64 * 1024];
+        let mut seq = 0u64;
+        while ring_cap.saturating_sub(store.overlay_wal_used_bytes()?) > 80 * 1024 {
+            let key = format!("issue830/fill/{seq:06}");
+            store.put_kv(key.as_bytes(), &filler_val)?;
+            seq += 1;
+        }
+        // Top off with small 4 KiB frames until less than 2 pages remain in the ring.
+        let small_val = vec![0xA5u8; 3 * 1024];
+        while ring_cap.saturating_sub(store.overlay_wal_used_bytes()?)
+            > 2 * volume::PAGE_BYTES as u64
+        {
+            let key = format!("issue830/fill-small/{seq:06}");
+            store.put_kv(key.as_bytes(), &small_val)?;
+            seq += 1;
+        }
+
+        let enc_dup = blob.encode_small(dataset, &p1)?;
+        let enc_new = blob.encode_small(dataset, &p2)?;
+        let new_chunks = enc_new.chunks.len();
+        let dup_chunks = enc_dup.chunks.len();
+        let new_content_ids: Vec<ContentId> =
+            enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
+
+        let db = kv::Database::raw(store.clone(), b"issue830_preflush")?;
+        let (puts_before, pins_before, rel_before) = (
+            puts.load(Ordering::Relaxed),
+            pins.load(Ordering::Relaxed),
+            releases.load(Ordering::Relaxed),
+        );
+        let overlay_tx = db.begin_write()?;
+        overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
+        overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
+        assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
+        assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+
+        // Inject a WAL checkpoint failure so flushing the older epoch returns OutcomeUnknown
+        // before any byte of `overlay_tx` reaches the WAL.
+        store.inject_overlay_wal_checkpoint_failure()?;
+        let commit_err = overlay_tx.commit().unwrap_err();
+        assert_eq!(commit_err.kind(), model::ErrorKind::OutcomeUnknown);
+        assert!(store.is_fenced());
+        assert_eq!(
+            releases.load(Ordering::Relaxed) - rel_before,
+            new_chunks + dup_chunks
+        );
+        assert!(
+            new_content_ids
+                .iter()
+                .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_none())
+        );
+        assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
+
+        blob.slab().release_batch(&base_ptrs)?;
+        assert_eq!(fabric.cas_index().live_bytes(), 0);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn overlay_wal_sync_failure_after_write_retains_extents_for_replayed_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("guard_overlay_sync_fail_replay.img");
+    let dataset = DatasetId(31);
+    let mut p1 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-sync-fail-base")
+        .finalize_xof()
+        .fill(&mut p1);
+    let mut p2 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-sync-fail-new")
+        .finalize_xof()
+        .fill(&mut p2);
+
+    let (receipt_base, receipt_new, receipt_dup) = {
+        let store = Arc::new(volume::Store::new(
+            volume::device::Group::create_image(&path, 64 << 20)?,
+            volume::Limits::default(),
+        )?);
+        let base = NativeBlob::initialize(store.clone())?;
+        let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
+        let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
+        let blob =
+            NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+
+        let enc_base = blob.encode_small(dataset, &p1)?;
+        let mut tx0 = store.begin_write()?;
+        let receipt_base = blob.prepare_encoded_in(&mut tx0, &enc_base)?;
+        tx0.commit()?;
+
+        let enc_dup = blob.encode_small(dataset, &p1)?;
+        let enc_new = blob.encode_small(dataset, &p2)?;
+        let new_chunks = enc_new.chunks.len();
+        let dup_chunks = enc_dup.chunks.len();
+        let new_content_ids: Vec<ContentId> =
+            enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
+
+        let db = kv::Database::raw(store.clone(), b"issue830_sync_fail")?;
+        let (puts_before, pins_before, rel_before) = (
+            puts.load(Ordering::Relaxed),
+            pins.load(Ordering::Relaxed),
+            releases.load(Ordering::Relaxed),
+        );
+        let overlay_tx = db.begin_write()?;
+        let receipt_new = overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
+        let receipt_dup = overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
+        assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
+        assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+
+        // Simulate a WAL sync_data failure after frame bytes have been written to the ring WAL.
+        store.inject_overlay_wal_sync_failure_after_write()?;
+        let commit_err = overlay_tx.commit().unwrap_err();
+        assert_eq!(commit_err.kind(), model::ErrorKind::OutcomeUnknown);
+        assert!(store.is_fenced());
+
+        // Guards must have been disarmed so extents are retained for WAL replay.
+        assert_eq!(releases.load(Ordering::Relaxed), rel_before);
+        assert!(
+            new_content_ids
+                .iter()
+                .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_some())
+        );
+
+        (receipt_base, receipt_new, receipt_dup)
+    };
+
+    // Reopen the Store + NativeBlob: RingWal::replay() recovers the written Manifest/Stage rows,
+    // and every replayed receipt must resolve to readable extents.
+    let reopened_store = Arc::new(volume::Store::open(
+        std::slice::from_ref(&path),
+        volume::Limits::default(),
+    )?);
+    let reopened_blob = NativeBlob::open(reopened_store.clone())?;
+    let reopened_fabric = reopened_blob
+        .fabric()
+        .cloned()
+        .expect("reopened native blob has SlabFabric");
+
+    let mut read_new = Vec::new();
+    reopened_blob.read_range(&receipt_new, 0, p2.len() as u64, &mut read_new)?;
+    assert_eq!(read_new, p2);
+
+    let mut read_dup = Vec::new();
+    reopened_blob.read_range(&receipt_dup, 0, p1.len() as u64, &mut read_dup)?;
+    assert_eq!(read_dup, p1);
+
+    // Releasing the original base receipt must leave the replayed dedup receipt readable.
+    release_receipt_extents(&reopened_blob, &receipt_base)?;
+    let mut read_dup_after = Vec::new();
+    reopened_blob.read_range(&receipt_dup, 0, p1.len() as u64, &mut read_dup_after)?;
+    assert_eq!(read_dup_after, p1);
+
+    // Releasing all remaining receipts must drop CAS live_bytes to exact 0.
+    release_receipt_extents(&reopened_blob, &receipt_new)?;
+    release_receipt_extents(&reopened_blob, &receipt_dup)?;
+    assert_eq!(reopened_fabric.cas_index().live_bytes(), 0);
+    Ok(())
+}

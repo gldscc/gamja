@@ -9,7 +9,8 @@ use std::{
 use model::OrderedMutexGuard;
 
 use super::{
-    DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvGuard, KvOp, entry_charge, group_commit,
+    DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvCommitFailure, KvGuard, KvOp, group_commit,
+    guard::{apply_kv_ops_to_transaction, validate_and_measure_ops},
     soft_flush_watermark_bytes,
 };
 use crate::{
@@ -21,16 +22,6 @@ use crate::{
         lock_error, overlay_wal,
     },
 };
-
-fn apply_kv_ops_to_transaction(tx: &mut Transaction<'_>, ops: &[KvOp<'_>]) -> Result<()> {
-    for &op in ops {
-        match op {
-            KvOp::Put(key, value) => tx.put(key, value)?,
-            KvOp::Delete(key) => tx.delete(key)?,
-        }
-    }
-    Ok(())
-}
 
 fn evaluate_guards_snapshot(snap: &Snapshot, guards: &[KvGuard<'_>]) -> Result<bool> {
     for &guard in guards {
@@ -58,80 +49,6 @@ fn evaluate_guards_tx(tx: &mut Transaction<'_>, guards: &[KvGuard<'_>]) -> Resul
         }
     }
     Ok(true)
-}
-
-fn validate_and_measure_ops(ops: &[KvOp<'_>]) -> Result<(usize, Option<usize>)> {
-    let mut added_bytes = Some(0usize);
-    let mut wal_bytes = Some(0usize);
-    for &op in ops {
-        op.validate()?;
-        added_bytes = added_bytes
-            .and_then(|total| total.checked_add(entry_charge(op.key().len(), op.value())));
-        wal_bytes = wal_bytes.and_then(|total| {
-            overlay_wal::wal_op_bytes(op).and_then(|op_len| total.checked_add(op_len))
-        });
-    }
-    let added_bytes = added_bytes.ok_or_else(crate::budget::exhausted)?;
-    let wal_bytes = wal_bytes.filter(|&bytes| bytes <= overlay_wal::MAX_WAL_FRAME_BODY);
-    Ok((added_bytes, wal_bytes))
-}
-
-impl<'a> OverlayWriteGuard<'a> {
-    /// Commits staged KV operations using this active overlay session guard (without re-waiting
-    /// on CoW writers), transparently upgrading to an exclusive CoW `Transaction` when the batch
-    /// exceeds [`overlay_wal::MAX_WAL_FRAME_BODY`].
-    pub fn commit_kv_ops(mut self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
-        if self.store.is_fenced() {
-            return Err(fenced());
-        }
-        if ops.is_empty() {
-            return Ok(());
-        }
-        if self.store.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(Error::segment_reserve_exhausted());
-        }
-        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
-        if let Some(wal_bytes) = wal_bytes {
-            return self.store.inner.delta_overlay.group_committer.submit(
-                self.store,
-                ops,
-                added_bytes,
-                wal_bytes,
-            );
-        }
-        self.upgrade_and_commit_oversized(ops, timeout)
-    }
-
-    fn upgrade_and_commit_oversized(&mut self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(Error::InvalidArgument("writer timeout overflow".into()))?;
-        let tx = {
-            let _pause = self
-                .store
-                .inner
-                .delta_overlay
-                .bg_flush
-                .pause_and_wait(&self.store.inner)?;
-            let Some(permit) = self
-                .store
-                .wait_cow_writer_for_overlay_upgrade(&mut self.active, deadline)?
-            else {
-                drop(_pause);
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                return self
-                    .store
-                    .transaction_wait(remaining, |tx| apply_kv_ops_to_transaction(tx, ops));
-            };
-            self.store.flush_delta_overlay_under_writer(false)?;
-            self.store.write_with_permit(permit)?
-        };
-        Store::finish_transaction(
-            tx,
-            |tx| apply_kv_ops_to_transaction(tx, ops),
-            Transaction::commit,
-        )
-    }
 }
 
 enum EpochBatch<'a> {
@@ -313,6 +230,7 @@ impl Store {
             .delta_overlay
             .group_committer
             .submit(self, ops, added_bytes, wal_bytes)
+            .map_err(KvCommitFailure::into_error)
     }
 
     /// Canonical SSOT commit entry point for pure KV mutations.
@@ -339,6 +257,7 @@ impl Store {
             .delta_overlay
             .group_committer
             .submit(self, ops, added_bytes, wal_bytes)
+            .map_err(KvCommitFailure::into_error)
     }
 
     /// Atomically verify that every precondition in `guards` holds against committed state and,
@@ -394,7 +313,8 @@ impl Store {
                     EpochBatch::Borrowed(ops),
                     ops.len(),
                     added_bytes,
-                )?;
+                )
+                .map_err(KvCommitFailure::into_error)?;
                 Ok(true)
             }
             Ok(false) => {
@@ -425,7 +345,37 @@ impl Store {
             .store(state.pending_ops(), Ordering::Release);
     }
 
-    pub(super) fn commit_overlay_epoch(&self, ops: &[KvOp<'_>], added_bytes: usize) -> Result<()> {
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub fn inject_overlay_wal_sync_failure_after_write(&self) -> Result<()> {
+        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        state.wal.inject_next_sync_failure_after_write();
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub fn inject_overlay_wal_checkpoint_failure(&self) -> Result<()> {
+        let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        state.wal.inject_next_checkpoint_failure();
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub fn overlay_wal_ring_capacity(&self) -> Result<u64> {
+        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        Ok(state.wal.ring_capacity())
+    }
+
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub fn overlay_wal_used_bytes(&self) -> Result<u64> {
+        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        Ok(state.wal.ring_used_bytes())
+    }
+
+    pub(super) fn commit_overlay_epoch(
+        &self,
+        ops: &[KvOp<'_>],
+        added_bytes: usize,
+    ) -> std::result::Result<(), KvCommitFailure> {
         self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), added_bytes)
     }
 
@@ -434,7 +384,7 @@ impl Store {
         batch: group_commit::ArenaBatch,
         added_bytes: usize,
         wal_bytes: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), KvCommitFailure> {
         self.commit_overlay_epoch_inner(EpochBatch::Arena { batch, wal_bytes }, added_bytes)
     }
 
@@ -472,16 +422,26 @@ impl Store {
         Ok(state)
     }
 
-    fn commit_overlay_epoch_inner(&self, batch: EpochBatch<'_>, added_bytes: usize) -> Result<()> {
+    fn commit_overlay_epoch_inner(
+        &self,
+        batch: EpochBatch<'_>,
+        added_bytes: usize,
+    ) -> std::result::Result<(), KvCommitFailure> {
         if self.is_fenced() {
-            return Err(fenced());
+            return Err(KvCommitFailure::RejectedBeforeDurability(fenced()));
         }
         let op_count = match &batch {
             EpochBatch::Borrowed(ops) => ops.len(),
             EpochBatch::Arena { batch, .. } => batch.op_count(),
         };
-        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let state = self.ensure_epoch_lease(state, op_count, added_bytes)?;
+        let state = self
+            .inner
+            .delta_overlay
+            .lock_state(&self.inner)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        let state = self
+            .ensure_epoch_lease(state, op_count, added_bytes)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         self.commit_locked_overlay_epoch(state, batch, op_count, added_bytes)
     }
 
@@ -491,7 +451,7 @@ impl Store {
         batch: EpochBatch<'_>,
         op_count: usize,
         added_bytes: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), KvCommitFailure> {
         let batch_wal_bytes = match &batch {
             EpochBatch::Borrowed(ops) => ops
                 .iter()
@@ -502,10 +462,17 @@ impl Store {
         if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
             // Release incoming staging before preflush so it neither competes
             // with B+Tree workspace budget nor leaks if the preflush fails.
-            state.resize_staging_lease(0)?;
-            self.flush_overlay_state(&mut state)?;
-            let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
-            state.resize_staging_lease(needed)?;
+            state
+                .resize_staging_lease(0)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            self.flush_overlay_state(&mut state)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            let needed = state
+                .staging_bytes_for_batch(op_count, added_bytes)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            state
+                .resize_staging_lease(needed)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         }
 
         let wal_res = match &batch {
@@ -516,20 +483,22 @@ impl Store {
                     .append_batch_iter(batch.iter_ops(), batch.op_count(), *wal_bytes)
             }
         };
-        if let Err(error) = wal_res {
+        if let Err(failure) = wal_res {
             let _ = state.resize_staging_lease(0);
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
-            if must_fence(&error, WritePhase::Staged) {
+            if must_fence(failure.error(), WritePhase::Staged) {
                 self.inner.fenced.store(true, Ordering::Release);
             }
-            return Err(error);
+            return Err(failure);
         }
 
         // Durability point passed: `OverlayWal::append_batch` synced this batch.
         // Publish the in-memory overlay state cleanly and never surface retryable
         // `ResourceExhausted` to callers or group-commit waiters past this point.
-        let state = self.publish_durable_epoch(state, batch)?;
+        let state = self
+            .publish_durable_epoch(state, batch)
+            .map_err(KvCommitFailure::MayBeDurable)?;
 
         // Published: the epoch is durable in the WAL and visible to readers, so
         // its outcome is settled. Flushing it into the tree is maintenance that

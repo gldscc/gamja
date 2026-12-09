@@ -4,7 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use model::binary::ByteCursor;
 
-use super::{delta_overlay::KvOp, overlay_wal_ring};
+use super::{
+    delta_overlay::{KvCommitFailure, KvOp},
+    overlay_wal_ring,
+};
 use crate::{
     Error, PAGE_BYTES, Result,
     block_container::{BlockContainer, RingLane, RingWal},
@@ -38,7 +41,7 @@ pub(super) struct OverlayWal {
     ring: Arc<RingWal>,
     ring_last_seq: u64,
     ring_buf: Vec<u8>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fast-sync"))]
     fail_next_checkpoint: bool,
     #[cfg(test)]
     syncs: usize,
@@ -47,6 +50,11 @@ pub(super) struct OverlayWal {
 impl OverlayWal {
     pub(super) fn ring_capacity(&self) -> u64 {
         self.ring.data_capacity()
+    }
+
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub(super) fn ring_used_bytes(&self) -> u64 {
+        self.ring.used_bytes()
     }
 
     pub(super) fn needs_ring_flush(&self, body_len: usize) -> bool {
@@ -67,7 +75,7 @@ impl OverlayWal {
                 ring,
                 ring_last_seq,
                 ring_buf: Vec::new(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-fast-sync"))]
                 fail_next_checkpoint: false,
                 #[cfg(test)]
                 syncs: 0,
@@ -76,17 +84,22 @@ impl OverlayWal {
         ))
     }
 
-    pub(super) fn append_batch(&mut self, ops: &[KvOp<'_>]) -> Result<()> {
+    pub(super) fn append_batch(
+        &mut self,
+        ops: &[KvOp<'_>],
+    ) -> std::result::Result<(), KvCommitFailure> {
         let mut body_len = 0usize;
         for &op in ops {
             let op_bytes = wal_op_bytes(op).ok_or_else(|| {
-                Error::InvalidArgument("delta overlay WAL batch exceeds frame limit".into())
-            })?;
-            body_len = body_len
-                .checked_add(op_bytes)
-                .ok_or(Error::InvalidArgument(
+                KvCommitFailure::RejectedBeforeDurability(Error::InvalidArgument(
                     "delta overlay WAL batch exceeds frame limit".into(),
-                ))?;
+                ))
+            })?;
+            body_len = body_len.checked_add(op_bytes).ok_or_else(|| {
+                KvCommitFailure::RejectedBeforeDurability(Error::InvalidArgument(
+                    "delta overlay WAL batch exceeds frame limit".into(),
+                ))
+            })?;
         }
         self.append_batch_iter(ops.iter().copied(), ops.len(), body_len)
     }
@@ -96,19 +109,29 @@ impl OverlayWal {
         ops: I,
         op_len: usize,
         body_len: usize,
-    ) -> Result<()>
+    ) -> std::result::Result<(), KvCommitFailure>
     where
         I: IntoIterator<Item = KvOp<'a>>,
     {
         if body_len > MAX_WAL_FRAME_BODY {
-            return Err(Error::InvalidArgument(
-                "delta overlay WAL batch exceeds frame limit".into(),
+            return Err(KvCommitFailure::RejectedBeforeDurability(
+                Error::InvalidArgument("delta overlay WAL batch exceeds frame limit".into()),
             ));
         }
-        let op_count = u32::try_from(op_len)
-            .map_err(|_| Error::InvalidArgument("overlay batch op count overflow".into()))?;
-        overlay_wal_ring::encode_ring_ops(&mut self.ring_buf, ops, op_count, body_len)?;
-        let seq = self.ring.append_frame(&self.ring_buf)?;
+        let op_count = u32::try_from(op_len).map_err(|_| {
+            KvCommitFailure::RejectedBeforeDurability(Error::InvalidArgument(
+                "overlay batch op count overflow".into(),
+            ))
+        })?;
+        overlay_wal_ring::encode_ring_ops(&mut self.ring_buf, ops, op_count, body_len)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        let seq = self.ring.append_frame(&self.ring_buf).map_err(|error| {
+            if matches!(error, Error::OutcomeUnknown(_)) {
+                KvCommitFailure::MayBeDurable(error)
+            } else {
+                KvCommitFailure::RejectedBeforeDurability(error)
+            }
+        })?;
         #[cfg(test)]
         {
             WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -118,9 +141,14 @@ impl OverlayWal {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fast-sync"))]
     pub(super) fn inject_next_checkpoint_failure(&mut self) {
         self.fail_next_checkpoint = true;
+    }
+
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub(super) fn inject_next_sync_failure_after_write(&self) {
+        self.ring.inject_next_sync_failure_after_write();
     }
 
     #[cfg(test)]
@@ -129,7 +157,7 @@ impl OverlayWal {
     }
 
     pub(super) fn checkpoint(&mut self) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fast-sync"))]
         if std::mem::take(&mut self.fail_next_checkpoint) {
             return Err(Error::Io(std::io::Error::other(
                 "injected overlay WAL checkpoint failure",

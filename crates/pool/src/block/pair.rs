@@ -203,12 +203,18 @@ fn commit_wal_pair(
         .map(|(key, sector)| sector_kv_op(key, sector));
 
     match (first_op, peer_op) {
-        (Some(a), Some(b)) => overlay_guard.commit_kv_ops(&[a, b], WRITE_WAIT)?,
+        (Some(a), Some(b)) => overlay_guard
+            .commit_kv_ops(&[a, b], WRITE_WAIT)
+            .map_err(volume::KvCommitFailure::into_error)?,
         (Some(a), None) => {
-            overlay_guard.commit_kv_ops(std::slice::from_ref(&a), WRITE_WAIT)?;
+            overlay_guard
+                .commit_kv_ops(std::slice::from_ref(&a), WRITE_WAIT)
+                .map_err(volume::KvCommitFailure::into_error)?;
         }
         (None, Some(b)) => {
-            overlay_guard.commit_kv_ops(std::slice::from_ref(&b), WRITE_WAIT)?;
+            overlay_guard
+                .commit_kv_ops(std::slice::from_ref(&b), WRITE_WAIT)
+                .map_err(volume::KvCommitFailure::into_error)?;
         }
         (None, None) => {}
     }

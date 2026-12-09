@@ -3,7 +3,7 @@
 use crate::{Error, Result};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 use volume::{
-    CommitGuard, CommitGuards, KvOp, Snapshot, Store, Value,
+    CommitGuard, CommitGuards, KvCommitFailure, KvOp, Snapshot, Store, Value,
     budget::{MemoryLease, WriteCost},
     transaction::OverlayWriteGuard,
     tree,
@@ -239,11 +239,11 @@ impl<'db> OverlayWriter<'db> {
                 commit_guards.disarm_all();
                 Ok(true)
             }
-            Err(error @ Error::OutcomeUnknown(_)) => {
+            Err(KvCommitFailure::MayBeDurable(error)) => {
                 commit_guards.disarm_all();
                 Err(error)
             }
-            Err(error) => Err(error),
+            Err(KvCommitFailure::RejectedBeforeDurability(error)) => Err(error),
         }
     }
 

@@ -46,7 +46,9 @@ impl ProjectionStore {
         )?;
         if !self.durability.commit_kv_ops(0, &encoded)? {
             let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
-            overlay_guard.commit_kv_ops(ops, WRITE_WAIT)?;
+            overlay_guard
+                .commit_kv_ops(ops, WRITE_WAIT)
+                .map_err(volume::KvCommitFailure::into_error)?;
         }
         self.durability.after_commit(0, self.store.generation()?)
     }

@@ -10,6 +10,8 @@ use super::ring_wal_codec::{
 use crate::{Error, PAGE_BYTES, Result, device::IoFile};
 use model::binary::{BLAKE3_TRAILER_LEN, Magic, read_u32_be, read_u64_be};
 use parking_lot::Mutex;
+#[cfg(any(test, feature = "test-fast-sync"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::VecDeque, sync::Arc};
 
 /// Circular preallocated WAL lane inside Region 2 of a [`super::BlockContainer`].
@@ -18,6 +20,8 @@ pub struct RingWal {
     bounds: RegionBounds,
     data_len: u64,
     state: Mutex<RingState>,
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    fail_next_sync_after_write: AtomicBool,
 }
 
 impl RingWal {
@@ -42,6 +46,8 @@ impl RingWal {
             bounds,
             data_len,
             state: Mutex::new(RingState::new_empty(header, false)),
+            #[cfg(any(test, feature = "test-fast-sync"))]
+            fail_next_sync_after_write: AtomicBool::new(false),
         })
     }
 
@@ -71,6 +77,8 @@ impl RingWal {
                     },
                     true,
                 )),
+                #[cfg(any(test, feature = "test-fast-sync"))]
+                fail_next_sync_after_write: AtomicBool::new(false),
             });
         }
         file.read_exact_at(&mut slot1, bounds.offset + PAGE_BYTES as u64)?;
@@ -85,6 +93,8 @@ impl RingWal {
             bounds,
             data_len,
             state: Mutex::new(RingState::new_empty(best, false)),
+            #[cfg(any(test, feature = "test-fast-sync"))]
+            fail_next_sync_after_write: AtomicBool::new(false),
         };
         let _ = wal.replay()?;
         Ok(wal)
@@ -108,6 +118,12 @@ impl RingWal {
 
     pub fn used_bytes(&self) -> u64 {
         self.state.lock().used_bytes
+    }
+
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    pub(crate) fn inject_next_sync_failure_after_write(&self) {
+        self.fail_next_sync_after_write
+            .store(true, Ordering::Release);
     }
 
     /// Append one frame to the circular ring (`write_all_at` + `sync_data()`), returning its sequence.
@@ -151,15 +167,42 @@ impl RingWal {
             ));
         };
 
+        let frame_bytes = encode_frame(epoch, seq, payload)?;
         if wrapped && write_pos < self.data_len {
             let sentinel = encode_wrap_sentinel(epoch)?;
             self.file
                 .write_all_at(&sentinel, self.phys_offset(write_pos))?;
         }
-        let frame_bytes = encode_frame(epoch, seq, payload)?;
+        // Recovery eligibility boundary: once frame bytes are submitted to the WAL file,
+        // any write or sync_data I/O error may leave a complete, replayable frame on disk.
         self.file
-            .write_all_at(&frame_bytes, self.phys_offset(target_rel))?;
-        self.file.sync_data()?;
+            .write_all_at(&frame_bytes, self.phys_offset(target_rel))
+            .map_err(|error| {
+                Error::OutcomeUnknown(
+                    format!("ring WAL frame write failed; frame may be replayable: {error}").into(),
+                )
+            })?;
+        #[cfg(any(test, feature = "test-fast-sync"))]
+        let sync_res = if self
+            .fail_next_sync_after_write
+            .swap(false, Ordering::AcqRel)
+        {
+            Err(std::io::Error::other(
+                "injected ring WAL sync_data failure after frame write",
+            ))
+        } else {
+            self.file.sync_data()
+        };
+        #[cfg(not(any(test, feature = "test-fast-sync")))]
+        let sync_res = self.file.sync_data();
+        sync_res.map_err(|error| {
+            Error::OutcomeUnknown(
+                format!(
+                    "ring WAL sync_data failed after frame write; frame may be replayable: {error}"
+                )
+                .into(),
+            )
+        })?;
 
         let end = target_rel + padded;
         let wrap_overhead = if wrapped {
