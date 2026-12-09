@@ -38,6 +38,12 @@ const MAX_BACKUP_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const BUNDLE_MAGIC: &[u8; 8] = &model::binary::Magic::PoolBackupBundle.as_8();
 const CHUNK_RECORD_HEADER_BYTES: usize = 32 + 4; // blake3[32] + len[u32 le]
 const MAX_ID_BYTES: usize = 128;
+/// Unpublished snapshots are staged under `<root>/staging/<id>`, outside the published
+/// `<root>/snapshots/` namespace, so staging cleanup can never alias a published backup.
+const STAGING_DIR: &str = "staging";
+/// Staging prefix used inside `snapshots/` by earlier layouts. Directories carrying it are
+/// only skipped by timestamp resolution when they are unpublished leftovers (see `verify`).
+pub(super) const LEGACY_STAGING_PREFIX: &str = ".tmp-";
 
 /// Streaming input object/blob passed to [`IncrementalBackupEngine::create_backup`].
 #[derive(Debug)]
@@ -341,10 +347,9 @@ impl IncrementalBackupEngine {
             }
         }
 
-        let tmp_dir = self
-            .root_dir
-            .join("snapshots")
-            .join(format!(".tmp-{snapshot_id}"));
+        let staging_root = self.root_dir.join(STAGING_DIR);
+        ensure_dir(&staging_root, "backup staging root must be a directory")?;
+        let tmp_dir = staging_root.join(snapshot_id);
         if tmp_dir.exists() {
             fs::remove_dir_all(&tmp_dir)?;
         }
@@ -361,6 +366,7 @@ impl IncrementalBackupEngine {
         match result {
             Ok(manifest) => {
                 model::fs::atomic_rename(&tmp_dir, &snap_dir)?;
+                model::fs::sync_dir(&staging_root)?;
                 Ok(manifest)
             }
             Err(err) => {

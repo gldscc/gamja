@@ -185,10 +185,20 @@ impl IncrementalBackupEngine {
             let Some(id) = name.to_str() else {
                 continue;
             };
-            if id.starts_with(".tmp-") || !entry.file_type()?.is_dir() {
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let manifest = read_and_verify_manifest(&entry.path().join("manifest.json"))?;
+            let manifest_path = entry.path().join("manifest.json");
+            // Legacy in-namespace staging leftovers either lack a manifest or carry the
+            // unprefixed target ID; published `.tmp-*` backups name themselves exactly.
+            let legacy_staging = id.starts_with(super::LEGACY_STAGING_PREFIX);
+            if legacy_staging && !manifest_path.is_file() {
+                continue;
+            }
+            let manifest = read_and_verify_manifest(&manifest_path)?;
+            if legacy_staging && manifest.snapshot_id != id {
+                continue;
+            }
             if manifest.created_at_ms <= ts_ms {
                 let candidate = (manifest.created_at_ms, manifest.snapshot_id);
                 if best.as_ref().is_none_or(|b| candidate > *b) {

@@ -452,3 +452,105 @@ fn restore_pitr_preflights_all_objects_before_delivering_any_output() -> Result<
     );
     Ok(())
 }
+
+fn one_object(version: u64, payload: &[u8]) -> [Result<BackupObjectInput<io::Cursor<Vec<u8>>>>; 1] {
+    [Ok(BackupObjectInput::from_bytes(
+        1,
+        "k",
+        version,
+        payload.to_vec(),
+    ))]
+}
+
+fn restore_payload(
+    engine: &IncrementalBackupEngine,
+    target: PitrTarget,
+) -> Result<(String, Vec<u8>)> {
+    let mut payload = Vec::new();
+    let restored = engine.restore_pitr(target, |_meta, stream| {
+        payload.clear();
+        stream.write_to(&mut payload)?;
+        Ok(())
+    })?;
+    Ok((restored.snapshot_id, payload))
+}
+
+#[test]
+fn published_staging_like_ids_survive_staging_cleanup_and_stay_recoverable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
+
+    // Completed backups in the previous layout: published under `snapshots/<id>` with IDs that
+    // the old in-namespace staging path (`snapshots/.tmp-<id>`) aliased, including a mixed-case
+    // alias that collides on case-insensitive filesystems.
+    let legacy_ids = [(".tmp-existing", "existing"), (".TMP-mixed", "mixed")];
+    for (n, (legacy, _)) in (1u64..).zip(legacy_ids) {
+        engine.create_backup(legacy, None, n * 1_000, one_object(n, legacy.as_bytes()))?;
+    }
+    // Abandoned legacy staging leftovers: one with no manifest, one with a manifest naming its
+    // unprefixed target ID (crash after manifest write, before publish rename).
+    fs::create_dir_all(engine.snapshot_dir(".tmp-orphan"))?;
+    let stale = engine.snapshot_dir(".tmp-stale");
+    fs::create_dir_all(&stale)?;
+    fs::copy(
+        engine.snapshot_dir(".tmp-existing").join("manifest.json"),
+        stale.join("manifest.json"),
+    )?;
+
+    // Backups named after the aliased IDs (staging + retry after a failed attempt) must never
+    // delete the published legacy directories.
+    for (n, (legacy, plain)) in (10u64..).zip(legacy_ids) {
+        let failed = engine.create_backup(
+            plain,
+            None,
+            n * 1_000,
+            [Err::<BackupObjectInput<io::Cursor<Vec<u8>>>, _>(
+                Error::conflict("injected"),
+            )],
+        );
+        assert!(failed.is_err());
+        assert!(!engine.snapshot_dir(plain).exists());
+        engine.create_backup(
+            plain,
+            Some(legacy),
+            n * 1_000,
+            one_object(n, plain.as_bytes()),
+        )?;
+        assert!(engine.snapshot_dir(legacy).join("manifest.json").is_file());
+        assert!(!dir.path().join("staging").join(plain).exists());
+    }
+
+    for (legacy, plain) in legacy_ids {
+        assert_eq!(engine.verify_backup(legacy)?.verified_snapshots, 1);
+        assert_eq!(engine.verify_backup(plain)?.verified_snapshots, 2);
+        assert_eq!(
+            restore_payload(&engine, PitrTarget::SnapshotId(legacy.into()))?,
+            (legacy.to_owned(), legacy.as_bytes().to_vec())
+        );
+        assert_eq!(
+            restore_payload(&engine, PitrTarget::SnapshotId(plain.into()))?,
+            (plain.to_owned(), plain.as_bytes().to_vec())
+        );
+    }
+    // Incremental base access for a published `.tmp-*` backup.
+    let delta = engine.create_backup(
+        "after-legacy",
+        Some(".tmp-existing"),
+        20_000,
+        one_object(1, b".tmp-existing"),
+    )?;
+    assert_eq!(delta.copied_chunk_count, 0);
+    assert_eq!(engine.verify_backup("after-legacy")?.verified_snapshots, 2);
+
+    // Timestamp resolution sees published `.tmp-*` backups and skips legacy leftovers.
+    assert_eq!(
+        restore_payload(&engine, PitrTarget::TimestampMs(1_500))?,
+        (".tmp-existing".to_owned(), b".tmp-existing".to_vec())
+    );
+    assert_eq!(
+        restore_payload(&engine, PitrTarget::TimestampMs(2_500))?.0,
+        ".TMP-mixed"
+    );
+    assert!(engine.snapshot_dir(".tmp-orphan").exists() && stale.exists());
+    Ok(())
+}

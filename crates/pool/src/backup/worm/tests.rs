@@ -328,6 +328,32 @@ fn seal_worm_snapshot_replays_idempotently_and_rejects_conflicting_lock_id() -> 
 }
 
 #[test]
+fn worm_targets_with_staging_like_snapshot_ids_seal_replay_and_extend() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("worm-tmp-id.img"),
+        16 << 20,
+        Limits::default(),
+    )?;
+    let worm = WormLockStore::new(pool.raw_store());
+    for (lock_id, snapshot_id) in [
+        ("worm-tmp-1", ".tmp-existing"),
+        ("worm-tmp-2", ".TMP-mixed"),
+    ] {
+        let mut req = sample_seal_req(lock_id, 1, 10_000);
+        req.target.snapshot_id = snapshot_id.into();
+        let first = worm.seal_worm_snapshot(&req)?;
+        assert_eq!(first.target.snapshot_id, snapshot_id);
+        assert_eq!(worm.seal_worm_snapshot(&req)?, first);
+        req.sealed_at_ms = 12_500;
+        let extended = worm.seal_worm_snapshot(&req)?;
+        assert_eq!(extended.retain_until_ms, 3_612_500);
+        assert_eq!(worm.get_worm_lock(lock_id)?, extended);
+    }
+    Ok(())
+}
+
+#[test]
 fn concurrent_retries_across_handles_preserve_monotonic_deadline() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("worm-race-deadline.img");
