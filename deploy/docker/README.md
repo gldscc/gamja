@@ -239,6 +239,8 @@ docker compose --env-file .env -f compose.yaml -f compose.direct.yaml --profile 
 docker compose --env-file .env -f compose.yaml -f compose.direct.yaml up -d
 ```
 
+In direct mode the table, SQS, Lambda, RDS Data API and id-vault routes are served only by `gamja-edge-data`, which publishes its own rustls TLS listener on `${GAMJA_PUBLIC_BIND}:${GAMJA_EDGE_DATA_HTTPS_PORT}` (default `127.0.0.1:8444`, auto-generated self-signed leaf persisted under `/run/gamja/pki/edge-tls`) instead of going through `gamja-proxy`. No gateway publishes a plaintext port. `gamja-edge-data` and the five gateways each need their own static leaf under `${GAMJA_DIRECT_TLS_DIR}/<service>/{ca.crt,tls.crt,tls.key}`, signed by the same CA as `gamja-agent`, carrying that service's `PeerRole` (`edge` for `gamja-edge-data`) and its Compose service name as a DNS SAN.
+
 `GAMJA_CONTROLLER` and `GAMJA_AGENT` are mutually exclusive; setting both causes binaries to exit fail-closed at startup.
 
 ## 10. 3-Node HA Local Lab (`compose.ha.yaml`)
