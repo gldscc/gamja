@@ -31,6 +31,39 @@ pub struct AutoRagDlqRecord {
     pub event: AutoRagObjectEvent,
 }
 
+impl AutoRagDlqRecord {
+    /// Construct a codec-bounded durable DLQ record that preserves event identity
+    /// (`entry_id`, `policy_id`, `event_id`, `bucket`, `object_key`) while bounding
+    /// oversized non-key metadata and diagnostic fields to the sealed DLQ codec limits.
+    pub fn bounded(mut entry: AutoRagDlqEntry, mut event: AutoRagObjectEvent) -> Self {
+        if let Some(ct) = event.content_type.as_mut() {
+            model::text::truncate_utf8_in_place(ct, MAX_MODEL_OR_TYPE_BYTES);
+        }
+        if let Some(etag) = event.etag.as_mut() {
+            model::text::truncate_utf8_in_place(etag, MAX_ETAG_BYTES);
+        }
+        let max_payload = MAX_AUTO_RAG_OBJECT_BYTES as usize;
+        if event
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.len() > max_payload)
+        {
+            event.payload = None;
+            entry.error.push_str(" [dlq: oversized payload omitted]");
+        }
+        if event.source_chunks.as_ref().is_some_and(|chunks| {
+            chunks.len() > MAX_SOURCE_CHUNKS || chunks.iter().any(|c| c.len() > max_payload)
+        }) {
+            event.source_chunks = None;
+            entry
+                .error
+                .push_str(" [dlq: oversized source_chunks omitted]");
+        }
+        entry.error = super::bound_dlq_error(&entry.error);
+        Self { entry, event }
+    }
+}
+
 fn write_dlq_entry_body(writer: &mut BinaryWriter, entry: &AutoRagDlqEntry) -> Result<()> {
     writer.write_str_u16(&entry.entry_id, MAX_AUTO_RAG_ID_BYTES, "entry_id", ENDIAN)?;
     writer.write_str_u16(&entry.policy_id, MAX_AUTO_RAG_ID_BYTES, "policy_id", ENDIAN)?;

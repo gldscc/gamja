@@ -246,16 +246,11 @@ impl AutoRagObjectReader for CountingObjectReader {
     }
 }
 
-fn open_test_runtime() -> Result<(
-    tempfile::TempDir,
-    Arc<pool::approval::Owner>,
-    Arc<TableRuntime>,
-)> {
-    let dir = tempfile::tempdir()?;
-    let img = dir.path().join("auto-rag-runtime-test.img");
-    drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+fn open_test_runtime_at(
+    img: &std::path::Path,
+) -> Result<(Arc<pool::approval::Owner>, Arc<TableRuntime>)> {
     let owner = Arc::new(pool::approval::Owner::open_for_serving(
-        &[img],
+        &[img.to_path_buf()],
         Limits::default(),
     )?);
     let cfg = TableRuntimeConfig {
@@ -264,6 +259,18 @@ fn open_test_runtime() -> Result<(
         ..TableRuntimeConfig::default()
     };
     let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    Ok((owner, tr))
+}
+
+fn open_test_runtime() -> Result<(
+    tempfile::TempDir,
+    Arc<pool::approval::Owner>,
+    Arc<TableRuntime>,
+)> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("auto-rag-runtime-test.img");
+    drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let (owner, tr) = open_test_runtime_at(&img)?;
     Ok((dir, owner, tr))
 }
 
@@ -411,35 +418,108 @@ fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> 
 }
 
 #[test]
-fn batch_advances_past_unencodable_dlq_failure() -> Result<()> {
-    let (_dir, _owner, tr) = open_test_runtime()?;
+fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("auto-rag-reopen-test.img");
+    drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (owner, tr) = open_test_runtime_at(&img)?;
     let rag = tr.auto_rag();
-    let policy = mk_policy("pol-dlq-encoding", "docs/", "rag_dlq_encoding", None);
-    let table_id = TableId(9114);
-    rag.ensure_table(table_id, &policy)?;
-    rag.upsert_policy(&policy)?;
+    rag.attach_tokio_handle(rt.handle().clone());
 
-    // S3 accepts 1,024-byte Content-Type values, including MIME parameters.
+    let mock = MockEmbedServer::start(vec![0.25, 0.5, 0.75, 1.0], true);
+    let dense_policy = mk_policy(
+        "pol-dlq-dense",
+        "docs/bad",
+        "rag_dlq_dense",
+        Some(EmbedEndpointConfig {
+            endpoint_url: mock.url(),
+            model: "test-embed".into(),
+            api_key: None,
+            dimensions: 4,
+            allow_local_loopback: true,
+        }),
+    );
+    let dense_table_id = TableId(9114);
+    rag.ensure_table(dense_table_id, &dense_policy)?;
+    rag.upsert_policy(&dense_policy)?;
+
+    let bm25_policy = mk_policy("pol-dlq-bm25", "docs/good", "rag_dlq_bm25", None);
+    let bm25_table_id = TableId(9116);
+    rag.ensure_table(bm25_table_id, &bm25_policy)?;
+    rag.upsert_policy(&bm25_policy)?;
+
+    // S3 accepts 1,024-byte Content-Type values, exceeding the 512-byte DLQ codec cap.
     let mime = "text/markdown; note=";
     let content_type = format!("{mime}{}", "a".repeat(1024 - mime.len()));
-    for (id, key, payload) in [
-        ("bad", "docs/bad.md", None),
+    let oversized_etag = "e".repeat(1200);
+    for (id, key, etag, payload) in [
+        (
+            "bad",
+            "docs/bad.md",
+            Some(oversized_etag.as_str()),
+            Some(b"# Recoverable after reopen with oversized metadata".to_vec()),
+        ),
         (
             "good",
             "docs/good.md",
+            None,
             Some(b"# Valid with a long MIME parameter".to_vec()),
         ),
     ] {
         let mut event = mk_event(id, "io.gamja.storage.object.put", 1_700_000_010_000, key);
         event.data["content_type"] = json!(content_type);
+        if let Some(etag) = etag {
+            event.data["etag"] = json!(etag);
+        }
         assert!(rag.enqueue_cloud_event(event, payload)?);
     }
 
     assert_eq!(rag.step_once(2)?, 2);
     assert_eq!(rag.queue_stats().queue_len, 0);
     assert_eq!(rag.queue_stats().failed_events_total, 1);
-    assert!(rag.list_dlq(None)?.is_empty());
-    assert!(!query_chunks(&tr, table_id, "kb", "docs/good.md")?.is_empty());
+
+    let dlq = rag.list_dlq(None)?;
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].policy_id, dense_policy.policy_id);
+    assert_eq!(dlq[0].bucket, "kb");
+    assert_eq!(dlq[0].object_key, "docs/bad.md");
+    assert!(!dlq[0].error.is_empty());
+    assert!(query_chunks(&tr, dense_table_id, "kb", "docs/bad.md")?.is_empty());
+    assert!(!query_chunks(&tr, bm25_table_id, "kb", "docs/good.md")?.is_empty());
+
+    // Reopen the store and runtime from disk: the bounded DLQ record must survive and replay.
+    drop(tr);
+    drop(owner);
+    let (_owner_reopened, tr_reopened) = open_test_runtime_at(&img)?;
+    let rag_reopened = tr_reopened.auto_rag();
+    rag_reopened.attach_tokio_handle(rt.handle().clone());
+
+    let dlq_after_reopen = rag_reopened.list_dlq(None)?;
+    assert_eq!(dlq_after_reopen.len(), 1);
+    assert_eq!(dlq_after_reopen[0].entry_id, dlq[0].entry_id);
+    assert_eq!(dlq_after_reopen[0].bucket, "kb");
+    assert_eq!(dlq_after_reopen[0].object_key, "docs/bad.md");
+    assert_eq!(rag_reopened.stats(&dense_policy.policy_id)?.dlq_count, 1);
+    assert!(query_chunks(&tr_reopened, dense_table_id, "kb", "docs/bad.md")?.is_empty());
+    assert!(!query_chunks(&tr_reopened, bm25_table_id, "kb", "docs/good.md")?.is_empty());
+
+    mock.set_fail_503(false);
+    let report = rag_reopened.replay_dlq(Some(&dense_policy.policy_id), 10)?;
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.recovered, 1);
+    assert_eq!(report.still_failing, 0);
+    assert!(rag_reopened.list_dlq(None)?.is_empty());
+    assert_eq!(rag_reopened.stats(&dense_policy.policy_id)?.dlq_count, 0);
+    assert_eq!(
+        rag_reopened.stats(&dense_policy.policy_id)?.indexed_objects,
+        1
+    );
+    assert!(!query_chunks(&tr_reopened, dense_table_id, "kb", "docs/bad.md")?.is_empty());
     Ok(())
 }
 

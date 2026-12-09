@@ -454,22 +454,8 @@ impl AutoRagRuntime {
                     && !outcome.succeeded
                 {
                     self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                    if outcome.dlq_entry_id.is_none() {
-                        model::log::warn(
-                            "auto-rag",
-                            "Auto-RAG failure could not be encoded for DLQ replay",
-                            &[
-                                model::log::Field::str("event_id", &event.event_id),
-                                model::log::Field::str("policy_id", policy_id),
-                                model::log::Field::str(
-                                    "error",
-                                    outcome.error.as_deref().unwrap_or_default(),
-                                ),
-                            ],
-                        );
-                    }
                 }
-                // A retry only visits unfinished policies. Failed outcomes are complete.
+                // A retry only visits unfinished policies. Failed outcomes are durably in DLQ.
                 pending.ids.pop_front();
             }
             Ok(())

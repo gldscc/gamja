@@ -19,7 +19,9 @@ use crate::{
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
     AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
-    codec::{AutoRagDlqRecord, decode_policy, encode_chunk_index, encode_dlq_record},
+    codec::{
+        AutoRagDlqRecord, bound_dlq_error, decode_policy, encode_chunk_index, encode_dlq_record,
+    },
 };
 #[cfg(test)]
 use contracts::events::CloudEvent;
@@ -355,7 +357,7 @@ impl AutoRagWorker {
                     Err(err) => {
                         report.still_failing += 1;
                         rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
-                        rec.entry.error = err.to_string();
+                        rec.entry.error = bound_dlq_error(&err.to_string());
                         rec.entry.failed_at_ms = now_ms();
                         let raw_rec = encode_dlq_record(&rec)?;
                         self.commit_dlq_failure(
@@ -401,39 +403,37 @@ impl AutoRagWorker {
         event: &AutoRagObjectEvent,
         err: &Error,
     ) -> Result<AutoRagProcessOutcome> {
-        let err_str = err.to_string();
         let entry_id = next_dlq_entry_id(event.timestamp_ms);
-        let dlq_rec = AutoRagDlqRecord {
-            entry: AutoRagDlqEntry {
+        let dlq_rec = AutoRagDlqRecord::bounded(
+            AutoRagDlqEntry {
                 entry_id: entry_id.clone(),
                 policy_id: policy.policy_id.clone(),
                 event_type: event.kind.as_str().to_owned(),
                 bucket: event.bucket.clone(),
                 object_key: event.object_key.clone(),
-                error: err_str.clone(),
+                error: err.to_string(),
                 retry_count: 0,
                 failed_at_ms: now_ms(),
             },
-            event: event.clone(),
-        };
-        let (dlq_entry_id, error) = match encode_dlq_record(&dlq_rec) {
-            Ok(encoded) => {
-                let d_key = dlq_key(&policy.policy_id, &entry_id);
-                self.commit_dlq_failure(&policy.policy_id, &d_key, encoded, &err_str, true)?;
-                (Some(entry_id), err_str)
-            }
-            // Codec bounds cannot change on retry. Commit errors still propagate to the caller.
-            Err(Error::InvalidArgument(message)) => (None, message.into_owned()),
-            Err(err) => return Err(err),
-        };
+            event.clone(),
+        );
+        let encoded = encode_dlq_record(&dlq_rec)?;
+        let d_key = dlq_key(&policy.policy_id, &entry_id);
+        self.commit_dlq_failure(
+            &policy.policy_id,
+            &d_key,
+            encoded,
+            &dlq_rec.entry.error,
+            true,
+        )?;
         Ok(AutoRagProcessOutcome {
             policy_id: policy.policy_id.clone(),
             succeeded: false,
             indexed_chunks: 0,
             skipped_unchanged_chunks: 0,
             deleted_chunks: 0,
-            dlq_entry_id,
-            error: Some(error),
+            dlq_entry_id: Some(entry_id),
+            error: Some(dlq_rec.entry.error),
         })
     }
 
@@ -510,7 +510,7 @@ impl AutoRagWorker {
                 stats.failed_events = stats.failed_events.saturating_add(1);
                 stats.dlq_count = stats.dlq_count.saturating_add(1);
             }
-            stats.last_error = Some(err_msg.to_owned());
+            stats.last_error = Some(bound_dlq_error(err_msg));
             let encoded_stats = encode_stats_inline(&stats)?;
             let old_raw = tx.get(key)?;
             let stored = encode_tagged_record_tx(tx, payload.clone(), old_raw.as_deref())?;
