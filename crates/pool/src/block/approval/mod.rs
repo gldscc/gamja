@@ -222,7 +222,7 @@ impl Mutation {
 /// A bounded read overlay keyed by physical proof slot. The journal cannot
 /// reuse a slot until the old decision is present in the checkpoint tree.
 pub struct View {
-    entries: SlotWindow<Arc<Published>>,
+    entries: SlotWindow<Published>,
     store: Arc<Store>,
     _pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
 }

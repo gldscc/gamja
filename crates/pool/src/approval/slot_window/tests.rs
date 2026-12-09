@@ -62,10 +62,10 @@ impl SlotEntry for TestRow {
 
 struct SlotWindowFixture {
     _dir: tempfile::TempDir,
+    store: Arc<Store>,
     executor: Executor<Footprint, u64, 4>,
-    eager: SlotWindow<Arc<TestRow>>,
-    lazy: SlotWindow<Arc<TestRow>>,
-    wrong: SlotWindow<Arc<TestRow>>,
+    window: SlotWindow<TestRow>,
+    wrong: SlotWindow<TestRow>,
 }
 
 impl SlotWindowFixture {
@@ -92,14 +92,13 @@ impl SlotWindowFixture {
             |_, _, _| unreachable!("fresh journal"),
         )?;
         let executor = Executor::<Footprint, u64, 4>::new(journal)?;
-        let eager = SlotWindow::<Arc<TestRow>>::new(store.clone(), "eager")?;
-        let lazy = SlotWindow::<Arc<TestRow>>::lazy(store, "lazy");
-        let wrong = SlotWindow::<Arc<TestRow>>::new(other, "wrong")?;
+        let window = SlotWindow::<TestRow>::new(store.clone(), "window")?;
+        let wrong = SlotWindow::<TestRow>::new(other, "wrong")?;
         Ok(Self {
             _dir: dir,
+            store,
             executor,
-            eager,
-            lazy,
+            window,
             wrong,
         })
     }
@@ -138,8 +137,7 @@ impl SlotWindowFixture {
                                     Err(Error::Corruption(_))
                                 ));
                             }
-                            self.eager.insert(&payload, record, row.clone())?;
-                            self.lazy.insert(&payload, record, row)
+                            self.window.insert(&payload, record, row)
                         })
                         .map(|_| ());
                     BatchOutcomes::single((rec, res))
@@ -153,7 +151,7 @@ impl SlotWindowFixture {
             .1
     }
 
-    fn retire_both(&self, n: usize, check_wrong: bool) -> Result<usize> {
+    fn retire_window(&self, n: usize, check_wrong: bool) -> Result<usize> {
         let summary = self.executor.checkpoint_prepared(
             n,
             |_| Ok(()),
@@ -162,8 +160,7 @@ impl SlotWindowFixture {
                 if check_wrong {
                     assert!(matches!(self.wrong.retire(cut), Err(Error::Conflict(_))));
                 }
-                self.eager.retire(cut)?;
-                self.lazy.retire(cut)
+                self.window.retire(cut)
             },
         )?;
         Ok(summary.count())
@@ -173,14 +170,13 @@ impl SlotWindowFixture {
 #[test]
 fn slot_window_idle_fast_path_skips_scan() -> Result<()> {
     let fx = SlotWindowFixture::new()?;
+    assert_eq!(fx.window.occupied_count(), 0);
+    assert!(!fx.window.any(|_| unreachable!())?);
+    assert_eq!(fx.window.read_slots(|| 99usize, |_| unreachable!())?, 99);
     assert_eq!(
-        (fx.eager.occupied_count(), fx.lazy.occupied_count()),
-        (0, 0)
-    );
-    assert!(!fx.eager.any(|_| unreachable!())? && !fx.lazy.any(|_| unreachable!())?);
-    assert_eq!(fx.lazy.read_slots(|| 99usize, |_| unreachable!())?, 99);
-    assert_eq!(
-        fx.lazy.snapshot_and_read(|| 42usize, |_| unreachable!())?.1,
+        fx.window
+            .snapshot_and_read(|| 42usize, |_| unreachable!())?
+            .1,
         42
     );
     Ok(())
@@ -192,18 +188,12 @@ fn slot_window_insert_rejects_foreign_store_and_retires_to_idle() -> Result<()> 
     for k in 0..3u64 {
         fx.commit_tag(k, k + 1, true)?;
     }
-    assert_eq!(
-        (fx.eager.occupied_count(), fx.lazy.occupied_count()),
-        (3, 3)
-    );
-    assert!(fx.eager.any(|r| r.tag == 2)? && fx.lazy.any(|r| r.tag == 3)?);
+    assert_eq!(fx.window.occupied_count(), 3);
+    assert!(fx.window.any(|r| r.tag == 2)? && fx.window.any(|r| r.tag == 3)?);
 
-    assert_eq!(fx.retire_both(3, true)?, 3);
-    assert_eq!(
-        (fx.eager.occupied_count(), fx.lazy.occupied_count()),
-        (0, 0)
-    );
-    assert!(!fx.eager.any(|_| unreachable!())? && !fx.lazy.any(|_| unreachable!())?);
+    assert_eq!(fx.retire_window(3, true)?, 3);
+    assert_eq!(fx.window.occupied_count(), 0);
+    assert!(!fx.window.any(|_| unreachable!())?);
     Ok(())
 }
 
@@ -213,14 +203,306 @@ fn slot_window_wraparound_replaces_and_retires_across_slot_cycles() -> Result<()
     for round in 0..(SLOTS + 10) {
         fx.commit_tag(round % 2, round + 4, false)?;
         if round % (SLOTS / 2) == (SLOTS / 2) - 1 {
-            fx.retire_both((SLOTS / 2) as usize, false)?;
+            fx.retire_window((SLOTS / 2) as usize, false)?;
         }
     }
-    assert!(fx.retire_both(SLOTS as usize, false)? > 0);
+    assert!(fx.retire_window(SLOTS as usize, false)? > 0);
+    assert_eq!(fx.window.occupied_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn slot_window_held_readers_keep_store_budget_constant() -> Result<()> {
+    let fx = SlotWindowFixture::new()?;
+
+    // Verify SlotWindow::new reserves exactly one fixed table lease and releases it on drop.
+    let before_new = fx.store.budget_stats().used_bytes;
+    let extra = SlotWindow::<TestRow>::new(fx.store.clone(), "budget-probe")?;
+    let expected_lease = WINDOW * size_of::<ArcSwapOption<TestRow>>();
     assert_eq!(
-        (fx.eager.occupied_count(), fx.lazy.occupied_count()),
-        (0, 0)
+        fx.store.budget_stats().used_bytes - before_new,
+        expected_lease
     );
+    drop(extra);
+    assert_eq!(fx.store.budget_stats().used_bytes, before_new);
+
+    // Warm up both journal lanes and seed one entry so the parked reader enters read_slots.
+    fx.commit_tag(0, 1, false)?;
+    fx.commit_tag(1, 2, false)?;
+    fx.retire_window(1, false)?;
+    let pinned_bytes = |store: &Store| {
+        let stats = store.budget_stats();
+        stats.used_bytes.saturating_sub(stats.cache_bytes)
+    };
+    let baseline_pinned = pinned_bytes(&fx.store);
+
+    let reader_entered = AtomicBool::new(false);
+    let release_reader = AtomicBool::new(false);
+    let mut retained_rows: Vec<Arc<TestRow>> = Vec::new();
+    thread::scope(|s| -> Result<()> {
+        let _release_guard = StopOnDrop(&release_reader);
+        let reader = s.spawn(|| -> Result<usize> {
+            fx.window.read_slots(
+                || 0usize,
+                |slots| {
+                    reader_entered.store(true, Ordering::Release);
+                    wait_until(
+                        WAIT_TIMEOUT,
+                        || release_reader.load(Ordering::Acquire),
+                        "reader release signal",
+                    );
+                    Ok(slots.iter().flatten().count())
+                },
+            )
+        });
+
+        wait_until(
+            WAIT_TIMEOUT,
+            || reader_entered.load(Ordering::Acquire),
+            "reader to enter read_slots",
+        );
+
+        for round in 0..32u64 {
+            // Verify SlotWindow::insert itself reserves zero Store budget bytes.
+            let r = fx.executor.register(Footprint::Single([Access {
+                resource: Resource::TableKv(round % 2),
+                start: 0,
+                end: 1,
+                write: true,
+            }]))?;
+            fx.executor.prepared(r, round + 10)?;
+            fx.executor
+                .dispatch_batch(Duration::ZERO, |work| match work {
+                    Work::Mutations(items, pub_) => {
+                        let (rec, tag) = items.into_iter().next().unwrap();
+                        let mut encoded = [0u8; Decision::HEADER_BYTES + 4];
+                        encoded[Decision::HEADER_BYTES..].copy_from_slice(b"TST1");
+                        let mut records = [BatchRecord {
+                            batch_index: 0,
+                            epoch: tag,
+                            encoded: &mut encoded,
+                            descriptor: &[],
+                            frames: &[],
+                        }];
+                        let res = pub_
+                            .commit_batch(&mut records, |_, payload, record| {
+                                let row = Arc::new(TestRow {
+                                    incarnation: payload.incarnation(),
+                                    sequence: record.sequence(),
+                                    tag,
+                                });
+                                let before = fx.store.budget_stats().used_bytes;
+                                fx.window.insert(&payload, record, row)?;
+                                assert_eq!(fx.store.budget_stats().used_bytes, before);
+                                Ok(())
+                            })
+                            .map(|_| ());
+                        BatchOutcomes::single((rec, res))
+                    }
+                    Work::Barrier(..) => unreachable!(),
+                })?
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .1?;
+
+            fx.window.read_slots(
+                || (),
+                |slots| {
+                    retained_rows.extend(slots.iter().flatten().cloned());
+                    Ok(())
+                },
+            )?;
+            if round % 4 == 3 {
+                // Verify SlotWindow::retire itself reserves zero Store budget bytes.
+                fx.executor.checkpoint_prepared(
+                    4,
+                    |_| Ok(()),
+                    |_, tx, _, _, _| Ok((tx, true)),
+                    |cut| {
+                        let before = fx.store.budget_stats().used_bytes;
+                        fx.window.retire(cut)?;
+                        assert_eq!(fx.store.budget_stats().used_bytes, before);
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+
+        release_reader.store(true, Ordering::Release);
+        assert_eq!(reader.join().expect("reader thread panicked")?, 1);
+        Ok(())
+    })?;
+
+    assert!(!retained_rows.is_empty());
+    assert!(fx.retire_window(SLOTS as usize, false)? > 0);
+    assert_eq!(fx.window.occupied_count(), 0);
+    // Overall pinned Store memory leases remain constant (zero leaked slot-array leases).
+    assert_eq!(pinned_bytes(&fx.store), baseline_pinned);
+    drop(retained_rows);
+    Ok(())
+}
+
+fn exhaust_store_budget(store: &Store) -> Result<Vec<MemoryLease>> {
+    let mut pins = Vec::new();
+    let budget = store.memory_telemetry().budget;
+    let mut step = usize::try_from(budget.budget_bytes).expect("budget fits usize");
+    while step > 0 {
+        match store.reserve_memory(step) {
+            Ok(lease) => pins.push(lease),
+            Err(Error::ResourceExhausted(_)) => step /= 2,
+            Err(err) => return Err(err),
+        }
+    }
+    assert!(matches!(
+        store.reserve_memory(1),
+        Err(Error::ResourceExhausted(_))
+    ));
+    Ok(pins)
+}
+
+#[test]
+fn slot_window_zero_remaining_budget_allows_insert_and_retire() -> Result<()> {
+    let fx = SlotWindowFixture::new()?;
+
+    for round in 0..8u64 {
+        let r = fx.executor.register(Footprint::Single([Access {
+            resource: Resource::TableKv(round % 2),
+            start: 0,
+            end: 1,
+            write: true,
+        }]))?;
+        fx.executor.prepared(r, round + 1)?;
+        fx.executor
+            .dispatch_batch(Duration::ZERO, |work| match work {
+                Work::Mutations(items, pub_) => {
+                    let (rec, tag) = items.into_iter().next().unwrap();
+                    let mut encoded = [0u8; Decision::HEADER_BYTES + 4];
+                    encoded[Decision::HEADER_BYTES..].copy_from_slice(b"TST1");
+                    let mut records = [BatchRecord {
+                        batch_index: 0,
+                        epoch: tag,
+                        encoded: &mut encoded,
+                        descriptor: &[],
+                        frames: &[],
+                    }];
+                    let res = pub_
+                        .commit_batch(&mut records, |_, payload, record| {
+                            let row = Arc::new(TestRow {
+                                incarnation: payload.incarnation(),
+                                sequence: record.sequence(),
+                                tag,
+                            });
+                            let _pins = exhaust_store_budget(&fx.store)?;
+                            fx.window.insert(&payload, record, row)
+                        })
+                        .map(|_| ());
+                    BatchOutcomes::single((rec, res))
+                }
+                Work::Barrier(..) => unreachable!(),
+            })?
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .1?;
+    }
+    assert_eq!(fx.window.occupied_count(), 8);
+
+    {
+        let _pins = exhaust_store_budget(&fx.store)?;
+        assert!(fx.window.any(|r| r.tag == 8)?);
+        assert_eq!(
+            fx.window
+                .read_slots(|| 0usize, |slots| Ok(slots.iter().flatten().count()))?,
+            8
+        );
+    }
+
+    let summary = fx.executor.checkpoint_prepared(
+        8,
+        |_| Ok(()),
+        |_, tx, _, _, _| Ok((tx, true)),
+        |cut| {
+            let _pins = exhaust_store_budget(&fx.store)?;
+            fx.window.retire(cut)
+        },
+    )?;
+    assert_eq!(summary.count(), 8);
+    assert_eq!(fx.window.occupied_count(), 0);
+    assert!(!fx.window.any(|_| unreachable!())?);
+
+    // Confirm ApprovalJournal remains unfenced and accepts follow-up commits + retirement.
+    fx.commit_tag(0, 99, false)?;
+    assert_eq!(fx.retire_window(1, false)?, 1);
+    Ok(())
+}
+
+#[test]
+fn slot_window_poisoned_lock_fails_closed_for_readers_and_retire() -> Result<()> {
+    let fx = SlotWindowFixture::new()?;
+    fx.commit_tag(0, 1, false)?;
+
+    // Poison write_lock mid-WriteSeqGuard so generation stays odd and lock is poisoned.
+    let join = thread::scope(|s| {
+        s.spawn(|| {
+            let _write = fx.window.write_lock.lock().unwrap();
+            let _seq = WriteSeqGuard::enter(&fx.window.generation);
+            panic!("simulated SlotWindow write panic");
+        })
+        .join()
+    });
+    assert!(join.is_err());
+    assert!(fx.window.write_lock.is_poisoned());
+    assert_eq!(fx.window.generation.load(Ordering::Acquire) & 1, 1);
+
+    assert!(matches!(
+        fx.window.any(|_| true),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        fx.window.read_slots(|| (), |_| Ok(())),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        fx.window.snapshot_and_read(|| (), |_| Ok(())),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        fx.retire_window(1, false),
+        Err(Error::OutcomeUnknown(_))
+    ));
+
+    // Also verify an idle window with even generation fails closed when poisoned.
+    let idle = SlotWindow::<TestRow>::new(fx.store.clone(), "idle-poisoned")?;
+    let idle_join = thread::scope(|s| {
+        s.spawn(|| {
+            let _write = idle.write_lock.lock().unwrap();
+            panic!("simulated idle poison");
+        })
+        .join()
+    });
+    assert!(idle_join.is_err());
+    assert!(idle.write_lock.is_poisoned());
+    assert_eq!(idle.generation.load(Ordering::Acquire) & 1, 0);
+
+    assert!(matches!(idle.any(|_| true), Err(Error::OutcomeUnknown(_))));
+    assert!(matches!(
+        idle.read_slots(|| (), |_| Ok(())),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        idle.snapshot_and_read(|| (), |_| Ok(())),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let idle_retire = fx.executor.checkpoint_prepared(
+        1,
+        |_| Ok(()),
+        |_, tx, _, _, _| Ok((tx, true)),
+        |cut| idle.retire(cut),
+    );
+    assert!(matches!(idle_retire, Err(Error::OutcomeUnknown(_))));
     Ok(())
 }
 
