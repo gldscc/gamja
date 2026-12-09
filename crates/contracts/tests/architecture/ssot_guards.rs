@@ -71,45 +71,17 @@ const KV_COMMIT_SSOT_TARGETS: &[(&str, &str)] = &[
     ("crates/pool/src/approval/table_kv.rs", "apply_ops_to_store"),
 ];
 
-fn line_uses_raw_hot_path_thread(rel: &str, masked: &str) -> bool {
-    if masked.contains("thread::scope") || masked.contains("thread::spawn") {
-        return true;
-    }
-    let builder_allowed = LONG_LIVED_DAEMON_BUILDER_ALLOWLIST.contains(&rel);
-    if masked.contains("thread::Builder::new") && !builder_allowed {
-        return true;
-    }
-    let trimmed = masked.trim();
-    if trimmed.starts_with("use ")
-        && trimmed.contains("thread::")
-        && let Some((_, tail)) = trimmed.split_once("thread::")
-    {
-        let idents = rust_identifiers(tail);
-        if idents.contains(&"scope")
-            || idents.contains(&"spawn")
-            || (idents.contains(&"Builder") && !builder_allowed)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn scan_hot_path_raw_threads(rel: &str, cleaned_lines: &[(usize, String)]) -> Vec<String> {
-    let mut violations = Vec::new();
-    for (line_no, code) in cleaned_lines {
-        let masked = mask_rust_string_literals(code);
-        let trimmed = masked.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if line_uses_raw_hot_path_thread(rel, trimmed) {
-            violations.push(format!(
-                "{rel}:{line_no}: forbidden raw thread spawn/scope on hot path (use model::exec::FanoutPool): {trimmed}"
-            ));
-        }
-    }
-    violations
+    let allow_builder = LONG_LIVED_DAEMON_BUILDER_ALLOWLIST.contains(&rel);
+    super::meta_guards::find_raw_thread_uses(cleaned_lines, true, allow_builder)
+        .into_iter()
+        .map(|hit| {
+            format!(
+                "{rel}:{}: forbidden raw thread spawn/scope on hot path (use model::exec::FanoutPool): {}",
+                hit.line_no, hit.snippet
+            )
+        })
+        .collect()
 }
 
 fn scan_controller_unpooled_tls_clients(
@@ -7213,7 +7185,11 @@ const WAVE18A_SCAN_ALLOWED_PREFIXES: &[&str] = &[
     "apps/console/",
 ];
 
-fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
+fn scan_wave18a_source_with_forbidden_traits(
+    rel: &str,
+    content: &str,
+    forbidden_scan_traits: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
     let prod_lines = extract_production_lines(content);
     let cleaned = strip_rust_comments(&prod_lines);
     let mut violations = Vec::new();
@@ -7227,10 +7203,28 @@ fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
         if masked.trim().is_empty() {
             continue;
         }
-        if !scan_allowed && (masked.contains("TableScanPort") || masked.contains("ScanReq")) {
-            violations.push(format!(
-                "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
-            ));
+        if !scan_allowed {
+            let idents = rust_identifiers(&masked);
+            if idents.contains(&"ScanReq") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
+                ));
+            } else if let Some((trait_name, chain)) = idents.iter().find_map(|ident| {
+                forbidden_scan_traits
+                    .get(*ident)
+                    .map(|chain| (*ident, chain))
+            }) {
+                if trait_name == "TableScanPort" {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
+                    ));
+                } else {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden scan port `{trait_name}` (inherits `TableScanPort`: {}) in production code outside allowlisted scan owners (use indexed `QueryReq`)",
+                        chain.join(" -> ")
+                    ));
+                }
+            }
         }
         if rel == "crates/gateway-kit/src/security.rs" && masked.contains("serde_json::from_slice")
         {
@@ -7269,28 +7263,39 @@ fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
     violations
 }
 
+fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let local_defs = super::meta_guards::extract_trait_defs(&cleaned);
+    let forbidden_scan_traits =
+        super::meta_guards::transitive_subtraits_of(&local_defs, "TableScanPort");
+    scan_wave18a_source_with_forbidden_traits(rel, content, &forbidden_scan_traits)
+}
+
 #[test]
 fn wave18a_scan_port_failclosed_guards() {
     let root = workspace_root();
 
-    // 1. Verify `TablePort` has zero `fn scan(` and `pub trait TableScanPort` exists.
+    // 1. Verify `TablePort` has zero `fn scan(`, does not inherit `TableScanPort` directly or
+    //    transitively, and `pub trait TableScanPort` exists.
     let ports_rel = "crates/contracts/src/table/ports.rs";
     let ports_src = model::fs::read_text(&root.join(ports_rel), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {ports_rel}: {e}"));
-    let table_port_start = ports_src
-        .find("pub trait TablePort")
-        .expect("TablePort trait missing");
-    let table_scan_port_start = ports_src
-        .find("pub trait TableScanPort")
-        .expect("TableScanPort trait missing");
+    let ports_cleaned = strip_rust_comments(&extract_production_lines(&ports_src));
+    let ports_defs = super::meta_guards::extract_trait_defs(&ports_cleaned);
     assert!(
-        table_scan_port_start > table_port_start,
-        "expected TableScanPort after TablePort"
+        ports_defs.iter().any(|d| d.name == "TablePort"),
+        "{ports_rel}: TablePort trait missing"
     );
-    let table_port_block = &ports_src[table_port_start..table_scan_port_start];
     assert!(
-        !table_port_block.contains("fn scan("),
-        "{ports_rel}: `TablePort` must not expose `fn scan(` (isolated in `TableScanPort`)"
+        ports_defs.iter().any(|d| d.name == "TableScanPort"),
+        "{ports_rel}: TableScanPort trait missing"
+    );
+    let port_violations = super::meta_guards::scan_table_port_no_scan(ports_rel, &ports_cleaned);
+    assert!(
+        port_violations.is_empty(),
+        "{ports_rel}: `TablePort` scan isolation violations:\n  - {}",
+        port_violations.join("\n  - ")
     );
 
     // 2. Verify required `code: String` on `DomainErrorEnvelope`.
@@ -7302,15 +7307,36 @@ fn wave18a_scan_port_failclosed_guards() {
         "{http_json_rel}: `DomainErrorEnvelope` must require `code: String`"
     );
 
-    // 3. Scan every production `.rs` file across `crates/` and `apps/`.
-    let mut violations = Vec::new();
-    for (rel, path) in &collect_production_rs_files(&root) {
+    // 3. Build workspace-wide trait supertrait graph to catch cross-file transitive inheritance
+    //    from `TableScanPort`, then scan every production `.rs` file across `crates/` and `apps/`.
+    let mut loaded_files = Vec::new();
+    let mut all_trait_defs = Vec::new();
+    for (rel, path) in collect_production_rs_files(&root) {
         if rel == SSOT_GUARDS_REL {
             continue;
         }
-        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+        let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        violations.extend(scan_wave18a_source(rel, &content));
+        let cleaned = strip_rust_comments(&extract_production_lines(&content));
+        all_trait_defs.extend(super::meta_guards::extract_trait_defs(&cleaned));
+        loaded_files.push((rel, content));
+    }
+
+    let forbidden_scan_traits =
+        super::meta_guards::transitive_subtraits_of(&all_trait_defs, "TableScanPort");
+    let mut violations = Vec::new();
+    if let Some(chain) = forbidden_scan_traits.get("TablePort") {
+        violations.push(format!(
+            "{ports_rel}: `TablePort` transitively inherits `TableScanPort` across workspace ({})",
+            chain.join(" -> ")
+        ));
+    }
+    for (rel, content) in &loaded_files {
+        violations.extend(scan_wave18a_source_with_forbidden_traits(
+            rel,
+            content,
+            &forbidden_scan_traits,
+        ));
     }
     assert!(
         violations.is_empty(),
@@ -7355,5 +7381,52 @@ fn wave18a_scan_port_failclosed_guards() {
         )
         .len(),
         3
+    );
+
+    // 5. D4 cross-file transitive supertrait bypass check: a subtrait defined in an allowlisted
+    //    crate (`FullTablePort: TableScanPort`) must still be forbidden in non-allowlisted crates.
+    let allowlisted_subtrait_src = r#"
+        pub trait ScanHelper: TableScanPort {}
+        pub trait FullTablePort: ScanHelper + Send {}
+    "#;
+    let subtrait_defs = super::meta_guards::extract_trait_defs(&strip_rust_comments(
+        &extract_production_lines(allowlisted_subtrait_src),
+    ));
+    let subtrait_chains =
+        super::meta_guards::transitive_subtraits_of(&subtrait_defs, "TableScanPort");
+    let consumer_bypass = r#"
+        fn bad<T>(_t: &T) where T: FullTablePort {}
+    "#;
+    let consumer_hits = scan_wave18a_source_with_forbidden_traits(
+        "crates/auth/src/table_store.rs",
+        consumer_bypass,
+        &subtrait_chains,
+    );
+    assert_eq!(
+        consumer_hits.len(),
+        1,
+        "D4 regression: transitive subtrait `where T: FullTablePort` must be caught: {consumer_hits:?}"
+    );
+    assert!(
+        consumer_hits[0].contains("FullTablePort -> ScanHelper -> TableScanPort"),
+        "expected full inheritance chain in violation: {consumer_hits:?}"
+    );
+
+    // 6. D3 hot-path aliased `std::thread::scope` / `spawn` bypass check.
+    let hot_path_alias = r#"
+        use std::thread::{self as worker, scope as scoped};
+        fn hot() {
+            worker::spawn(|| {});
+            scoped(|_| {});
+        }
+    "#;
+    let hot_hits = scan_hot_path_raw_threads(
+        "crates/table/src/engine/hot.rs",
+        &strip_rust_comments(&extract_production_lines(hot_path_alias)),
+    );
+    assert_eq!(
+        hot_hits.len(),
+        3,
+        "D3 regression: hot-path aliased thread::scope/spawn must be caught: {hot_hits:?}"
     );
 }

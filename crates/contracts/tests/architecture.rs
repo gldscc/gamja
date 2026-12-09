@@ -703,75 +703,457 @@ fn is_test_only_file(rel: &str) -> bool {
     rel.contains("/tests/")
         || rel.contains("/benches/")
         || rel.contains("/test_support/")
-        || rel.contains("/test_helpers/")
         || file_name == "tests.rs"
         || file_name.ends_with("_tests.rs")
         || file_name == "test_support.rs"
-        || file_name == "test_helpers.rs"
 }
 
-fn is_cfg_test_attr(trimmed: &str) -> bool {
-    trimmed.starts_with("#[cfg(test)]")
-        || (trimmed.starts_with("#[cfg(all(") && trimmed.contains("test"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgTokKind<'a> {
+    Hash,
+    Bang,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Semi,
+    Comma,
+    Eq,
+    Ident(&'a str),
+    Other,
 }
 
-/// Extract production lines `(1-based line_no, text)` by stripping `#[cfg(test)]` items/blocks.
+#[derive(Debug, Clone, Copy)]
+struct CfgTok<'a> {
+    line_idx: usize,
+    kind: CfgTokKind<'a>,
+}
+
+/// Lex Rust source into structural tokens while skipping `//` comments, nested `/* ... */`
+/// comments, normal/byte/c string literals, raw string literals, and char/byte-char literals.
+fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
+    let bytes = content.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut line_idx = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_idx += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment `//...`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line_idx += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        if let Some((prefix_len, hashes)) = detect_raw_string_start(bytes, i) {
+            i += prefix_len;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    line_idx += 1;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'"'
+                    && i + 1 + hashes <= bytes.len()
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(CfgTok {
+                line_idx,
+                kind: CfgTokKind::Other,
+            });
+            continue;
+        }
+        // Normal / byte / c string literal: `"..."`, `b"..."`, `c"..."`
+        let is_prefixed_str = (b == b'b' || b == b'c')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'"'
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'));
+        if b == b'"' || is_prefixed_str {
+            i += if is_prefixed_str { 2 } else { 1 };
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    line_idx += 1;
+                    i += 1;
+                } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        line_idx += 1;
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(CfgTok {
+                line_idx,
+                kind: CfgTokKind::Other,
+            });
+            continue;
+        }
+        // Char / byte-char literal: `'{'`, `'\''`, `'\u{7b}'`, `b'{'`
+        if let Some(char_len) = detect_char_literal_len(content, i) {
+            line_idx += content[i..i + char_len].matches('\n').count();
+            i += char_len;
+            tokens.push(CfgTok {
+                line_idx,
+                kind: CfgTokKind::Other,
+            });
+            continue;
+        }
+        // Identifier
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(CfgTok {
+                line_idx,
+                kind: CfgTokKind::Ident(&content[start..i]),
+            });
+            continue;
+        }
+        // Structural punctuation
+        let kind = match b {
+            b'#' => CfgTokKind::Hash,
+            b'!' => CfgTokKind::Bang,
+            b'[' => CfgTokKind::LBracket,
+            b']' => CfgTokKind::RBracket,
+            b'(' => CfgTokKind::LParen,
+            b')' => CfgTokKind::RParen,
+            b'{' => CfgTokKind::LBrace,
+            b'}' => CfgTokKind::RBrace,
+            b';' => CfgTokKind::Semi,
+            b',' => CfgTokKind::Comma,
+            b'=' => CfgTokKind::Eq,
+            _ => {
+                // Advance safely by UTF-8 char width for non-ASCII characters.
+                let ch = content[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+                tokens.push(CfgTok {
+                    line_idx,
+                    kind: CfgTokKind::Other,
+                });
+                continue;
+            }
+        };
+        tokens.push(CfgTok { line_idx, kind });
+        i += 1;
+    }
+
+    tokens
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgProdVal {
+    AlwaysFalse,
+    AlwaysTrue,
+    Unknown,
+}
+
+fn find_matching_delim(
+    tokens: &[CfgTok<'_>],
+    open_idx: usize,
+    open: CfgTokKind<'_>,
+    close: CfgTokKind<'_>,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.kind == open {
+            depth += 1;
+        } else if tok.kind == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate a `cfg(...)` predicate under production compilation (`test = false`).
+/// Returns `(value, mentions_test)`.
+fn eval_cfg_predicate(tokens: &[CfgTok<'_>]) -> (CfgProdVal, bool) {
+    let Some(first) = tokens.first() else {
+        return (CfgProdVal::Unknown, false);
+    };
+    let CfgTokKind::Ident(name) = first.kind else {
+        return (CfgProdVal::Unknown, false);
+    };
+
+    match tokens.get(1).map(|t| t.kind) {
+        Some(CfgTokKind::LParen) => {
+            let Some(close_idx) =
+                find_matching_delim(tokens, 1, CfgTokKind::LParen, CfgTokKind::RParen)
+            else {
+                return (CfgProdVal::Unknown, false);
+            };
+            let args = split_top_level_commas(&tokens[2..close_idx]);
+            match name {
+                "not" => {
+                    if args.len() != 1 {
+                        return (CfgProdVal::Unknown, false);
+                    }
+                    let (inner, mentions_test) = eval_cfg_predicate(args[0]);
+                    let flipped = match inner {
+                        CfgProdVal::AlwaysFalse => CfgProdVal::AlwaysTrue,
+                        CfgProdVal::AlwaysTrue => CfgProdVal::AlwaysFalse,
+                        CfgProdVal::Unknown => CfgProdVal::Unknown,
+                    };
+                    (flipped, mentions_test)
+                }
+                "all" => {
+                    let mut val = CfgProdVal::AlwaysTrue;
+                    let mut mentions_test = false;
+                    for arg in args {
+                        let (child_val, child_test) = eval_cfg_predicate(arg);
+                        mentions_test |= child_test;
+                        match child_val {
+                            CfgProdVal::AlwaysFalse => val = CfgProdVal::AlwaysFalse,
+                            CfgProdVal::Unknown if val == CfgProdVal::AlwaysTrue => {
+                                val = CfgProdVal::Unknown;
+                            }
+                            _ => {}
+                        }
+                    }
+                    (val, mentions_test)
+                }
+                "any" => {
+                    let mut val = CfgProdVal::AlwaysFalse;
+                    let mut mentions_test = false;
+                    for arg in args {
+                        let (child_val, child_test) = eval_cfg_predicate(arg);
+                        mentions_test |= child_test;
+                        match child_val {
+                            CfgProdVal::AlwaysTrue => val = CfgProdVal::AlwaysTrue,
+                            CfgProdVal::Unknown if val == CfgProdVal::AlwaysFalse => {
+                                val = CfgProdVal::Unknown;
+                            }
+                            _ => {}
+                        }
+                    }
+                    (val, mentions_test)
+                }
+                _ => (CfgProdVal::Unknown, false),
+            }
+        }
+        Some(CfgTokKind::Eq) => (CfgProdVal::Unknown, false),
+        None => {
+            if name == "test" {
+                (CfgProdVal::AlwaysFalse, true)
+            } else {
+                (CfgProdVal::Unknown, false)
+            }
+        }
+        _ => (CfgProdVal::Unknown, false),
+    }
+}
+
+fn split_top_level_commas<'a>(tokens: &'a [CfgTok<'a>]) -> Vec<&'a [CfgTok<'a>]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            CfgTokKind::LParen => paren_depth += 1,
+            CfgTokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+            CfgTokKind::Comma if paren_depth == 0 => {
+                if start < idx {
+                    parts.push(&tokens[start..idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+/// Returns true iff `attr_body` (tokens inside `#[...]` or `#![...]`) is `cfg(<pred>)` where
+/// `<pred>` is guaranteed false when `cfg(test)` is false (e.g. `#[cfg(test)]`,
+/// `#[cfg(all(test, unix))]`, `#[cfg(not(not(test)))]`, but NOT `#[cfg(all(not(test)))]`
+/// and NOT `#[cfg(any(test, feature = "foo"))]`).
+fn is_cfg_test_attr_body(attr_body: &[CfgTok<'_>]) -> bool {
+    if attr_body.len() < 3 {
+        return false;
+    }
+    if attr_body[0].kind != CfgTokKind::Ident("cfg") || attr_body[1].kind != CfgTokKind::LParen {
+        return false;
+    }
+    let Some(close_idx) = find_matching_delim(attr_body, 1, CfgTokKind::LParen, CfgTokKind::RParen)
+    else {
+        return false;
+    };
+    if close_idx + 1 != attr_body.len() {
+        return false;
+    }
+    let (val, mentions_test) = eval_cfg_predicate(&attr_body[2..close_idx]);
+    val == CfgProdVal::AlwaysFalse && mentions_test
+}
+
+/// Extract production lines `(1-based line_no, text)` by stripping `#[cfg(test)]` items/blocks
+/// with proper `cfg(...)` predicate evaluation and lexer-aware brace tracking.
 fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
     let lines: Vec<&str> = content.lines().collect();
-    if lines
-        .iter()
-        .any(|line| line.trim().starts_with("#![cfg(test)]"))
-    {
+    if lines.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0;
+    let tokens = lex_cfg_tokens(content);
 
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if is_cfg_test_attr(trimmed) {
-            // Skip sibling attributes, blank lines, and comments attached to the cfg(test) item.
-            let mut j = i + 1;
-            while j < lines.len() {
-                let t = lines[j].trim();
-                if t.is_empty() || t.starts_with("#[") || t.starts_with("//") {
-                    j += 1;
+    // Check crate/file-level `#![cfg(...)]` inner attributes (only at brace depth 0).
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            CfgTokKind::LBrace => brace_depth += 1,
+            CfgTokKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            CfgTokKind::Hash
+                if brace_depth == 0
+                    && tokens.get(i + 1).map(|t| t.kind) == Some(CfgTokKind::Bang)
+                    && tokens.get(i + 2).map(|t| t.kind) == Some(CfgTokKind::LBracket) =>
+            {
+                if let Some(close_idx) =
+                    find_matching_delim(&tokens, i + 2, CfgTokKind::LBracket, CfgTokKind::RBracket)
+                {
+                    if is_cfg_test_attr_body(&tokens[i + 3..close_idx]) {
+                        return Vec::new();
+                    }
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut excluded = vec![false; lines.len()];
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx].kind == CfgTokKind::Hash
+            && tokens.get(idx + 1).map(|t| t.kind) == Some(CfgTokKind::LBracket)
+            && let Some(attr_end) =
+                find_matching_delim(&tokens, idx + 1, CfgTokKind::LBracket, CfgTokKind::RBracket)
+            && is_cfg_test_attr_body(&tokens[idx + 2..attr_end])
+        {
+            let start_line = tokens[idx].line_idx;
+            let mut k = attr_end + 1;
+            // Skip sibling outer attributes attached to the same `#[cfg(test)]` item.
+            while k + 1 < tokens.len()
+                && tokens[k].kind == CfgTokKind::Hash
+                && tokens[k + 1].kind == CfgTokKind::LBracket
+            {
+                if let Some(next_end) =
+                    find_matching_delim(&tokens, k + 1, CfgTokKind::LBracket, CfgTokKind::RBracket)
+                {
+                    k = next_end + 1;
                 } else {
                     break;
                 }
             }
-            // Skip until the end of the item (`;` for single-line declarations or matching `}`).
-            let mut depth: i32 = 0;
+            // Skip the item body up to its terminating `;` or matching `}`.
+            let mut item_braces = 0usize;
+            let mut item_parens = 0usize;
+            let mut item_brackets = 0usize;
             let mut saw_brace = false;
-            let mut k = j;
-            while k < lines.len() {
-                let l = lines[k];
-                for ch in l.chars() {
-                    match ch {
-                        '{' => {
-                            depth += 1;
+            let mut end_line = if k < tokens.len() {
+                tokens[k].line_idx
+            } else {
+                lines.len() - 1
+            };
+            while k < tokens.len() {
+                end_line = tokens[k].line_idx;
+                match tokens[k].kind {
+                    CfgTokKind::LParen => item_parens += 1,
+                    CfgTokKind::RParen => item_parens = item_parens.saturating_sub(1),
+                    CfgTokKind::LBracket => item_brackets += 1,
+                    CfgTokKind::RBracket => item_brackets = item_brackets.saturating_sub(1),
+                    CfgTokKind::LBrace => {
+                        if item_parens == 0 && item_brackets == 0 {
                             saw_brace = true;
                         }
-                        '}' => depth -= 1,
-                        _ => {}
+                        item_braces += 1;
                     }
-                }
-                if !saw_brace && l.contains(';') {
-                    k += 1;
-                    break;
+                    CfgTokKind::RBrace => {
+                        item_braces = item_braces.saturating_sub(1);
+                        if saw_brace && item_braces == 0 && item_parens == 0 && item_brackets == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    CfgTokKind::Semi
+                        if !saw_brace
+                            && item_braces == 0
+                            && item_parens == 0
+                            && item_brackets == 0 =>
+                    {
+                        k += 1;
+                        break;
+                    }
+                    _ => {}
                 }
                 k += 1;
-                if saw_brace && depth <= 0 {
-                    break;
-                }
             }
-            i = k;
+            let clamped_end = end_line.min(lines.len() - 1);
+            for flag in &mut excluded[start_line..=clamped_end] {
+                *flag = true;
+            }
+            idx = k;
             continue;
         }
-        out.push((i + 1, lines[i]));
-        i += 1;
+        idx += 1;
     }
-    out
+
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(line_idx, _)| !excluded[*line_idx])
+        .map(|(line_idx, line)| (line_idx + 1, *line))
+        .collect()
 }
 
 /// Strip Rust `//` and nested `/* ... */` comments across production lines while preserving
@@ -1158,5 +1540,159 @@ fn magic_registry_and_production_hygiene() {
         "Magic registry / production hygiene violations ({}):\n  - {}",
         violations.len(),
         violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn cfg_test_predicate_lexer_and_filename_exclusion_guards() {
+    // D1: `#[cfg(all(not(test)))]` and other prod-reachable predicates MUST be scanned as prod.
+    let d1_sample = r####"
+        #[cfg(all(not(test)))]
+        fn prod_all_not_test() {}
+
+        #[cfg(not(test))]
+        fn prod_not_test() {}
+
+        #[cfg(all(not(test), unix))]
+        fn prod_not_test_unix() {}
+
+        #[cfg(any(test, feature = "fuzz"))]
+        fn prod_any_feature() {}
+
+        #[cfg(feature = "test")]
+        fn prod_feature_named_test() {}
+
+        #[cfg(test_helpers)]
+        fn prod_unrelated_cfg_ident() {}
+
+        #[cfg(test)]
+        fn test_with_unbalanced_braces_in_literals() {
+            let _ = "{{{";
+            let _ = r#"{"#;
+            let _ = '{';
+            let _ = b'{';
+            let _ = "café {{ 🦀";
+            // {{{
+            /* {{{ */
+        }
+        fn prod_after_open_brace_literals() {}
+
+        #[cfg(test)]
+        fn test_with_closing_braces_in_literals() {
+            let _ = "}}}";
+            let _ = r#"}"#;
+            let _ = '}';
+            /* } */
+        }
+        fn prod_after_close_brace_literals() {}
+
+        #[cfg(test)]
+        fn test_with_semi_in_comment_and_array() /* ; */ -> [u8; 2] {
+            let _ = "hidden_test_body";
+            [1, 2]
+        }
+        fn prod_after_semi_edge_case() {}
+
+        const FAKE_CFG_IN_RAW: &str = r#"
+#[cfg(test)]
+"#;
+        fn prod_after_fake_cfg_in_raw_string() {}
+
+        /* #[cfg(test)] */
+        fn prod_after_commented_cfg_attr() {}
+
+        #[cfg( test )]
+        fn hidden_spaced_cfg_test() {}
+
+        #[cfg(all(
+            test,
+            unix
+        ))]
+        fn hidden_multiline_all_test() {}
+
+        #[cfg(not(not(test)))]
+        fn hidden_double_negated_test() {}
+
+        #[cfg(any(test, all(test, unix)))]
+        fn hidden_any_all_test() {}
+
+        #[cfg(test)]
+        mod hidden_semicolon_mod;
+    "####;
+
+    let prod_text: String = extract_production_lines(d1_sample)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for expected_prod in [
+        "fn prod_all_not_test()",
+        "fn prod_not_test()",
+        "fn prod_not_test_unix()",
+        "fn prod_any_feature()",
+        "fn prod_feature_named_test()",
+        "fn prod_unrelated_cfg_ident()",
+        "fn prod_after_open_brace_literals()",
+        "fn prod_after_close_brace_literals()",
+        "fn prod_after_semi_edge_case()",
+        "fn prod_after_fake_cfg_in_raw_string()",
+        "fn prod_after_commented_cfg_attr()",
+    ] {
+        assert!(
+            prod_text.contains(expected_prod),
+            "D1 regression: expected production item `{expected_prod}` to be preserved"
+        );
+    }
+
+    for expected_hidden in [
+        "fn test_with_unbalanced_braces_in_literals()",
+        "fn test_with_closing_braces_in_literals()",
+        "hidden_test_body",
+        "fn hidden_spaced_cfg_test()",
+        "fn hidden_multiline_all_test()",
+        "fn hidden_double_negated_test()",
+        "fn hidden_any_all_test()",
+        "mod hidden_semicolon_mod;",
+    ] {
+        assert!(
+            !prod_text.contains(expected_hidden),
+            "D1 regression: expected #[cfg(test)] item `{expected_hidden}` to be excluded"
+        );
+    }
+
+    // Crate-level `#![cfg(...)]` inner attributes
+    assert!(extract_production_lines("#![cfg(test)]\nfn hidden() {}").is_empty());
+    assert!(extract_production_lines("#![cfg(all(test, unix))]\nfn hidden() {}").is_empty());
+    let not_test_inner = extract_production_lines("#![cfg(not(test))]\nfn kept() {}");
+    assert!(
+        not_test_inner.iter().any(|(_, l)| l.contains("fn kept()")),
+        "#![cfg(not(test))] file must be scanned as production"
+    );
+    let fake_inner =
+        extract_production_lines("const S: &str = \"#![cfg(test)]\";\nfn kept_after_str() {}");
+    assert!(
+        fake_inner
+            .iter()
+            .any(|(_, l)| l.contains("fn kept_after_str()")),
+        "#![cfg(test)] inside a string literal must not skip the file"
+    );
+
+    // D2: filename-based `test_helpers.rs` exclusion bypass must be closed.
+    assert!(
+        !is_test_only_file("crates/table/src/test_helpers.rs"),
+        "D2 regression: production test_helpers.rs must NOT be excluded by filename"
+    );
+    assert!(
+        !is_test_only_file("crates/table/src/test_helpers/mod.rs"),
+        "D2 regression: production test_helpers/ directory must NOT be excluded by path"
+    );
+    assert!(
+        is_test_only_file("crates/table/tests/test_helpers.rs"),
+        "integration tests/ directory must remain excluded"
+    );
+    assert!(
+        is_test_only_file("crates/table/benches/test_helpers.rs"),
+        "benches/ directory must remain excluded"
     );
 }
