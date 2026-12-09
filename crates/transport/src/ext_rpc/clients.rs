@@ -2,13 +2,17 @@
 
 use super::{
     PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, RpcTarget, binary_call,
-    binary_call_keyed, fanout_binary_call, keyed_bytes, unexpected_rpc_reply,
+    binary_call_keyed, binary_call_on, fanout_binary_call, keyed_bytes, unexpected_rpc_reply,
 };
 use crate::client::Connection;
 use contracts::{
-    auto_rag::rpc::{
-        AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
-        decode_autorag_rpc_resp, encode_autorag_rpc_req,
+    auto_rag::{
+        AutoRagStatusReply,
+        rpc::{
+            AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
+            MAX_AUTORAG_STATUS_BATCH, decode_autorag_rpc_resp, encode_autorag_rpc_req,
+        },
+        validate_policy_id,
     },
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_resp,
@@ -243,6 +247,9 @@ impl AutoRagClient {
                 }
                 Ok(AutoRagRpcResp::Policies(by_id.into_values().collect()))
             }
+            AutoRagRpcReq::GetStatuses { policy_ids } => {
+                self.get_statuses(policy_ids).map(AutoRagRpcResp::Statuses)
+            }
             AutoRagRpcReq::ListDlq { policy_id: None } => {
                 let pages = fanout_binary_call(
                     &self.target,
@@ -349,6 +356,74 @@ impl AutoRagClient {
             }
         }
     }
+
+    fn get_statuses(&self, policy_ids: &[String]) -> Result<Vec<Option<Box<AutoRagStatusReply>>>> {
+        for id in policy_ids {
+            validate_policy_id(id)?;
+        }
+        let mut statuses = vec![None; policy_ids.len()];
+        match &self.target {
+            RpcTarget::Direct(connection) => {
+                let reads: Vec<_> = policy_ids.iter().map(String::as_str).enumerate().collect();
+                read_statuses_on(connection, &reads, &mut statuses)?;
+            }
+            RpcTarget::Pooled(pool) => {
+                let mut by_address = BTreeMap::new();
+                for (index, id) in policy_ids.iter().enumerate() {
+                    let (address, connection) =
+                        pool.connection_and_addr_for_key(&autorag_policy_key(id))?;
+                    let (_, reads) = by_address
+                        .entry(address)
+                        .or_insert_with(|| (connection, Vec::new()));
+                    reads.push((index, id.as_str()));
+                }
+                for (connection, reads) in by_address.into_values() {
+                    read_statuses_on(&connection, &reads, &mut statuses)?;
+                }
+            }
+        }
+        Ok(statuses)
+    }
+}
+
+fn read_statuses_on(
+    connection: &Connection,
+    mut reads: &[(usize, &str)],
+    statuses: &mut [Option<Box<AutoRagStatusReply>>],
+) -> Result<()> {
+    while !reads.is_empty() {
+        let batch = &reads[..reads.len().min(MAX_AUTORAG_STATUS_BATCH)];
+        let req = AutoRagRpcReq::GetStatuses {
+            policy_ids: batch.iter().map(|(_, id)| (*id).to_owned()).collect(),
+        };
+        let reply = binary_call_on(
+            connection,
+            PATH_AUTORAG_READ,
+            encode_autorag_rpc_req(&req)?,
+            decode_autorag_rpc_resp,
+        )?;
+        let page = match reply {
+            AutoRagRpcResp::Statuses(page) if !page.is_empty() && page.len() <= batch.len() => page,
+            AutoRagRpcResp::Status(Some(status)) => vec![Some(status)],
+            _ => return Err(unexpected_rpc_reply("AutoRag status batch")),
+        };
+        let processed = page.len();
+        for (&(index, id), status) in batch.iter().zip(page) {
+            if status
+                .as_ref()
+                .is_some_and(|reply| reply.policy.policy_id != id)
+            {
+                return Err(unexpected_rpc_reply("status for requested AutoRag policy"));
+            }
+            statuses[index] = status;
+        }
+        reads = &reads[processed..];
+    }
+    Ok(())
+}
+
+fn autorag_policy_key(policy_id: &str) -> Vec<u8> {
+    keyed_bytes(b"autorag\0", policy_id.as_bytes())
 }
 
 fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
@@ -356,26 +431,16 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
         AutoRagRpcReq::GetStatus { policy_id }
         | AutoRagRpcReq::ListDlq {
             policy_id: Some(policy_id),
-        } => (
-            PATH_AUTORAG_READ,
-            keyed_bytes(b"autorag\0", policy_id.as_bytes()),
-        ),
-        AutoRagRpcReq::UpsertPolicy(p) => (
-            PATH_AUTORAG_ADMIN,
-            keyed_bytes(b"autorag\0", p.policy_id.as_bytes()),
-        ),
-        AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => (
-            PATH_AUTORAG_ADMIN,
-            keyed_bytes(b"autorag\0", policy.policy_id.as_bytes()),
-        ),
+        } => (PATH_AUTORAG_READ, autorag_policy_key(policy_id)),
+        AutoRagRpcReq::UpsertPolicy(p) => (PATH_AUTORAG_ADMIN, autorag_policy_key(&p.policy_id)),
+        AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
+            (PATH_AUTORAG_ADMIN, autorag_policy_key(&policy.policy_id))
+        }
         AutoRagRpcReq::DeletePolicy { policy_id }
         | AutoRagRpcReq::ReplayDlq {
             policy_id: Some(policy_id),
             ..
-        } => (
-            PATH_AUTORAG_ADMIN,
-            keyed_bytes(b"autorag\0", policy_id.as_bytes()),
-        ),
+        } => (PATH_AUTORAG_ADMIN, autorag_policy_key(policy_id)),
         AutoRagRpcReq::EnqueueEvent {
             event,
             dataset_hint_id,
@@ -394,6 +459,7 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
             (PATH_AUTORAG_EVENT, key)
         }
         AutoRagRpcReq::ListPolicies
+        | AutoRagRpcReq::GetStatuses { .. }
         | AutoRagRpcReq::ListDlq { policy_id: None }
         | AutoRagRpcReq::QueueStats => (PATH_AUTORAG_READ, Vec::new()),
         AutoRagRpcReq::ReplayDlq {

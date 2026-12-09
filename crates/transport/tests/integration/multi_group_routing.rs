@@ -5,8 +5,8 @@ use contracts::{
     auto_rag::{
         AutoRagPolicy, AutoRagStatusReply,
         rpc::{
-            AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
+            AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
+            decode_autorag_rpc_req, encode_autorag_rpc_resp,
         },
     },
     branch::{BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
@@ -46,7 +46,7 @@ use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
 use parking_lot::Mutex;
 use pki::PeerRole;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr},
     sync::{
@@ -536,6 +536,9 @@ struct RecordingGroupState {
     branches: Mutex<BTreeMap<BranchId, BranchRef>>,
     projections: Mutex<BTreeMap<ProjectionId, ProjectionRef>>,
     policies: Mutex<BTreeMap<String, AutoRagPolicy>>,
+    status_batches: Mutex<Vec<Vec<String>>>,
+    short_status_replies: Mutex<VecDeque<usize>>,
+    point_status_reads: AtomicUsize,
     events: Mutex<Vec<Option<u64>>>,
 }
 
@@ -720,25 +723,45 @@ impl RpcServiceExtension for GroupMockExtension {
         let rag_handler: Arc<dyn CustomRouteHandler> =
             Arc::new(SyncFnHandler(move |body: &[u8]| {
                 let req = decode_autorag_rpc_req(body)?;
+                let read_status = |policy_id: &str| {
+                    st_rag
+                        .policies
+                        .lock()
+                        .get(policy_id)
+                        .cloned()
+                        .map(|policy| {
+                            Box::new(AutoRagStatusReply {
+                                policy,
+                                stats: Default::default(),
+                                dlq_entries: Vec::new(),
+                            })
+                        })
+                };
                 let resp = match req {
                     AutoRagRpcReq::UpsertPolicy(p) => {
                         st_rag.policies.lock().insert(p.policy_id.clone(), p);
                         AutoRagRpcResp::Unit
                     }
                     AutoRagRpcReq::GetStatus { policy_id } => {
-                        let out = st_rag
-                            .policies
-                            .lock()
-                            .get(&policy_id)
-                            .cloned()
-                            .map(|policy| {
-                                Box::new(AutoRagStatusReply {
-                                    policy,
-                                    stats: Default::default(),
-                                    dlq_entries: Vec::new(),
-                                })
-                            });
-                        AutoRagRpcResp::Status(out)
+                        st_rag.point_status_reads.fetch_add(1, Ordering::Relaxed);
+                        AutoRagRpcResp::Status(read_status(&policy_id))
+                    }
+                    AutoRagRpcReq::GetStatuses { policy_ids } => {
+                        assert!((1..=MAX_AUTORAG_STATUS_BATCH).contains(&policy_ids.len()));
+                        st_rag.status_batches.lock().push(policy_ids.clone());
+                        if policy_ids.iter().any(|id| id == "rag-read-error") {
+                            return Err(Error::InvalidArgument("status read failed".into()));
+                        }
+                        match st_rag.short_status_replies.lock().pop_front() {
+                            Some(1) => AutoRagRpcResp::Status(read_status(&policy_ids[0])),
+                            prefix => AutoRagRpcResp::Statuses(
+                                policy_ids
+                                    .iter()
+                                    .take(prefix.unwrap_or(policy_ids.len()))
+                                    .map(|id| read_status(id))
+                                    .collect(),
+                            ),
+                        }
                     }
                     AutoRagRpcReq::ListPolicies => {
                         AutoRagRpcResp::Policies(st_rag.policies.lock().values().cloned().collect())
@@ -1137,8 +1160,148 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         panic!("expected QueueStats");
     };
     assert_eq!(stats.enqueued_total, 16);
+    verify_autorag_status_batches(&console_pool, &ep_a, &state_a, &state_b, &all_policies[0])?;
+    verify_autorag_status_batch_continuations(&rag_cli, &state_a)?;
 
     srv_a.shutdown()?;
     srv_b.shutdown()?;
+    Ok(())
+}
+
+fn verify_autorag_status_batches(
+    pool: &AgentPool,
+    first_endpoint: &AgentEndpoint,
+    first: &RecordingGroupState,
+    second: &RecordingGroupState,
+    template: &AutoRagPolicy,
+) -> Result<()> {
+    // Seed directly so the test measures read calls without issuing 1,024 writes.
+    const CATALOG_SIZE: usize = 1024;
+    first.policies.lock().clear();
+    second.policies.lock().clear();
+    for index in (0..CATALOG_SIZE).rev() {
+        let policy_id = format!("rag-batch-{index:04}");
+        let endpoint = pool.group_endpoint_for_key(format!("autorag\0{policy_id}").as_bytes())?;
+        let owner = if endpoint.address == first_endpoint.address {
+            first
+        } else {
+            second
+        };
+        owner.policies.lock().insert(
+            policy_id.clone(),
+            AutoRagPolicy {
+                policy_id,
+                ..template.clone()
+            },
+        );
+    }
+    let client = pool.autorag_client()?;
+    let AutoRagRpcResp::Policies(policies) = client.call(&AutoRagRpcReq::ListPolicies)? else {
+        panic!("expected Policies");
+    };
+    let mut policy_ids: Vec<_> = policies
+        .into_iter()
+        .map(|policy| policy.policy_id)
+        .collect();
+    assert_eq!(policy_ids.len(), CATALOG_SIZE);
+    let deleted_id = &policy_ids[CATALOG_SIZE / 2];
+    first.policies.lock().remove(deleted_id);
+    second.policies.lock().remove(deleted_id);
+    let point_reads_before = first.point_status_reads.load(Ordering::Relaxed)
+        + second.point_status_reads.load(Ordering::Relaxed);
+
+    let AutoRagRpcResp::Statuses(statuses) = client.call(&AutoRagRpcReq::GetStatuses {
+        policy_ids: policy_ids.clone(),
+    })?
+    else {
+        panic!("expected Statuses");
+    };
+    let first_batches = first.status_batches.lock();
+    let second_batches = second.status_batches.lock();
+    assert!(!first_batches.is_empty() && !second_batches.is_empty());
+    assert_eq!(
+        first_batches
+            .iter()
+            .chain(second_batches.iter())
+            .map(Vec::len)
+            .sum::<usize>(),
+        CATALOG_SIZE
+    );
+    assert!(
+        first_batches.len() + second_batches.len()
+            <= CATALOG_SIZE.div_ceil(MAX_AUTORAG_STATUS_BATCH) + 1
+    );
+    drop(first_batches);
+    drop(second_batches);
+    assert_eq!(
+        first.point_status_reads.load(Ordering::Relaxed)
+            + second.point_status_reads.load(Ordering::Relaxed),
+        point_reads_before,
+    );
+    assert_eq!(statuses.len(), CATALOG_SIZE);
+    for (expected, status) in policy_ids.iter().zip(statuses) {
+        assert_eq!(
+            status.as_ref().map(|reply| &reply.policy.policy_id),
+            (expected != deleted_id).then_some(expected),
+        );
+    }
+
+    policy_ids.push("rag-read-error".into());
+    assert!(matches!(
+        client.call(&AutoRagRpcReq::GetStatuses { policy_ids }),
+        Err(Error::InvalidArgument(message)) if message.as_ref() == "status read failed"
+    ));
+    Ok(())
+}
+
+fn verify_autorag_status_batch_continuations(
+    client: &transport::AutoRagClient,
+    owner: &RecordingGroupState,
+) -> Result<()> {
+    // All five IDs route to the same agent, including the two deleted below.
+    let policy_ids = {
+        let mut policies = owner.policies.lock();
+        let ids: Vec<_> = policies.keys().take(5).cloned().collect();
+        assert_eq!(ids.len(), 5);
+        policies.remove(&ids[1]);
+        policies.remove(&ids[4]);
+        ids
+    };
+    owner.status_batches.lock().clear();
+    owner.short_status_replies.lock().extend([2, 1]);
+    let point_reads = owner.point_status_reads.load(Ordering::Relaxed);
+
+    let AutoRagRpcResp::Statuses(statuses) = client.call(&AutoRagRpcReq::GetStatuses {
+        policy_ids: policy_ids.clone(),
+    })?
+    else {
+        panic!("expected combined Statuses");
+    };
+
+    assert_eq!(
+        *owner.status_batches.lock(),
+        [
+            policy_ids.clone(),
+            policy_ids[2..].to_vec(),
+            policy_ids[3..].to_vec()
+        ],
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.as_ref().map(|reply| &reply.policy.policy_id))
+            .collect::<Vec<_>>(),
+        [
+            Some(&policy_ids[0]),
+            None,
+            Some(&policy_ids[2]),
+            Some(&policy_ids[3]),
+            None
+        ],
+    );
+    assert_eq!(
+        owner.point_status_reads.load(Ordering::Relaxed),
+        point_reads
+    );
     Ok(())
 }

@@ -666,6 +666,20 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                     })
                 })))
             }
+            AutoRagRpcReq::GetStatuses { policy_ids } => {
+                let records = self.records.lock().unwrap();
+                let statuses = policy_ids
+                    .iter()
+                    .map(|id| {
+                        validate_policy_id(id)?;
+                        Ok(records.get(id).cloned().map(|mut status| {
+                            status.policy = status.policy.masked();
+                            Box::new(status)
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(AutoRagRpcResp::Statuses(statuses))
+            }
             AutoRagRpcReq::ListDlq { policy_id } => {
                 let g = self.records.lock().unwrap();
                 let entries = match policy_id {

@@ -41,6 +41,7 @@ pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAu
 pub(crate) trait AutoRagBackend: Send + Sync {
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>>;
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
+    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
     fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>>;
     fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply>;
     fn delete_policy(&self, policy_id: &str) -> Result<()>;
@@ -79,6 +80,23 @@ impl AutoRagBackend for RpcAutoRagBackend {
             }
             AutoRagRpcResp::Status(None) => Err(Error::NotFound),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Status")),
+        }
+    }
+
+    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
+        match self
+            .client
+            .call(&AutoRagRpcReq::GetStatuses { policy_ids })?
+        {
+            AutoRagRpcResp::Statuses(statuses) => Ok(statuses
+                .into_iter()
+                .flatten()
+                .map(|mut status| {
+                    status.policy = status.policy.masked();
+                    *status
+                })
+                .collect()),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Statuses")),
         }
     }
 
@@ -159,6 +177,10 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
         Err(controller_unavailable())
     }
 
+    fn get_statuses(&self, _policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
+        Err(controller_unavailable())
+    }
+
     fn list_dlq(&self, _policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
         Err(controller_unavailable())
     }
@@ -203,6 +225,19 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             stats: rec.stats.clone(),
             dlq_entries: rec.dlq_entries.clone(),
         })
+    }
+
+    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
+        let records = self.records.lock();
+        Ok(policy_ids
+            .iter()
+            .filter_map(|id| records.get(id))
+            .cloned()
+            .map(|mut status| {
+                status.policy = status.policy.masked();
+                status
+            })
+            .collect())
     }
 
     fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
@@ -337,21 +372,14 @@ impl AutoRagCatalogService {
                 Err(err) => Err(err),
             };
         }
-        let policies = self.backend.list_policies()?;
-        let mut out = Vec::with_capacity(policies.len());
-        for policy in policies {
-            if let Some(b) = bucket
-                && policy.source_bucket != b
-            {
-                continue;
-            }
-            match self.backend.get_status(&policy.policy_id) {
-                Ok(status) => out.push(status),
-                Err(Error::NotFound) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(out)
+        let policy_ids = self
+            .backend
+            .list_policies()?
+            .into_iter()
+            .filter(|policy| bucket.is_none_or(|b| policy.source_bucket == b))
+            .map(|policy| policy.policy_id)
+            .collect();
+        self.backend.get_statuses(policy_ids)
     }
 
     pub fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
@@ -393,9 +421,129 @@ impl AutoRagCatalogService {
 mod tests {
     use super::*;
     use crate::shared::error_mapper::ConsoleErrorMapper;
+    use contracts::auto_rag::rpc::MAX_AUTORAG_STATUS_BATCH;
     use http::StatusCode;
-    use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool};
+    use parking_lot::Mutex;
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use transport::{
+        AgentEndpoint, AgentPool, AutoRagRpcExtension, AutoRagRpcHandler, MultiplexServices,
+    };
+
+    struct CatalogRpcFixture {
+        policies: Vec<AutoRagPolicy>,
+        deleted_id: String,
+        batch_sizes: Mutex<Vec<usize>>,
+        point_reads: AtomicUsize,
+        fail_final_batch: AtomicBool,
+    }
+
+    impl AutoRagRpcHandler for CatalogRpcFixture {
+        fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+            match req {
+                AutoRagRpcReq::ListPolicies => Ok(AutoRagRpcResp::Policies(
+                    self.policies.iter().map(AutoRagPolicy::masked).collect(),
+                )),
+                AutoRagRpcReq::GetStatus { .. } => {
+                    self.point_reads.fetch_add(1, Ordering::Relaxed);
+                    Err(Error::InvalidArgument("unexpected point read".into()))
+                }
+                AutoRagRpcReq::GetStatuses { policy_ids } => {
+                    self.batch_sizes.lock().push(policy_ids.len());
+                    if self.fail_final_batch.load(Ordering::Relaxed)
+                        && policy_ids.last() == self.policies.last().map(|p| &p.policy_id)
+                    {
+                        return Err(Error::InvalidArgument("final status batch failed".into()));
+                    }
+                    let mut statuses = Vec::with_capacity(policy_ids.len());
+                    for id in policy_ids {
+                        if id == self.deleted_id {
+                            statuses.push(None);
+                            continue;
+                        }
+                        let index = self
+                            .policies
+                            .binary_search_by(|p| p.policy_id.cmp(&id))
+                            .map_err(|_| Error::NotFound)?;
+                        statuses.push(Some(Box::new(AutoRagStatusReply {
+                            policy: self.policies[index].clone(),
+                            stats: Default::default(),
+                            dlq_entries: Vec::new(),
+                        })));
+                    }
+                    Ok(AutoRagRpcResp::Statuses(statuses))
+                }
+                _ => Err(Error::InvalidArgument(
+                    "unsupported catalog operation".into(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_autorag_catalog_batches_statuses_and_propagates_a_late_error() -> Result<()> {
+        let req: CreateAutoRagPolicyReq = serde_json::from_str(
+            r#"{"policy_id":"rag-0","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"sk-test-9988","dimensions":1536}}"#,
+        )
+        .unwrap();
+        let template = req.into_policy(1)?;
+        let fixture = Arc::new(CatalogRpcFixture {
+            policies: (0..MAX_AUTORAG_POLICIES)
+                .map(|index| AutoRagPolicy {
+                    policy_id: format!("rag-{index:04}"),
+                    ..template.clone()
+                })
+                .collect(),
+            deleted_id: format!("rag-{:04}", MAX_AUTORAG_POLICIES / 2),
+            batch_sizes: Mutex::default(),
+            point_reads: AtomicUsize::new(0),
+            fail_final_batch: AtomicBool::new(false),
+        });
+        let mtls = crate::test_mtls::get();
+        let extension = AutoRagRpcExtension::new(fixture.clone());
+        let server = mtls.serve(MultiplexServices::default().with_extension(&extension)?)?;
+        let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), mtls.pool_cfg())?;
+        let catalog = AutoRagCatalogService::new(Some(pool.autorag_client()?));
+
+        let listed = catalog.list_statuses(None, None)?;
+        assert!(
+            listed
+                .iter()
+                .map(|status| &status.policy.policy_id)
+                .eq(fixture
+                    .policies
+                    .iter()
+                    .map(|policy| &policy.policy_id)
+                    .filter(|id| **id != fixture.deleted_id),)
+        );
+        assert!(listed.iter().all(|status| {
+            status
+                .policy
+                .dense_embed
+                .as_ref()
+                .and_then(|embed| embed.api_key.as_ref())
+                .map(|key| key.expose_secret())
+                == Some("****9988")
+        }));
+        let batch_sizes = std::mem::take(&mut *fixture.batch_sizes.lock());
+        assert_eq!(batch_sizes.iter().sum::<usize>(), MAX_AUTORAG_POLICIES);
+        assert!(
+            batch_sizes
+                .iter()
+                .all(|size| (1..=MAX_AUTORAG_STATUS_BATCH).contains(size))
+        );
+        assert!(batch_sizes.len() <= MAX_AUTORAG_POLICIES.div_ceil(MAX_AUTORAG_STATUS_BATCH));
+
+        fixture.fail_final_batch.store(true, Ordering::Relaxed);
+        assert!(matches!(catalog.list_statuses(None, None),
+            Err(Error::InvalidArgument(message)) if message.as_ref() == "final status batch failed"));
+        assert_eq!(*fixture.batch_sizes.lock(), batch_sizes);
+        assert_eq!(fixture.point_reads.load(Ordering::Relaxed), 0);
+        server.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn autorag_catalog_masks_secrets_and_fails_closed() -> Result<()> {
@@ -426,6 +574,7 @@ mod tests {
         );
         let listed = svc.list_statuses(Some("bucket-a"), None)?;
         assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].policy, created.policy);
         let replay = svc.replay_dlq("rag-1", None)?;
         assert_eq!(replay.attempted, 0);
         svc.delete_policy("rag-1")?;

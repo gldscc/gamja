@@ -239,6 +239,7 @@ impl RpcServiceExtension for AutoRagRpcExtension {
             move |req| match req {
                 AutoRagRpcReq::ListPolicies
                 | AutoRagRpcReq::GetStatus { .. }
+                | AutoRagRpcReq::GetStatuses { .. }
                 | AutoRagRpcReq::ListDlq { .. }
                 | AutoRagRpcReq::QueueStats => hr.handle(req),
                 _ => Err(Error::Unauthorized),

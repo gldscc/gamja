@@ -2,14 +2,15 @@ use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::T
 use arc_swap::ArcSwapOption;
 use contracts::{
     auto_rag::{
-        AutoRagPolicy,
+        AutoRagPolicy, AutoRagStatusReply,
         rpc::{
             AutoRagDlqReplayReport, AutoRagQueueStats as WireQueueStats, AutoRagRpcReq,
-            AutoRagRpcResp,
+            AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
         },
         validate_policy_id,
     },
     events::CloudEvent,
+    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
     table::{
         AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
@@ -226,6 +227,45 @@ fn extract_event_bucket_key(event: &CloudEvent) -> Option<(&str, &str)> {
     Some((bucket, object_key))
 }
 
+/// Reserve room for the batch envelope and the sealed RPC frame.
+const STATUS_BATCH_PAYLOAD_BYTES: usize = MAX_EXT_RPC_WIRE_BYTES - 128;
+
+fn read_status_batch(
+    policy_ids: &[String],
+    payload_budget: usize,
+    read: impl Fn(&str) -> Result<AutoRagStatusReply>,
+) -> Result<AutoRagRpcResp> {
+    if policy_ids.is_empty() || policy_ids.len() > MAX_AUTORAG_STATUS_BATCH {
+        return Err(Error::InvalidArgument(
+            "invalid Auto-RAG status batch size".into(),
+        ));
+    }
+    for id in policy_ids {
+        validate_policy_id(id)?;
+    }
+
+    let mut statuses = Vec::with_capacity(policy_ids.len());
+    let mut reply_bytes = 0;
+    for id in policy_ids {
+        let status = match read(id) {
+            Ok(status) => Some(Box::new(status)),
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+        let item_bytes = serde_json::to_vec(&status).map_err(Error::backend)?.len() + 1;
+        if reply_bytes + item_bytes > payload_budget {
+            if statuses.is_empty() {
+                // Preserve the existing point reply's full frame budget.
+                return Ok(AutoRagRpcResp::Status(status));
+            }
+            break;
+        }
+        reply_bytes += item_bytes;
+        statuses.push(status);
+    }
+    Ok(AutoRagRpcResp::Statuses(statuses))
+}
+
 impl AutoRagRpcHandler for AgentAutoRagRpc {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
@@ -243,6 +283,12 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     Err(Error::NotFound) => Ok(AutoRagRpcResp::Status(None)),
                     Err(err) => Err(err),
                 }
+            }
+            AutoRagRpcReq::GetStatuses { policy_ids } => {
+                let authority = self.authority_engine()?;
+                read_status_batch(&policy_ids, STATUS_BATCH_PAYLOAD_BYTES, |id| {
+                    authority.auto_rag().status(id)
+                })
             }
             AutoRagRpcReq::ListDlq { policy_id } => {
                 if let Some(pid) = policy_id.as_deref() {
@@ -332,5 +378,51 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 Ok(AutoRagRpcResp::Drained(drained))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::auto_rag::CreateAutoRagPolicyReq;
+
+    #[test]
+    fn autorag_status_batch_respects_count_and_reply_budget() -> Result<()> {
+        let too_many = vec!["rag-1".to_owned(); MAX_AUTORAG_STATUS_BATCH + 1];
+        assert!(matches!(
+            read_status_batch(&too_many, STATUS_BATCH_PAYLOAD_BYTES, |_| {
+                panic!("invalid request must read no policies")
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let req: CreateAutoRagPolicyReq = serde_json::from_str(
+            r#"{"policy_id":"rag-1","source_bucket":"docs","target_table":"chunks"}"#,
+        )
+        .unwrap();
+        let status = AutoRagStatusReply {
+            policy: req.into_policy(1)?,
+            stats: Default::default(),
+            dlq_entries: Vec::new(),
+        };
+        let ids = ["gone".to_owned(), status.policy.policy_id.clone()];
+        let read = |id: &str| {
+            if id == status.policy.policy_id {
+                Ok(status.clone())
+            } else {
+                Err(Error::NotFound)
+            }
+        };
+
+        let budget = serde_json::to_vec(&Some(&status)).unwrap().len();
+        assert_eq!(
+            read_status_batch(&ids, budget, read)?,
+            AutoRagRpcResp::Statuses(vec![None]),
+        );
+        assert_eq!(
+            read_status_batch(&ids[1..], budget, read)?,
+            AutoRagRpcResp::Status(Some(Box::new(status))),
+        );
+        Ok(())
     }
 }
