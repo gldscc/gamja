@@ -7209,18 +7209,19 @@ fn scan_wave18a_source_with_forbidden_traits(
                 violations.push(format!(
                     "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
                 ));
-            } else if let Some((trait_name, chain)) = idents.iter().find_map(|ident| {
-                forbidden_scan_traits
-                    .get(*ident)
-                    .map(|chain| (*ident, chain))
+            } else if let Some((trait_id, chain)) = idents.iter().find_map(|ident| {
+                forbidden_scan_traits.iter().find_map(|(id, chain)| {
+                    let simple = id.rsplit("::").next().unwrap_or(id.as_str());
+                    (simple == *ident).then_some((id.as_str(), chain))
+                })
             }) {
-                if trait_name == "TableScanPort" {
+                if trait_id == super::meta_guards::TABLE_SCAN_PORT_ID {
                     violations.push(format!(
                         "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
                     ));
                 } else {
                     violations.push(format!(
-                        "{rel}:{line_no}: forbidden scan port `{trait_name}` (inherits `TableScanPort`: {}) in production code outside allowlisted scan owners (use indexed `QueryReq`)",
+                        "{rel}:{line_no}: forbidden scan port `{trait_id}` (inherits `TableScanPort`: {}) in production code outside allowlisted scan owners (use indexed `QueryReq`)",
                         chain.join(" -> ")
                     ));
                 }
@@ -7266,9 +7267,10 @@ fn scan_wave18a_source_with_forbidden_traits(
 fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
     let prod_lines = extract_production_lines(content);
     let cleaned = strip_rust_comments(&prod_lines);
-    let local_defs = super::meta_guards::extract_trait_defs(&cleaned);
+    let mut graph = super::meta_guards::TraitGraph::default();
+    graph.add_file(rel, &cleaned);
     let forbidden_scan_traits =
-        super::meta_guards::transitive_subtraits_of(&local_defs, "TableScanPort");
+        graph.transitive_subtraits_of(super::meta_guards::TABLE_SCAN_PORT_ID);
     scan_wave18a_source_with_forbidden_traits(rel, content, &forbidden_scan_traits)
 }
 
@@ -7282,13 +7284,20 @@ fn wave18a_scan_port_failclosed_guards() {
     let ports_src = model::fs::read_text(&root.join(ports_rel), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {ports_rel}: {e}"));
     let ports_cleaned = strip_rust_comments(&extract_production_lines(&ports_src));
-    let ports_defs = super::meta_guards::extract_trait_defs(&ports_cleaned);
+    let mut ports_graph = super::meta_guards::TraitGraph::default();
+    ports_graph.add_file(ports_rel, &ports_cleaned);
     assert!(
-        ports_defs.iter().any(|d| d.name == "TablePort"),
+        ports_graph
+            .defs
+            .iter()
+            .any(|d| d.id == super::meta_guards::TABLE_PORT_ID),
         "{ports_rel}: TablePort trait missing"
     );
     assert!(
-        ports_defs.iter().any(|d| d.name == "TableScanPort"),
+        ports_graph
+            .defs
+            .iter()
+            .any(|d| d.id == super::meta_guards::TABLE_SCAN_PORT_ID),
         "{ports_rel}: TableScanPort trait missing"
     );
     let port_violations = super::meta_guards::scan_table_port_no_scan(ports_rel, &ports_cleaned);
@@ -7310,7 +7319,7 @@ fn wave18a_scan_port_failclosed_guards() {
     // 3. Build workspace-wide trait supertrait graph to catch cross-file transitive inheritance
     //    from `TableScanPort`, then scan every production `.rs` file across `crates/` and `apps/`.
     let mut loaded_files = Vec::new();
-    let mut all_trait_defs = Vec::new();
+    let mut workspace_graph = super::meta_guards::TraitGraph::default();
     for (rel, path) in collect_production_rs_files(&root) {
         if rel == SSOT_GUARDS_REL {
             continue;
@@ -7318,14 +7327,14 @@ fn wave18a_scan_port_failclosed_guards() {
         let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         let cleaned = strip_rust_comments(&extract_production_lines(&content));
-        all_trait_defs.extend(super::meta_guards::extract_trait_defs(&cleaned));
+        workspace_graph.add_file(&rel, &cleaned);
         loaded_files.push((rel, content));
     }
 
     let forbidden_scan_traits =
-        super::meta_guards::transitive_subtraits_of(&all_trait_defs, "TableScanPort");
+        workspace_graph.transitive_subtraits_of(super::meta_guards::TABLE_SCAN_PORT_ID);
     let mut violations = Vec::new();
-    if let Some(chain) = forbidden_scan_traits.get("TablePort") {
+    if let Some(chain) = forbidden_scan_traits.get(super::meta_guards::TABLE_PORT_ID) {
         violations.push(format!(
             "{ports_rel}: `TablePort` transitively inherits `TableScanPort` across workspace ({})",
             chain.join(" -> ")
@@ -7384,16 +7393,33 @@ fn wave18a_scan_port_failclosed_guards() {
     );
 
     // 5. D4 cross-file transitive supertrait bypass check: a subtrait defined in an allowlisted
-    //    crate (`FullTablePort: TableScanPort`) must still be forbidden in non-allowlisted crates.
+    //    crate (`FullTablePort: ScanCapability` via aliased `TableScanPort`) must still be
+    //    forbidden in non-allowlisted crates, while unrelated same-named traits in other modules
+    //    must NOT be conflated.
     let allowlisted_subtrait_src = r#"
-        pub trait ScanHelper: TableScanPort {}
+        use self::TableScanPort as ScanCapability;
+        pub trait ScanHelper: ScanCapability {}
         pub trait FullTablePort: ScanHelper + Send {}
     "#;
-    let subtrait_defs = super::meta_guards::extract_trait_defs(&strip_rust_comments(
-        &extract_production_lines(allowlisted_subtrait_src),
-    ));
+    let unrelated_module_src = r#"
+        pub trait TableScanPort {}
+        pub trait UnrelatedHelper: TableScanPort {}
+    "#;
+    let mut subtrait_graph = super::meta_guards::TraitGraph::default();
+    subtrait_graph.add_file(
+        ports_rel,
+        &strip_rust_comments(&extract_production_lines(allowlisted_subtrait_src)),
+    );
+    subtrait_graph.add_file(
+        "crates/other/src/fake_scan.rs",
+        &strip_rust_comments(&extract_production_lines(unrelated_module_src)),
+    );
     let subtrait_chains =
-        super::meta_guards::transitive_subtraits_of(&subtrait_defs, "TableScanPort");
+        subtrait_graph.transitive_subtraits_of(super::meta_guards::TABLE_SCAN_PORT_ID);
+    assert!(
+        !subtrait_chains.contains_key("other::fake_scan::UnrelatedHelper"),
+        "D4 regression: unrelated `other::fake_scan::TableScanPort` must NOT pollute forbidden scan traits: {subtrait_chains:?}"
+    );
     let consumer_bypass = r#"
         fn bad<T>(_t: &T) where T: FullTablePort {}
     "#;
@@ -7408,15 +7434,17 @@ fn wave18a_scan_port_failclosed_guards() {
         "D4 regression: transitive subtrait `where T: FullTablePort` must be caught: {consumer_hits:?}"
     );
     assert!(
-        consumer_hits[0].contains("FullTablePort -> ScanHelper -> TableScanPort"),
+        consumer_hits[0].contains("contracts::table::ports::FullTablePort -> contracts::table::ports::ScanHelper -> contracts::table::ports::TableScanPort"),
         "expected full inheritance chain in violation: {consumer_hits:?}"
     );
 
-    // 6. D3 hot-path aliased `std::thread::scope` / `spawn` bypass check.
+    // 6. D3 hot-path aliased & chained `std::thread::scope` / `spawn` bypass check.
     let hot_path_alias = r#"
-        use std::thread::{self as worker, scope as scoped};
+        use std::thread as worker;
+        use self::worker::{spawn as launch, scope as scoped};
         fn hot() {
             worker::spawn(|| {});
+            launch(|| {});
             scoped(|_| {});
         }
     "#;
@@ -7426,7 +7454,7 @@ fn wave18a_scan_port_failclosed_guards() {
     );
     assert_eq!(
         hot_hits.len(),
-        3,
-        "D3 regression: hot-path aliased thread::scope/spawn must be caught: {hot_hits:?}"
+        4,
+        "D3 regression: hot-path chained thread::scope/spawn must be caught: {hot_hits:?}"
     );
 }

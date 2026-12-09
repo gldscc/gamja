@@ -165,12 +165,16 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
 
 const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding", "hex"];
 
-/// Narrow explicit allowlist for SIMD kernel dispatch/intrinsics exceeding 620 LOC.
+/// Narrow explicit allowlist for files exceeding 620 LOC:
+/// - SIMD kernel dispatch/intrinsics
+/// - `contracts::test_support::mem_table` (opt-in `feature = "test-support"` test double, never
+///   enabled in production `[dependencies]`, kept in the production scan so all other guards apply).
 const PROD_LOC_ALLOWLIST: &[&str] = &[
     "crates/vector/src/simd/mod.rs",
     "crates/vector/src/simd/avx2.rs",
     "crates/vector/src/simd/avx512.rs",
     "crates/vector/src/simd/neon.rs",
+    "crates/contracts/src/test_support/mem_table.rs",
 ];
 
 struct MemberMeta {
@@ -696,16 +700,251 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn is_test_only_file(rel: &str) -> bool {
-    let file_name = Path::new(rel)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    rel.contains("/tests/")
-        || rel.contains("/benches/")
-        || rel.contains("/test_support/")
-        || file_name == "tests.rs"
-        || file_name.ends_with("_tests.rs")
-        || file_name == "test_support.rs"
+    !rel.contains("/src/")
+        && (rel.contains("/tests/") || rel.contains("/benches/") || rel.contains("/examples/"))
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn unquote_rust_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        return Some(inner.to_owned());
+    }
+    if let Some(rest) = s.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &rest[hashes..];
+        let close = format!("\"{}", "#".repeat(hashes));
+        if let Some(inner) = after_hashes
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix(&close))
+        {
+            return Some(inner.to_owned());
+        }
+    }
+    None
+}
+
+fn has_file_level_cfg_test(tokens: &[CfgTok<'_>]) -> bool {
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            CfgTokKind::LBrace => brace_depth += 1,
+            CfgTokKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            CfgTokKind::Hash
+                if brace_depth == 0
+                    && tokens.get(i + 1).map(|t| t.kind) == Some(CfgTokKind::Bang)
+                    && tokens.get(i + 2).map(|t| t.kind) == Some(CfgTokKind::LBracket) =>
+            {
+                if let Some(close_idx) =
+                    find_matching_delim(tokens, i + 2, CfgTokKind::LBracket, CfgTokKind::RBracket)
+                {
+                    if is_cfg_test_attr_body(&tokens[i + 3..close_idx]) {
+                        return true;
+                    }
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Determine which source files under `src/` are test-only by inspecting `#![cfg(test)]`
+/// inner attributes and external `mod <name>;` declarations (including `#[path = "..."]`
+/// and inline `#[cfg(test)] mod { ... }` blocks).
+///
+/// A file is excluded as test-only iff it has `#![cfg(test)]` itself, OR it is declared by
+/// at least one `mod` declaration and EVERY `mod` declaration targeting it is test-only
+/// (either directly gated by `#[cfg(test)]` or declared inside a test-only parent module).
+fn find_cfg_test_only_module_files(
+    files: &std::collections::BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut test_only: BTreeSet<String> = BTreeSet::new();
+    // child_rel -> Vec<(parent_rel, edge_is_cfg_test)>
+    let mut incoming_edges: std::collections::BTreeMap<String, Vec<(String, bool)>> =
+        std::collections::BTreeMap::new();
+
+    for (rel, content) in files {
+        let tokens = lex_cfg_tokens(content);
+        if has_file_level_cfg_test(&tokens) {
+            test_only.insert(rel.clone());
+            continue;
+        }
+
+        let parent_path = Path::new(rel);
+        let base_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
+        let file_stem = parent_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let is_crate_root_or_mod_rs = matches!(file_stem, "lib" | "main" | "mod" | "build")
+            || base_dir.file_name().and_then(|n| n.to_str()) == Some("bin");
+
+        // Stack of active inline `mod <name> { ... }` frames: (mod_name, is_cfg_test, entered_depth)
+        let mut inline_mods: Vec<(String, bool, usize)> = Vec::new();
+        let mut brace_depth = 0usize;
+        let mut pending_cfg_test = false;
+        let mut pending_path: Option<String> = None;
+
+        let mut i = 0usize;
+        while i < tokens.len() {
+            // Skip inner attributes `#![...]` without disturbing pending outer attrs.
+            if tokens[i].kind == CfgTokKind::Hash
+                && tokens.get(i + 1).map(|t| t.kind) == Some(CfgTokKind::Bang)
+                && tokens.get(i + 2).map(|t| t.kind) == Some(CfgTokKind::LBracket)
+                && let Some(close_idx) =
+                    find_matching_delim(&tokens, i + 2, CfgTokKind::LBracket, CfgTokKind::RBracket)
+            {
+                i = close_idx + 1;
+                continue;
+            }
+            // Outer attribute `#[...]`
+            if tokens[i].kind == CfgTokKind::Hash
+                && tokens.get(i + 1).map(|t| t.kind) == Some(CfgTokKind::LBracket)
+                && let Some(attr_end) =
+                    find_matching_delim(&tokens, i + 1, CfgTokKind::LBracket, CfgTokKind::RBracket)
+            {
+                let body = &tokens[i + 2..attr_end];
+                if is_cfg_test_attr_body(body) {
+                    pending_cfg_test = true;
+                } else if body.len() == 3
+                    && body[0].kind == CfgTokKind::Ident("path")
+                    && body[1].kind == CfgTokKind::Eq
+                    && body[2].kind == CfgTokKind::Other
+                    && let Some(p) =
+                        unquote_rust_string_literal(&content[body[2].start..body[2].end])
+                {
+                    pending_path = Some(p);
+                }
+                i = attr_end + 1;
+                continue;
+            }
+            // Visibility modifier `pub` or `pub(...)` before `mod`
+            if tokens[i].kind == CfgTokKind::Ident("pub") {
+                i += 1;
+                if tokens.get(i).map(|t| t.kind) == Some(CfgTokKind::LParen)
+                    && let Some(close_idx) =
+                        find_matching_delim(&tokens, i, CfgTokKind::LParen, CfgTokKind::RParen)
+                {
+                    i = close_idx + 1;
+                }
+                continue;
+            }
+            // Module item: `mod <name>;` or `mod <name> { ... }`
+            if tokens[i].kind == CfgTokKind::Ident("mod")
+                && let Some(CfgTokKind::Ident(mod_name)) = tokens.get(i + 1).map(|t| t.kind)
+            {
+                let inside_test_inline = inline_mods.iter().any(|(_, is_test, _)| *is_test);
+                let mod_is_test = pending_cfg_test || inside_test_inline;
+                let explicit_path = pending_path.take();
+                pending_cfg_test = false;
+
+                match tokens.get(i + 2).map(|t| t.kind) {
+                    Some(CfgTokKind::Semi) => {
+                        let mut candidates: Vec<String> = Vec::new();
+                        if let Some(exp) = explicit_path {
+                            let mut dir = base_dir.to_path_buf();
+                            for (name, _, _) in &inline_mods {
+                                dir.push(name);
+                            }
+                            candidates.push(normalize_rel_path(&dir.join(&exp)));
+                            if !inline_mods.is_empty() {
+                                candidates.push(normalize_rel_path(&base_dir.join(&exp)));
+                            }
+                        } else {
+                            let mut dir = base_dir.to_path_buf();
+                            if !is_crate_root_or_mod_rs {
+                                dir.push(file_stem);
+                            }
+                            for (name, _, _) in &inline_mods {
+                                dir.push(name);
+                            }
+                            candidates
+                                .push(normalize_rel_path(&dir.join(format!("{mod_name}.rs"))));
+                            candidates.push(normalize_rel_path(&dir.join(mod_name).join("mod.rs")));
+                        }
+
+                        for cand in candidates {
+                            if files.contains_key(&cand) {
+                                incoming_edges
+                                    .entry(cand)
+                                    .or_default()
+                                    .push((rel.clone(), mod_is_test));
+                                break;
+                            }
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    Some(CfgTokKind::LBrace) => {
+                        inline_mods.push((mod_name.to_owned(), mod_is_test, brace_depth));
+                        brace_depth += 1;
+                        i += 3;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            match tokens[i].kind {
+                CfgTokKind::LBrace => brace_depth += 1,
+                CfgTokKind::RBrace => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while inline_mods
+                        .last()
+                        .is_some_and(|(_, _, entered_depth)| *entered_depth == brace_depth)
+                    {
+                        inline_mods.pop();
+                    }
+                }
+                _ => {}
+            }
+            pending_cfg_test = false;
+            pending_path = None;
+            i += 1;
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (child_rel, edges) in &incoming_edges {
+            if test_only.contains(child_rel) || edges.is_empty() {
+                continue;
+            }
+            if edges
+                .iter()
+                .all(|(parent_rel, edge_is_test)| *edge_is_test || test_only.contains(parent_rel))
+            {
+                test_only.insert(child_rel.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    test_only
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,7 +966,8 @@ enum CfgTokKind<'a> {
 
 #[derive(Debug, Clone, Copy)]
 struct CfgTok<'a> {
-    line_idx: usize,
+    start: usize,
+    end: usize,
     kind: CfgTokKind<'a>,
 }
 
@@ -737,15 +977,9 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
     let bytes = content.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
-    let mut line_idx = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\n' {
-            line_idx += 1;
-            i += 1;
-            continue;
-        }
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -763,10 +997,7 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
             let mut depth = 1usize;
             i += 2;
             while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'\n' {
-                    line_idx += 1;
-                    i += 1;
-                } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                     depth += 1;
                     i += 2;
                 } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
@@ -780,13 +1011,9 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
         }
         // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
         if let Some((prefix_len, hashes)) = detect_raw_string_start(bytes, i) {
+            let start = i;
             i += prefix_len;
             while i < bytes.len() {
-                if bytes[i] == b'\n' {
-                    line_idx += 1;
-                    i += 1;
-                    continue;
-                }
                 if bytes[i] == b'"'
                     && i + 1 + hashes <= bytes.len()
                     && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
@@ -797,7 +1024,8 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
                 i += 1;
             }
             tokens.push(CfgTok {
-                line_idx,
+                start,
+                end: i,
                 kind: CfgTokKind::Other,
             });
             continue;
@@ -808,15 +1036,10 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
             && bytes[i + 1] == b'"'
             && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'));
         if b == b'"' || is_prefixed_str {
+            let start = i;
             i += if is_prefixed_str { 2 } else { 1 };
             while i < bytes.len() {
-                if bytes[i] == b'\n' {
-                    line_idx += 1;
-                    i += 1;
-                } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    if bytes[i + 1] == b'\n' {
-                        line_idx += 1;
-                    }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                 } else if bytes[i] == b'"' {
                     i += 1;
@@ -826,17 +1049,19 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
                 }
             }
             tokens.push(CfgTok {
-                line_idx,
+                start,
+                end: i,
                 kind: CfgTokKind::Other,
             });
             continue;
         }
         // Char / byte-char literal: `'{'`, `'\''`, `'\u{7b}'`, `b'{'`
         if let Some(char_len) = detect_char_literal_len(content, i) {
-            line_idx += content[i..i + char_len].matches('\n').count();
+            let start = i;
             i += char_len;
             tokens.push(CfgTok {
-                line_idx,
+                start,
+                end: i,
                 kind: CfgTokKind::Other,
             });
             continue;
@@ -849,12 +1074,14 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
                 i += 1;
             }
             tokens.push(CfgTok {
-                line_idx,
+                start,
+                end: i,
                 kind: CfgTokKind::Ident(&content[start..i]),
             });
             continue;
         }
         // Structural punctuation
+        let start = i;
         let kind = match b {
             b'#' => CfgTokKind::Hash,
             b'!' => CfgTokKind::Bang,
@@ -872,14 +1099,19 @@ fn lex_cfg_tokens(content: &str) -> Vec<CfgTok<'_>> {
                 let ch = content[i..].chars().next().unwrap_or('\0');
                 i += ch.len_utf8();
                 tokens.push(CfgTok {
-                    line_idx,
+                    start,
+                    end: i,
                     kind: CfgTokKind::Other,
                 });
                 continue;
             }
         };
-        tokens.push(CfgTok { line_idx, kind });
         i += 1;
+        tokens.push(CfgTok {
+            start,
+            end: i,
+            kind,
+        });
     }
 
     tokens
@@ -1035,43 +1267,21 @@ fn is_cfg_test_attr_body(attr_body: &[CfgTok<'_>]) -> bool {
     val == CfgProdVal::AlwaysFalse && mentions_test
 }
 
-/// Extract production lines `(1-based line_no, text)` by stripping `#[cfg(test)]` items/blocks
-/// with proper `cfg(...)` predicate evaluation and lexer-aware brace tracking.
-fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
+/// Extract production lines `(1-based line_no, text)` by masking `#[cfg(test)]` item spans
+/// with proper `cfg(...)` predicate evaluation and lexer-aware brace tracking, while
+/// preserving surrounding production tokens on shared boundary lines and exact line numbers.
+fn extract_production_lines(content: &str) -> Vec<(usize, String)> {
+    if content.is_empty() {
         return Vec::new();
     }
     let tokens = lex_cfg_tokens(content);
 
     // Check crate/file-level `#![cfg(...)]` inner attributes (only at brace depth 0).
-    let mut brace_depth = 0usize;
-    let mut i = 0usize;
-    while i < tokens.len() {
-        match tokens[i].kind {
-            CfgTokKind::LBrace => brace_depth += 1,
-            CfgTokKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
-            CfgTokKind::Hash
-                if brace_depth == 0
-                    && tokens.get(i + 1).map(|t| t.kind) == Some(CfgTokKind::Bang)
-                    && tokens.get(i + 2).map(|t| t.kind) == Some(CfgTokKind::LBracket) =>
-            {
-                if let Some(close_idx) =
-                    find_matching_delim(&tokens, i + 2, CfgTokKind::LBracket, CfgTokKind::RBracket)
-                {
-                    if is_cfg_test_attr_body(&tokens[i + 3..close_idx]) {
-                        return Vec::new();
-                    }
-                    i = close_idx + 1;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+    if has_file_level_cfg_test(&tokens) {
+        return Vec::new();
     }
 
-    let mut excluded = vec![false; lines.len()];
+    let mut excluded_spans: Vec<(usize, usize)> = Vec::new();
     let mut idx = 0usize;
     while idx < tokens.len() {
         if tokens[idx].kind == CfgTokKind::Hash
@@ -1080,7 +1290,7 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
                 find_matching_delim(&tokens, idx + 1, CfgTokKind::LBracket, CfgTokKind::RBracket)
             && is_cfg_test_attr_body(&tokens[idx + 2..attr_end])
         {
-            let start_line = tokens[idx].line_idx;
+            let span_start = tokens[idx].start;
             let mut k = attr_end + 1;
             // Skip sibling outer attributes attached to the same `#[cfg(test)]` item.
             while k + 1 < tokens.len()
@@ -1100,13 +1310,8 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
             let mut item_parens = 0usize;
             let mut item_brackets = 0usize;
             let mut saw_brace = false;
-            let mut end_line = if k < tokens.len() {
-                tokens[k].line_idx
-            } else {
-                lines.len() - 1
-            };
+            let mut span_end = content.len();
             while k < tokens.len() {
-                end_line = tokens[k].line_idx;
                 match tokens[k].kind {
                     CfgTokKind::LParen => item_parens += 1,
                     CfgTokKind::RParen => item_parens = item_parens.saturating_sub(1),
@@ -1121,6 +1326,7 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
                     CfgTokKind::RBrace => {
                         item_braces = item_braces.saturating_sub(1);
                         if saw_brace && item_braces == 0 && item_parens == 0 && item_brackets == 0 {
+                            span_end = tokens[k].end;
                             k += 1;
                             break;
                         }
@@ -1131,6 +1337,7 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
                             && item_parens == 0
                             && item_brackets == 0 =>
                     {
+                        span_end = tokens[k].end;
                         k += 1;
                         break;
                     }
@@ -1138,27 +1345,70 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
                 }
                 k += 1;
             }
-            let clamped_end = end_line.min(lines.len() - 1);
-            for flag in &mut excluded[start_line..=clamped_end] {
-                *flag = true;
-            }
+            excluded_spans.push((span_start, span_end));
             idx = k;
             continue;
         }
         idx += 1;
     }
 
-    lines
-        .iter()
-        .enumerate()
-        .filter(|(line_idx, _)| !excluded[*line_idx])
-        .map(|(line_idx, line)| (line_idx + 1, *line))
-        .collect()
+    if excluded_spans.is_empty() {
+        return content
+            .lines()
+            .enumerate()
+            .map(|(line_idx, line)| (line_idx + 1, line.to_owned()))
+            .collect();
+    }
+
+    // Replace excluded token byte spans with ASCII spaces while preserving `\r` and `\n`
+    // so every token boundary stays valid UTF-8 and 1-based line numbers never shift.
+    let mut masked = content.as_bytes().to_vec();
+    let mut touched_bytes = vec![false; masked.len()];
+    for (start, end) in excluded_spans {
+        let clamped_end = end.min(masked.len());
+        for pos in start..clamped_end {
+            touched_bytes[pos] = true;
+            if masked[pos] != b'\n' && masked[pos] != b'\r' {
+                masked[pos] = b' ';
+            }
+        }
+    }
+
+    let masked_str = String::from_utf8(masked)
+        .unwrap_or_else(|e| panic!("span masking on token boundaries must stay valid UTF-8: {e}"));
+    let mut out = Vec::new();
+    let mut byte_pos = 0usize;
+    let raw_bytes = content.as_bytes();
+    let mut line_no = 1usize;
+
+    while byte_pos < raw_bytes.len() {
+        let line_start = byte_pos;
+        while byte_pos < raw_bytes.len() && raw_bytes[byte_pos] != b'\n' {
+            byte_pos += 1;
+        }
+        let line_end = if byte_pos > line_start && raw_bytes[byte_pos - 1] == b'\r' {
+            byte_pos - 1
+        } else {
+            byte_pos
+        };
+        let line_span_end = (byte_pos + 1).min(touched_bytes.len());
+        let line_touched = touched_bytes[line_start..line_span_end].iter().any(|&t| t);
+        let masked_line = &masked_str[line_start..line_end];
+        if !line_touched || !masked_line.trim().is_empty() {
+            out.push((line_no, masked_line.to_owned()));
+        }
+        if byte_pos < raw_bytes.len() && raw_bytes[byte_pos] == b'\n' {
+            byte_pos += 1;
+        }
+        line_no += 1;
+    }
+
+    out
 }
 
 /// Strip Rust `//` and nested `/* ... */` comments across production lines while preserving
 /// exact line numbers and multiline string/raw-string literal state.
-fn strip_rust_comments(prod_lines: &[(usize, &str)]) -> Vec<(usize, String)> {
+fn strip_rust_comments<S: AsRef<str>>(prod_lines: &[(usize, S)]) -> Vec<(usize, String)> {
     enum StripState {
         Code,
         BlockComment(usize),
@@ -1169,7 +1419,9 @@ fn strip_rust_comments(prod_lines: &[(usize, &str)]) -> Vec<(usize, String)> {
     let mut out = Vec::with_capacity(prod_lines.len());
     let mut state = StripState::Code;
 
-    for &(line_no, line) in prod_lines {
+    for (line_no, line) in prod_lines {
+        let line_no = *line_no;
+        let line = line.as_ref();
         let bytes = line.as_bytes();
         let mut cleaned = String::with_capacity(line.len());
         let mut i = 0;
@@ -1414,23 +1666,47 @@ fn rust_identifiers(code: &str) -> Vec<&str> {
 }
 
 /// Collect all production `.rs` files under `crates/` and `apps/` sorted by workspace-relative path.
+///
+/// Non-production Cargo targets (`tests/`, `benches/`, `examples/`) are excluded by target
+/// directory, while source modules under `src/` are excluded only when their module declarations
+/// (or `#![cfg(test)]`) prove them test-only.
 fn collect_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut rs_files = Vec::new();
-    collect_rs_files(&root.join("crates"), &mut rs_files);
-    collect_rs_files(&root.join("apps"), &mut rs_files);
-    rs_files.sort();
-    rs_files
-        .into_iter()
-        .filter_map(|path| {
+    static CACHE: std::sync::OnceLock<(PathBuf, Vec<(String, PathBuf)>)> =
+        std::sync::OnceLock::new();
+    let compute = || {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&root.join("crates"), &mut rs_files);
+        collect_rs_files(&root.join("apps"), &mut rs_files);
+        rs_files.sort();
+
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        let mut source_map: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for path in rs_files {
             let rel_path = path.strip_prefix(root).unwrap_or(&path);
             let rel = rel_path.to_string_lossy().replace('\\', "/");
             if is_test_only_file(&rel) {
-                None
-            } else {
-                Some((rel, path))
+                continue;
             }
-        })
-        .collect()
+            if let Ok(content) = model::fs::read_text(&path, MAX_SOURCE_BYTES) {
+                source_map.insert(rel.clone(), content);
+            }
+            candidates.push((rel, path));
+        }
+
+        let cfg_test_only = find_cfg_test_only_module_files(&source_map);
+        candidates
+            .into_iter()
+            .filter(|(rel, _)| !cfg_test_only.contains(rel))
+            .collect::<Vec<_>>()
+    };
+
+    let (cached_root, cached_files) = CACHE.get_or_init(|| (root.to_path_buf(), compute()));
+    if cached_root == root {
+        cached_files.clone()
+    } else {
+        compute()
+    }
 }
 
 fn contains_raw_gamja_magic_decl(lines: &[&str], idx: usize) -> bool {
@@ -1483,6 +1759,10 @@ fn magic_registry_and_production_hygiene() {
     rs_files.sort();
 
     let loc_allowlist: BTreeSet<&str> = PROD_LOC_ALLOWLIST.iter().copied().collect();
+    let prod_file_set: BTreeSet<String> = collect_production_rs_files(&root)
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect();
     let mut violations = Vec::new();
 
     for path in &rs_files {
@@ -1507,14 +1787,14 @@ fn magic_registry_and_production_hygiene() {
             }
         }
 
-        if is_test_only_file(&rel) {
+        if !prod_file_set.contains(&rel) {
             continue;
         }
 
         let prod_lines = extract_production_lines(&content);
 
         // 2. Zero prod `#[allow(dead_code)]` or `#[allow(clippy::too_many_arguments)]`.
-        for &(line_no, line) in &prod_lines {
+        for (line_no, line) in &prod_lines {
             if let Some(attr) = contains_forbidden_prod_allow(line.trim()) {
                 violations.push(format!(
                     "{rel}:{line_no}: forbidden production lint suppression `{attr}`"
@@ -1678,21 +1958,114 @@ fn cfg_test_predicate_lexer_and_filename_exclusion_guards() {
         "#![cfg(test)] inside a string literal must not skip the file"
     );
 
-    // D2: filename-based `test_helpers.rs` exclusion bypass must be closed.
-    assert!(
-        !is_test_only_file("crates/table/src/test_helpers.rs"),
-        "D2 regression: production test_helpers.rs must NOT be excluded by filename"
+    // D1 boundary-line preservation: production code sharing a line with a `#[cfg(test)]`
+    // item (before, after, or on the closing brace line) must be preserved with exact line numbers.
+    let boundary_sample = "\
+fn prod_before_same_line() {} #[cfg(test)] fn hidden_inline() {} fn prod_after_same_line() {}
+#[cfg(test)]
+mod hidden_multiline {
+    fn hidden_body() {}
+} fn prod_on_closing_line() {}
+fn prod_next_line() {}
+";
+    let boundary_lines = extract_production_lines(boundary_sample);
+    assert_eq!(
+        boundary_lines.iter().map(|(ln, _)| *ln).collect::<Vec<_>>(),
+        vec![1, 5, 6],
+        "D1 regression: exact line numbers must be preserved at cfg(test) boundaries: {boundary_lines:?}"
     );
     assert!(
-        !is_test_only_file("crates/table/src/test_helpers/mod.rs"),
-        "D2 regression: production test_helpers/ directory must NOT be excluded by path"
+        boundary_lines[0].1.contains("fn prod_before_same_line()")
+            && boundary_lines[0].1.contains("fn prod_after_same_line()")
+            && !boundary_lines[0].1.contains("hidden_inline"),
+        "D1 regression: same-line production items must survive while cfg(test) span is stripped: {:?}",
+        boundary_lines[0]
     );
     assert!(
-        is_test_only_file("crates/table/tests/test_helpers.rs"),
-        "integration tests/ directory must remain excluded"
+        boundary_lines[1].1.contains("fn prod_on_closing_line()")
+            && !boundary_lines[1].1.contains("hidden_body"),
+        "D1 regression: production item on closing-brace line must survive: {:?}",
+        boundary_lines[1]
     );
     assert!(
-        is_test_only_file("crates/table/benches/test_helpers.rs"),
-        "benches/ directory must remain excluded"
+        boundary_lines[2].1.contains("fn prod_next_line()"),
+        "D1 regression: following line must survive: {:?}",
+        boundary_lines[2]
     );
+
+    // D2: path exclusions apply only to non-production Cargo targets (`tests/`, `benches/`,
+    // `examples/`); source modules under `src/` are classified by their `mod` declarations.
+    assert!(
+        !is_test_only_file("crates/table/src/test_helpers.rs")
+            && !is_test_only_file("crates/table/src/test_support.rs")
+            && !is_test_only_file("crates/table/src/test_support/mod.rs")
+            && !is_test_only_file("crates/table/src/tests.rs")
+            && !is_test_only_file("crates/table/src/foo_tests.rs"),
+        "D2 regression: src/ modules must NOT be excluded by filename/directory name alone"
+    );
+    assert!(
+        is_test_only_file("crates/table/tests/test_helpers.rs")
+            && is_test_only_file("crates/table/benches/test_helpers.rs")
+            && is_test_only_file("crates/table/examples/demo.rs"),
+        "non-production Cargo target directories must remain excluded"
+    );
+
+    let mut mod_graph = std::collections::BTreeMap::new();
+    mod_graph.insert(
+        "crates/demo/src/lib.rs".to_owned(),
+        r#"
+            pub mod test_support;
+            #[cfg(test)]
+            pub(crate) mod gated_support;
+            #[cfg(test)]
+            #[path = "custom_tests.rs"]
+            mod custom;
+            pub mod prod_mod;
+        "#
+        .to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/test_support.rs".to_owned(),
+        "pub fn ungated_helper() {}".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/gated_support/mod.rs".to_owned(),
+        "mod child_helper;".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/gated_support/child_helper.rs".to_owned(),
+        "pub fn transitive_test_only() {}".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/custom_tests.rs".to_owned(),
+        "fn custom_test() {}".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/prod_mod.rs".to_owned(),
+        "#[cfg(test)] mod tests;".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/prod_mod/tests.rs".to_owned(),
+        "fn unit_test() {}".to_owned(),
+    );
+    let excluded_mods = find_cfg_test_only_module_files(&mod_graph);
+    assert!(
+        !excluded_mods.contains("crates/demo/src/test_support.rs"),
+        "D2 regression: ungated `pub mod test_support;` must NOT be excluded: {excluded_mods:?}"
+    );
+    assert!(
+        !excluded_mods.contains("crates/demo/src/prod_mod.rs"),
+        "D2 regression: production module must NOT be excluded: {excluded_mods:?}"
+    );
+    for expected_test_only in [
+        "crates/demo/src/gated_support/mod.rs",
+        "crates/demo/src/gated_support/child_helper.rs",
+        "crates/demo/src/custom_tests.rs",
+        "crates/demo/src/prod_mod/tests.rs",
+    ] {
+        assert!(
+            excluded_mods.contains(expected_test_only),
+            "D2 regression: #[cfg(test)]-declared module `{expected_test_only}` must be excluded: {excluded_mods:?}"
+        );
+    }
 }
