@@ -73,6 +73,21 @@ impl<'a> KeyRef<'a> {
     }
 }
 impl<T: AsRef<[u8]>> KeyData<T> {
+    pub fn borrowed(&self) -> KeyRef<'_> {
+        match self {
+            Self::Inline(bytes) => KeyRef::Inline(bytes.as_ref()),
+            &Self::External {
+                length,
+                digest,
+                first,
+            } => KeyRef::External {
+                length,
+                digest,
+                first,
+            },
+        }
+    }
+
     pub fn size(&self) -> usize {
         3 + match self {
             Self::Inline(b) => b.as_ref().len(),
@@ -94,22 +109,49 @@ impl<T: AsRef<[u8]>> KeyData<T> {
                 }
                 Ok(bytes.as_ref().to_vec())
             }
-            Self::External {
-                length,
-                digest,
-                first,
-            } => {
-                let bytes = overflow::read(reader, *first, *length, codec::KEY_BLOB)?;
-                if blake3::hash(&bytes).as_bytes() != digest {
-                    return Err(Error::corruption("external key digest mismatch"));
-                }
+            Self::External { .. } => {
+                #[cfg(test)]
+                EXTERNAL_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
+                let mut bytes = Vec::new();
+                self.read_bytes(reader, &mut bytes)?;
                 Ok(bytes)
             }
         }
     }
+
+    fn read_bytes<'a, R: PageRead + ?Sized>(
+        &'a self,
+        reader: &R,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8]> {
+        if let Self::External {
+            length,
+            digest,
+            first,
+        } = self
+        {
+            overflow::read_into(reader, *first, *length, codec::KEY_BLOB, scratch)?;
+            if blake3::hash(scratch).as_bytes() != digest {
+                return Err(Error::corruption("external key digest mismatch"));
+            }
+        }
+        Ok(self.loaded_bytes(scratch))
+    }
+
+    fn loaded_bytes<'a>(&'a self, scratch: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Inline(bytes) => bytes.as_ref(),
+            Self::External { .. } => scratch,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn inline_read_copies() -> usize {
         INLINE_READ_COPIES.with(std::cell::Cell::get)
+    }
+    #[cfg(test)]
+    pub(in crate::tree) fn external_read_copies() -> usize {
+        EXTERNAL_READ_COPIES.with(std::cell::Cell::get)
     }
     pub fn compare<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<Ordering> {
         match self {
@@ -200,8 +242,39 @@ impl<T: AsRef<[u8]>> KeyData<T> {
         Ok(())
     }
 }
+
+/// Validate an external-key node in one pass, keeping only the adjacent keys' payloads.
+pub(in crate::tree) fn verify_key_order<'a, R: PageRead + ?Sized>(
+    reader: &R,
+    keys: impl ExactSizeIterator<Item = Result<KeyRef<'a>>>,
+    order_error: &'static str,
+) -> Result<()> {
+    // A singleton has no adjacent keys to compare. Preserve lazy payload validation.
+    if keys.len() < 2 {
+        return Ok(());
+    }
+    let mut previous: Option<KeyRef<'_>> = None;
+    let mut previous_scratch = Vec::with_capacity(MAX_KEY_BYTES);
+    let mut current_scratch = Vec::with_capacity(MAX_KEY_BYTES);
+    for key in keys {
+        let key = key?;
+        let current = key.read_bytes(reader, &mut current_scratch)?;
+        if let Some(previous) = previous
+            && previous.loaded_bytes(&previous_scratch) >= current
+        {
+            return Err(Error::corruption(order_error));
+        }
+        previous = Some(key);
+        std::mem::swap(&mut previous_scratch, &mut current_scratch);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+std::thread_local! {
+    static INLINE_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXTERNAL_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 mod tests {

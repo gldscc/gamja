@@ -57,15 +57,27 @@ pub(super) fn read<R: PageRead + ?Sized>(
     length: usize,
     kind: u8,
 ) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_into(reader, first, length, kind, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn read_into<R: PageRead + ?Sized>(
+    reader: &R,
+    first: Address,
+    length: usize,
+    kind: u8,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
     if length == 0 || length > MAX_VALUE_BYTES {
         return Err(Error::corruption("invalid overflow allocation length"));
     }
-    let mut bytes = Vec::with_capacity(length);
+    bytes.clear();
+    bytes.reserve_exact(length);
     walk(reader, first, length, kind, |_, data| {
         bytes.extend_from_slice(data);
         Ok(())
-    })?;
-    Ok(bytes)
+    })
 }
 
 /// Read a bounded prefix into caller-provided storage using the normal page validation.
