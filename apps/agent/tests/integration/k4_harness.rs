@@ -121,6 +121,54 @@ impl K4AgentNode {
     }
 }
 
+#[test]
+fn analyze_capacity_rpc_reports_exact_totals_with_multiple_manifest_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = k4_agent_cfg(
+        "capacity-manifest-runs",
+        "rack-a",
+        dir.path(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        false,
+        32,
+    );
+    // Provision sparse images with room for the fixture's CoW metadata.
+    let limits = volume::Limits::default();
+    let profile = volume::StoreRuntimeProfile::from_limits(&limits);
+    let disks = cfg.storage.resolve_microstore_disks(&cfg.datasets.devices);
+    drop(pool::MicroStoreRouter::open_with_image_capacity(
+        cfg.storage.build_microstore_config(limits, profile),
+        disks,
+        512 << 20,
+    )?);
+    let node = AgentNode::start(cfg)?;
+    assert_eq!(
+        node.microstore_router().shards().len(),
+        DEFAULT_TEST_SHARD_COUNT
+    );
+    let admin = test_pki().admin(node.rpc_addr())?;
+    let shard = node.microstore_router().primary_shard();
+    let blob = shard.pool().blob();
+    // Feed the owning Blob port with tiny unique payloads. This crosses two
+    // aggregation run boundaries without a large physical data fixture.
+    const UNIQUE: u64 = 8_193;
+    let dataset = DatasetId(7);
+    let batch_size = pool::blob::MAX_ATOMIC_BLOBS;
+    for start in (1..=UNIQUE).step_by(batch_size) {
+        let end = (start + batch_size as u64 - 1).min(UNIQUE);
+        let bytes: Vec<_> = (start..=end).map(u64::to_be_bytes).collect();
+        let refs: Vec<_> = bytes.iter().map(|bytes| bytes.as_slice()).collect();
+        blob.prepare_stats_fixture_batch(dataset, &refs)?;
+    }
+    let stats = admin.analyze_capacity()?;
+    assert_eq!(stats.unique_chunks, UNIQUE);
+    assert_eq!(stats.manifest_references, UNIQUE);
+    assert_eq!(stats.unique_logical_bytes, UNIQUE * 8);
+    assert_eq!(stats.stored_payload_bytes, UNIQUE * 8);
+    assert_eq!(stats.referenced_logical_bytes, UNIQUE * 8);
+    node.shutdown()
+}
+
 /// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
 pub(crate) struct K4ReplicatedAgentPair {
     _dir: tempfile::TempDir,
