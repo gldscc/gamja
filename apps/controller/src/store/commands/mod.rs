@@ -215,9 +215,10 @@ mod tests {
             r#"{"cmd":"begin_table_split","op":{"op_id":1,"owner_token":1,"table_id":1,"expected_epoch":1,"source_partition":{"id":1,"table_id":1,"start_key":[],"end_key":null,"group_id":"01010101010101010101010101010101","epoch":1},"source_group_id":"01010101010101010101010101010101","source_leader_replica":"01010101010101010101010101010101","split_key":[109],"new_partition_id":2,"target_group":{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"phase":"Preparing","started_at_ms":1}}"#.into(),
             r#"{"cmd":"abort_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"complete_table_split","table_id":1,"op_id":1}"#.into(),
+            r#"{"cmd":"reserve_platform_table_id","record":{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 43);
+        assert_eq!(ControllerCommand::METADATA.len(), 44);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
@@ -261,12 +262,12 @@ mod tests {
             }
         }
 
-        // Verify exact 1-to-1 match between METADATA table and our 43 parsed variants.
+        // Verify exact 1-to-1 match between METADATA table and our 44 parsed variants.
         let metadata_names: HashSet<&str> = ControllerCommand::METADATA
             .iter()
             .map(|m| m.cmd_name)
             .collect();
-        assert_eq!(metadata_names.len(), 43);
+        assert_eq!(metadata_names.len(), 44);
         assert_eq!(seen_names, metadata_names);
         assert!(CommandDomain::ALL.iter().all(|d| seen_domains.contains(d)));
         assert_eq!(ControllerCommand::metadata_by_name("unknown_cmd"), None);

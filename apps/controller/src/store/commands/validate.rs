@@ -131,6 +131,9 @@ impl ControllerCommand {
                 Ok(())
             }
             Self::DeleteTable { .. } => Ok(()),
+            Self::ReservePlatformTableId { record, .. } => {
+                record.validate().map_err(map_invalid_arg)
+            }
             _ => Err(invalid_domain_arg("unexpected non-tables command")),
         }
     }

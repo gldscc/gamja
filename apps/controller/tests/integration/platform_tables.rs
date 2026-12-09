@@ -17,9 +17,10 @@ use std::{
     sync::Arc,
 };
 use transport::{
-    ControllerClient, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
-    ListTablesRequest, ListTablesScope, MultiplexServices, ServerConfig, ServerHandle,
-    TableServices, TableSplitPort, start_multiplex_tls,
+    AdoptPlatformTablesRequest, ControllerClient, CreateTableRequest, DeleteTableRequest,
+    DescribeTableRequest, EnsurePlatformTableRequest, ListTablesRequest, ListTablesScope,
+    MultiplexServices, ServerConfig, ServerHandle, TableServices, TableSplitPort,
+    start_multiplex_tls,
 };
 
 #[derive(Default)]
@@ -223,9 +224,8 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
         initial_partitions: 1,
     })?;
 
-    // Platform-managed `_gamja.*` tables are allocated only by the agent
-    // (`/v1/platform-table/ensure`); the controller catalog never creates or serves one, so its
-    // `TableId` space cannot collide with agent-local platform tables.
+    // Platform-managed `_gamja.*` tables are never created or served through the user-table CRUD
+    // routes; their ids are bound only through `/v1/ctrl/tables/platform/{ensure,adopt}`.
     let spec = idp_spec("_gamja.idp.users", None);
     for peer in [&gw_table, &id_vault, &admin] {
         assert!(matches!(
@@ -264,6 +264,152 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
     );
 
     let _ = BTreeMap::<String, ()>::new();
+    srv.shutdown()?;
+    node.shutdown()
+}
+
+fn user_schema(id: u64, name: &str) -> TableSchema {
+    TableSchema {
+        id: TableId(id),
+        name: name.into(),
+        ownership: TableOwnership::User,
+        ..idp_spec("_gamja.idp.template", None)
+            .to_table_schema(TableId(id), 1_700_000_000_000)
+            .expect("template schema")
+    }
+}
+
+fn sqs_spec(name: &str, pk: &str) -> EnsurePlatformTableSpec {
+    let mut spec = idp_spec(name, None);
+    spec.service = PlatformService::Sqs;
+    spec.key_schema.partition_key.name = pk.into();
+    spec
+}
+
+fn ensure(client: &ControllerClient, name: &str, pk: &str) -> Result<EnsuredPlatformTable> {
+    client.ensure_platform_table(&EnsurePlatformTableRequest {
+        spec: sqs_spec(name, pk),
+    })
+}
+
+fn adopt(client: &ControllerClient, tables: &[(&str, u64)]) -> Result<Vec<EnsuredPlatformTable>> {
+    let tables = tables
+        .iter()
+        .map(|(name, id)| sqs_spec(name, "pk").to_table_schema(TableId(*id), 1))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(client
+        .adopt_platform_tables(&AdoptPlatformTablesRequest { tables })?
+        .tables)
+}
+
+/// #889 part 1: the controller catalog binds platform-table ids from the single allocator,
+/// adopts existing on-disk ids unchanged, fails closed on conflicts, keeps user and platform ids
+/// disjoint, and serves only cluster-internal service roles.
+#[test]
+fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "plat-ids-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (_tracker, srv) = spawn_agent(&admin, &seeds, "plat-ids-agent-1", replica_id(1))?;
+    let (_, _, agent) = enroll_peer(&admin, &seeds, PeerRole::Agent, "plat-ids-agent-2")?;
+
+    // Existing on-disk platform tables are adopted at their current ids, idempotently.
+    let adopted = adopt(
+        &agent,
+        &[("_gamja.sqs.queues", 7), ("_gamja.sqs.messages", 8)],
+    )?;
+    assert!(adopted.iter().all(|t| t.created));
+    assert_eq!(
+        adopted.iter().map(|t| t.table_id).collect::<Vec<_>>(),
+        vec![TableId(7), TableId(8)]
+    );
+    let again = adopt(&agent, &[("_gamja.sqs.queues", 7)])?;
+    assert!(!again[0].created && again[0].table_id == TableId(7));
+
+    // Allocation is strictly above every adopted id and idempotent by name.
+    let dlq = ensure(&agent, "_gamja.sqs.dlq", "pk")?;
+    assert!(dlq.created && dlq.table_id == TableId(9), "{dlq:?}");
+    let dlq_again = ensure(&agent, "_gamja.sqs.dlq", "pk")?;
+    assert!(!dlq_again.created && dlq_again.table_id == dlq.table_id);
+    let queues = ensure(&agent, "_gamja.sqs.queues", "pk")?;
+    assert!(!queues.created && queues.table_id == TableId(7));
+    assert!(matches!(
+        ensure(&agent, "_gamja.sqs.dlq", "other"),
+        Err(Error::Conflict(_))
+    ));
+
+    // A user table can never take a platform-bound id; a free id stays distinct.
+    let err = admin
+        .create_table(&CreateTableRequest {
+            schema: user_schema(dlq.table_id.get(), "tenant_orders"),
+            initial_partitions: 1,
+        })
+        .unwrap_err();
+    assert!(is_table_id_conflict(&err), "{err:?}");
+    let user = admin.create_table(&CreateTableRequest {
+        schema: user_schema(50, "tenant_orders"),
+        initial_partitions: 1,
+    })?;
+    let next = ensure(&agent, "_gamja.sqs.outbox", "pk")?;
+    assert!(next.table_id > user.schema.id, "{next:?}");
+
+    // Adopting an id held by another table fails closed, naming both, and records nothing.
+    let err = adopt(&agent, &[("_gamja.sqs.leases", 50)]).unwrap_err();
+    assert!(is_table_id_conflict(&err), "{err:?}");
+    let msg = err.message().unwrap_or_default();
+    assert!(
+        msg.contains("_gamja.sqs.leases") && msg.contains("tenant_orders"),
+        "{msg}"
+    );
+    let err = adopt(&agent, &[("_gamja.sqs.queues", 11)]).unwrap_err();
+    assert!(is_table_id_conflict(&err), "{err:?}");
+    let leases = ensure(&agent, "_gamja.sqs.leases", "pk")?;
+    assert!(leases.created && leases.table_id != TableId(50));
+
+    // Concurrent ensures of distinct and repeated names commit unique ids, one per name.
+    let workers = (0..4)
+        .map(|w| {
+            let agent = agent.clone();
+            std::thread::spawn(move || -> Result<Vec<(String, TableId)>> {
+                (0..3)
+                    .map(|i| {
+                        let name = format!("_gamja.sqs.race{}", (w + i) % 5);
+                        Ok((name.clone(), ensure(&agent, &name, "pk")?.table_id))
+                    })
+                    .collect()
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut by_name = BTreeMap::new();
+    for worker in workers {
+        for (name, id) in worker.join().expect("ensure worker")? {
+            assert_eq!(*by_name.entry(name).or_insert(id), id);
+        }
+    }
+    let ids = by_name.values().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), by_name.len());
+    assert!(
+        ids.iter()
+            .all(|id| ![TableId(7), TableId(8), TableId(50)].contains(id))
+    );
+
+    // Only cluster-internal service roles may bind platform-table ids.
+    let (_, _, console) = enroll_peer(&admin, &seeds, PeerRole::Console, "plat-ids-console")?;
+    let (_, _, gw_table) = enroll_peer(&admin, &seeds, PeerRole::GatewayTable, "plat-ids-gw")?;
+    let (_, _, id_vault) = enroll_peer(&admin, &seeds, PeerRole::IdVault, "plat-ids-vault")?;
+    for peer in [&admin, &console, &gw_table, &id_vault] {
+        assert!(matches!(
+            ensure(peer, "_gamja.sqs.denied", "pk"),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            adopt(peer, &[("_gamja.sqs.denied", 90)]),
+            Err(Error::Unauthorized)
+        ));
+    }
+
     srv.shutdown()?;
     node.shutdown()
 }

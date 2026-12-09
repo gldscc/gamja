@@ -53,6 +53,26 @@ pub fn table_id_exists_message(id: TableId) -> String {
     NamedConflict::TableIdExists.render(id)
 }
 
+/// Prefix of the fail-closed `TableIdConflict` rejection: the single `TableId` catalog refuses to
+/// bind `id` to `requested` because `holder` already owns it (no renumbering, no data rewrite).
+pub const TABLE_ID_CONFLICT: &str = "TableIdConflict: ";
+
+/// Table-id catalog rejection naming both owners of the contested `id`.
+pub fn table_id_conflict(id: TableId, requested: &str, holder: &str) -> Error {
+    Error::Conflict(
+        NamedConflict::TableIdConflict
+            .render(format_args!(
+                "table ID {id} requested by '{requested}' is held by '{holder}'"
+            ))
+            .into(),
+    )
+}
+
+/// Returns `true` when `error` is the catalog's fail-closed [`table_id_conflict`] rejection.
+pub fn is_table_id_conflict(error: &Error) -> bool {
+    matches!(error, Error::Conflict(msg) if msg.starts_with(TABLE_ID_CONFLICT))
+}
+
 /// Controller partition-directory compare-and-swap rejection: the directory is at `current`, not
 /// the caller's `expected` epoch. A control-plane CAS race, never a routing rejection: it is not
 /// recognized by [`is_partition_moved_error`] and gateways report it as
@@ -232,14 +252,16 @@ enum NamedConflict {
     BranchNotActive,
     TableNameExists,
     TableIdExists,
+    TableIdConflict,
 }
 
 impl NamedConflict {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::PartitionOutOfSplitRange,
         Self::BranchNotActive,
         Self::TableNameExists,
         Self::TableIdExists,
+        Self::TableIdConflict,
     ];
 
     const fn shape(self) -> (&'static str, &'static str) {
@@ -249,15 +271,17 @@ impl NamedConflict {
             Self::BranchNotActive => ("branch '", "' is not active"),
             Self::TableNameExists => ("table '", "' already exists"),
             Self::TableIdExists => ("table ID ", " already exists"),
+            Self::TableIdConflict => (TABLE_ID_CONFLICT, ""),
         }
     }
 
     const fn reason(self) -> TableConflictReason {
         match self {
             Self::PartitionOutOfSplitRange => TableConflictReason::Unavailable,
-            Self::BranchNotActive | Self::TableNameExists | Self::TableIdExists => {
-                TableConflictReason::ResourceInUse
-            }
+            Self::BranchNotActive
+            | Self::TableNameExists
+            | Self::TableIdExists
+            | Self::TableIdConflict => TableConflictReason::ResourceInUse,
         }
     }
 
@@ -357,6 +381,10 @@ mod tests {
                 Error::Conflict(table_id_exists_message(TableId(12)).into()),
                 ResourceInUse,
             ),
+            (
+                table_id_conflict(TableId(3), "_gamja.sqs.queues", "orders"),
+                ResourceInUse,
+            ),
         ];
         for (error, reason) in named {
             let message = error.message().unwrap_or_default();
@@ -379,6 +407,17 @@ mod tests {
             table_id_exists_message(TableId(12)),
             "table ID 12 already exists"
         );
+        let conflict = table_id_conflict(TableId(3), "_gamja.sqs.queues", "orders");
+        assert_eq!(
+            conflict.message(),
+            Some(
+                "TableIdConflict: table ID 3 requested by '_gamja.sqs.queues' is held by 'orders'"
+            )
+        );
+        assert!(is_table_id_conflict(&conflict));
+        assert!(!is_table_id_conflict(&Error::Conflict(
+            table_id_exists_message(TableId(3)).into()
+        )));
     }
 
     /// Texts outside the vocabulary are never guessed into a definite client failure.

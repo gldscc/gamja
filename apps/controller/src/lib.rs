@@ -14,6 +14,7 @@ pub mod consensus;
 pub mod enroll_k8s;
 pub mod failover;
 pub mod liveness;
+mod metrics;
 mod ops_api;
 mod ops_telemetry;
 pub mod planes;
@@ -32,7 +33,6 @@ pub use planes::{
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster, validate_ensemble};
 use consensus::{ConsensusEngine, ConsensusRole};
 use contracts::{
-    agent::NodeState,
     controller::{JoinTokenSpec, PeerRole},
     validation::MAX_PEM_BYTES,
 };
@@ -42,8 +42,8 @@ use model::{Error, Result};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use store::ControllerStore;
 use transport::{
-    ControllerClient, MetricsServerHandle, MetricsSnapshot, MultiplexServices, PreboundListener,
-    ServerConfig, ServerHandle, control, control::Client, control::Request, start_controller_tls,
+    ControllerClient, MetricsServerHandle, MultiplexServices, PreboundListener, ServerConfig,
+    ServerHandle, control, control::Client, control::Request, start_controller_tls,
     start_metrics_server,
 };
 
@@ -127,20 +127,11 @@ impl ControllerNode {
         let server = start_controller_tls(server_cfg, services, &cert_pem, &key_pem, &ca_pem)?;
 
         let metrics = if let Some(metrics_bind) = config.metrics_bind {
-            let rpc_metrics = server.rpc_metrics();
-            let consensus_ref = consensus.clone();
             let handle = start_metrics_server(
                 metrics_bind,
-                Arc::new(move || {
-                    let ready = consensus_ref.has_active_quorum();
-                    MetricsSnapshot {
-                        ready,
-                        fenced: !ready,
-                        node_state: NodeState::Active,
-                        telemetry: None,
-                        rpc: Some(rpc_metrics.snapshot()),
-                        table: None,
-                    }
+                Arc::new(metrics::ControllerMetrics {
+                    consensus: consensus.clone(),
+                    rpc: server.rpc_metrics(),
                 }),
             )?;
             handle.set_ready(true);

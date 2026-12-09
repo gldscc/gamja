@@ -30,11 +30,13 @@ pub use client::{
     PooledTableClient, RdbPeerClient, SlabAppendItem, SlabClient, SqsRpcClient, TableClient,
 };
 pub use control::{
+    ADOPT_PLATFORM_TABLES_PATH, AdoptPlatformTablesReply, AdoptPlatformTablesRequest,
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DeleteWormRequest, DescribeTableReply, DescribeTableRequest,
-    ListTablesReply, ListTablesRequest, ListTablesScope, QuarantineRequest, RestoreWormReply,
-    RestoreWormRequest, SealWormRequest, SplitPartitionReply, SplitPartitionRequest,
-    TableDirectoryRequest, UnquarantineReply, UnquarantineRequest,
+    ENSURE_PLATFORM_TABLE_PATH, EnsurePlatformTableRequest, ListTablesReply, ListTablesRequest,
+    ListTablesScope, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
+    SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest, UnquarantineReply,
+    UnquarantineRequest,
 };
 pub use ext_rpc::{
     AutoRagClient, BranchClient, BranchTableClient, ProjectionClient, ShieldClient, ShieldRpcReq,

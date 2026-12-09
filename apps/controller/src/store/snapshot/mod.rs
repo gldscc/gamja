@@ -12,7 +12,7 @@ mod topology;
 pub use agent_index::AgentsSnapshot;
 use catalog::CatalogSnapshot;
 pub(in crate::store) use catalog::CatalogSnapshotDelta;
-pub use catalog::{PartitionDirectory, TableCatalog};
+pub use catalog::{PartitionDirectory, PlatformTableIds, TableCatalog};
 pub(in crate::store) use db_load::build_snapshot_from_db;
 use ops::OpsSnapshot;
 pub(in crate::store) use ops::OpsSnapshotDelta;

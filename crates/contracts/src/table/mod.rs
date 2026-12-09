@@ -11,6 +11,7 @@ mod dto;
 mod dto_gsi;
 mod dto_hybrid;
 pub mod expr;
+mod id_catalog;
 pub mod item;
 pub mod json_codec;
 mod key_cond;
@@ -54,9 +55,10 @@ pub use codec::{
     encode_transact_action_into, hash_transact_write_req,
 };
 pub use conflict::{
-    ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TableConflict, TableConflictReason,
-    branch_not_active, directory_epoch_mismatch_message, is_partition_moved_error,
-    partition_out_of_split_range, split_fence_token_mismatch_error, table_id_exists_message,
+    ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TABLE_ID_CONFLICT, TableConflict,
+    TableConflictReason, branch_not_active, directory_epoch_mismatch_message,
+    is_partition_moved_error, is_table_id_conflict, partition_out_of_split_range,
+    split_fence_token_mismatch_error, table_id_conflict, table_id_exists_message,
     table_name_exists_message,
 };
 pub use dto::{
@@ -81,6 +83,10 @@ pub use expr::{
     KeyCondition, MAX_EXPR_ATTR_NAMES, MAX_EXPR_ATTR_VALUES, MAX_EXPR_BYTES, MAX_EXPR_DEPTH,
     MAX_QUERY_LIMIT, MAX_SCAN_SEGMENTS, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
     ScanReq, ScanResp, UpdateExpr, UpdateItemReq, UpdateItemResp,
+};
+pub use id_catalog::{
+    MAX_PLATFORM_TABLE_IDS, PlatformTableIdRecord, PlatformTableIdRecordV1, TableIdCatalog,
+    TableIdReservation,
 };
 pub use item::{
     AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN,

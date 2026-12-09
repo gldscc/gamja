@@ -3,6 +3,7 @@
 
 mod client;
 mod ops;
+mod platform_tables;
 pub mod shield;
 mod tables;
 mod types;
@@ -11,6 +12,10 @@ pub use client::{ConsensusPeerClient, ControllerClient};
 pub use ops::{
     HookDlqReplayRequest, HookIdRequest, OutboxListRequest, RebalanceThrottleRecord,
     RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest, UpgradeTargetRequest,
+};
+pub use platform_tables::{
+    ADOPT_PLATFORM_TABLES_PATH, AdoptPlatformTablesReply, AdoptPlatformTablesRequest,
+    ENSURE_PLATFORM_TABLE_PATH, EnsurePlatformTableRequest,
 };
 pub use shield::{
     DeleteWormRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,

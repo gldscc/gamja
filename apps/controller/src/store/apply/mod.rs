@@ -5,6 +5,7 @@ mod dedup;
 mod events;
 pub(in crate::store) mod ops;
 mod pki;
+mod platform_ids;
 pub(in crate::store) mod shield;
 mod tables;
 

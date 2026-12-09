@@ -13,7 +13,10 @@ use contracts::{
         ReplicaGroupRecord, TopologyDelta,
     },
     replication::{ReplicaGroupId, ReplicaId},
-    table::{PartitionDirectorySnapshot, PartitionId, TableId, TableSchema},
+    table::{
+        PartitionDirectorySnapshot, PartitionId, PlatformTableIdRecord, TableId, TableIdCatalog,
+        TableSchema,
+    },
 };
 use model::{Error, Result};
 use std::{
@@ -335,21 +338,44 @@ impl ControllerStore {
             .max(1)
     }
 
-    pub fn allocate_table_id(&self) -> TableId {
+    /// Next `TableId` from the single catalog allocator ([`TableIdCatalog`]): strictly above the
+    /// durable watermark, every user table id, and every platform-table binding.
+    pub fn allocate_table_id(&self) -> Result<TableId> {
         let snap = self.snapshot.load();
-        let max_existing = snap
-            .catalog
+        let catalog = &snap.catalog;
+        let max_user = catalog
             .table_catalog
             .table_ids
             .last_key_value()
             .map_or(0, |(id, _)| id.get());
-        TableId(
-            snap.topology
-                .meta
-                .next_table_id
-                .max(max_existing.saturating_add(1))
-                .max(1),
-        )
+        let max_platform = catalog
+            .platform_table_ids
+            .by_id
+            .last_key_value()
+            .map_or(0, |(id, _)| id.get());
+        TableIdCatalog::next_id(snap.topology.meta.next_table_id, max_user.max(max_platform))
+    }
+
+    /// Committed platform-table binding for `name`, if any.
+    pub fn get_platform_table_id(&self, name: &str) -> Option<Arc<PlatformTableIdRecord>> {
+        self.snapshot
+            .load()
+            .catalog
+            .platform_table_ids
+            .by_name
+            .get(name)
+            .cloned()
+    }
+
+    /// Name of the committed table (user table or platform binding) holding `table_id`.
+    pub fn table_id_holder(&self, table_id: TableId) -> Option<Arc<str>> {
+        let snap = self.snapshot.load();
+        snap.catalog
+            .table_catalog
+            .table_ids
+            .get(&table_id)
+            .or_else(|| snap.catalog.platform_table_ids.by_id.get(&table_id))
+            .cloned()
     }
 
     pub fn allocate_partition_id(&self) -> PartitionId {

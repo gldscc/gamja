@@ -14,6 +14,8 @@ mod snapshot;
 mod typed;
 
 #[cfg(test)]
+mod platform_id_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use apply::ops::preserve_hook_secret;
@@ -41,7 +43,7 @@ use contracts::{
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
-    table::{PartitionDirectorySnapshot, TableSchema},
+    table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableSchema},
 };
 use kv::{Database, TableDefinition};
 use model::{Error, Result};
@@ -97,6 +99,9 @@ pub(super) const PARTITION_DIRECTORIES_TABLE: TypedStoreTable<PartitionDirectory
         "partition_directories",
         "corrupt partition_directories record",
     );
+/// Versioned platform-table name -> catalog `TableId` bindings (#889), keyed by table name.
+pub(super) const PLATFORM_TABLE_IDS_TABLE: TypedStoreTable<PlatformTableIdRecord> =
+    TypedStoreTable::new("platform_table_ids", "corrupt platform_table_ids record");
 pub(super) const TABLE_SPLIT_OPS_TABLE: TypedStoreTable<TableSplitOp> =
     TypedStoreTable::new("table_split_ops", "corrupt table_split_ops record");
 pub(super) const PLACEMENT_POLICIES_TABLE: TypedStoreTable<PlacementPolicyRecord> =
@@ -211,6 +216,7 @@ impl ControllerStore {
         tx.open_table(TABLE_CATALOG_TABLE.def())?;
         tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
         tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+        tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
         tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
         tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
         tx.open_table(HOOK_CONFIGS_TABLE.def())?;

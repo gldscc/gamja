@@ -1,6 +1,7 @@
 use super::{
     CatalogSnapshot, ControllerReadSnapshot, EphemeralDeltaRing, OpsSnapshot, PartitionDirectory,
-    PersistentMap, SecuritySnapshot, TableCatalog, TopologySnapshot, default_cluster_feature_gate,
+    PersistentMap, PlatformTableIds, SecuritySnapshot, TableCatalog, TopologySnapshot,
+    default_cluster_feature_gate,
 };
 use crate::{
     ca::JoinTokenRecord,
@@ -9,8 +10,8 @@ use crate::{
         HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, ILM_POLICIES_TABLE, ISSUED_CERTS_TABLE,
         JOIN_TOKENS_TABLE, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY,
         OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
-        QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE, SCRUB_IOPS_CODEC,
-        SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
+        PLATFORM_TABLE_IDS_TABLE, QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE,
+        SCRUB_IOPS_CODEC, SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
         TABLE_CATALOG_TABLE, TABLE_SPLIT_OPS_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
         apply::{
             ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
@@ -125,10 +126,16 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
         split_ops.insert(op.table_id, Arc::new(op));
     }
 
+    let mut platform_table_ids = PlatformTableIds::default();
+    for record in PLATFORM_TABLE_IDS_TABLE.scan_read(tx)? {
+        platform_table_ids.insert(record);
+    }
+
     Ok(CatalogSnapshot {
         table_catalog: Arc::new(table_catalog),
         partition_directory: Arc::new(partition_directory),
         split_ops,
+        platform_table_ids: Arc::new(platform_table_ids),
     })
 }
 
