@@ -57,18 +57,27 @@ impl SqsPort for SqsEngine {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         Box::pin(async move {
             self.validate_redrive_target(&req.attributes)?;
+            let ns = if req.namespace.is_empty() {
+                "root"
+            } else {
+                req.namespace.as_str()
+            };
+            let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
+            let lifecycle = self.queue_lifecycle_lock(&pk);
+            let lc_guard = lifecycle.read();
+            if *lc_guard == crate::engine::QueueLifecycle::Deleting {
+                return Err(SqsError::new(
+                    contracts::sqs::SqsErrorCode::QueueDeletedRecently,
+                    "A queue with this name is currently being deleted",
+                ));
+            }
             let (resp, _) = self.catalog.create_queue(req)?;
             Ok(resp)
         })
     }
 
     fn delete_queue<'a>(&'a self, req: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            self.runtimes.lock().remove(&queue.pk);
-            rt.purge()?;
-            self.catalog.delete_queue(&queue.pk)
-        })
+        Box::pin(async move { self.delete_queue_fenced(&req.queue_url) })
     }
 
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
@@ -109,8 +118,10 @@ impl SqsPort for SqsEngine {
             self.validate_redrive_target(&req.attributes)?;
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.catalog.set_queue_attributes(&pk, &req.attributes)?;
-            Ok(())
+            self.with_active_queue_lifecycle(&pk, || {
+                self.catalog.set_queue_attributes(&pk, &req.attributes)?;
+                Ok(())
+            })
         })
     }
 
@@ -148,9 +159,10 @@ impl SqsPort for SqsEngine {
                     "Only one PurgeQueue operation on a queue is allowed every 60 seconds.",
                 ));
             }
-            rt.purge()?;
-            self.catalog.record_purge(&queue.pk, now)?;
-            Ok(())
+            self.with_active_queue_lifecycle(&queue.pk, || {
+                rt.purge()?;
+                self.catalog.record_purge(&queue.pk, now)
+            })
         })
     }
 
@@ -269,24 +281,44 @@ impl SqsPort for SqsEngine {
 
     fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
         Box::pin(async move {
-            self.catalog.add_permission(req)?;
-            Ok(())
+            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
+            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
+            self.with_active_queue_lifecycle(&pk, || {
+                self.catalog.add_permission(req)?;
+                Ok(())
+            })
         })
     }
 
     fn remove_permission<'a>(&'a self, req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
         Box::pin(async move {
-            self.catalog.remove_permission(req)?;
-            Ok(())
+            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
+            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
+            self.with_active_queue_lifecycle(&pk, || {
+                self.catalog.remove_permission(req)?;
+                Ok(())
+            })
         })
     }
 
     fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move { self.catalog.tag_queue(&req.queue_url, &req.tags) })
+        Box::pin(async move {
+            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
+            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
+            self.with_active_queue_lifecycle(&pk, || {
+                self.catalog.tag_queue(&req.queue_url, &req.tags)
+            })
+        })
     }
 
     fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move { self.catalog.untag_queue(&req.queue_url, &req.tag_keys) })
+        Box::pin(async move {
+            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
+            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
+            self.with_active_queue_lifecycle(&pk, || {
+                self.catalog.untag_queue(&req.queue_url, &req.tag_keys)
+            })
+        })
     }
 
     fn list_queue_tags<'a>(

@@ -2,15 +2,13 @@
 //! with 16-shard slab usage tracking, `O(1)` atomic accounting, and `O(K_slab)` retirement.
 #![forbid(unsafe_code)]
 
+use crate::slab::cas_pins::BasePinTable;
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 const CAS_SHARDS: usize = 64;
@@ -38,21 +36,6 @@ fn sub_sat(atom: &AtomicU64, delta: u64) {
     let _ = atom.try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
         Some(c.saturating_sub(delta))
     });
-}
-
-/// Owned RAII base-chunk pin keeping a `BasePtr` `Live` until stripe commit completes (`SF-36`).
-pub(super) struct BasePin {
-    cas: Arc<CasIndex>,
-    content_id: ContentId,
-}
-
-impl Drop for BasePin {
-    fn drop(&mut self) {
-        let mut shard = self.cas.entries[entry_shard(self.content_id)].write();
-        if let Some(entry) = shard.get_mut(&self.content_id) {
-            entry.refcount = entry.refcount.saturating_sub(1);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -108,6 +91,7 @@ pub struct CasIndex {
     pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
     pub(super) slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
     pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
+    pub(super) base_pins: BasePinTable,
 }
 
 impl Default for CasIndex {
@@ -126,6 +110,7 @@ impl CasIndex {
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             release_tokens: Mutex::new(HashSet::new()),
+            base_pins: BasePinTable::new(),
         }
     }
 
@@ -194,27 +179,20 @@ impl CasIndex {
         Some(entry.ptr)
     }
 
-    /// Check whether `content_id` is currently `Live` and pin it with an owned guard (`SF-36`).
-    pub(super) fn pin_base(cas: &Arc<CasIndex>, content_id: ContentId) -> Option<BasePin> {
-        let mut shard = cas.entries[entry_shard(content_id)].write();
-        let entry = shard.get_mut(&content_id)?;
+    /// Check whether `content_id` is currently a `Live` non-delta base in an open slab.
+    pub(super) fn is_live_base(&self, content_id: ContentId) -> bool {
+        let shard = self.entries[entry_shard(content_id)].read();
+        let Some(entry) = shard.get(&content_id) else {
+            return false;
+        };
         if entry.state != CasState::Live || entry.ptr.codec == Codec::Delta {
-            return None;
+            return false;
         }
-        if !entry.ptr.slab_id.is_zero()
-            && cas.slabs[slab_shard(entry.ptr.slab_id)]
+        entry.ptr.slab_id.is_zero()
+            || !self.slabs[slab_shard(entry.ptr.slab_id)]
                 .read()
                 .get(&entry.ptr.slab_id)
                 .is_none_or(SlabUsage::is_closed)
-        {
-            return None;
-        }
-        entry.refcount = entry.refcount.saturating_add(1);
-        drop(shard);
-        Some(BasePin {
-            cas: Arc::clone(cas),
-            content_id,
-        })
     }
 
     /// Record total stored bytes added to `slab_id` when a stripe flushes.
@@ -444,18 +422,22 @@ impl CasIndex {
     /// advancing the global CAS epoch so concurrent dedup probes NEVER reuse a draining slab.
     pub fn begin_drain_slab(&self, slab_id: SlabId) -> Vec<(ContentId, ExtentPtr, u64)> {
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-        let slab_extents: Vec<(ContentId, ExtentPtr)> = {
-            let slabs = self.slabs[slab_shard(slab_id)].read();
-            let Some(usage) = slabs.get(&slab_id) else {
-                return Vec::new();
-            };
-            usage.draining.store(true, Ordering::Release);
-            usage
-                .extents
-                .iter()
-                .map(|(&cid, &ptr)| (cid, ptr))
-                .collect()
-        };
+        let slab_extents: Vec<(ContentId, ExtentPtr)> =
+            self.base_pins.wait_slab_unpinned_and(slab_id, || {
+                let slabs = self.slabs[slab_shard(slab_id)].read();
+                let Some(usage) = slabs.get(&slab_id) else {
+                    return Vec::new();
+                };
+                usage.draining.store(true, Ordering::Release);
+                usage
+                    .extents
+                    .iter()
+                    .map(|(&cid, &ptr)| (cid, ptr))
+                    .collect()
+            });
+        if slab_extents.is_empty() {
+            return Vec::new();
+        }
         let mut to_relocate = Vec::with_capacity(slab_extents.len());
         for (cid, ptr) in slab_extents {
             let mut shard = self.entries[entry_shard(cid)].write();

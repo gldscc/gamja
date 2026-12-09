@@ -4,7 +4,7 @@
 
 use super::{MAX_SOURCE_BYTES, extract_production_lines, strip_rust_comments, workspace_root};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -269,94 +269,37 @@ fn parity_guard_detectors_catch_synthetic_drift_and_ignore_comments() {
     assert_eq!(missing, vec!["x-gamja-as-of-ms", "X-Gamja-Bogus"]);
 }
 
-fn strip_toml_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == b'#' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
-fn parse_nextest_toml_fields(src: &str) -> BTreeMap<(String, String), Vec<String>> {
-    let mut out: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    let mut section = String::new();
-    let lines: Vec<&str> = src.lines().collect();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let raw = strip_toml_line_comment(lines[i]).trim();
-        i += 1;
-        if raw.is_empty() {
-            continue;
-        }
-        if raw.starts_with('[') && raw.ends_with(']') {
-            section = raw.trim_matches(|c| c == '[' || c == ']').trim().to_owned();
-            continue;
-        }
-        let Some((key_raw, val_raw)) = raw.split_once('=') else {
-            continue;
-        };
-        let key = key_raw.trim().to_owned();
-        let val = val_raw.trim();
-
-        let parsed = if let Some(delim) = ["\"\"\"", "'''"].into_iter().find(|d| val.starts_with(d))
-        {
-            let rest = &val[delim.len()..];
-            if let Some(end) = rest.find(delim) {
-                rest[..end].to_owned()
-            } else {
-                let mut buf = String::from(rest);
-                while i < lines.len() {
-                    let next_line = lines[i];
-                    i += 1;
-                    if let Some(end) = next_line.find(delim) {
-                        if !buf.is_empty() {
-                            buf.push('\n');
-                        }
-                        buf.push_str(&next_line[..end]);
-                        break;
-                    }
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(next_line);
+fn check_nextest_toml_value(path: &str, val: &toml::Value, violations: &mut Vec<String>) {
+    match val {
+        toml::Value::Table(table) => {
+            for (k, v) in table {
+                let child_path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                if k == "retries" && v.as_integer() != Some(0) {
+                    violations.push(format!("[{path}] retries must be 0, found `{v}`"));
                 }
-                buf
+                if path.starts_with("test-groups.")
+                    && k == "max-threads"
+                    && (v.as_integer() == Some(1) || v.as_str() == Some("1"))
+                {
+                    violations.push(format!(
+                        "[{path}] max-threads must never be 1 (no blanket serialization)"
+                    ));
+                }
+                check_nextest_toml_value(&child_path, v, violations);
             }
-        } else if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-        {
-            val[1..val.len() - 1].to_owned()
-        } else {
-            val.to_owned()
-        };
-
-        out.entry((section.clone(), key)).or_default().push(parsed);
+        }
+        toml::Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let elem_path = format!("{path}[{idx}]");
+                check_nextest_toml_value(&elem_path, item, violations);
+            }
+        }
+        _ => {}
     }
-    out
 }
 
 fn render_nextest_generated_block(begin: &str, end: &str, body: &str) -> String {
@@ -428,40 +371,35 @@ fn validate_nextest_config(filter_src: &str, config_src: &str) -> Vec<String> {
         }
     }
 
-    let fields = parse_nextest_toml_fields(config_src);
-    let default_retries = fields
-        .get(&("profile.default".to_owned(), "retries".to_owned()))
-        .and_then(|vals| vals.last())
-        .map(String::as_str);
-    if default_retries != Some("0") {
+    let doc: toml::Value = match toml::from_str(config_src) {
+        Ok(val) => val,
+        Err(err) => {
+            violations.push(format!("{NEXTEST_CONFIG_REL} failed TOML parsing: {err}"));
+            return violations;
+        }
+    };
+
+    let default_retries = doc
+        .get("profile")
+        .and_then(|p| p.get("default"))
+        .and_then(|d| d.get("retries"));
+    if default_retries.and_then(toml::Value::as_integer) != Some(0) {
         violations.push(format!(
             "profile.default.retries must be explicitly `0`, found {default_retries:?}"
         ));
     }
 
-    for ((section, key), vals) in &fields {
-        if key == "retries" {
-            for v in vals {
-                if v.trim() != "0" {
-                    violations.push(format!("[{section}] retries must be 0, found `{v}`"));
-                }
-            }
-        }
-        if section.starts_with("test-groups.") && key == "max-threads" {
-            for v in vals {
-                if v.trim() == "1" {
-                    violations.push(format!(
-                        "[{section}] max-threads must never be 1 (no blanket serialization)"
-                    ));
-                }
-            }
-        }
-    }
+    check_nextest_toml_value("", &doc, &mut violations);
 
-    for required_group in ["test-groups.msa-e2e", "test-groups.multi-node-durability"] {
-        if !fields.contains_key(&(required_group.to_owned(), "max-threads".to_owned())) {
+    for required_group in ["msa-e2e", "multi-node-durability"] {
+        let has_group = doc
+            .get("test-groups")
+            .and_then(|groups| groups.get(required_group))
+            .and_then(|group| group.get("max-threads"))
+            .is_some();
+        if !has_group {
             violations.push(format!(
-                "required test group [{required_group}] with max-threads is missing"
+                "required test group [test-groups.{required_group}] with max-threads is missing"
             ));
         }
     }
@@ -556,5 +494,69 @@ package(volume) & test(/^commit_metrics::/)
             .iter()
             .any(|v| v.contains("max-threads must never be 1")),
         "expected serial group violation, got {serial_violations:?}"
+    );
+
+    // D5: quoted keys, inline tables, subtables, dotted keys, and invalid TOML must not bypass `retries = 0`.
+    let double_quoted_retries = valid.replace("retries = 0", "\"retries\" = 1");
+    let dq_violations = validate_nextest_config(filter_src, &double_quoted_retries);
+    assert!(
+        dq_violations.iter().any(|v| v.contains("retries")),
+        "D5 regression: double-quoted `\"retries\" = 1` must be caught, got {dq_violations:?}"
+    );
+
+    let single_quoted_retries = format!("{valid}\n[profile.extra]\n'retries' = 1\n");
+    let sq_violations = validate_nextest_config(filter_src, &single_quoted_retries);
+    assert!(
+        sq_violations.iter().any(|v| v.contains("retries")),
+        "D5 regression: single-quoted `'retries' = 1` must be caught, got {sq_violations:?}"
+    );
+
+    let override_quoted_retries =
+        format!("{valid}\n[[profile.default.overrides]]\nfilter = 'all()'\n\"retries\" = 2\n");
+    let ov_violations = validate_nextest_config(filter_src, &override_quoted_retries);
+    assert!(
+        ov_violations.iter().any(|v| v.contains("retries")),
+        "D5 regression: quoted override retries must be caught, got {ov_violations:?}"
+    );
+
+    let inline_table_retries = valid.replace(
+        "retries = 0",
+        "retries = { backoff = \"fixed\", count = 2 }",
+    );
+    let inline_violations = validate_nextest_config(filter_src, &inline_table_retries);
+    assert!(
+        inline_violations.iter().any(|v| v.contains("retries")),
+        "D5 regression: inline-table retries must be caught, got {inline_violations:?}"
+    );
+
+    let subtable_retries = format!("{valid}\n[profile.extra.retries]\ncount = 2\n");
+    let subtable_violations = validate_nextest_config(filter_src, &subtable_retries);
+    assert!(
+        subtable_violations.iter().any(|v| v.contains("retries")),
+        "D5 regression: subtable retries must be caught, got {subtable_violations:?}"
+    );
+
+    let quoted_serial_group = valid.replace("max-threads = 4", "\"max-threads\" = 1");
+    let q_serial_violations = validate_nextest_config(filter_src, &quoted_serial_group);
+    assert!(
+        q_serial_violations
+            .iter()
+            .any(|v| v.contains("max-threads must never be 1")),
+        "D5 regression: quoted `\"max-threads\" = 1` must be caught, got {q_serial_violations:?}"
+    );
+
+    let valid_quoted_zero = valid.replace("retries = 0", "\"retries\" = 0");
+    assert!(
+        validate_nextest_config(filter_src, &valid_quoted_zero).is_empty(),
+        "D5 positive case: quoted `\"retries\" = 0` must be accepted"
+    );
+
+    let invalid_toml = format!("{valid}\n[broken_table\n");
+    let parse_violations = validate_nextest_config(filter_src, &invalid_toml);
+    assert!(
+        parse_violations
+            .iter()
+            .any(|v| v.contains("failed TOML parsing")),
+        "D5 regression: malformed TOML must fail closed, got {parse_violations:?}"
     );
 }

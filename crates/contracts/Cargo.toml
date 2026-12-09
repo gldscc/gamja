@@ -30,5 +30,8 @@ parking_lot.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 
+[dev-dependencies]
+toml.workspace = true
+
 [lints]
 workspace = true

@@ -275,7 +275,7 @@ impl Store {
         if let Some(node) = self.inner.journal.node_admission.get() {
             // Node waiters check their own owner's state while holding the node queue lock.
             drop(admission);
-            node.notify_waiters();
+            node.notify_owner_waiters(&self.inner);
             admission = self.inner.lock_admission()?;
         }
         while !admission.is_idle() {

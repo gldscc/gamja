@@ -565,14 +565,13 @@ impl Tree {
         mut visitor: impl FnMut(Address) -> Result<()>,
     ) -> Result<()> {
         let Some(root) = self.root else { return Ok(()) };
-        let (frame, _) = path::load(reader, root, Bounds::default(), None, std::iter::empty(), 0)?;
-        let mut frames = vec![(frame, false)];
-        while !frames.is_empty() {
-            let index = frames.len() - 1;
-            let node = frames[index].0.decode(reader)?;
-            if !frames[index].1 {
-                visitor(frames[index].0.address)?;
-                match &node {
+        let root = path::load(reader, root, Bounds::default(), None, std::iter::empty(), 0)?;
+        let mut frames = vec![root];
+        while let Some((frame, node)) = frames.last_mut() {
+            // The child index advances before descent, so zero marks the first visit.
+            if frame.index == 0 {
+                visitor(frame.address)?;
+                match node {
                     Node::Leaf(entries) => {
                         for entry in entries {
                             entry.key.visit(reader, &mut visitor)?;
@@ -585,33 +584,85 @@ impl Tree {
                         }
                     }
                 }
-                frames[index].1 = true;
             }
-            match node {
-                Node::Leaf(_) => {
-                    frames.pop();
-                }
-                Node::Branch { level, children } => {
-                    let child_index = frames[index].0.index;
-                    if child_index >= children.len() {
-                        frames.pop();
-                        continue;
-                    }
-                    let child = children[child_index].clone();
-                    let bounds = frames[index].0.bounds.child(&children, child_index);
-                    frames[index].0.index += 1;
-                    let (frame, _) = path::load(
-                        reader,
-                        child.address,
-                        bounds,
-                        Some(level - 1),
-                        frames.iter().map(|f| f.0.address),
-                        frames.len(),
-                    )?;
-                    frames.push((frame, false));
-                }
-            }
+            let Node::Branch { level, children } = node else {
+                frames.pop();
+                continue;
+            };
+            let Some(child) = children.get(frame.index) else {
+                frames.pop();
+                continue;
+            };
+            let address = child.address;
+            let bounds = frame.bounds.child(children, frame.index);
+            let expected = Some(*level - 1);
+            frame.index += 1;
+            let child = path::load(
+                reader,
+                address,
+                bounds,
+                expected,
+                frames.iter().map(|(frame, _)| frame.address),
+                frames.len(),
+            )?;
+            frames.push(child);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod page_visit_tests {
+    use super::*;
+    use crate::device::Group;
+
+    #[test]
+    fn full_visit_decodes_each_node_once_in_preorder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut disk = Group::create_image(dir.path().join("tree"), 32 << 20)?;
+        let (mut branches, mut expected) = (Vec::new(), Vec::new());
+        let leaves_per_branch = 8;
+        let branch_count = 2;
+        for branch in 0..branch_count {
+            let (mut leaves, mut leaf_pages) = (Vec::new(), Vec::new());
+            for slot in 0..leaves_per_branch {
+                let number = branch * leaves_per_branch + slot;
+                let key = Key::create(&mut disk, &[number])?;
+                let value = Value::create(&mut disk, &[number; node::INLINE + 1])?;
+                let Value::External { first, .. } = value else {
+                    panic!("fixture value should occupy one overflow page");
+                };
+                let leaf = Node::Leaf(vec![Entry { key, value }]).write(&mut disk)?;
+                leaf_pages.extend([leaf.address, first]);
+                leaves.push(leaf);
+            }
+            let branch = Node::Branch {
+                level: 1,
+                children: leaves,
+            }
+            .write(&mut disk)?;
+            expected.push(branch.address);
+            expected.extend(leaf_pages);
+            branches.push(branch);
+        }
+        let root = Node::Branch {
+            level: 2,
+            children: branches,
+        }
+        .write(&mut disk)?;
+        expected.insert(0, root.address);
+
+        let mut visited = Vec::new();
+        let before = Node::decode_count();
+        Tree::new(Some(root.address)).visit_pages(&disk, |address| {
+            visited.push(address);
+            Ok(())
+        })?;
+        assert_eq!(visited, expected);
+        assert_eq!(
+            Node::decode_count() - before,
+            1 + usize::from(branch_count) * (1 + usize::from(leaves_per_branch))
+        );
         Ok(())
     }
 }

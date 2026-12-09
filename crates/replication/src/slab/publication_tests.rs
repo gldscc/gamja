@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    batch::with_between_windows_hook,
     block_transport::BlockTransport,
     format::SlabDescribePayload,
     store::{SlabConfig, SlabFabric},
@@ -12,13 +13,13 @@ use super::{
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{ContentId, SlabId, SlabPort},
+    slab::{Codec, ContentId, SlabId, SlabPort},
 };
 use model::{Error, ErrorKind, Result, cdc::GearTable};
 use placement::replication::ReplicaTarget;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tempfile::TempDir;
 
@@ -87,6 +88,7 @@ struct FailReplicaAppendTransport {
     inner: Arc<BlockTransport>,
     fail_replica: ReplicaId,
     enabled: AtomicBool,
+    appended_stripes: AtomicUsize,
 }
 
 impl ShardTransport for FailReplicaAppendTransport {
@@ -104,14 +106,16 @@ impl ShardTransport for FailReplicaAppendTransport {
                 "injected replica append failure".into(),
             ));
         }
-        self.inner.append_stripe(
+        let off = self.inner.append_stripe(
             replica,
             slab_id,
             shard_index,
             segment_header,
             stripe_header,
             data,
-        )
+        )?;
+        self.appended_stripes.fetch_add(1, Ordering::AcqRel);
+        Ok(off)
     }
 
     fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
@@ -122,7 +126,10 @@ impl ShardTransport for FailReplicaAppendTransport {
                 "injected replica append_batch failure".into(),
             ));
         }
-        self.inner.append_batch(items)
+        let offsets = self.inner.append_batch(items)?;
+        self.appended_stripes
+            .fetch_add(items.len(), Ordering::AcqRel);
+        Ok(offsets)
     }
 
     fn read_range(
@@ -296,6 +303,7 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
             inner: Arc::clone(&block),
             fail_replica: t1.replica,
             enabled: AtomicBool::new(false),
+            appended_stripes: AtomicUsize::new(0),
         });
 
         let mut cfg = SlabConfig::new(vec![t1.clone(), t2.clone()]);
@@ -371,6 +379,164 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
             None,
             "failed degraded extent must be absent from reopened CAS index"
         );
+    }
+    Ok(())
+}
+
+fn make_incompressible_chunk(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = vec![0u8; len];
+    for chunk in out.chunks_mut(8) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    out
+}
+
+#[test]
+fn lost_delta_base_between_batch_windows_reencodes_without_orphaned_stripes_across_reopen()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let img = dir.path().join("lost-delta-base-windows.img");
+    let target = make_target(9, "node-9", "zone-a", "rack-1");
+    let replica = target.replica;
+
+    // Build a 64 KiB semi-compressible base chunk so it commits as Codec::Zstd and enters
+    // DeltaIndex, plus a near-identical variant that Window 1 delta-encodes against it.
+    let mut base = vec![0u8; 64 * 1024];
+    let mut pattern_state = 0xD1B5_4A32_D192_ED03u64;
+    for block in base.chunks_mut(256) {
+        pattern_state = pattern_state
+            .wrapping_mul(2_862_933_555_777_941_757)
+            .wrapping_add(1);
+        let pat = pattern_state.to_le_bytes();
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = pat[i % 4];
+        }
+    }
+    let mut delta_like = base.clone();
+    for b in &mut delta_like[32 * 1024..32 * 1024 + 32] {
+        *b ^= 0x5A;
+    }
+
+    // 18 x 64 KiB = 1.125 MiB > SLAB_STREAM_WINDOW_BYTES (1 MiB) -> forces >= 2 encoding windows
+    // and packs stripes during Window 1 before Window 2 begins.
+    let mut batch_chunks: Vec<Vec<u8>> = Vec::with_capacity(18);
+    batch_chunks.push(delta_like);
+    for i in 0..17u64 {
+        batch_chunks.push(make_incompressible_chunk(0xB000 + i, 64 * 1024));
+    }
+
+    let base_ptr;
+    let batch_ptrs;
+    let committed_stripes;
+    {
+        let block = Arc::new(BlockTransport::new());
+        let ring = block.open_or_format_disk(replica, &img, 32 << 20, "disk-9")?;
+        let transport = Arc::new(FailReplicaAppendTransport {
+            inner: Arc::clone(&block),
+            fail_replica: ReplicaId([0xFF; 16]),
+            enabled: AtomicBool::new(false),
+            appended_stripes: AtomicUsize::new(0),
+        });
+        let mut cfg = SlabConfig::new(vec![target.clone()]);
+        cfg.meta_ring = Some(ring);
+        cfg.cache_budget_bytes = 0;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn ShardTransport>,
+        )?);
+
+        base_ptr = fabric.put(&base)?;
+        assert_eq!(
+            base_ptr.codec,
+            Codec::Zstd,
+            "base must commit as Codec::Zstd"
+        );
+        assert_eq!(fabric.cas.refcount_of(base_ptr.content_id), Some(1));
+
+        let batch_refs: Vec<(&[u8], _)> = batch_chunks
+            .iter()
+            .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
+            .collect();
+
+        let release_count = Arc::new(AtomicUsize::new(0));
+        let release_count_hook = Arc::clone(&release_count);
+        let fabric_hook = Arc::clone(&fabric);
+        batch_ptrs = with_between_windows_hook(
+            move |allow_delta, window_idx, delta_bases| {
+                if allow_delta && window_idx == 0 {
+                    assert!(
+                        delta_bases.contains(&base_ptr.content_id),
+                        "Window 1 must stage a delta referencing base before releasing it"
+                    );
+                    fabric_hook
+                        .release(&base_ptr)
+                        .expect("concurrent base release between windows must succeed");
+                    assert_eq!(fabric_hook.cas.refcount_of(base_ptr.content_id), None);
+                    release_count_hook.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+            || fabric.put_batch(&batch_refs),
+        )?;
+
+        assert_eq!(release_count.load(Ordering::Acquire), 1);
+        assert_eq!(batch_ptrs.len(), batch_chunks.len());
+        committed_stripes = fabric.directory.snapshot_all_stripes().len();
+        assert_eq!(
+            transport.appended_stripes.load(Ordering::Acquire),
+            committed_stripes,
+            "re-encoding before write must leave zero orphaned stripes outside MetaWal"
+        );
+        assert_eq!(fabric.cas.refcount_of(base_ptr.content_id), None);
+        for (ptr, raw) in batch_ptrs.iter().zip(batch_chunks.iter()) {
+            assert_eq!(ptr.delta_base, None);
+            assert_eq!(fabric.get(ptr)?.as_ref(), raw.as_slice());
+        }
+    }
+
+    // Reopen from disk and verify exact data, refcounts, and full reference cleanup.
+    {
+        let block2 = Arc::new(BlockTransport::new());
+        let ring = block2.open_or_format_disk(replica, &img, 32 << 20, "disk-9")?;
+        let mut cfg2 = SlabConfig::new(vec![target.clone()]);
+        cfg2.meta_ring = Some(ring);
+        cfg2.cache_budget_bytes = 0;
+        let reopened = SlabFabric::new(cfg2, Arc::clone(&block2) as Arc<dyn ShardTransport>)?;
+
+        assert_eq!(
+            reopened.directory.snapshot_all_stripes().len(),
+            committed_stripes
+        );
+        assert_eq!(reopened.cas.refcount_of(base_ptr.content_id), None);
+        for (ptr, raw) in batch_ptrs.iter().zip(batch_chunks.iter()) {
+            assert_eq!(reopened.get(ptr)?.as_ref(), raw.as_slice());
+            assert_eq!(reopened.cas.refcount_of(ptr.content_id), Some(1));
+        }
+
+        reopened.release_batch(&batch_ptrs)?;
+        assert_eq!(reopened.cas.live_bytes(), 0);
+        assert_eq!(reopened.cas.refcount_of(base_ptr.content_id), None);
+        for ptr in &batch_ptrs {
+            assert_eq!(reopened.cas.refcount_of(ptr.content_id), None);
+            assert_eq!(reopened.cas.slab_live_extents(ptr.slab_id), Some(0));
+        }
+    }
+
+    // Second reopen confirms zero live bytes and zero dangling references persist after cleanup.
+    let block3 = Arc::new(BlockTransport::new());
+    let ring = block3.open_or_format_disk(replica, &img, 32 << 20, "disk-9")?;
+    let mut cfg3 = SlabConfig::new(vec![target]);
+    cfg3.meta_ring = Some(ring);
+    cfg3.cache_budget_bytes = 0;
+    let reopened2 = SlabFabric::new(cfg3, Arc::clone(&block3) as Arc<dyn ShardTransport>)?;
+    assert_eq!(reopened2.cas.live_bytes(), 0);
+    assert_eq!(reopened2.cas.refcount_of(base_ptr.content_id), None);
+    for ptr in &batch_ptrs {
+        assert_eq!(reopened2.cas.refcount_of(ptr.content_id), None);
     }
     Ok(())
 }

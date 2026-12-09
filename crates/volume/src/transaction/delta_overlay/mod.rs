@@ -32,7 +32,9 @@ use crate::{
 };
 
 pub(crate) use bg_flush::BgFlushOwner;
-pub(crate) use snapshot::OverlaySnapshot;
+#[cfg(test)]
+pub(super) use snapshot::take_forward_visits;
+pub(crate) use snapshot::{OverlayExportCursor, OverlaySnapshot};
 use state::DeltaOverlayState;
 
 pub const DEFAULT_KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);

@@ -88,6 +88,10 @@ impl MicroStoreObjectRouter {
         self.router.shard_for_dataset_healthy(dataset)
     }
 
+    fn resolve_shard_for_write(&self, dataset: DatasetId) -> Result<Arc<MicroStoreShard>> {
+        self.router.pin_dataset_healthy(dataset)
+    }
+
     fn resolve_service(&self, shard: &MicroStoreShard) -> Result<Arc<dyn ObjectService>> {
         match &self.scope {
             MicroStoreObjectScope::User => Ok(shard.user_objects()),
@@ -98,6 +102,11 @@ impl MicroStoreObjectRouter {
 
     fn resolve(&self, dataset: DatasetId) -> Result<Arc<dyn ObjectService>> {
         let shard = self.resolve_shard(dataset)?;
+        self.resolve_service(&shard)
+    }
+
+    fn resolve_for_write(&self, dataset: DatasetId) -> Result<Arc<dyn ObjectService>> {
+        let shard = self.resolve_shard_for_write(dataset)?;
         self.resolve_service(&shard)
     }
 
@@ -146,7 +155,8 @@ impl ObjectService for MicroStoreObjectRouter {
         key: &str,
         bytes: usize,
     ) -> Result<Option<PutPreparation>> {
-        self.resolve(dataset)?.prepare_put(dataset, key, bytes)
+        self.resolve_for_write(dataset)?
+            .prepare_put(dataset, key, bytes)
     }
 
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
@@ -161,7 +171,7 @@ impl ObjectService for MicroStoreObjectRouter {
         condition: ObjectCondition,
         app_meta: &[u8],
     ) -> Result<ObjectInfo> {
-        self.resolve(dataset)?
+        self.resolve_for_write(dataset)?
             .put_object(dataset, key, input, condition, app_meta)
     }
 
@@ -173,7 +183,7 @@ impl ObjectService for MicroStoreObjectRouter {
         condition: ObjectCondition,
         app_meta: &[u8],
     ) -> Result<ObjectInfo> {
-        self.resolve(dataset)?
+        self.resolve_for_write(dataset)?
             .put_object_bytes(dataset, key, input, condition, app_meta)
     }
 
@@ -185,7 +195,7 @@ impl ObjectService for MicroStoreObjectRouter {
         condition: ObjectCondition,
         app_meta: &[u8],
     ) -> Result<ObjectInfo> {
-        self.resolve(dataset)?
+        self.resolve_for_write(dataset)?
             .put_verified_buffered(dataset, key, input, condition, app_meta)
     }
 
@@ -222,7 +232,7 @@ impl ObjectService for MicroStoreObjectRouter {
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.resolve(dataset)?
+        self.resolve_for_write(dataset)?
             .rename_object(dataset, source, destination)
     }
 }
@@ -267,7 +277,7 @@ impl ObjectCloning for MicroStoreObjectRouter {
         condition: ObjectCondition,
         application_metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let svc = self.resolve(source.dataset_id)?;
+        let svc = self.resolve_for_write(source.dataset_id)?;
         let cloner = svc
             .cloning()
             .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
@@ -299,7 +309,7 @@ impl ObjectCloning for MicroStoreObjectRouter {
                 "native compose sources must share one dataset".into(),
             ));
         }
-        let svc = self.resolve(dataset)?;
+        let svc = self.resolve_for_write(dataset)?;
         let cloner = svc
             .cloning()
             .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
@@ -328,7 +338,7 @@ impl ObjectPublication for MicroStoreObjectRouter {
         request: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<ObjectInfo> {
-        self.resolve(request.dataset_id)?
+        self.resolve_for_write(request.dataset_id)?
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?
             .put_object_once(request, input)
@@ -345,7 +355,7 @@ impl ObjectPublication for MicroStoreObjectRouter {
                 "composed publication sources must match request dataset".into(),
             ));
         }
-        let shard = self.resolve_shard(request.dataset_id)?;
+        let shard = self.resolve_shard_for_write(request.dataset_id)?;
         let svc = self.resolve_service(&shard)?;
         let pub_svc = svc
             .publication()

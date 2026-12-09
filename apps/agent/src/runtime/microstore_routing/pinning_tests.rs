@@ -1,0 +1,720 @@
+//! Regression tests for PR #848 Round 1 findings #3, #4, #5, #6, and #7:
+//! - SQS legacy-message recovery, atomic dual-handle acquisition, and queue pin reclamation
+//! - RDB database-family route pinning and backfill across live `add_disk`
+//! - First-write pinning for filesystem shares, block relocation import, table sync, and platform tables
+//! - Retryable unpin for catalog retirement, table drop/schema-drop, and projection create/delete races
+//! - Block volume delete/recreate churn route pin reclamation
+#![forbid(unsafe_code)]
+
+use super::*;
+use crate::{
+    catalog::Catalog,
+    runtime::{
+        projection_rpc::AgentProjectionRpc,
+        rdb::{RdbExtensionDeps, build_rdb_extension},
+        sqs::MicroStoreSqsRouter,
+    },
+    table_runtime::TableRuntimeConfig,
+};
+use contracts::{
+    block::{Attachment, BlockAdmin, BlockImport, RelocationImport, SECTOR_BYTES, VolumeId},
+    containers::{Create, Directory, Kind, UploadActivity},
+    projection_rpc::ProjectionRpcReq,
+    rdb::{RdbPort, RdbSessionContext},
+    routing::{OwnerEpoch, ShardId},
+    slab::SlabPort,
+    sqs::{CreateQueueReq, DeleteQueueReq, ReceiveMessageReq, SendMessageReq, SqsPort},
+    table::{
+        AttributeType, EnsurePlatformTableSpec, EnsurePlatformTablesRequest, KeyAttribute,
+        KeySchema, PlatformService, PlatformTableEnsurePort, ProvisionedThroughput, TableId,
+        TableOwnership, TablePort, TableSchema,
+    },
+    unified_view::{
+        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
+        ProjectionMode, ProjectionRbacScope, ProjectionSource,
+    },
+};
+use model::{DatasetId, Error, Result};
+use placement::MediaClass;
+use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Barrier},
+};
+use tempfile::TempDir;
+use transport::{ProjectionRpcHandler, TableSplitPort};
+
+struct NoUploads;
+impl UploadActivity for NoUploads {
+    fn has_pending(&self, _: DatasetId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+struct TestFixture {
+    workers: crate::lifecycle::ApprovalWorkers,
+    router: Arc<MicroStoreRouter>,
+    slab: Arc<dyn SlabPort>,
+    owner: Arc<pool::approval::Owner>,
+    dir: TempDir,
+}
+
+impl Drop for TestFixture {
+    fn drop(&mut self) {
+        let _ = self.workers.shutdown();
+    }
+}
+
+impl TestFixture {
+    fn open(shard_count: usize) -> Result<Self> {
+        let dir = TempDir::new()?;
+        let limits = volume::Limits::default();
+        let primary_img = dir.path().join("primary.img");
+        drop(pool::Pool::create_image(
+            &primary_img,
+            32 << 20,
+            limits.clone(),
+        )?);
+        let owner = Arc::new(pool::approval::Owner::open_for_serving(
+            std::slice::from_ref(&primary_img),
+            limits.clone(),
+        )?);
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            dir.path().join("slabs.img"),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
+        let disks: Vec<DiskSpec> = (0..shard_count)
+            .map(|i| DiskSpec {
+                disk_id: format!("disk-{i}"),
+                control_path: dir.path().join(format!("disk-{i}")),
+                devices: Vec::new(),
+                media_class: MediaClass::Nvme,
+                shards_override: Some(1),
+            })
+            .collect();
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig {
+                limits,
+                ..MicroStoreConfig::default()
+            },
+            disks,
+            16 << 20,
+            Some(fabric),
+        )?);
+        let shards_guard = router.shards();
+        let mut specs: Vec<(&pool::approval::Owner, usize)> =
+            Vec::with_capacity(shards_guard.len() + 1);
+        specs.push((owner.as_ref(), 1));
+        for s in shards_guard.iter() {
+            specs.push((s.owner.as_ref(), 1));
+        }
+        let workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(shards_guard);
+        Ok(Self {
+            workers,
+            router,
+            slab,
+            owner,
+            dir,
+        })
+    }
+
+    fn add_extra_disk(&self, name: &str) -> Result<Vec<u32>> {
+        self.router.add_disk(DiskSpec {
+            disk_id: name.into(),
+            control_path: self.dir.path().join(name),
+            devices: Vec::new(),
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        })
+    }
+
+    fn open_catalog(&self) -> Result<Arc<Catalog>> {
+        let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+        Catalog::open(
+            Arc::clone(&self.owner),
+            Arc::clone(&self.router),
+            &cfg,
+            None,
+            Arc::new(NoUploads),
+        )
+    }
+
+    fn table_router(&self) -> Arc<MicroStoreTableRouter> {
+        Arc::new(MicroStoreTableRouter::new(
+            Arc::clone(&self.router),
+            TableRuntimeConfig::default(),
+            Arc::clone(&self.slab),
+            None,
+        ))
+    }
+
+    fn block_router(&self) -> Arc<MicroStoreBlockRouter> {
+        Arc::new(MicroStoreBlockRouter::new(
+            Arc::clone(&self.router),
+            MicroStoreBlockRouterConfig {
+                pool_id: self.owner.raw_store().id(),
+                cold: None,
+                standalone_attachment_recovery: true,
+            },
+        ))
+    }
+}
+
+fn rendezvous_winner(shard_ids: &[u32], key: &[u8]) -> u32 {
+    let score = |sid: u32| -> (u64, u32) {
+        let mut h = blake3::Hasher::new();
+        h.update(b"gamja/microstore/key/v1");
+        h.update(&sid.to_be_bytes());
+        h.update(key);
+        let d = h.finalize();
+        let b = d.as_bytes();
+        (
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            sid,
+        )
+    };
+    *shard_ids.iter().max_by_key(|&&sid| score(sid)).unwrap()
+}
+
+fn test_table_schema(id: u64, name: &str) -> TableSchema {
+    TableSchema {
+        id: TableId(id),
+        name: name.into(),
+        ownership: TableOwnership::User,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput {
+            read_capacity_units: 10,
+            write_capacity_units: 10,
+        },
+        created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
+    }
+}
+
+#[test]
+fn sqs_legacy_message_recovery_atomic_handles_and_delete_reclaim() -> Result<()> {
+    let fx = TestFixture::open(1)?;
+    let table_router = fx.table_router();
+    let sqs_router = Arc::new(MicroStoreSqsRouter::new(Arc::clone(&fx.router)));
+    let engine = SqsEngine::open_with_router(
+        Arc::clone(&sqs_router) as Arc<dyn SqsStoreRouter>,
+        Arc::clone(&fx.slab),
+        Arc::clone(&table_router) as Arc<dyn TablePort>,
+        Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>,
+        SqsConfig::default(),
+    );
+
+    let (qname, qpk) = (0..1024)
+        .map(|i| {
+            let name = format!("legacy-q-{i}");
+            let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
+            (name, pk)
+        })
+        .find(|(_, pk)| {
+            let rk = pool::microstore::sqs_queue_route_key(pk.as_bytes());
+            rendezvous_winner(&[0], &rk) == 0 && rendezvous_winner(&[0, 1], &rk) == 1
+        })
+        .expect("queue flipping on expansion");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let created = engine
+            .create_queue(&CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: qname.clone(),
+                attributes: BTreeMap::new(),
+                tags: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        engine
+            .send_message(&SendMessageReq {
+                queue_url: created.queue_url.clone(),
+                message_body: "persisted-before-upgrade".into(),
+                delay_seconds: None,
+                message_attributes: BTreeMap::new(),
+                message_system_attributes: BTreeMap::new(),
+                message_group_id: None,
+                message_deduplication_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Simulate legacy state: unpin the queue route and drop the engine (no open runtime).
+        let rk = pool::microstore::sqs_queue_route_key(qpk.as_bytes());
+        fx.router.unpin_key(&rk).unwrap();
+        drop(engine);
+
+        // Expand with disk-1: backfill MUST recover the legacy queue pin on shard 0.
+        fx.add_extra_disk("disk-1").unwrap();
+        assert_eq!(fx.router.shard_for_key_healthy(&rk).unwrap().shard_id, 0);
+
+        let engine2 = SqsEngine::open_with_router(
+            Arc::clone(&sqs_router) as Arc<dyn SqsStoreRouter>,
+            Arc::clone(&fx.slab),
+            Arc::clone(&table_router) as Arc<dyn TablePort>,
+            Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>,
+            SqsConfig::default(),
+        );
+        let recv = engine2
+            .receive_message(&ReceiveMessageReq {
+                queue_url: created.queue_url.clone(),
+                max_number_of_messages: Some(1),
+                visibility_timeout: Some(30),
+                wait_time_seconds: Some(0),
+                ..ReceiveMessageReq::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(recv.messages.len(), 1);
+        assert_eq!(recv.messages[0].body, "persisted-before-upgrade");
+
+        // Concurrent open_queue_handles racing with add_disk returns matching store & durability.
+        let barrier = Arc::new(Barrier::new(2));
+        let r_clone = Arc::clone(&fx.router);
+        let b_clone = Arc::clone(&barrier);
+        let extra_path = fx.dir.path().join("disk-2");
+        let adder = std::thread::spawn(move || {
+            b_clone.wait();
+            r_clone.add_disk(DiskSpec {
+                disk_id: "disk-2".into(),
+                control_path: extra_path,
+                devices: Vec::new(),
+                media_class: MediaClass::Nvme,
+                shards_override: Some(1),
+            })
+        });
+        barrier.wait();
+        for i in 0..16 {
+            let key = format!("root/race-q-{i}");
+            let (store, _dur) = sqs_router.open_queue_handles(key.as_bytes()).unwrap();
+            let rk_race = pool::microstore::sqs_queue_route_key(key.as_bytes());
+            assert_eq!(
+                fx.router
+                    .shard_for_key_healthy(&rk_race)
+                    .unwrap()
+                    .store_id(),
+                store.id()
+            );
+            fx.router.unpin_key(&rk_race).unwrap();
+        }
+        adder.join().unwrap().unwrap();
+
+        // Finding 7: Delete/recreate churn must reclaim route pins (zero accumulation).
+        engine2
+            .delete_queue(&DeleteQueueReq {
+                queue_url: created.queue_url,
+            })
+            .await
+            .unwrap();
+        let baseline = fx.router.pinned_route_count();
+        for i in 0..12 {
+            let c = engine2
+                .create_queue(&CreateQueueReq {
+                    namespace: "root".into(),
+                    queue_name: format!("churn-q-{i}"),
+                    attributes: BTreeMap::new(),
+                    tags: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+            engine2
+                .send_message(&SendMessageReq {
+                    queue_url: c.queue_url.clone(),
+                    message_body: "x".into(),
+                    delay_seconds: None,
+                    message_attributes: BTreeMap::new(),
+                    message_system_attributes: BTreeMap::new(),
+                    message_group_id: None,
+                    message_deduplication_id: None,
+                })
+                .await
+                .unwrap();
+            engine2
+                .delete_queue(&DeleteQueueReq {
+                    queue_url: c.queue_url,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(fx.router.pinned_route_count(), baseline);
+    });
+    Ok(())
+}
+
+#[test]
+fn rdb_sql_write_add_disk_read_preserves_database_family_routes() -> Result<()> {
+    let fx = TestFixture::open(1)?;
+    let table_router = fx.table_router();
+    let sqs_router: Arc<dyn SqsStoreRouter> =
+        Arc::new(MicroStoreSqsRouter::new(Arc::clone(&fx.router)));
+    let sqs_engine = SqsEngine::open_with_router(
+        sqs_router,
+        Arc::clone(&fx.slab),
+        Arc::clone(&table_router) as Arc<dyn TablePort>,
+        Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>,
+        SqsConfig::default(),
+    );
+    let (_ext, rdb) = build_rdb_extension(RdbExtensionDeps {
+        microstore_router: Arc::clone(&fx.router),
+        slab: Arc::clone(&fx.slab),
+        table: Arc::clone(&table_router) as Arc<dyn TablePort>,
+        ensure: Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>,
+        sqs: sqs_engine as Arc<dyn SqsPort>,
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let session = RdbSessionContext::default();
+        rdb.execute_statement(
+            &session,
+            "CREATE TABLE items (id INT PRIMARY KEY, v TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+        rdb.execute_statement(
+            &session,
+            "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        for i in 1..=3 {
+            fx.add_extra_disk(&format!("disk-{i}")).unwrap();
+        }
+
+        let res = rdb
+            .execute_statement(&session, "SELECT id, v FROM items ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 2);
+
+        // Discover the actual allocated root_db_id from shard 0's persisted RDB row keys,
+        // unpin it to simulate a pre-PR legacy RDB database, and expand until its unpinned
+        // rendezvous winner changes — backfill MUST recover and re-pin it on shard 0.
+        let snap = fx.router.primary_shard().snapshot().unwrap();
+        let rdb_key = snap
+            .scan_prefix(b"\x83rdb/r", None, 1)
+            .unwrap()
+            .entries
+            .first()
+            .expect("persisted RDB row on shard 0")
+            .0
+            .clone();
+        let root_db_id_bytes: [u8; 4] = rdb_key[6..10].try_into().unwrap();
+        fx.router.unpin_key(&root_db_id_bytes).unwrap();
+        let mut next_idx = 4u32;
+        loop {
+            fx.add_extra_disk(&format!("disk-{next_idx}")).unwrap();
+            let shard_ids: Vec<u32> = (0..=next_idx).collect();
+            if rendezvous_winner(&shard_ids, &root_db_id_bytes) != 0 {
+                break;
+            }
+            // Still hashed to 0; unpin again and add another disk so we prove backfill overrides a flip.
+            fx.router.unpin_key(&root_db_id_bytes).unwrap();
+            next_idx += 1;
+            assert!(next_idx < 16, "expected rendezvous winner to change");
+        }
+        assert_eq!(
+            fx.router
+                .shard_for_key_healthy(&root_db_id_bytes)
+                .unwrap()
+                .shard_id,
+            0
+        );
+        let res2 = rdb
+            .execute_statement(&session, "SELECT id FROM items ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert_eq!(res2.rows.len(), 2);
+    });
+    Ok(())
+}
+
+#[test]
+fn first_write_pinning_covers_share_block_import_and_table_paths() -> Result<()> {
+    let fx = TestFixture::open(1)?;
+    let cat = fx.open_catalog()?;
+    let table_router = fx.table_router();
+    let block_router = fx.block_router();
+
+    // 1. Filesystem share creation pins route BEFORE creating share data.
+    let share = cat.create(Create {
+        kind: Kind::Share,
+        name: "share-pin-first".into(),
+        read_only: false,
+        uid: Some(0),
+        gid: Some(0),
+        mode: Some(0o755),
+        creation_token: None,
+    })?;
+    let share_ds = DatasetId(share.dataset);
+
+    // 2. Block relocation begin_import pins BEFORE persisting staging state.
+    let import_vol = (1u128..10_000)
+        .map(|i| VolumeId(i.to_be_bytes()))
+        .find(|v| rendezvous_winner(&[0], &v.0) == 0 && rendezvous_winner(&[0, 1], &v.0) == 1)
+        .expect("volume flipping on expansion");
+    let stripe_admin = block_router.stripe_admin(ShardId(1));
+    let import_req = RelocationImport {
+        volume: import_vol,
+        epoch: OwnerEpoch(2),
+        source_pool: [0xbb; 16],
+        bytes: (SECTOR_BYTES * 8) as u64,
+        attachment: Attachment {
+            generation: 1,
+            writer: [0xaa; 16],
+        },
+    };
+    let _ticket = stripe_admin.begin_import(import_req, false)?;
+
+    // 3. Table sync_table_schema pins BEFORE writing schema.
+    let sync_tid = (100u64..10_000)
+        .find(|&id| {
+            let k = id.to_be_bytes();
+            rendezvous_winner(&[0], &k) == 0 && rendezvous_winner(&[0, 1], &k) == 1
+        })
+        .expect("table id flipping on expansion");
+    table_router.sync_table_schema(&test_table_schema(sync_tid, "synced_tbl"))?;
+
+    // 4. ensure_platform_tables pins BEFORE creating platform table.
+    let ensured = table_router.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![EnsurePlatformTableSpec {
+            name: "_gamja.sqs.pin_first".into(),
+            service: PlatformService::Sqs,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            ttl: None,
+        }],
+    })?;
+    let plat_tid = ensured.tables[0].table_id;
+
+    fx.add_extra_disk("disk-1")?;
+    assert_eq!(fx.router.shard_for_dataset_healthy(share_ds)?.shard_id, 0);
+    assert_eq!(fx.router.shard_for_key_healthy(&import_vol.0)?.shard_id, 0);
+    assert_eq!(
+        fx.router
+            .shard_for_key_healthy(&sync_tid.to_be_bytes())?
+            .shard_id,
+        0
+    );
+    assert_eq!(
+        fx.router
+            .shard_for_key_healthy(&plat_tid.0.to_be_bytes())?
+            .shard_id,
+        0
+    );
+    assert!(table_router.get_table_schema(TableId(sync_tid)).is_ok());
+    assert!(table_router.get_table_schema(plat_tid).is_ok());
+    Ok(())
+}
+
+#[test]
+fn retryable_unpin_for_retire_table_drop_and_projection_races() -> Result<()> {
+    let fx = TestFixture::open(2)?;
+    let cat = fx.open_catalog()?;
+    let table_router = fx.table_router();
+    let proj_rpc = Arc::new(AgentProjectionRpc::new(
+        Arc::clone(&fx.router),
+        Arc::clone(&cat),
+    ));
+
+    // 1. Table delete_table & drop_table_schema retry on NotFound still reclaims stale pin.
+    let t1 = TableId(501);
+    let t2 = TableId(502);
+    table_router.create_table(&test_table_schema(t1.0, "retry_del"))?;
+    table_router.sync_table_schema(&test_table_schema(t2.0, "retry_drop"))?;
+    let before = fx.router.pinned_route_count();
+    let s1 = fx.router.shard_for_key_healthy(&t1.0.to_be_bytes())?;
+    let s2 = fx.router.shard_for_key_healthy(&t2.0.to_be_bytes())?;
+    table_router.resolve_shard_engine(&s1)?.delete_table(t1)?;
+    table_router
+        .resolve_shard_engine(&s2)?
+        .drop_table_schema(t2)?;
+    assert_eq!(fx.router.pinned_route_count(), before);
+    assert!(matches!(
+        table_router.delete_table(t1),
+        Err(Error::NotFound)
+    ));
+    table_router.drop_table_schema(t2)?;
+    assert_eq!(fx.router.pinned_route_count(), before - 2);
+
+    // 2. Projection retry on NotFound reclaims stale pin + concurrent Create/Delete serialization.
+    let bkt = cat.create(Create {
+        kind: Kind::Bucket,
+        name: "proj-bkt".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let pid = ProjectionId::parse("proj-retry-1")?;
+    let make_rbac = || ProjectionRbacScope {
+        owner_principal: "root".into(),
+        allowed_principals: Vec::new(),
+        allow_read_roles: Vec::new(),
+        allow_write_roles: Vec::new(),
+        read_only_for_non_owners: true,
+    };
+    let make_create = || {
+        ProjectionRpcReq::Create(Box::new(CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: pid.clone(),
+            export_path: "/exports/proj-retry-1".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: bkt.name.clone(),
+                prefix: String::new(),
+            },
+            mode: ProjectionMode::ReadOnly,
+            rbac: make_rbac(),
+            entries: Vec::new(),
+        })))
+    };
+    proj_rpc.handle(make_create())?;
+    let p_before = fx.router.pinned_route_count();
+    let p_shard = proj_rpc.shard_for_projection(&pid)?;
+    p_shard
+        .projection_store()
+        .delete_projection(&DeleteProjectionReq {
+            projection_id: pid.clone(),
+        })?;
+    assert_eq!(fx.router.pinned_route_count(), p_before);
+    assert!(matches!(
+        proj_rpc.handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+            projection_id: pid.clone(),
+        })),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(fx.router.pinned_route_count(), p_before - 1);
+
+    // Interleaved Create/Delete threads: surviving projection MUST retain its route pin.
+    proj_rpc.handle(make_create())?;
+    let barrier = Arc::new(Barrier::new(2));
+    let rpc_a = Arc::clone(&proj_rpc);
+    let rpc_b = Arc::clone(&proj_rpc);
+    let pid_a = pid.clone();
+    let b_a = Arc::clone(&barrier);
+    let t_del = std::thread::spawn(move || {
+        b_a.wait();
+        let _ = rpc_a.handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+            projection_id: pid_a,
+        }));
+    });
+    let b_b = Arc::clone(&barrier);
+    let bkt_name = bkt.name.clone();
+    let pid_b = pid.clone();
+    let t_cre = std::thread::spawn(move || {
+        b_b.wait();
+        let _ = rpc_b.handle(ProjectionRpcReq::Create(Box::new(
+            CreateProjectionReq::new(MountProjectionSpec {
+                projection_id: pid_b,
+                export_path: "/exports/proj-retry-1".into(),
+                source: ProjectionSource::S3Bucket {
+                    bucket: bkt_name,
+                    prefix: String::new(),
+                },
+                mode: ProjectionMode::ReadOnly,
+                rbac: ProjectionRbacScope {
+                    owner_principal: "root".into(),
+                    allowed_principals: Vec::new(),
+                    allow_read_roles: Vec::new(),
+                    allow_write_roles: Vec::new(),
+                    read_only_for_non_owners: true,
+                },
+                entries: Vec::new(),
+            }),
+        )));
+    });
+    t_del.join().unwrap();
+    t_cre.join().unwrap();
+    if let Ok(contracts::projection_rpc::ProjectionRpcResp::Get(Some(_))) =
+        proj_rpc.handle(ProjectionRpcReq::Get(pid.clone()))
+    {
+        assert!(fx.router.pinned_route_count() >= p_before);
+    }
+
+    // 3. Catalog retirement keeps retire/* record intact if unpin_dataset fails during Finalize.
+    let mut target_bkt = None;
+    for i in 0..64 {
+        let c = cat.create(Create {
+            kind: Kind::Bucket,
+            name: format!("retire-bkt-{i}"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        if fx
+            .router
+            .shard_for_dataset_healthy(DatasetId(c.dataset))?
+            .shard_id
+            == 1
+        {
+            target_bkt = Some(c);
+            break;
+        }
+    }
+    let target_bkt = target_bkt.expect("bucket on shard 1");
+    cat.delete(Kind::Bucket, &target_bkt.name, target_bkt.revision)?;
+    // Advance DrainPayload -> PurgeMetadata -> Finalize.
+    for _ in 0..2 {
+        let _ = cat.retire_step_once()?;
+    }
+    let _ = fx.router.fence_disk("disk-1", "simulated unpin failure");
+    // Finalize must fail AND keep the retire/* entry so a subsequent retry still sees it.
+    assert!(cat.retire_step_once().is_err());
+    assert!(
+        cat.retire_step_once().is_err(),
+        "retire record must remain persisted when unpin_dataset fails"
+    );
+    Ok(())
+}
+
+#[test]
+fn block_volume_delete_recreate_churn_reclaims_route_pins() -> Result<()> {
+    let fx = TestFixture::open(2)?;
+    let block_router = fx.block_router();
+    let admin = block_router.stripe_admin(ShardId(1));
+    let baseline = fx.router.pinned_route_count();
+    for i in 1u128..=16 {
+        let vol = VolumeId(i.to_be_bytes());
+        admin.create(vol, OwnerEpoch(1), 4096)?;
+        assert_eq!(fx.router.pinned_route_count(), baseline + 1);
+        admin.delete(vol, OwnerEpoch(1))?;
+        assert_eq!(fx.router.pinned_route_count(), baseline);
+    }
+    Ok(())
+}

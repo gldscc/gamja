@@ -7,7 +7,6 @@ mod tests;
 mod trace;
 
 pub(crate) use io_file::IoFile;
-pub(crate) use scheduler::IoLimits;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use scheduler::StagingReservation;
 pub use scheduler::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
@@ -16,17 +15,18 @@ pub(crate) use trace::{JournalPhase, journal_phase_probe_enabled};
 
 use super::Group;
 use crate::{Error, Result, Store};
+use scheduler::{DeviceQueue, IoLimits};
 use std::sync::OnceLock;
 
-impl Group {
-    /// Configure before serving; all handles on shared backing must agree on limits.
-    fn configure_io_queue(&self, limits: IoLimits) -> Result<()> {
-        for device in &self.devices {
-            device.physical.file.enable_queue(limits)?;
-        }
-        Ok(())
+fn record_io_stats(out: &mut Vec<DeviceIoStats>, sample: Option<DeviceIoStats>) {
+    if let Some(sample) = sample
+        && !out.iter().any(|seen| seen.domain == sample.domain)
+    {
+        out.push(sample);
     }
+}
 
+impl Group {
     fn io_limits(&self) -> Option<IoLimits> {
         self.devices.first()?.physical.file.queue.limits()
     }
@@ -41,13 +41,7 @@ impl Group {
     pub fn device_io_stats(&self) -> Vec<DeviceIoStats> {
         let mut out = Vec::new();
         for device in &self.devices {
-            if let Some(stats) = device.physical.file.queue_stats()
-                && !out
-                    .iter()
-                    .any(|seen: &DeviceIoStats| seen.domain == stats.domain)
-            {
-                out.push(stats);
-            }
+            record_io_stats(&mut out, device.physical.file.queue_stats());
         }
         out
     }
@@ -69,26 +63,38 @@ impl Store {
         self.enable_device_queue_with_queue_limits(crate::DeviceQueueLimits::from_limits(limits))
     }
 
-    /// Configure the shared backing-device QoS queue from explicit [`crate::DeviceQueueLimits`].
+    /// Configure all current backing-device QoS queues from explicit [`crate::DeviceQueueLimits`].
+    /// If any queue has incompatible limits, leave every queue unchanged.
     pub fn enable_device_queue_with_queue_limits(
         &self,
         limits: crate::DeviceQueueLimits,
     ) -> Result<()> {
         let limits = IoLimits::new(limits.max_inflight, limits.max_transfer_bytes)?;
-        {
-            let group = self
-                .inner
-                .group
-                .lock()
-                .map_err(|_| Error::Corruption("device group lock poisoned".into()))?;
-            group.configure_io_queue(limits)?;
-        }
-        for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
-            segments.enable_io_queue(limits)?;
-        }
-        Ok(())
+        let group = self
+            .inner
+            .group
+            .lock()
+            .map_err(|_| Error::Corruption("device group lock poisoned".into()))?;
+        let member_files = group
+            .devices
+            .iter()
+            .map(|device| device.physical.file.as_ref());
+        let journal_files = self
+            .inner
+            .journal
+            .segments
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|segments| segments.io_file());
+        let queues: Vec<_> = member_files
+            .chain(journal_files)
+            .map(|file| file.queue.as_ref())
+            .collect();
+        DeviceQueue::enable_all(&queues, limits)
     }
 
+    /// Return one sample per enabled queue domain across group members and open journal segments.
+    /// Unresolved backings with different OS device numbers have separate samples.
     pub fn device_io_stats(&self) -> Result<Vec<DeviceIoStats>> {
         let mut stats = self
             .inner
@@ -97,11 +103,7 @@ impl Store {
             .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
             .device_io_stats();
         for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
-            if let Some(other) = segments.device_io_stats()
-                && !stats.iter().any(|seen| seen.domain == other.domain)
-            {
-                stats.push(other);
-            }
+            record_io_stats(&mut stats, segments.device_io_stats());
         }
         Ok(stats)
     }

@@ -149,6 +149,7 @@ impl SlabPort for SlabFabric {
         })();
         if let Err(err) = res {
             if !rollback.is_empty() {
+                let _release_guard = self.cas.begin_release(&rollback);
                 let _ = self.cas.release_batch(&rollback);
             }
             return Err(err);
@@ -184,10 +185,13 @@ impl SlabPort for SlabFabric {
         }
         if let Some(wal) = &self.wal {
             self.checkpoint_wal_if_needed()?;
+            let _release_guard = self.cas.begin_release(ptrs);
             wal.apply_releases(&self.cas, ptrs)?;
+            drop(_release_guard);
             self.checkpoint_wal_if_needed()?;
             return Ok(());
         }
+        let _release_guard = self.cas.begin_release(ptrs);
         self.cas.release_batch(ptrs)
     }
 
@@ -203,10 +207,13 @@ impl SlabPort for SlabFabric {
             // release-only migration drain (or retry after a full ring) always progresses
             // while preserving the canonical `wal.state -> cas.release_tokens` lock order.
             self.checkpoint_wal_if_needed()?;
+            let _release_guard = self.cas.begin_release_idempotent(items);
             wal.apply_idempotent_releases(&self.cas, items)?;
+            drop(_release_guard);
             self.checkpoint_wal_if_needed()?;
             return Ok(());
         }
+        let _release_guard = self.cas.begin_release_idempotent(items);
         let mut applied = self.cas.release_tokens.lock();
         let mut batch_seen = std::collections::HashSet::with_capacity(items.len());
         let mut to_apply: Vec<([u8; 32], ExtentPtr)> = Vec::with_capacity(items.len());

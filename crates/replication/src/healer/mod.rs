@@ -5,10 +5,12 @@
 //! 2. **Grace Window** (`grace_window_secs`): suppresses replacement of unreachable/missing
 //!    shards until the window elapses, while healing confirmed online BLAKE3 bit-rot IMMEDIATELY.
 //! 3. **Repair Bandwidth Throttle** (`max_repair_bytes_per_sec`): token-bucket byte ceiling
-//!    preserving foreground p99 latency isolation.
+//!    preserving foreground p99 latency isolation by charging attempted shard payload writes.
 
 mod probe;
 mod repair;
+#[cfg(test)]
+mod tests;
 mod throttle;
 
 use super::{
@@ -413,8 +415,14 @@ impl SelfHealer {
             return Ok(false);
         }
 
-        let Some(pushed) =
-            reconstruct_and_push_slab(&self.fabric, slab_id, stripes, &probe, &assignments)?
+        let Some(pushed) = reconstruct_and_push_slab(
+            &self.fabric,
+            slab_id,
+            stripes,
+            &probe,
+            &assignments,
+            |bytes| self.charge_write_attempt(bytes),
+        )?
         else {
             return Ok(false);
         };
@@ -509,6 +517,13 @@ impl SelfHealer {
             && self.rebalance_throttle.can_spend(needed_bytes)
     }
 
+    fn charge_write_attempt(&self, bytes: u64) {
+        let mut state = self.state.lock();
+        state.bucket.refill();
+        state.bucket.spend(bytes);
+        self.rebalance_throttle.spend(bytes);
+    }
+
     fn commit_repaired_slab(
         &self,
         slab_id: SlabId,
@@ -537,8 +552,6 @@ impl SelfHealer {
         )?;
 
         let mut state = self.state.lock();
-        state.bucket.spend(pushed.repaired_bytes);
-        self.rebalance_throttle.spend(pushed.repaired_bytes);
         for assignment in assignments {
             state
                 .first_unhealthy_seen

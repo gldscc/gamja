@@ -3,15 +3,19 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    cas::{BasePin, CasIndex},
+    cas::CasIndex,
     codec::{DeltaIndex, EncodedChunk, encode_chunk, is_all_zero},
+    format::SLAB_STRIPE_ALIGN_BYTES,
     packer::{PackedStripe, StagedChunk},
-    store::SlabFabric,
+    store::{SLAB_STREAM_WINDOW_BYTES, SLAB_STREAM_WINDOW_CHUNKS, SlabFabric},
 };
 use bytes::Bytes;
 use contracts::slab::{Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabPort};
 use model::{Error, Result, cdc::Sketch, exec::global_fanout_pool};
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 struct UniqueBatchChunk<'a> {
     raw: &'a [u8],
@@ -27,12 +31,7 @@ enum OrderSlot {
 
 struct PreEncodedChunk {
     unique_idx: usize,
-    cid: ContentId,
-    ref_delta: u32,
-    sketch: Sketch,
-    raw_for_base: Option<Bytes>,
     encoded: EncodedChunk,
-    _base_guard: Option<BasePin>,
 }
 
 struct MissArenaJob {
@@ -41,8 +40,12 @@ struct MissArenaJob {
     len: usize,
     unique_idx: usize,
     sketch: Sketch,
-    cid: ContentId,
-    ref_delta: u32,
+}
+
+struct StagedBatch {
+    stripes: Vec<PackedStripe>,
+    base_candidates: Vec<usize>,
+    delta_bases: HashSet<ContentId>,
 }
 
 impl SlabFabric {
@@ -136,87 +139,69 @@ impl SlabFabric {
             return collect_order_results(order, &resolved);
         }
 
-        // Stage C (`C-2`): Parallel pre-encoding outside `packer` lock with 0-or-1 arena alloc.
         let max_slab_bytes = self.effective_max_slab_bytes();
         let epoch_at_probe = self.cas.epoch();
-        let pre_encoded = match self.pre_encode_misses(&unique_items, &miss_indices) {
-            Ok(v) => v,
+        let staged = match self.stage_batch_misses(
+            &unique_items,
+            &miss_indices,
+            max_slab_bytes,
+            &mut resolved,
+            true,
+        ) {
+            Ok(staged) => staged,
             Err(err) => {
                 if !committed_hit_rollback.is_empty() {
-                    let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
+                    let _ = self.release_batch(&committed_hit_rollback);
                 }
                 return Err(err);
             }
         };
 
-        // Stage D1 (`C-3`, `C-4`): Consume `pre_encoded` by value (0 clones), carry `(unique_idx, refs)`.
-        let mut packed_stripes: Vec<PackedStripe> = Vec::new();
-        let mut pending_bases: Vec<(usize, Sketch, Bytes)> = Vec::new();
-        let stage_res: Result<()> = {
-            let mut packer = self.packer.lock();
-            let stage_inner = (|| -> Result<()> {
-                for item in pre_encoded {
-                    match item.encoded {
-                        EncodedChunk::Zero { raw_len } => {
-                            resolved[item.unique_idx] = Some(ExtentPtr::zero(raw_len));
+        // Atomically re-validate and pin every staged delta base in memory before appending
+        // any shards to peers. The pin blocks concurrent releases/compaction without mutating
+        // durable WAL refcounts until `MetaWal` publication completes; if a base was already
+        // lost between encoding windows, drop the stale stripes and re-stage standalone chunks.
+        let (staged, base_pin_guard) = match self.cas.try_pin_live_bases(&staged.delta_bases) {
+            Some(guard) => (staged, Some(guard)),
+            None => {
+                drop(staged);
+                for &idx in &miss_indices {
+                    resolved[idx] = None;
+                }
+                match self.stage_batch_misses(
+                    &unique_items,
+                    &miss_indices,
+                    max_slab_bytes,
+                    &mut resolved,
+                    false,
+                ) {
+                    Ok(restaged) => (restaged, None),
+                    Err(err) => {
+                        if !committed_hit_rollback.is_empty() {
+                            let _ = self.release_batch(&committed_hit_rollback);
                         }
-                        EncodedChunk::Payload {
-                            codec,
-                            stored_bytes,
-                            raw_len,
-                            delta_base,
-                        } => {
-                            let stored_len = stored_bytes.len() as u32;
-                            let projected = (packer.staged_bytes() as u64)
-                                .saturating_add(u64::from(stored_len));
-                            self.enforce_slab_capacity(max_slab_bytes, projected)?;
-                            let staged = StagedChunk {
-                                content_id: item.cid,
-                                codec,
-                                raw_len,
-                                stored_len,
-                                delta_base,
-                                stored_bytes,
-                                unique_idx: item.unique_idx as u32,
-                                refs: item.ref_delta,
-                            };
-                            if let Some(raw_bytes) = item.raw_for_base {
-                                pending_bases.push((item.unique_idx, item.sketch, raw_bytes));
-                            }
-                            let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
-                            if let Some(packed) = packer.push_chunk(staged, plan.profile)? {
-                                packed_stripes.push(packed);
-                            }
-                        }
+                        return Err(err);
                     }
                 }
-                if let Some(packed) = self.take_packer_flush(&mut packer)? {
-                    packed_stripes.push(packed);
-                }
-                Ok(())
-            })();
-            if stage_inner.is_err() {
-                packer.discard_pending();
             }
-            stage_inner
         };
-        if let Err(err) = stage_res {
-            if !committed_hit_rollback.is_empty() {
-                let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
-            }
-            return Err(err);
-        }
+
+        #[cfg(test)]
+        fire_before_commit_hook(&staged.delta_bases);
 
         // Stage D2: Parallel EC + per-peer `append_batch` + single `MetaWal` commit.
         let mut committed_ptrs: Vec<(ExtentPtr, u64)> = Vec::new();
         let commit_res = self.commit_packed_stripes_batch(
-            packed_stripes,
+            staged.stripes,
             &[],
             epoch_at_probe,
             max_slab_bytes,
             &mut resolved,
             &mut committed_ptrs,
         );
+        // Release in-memory base pins BEFORE error-path rollback releases so a same-batch
+        // CAS hit rollback can never wait on its own staged delta base pin.
+        drop(base_pin_guard);
         if let Err(err) = commit_res {
             if !committed_hit_rollback.is_empty() {
                 let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
@@ -225,84 +210,190 @@ impl SlabFabric {
             return Err(err);
         }
 
-        for (unique_idx, sketch, raw_bytes) in pending_bases {
-            if let Some(ptr) = resolved[unique_idx]
-                && let Some(base_ptr) = ptr.as_base()
-            {
-                self.delta_index.insert_base(sketch, base_ptr, raw_bytes);
+        for unique_idx in staged.base_candidates {
+            if let Some(base_ptr) = resolved[unique_idx].and_then(|ptr| ptr.as_base()) {
+                let item = &unique_items[unique_idx];
+                self.delta_index.insert_base(
+                    item.sketch,
+                    base_ptr,
+                    Bytes::copy_from_slice(item.raw),
+                );
             }
         }
 
         collect_order_results(order, &resolved)
     }
 
-    fn pre_encode_misses(
+    fn stage_batch_misses(
+        &self,
+        unique_items: &[UniqueBatchChunk<'_>],
+        mut misses: &[usize],
+        max_slab_bytes: Option<u64>,
+        resolved: &mut [Option<ExtentPtr>],
+        allow_delta: bool,
+    ) -> Result<StagedBatch> {
+        let mut staged = StagedBatch {
+            stripes: Vec::new(),
+            base_candidates: Vec::new(),
+            delta_bases: HashSet::new(),
+        };
+        let mut total_payload = 0u64;
+        // Carry at most one short stripe across encoding windows. This keeps
+        // compressible chunks densely packed without exposing pending data
+        // to another writer through the shared packer.
+        let mut pending = Vec::new();
+        let mut pending_bytes = 0;
+        #[cfg(test)]
+        let mut window_idx = 0usize;
+        while !misses.is_empty() {
+            let (count, raw_bytes) = miss_window_size(unique_items, misses);
+            let (window, rest) = misses.split_at(count);
+            misses = rest;
+            let encoded = self.pre_encode_window(unique_items, window, raw_bytes, allow_delta)?;
+            let mut ready = 0;
+            for item in encoded {
+                if let EncodedChunk::Payload { stored_bytes, .. } = &item.encoded {
+                    total_payload = total_payload.saturating_add(stored_bytes.len() as u64);
+                    pending_bytes += stored_bytes.len();
+                }
+                pending.push(item);
+                if pending_bytes >= SLAB_STRIPE_ALIGN_BYTES {
+                    ready = pending.len();
+                    pending_bytes = 0;
+                }
+            }
+            self.enforce_slab_capacity(max_slab_bytes, total_payload)?;
+            if ready != 0 {
+                self.pack_misses(unique_items, pending.drain(..ready), resolved, &mut staged)?;
+            }
+            #[cfg(test)]
+            {
+                if !misses.is_empty() {
+                    fire_between_windows_hook(allow_delta, window_idx, &staged.delta_bases);
+                }
+                window_idx += 1;
+            }
+        }
+        if !pending.is_empty() {
+            self.pack_misses(unique_items, pending, resolved, &mut staged)?;
+        }
+        Ok(staged)
+    }
+
+    fn pack_misses(
+        &self,
+        unique_items: &[UniqueBatchChunk<'_>],
+        encoded: impl IntoIterator<Item = PreEncodedChunk>,
+        resolved: &mut [Option<ExtentPtr>],
+        staged: &mut StagedBatch,
+    ) -> Result<()> {
+        let mut packer = self.packer.lock();
+        let result = (|| -> Result<()> {
+            for item in encoded {
+                let unique = &unique_items[item.unique_idx];
+                match item.encoded {
+                    EncodedChunk::Zero { raw_len } => {
+                        resolved[item.unique_idx] = Some(ExtentPtr::zero(raw_len));
+                    }
+                    EncodedChunk::Payload {
+                        codec,
+                        stored_bytes,
+                        raw_len,
+                        delta_base,
+                    } => {
+                        if let Some(base) = delta_base {
+                            staged.delta_bases.insert(base.content_id);
+                        }
+                        if codec == Codec::Zstd
+                            && delta_base.is_none()
+                            && raw_len >= 4096
+                            && unique.sketch != Sketch::ZERO
+                        {
+                            staged.base_candidates.push(item.unique_idx);
+                        }
+                        let chunk = StagedChunk {
+                            content_id: unique.cid,
+                            codec,
+                            raw_len,
+                            stored_len: stored_bytes.len() as u32,
+                            delta_base,
+                            stored_bytes,
+                            unique_idx: item.unique_idx as u32,
+                            refs: unique.ref_delta,
+                        };
+                        let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
+                        if let Some(packed) = packer.push_chunk(chunk, plan.profile)? {
+                            staged.stripes.push(packed);
+                        }
+                    }
+                }
+            }
+            // A rotation can leave a tail even after staging a full-stripe prefix.
+            // Flush it privately before releasing the shared packer.
+            if let Some(packed) = self.take_packer_flush(&mut packer)? {
+                staged.stripes.push(packed);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            packer.discard_pending();
+        }
+        result
+    }
+
+    fn pre_encode_window(
         &self,
         unique_items: &[UniqueBatchChunk<'_>],
         miss_indices: &[usize],
+        raw_bytes: usize,
+        allow_delta: bool,
     ) -> Result<Vec<PreEncodedChunk>> {
-        if miss_indices.len() == 1 {
-            let unique_idx = miss_indices[0];
+        if let [unique_idx] = *miss_indices {
             let item = &unique_items[unique_idx];
-            return Ok(vec![encode_with_base_pin(
+            return Ok(vec![encode_for_batch(
                 item.raw,
                 unique_idx,
                 item.sketch,
-                item.cid,
-                item.ref_delta,
                 &self.delta_index,
                 &self.cas,
+                allow_delta,
             )?]);
         }
 
-        let total_bytes: usize = miss_indices
-            .iter()
-            .map(|&idx| unique_items[idx].raw.len())
-            .sum();
-        let mut buf = Vec::with_capacity(total_bytes);
-        let mut spans = Vec::with_capacity(miss_indices.len());
+        let mut buf = Vec::with_capacity(raw_bytes);
         for &unique_idx in miss_indices {
-            let item = &unique_items[unique_idx];
-            let offset = buf.len();
-            buf.extend_from_slice(item.raw);
-            spans.push((
-                offset,
-                item.raw.len(),
-                unique_idx,
-                item.sketch,
-                item.cid,
-                item.ref_delta,
-            ));
+            buf.extend_from_slice(unique_items[unique_idx].raw);
         }
         let arena = Bytes::from(buf);
-        let jobs: Vec<MissArenaJob> = spans
-            .into_iter()
-            .map(
-                |(offset, len, unique_idx, sketch, cid, ref_delta)| MissArenaJob {
+        let mut offset = 0;
+        let jobs = miss_indices
+            .iter()
+            .map(|&unique_idx| {
+                let item = &unique_items[unique_idx];
+                let job = MissArenaJob {
                     arena: arena.clone(),
                     offset,
-                    len,
+                    len: item.raw.len(),
                     unique_idx,
-                    sketch,
-                    cid,
-                    ref_delta,
-                },
-            )
+                    sketch: item.sketch,
+                };
+                offset += job.len;
+                job
+            })
             .collect();
         drop(arena);
 
         let delta_index = Arc::clone(&self.delta_index);
         let cas = Arc::clone(&self.cas);
-        let results = global_fanout_pool().map(jobs, move |job| {
+        let results = global_fanout_pool().map(jobs, move |job: MissArenaJob| {
             let raw = &job.arena[job.offset..job.offset + job.len];
-            encode_with_base_pin(
+            encode_for_batch(
                 raw,
                 job.unique_idx,
                 job.sketch,
-                job.cid,
-                job.ref_delta,
                 &delta_index,
                 &cas,
+                allow_delta,
             )
         })?;
         results.into_iter().collect()
@@ -324,6 +415,22 @@ impl SlabFabric {
     }
 }
 
+// Reuse the stream ingestion window limits for direct batch pre-encoding.
+fn miss_window_size(unique_items: &[UniqueBatchChunk<'_>], misses: &[usize]) -> (usize, usize) {
+    let mut count = 0;
+    let mut raw_bytes = 0;
+    const { assert!(MAX_CHUNK_BYTES as usize <= SLAB_STREAM_WINDOW_BYTES) };
+    for &idx in misses.iter().take(SLAB_STREAM_WINDOW_CHUNKS) {
+        let len = unique_items[idx].raw.len();
+        if raw_bytes + len > SLAB_STREAM_WINDOW_BYTES {
+            break;
+        }
+        count += 1;
+        raw_bytes += len;
+    }
+    (count, raw_bytes)
+}
+
 fn collect_order_results(
     order: Vec<OrderSlot>,
     resolved: &[Option<ExtentPtr>],
@@ -341,46 +448,128 @@ fn collect_order_results(
     Ok(out)
 }
 
-fn encode_with_base_pin(
+fn encode_for_batch(
     raw: &[u8],
     unique_idx: usize,
     sketch: Sketch,
-    cid: ContentId,
-    ref_delta: u32,
     delta_index: &DeltaIndex,
-    cas: &Arc<CasIndex>,
+    cas: &CasIndex,
+    allow_delta: bool,
 ) -> Result<PreEncodedChunk> {
-    let guard_slot: RefCell<Option<BasePin>> = RefCell::new(None);
     let encoded = encode_chunk(raw, sketch, delta_index, |base_ptr| {
-        if let Some(guard) = CasIndex::pin_base(cas, base_ptr.content_id) {
-            *guard_slot.borrow_mut() = Some(guard);
-            true
-        } else {
-            false
-        }
+        allow_delta && cas.is_live_base(base_ptr.content_id)
     })?;
-    let base_guard = match &encoded {
-        EncodedChunk::Payload {
-            delta_base: Some(_),
-            ..
-        } => guard_slot.into_inner(),
-        _ => None,
-    };
-    let raw_for_base = match &encoded {
-        EncodedChunk::Payload {
-            codec: Codec::Zstd,
-            delta_base: None,
-            ..
-        } if raw.len() >= 4096 && sketch != Sketch::ZERO => Some(Bytes::copy_from_slice(raw)),
-        _ => None,
-    };
     Ok(PreEncodedChunk {
         unique_idx,
-        cid,
-        ref_delta,
-        sketch,
-        raw_for_base,
         encoded,
-        _base_guard: base_guard,
     })
+}
+
+#[cfg(test)]
+type BetweenWindowsHook = Box<dyn FnMut(bool, usize, &HashSet<ContentId>)>;
+
+#[cfg(test)]
+type BeforeCommitHook = Box<dyn FnMut(&HashSet<ContentId>)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BETWEEN_WINDOWS_HOOK: std::cell::RefCell<Option<BetweenWindowsHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_COMMIT_HOOK: std::cell::RefCell<Option<BeforeCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_before_commit_hook(delta_bases: &HashSet<ContentId>) {
+    BEFORE_COMMIT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(delta_bases);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_before_commit_hook<R>(
+    hook: impl FnMut(&HashSet<ContentId>) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            BEFORE_COMMIT_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    BEFORE_COMMIT_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _guard = ResetGuard;
+    f()
+}
+
+#[cfg(test)]
+fn fire_between_windows_hook(
+    allow_delta: bool,
+    window_idx: usize,
+    delta_bases: &HashSet<ContentId>,
+) {
+    BETWEEN_WINDOWS_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(allow_delta, window_idx, delta_bases);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_between_windows_hook<R>(
+    hook: impl FnMut(bool, usize, &HashSet<ContentId>) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            BETWEEN_WINDOWS_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    BETWEEN_WINDOWS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _guard = ResetGuard;
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn miss_window_bounds_both_bytes_and_jobs() {
+        let max_chunk = vec![1; MAX_CHUNK_BYTES as usize];
+        let item = |raw| UniqueBatchChunk {
+            raw,
+            sketch: Sketch::ZERO,
+            cid: ContentId::from_bytes(raw),
+            ref_delta: 1,
+        };
+        let chunks: Vec<_> = std::iter::once(item(&max_chunk))
+            .chain((0..=SLAB_STREAM_WINDOW_CHUNKS).map(|_| item(&[2])))
+            .collect();
+        let misses: Vec<_> = (0..chunks.len()).collect();
+
+        assert_eq!(
+            miss_window_size(&chunks, &misses),
+            (1, SLAB_STREAM_WINDOW_BYTES)
+        );
+        assert_eq!(
+            miss_window_size(&chunks, &misses[1..]),
+            (SLAB_STREAM_WINDOW_CHUNKS, SLAB_STREAM_WINDOW_CHUNKS)
+        );
+        assert_eq!(
+            miss_window_size(&chunks, &misses[1 + SLAB_STREAM_WINDOW_CHUNKS..]),
+            (1, 1)
+        );
+    }
 }

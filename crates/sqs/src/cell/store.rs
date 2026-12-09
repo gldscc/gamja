@@ -78,12 +78,16 @@ pub fn dedup_key(qhash: &[u8; 8], scope_key: &str, dedup_id: &str) -> Vec<u8> {
 
 /// Pluggable multi-disk store router for SQS queue cell durability (mirroring `RdbStoreRouter`).
 pub trait SqsStoreRouter: Send + Sync {
-    /// Resolve the durable [`volume::Store`] owning the SQS queue identified by `shard_key`.
-    fn store_for_queue(&self, shard_key: &[u8]) -> model::Result<Arc<Store>>;
+    /// Atomically resolve and pin both the durable [`volume::Store`] and its shard-scoped
+    /// [`KvDurabilityPort`] for the SQS queue identified by `shard_key` in a single lookup.
+    fn open_queue_handles(
+        &self,
+        shard_key: &[u8],
+    ) -> model::Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)>;
 
-    /// Resolve the shard-scoped [`KvDurabilityPort`] for `shard_key` (defaults to standalone no-op).
-    fn durability_for_queue(&self, _shard_key: &[u8]) -> model::Result<Arc<dyn KvDurabilityPort>> {
-        Ok(Arc::new(NoopKvDurabilityPort))
+    /// Reclaim any durable route pin once the queue's persisted records have been purged.
+    fn unpin_queue(&self, _shard_key: &[u8]) -> model::Result<()> {
+        Ok(())
     }
 }
 
@@ -99,8 +103,11 @@ impl SingleSqsStoreRouter {
 }
 
 impl SqsStoreRouter for SingleSqsStoreRouter {
-    fn store_for_queue(&self, _shard_key: &[u8]) -> model::Result<Arc<Store>> {
-        Ok(Arc::clone(&self.store))
+    fn open_queue_handles(
+        &self,
+        _shard_key: &[u8],
+    ) -> model::Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+        Ok((Arc::clone(&self.store), Arc::new(NoopKvDurabilityPort)))
     }
 }
 

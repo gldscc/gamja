@@ -1,7 +1,7 @@
 use super::{
     BUNDLE_MAGIC, BackupManifest, BackupObjectEntry, CHUNK_RECORD_HEADER_BYTES,
-    IncrementalBackupEngine, MAX_BACKUP_BLOCK_SIZE, decode_hash_hex, hash_file_blake3,
-    validate_snapshot_id,
+    IncrementalBackupEngine, MAX_BACKUP_BLOCK_SIZE, MAX_BACKUP_MANIFEST_BYTES, decode_hash_hex,
+    hash_file_blake3, validate_snapshot_id,
 };
 use model::{Error, Result, binary::read_u32_le, crypto::ct_eq};
 use std::{
@@ -233,8 +233,6 @@ impl IncrementalBackupEngine {
     }
 }
 
-const MAX_BACKUP_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-
 fn read_and_verify_manifest(path: &Path) -> Result<BackupManifest> {
     let bytes = match model::fs::read_bounded(path, MAX_BACKUP_MANIFEST_BYTES) {
         Ok(b) => b,
@@ -243,7 +241,7 @@ fn read_and_verify_manifest(path: &Path) -> Result<BackupManifest> {
         }
         Err(err) => return Err(err),
     };
-    let manifest: BackupManifest = serde_json::from_slice(&bytes)
+    let mut manifest: BackupManifest = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Corruption("corrupt backup manifest JSON".into()))?;
     manifest.verify_checksum()?;
     Ok(manifest)

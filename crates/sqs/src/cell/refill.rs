@@ -236,6 +236,7 @@ impl QueueRuntime {
             ready_count: AtomicUsize::new(ready_cnt),
             inflight_count: AtomicUsize::new(inflight_cnt),
             delayed_count: AtomicUsize::new(delayed_cnt),
+            write_fence: parking_lot::RwLock::new(false),
         })
     }
 

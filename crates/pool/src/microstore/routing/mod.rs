@@ -1,0 +1,461 @@
+//! Durable MicroStore shard-route pinning SSOT, per-shard identity codec, and pin mutations.
+//!
+//! Each shard stores its own stable `shard_id` identity ([`SHARD_SELF_KEY`]) and every
+//! `(DatasetId -> shard_id)` / `(key -> shard_id)` route pin owned by that shard inside its own
+//! self-contained `volume::Store` under [`ROUTE_PREFIX`]. Keeping pins co-located with their
+//! owning shard preserves per-disk failure isolation (fencing Shard `0` never blocks writes or
+//! new pins on healthy sibling shards) and prevents disk reordering from retargeting saved pins.
+//!
+//! Canonical lock ordering inside [`MicroStoreRouter`]:
+//! `add_lock` -> `route_lock` -> `registered_disks`.
+#![forbid(unsafe_code)]
+
+mod backfill;
+
+pub(crate) use backfill::{
+    bootstrap_topology_and_routes, discover_unpinned_routes, persist_discovered_routes,
+    persist_shard_identities,
+};
+
+use super::{MicroStoreRouter, MicroStoreShard};
+use model::{
+    DatasetId, Error, Result,
+    binary::{Endian, Magic, open_sealed_frame, read_u64_be, seal_versioned_frame},
+};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use volume::{KvOp, Store};
+
+pub(crate) const DATASET_ROUTE_DOMAIN: &[u8] = b"gamja/microstore/dataset/v1";
+pub(crate) const KEY_ROUTE_DOMAIN: &[u8] = b"gamja/microstore/key/v1";
+
+pub(super) const ROUTE_PREFIX: &[u8] = b"\x80pool/microstore/route/v1/";
+pub(super) const DATASET_SUBPREFIX: &[u8] = b"\x80pool/microstore/route/v1/d/";
+pub(super) const KEY_SUBPREFIX: &[u8] = b"\x80pool/microstore/route/v1/k/";
+pub(super) const SHARD_SELF_KEY: &[u8] = b"\x80pool/microstore/shard/v1/self";
+const ROUTE_MAGIC: &[u8; 6] = &Magic::PoolMicroStoreRoute.as_6();
+const ROUTE_VERSION: u16 = 1;
+pub(super) const ROUTE_COMMIT_WAIT: Duration = Duration::from_secs(10);
+
+/// Prefix shared by SQS queue route keys (`b"SQS1\0" || blake3(queue_pk)[..8]`).
+pub(super) const SQS_ROUTE_KEY_PREFIX: &[u8; 5] = b"SQS1\0";
+
+/// Maximum number of durable route pins retained per node (bounded memory and KV footprint).
+pub(crate) const MAX_PINNED_ROUTES: usize = 65_536;
+/// Maximum byte length of an arbitrary pinned route key.
+pub(crate) const MAX_ROUTE_KEY_BYTES: usize = 256;
+
+/// Canonical 13-byte MicroStore route key for an SQS queue (`b"SQS1\0" || blake3(queue_pk)[..8]`).
+///
+/// Matches the 8-byte `queue_hash` prefix embedded in persisted SQS KV keys (`SQS1\0{m,d}\0<qhash>`)
+/// so cold/live expansion backfill recovers legacy queues with persisted messages.
+pub fn sqs_queue_route_key(queue_pk: &[u8]) -> [u8; 13] {
+    let digest = blake3::hash(queue_pk);
+    let mut out = [0u8; 13];
+    out[..5].copy_from_slice(SQS_ROUTE_KEY_PREFIX);
+    out[5..].copy_from_slice(&digest.as_bytes()[..8]);
+    out
+}
+
+/// Immutable atomic snapshot of mounted shards and durable route pins published via `ArcSwap`.
+#[derive(Clone)]
+pub(crate) struct RouterTopology {
+    pub(crate) shards: Vec<Arc<MicroStoreShard>>,
+    pub(crate) dataset_routes: HashMap<DatasetId, u32>,
+    pub(crate) key_routes: HashMap<Vec<u8>, u32>,
+}
+
+impl RouterTopology {
+    pub(crate) fn new(
+        shards: Vec<Arc<MicroStoreShard>>,
+        dataset_routes: HashMap<DatasetId, u32>,
+        key_routes: HashMap<Vec<u8>, u32>,
+    ) -> Self {
+        Self {
+            shards,
+            dataset_routes,
+            key_routes,
+        }
+    }
+
+    pub(crate) fn total_pins(&self) -> usize {
+        self.dataset_routes.len() + self.key_routes.len()
+    }
+
+    pub(crate) fn shard_by_id(&self, shard_id: u32) -> Option<Arc<MicroStoreShard>> {
+        self.shards.iter().find(|s| s.shard_id == shard_id).cloned()
+    }
+
+    pub(crate) fn resolve_dataset(&self, id: DatasetId) -> Arc<MicroStoreShard> {
+        debug_assert!(!self.shards.is_empty());
+        if let Some(&shard_id) = self.dataset_routes.get(&id)
+            && let Some(shard) = self.shard_by_id(shard_id)
+        {
+            return shard;
+        }
+        rendezvous_select(
+            self.shards.iter(),
+            DATASET_ROUTE_DOMAIN,
+            &id.0.to_be_bytes(),
+        )
+        .unwrap_or_else(|| Arc::clone(&self.shards[0]))
+    }
+
+    pub(crate) fn resolve_key(&self, key: &[u8]) -> Arc<MicroStoreShard> {
+        debug_assert!(!self.shards.is_empty());
+        if let Some(&shard_id) = self.key_routes.get(key)
+            && let Some(shard) = self.shard_by_id(shard_id)
+        {
+            return shard;
+        }
+        rendezvous_select(self.shards.iter(), KEY_ROUTE_DOMAIN, key)
+            .unwrap_or_else(|| Arc::clone(&self.shards[0]))
+    }
+
+    pub(crate) fn resolve_dataset_healthy(&self, id: DatasetId) -> Result<Arc<MicroStoreShard>> {
+        if let Some(&shard_id) = self.dataset_routes.get(&id) {
+            return self.resolve_pinned_healthy(shard_id);
+        }
+        rendezvous_select(
+            self.shards.iter().filter(|s| !s.is_fenced()),
+            DATASET_ROUTE_DOMAIN,
+            &id.0.to_be_bytes(),
+        )
+        .ok_or_else(|| Error::ResourceExhausted("all local micro-store shards are fenced".into()))
+    }
+
+    pub(crate) fn resolve_key_healthy(&self, key: &[u8]) -> Result<Arc<MicroStoreShard>> {
+        if let Some(&shard_id) = self.key_routes.get(key) {
+            return self.resolve_pinned_healthy(shard_id);
+        }
+        rendezvous_select(
+            self.shards.iter().filter(|s| !s.is_fenced()),
+            KEY_ROUTE_DOMAIN,
+            key,
+        )
+        .ok_or_else(|| Error::ResourceExhausted("all local micro-store shards are fenced".into()))
+    }
+
+    fn resolve_pinned_healthy(&self, shard_id: u32) -> Result<Arc<MicroStoreShard>> {
+        let shard = self.shard_by_id(shard_id).ok_or_else(|| {
+            Error::Conflict(format!("pinned micro-store shard {shard_id} is not mounted").into())
+        })?;
+        shard.check_healthy()?;
+        Ok(shard)
+    }
+}
+
+pub(crate) fn rendezvous_select<'a>(
+    shards: impl Iterator<Item = &'a Arc<MicroStoreShard>>,
+    domain: &[u8],
+    key: &[u8],
+) -> Option<Arc<MicroStoreShard>> {
+    let mut best: Option<(u64, u32, &'a Arc<MicroStoreShard>)> = None;
+    for shard in shards {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain);
+        hasher.update(&shard.shard_id.to_be_bytes());
+        hasher.update(key);
+        let digest = hasher.finalize();
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest.as_bytes();
+        let score = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let rank = (score, shard.shard_id);
+        if best.is_none_or(|(bs, bi, _)| rank > (bs, bi)) {
+            best = Some((score, shard.shard_id, shard));
+        }
+    }
+    best.map(|(_, _, shard)| Arc::clone(shard))
+}
+
+pub(crate) fn encode_route_entry(shard_id: u32) -> Result<Vec<u8>> {
+    seal_versioned_frame(ROUTE_MAGIC, ROUTE_VERSION, Endian::Big, 16, |w| {
+        w.write_u32_be(shard_id);
+        Ok(())
+    })
+}
+
+pub(crate) fn decode_route_entry(bytes: &[u8]) -> Result<u32> {
+    let mut reader = open_sealed_frame(
+        bytes,
+        ROUTE_MAGIC,
+        ROUTE_VERSION,
+        Endian::Big,
+        "microstore route pin",
+    )?;
+    let shard_id = reader.read_u32_be()?;
+    reader.finish()?;
+    Ok(shard_id)
+}
+
+pub(crate) fn read_persisted_shard_id(store: &Store) -> Result<Option<u32>> {
+    let snap = store.snapshot()?;
+    snap.get_with(SHARD_SELF_KEY, decode_route_entry)
+}
+
+pub(super) fn dataset_route_kv_key(id: DatasetId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(DATASET_SUBPREFIX.len() + 8);
+    key.extend_from_slice(DATASET_SUBPREFIX);
+    key.extend_from_slice(&id.0.to_be_bytes());
+    key
+}
+
+pub(super) fn key_route_kv_key(route_key: &[u8]) -> Result<Vec<u8>> {
+    if route_key.is_empty() || route_key.len() > MAX_ROUTE_KEY_BYTES {
+        return Err(Error::InvalidArgument(
+            format!("microstore route key length must be 1..={MAX_ROUTE_KEY_BYTES}").into(),
+        ));
+    }
+    let mut key = Vec::with_capacity(KEY_SUBPREFIX.len() + route_key.len());
+    key.extend_from_slice(KEY_SUBPREFIX);
+    key.extend_from_slice(route_key);
+    Ok(key)
+}
+
+pub(crate) struct PersistedRoutes {
+    pub(crate) datasets: HashMap<DatasetId, u32>,
+    pub(crate) keys: HashMap<Vec<u8>, u32>,
+}
+
+/// Load all persisted durable route pins from every mounted shard's backing `Store`.
+pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<PersistedRoutes> {
+    let mut dataset_routes: HashMap<DatasetId, u32> = HashMap::new();
+    let mut key_routes: HashMap<Vec<u8>, u32> = HashMap::new();
+    for shard in shards {
+        let persisted_self_id = read_persisted_shard_id(&shard.store)?;
+        if let Some(self_id) = persisted_self_id
+            && self_id != shard.shard_id
+        {
+            return Err(Error::Corruption(
+                format!(
+                    "microstore shard {} has mismatched persisted identity {self_id}",
+                    shard.shard_id
+                )
+                .into(),
+            ));
+        }
+        let snap = shard.store.snapshot()?;
+        for entry in crate::scan::scan_prefix_paged(&snap, ROUTE_PREFIX) {
+            let (raw_key, raw_value) = entry?;
+            if persisted_self_id.is_none() {
+                return Err(Error::Corruption(
+                    format!(
+                        "persisted microstore route found on shard {} without persisted shard identity",
+                        shard.shard_id
+                    )
+                    .into(),
+                ));
+            }
+            let shard_id = decode_route_entry(raw_value.as_slice())?;
+            if shard_id != shard.shard_id {
+                return Err(Error::Corruption(
+                    format!(
+                        "persisted microstore route on shard {} targets mismatched shard {shard_id}",
+                        shard.shard_id
+                    )
+                    .into(),
+                ));
+            }
+            if let Some(rest) = raw_key.strip_prefix(DATASET_SUBPREFIX) {
+                if rest.len() != 8 {
+                    return Err(Error::Corruption(
+                        "invalid microstore dataset route key length".into(),
+                    ));
+                }
+                let dataset = DatasetId(read_u64_be(rest)?);
+                if let Some(&prev) = dataset_routes.get(&dataset) {
+                    if prev != shard_id {
+                        return Err(Error::Corruption(
+                            "conflicting persisted microstore dataset route entries".into(),
+                        ));
+                    }
+                    continue;
+                }
+                if dataset_routes.len() + key_routes.len() >= MAX_PINNED_ROUTES {
+                    return Err(Error::Corruption(
+                        "persisted microstore route table exceeds maximum entry bound".into(),
+                    ));
+                }
+                dataset_routes.insert(dataset, shard_id);
+            } else if let Some(rest) = raw_key.strip_prefix(KEY_SUBPREFIX) {
+                if rest.is_empty() || rest.len() > MAX_ROUTE_KEY_BYTES {
+                    return Err(Error::Corruption(
+                        "invalid microstore key route length".into(),
+                    ));
+                }
+                if let Some(&prev) = key_routes.get(rest) {
+                    if prev != shard_id {
+                        return Err(Error::Corruption(
+                            "conflicting persisted microstore key route entries".into(),
+                        ));
+                    }
+                    continue;
+                }
+                if dataset_routes.len() + key_routes.len() >= MAX_PINNED_ROUTES {
+                    return Err(Error::Corruption(
+                        "persisted microstore route table exceeds maximum entry bound".into(),
+                    ));
+                }
+                key_routes.insert(rest.to_vec(), shard_id);
+            } else {
+                return Err(Error::Corruption(
+                    "unknown microstore route key subprefix".into(),
+                ));
+            }
+        }
+    }
+    Ok(PersistedRoutes {
+        datasets: dataset_routes,
+        keys: key_routes,
+    })
+}
+
+pub(super) fn ensure_route_store_writable(shard: &MicroStoreShard) -> Result<()> {
+    shard.check_healthy()?;
+    if shard.owner.runtime().is_follower() {
+        return Err(Error::Conflict(
+            "micro-store router cannot persist route assignments while in follower mode".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl MicroStoreRouter {
+    /// Total number of durable dataset and key route pins currently active in the router.
+    pub fn pinned_route_count(&self) -> usize {
+        self.topology.load().total_pins()
+    }
+
+    /// Resolve and durably pin `id` to its assigned healthy [`MicroStoreShard`] for write paths.
+    ///
+    /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
+    /// `id` is pinned. First-ever write serializes under `route_lock` with `add_disk` and persists
+    /// the pin inside the owning healthy shard's own `Store` so fencing Shard `0` never blocks
+    /// writes on healthy sibling shards.
+    pub fn pin_dataset_healthy(&self, id: DatasetId) -> Result<Arc<MicroStoreShard>> {
+        let current = self.topology.load();
+        if current.dataset_routes.contains_key(&id) {
+            return current.resolve_dataset_healthy(id);
+        }
+        let _route_guard = self.lock_routes()?;
+        let current = self.topology.load();
+        if current.dataset_routes.contains_key(&id) {
+            return current.resolve_dataset_healthy(id);
+        }
+        let target = current.resolve_dataset_healthy(id)?;
+        if current.total_pins() >= MAX_PINNED_ROUTES {
+            return Err(Error::ResourceExhausted(
+                "microstore route table capacity exceeded".into(),
+            ));
+        }
+        ensure_route_store_writable(&target)?;
+        let kv_key = dataset_route_kv_key(id);
+        let encoded = encode_route_entry(target.shard_id)?;
+        target
+            .store
+            .commit_kv_ops(&[KvOp::Put(&kv_key, &encoded)], ROUTE_COMMIT_WAIT)?;
+
+        let mut updated = (**current).clone();
+        updated.dataset_routes.insert(id, target.shard_id);
+        self.topology.store(Arc::new(updated));
+        Ok(target)
+    }
+
+    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths.
+    ///
+    /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
+    /// `key` is pinned.
+    pub fn pin_key_healthy(&self, key: &[u8]) -> Result<Arc<MicroStoreShard>> {
+        let current = self.topology.load();
+        if current.key_routes.contains_key(key) {
+            return current.resolve_key_healthy(key);
+        }
+        let kv_key = key_route_kv_key(key)?;
+        let _route_guard = self.lock_routes()?;
+        let current = self.topology.load();
+        if current.key_routes.contains_key(key) {
+            return current.resolve_key_healthy(key);
+        }
+        let target = current.resolve_key_healthy(key)?;
+        if current.total_pins() >= MAX_PINNED_ROUTES {
+            return Err(Error::ResourceExhausted(
+                "microstore route table capacity exceeded".into(),
+            ));
+        }
+        ensure_route_store_writable(&target)?;
+        let encoded = encode_route_entry(target.shard_id)?;
+        target
+            .store
+            .commit_kv_ops(&[KvOp::Put(&kv_key, &encoded)], ROUTE_COMMIT_WAIT)?;
+
+        let mut updated = (**current).clone();
+        updated.key_routes.insert(key.to_vec(), target.shard_id);
+        self.topology.store(Arc::new(updated));
+        Ok(target)
+    }
+
+    /// Remove a durable dataset route pin (e.g. after dataset retirement) with zero residual KV.
+    pub fn unpin_dataset(&self, id: DatasetId) -> Result<()> {
+        if !self.topology.load().dataset_routes.contains_key(&id) {
+            return Ok(());
+        }
+        let _route_guard = self.lock_routes()?;
+        let current = self.topology.load();
+        let Some(&shard_id) = current.dataset_routes.get(&id) else {
+            return Ok(());
+        };
+        let owner = current.shard_by_id(shard_id).ok_or_else(|| {
+            Error::Conflict(format!("pinned micro-store shard {shard_id} is not mounted").into())
+        })?;
+        ensure_route_store_writable(&owner)?;
+        let kv_key = dataset_route_kv_key(id);
+        owner
+            .store
+            .commit_kv_ops(&[KvOp::Delete(&kv_key)], ROUTE_COMMIT_WAIT)?;
+
+        let mut updated = (**current).clone();
+        updated.dataset_routes.remove(&id);
+        self.topology.store(Arc::new(updated));
+        Ok(())
+    }
+
+    /// Remove a durable key route pin (e.g. after table/volume/queue drop) with zero residual KV.
+    pub fn unpin_key(&self, key: &[u8]) -> Result<()> {
+        if !self.topology.load().key_routes.contains_key(key) {
+            return Ok(());
+        }
+        let kv_key = key_route_kv_key(key)?;
+        let _route_guard = self.lock_routes()?;
+        let current = self.topology.load();
+        let Some(&shard_id) = current.key_routes.get(key) else {
+            return Ok(());
+        };
+        let owner = current.shard_by_id(shard_id).ok_or_else(|| {
+            Error::Conflict(format!("pinned micro-store shard {shard_id} is not mounted").into())
+        })?;
+        ensure_route_store_writable(&owner)?;
+        owner
+            .store
+            .commit_kv_ops(&[KvOp::Delete(&kv_key)], ROUTE_COMMIT_WAIT)?;
+
+        let mut updated = (**current).clone();
+        updated.key_routes.remove(key);
+        self.topology.store(Arc::new(updated));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
+
+    #[test]
+    fn route_entry_codec_satisfies_sealed_contract() {
+        assert_sealed_codec_contract(
+            &7u32,
+            Magic::PoolMicroStoreRoute,
+            |&shard_id| encode_route_entry(shard_id),
+            decode_route_entry,
+        );
+        assert_rejects_legacy_json(|bytes| decode_route_entry(bytes).map(|_| ()));
+    }
+}

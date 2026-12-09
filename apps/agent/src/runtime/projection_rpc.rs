@@ -10,6 +10,7 @@ use contracts::{
     unified_view::{ProjectionId, ProjectionSource},
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use pool::{MicroStoreRouter, MicroStoreShard, projection::ProjectionStore};
 use std::{collections::BTreeMap, sync::Arc};
 use transport::ProjectionRpcHandler;
@@ -19,11 +20,18 @@ use transport::ProjectionRpcHandler;
 pub struct AgentProjectionRpc {
     router: Arc<MicroStoreRouter>,
     catalog: Arc<Catalog>,
+    /// Serializes Create/Delete route pin transitions so a concurrent Delete cannot unpin
+    /// a newly recreated projection with the same ID.
+    mutation_lock: Mutex<()>,
 }
 
 impl AgentProjectionRpc {
     pub fn new(router: Arc<MicroStoreRouter>, catalog: Arc<Catalog>) -> Self {
-        Self { router, catalog }
+        Self {
+            router,
+            catalog,
+            mutation_lock: Mutex::new(()),
+        }
     }
 
     fn validate_source(&self, source: &ProjectionSource) -> Result<()> {
@@ -69,16 +77,31 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
             ProjectionRpcReq::Create(req) => {
                 req.validate()?;
                 self.validate_source(&req.spec.source)?;
-                let shard = self.shard_for_projection(&req.spec.projection_id)?;
+                let _guard = self.mutation_lock.lock();
+                let shard = self
+                    .router
+                    .pin_key_healthy(req.spec.projection_id.as_str().as_bytes())?;
                 Ok(ProjectionRpcResp::Create(
                     Self::store_for_shard(&shard).create_projection(&req)?,
                 ))
             }
             ProjectionRpcReq::Delete(req) => {
                 req.validate()?;
+                let _guard = self.mutation_lock.lock();
                 let shard = self.shard_for_projection(&req.projection_id)?;
-                Self::store_for_shard(&shard).delete_projection(&req)?;
-                Ok(ProjectionRpcResp::Unit)
+                match Self::store_for_shard(&shard).delete_projection(&req) {
+                    Ok(()) => {
+                        self.router
+                            .unpin_key(req.projection_id.as_str().as_bytes())?;
+                        Ok(ProjectionRpcResp::Unit)
+                    }
+                    Err(Error::NotFound) => {
+                        self.router
+                            .unpin_key(req.projection_id.as_str().as_bytes())?;
+                        Err(Error::NotFound)
+                    }
+                    Err(err) => Err(err),
+                }
             }
         }
     }

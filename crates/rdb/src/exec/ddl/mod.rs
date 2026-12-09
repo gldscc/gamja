@@ -367,7 +367,7 @@ impl RdbEngine {
             let src = self.catalog.require_database(cluster, src_name)?;
             let root_db_id = src.parent_db_id.unwrap_or(src.db_id);
             let branch_name = format!("rdb/{name}");
-            let store = self.store_for_database(root_db_id)?;
+            let store = self.pin_store_for_database(root_db_id)?;
             let base_seq = self.tx_manager.current_commit_seq();
             let _ = create_cow_branch(
                 &store,

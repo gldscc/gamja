@@ -18,6 +18,7 @@ use crate::{
 
 pub(super) use codec::{BRANCH_MAX_CHILDREN, LEAF_MAX_ENTRIES, leaf_encoded_bytes, leaf_tags_len};
 pub(crate) use inline_bytes::InlineBytes;
+pub(super) use key::verify_key_order;
 pub(super) use key::{Key, KeyData, KeyRef};
 pub(super) use value::{Value, ValueRef, read_packed};
 #[cfg(test)]
@@ -62,7 +63,17 @@ pub(super) enum Node {
     Branch { level: u8, children: Vec<Child> },
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Node {
+    #[cfg(test)]
+    pub(super) fn decode_count() -> usize {
+        DECODE_COUNT.with(std::cell::Cell::get)
+    }
+
     pub fn level(&self) -> u8 {
         match self {
             Self::Leaf(_) => 0,
@@ -126,6 +137,8 @@ impl Node {
         reader: &R,
         page: &crate::page::VerifiedPage,
     ) -> Result<Self> {
+        #[cfg(test)]
+        DECODE_COUNT.with(|count| count.set(count.get() + 1));
         let header = header(page)?;
         let body = &page.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
         let node = match header.kind {
@@ -146,35 +159,24 @@ impl Node {
         page: &crate::page::VerifiedPage,
     ) -> Result<()> {
         match self {
-            Self::Leaf(entries) => {
-                if !page.inline_leaf_verified() {
-                    for pair in entries.windows(2) {
-                        if pair[0].key.compare_key(reader, &pair[1].key)?
-                            != std::cmp::Ordering::Less
-                        {
-                            return Err(Error::corruption("leaf keys are not strictly ordered"));
-                        }
-                    }
-                }
-            }
-            Self::Branch { children, .. } => {
+            Self::Leaf(entries) if !page.inline_leaf_verified() => verify_key_order(
+                reader,
+                entries.iter().map(|entry| Ok(entry.key.borrowed())),
+                "leaf keys are not strictly ordered",
+            ),
+            Self::Branch { children, .. }
                 if !page
                     .branch_directory()
-                    .is_some_and(|dir| dir.inline_verified)
-                {
-                    for pair in children.windows(2) {
-                        if pair[0].min.compare_key(reader, &pair[1].min)?
-                            != std::cmp::Ordering::Less
-                        {
-                            return Err(Error::corruption(
-                                "branch minimum keys are not strictly ordered",
-                            ));
-                        }
-                    }
-                }
+                    .is_some_and(|dir| dir.inline_verified) =>
+            {
+                verify_key_order(
+                    reader,
+                    children.iter().map(|child| Ok(child.min.borrowed())),
+                    "branch minimum keys are not strictly ordered",
+                )
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub fn select<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<usize> {

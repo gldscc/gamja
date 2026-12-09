@@ -160,6 +160,64 @@ impl OverlaySnapshot {
     }
 }
 
+type SharedRow = (Arc<[u8]>, Arc<[u8]>);
+type LiveEntry<'a> = (&'a Arc<[u8]>, &'a Arc<[u8]>);
+
+/// Owns one batch of shared row handles so an export can also own its snapshot.
+/// The snapshot keeps the runs and their memory leases alive for these handles.
+pub(crate) struct OverlayExportCursor {
+    batch: Vec<SharedRow>,
+    position: usize,
+    exhausted: bool,
+}
+
+impl OverlayExportCursor {
+    const BATCH_ROWS: usize = 32;
+    pub(crate) const WORKING_BYTES: usize = Self::BATCH_ROWS * size_of::<SharedRow>();
+
+    pub(crate) fn new(overlay: &OverlaySnapshot, after: Option<&[u8]>) -> Self {
+        let exhausted = overlay.is_empty();
+        let mut cursor = Self {
+            batch: Vec::with_capacity(if exhausted { 0 } else { Self::BATCH_ROWS }),
+            position: 0,
+            exhausted,
+        };
+        if !exhausted {
+            cursor.refill(overlay, after);
+        }
+        cursor
+    }
+
+    pub(crate) fn peek(&mut self, overlay: &OverlaySnapshot) -> Option<(&[u8], &[u8])> {
+        if self.position == self.batch.len() && !self.exhausted {
+            // Re-seek between batches using the final row's shared key as the exclusive bound.
+            let after = self.batch.last().map(|(key, _)| Arc::clone(key));
+            self.refill(overlay, after.as_deref());
+        }
+        self.batch
+            .get(self.position)
+            .map(|(key, value)| (key.as_ref(), value.as_ref()))
+    }
+
+    pub(crate) fn advance(&mut self) {
+        debug_assert!(self.position < self.batch.len());
+        self.position += 1;
+    }
+
+    fn refill(&mut self, overlay: &OverlaySnapshot, after: Option<&[u8]>) {
+        self.batch.clear();
+        self.position = 0;
+        let mut rows = overlay.range_scan(after, false);
+        while self.batch.len() < Self::BATCH_ROWS {
+            let Some((key, value)) = rows.next_live_entry(false) else {
+                self.exhausted = true;
+                break;
+            };
+            self.batch.push((Arc::clone(key), Arc::clone(value)));
+        }
+    }
+}
+
 pub(crate) struct OverlayRangeIter<'a> {
     /// Cursors ordered newest (`tiers[0]`) to oldest (`tiers.last()`).
     tiers: Vec<TierCursor<'a>>,
@@ -180,8 +238,10 @@ impl<'a> OverlayRangeIter<'a> {
         Self { tiers, reverse }
     }
 
-    fn next_raw_forward(&mut self) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    fn next_raw_forward(&mut self) -> Option<OverlayEntry<'a>> {
         let min_key = self.tiers.iter().filter_map(TierCursor::peek_front).min()?;
+        #[cfg(test)]
+        FORWARD_VISITS.with(|visits| visits.set(visits.get() + 1));
         let mut chosen: Option<OverlayEntry<'a>> = None;
         for tier in &mut self.tiers {
             if tier.peek_front() == Some(min_key) {
@@ -191,10 +251,10 @@ impl<'a> OverlayRangeIter<'a> {
                 }
             }
         }
-        chosen.map(|(k, v)| (k.as_ref(), v.as_deref()))
+        chosen
     }
 
-    fn next_raw_backward(&mut self) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    fn next_raw_backward(&mut self) -> Option<OverlayEntry<'a>> {
         let max_key = self.tiers.iter().filter_map(TierCursor::peek_back).max()?;
         let mut chosen: Option<OverlayEntry<'a>> = None;
         for tier in &mut self.tiers {
@@ -205,39 +265,46 @@ impl<'a> OverlayRangeIter<'a> {
                 }
             }
         }
-        chosen.map(|(k, v)| (k.as_ref(), v.as_deref()))
+        chosen
     }
+
+    fn next_live_entry(&mut self, reverse: bool) -> Option<LiveEntry<'a>> {
+        loop {
+            let (key, value) = if reverse {
+                self.next_raw_backward()?
+            } else {
+                self.next_raw_forward()?
+            };
+            if let Some(value) = value {
+                return Some((key, value));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORWARD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::transaction) fn take_forward_visits() -> usize {
+    FORWARD_VISITS.with(|visits| visits.replace(0))
 }
 
 impl<'a> Iterator for OverlayRangeIter<'a> {
     type Item = (&'a [u8], &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let entry = if self.reverse {
-                self.next_raw_backward()?
-            } else {
-                self.next_raw_forward()?
-            };
-            if let (key, Some(value)) = entry {
-                return Some((key, value));
-            }
-        }
+        self.next_live_entry(self.reverse)
+            .map(|(key, value)| (key.as_ref(), value.as_ref()))
     }
 }
 
 impl<'a> DoubleEndedIterator for OverlayRangeIter<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            let entry = if self.reverse {
-                self.next_raw_forward()?
-            } else {
-                self.next_raw_backward()?
-            };
-            if let (key, Some(value)) = entry {
-                return Some((key, value));
-            }
-        }
+        self.next_live_entry(!self.reverse)
+            .map(|(key, value)| (key.as_ref(), value.as_ref()))
     }
 }
 
@@ -277,7 +344,9 @@ impl<'a> Iterator for OverlayRawIter<'a> {
     type Item = (&'a [u8], Option<&'a [u8]>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next_raw_forward()
+        self.0
+            .next_raw_forward()
+            .map(|(key, value)| (key.as_ref(), value.as_deref()))
     }
 }
 
@@ -300,7 +369,7 @@ impl<'a> Iterator for OverlayPrefixRawIter<'a, '_> {
             return None;
         };
         if key.starts_with(self.prefix) {
-            Some((key, value))
+            Some((key.as_ref(), value.as_deref()))
         } else {
             self.done = true;
             None

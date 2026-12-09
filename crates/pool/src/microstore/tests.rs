@@ -338,3 +338,202 @@ fn self_contained_microstores_have_zero_sidecars_and_share_fabric_and_fence_isol
     assert_eq!(reopened.shards().len(), 2);
     Ok(())
 }
+
+fn pure_rendezvous_winner(domain: &[u8], key: &[u8], shard_ids: &[u32]) -> u32 {
+    let mut best: Option<(u64, u32)> = None;
+    for &sid in shard_ids {
+        let mut h = blake3::Hasher::new();
+        h.update(domain);
+        h.update(&sid.to_be_bytes());
+        h.update(key);
+        let digest = h.finalize();
+        let score = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
+        let rank = (score, sid);
+        if best.is_none_or(|b| rank > b) {
+            best = Some(rank);
+        }
+    }
+    best.unwrap().1
+}
+
+#[test]
+fn add_disk_preserves_existing_datasets_and_keys_across_expansion_and_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = dir.path();
+    let initial_disks = || -> Vec<DiskSpec> {
+        (0..4u8)
+            .map(|i| {
+                spec(
+                    &format!("nvme-{i}"),
+                    p.join(format!("nvme-{i}.img")),
+                    MediaClass::Nvme,
+                    Some(1),
+                )
+            })
+            .collect()
+    };
+    let hot_disk = || {
+        spec(
+            "nvme-hot-4",
+            p.join("nvme-hot-4"),
+            MediaClass::Nvme,
+            Some(2),
+        )
+    };
+
+    // Deterministically pick datasets whose pure rendezvous winner flips from 0..4 to 4..6.
+    let mut flipping_datasets = Vec::new();
+    for raw in 1..2000u64 {
+        let key = raw.to_be_bytes();
+        let before = pure_rendezvous_winner(b"gamja/microstore/dataset/v1", &key, &[0, 1, 2, 3]);
+        let after =
+            pure_rendezvous_winner(b"gamja/microstore/dataset/v1", &key, &[0, 1, 2, 3, 4, 5]);
+        if after >= 4 && before < 4 {
+            flipping_datasets.push((DatasetId(raw), before, after));
+            if flipping_datasets.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(flipping_datasets.len(), 3);
+    let (pinned_ds, pinned_old, _) = flipping_datasets[0];
+    let (backfill_ds, backfill_old, _) = flipping_datasets[1];
+    let (new_ds, _, new_expected) = flipping_datasets[2];
+
+    // Pick a key whose pure rendezvous winner also flips from 0..4 to 4..6.
+    let (flip_key, flip_key_old) = (1..2000u64)
+        .find_map(|raw| {
+            let k = raw.to_be_bytes().to_vec();
+            let before = pure_rendezvous_winner(b"gamja/microstore/key/v1", &k, &[0, 1, 2, 3]);
+            let after = pure_rendezvous_winner(b"gamja/microstore/key/v1", &k, &[0, 1, 2, 3, 4, 5]);
+            (after >= 4 && before < 4).then_some((k, before))
+        })
+        .expect("must find flipping key");
+
+    let concurrent_ds = DatasetId(99_999);
+    let concurrent_sid;
+    {
+        let router = Arc::new(MicroStoreRouter::open(
+            MicroStoreConfig::default(),
+            initial_disks(),
+        )?);
+        let workers: Vec<_> = router
+            .shards()
+            .iter()
+            .map(|s| DispatchWorkers::start(s.runtime(), 1))
+            .collect();
+
+        // 1. Write `pinned_ds` via `pin_dataset_healthy` and `backfill_ds` directly via `shard_for_dataset`
+        //    (proving both explicit write-path pinning and `add_disk` backfill discovery work).
+        let s_pinned = router.pin_dataset_healthy(pinned_ds)?;
+        assert_eq!(s_pinned.shard_id, pinned_old);
+        put(&s_pinned, pinned_ds, "obj/pinned", b"pinned-payload-v1")?;
+
+        let s_backfill = router.shard_for_dataset(backfill_ds);
+        assert_eq!(s_backfill.shard_id, backfill_old);
+        put(&s_backfill, backfill_ds, "obj/backfill", b"backfill-v1")?;
+
+        let s_key = router.pin_key_healthy(&flip_key)?;
+        assert_eq!(s_key.shard_id, flip_key_old);
+
+        // 2. Live add_disk (4 -> 6 shards) while another thread concurrently reads & pins.
+        let reader_handle = thread::spawn({
+            let r = Arc::clone(&router);
+            move || -> Result<u32> {
+                let s = r.pin_dataset_healthy(concurrent_ds)?;
+                for _ in 0..32 {
+                    assert_eq!(r.shard_for_dataset_healthy(pinned_ds)?.shard_id, pinned_old);
+                }
+                Ok(s.shard_id)
+            }
+        });
+        let added = router.add_disk(hot_disk())?;
+        assert_eq!(added, vec![4, 5]);
+        concurrent_sid = reader_handle.join().expect("concurrent thread panicked")?;
+
+        // Duplicate add_disk must fail closed without mutating topology.
+        assert!(router.add_disk(hot_disk()).is_err());
+        assert_eq!(router.shards().len(), 6);
+
+        // 3. Pre-existing datasets and keys stay pinned on their original shards with zero NotFound.
+        let s_pinned_after = router.shard_for_dataset_healthy(pinned_ds)?;
+        assert_eq!(s_pinned_after.shard_id, pinned_old);
+        check_obj(
+            &s_pinned_after,
+            pinned_ds,
+            "obj/pinned",
+            b"pinned-payload-v1",
+        )?;
+
+        let s_backfill_after = router.shard_for_dataset_healthy(backfill_ds)?;
+        assert_eq!(s_backfill_after.shard_id, backfill_old);
+        check_obj(
+            &s_backfill_after,
+            backfill_ds,
+            "obj/backfill",
+            b"backfill-v1",
+        )?;
+
+        assert_eq!(
+            router.shard_for_key_healthy(&flip_key)?.shard_id,
+            flip_key_old
+        );
+        assert_eq!(
+            router.shard_for_dataset_healthy(concurrent_ds)?.shard_id,
+            concurrent_sid
+        );
+
+        // 4. Brand-new dataset routes to the newly added shard capacity (`>= 4`).
+        let s_new = router.pin_dataset_healthy(new_ds)?;
+        assert_eq!(s_new.shard_id, new_expected);
+        let new_worker = DispatchWorkers::start(s_new.runtime(), 1);
+        put(&s_new, new_ds, "obj/new", b"new-capacity-payload")?;
+        check_obj(&s_new, new_ds, "obj/new", b"new-capacity-payload")?;
+        new_worker.shutdown()?;
+
+        for w in workers {
+            w.shutdown()?;
+        }
+    }
+
+    // 5. Reopen with all 6 shards: durable route pins survive restart cleanly.
+    let mut all_disks = initial_disks();
+    all_disks.push(hot_disk());
+    let reopened = MicroStoreRouter::open(MicroStoreConfig::default(), all_disks)?;
+    assert_eq!(reopened.shards().len(), 6);
+    let r_pinned = reopened.shard_for_dataset_healthy(pinned_ds)?;
+    assert_eq!(r_pinned.shard_id, pinned_old);
+    check_obj(&r_pinned, pinned_ds, "obj/pinned", b"pinned-payload-v1")?;
+
+    let r_backfill = reopened.shard_for_dataset_healthy(backfill_ds)?;
+    assert_eq!(r_backfill.shard_id, backfill_old);
+    check_obj(&r_backfill, backfill_ds, "obj/backfill", b"backfill-v1")?;
+
+    assert_eq!(
+        reopened.shard_for_key_healthy(&flip_key)?.shard_id,
+        flip_key_old
+    );
+    let r_new = reopened.shard_for_dataset_healthy(new_ds)?;
+    assert_eq!(r_new.shard_id, new_expected);
+    check_obj(&r_new, new_ds, "obj/new", b"new-capacity-payload")?;
+
+    // 6. Unpinning removes durable pins with exact zero residual KV keys.
+    reopened.unpin_dataset(pinned_ds)?;
+    reopened.unpin_dataset(backfill_ds)?;
+    reopened.unpin_dataset(concurrent_ds)?;
+    reopened.unpin_dataset(new_ds)?;
+    reopened.unpin_key(&flip_key)?;
+    for shard in reopened.shards().iter() {
+        let snap = shard.snapshot()?;
+        let residual: Vec<_> =
+            crate::scan::scan_prefix_paged(&snap, b"\x80pool/microstore/route/v1/")
+                .collect::<Result<Vec<_>>>()?;
+        assert!(
+            residual.is_empty(),
+            "expected zero residual route pins on shard {} after unpin, found {}",
+            shard.shard_id,
+            residual.len()
+        );
+    }
+    Ok(())
+}

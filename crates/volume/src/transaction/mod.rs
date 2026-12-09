@@ -37,7 +37,7 @@ pub use pins::{
 };
 pub use profile::{DeviceQueueLimits, StoreRuntimeProfile};
 pub use queue::{CommitClassStats, CommitQueueStats};
-pub use read::{Scan, Snapshot, Value};
+pub use read::{PhysicalRangeBatch, Scan, Snapshot, Value};
 pub use reclaim::MAX_RECLAIM_BATCH_SEGMENTS;
 pub use store::{Activity, MemoryTelemetry, Store};
 pub use write::{CommitGuard, CommitGuards, Transaction};

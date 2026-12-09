@@ -4,7 +4,7 @@ pub(super) mod probe;
 use super::Store;
 use crate::{Error, Result, budget};
 use model::io::Class;
-use std::{collections::LinkedList, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 const CLASSES: usize = Class::ALL.len();
 
@@ -35,55 +35,53 @@ pub struct CommitQueueStats {
     pub classes: [CommitClassStats; CLASSES],
 }
 
-#[derive(Default)]
-struct Lane {
-    // Nodes are covered by the existing per-waiter lease and freed on dequeue.
-    tickets: LinkedList<u64>,
+struct Lane<W> {
+    // Monotonic IDs keep FIFO order and allow removal by key in O(log n).
+    // Tree nodes are covered by the existing per-waiter leases. Deletion
+    // rebalances the tree so storage tracks live tickets.
+    tickets: BTreeMap<u64, W>,
     stats: CommitClassStats,
 }
 
-pub(super) struct CommitQueue {
-    lanes: [Lane; CLASSES],
+pub(super) struct CommitQueue<W = ()> {
+    lanes: [Lane<W>; CLASSES],
     next_ticket: u64,
     next_lane: usize,
     peak_waiting: usize,
     _memory: Option<budget::MemoryLease>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Ticket {
     lane: usize,
     id: u64,
 }
 
-impl CommitQueue {
+impl<W> CommitQueue<W> {
     pub(super) fn new(memory: budget::MemoryLease) -> Self {
+        Self::with_memory(Some(memory))
+    }
+
+    fn with_memory(memory: Option<budget::MemoryLease>) -> Self {
         Self {
-            lanes: Default::default(),
+            lanes: std::array::from_fn(|_| Lane {
+                tickets: BTreeMap::new(),
+                stats: CommitClassStats::default(),
+            }),
             next_ticket: 0,
             next_lane: 0,
             peak_waiting: 0,
-            _memory: Some(memory),
+            _memory: memory,
         }
     }
 
-    /// Construct an unconditional per-`Store` fair commit queue owned inside `Admission`.
-    pub(super) fn new_unleased() -> Self {
-        Self {
-            lanes: Default::default(),
-            next_ticket: 0,
-            next_lane: 0,
-            peak_waiting: 0,
-            _memory: None,
-        }
-    }
-
-    pub fn push(
+    pub fn push_waiter(
         &mut self,
         class: Class,
         waiting: usize,
         limit: usize,
         exhausted: &'static str,
+        waiter: W,
     ) -> Result<Ticket> {
         let selected = class as usize;
         // A full-sized queue leaves one descriptor available to each absent class.
@@ -105,7 +103,7 @@ impl CommitQueue {
             .checked_add(1)
             .ok_or_else(|| Store::raw_writer_contention(Store::WRITER_ADMISSION_EXHAUSTED))?;
         let queue = &mut self.lanes[selected];
-        queue.tickets.push_back(self.next_ticket);
+        queue.tickets.insert(self.next_ticket, waiter);
         queue.stats.queued = queue.stats.queued.saturating_add(1);
         queue.stats.peak_waiting = queue.stats.peak_waiting.max(queue.tickets.len());
         self.peak_waiting = self.peak_waiting.max(waiting + 1);
@@ -116,13 +114,21 @@ impl CommitQueue {
     }
 
     pub fn is_next(&self, ticket: Ticket) -> bool {
+        self.next().is_some_and(|(next, _)| next == ticket)
+    }
+
+    pub(super) fn next(&self) -> Option<(Ticket, &W)> {
         for offset in 0..CLASSES {
-            let index = (self.next_lane + offset) % CLASSES;
-            if let Some(id) = self.lanes[index].tickets.front() {
-                return index == ticket.lane && *id == ticket.id;
+            let lane = (self.next_lane + offset) % CLASSES;
+            if let Some((&id, waiter)) = self.lanes[lane].tickets.first_key_value() {
+                return Some((Ticket { lane, id }, waiter));
             }
         }
-        false
+        None
+    }
+
+    pub(super) fn waiters(&self) -> impl Iterator<Item = &W> {
+        self.lanes.iter().flat_map(|lane| lane.tickets.values())
     }
 
     pub fn start(&mut self, class: Class) {
@@ -144,17 +150,20 @@ impl CommitQueue {
         let queue = &mut self.lanes[ticket.lane];
         if accepted {
             assert_eq!(
-                queue.tickets.pop_front(),
+                queue.tickets.pop_first().map(|(id, _)| id),
                 Some(ticket.id),
                 "wrong writer ticket"
             );
         } else {
-            assert_eq!(
-                queue.tickets.extract_if(|id| *id == ticket.id).next(),
-                Some(ticket.id),
+            assert!(
+                queue.tickets.remove(&ticket.id).is_some(),
                 "missing canceled writer ticket"
             );
             queue.stats.denied = queue.stats.denied.saturating_add(1);
+        }
+        if queue.tickets.is_empty() {
+            // Drop any empty root allocation before the last waiter's lease ends.
+            queue.tickets.clear();
         }
         let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
         queue.stats.wait_ns = queue.stats.wait_ns.saturating_add(ns);
@@ -180,6 +189,23 @@ impl CommitQueue {
     }
 }
 
+impl CommitQueue {
+    /// Construct an unconditional per-`Store` fair commit queue owned inside `Admission`.
+    pub(super) fn new_unleased() -> Self {
+        Self::with_memory(None)
+    }
+
+    pub fn push(
+        &mut self,
+        class: Class,
+        waiting: usize,
+        limit: usize,
+        exhausted: &'static str,
+    ) -> Result<Ticket> {
+        self.push_waiter(class, waiting, limit, exhausted, ())
+    }
+}
+
 impl Store {
     /// Snapshot this `Store`'s fair writer commit queue, active for the lifetime of the `Store`.
     pub fn commit_queue_stats(&self) -> CommitQueueStats {
@@ -187,5 +213,57 @@ impl Store {
             return CommitQueueStats::default();
         };
         admission.queue.snapshot(admission.waiters)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_cancellation_preserves_fifo_and_class_rotation() -> Result<()> {
+        let mut queue = CommitQueue::new_unleased();
+        let mut push = |class, waiting| queue.push(class, waiting, 1024, "queue full");
+        let live = (0..256)
+            .map(|waiting| push(Class::S3, waiting))
+            .collect::<Result<Vec<_>>>()?;
+        let canceled = (256..512)
+            .map(|waiting| push(Class::S3, waiting))
+            .collect::<Result<Vec<_>>>()?;
+        let block = push(Class::Block, 512)?;
+
+        // Prefer S3 after Block, even when a burst of S3 tail tickets is canceled.
+        queue.start(Class::Block);
+        assert!(queue.is_next(live[0]));
+        for ticket in canceled.into_iter().rev() {
+            queue.finish(ticket, Duration::from_nanos(3), false);
+            assert!(queue.is_next(live[0]));
+        }
+        assert!(!queue.is_next(block));
+        queue.finish(live[0], Duration::from_nanos(3), false);
+        assert!(queue.is_next(live[1]));
+        queue.finish(live[1], Duration::from_nanos(2), true);
+        assert!(queue.is_next(block));
+        queue.finish(block, Duration::from_nanos(2), true);
+        for ticket in live.into_iter().skip(2) {
+            assert!(queue.is_next(ticket));
+            queue.finish(ticket, Duration::from_nanos(2), true);
+        }
+        assert!(!queue.is_next(block));
+        let stats = queue.snapshot(0);
+        assert_eq!((stats.waiting, stats.peak_waiting), (0, 513));
+        assert_eq!(
+            stats.classes[Class::S3 as usize],
+            CommitClassStats {
+                queued: 512,
+                started: 255,
+                denied: 257,
+                wait_ns: 257 * 3 + 255 * 2,
+                max_wait_ns: 3,
+                waiting: 0,
+                peak_waiting: 512,
+            }
+        );
+        Ok(())
     }
 }

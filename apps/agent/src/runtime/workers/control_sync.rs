@@ -316,10 +316,19 @@ pub(super) fn sync_placement_policy(
         return false;
     };
     match replication::placement_policy_from_record(&record) {
-        Ok(policy) => {
-            admin.set_placement_policy(policy);
-            true
-        }
+        Ok(policy) => admin
+            .set_placement_policy(policy)
+            .inspect_err(|err| {
+                model::log::warn(
+                    "gamja-agent",
+                    "failed to apply controller placement policy",
+                    &[
+                        model::log::Field::str("policy_id", &record.policy_id),
+                        model::log::Field::display("error", err),
+                    ],
+                );
+            })
+            .is_ok(),
         Err(err) => {
             model::log::warn(
                 "gamja-agent",
