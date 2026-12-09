@@ -46,7 +46,8 @@ spec:
           protocol: TCP
     {{- end }}
 ---
-# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-function / gw-rdb / id-vault.
+# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav / edge-data.
+# gw-table / gw-sqs / gw-function / gw-rdb Data API / id-vault are cluster-mTLS only (#646) and reachable from edge-data.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -61,7 +62,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [console, gw-s3, gw-registry, gw-webdav, gw-table, gw-sqs, {{ if .Values.function.enabled }}gw-function, {{ end }}gw-rdb, id-vault]
+        values: [console, gw-s3, gw-registry, gw-webdav, edge-data]
   policyTypes: [Ingress]
   ingress:
     {{- if $hasHttp }}
@@ -92,20 +93,8 @@ spec:
         {{- if .Values.webdav.enabled }}
         - {port: {{ int .Values.webdav.port }}, protocol: TCP}
         {{- end }}
-        {{- if .Values.table.enabled }}
-        - {port: {{ int .Values.table.port }}, protocol: TCP}
-        {{- end }}
-        {{- if .Values.sqs.enabled }}
-        - {port: {{ int .Values.sqs.port }}, protocol: TCP}
-        {{- end }}
-        {{- if .Values.function.enabled }}
-        - {port: {{ int .Values.function.port }}, protocol: TCP}
-        {{- end }}
-        {{- if .Values.rdb.enabled }}
-        - {port: {{ int .Values.rdb.dataApiPort }}, protocol: TCP}
-        {{- end }}
-        {{- if .Values.idVault.enabled }}
-        - {port: {{ int .Values.idVault.port }}, protocol: TCP}
+        {{- if include "gamja.edgeDataEnabled" . }}
+        - {port: {{ int .Values.edgeData.port }}, protocol: TCP}
         {{- end }}
     {{- end }}
     {{- if $hasMetrics }}
@@ -470,5 +459,69 @@ spec:
     {{- else }}
     []
     {{- end }}
+{{- end }}
+{{- if include "gamja.edgeDataEnabled" . }}
+{{- $edgeRoutes := include "gamja.edgeDataRoutes" . | fromJsonArray }}
+---
+# gamja-edge-data egress: controller enrollment (:7443), DNS, and ONLY the published API gateway ports.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-edge-data-egress
+  labels:
+    {{- include "gamja.componentLabels" (list . "edge-data") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "edge-data") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gamja-controller
+              app.kubernetes.io/component: controller
+        {{- with .Values.networkPolicy.internalPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {port: 7443, protocol: TCP}
+    {{- range $edgeRoutes }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list $ .component) | nindent 14 }}
+      ports:
+        - {port: {{ int .port }}, protocol: TCP}
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- range $edgeRoutes }}
+---
+# Ingress half of the edge-data route: public-http no longer selects this cluster-mTLS gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-{{ .component }}-from-edge-data
+  labels:
+    {{- include "gamja.componentLabels" (list $ .component) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list $ .component) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list $ "edge-data") | nindent 14 }}
+      ports:
+        - {port: {{ int .port }}, protocol: TCP}
+{{- end }}
 {{- end }}
 {{- end }}

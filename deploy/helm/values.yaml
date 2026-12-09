@@ -48,6 +48,10 @@ images:
     repository: ghcr.io/gldscc/gamja-id
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  edge:
+    repository: ghcr.io/gldscc/gamja-edge
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
   cli:
     repository: ghcr.io/gldscc/gamja-cli
     tag: "0.2.0"
@@ -672,6 +676,30 @@ ingress:
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""
+
+# Data-plane edge (#646): rendered automatically whenever the Ingress publishes gw-table, gw-sqs,
+# gw-function, the gw-rdb Data API, or gamja-id (dedicated hosts). The Ingress controller
+# terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a
+# `PeerRole::Edge` identity via ServiceAccount `<fullname>-edge` and dials the gateways over HTTP/2
+# cluster mTLS. Requires `connection.mode=cluster`.
+edgeData:
+  replicaCount: 2
+  port: 8443
+  metricsPort: 9090
+  drainTimeoutSeconds: 30
+  # Ingress controller (e.g. Cilium Envoy) source CIDRs trusted to supply X-Forwarded-*.
+  trustedOuterCIDRs: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: "2"
+      memory: 256Mi
+      ephemeral-storage: 256Mi
+  affinity: {}
+  topologySpreadConstraints: []
 
 # One-off explicit storage initialization Job (keep enabled=false in normal releases; no Helm hooks).
 formatJob:

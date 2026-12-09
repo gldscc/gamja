@@ -42,6 +42,8 @@ spec:
         {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.idVaultHost | quote }}
         {{- end }}
+  # gw-table / gw-sqs / gw-function / gw-rdb Data API / gamja-id serve cluster mTLS only (#646):
+  # their hosts route to `<fullname>-edge-data` (plaintext h2c), which dials them as PeerRole::Edge.
   rules:
     {{- if .Values.console.enabled }}
     - host: {{ .Values.ingress.consoleHost | quote }}
@@ -103,8 +105,8 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-gw-table
-                port: {name: table}
+                name: {{ $fullname }}-edge-data
+                port: {name: http}
     {{- end }}
     {{- if and .Values.sqs.enabled .Values.ingress.sqsHost (ne .Values.ingress.sqsHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.sqsHost | quote }}
@@ -114,8 +116,8 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-gw-sqs
-                port: {name: sqs}
+                name: {{ $fullname }}-edge-data
+                port: {name: http}
     {{- end }}
     {{- if and .Values.function.enabled .Values.ingress.functionHost (ne .Values.ingress.functionHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.functionHost | quote }}
@@ -125,8 +127,8 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-gw-function
-                port: {name: function}
+                name: {{ $fullname }}-edge-data
+                port: {name: http}
     {{- end }}
     {{- if and .Values.rdb.enabled .Values.ingress.rdbDataHost (ne .Values.ingress.rdbDataHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.rdbDataHost | quote }}
@@ -136,8 +138,8 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-gw-rdb
-                port: {name: data-api}
+                name: {{ $fullname }}-edge-data
+                port: {name: http}
     {{- end }}
     {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.idVaultHost | quote }}
@@ -152,37 +154,37 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-id-vault
+                name: {{ $fullname }}-edge-data
                 port: {name: http}
           - path: /oauth2/
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-id-vault
+                name: {{ $fullname }}-edge-data
                 port: {name: http}
           - path: /sts
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-id-vault
+                name: {{ $fullname }}-edge-data
                 port: {name: http}
           - path: /v1/auth/
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-id-vault
+                name: {{ $fullname }}-edge-data
                 port: {name: http}
           - path: /verify-email
             pathType: Exact
             backend:
               service:
-                name: {{ $fullname }}-id-vault
+                name: {{ $fullname }}-edge-data
                 port: {name: http}
           - path: /v1/idp/email/
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-id-vault
+                name: {{ $fullname }}-edge-data
                 port: {name: http}
     {{- end }}
 {{- end }}

@@ -319,10 +319,10 @@ data:
     s3_endpoint = {{ printf "http://%s-gw-s3:%d" $fullname (int .Values.s3.port) | quote }}
     {{- end }}
     {{- if .Values.sqs.enabled }}
-    sqs_endpoint = {{ printf "http://%s-gw-sqs:%d" $fullname (int .Values.sqs.port) | quote }}
+    sqs_endpoint = {{ printf "https://%s-gw-sqs:%d" $fullname (int .Values.sqs.port) | quote }}
     {{- end }}
     {{- if .Values.table.enabled }}
-    table_endpoint = {{ printf "http://%s-gw-table:%d" $fullname (int .Values.table.port) | quote }}
+    table_endpoint = {{ printf "https://%s-gw-table:%d" $fullname (int .Values.table.port) | quote }}
     {{- end }}
     {{- end }}
 

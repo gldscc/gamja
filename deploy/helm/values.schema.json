@@ -24,6 +24,7 @@
         "gwFunction": { "$ref": "#/definitions/image" },
         "gwRdb": { "$ref": "#/definitions/image" },
         "idVault": { "$ref": "#/definitions/image" },
+        "edge": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
       }
     },
@@ -591,6 +592,24 @@
         "rdbDataHost": { "type": "string" },
         "idVaultHost": { "type": "string", "maxLength": 253 },
         "tlsSecretName": { "type": "string" }
+      }
+    },
+    "edgeData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "trustedOuterCIDRs": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" }
       }
     },
     "formatJob": {
