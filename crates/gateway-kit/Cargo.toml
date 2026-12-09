@@ -20,7 +20,7 @@ contracts = { path = "../contracts", features = ["control", "table"] }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"], optional = true }
-hyper-util = { workspace = true, features = ["tokio", "http1", "http2", "server", "server-auto"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 model = { path = "../model" }
 pki = { path = "../pki", optional = true }
 streaming = { path = "../streaming", optional = true }

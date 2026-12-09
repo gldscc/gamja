@@ -1,14 +1,19 @@
 //! Unified HTTP/2 + HTTP/1.1 connection server, hot-reloadable mTLS listener loop,
 //! fail-closed `PeerRole` allowlist enforcement, and graceful drain.
 
-use super::h2::{Http2Tuning, build_auto_http_builder, normalize_h2_authority_host};
+#[cfg(feature = "http-mtls")]
+use super::h2::verify_h2_preface_bounded;
+use super::h2::{
+    DetectedProtocol, Http2Tuning, PrefixedIo, build_http1_builder, build_http2_builder,
+    detect_protocol_bounded, normalize_h2_authority_host,
+};
 use bytes::Bytes;
 use contracts::controller::PeerRole;
 use http::{Request, Response, StatusCode};
 use http_body_util::{Either, Full};
 use hyper::{
     body::{Body, Incoming},
-    service::service_fn,
+    service::{Service, service_fn},
 };
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
@@ -18,6 +23,19 @@ use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionProtocol {
+    /// Plaintext listener supporting HTTP/1.1 and prior-knowledge HTTP/2 (`h2c`),
+    /// bounded by a pre-detection deadline.
+    Auto,
+    /// Strictly HTTP/1.1 (used by `serve_http1`, `serve_http1_mtls`, TLS ALPN `http/1.1`,
+    /// and TLS connections without ALPN).
+    Http1Only,
+    /// Strictly HTTP/2 (used by TLS ALPN `h2`), bounded by a preface startup deadline.
+    #[cfg(feature = "http-mtls")]
+    Http2Only,
+}
 
 /// Tuning parameters for legacy [`serve_http1`] and [`serve_http1_mtls`] entrypoints.
 #[derive(Clone, Copy, Debug)]
@@ -100,8 +118,60 @@ fn reject_response<B>(status: StatusCode, msg: &'static [u8]) -> Response<Either
     resp
 }
 
-async fn serve_http_connection<I, F, Fut, B>(
+async fn serve_http1_connection<I, S, B>(
     stream: I,
+    header_timeout: Duration,
+    drain_timeout: Duration,
+    mut conn_stop: watch::Receiver<bool>,
+    svc: S,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: Service<Request<Incoming>, Response = Response<B>, Error = std::convert::Infallible>,
+    S::Future:
+        Future<Output = std::result::Result<Response<B>, std::convert::Infallible>> + 'static,
+    B: Body<Data = Bytes> + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let conn = build_http1_builder(header_timeout).serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
+        }
+    }
+}
+
+async fn serve_http2_connection<I, S, B>(
+    stream: I,
+    tuning: &Http2Tuning,
+    drain_timeout: Duration,
+    mut conn_stop: watch::Receiver<bool>,
+    svc: S,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: Service<Request<Incoming>, Response = Response<B>, Error = std::convert::Infallible>,
+    S::Future: Future<Output = std::result::Result<Response<B>, std::convert::Infallible>>
+        + Send
+        + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let conn = build_http2_builder(tuning).serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
+        }
+    }
+}
+
+async fn serve_http_connection<I, F, Fut, B>(
+    mut stream: I,
+    protocol: ConnectionProtocol,
     config: &HttpServerConfig,
     mut conn_stop: watch::Receiver<bool>,
     make_resp: F,
@@ -112,22 +182,55 @@ async fn serve_http_connection<I, F, Fut, B>(
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let io = TokioIo::new(stream);
-    let mut builder = build_auto_http_builder(&config.http2);
-    builder.http1().header_read_timeout(config.header_timeout);
-
     let handler = Arc::new(make_resp);
     let svc = service_fn(move |req: Request<Incoming>| {
         let h = Arc::clone(&handler);
         async move { Ok::<_, std::convert::Infallible>(h(req).await) }
     });
-    let conn = builder.serve_connection(io, svc);
-    tokio::pin!(conn);
-    tokio::select! {
-        _ = conn.as_mut() => {}
-        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
-            conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(config.drain_timeout, conn.as_mut()).await;
+
+    match protocol {
+        ConnectionProtocol::Http1Only => {
+            serve_http1_connection(
+                stream,
+                config.header_timeout,
+                config.drain_timeout,
+                conn_stop,
+                svc,
+            )
+            .await;
+        }
+        #[cfg(feature = "http-mtls")]
+        ConnectionProtocol::Http2Only => {
+            let Some(preface) =
+                verify_h2_preface_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
+            else {
+                return;
+            };
+            let io = PrefixedIo::new(preface, preface.len(), stream);
+            serve_http2_connection(io, &config.http2, config.drain_timeout, conn_stop, svc).await;
+        }
+        ConnectionProtocol::Auto => {
+            let started = tokio::time::Instant::now();
+            let Some((detected, buf, len)) =
+                detect_protocol_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
+            else {
+                return;
+            };
+            let io = PrefixedIo::new(buf, len, stream);
+            match detected {
+                DetectedProtocol::Http1 => {
+                    let remaining = config.header_timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return;
+                    }
+                    serve_http1_connection(io, remaining, config.drain_timeout, conn_stop, svc)
+                        .await;
+                }
+                DetectedProtocol::Http2 => {
+                    serve_http2_connection(io, &config.http2, config.drain_timeout, conn_stop, svc)
+                        .await;
+                }
+            }
         }
     }
 }
@@ -189,12 +292,10 @@ where
     Ok(())
 }
 
-/// Serve hardened HTTP/2 + HTTP/1.1 plaintext connections (strictly loopback-only when
-/// `config.require_tls_on_non_loopback` is `true`) with RFC 9113 `:authority` -> `Host`
-/// normalization, peer [`SocketAddr`] injection, and graceful shutdown drain.
-pub async fn serve_http<H, Fut, B>(
+async fn serve_http_inner<H, Fut, B>(
     listener: TcpListener,
     config: HttpServerConfig,
+    protocol: ConnectionProtocol,
     stopping: watch::Receiver<bool>,
     handler: H,
 ) -> Result<()>
@@ -227,7 +328,7 @@ where
             let cfg = Arc::clone(&config);
             async move {
                 let peer_addr = Some(peer);
-                serve_http_connection(stream, &cfg, conn_stop, move |mut req| {
+                serve_http_connection(stream, protocol, &cfg, conn_stop, move |mut req| {
                     let h = Arc::clone(&h);
                     async move {
                         if let Err(status) = normalize_h2_authority_host(&mut req) {
@@ -244,7 +345,32 @@ where
     .await
 }
 
-/// Serve hardened HTTP/1.1 + HTTP/2 plaintext connections using [`Http1ServerConfig`].
+/// Serve hardened HTTP/2 + HTTP/1.1 plaintext connections (strictly loopback-only when
+/// `config.require_tls_on_non_loopback` is `true`) with RFC 9113 `:authority` -> `Host`
+/// normalization, peer [`SocketAddr`] injection, and graceful shutdown drain.
+pub async fn serve_http<H, Fut, B>(
+    listener: TcpListener,
+    config: HttpServerConfig,
+    stopping: watch::Receiver<bool>,
+    handler: H,
+) -> Result<()>
+where
+    H: Fn(Request<Incoming>, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    serve_http_inner(
+        listener,
+        config,
+        ConnectionProtocol::Auto,
+        stopping,
+        handler,
+    )
+    .await
+}
+
+/// Serve hardened HTTP/1.1-only plaintext connections using [`Http1ServerConfig`].
 pub async fn serve_http1<H, Fut>(
     listener: TcpListener,
     config: Http1ServerConfig,
@@ -255,25 +381,33 @@ where
     H: Fn(Request<Incoming>, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
 {
-    serve_http(
+    serve_http_inner(
         listener,
         HttpServerConfig::from_http1(config),
+        ConnectionProtocol::Http1Only,
         stopping,
         handler,
     )
     .await
 }
 
-/// Serve hardened HTTP/2 (`h2`) + HTTP/1.1 (`http/1.1`) over hot-reloadable cluster mTLS
-/// (`Arc<ArcSwap<TlsAcceptor>>`), extracting verified SPIFFE [`pki::PeerPrincipal`] into
-/// request extensions, enforcing `config.allowed_roles` fail-closed (`403 Forbidden`),
-/// normalizing HTTP/2 `:authority` -> `Host` (`400 Bad Request` on mismatch/duplicate),
-/// and draining gracefully on shutdown.
+/// Pin the HTTP parser strictly to the negotiated TLS ALPN protocol, with an explicit
+/// RFC 9113 §3.3 HTTP/1.1 fallback when the client offers no ALPN.
 #[cfg(feature = "http-mtls")]
-pub async fn serve_http_mtls<H, Fut, B>(
+fn select_tls_protocol(alpn: Option<&[u8]>, allow_http2: bool) -> Option<ConnectionProtocol> {
+    match alpn {
+        Some(b"h2") if allow_http2 => Some(ConnectionProtocol::Http2Only),
+        Some(b"http/1.1") | None => Some(ConnectionProtocol::Http1Only),
+        Some(_) => None,
+    }
+}
+
+#[cfg(feature = "http-mtls")]
+async fn serve_http_mtls_inner<H, Fut, B>(
     listener: TcpListener,
     tls: Arc<arc_swap::ArcSwap<tokio_rustls::TlsAcceptor>>,
     config: HttpServerConfig,
+    allow_http2: bool,
     stopping: watch::Receiver<bool>,
     handler: H,
 ) -> Result<()>
@@ -308,6 +442,11 @@ where
                         }
                     }
                 };
+                let Some(protocol) =
+                    select_tls_protocol(tls_stream.get_ref().1.alpn_protocol(), allow_http2)
+                else {
+                    return;
+                };
                 let Some(cert) = tls_stream
                     .get_ref()
                     .1
@@ -324,7 +463,7 @@ where
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(&principal.role));
 
-                serve_http_connection(tls_stream, &cfg, conn_stop, move |mut req| {
+                serve_http_connection(tls_stream, protocol, &cfg, conn_stop, move |mut req| {
                     let h = Arc::clone(&h);
                     let principal = principal.clone();
                     async move {
@@ -349,7 +488,29 @@ where
     .await
 }
 
-/// Serve hardened HTTP/2 + HTTP/1.1 over mTLS using [`Http1ServerConfig`].
+/// Serve hardened HTTP/2 (`h2`) + HTTP/1.1 (`http/1.1`) over hot-reloadable cluster mTLS
+/// (`Arc<ArcSwap<TlsAcceptor>>`), pinning the HTTP parser to the negotiated TLS ALPN,
+/// extracting verified SPIFFE [`pki::PeerPrincipal`] into request extensions, enforcing
+/// `config.allowed_roles` fail-closed (`403 Forbidden`), normalizing HTTP/2 `:authority` ->
+/// `Host` (`400 Bad Request` on mismatch/duplicate), and draining gracefully on shutdown.
+#[cfg(feature = "http-mtls")]
+pub async fn serve_http_mtls<H, Fut, B>(
+    listener: TcpListener,
+    tls: Arc<arc_swap::ArcSwap<tokio_rustls::TlsAcceptor>>,
+    config: HttpServerConfig,
+    stopping: watch::Receiver<bool>,
+    handler: H,
+) -> Result<()>
+where
+    H: Fn(Request<Incoming>, pki::PeerPrincipal, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    serve_http_mtls_inner(listener, tls, config, true, stopping, handler).await
+}
+
+/// Serve hardened HTTP/1.1-only connections over mTLS using [`Http1ServerConfig`].
 #[cfg(feature = "http-mtls")]
 pub async fn serve_http1_mtls<H, Fut, B>(
     listener: TcpListener,
@@ -364,10 +525,11 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    serve_http_mtls(
+    serve_http_mtls_inner(
         listener,
         tls,
         HttpServerConfig::from_http1(config),
+        false,
         stopping,
         handler,
     )

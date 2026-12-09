@@ -29,9 +29,10 @@ fn http2_tuning_presets_enforce_bounded_non_adaptive_windows() {
     assert_eq!(api.keep_alive_interval, Some(Duration::from_secs(20)));
     assert_eq!(api.keep_alive_timeout, Duration::from_secs(10));
 
-    // Verify reusable builder factory constructs cleanly for both presets.
-    let _ = build_auto_http_builder(&streaming);
-    let _ = build_auto_http_builder(&api);
+    // Verify reusable builder factories construct cleanly for both presets.
+    let _ = build_http1_builder(Duration::from_secs(5));
+    let _ = build_http2_builder(&streaming);
+    let _ = build_http2_builder(&api);
 }
 
 #[test]
