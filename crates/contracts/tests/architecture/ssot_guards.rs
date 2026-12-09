@@ -7493,7 +7493,30 @@ const TOPOLOGY_DELTA_OWNERS: &[&str] = &[
 ];
 const CONTROL_CLIENT_REL: &str = "crates/transport/src/control/client/mod.rs";
 const CONTROLLER_API_REL: &str = "apps/controller/src/api/mod.rs";
-const CONTROLLER_DISCOVERY_REL: &str = "apps/controller/src/api/discovery.rs";
+/// Binary control-plane hot paths: `(route, decode token required on the router arm,
+/// handler file, handler fn)`. Every handler must reply via `ok_binary(` / `ok_binary_bytes(`
+/// and, like its router arm, must never touch a JSON codec.
+const HOT_PATH_HANDLERS: &[(&str, &str, &str, &str)] = &[
+    (
+        "/v1/ctrl/heartbeat",
+        "dispatch_binary_with_roles(",
+        "apps/controller/src/api/heartbeat.rs",
+        "handle_agent_heartbeat_batch",
+    ),
+    (
+        "/v1/ctrl/watch-delta",
+        "parse_binary_body(",
+        "apps/controller/src/api/discovery.rs",
+        "handle_watch_delta",
+    ),
+    (
+        "/v1/ctrl/liveness-delta",
+        "dispatch_binary_with_roles(",
+        "apps/controller/src/tree.rs",
+        "handle_liveness_delta",
+    ),
+];
+const BINARY_REPLY_TOKENS: &[&str] = &["ok_binary(", "ok_binary_bytes("];
 /// Binary-only internal control-plane hot-path routes.
 const BINARY_HOT_PATH_ROUTES: &[&str] = &[
     "/v1/ctrl/heartbeat",
@@ -7633,47 +7656,52 @@ fn route_arm_body(cleaned: &[(usize, String)], route: &str) -> Option<String> {
     Some(body)
 }
 
-fn scan_hot_path_json(api: &str, discovery: &str, client: &str) -> Vec<String> {
+fn json_codec_hits(label: &str, body: &str) -> Vec<String> {
+    JSON_CODEC_TOKENS
+        .iter()
+        .filter(|t| body.contains(**t))
+        .map(|t| format!("{label} uses JSON codec `{t}`"))
+        .collect()
+}
+
+/// Scan router arms, hot-path handlers (`handler_src(rel)` yields each handler file) and the
+/// control client for JSON codecs on the binary control-plane hot paths.
+fn scan_hot_path_json(
+    api: &str,
+    handler_src: &dyn Fn(&str) -> String,
+    client: &str,
+) -> Vec<String> {
     let mut hits = Vec::new();
     let api_lines = cleaned_prod_lines(api);
-    for route in ["/v1/ctrl/heartbeat", "/v1/ctrl/liveness-delta"] {
+    for (route, decode, rel, fn_name) in HOT_PATH_HANDLERS {
         match route_arm_body(&api_lines, route) {
-            Some(body) if !body.contains("dispatch_binary_with_roles(") => hits.push(format!(
-                "{CONTROLLER_API_REL}: `{route}` must decode via `dispatch_binary_with_roles`"
-            )),
-            Some(body) => hits.extend(JSON_CODEC_TOKENS.iter().filter(|t| body.contains(**t)).map(
-                |t| format!("{CONTROLLER_API_REL}: `{route}` hot path uses JSON codec `{t}`"),
-            )),
-            None => hits.push(format!("{CONTROLLER_API_REL}: missing `{route}` match arm")),
-        }
-    }
-    match route_arm_body(&api_lines, "/v1/ctrl/watch-delta") {
-        Some(body) if body.contains("parse_binary_body(") => {}
-        _ => hits.push(format!(
-            "{CONTROLLER_API_REL}: `/v1/ctrl/watch-delta` must decode via `parse_binary_body`"
-        )),
-    }
-    match extract_fn_body_from_prod(&cleaned_prod_lines(discovery), "handle_watch_delta") {
-        Some(body) => {
-            if !body.contains("ok_binary_bytes(") {
-                hits.push(format!(
-                    "{CONTROLLER_DISCOVERY_REL}: `handle_watch_delta` must reply via `ok_binary_bytes`"
+            Some(body) => {
+                if !body.contains(decode) {
+                    hits.push(format!(
+                        "{CONTROLLER_API_REL}: `{route}` must decode via `{decode}`"
+                    ));
+                }
+                hits.extend(json_codec_hits(
+                    &format!("{CONTROLLER_API_REL}: `{route}` router arm"),
+                    &body,
                 ));
             }
-            hits.extend(
-                JSON_CODEC_TOKENS
-                    .iter()
-                    .filter(|t| body.contains(**t))
-                    .map(|t| {
-                        format!(
-                            "{CONTROLLER_DISCOVERY_REL}: `handle_watch_delta` uses JSON codec `{t}`"
-                        )
-                    }),
-            );
+            None => hits.push(format!("{CONTROLLER_API_REL}: missing `{route}` match arm")),
         }
-        None => hits.push(format!(
-            "{CONTROLLER_DISCOVERY_REL}: missing `fn handle_watch_delta`"
-        )),
+        match extract_fn_body_from_prod(&cleaned_prod_lines(&handler_src(rel)), fn_name) {
+            Some(body) => {
+                if !BINARY_REPLY_TOKENS.iter().any(|t| body.contains(t)) {
+                    hits.push(format!(
+                        "{rel}: `{fn_name}` (`{route}`) must reply via `ok_binary` / `ok_binary_bytes`"
+                    ));
+                }
+                hits.extend(json_codec_hits(
+                    &format!("{rel}: `{fn_name}` (`{route}`)"),
+                    &body,
+                ));
+            }
+            None => hits.push(format!("{rel}: missing hot-path handler `fn {fn_name}`")),
+        }
     }
     let client_lines = cleaned_prod_lines(client);
     for route in BINARY_HOT_PATH_ROUTES {
@@ -7790,11 +7818,7 @@ fn control_plane_hot_paths_stay_binary() {
         model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
     };
-    let hits = scan_hot_path_json(
-        &read(CONTROLLER_API_REL),
-        &read(CONTROLLER_DISCOVERY_REL),
-        &read(CONTROL_CLIENT_REL),
-    );
+    let hits = scan_hot_path_json(&read(CONTROLLER_API_REL), &read, &read(CONTROL_CLIENT_REL));
     assert!(
         hits.is_empty(),
         "JSON on binary hot paths:\n  - {}",
@@ -7851,18 +7875,46 @@ fn topology_and_jitter_guards_catch_synthetic_regressions() {
 
     let api = r#"
         fn route() { match p {
-            "/v1/ctrl/watch-delta" => { parse_json_body(&req) }
+            "/v1/ctrl/watch-delta" => { parse_binary_body(&req, d)?; ok_json(&reply) }
             "/v1/ctrl/liveness-delta" => { dispatch_with_roles(req, R, "x", f).await }
             "/v1/ctrl/heartbeat" => { dispatch_binary_with_roles(req, R, "x", d, |p, b| ok_json(b)).await }
             _ => error_json(404, "x"),
         } }
     "#;
-    let discovery = "fn handle_watch_delta() { ok_json(&reply) }";
+    let handlers = |rel: &str| -> String {
+        match rel {
+            "apps/controller/src/api/heartbeat.rs" => {
+                "fn handle_agent_heartbeat_batch() { ok_json(&reply) }".into()
+            }
+            "apps/controller/src/tree.rs" => {
+                "fn handle_liveness_delta() { ok_json(&reply) }".into()
+            }
+            _ => "fn handle_watch_delta() { ok_binary_bytes(frame); ok_json(&reply) }".into(),
+        }
+    };
     let client = r#"fn hb(&self) { self.query_json("/v1/ctrl/heartbeat", &r, None) }"#;
-    let hits = scan_hot_path_json(api, discovery, client);
+    let hits = scan_hot_path_json(api, &handlers, client);
+    for expected in [
+        "`/v1/ctrl/watch-delta` router arm uses JSON codec `ok_json`",
+        "`/v1/ctrl/heartbeat` router arm uses JSON codec `ok_json`",
+        "`/v1/ctrl/liveness-delta` must decode via `dispatch_binary_with_roles(`",
+        "`handle_agent_heartbeat_batch` (`/v1/ctrl/heartbeat`) must reply via",
+        "`handle_agent_heartbeat_batch` (`/v1/ctrl/heartbeat`) uses JSON codec `ok_json`",
+        "`handle_liveness_delta` (`/v1/ctrl/liveness-delta`) must reply via",
+        "`handle_liveness_delta` (`/v1/ctrl/liveness-delta`) uses JSON codec `ok_json`",
+        "`handle_watch_delta` (`/v1/ctrl/watch-delta`) uses JSON codec `ok_json`",
+        "`/v1/ctrl/heartbeat` must be issued via `query_binary`",
+    ] {
+        assert!(
+            hits.iter().any(|h| h.contains(expected)),
+            "hot-path JSON regression `{expected}` must be caught: {hits:?}"
+        );
+    }
     assert!(
-        hits.len() >= 6,
-        "hot-path JSON regressions must be caught: {hits:?}"
+        !hits
+            .iter()
+            .any(|h| h.contains("`handle_watch_delta` (`/v1/ctrl/watch-delta`) must reply")),
+        "binary watch-delta reply must be accepted: {hits:?}"
     );
 
     let fixed = r#"
