@@ -8,9 +8,9 @@
 
 use super::{
     ApprovalJournal, Decision, Payload,
-    merge::{Replay, checkpoint_key, decode_checkpoint_cursor, merge},
+    merge::{Replay, checkpoint_key, decode_checkpoint_cursor, merge, merge_from},
 };
-use crate::journal::{Record, Shard};
+use crate::journal::{Record, Shard, format::Cursor};
 use crate::{Error, Result};
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence shared with the checkpoint lock.
@@ -29,6 +29,37 @@ pub struct LogEntry {
     pub payload_hash: [u8; 32],
     /// Payload bytes, present only when the read asked for them.
     pub payload: Option<Vec<u8>>,
+}
+
+/// Opaque journal-owned position after a sequential log read, allowing the next
+/// read to resume directly at both lanes without rescanning from the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogReadCursor {
+    order: u64,
+    term: u64,
+    instance: u64,
+    generation: u64,
+    incarnations: [[u8; 16]; 2],
+    lanes: [Cursor; 2],
+}
+
+impl LogReadCursor {
+    /// Highest approval order covered by this cursor.
+    pub fn order(&self) -> u64 {
+        self.order
+    }
+
+    /// Creation term of [`Self::order`].
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+}
+
+/// One sequential page of replicated log entries and the cursor after its last entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogRead {
+    pub entries: Vec<LogEntry>,
+    pub cursor: Option<LogReadCursor>,
 }
 
 /// Replay streams over every durable (committed-to-disk) record of both lanes.
@@ -130,58 +161,92 @@ impl ApprovalJournal {
 
     /// Read up to `max_entries` durable replicated entries with order `> after_order`.
     ///
-    /// Payload bytes are read only when `with_payload` is set, bounded by `max_payload_bytes`
-    /// (the first entry is always returned). Entries at or below the checkpoint are no longer
-    /// held by the journal and are not returned.
+    /// When `cursor` matches `after_order` and remains within the current durable, non-truncated
+    /// window, the read resumes directly from both lane cursors instead of scanning from the
+    /// checkpoint. Payload bytes are read only when `with_payload` is set, bounded by
+    /// `max_payload_bytes` (the first entry is always returned). Entries at or below the
+    /// checkpoint are no longer held by the journal and are not returned.
     pub fn read_log(
         &self,
         after_order: u64,
+        cursor: Option<LogReadCursor>,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<Vec<LogEntry>> {
+    ) -> Result<LogRead> {
         self.healthy()?;
         let _scan = self.scan_lock()?;
+        if max_entries == 0 || after_order >= self.order.load(Ordering::Acquire) {
+            return Ok(LogRead {
+                entries: Vec::new(),
+                cursor: None,
+            });
+        }
+        let generation = self.truncation_generation.load(Ordering::Acquire);
+        let incarnations = self.lane_incarnations();
+        let (mut streams, resumed) =
+            self.streams_from(after_order, cursor, generation, incarnations)?;
+        let (maximum, start_order, start_term) = match resumed {
+            Some(valid) => (max_entries, valid.order, valid.term),
+            None => (usize::MAX, 0, 0),
+        };
         let mut entries = Vec::new();
         let mut payload_bytes = 0usize;
-        let mut streams = self.streams()?;
-        merge(&mut streams, usize::MAX, |payload, record, decision| {
-            if decision.order <= after_order {
-                return Ok(true);
-            }
-            if entries.len() >= max_entries {
-                return Ok(false);
-            }
-            let (origin_incarnation, origin_sequence) = decision.origin.ok_or_else(|| {
-                Error::Conflict("approval journal record is not a replicated entry".into())
-            })?;
-            let bytes = if with_payload {
-                let size = usize::try_from(record.payload_bytes()).map_err(|_| {
-                    Error::Corruption("approval payload exceeds platform width".into())
-                })?;
-                if !entries.is_empty() && payload_bytes.saturating_add(size) > max_payload_bytes {
+        let (_, last_order, last_term, ends) = merge_from(
+            &mut streams,
+            maximum,
+            start_order,
+            start_term,
+            |payload, record, decision| {
+                if decision.order <= after_order {
+                    return Ok(true);
+                }
+                if entries.len() >= max_entries {
                     return Ok(false);
                 }
-                let mut buffer = vec![0; size];
-                payload.read(&mut buffer)?;
-                payload_bytes = payload_bytes.saturating_add(size);
-                Some(buffer)
-            } else {
-                None
-            };
-            entries.push(LogEntry {
-                order: decision.order,
-                epoch: decision.epoch,
-                term: decision.term,
-                origin_incarnation,
-                origin_sequence,
-                mutation: decision.mutation.to_vec(),
-                payload_hash: record.extent().hash(),
-                payload: bytes,
-            });
-            Ok(true)
-        })?;
-        Ok(entries)
+                let (origin_incarnation, origin_sequence) = decision.origin.ok_or_else(|| {
+                    Error::Conflict("approval journal record is not a replicated entry".into())
+                })?;
+                let bytes = if with_payload {
+                    let size = usize::try_from(record.payload_bytes()).map_err(|_| {
+                        Error::Corruption("approval payload exceeds platform width".into())
+                    })?;
+                    if !entries.is_empty() && payload_bytes.saturating_add(size) > max_payload_bytes
+                    {
+                        return Ok(false);
+                    }
+                    let mut buffer = vec![0; size];
+                    payload.read(&mut buffer)?;
+                    payload_bytes = payload_bytes.saturating_add(size);
+                    Some(buffer)
+                } else {
+                    None
+                };
+                entries.push(LogEntry {
+                    order: decision.order,
+                    epoch: decision.epoch,
+                    term: decision.term,
+                    origin_incarnation,
+                    origin_sequence,
+                    mutation: decision.mutation.to_vec(),
+                    payload_hash: record.extent().hash(),
+                    payload: bytes,
+                });
+                Ok(true)
+            },
+        )?;
+        let next_cursor = (!entries.is_empty()).then_some(LogReadCursor {
+            order: last_order,
+            term: last_term,
+            instance: self.instance,
+            generation,
+            incarnations,
+            lanes: ends,
+        });
+        Ok(LogRead {
+            entries,
+            cursor: next_cursor,
+        })
     }
 
     /// Creation term of the durable entry at `order` (`Some(0)` for the empty prefix), or `None`
@@ -246,6 +311,7 @@ impl ApprovalJournal {
                 Ok(true)
             })?;
         }
+        self.truncation_generation.fetch_add(1, Ordering::Release);
         let visible = self.visible_sequences();
         for (lane, cut) in cuts.into_iter().enumerate() {
             let Some(first_removed) = cut else {
@@ -283,6 +349,58 @@ impl ApprovalJournal {
 
     fn streams(&self) -> Result<[Replay<'_>; 2]> {
         durable_streams(&self.lanes)
+    }
+
+    fn lane_incarnations(&self) -> [[u8; 16]; 2] {
+        [
+            self.lanes[0].identity.incarnation,
+            self.lanes[1].identity.incarnation,
+        ]
+    }
+
+    fn streams_from(
+        &self,
+        after_order: u64,
+        cursor: Option<LogReadCursor>,
+        generation: u64,
+        incarnations: [[u8; 16]; 2],
+    ) -> Result<([Replay<'_>; 2], Option<LogReadCursor>)> {
+        let Some(candidate) = cursor else {
+            return Ok((self.streams()?, None));
+        };
+        if candidate.order != after_order
+            || candidate.instance != self.instance
+            || candidate.generation != generation
+            || candidate.incarnations != incarnations
+        {
+            return Ok((self.streams()?, None));
+        }
+        let first = {
+            let state = self.lanes[0].state()?;
+            (state.checkpointed.sequence, state.committed.sequence)
+        };
+        let second = {
+            let state = self.lanes[1].state()?;
+            (state.checkpointed.sequence, state.committed.sequence)
+        };
+        let bounds = [first, second];
+        let in_window =
+            bounds
+                .iter()
+                .zip(candidate.lanes.iter())
+                .all(|(&(checkpointed, committed), lane)| {
+                    (checkpointed..=committed).contains(&lane.sequence)
+                });
+        if !in_window {
+            return Ok((self.streams()?, None));
+        }
+        Ok((
+            [
+                Replay::from_cursor(&self.lanes[0], candidate.lanes[0], bounds[0].1)?,
+                Replay::from_cursor(&self.lanes[1], candidate.lanes[1], bounds[1].1)?,
+            ],
+            Some(candidate),
+        ))
     }
 
     fn checkpoint_cursor(&self) -> Result<(u64, u64)> {

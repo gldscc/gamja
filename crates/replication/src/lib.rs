@@ -38,6 +38,8 @@ mod behavior_tests;
 #[cfg(test)]
 mod election_tests;
 #[cfg(test)]
+mod log_archive_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 use std::time::Duration;

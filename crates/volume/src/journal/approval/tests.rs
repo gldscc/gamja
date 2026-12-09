@@ -595,7 +595,8 @@ fn replicated(order: u64, term: u64, mutation: &'static [u8]) -> ReplicatedRecor
 
 fn log_terms(journal: &ApprovalJournal) -> Result<Vec<(u64, u64, Vec<u8>)>> {
     Ok(journal
-        .read_log(0, usize::MAX, usize::MAX, true)?
+        .read_log(0, None, usize::MAX, usize::MAX, true)?
+        .entries
         .into_iter()
         .map(|entry| (entry.order, entry.term, entry.payload.unwrap_or_default()))
         .collect())
@@ -780,7 +781,7 @@ fn leadership_barrier_commits_earlier_term_tail_only_after_current_term_quorum()
         exec.append_barrier(0),
         Err(Error::InvalidArgument(_))
     ));
-    let barrier = exec.read_log(2, 1, usize::MAX, true)?;
+    let barrier = exec.read_log(2, None, 1, usize::MAX, true)?.entries;
     assert_eq!(
         (
             barrier[0].order,
@@ -924,5 +925,168 @@ fn leadership_barrier_restart_recovers_the_committed_floor() -> Result<()> {
         (2, 2, 2)
     );
     assert_eq!(journal.term_at(2)?, Some(2));
+    Ok(())
+}
+
+/// Cursor-aware sequential reads visit each held proof only a bounded number of times, and
+/// transparently re-anchor if a checkpoint or truncation invalidates a previously saved cursor.
+#[test]
+fn cursor_read_log_visits_bounded_proofs_and_reanchors_after_checkpoint_and_truncation()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_pool(dir.path());
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+    let total = 48u64;
+    let page_size = 4usize;
+    let payloads: Vec<Vec<u8>> = (1..=total)
+        .map(|order| format!("entry-{order:03}").into_bytes())
+        .collect();
+    for chunk_start in (0..payloads.len()).step_by(8) {
+        let chunk_end = (chunk_start + 8).min(payloads.len());
+        let batch: Vec<ReplicatedRecord<'_>> = (chunk_start..chunk_end)
+            .map(|idx| ReplicatedRecord {
+                order: (idx + 1) as u64,
+                epoch: 1,
+                term: 1,
+                origin_incarnation: [0x11; 16],
+                origin_sequence: (idx + 1) as u64,
+                mutation: &payloads[idx],
+                payload: &payloads[idx],
+            })
+            .collect();
+        journal.append_replicated(&batch)?;
+    }
+
+    let reads_before = journal.proof_read_count();
+    let mut after = 0u64;
+    let mut cursor = None;
+    let mut collected = Vec::new();
+    let mut cursor_at_8 = None;
+    let mut cursor_at_40 = None;
+    while after < total {
+        let page = journal.read_log(after, cursor, page_size, usize::MAX, true)?;
+        assert_eq!(page.entries.len(), page_size);
+        let next = page.cursor.expect("non-empty page must yield cursor");
+        after = next.order();
+        assert_eq!(next.term(), 1);
+        if after == 8 {
+            cursor_at_8 = Some(next);
+        }
+        if after == 40 {
+            cursor_at_40 = Some(next);
+        }
+        cursor = Some(next);
+        collected.extend(
+            page.entries
+                .into_iter()
+                .map(|entry| (entry.order, entry.term)),
+        );
+    }
+    let reads_after = journal.proof_read_count() - reads_before;
+    let expected: Vec<(u64, u64)> = (1..=total).map(|order| (order, 1)).collect();
+    assert_eq!(collected, expected);
+    // 12 frames of 4 entries over a 48-entry held tail: quadratic rescanning would visit ~312+
+    // proofs; cursor resumption visits each proof at most twice.
+    assert!(
+        reads_after <= total * 2,
+        "expected bounded proof reads (<= {}), got {reads_after}",
+        total * 2
+    );
+
+    // Advance checkpoint past cursor_at_8 and verify stale cursor re-anchors from the new checkpoint.
+    journal.project_through(16, |_, _, _| Ok(()))?;
+    let cut = journal.checkpoint(16, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
+    assert_eq!(cut.count(), 16);
+    let reanchored = journal.read_log(8, cursor_at_8, 4, usize::MAX, true)?;
+    let orders: Vec<u64> = reanchored.entries.iter().map(|entry| entry.order).collect();
+    assert_eq!(orders, vec![17, 18, 19, 20]);
+
+    // Truncate uncommitted suffix after 32 and append new term 2 entries; pre-truncation cursor
+    // must be ignored via truncation_generation and re-anchored cleanly.
+    journal.truncate_after(32)?;
+    journal.append_replicated(&[replicated(33, 2, b"new-33"), replicated(34, 2, b"new-34")])?;
+    let after_trunc = journal.read_log(32, cursor_at_40, 4, usize::MAX, true)?;
+    let terms: Vec<(u64, u64)> = after_trunc
+        .entries
+        .iter()
+        .map(|entry| (entry.order, entry.term))
+        .collect();
+    assert_eq!(terms, vec![(33, 2), (34, 2)]);
+    Ok(())
+}
+
+/// A cursor issued by an earlier journal instance must be rejected after truncation, replacement
+/// with different payload lengths, and reopen (even though generation resets to zero, lane
+/// incarnations match on disk, and the cursor's order matches `after_order`).
+#[test]
+fn cursor_from_previous_journal_instance_is_rejected_after_truncate_and_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let stale_cursor = {
+        let store = create_pool(dir.path());
+        let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+        let initial: Vec<Vec<u8>> = (1..=8u64)
+            .map(|order| format!("short-{order:02}").into_bytes())
+            .collect();
+        let batch: Vec<ReplicatedRecord<'_>> = initial
+            .iter()
+            .enumerate()
+            .map(|(idx, payload)| ReplicatedRecord {
+                order: (idx + 1) as u64,
+                epoch: 1,
+                term: 1,
+                origin_incarnation: [0x11; 16],
+                origin_sequence: (idx + 1) as u64,
+                mutation: payload,
+                payload,
+            })
+            .collect();
+        journal.append_replicated(&batch)?;
+
+        let page = journal.read_log(0, None, 4, usize::MAX, true)?;
+        let cursor = page.cursor.expect("non-empty page must yield cursor");
+        assert_eq!(cursor.order(), 4);
+
+        // Truncate below the cursor's lane sequence and replace with differently-sized payloads so
+        // the old segment tail is invalid for the new sequence offsets.
+        journal.truncate_after(2)?;
+        let replacement: Vec<Vec<u8>> = (3..=8u64)
+            .map(|order| vec![(order as u8) + 0x40; 64])
+            .collect();
+        let new_batch: Vec<ReplicatedRecord<'_>> = replacement
+            .iter()
+            .enumerate()
+            .map(|(idx, payload)| ReplicatedRecord {
+                order: (idx + 3) as u64,
+                epoch: 1,
+                term: 2,
+                origin_incarnation: [0x22; 16],
+                origin_sequence: (idx + 3) as u64,
+                mutation: payload,
+                payload,
+            })
+            .collect();
+        journal.append_replicated(&new_batch)?;
+        cursor
+    };
+
+    // Reopen reloads the same on-disk lane incarnations and resets truncation_generation to 0.
+    let store = reopen_pool(dir.path());
+    let reopened = open_pair(&store, false, |_, _, _| Ok(()))?;
+    let page = reopened.read_log(4, Some(stale_cursor), 4, usize::MAX, true)?;
+    let observed: Vec<(u64, u64, usize)> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.order,
+                entry.term,
+                entry.payload.as_ref().map_or(0, Vec::len),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![(5, 2, 64), (6, 2, 64), (7, 2, 64), (8, 2, 64)]
+    );
     Ok(())
 }
