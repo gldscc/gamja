@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    SlotEntry, SlotWindow, WINDOW,
+    window::{SlotCell, WriteSeqGuard},
+};
 use crate::{
     Pool,
     approval::{Footprint, Resource},
@@ -11,20 +14,21 @@ use contracts::{
     routing::ShardId,
 };
 use filesystem::BLOCK_BYTES;
-use model::{DatasetId, ObjectCondition, ObjectVersion};
+use model::{DatasetId, Error, ObjectCondition, ObjectVersion, Result};
 use std::{
     sync::{
-        Barrier,
-        atomic::{AtomicBool, AtomicU64},
+        Arc, Barrier,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 use volume::{
-    Limits,
+    Limits, Store,
+    budget::MemoryLease,
     device::Group,
     journal::{
-        Shard,
+        SLOTS, Shard,
         approval::{Access, ApprovalJournal, BatchOutcomes, BatchRecord, Decision, Executor, Work},
     },
 };
@@ -218,7 +222,7 @@ fn slot_window_held_readers_keep_store_budget_constant() -> Result<()> {
     // Verify SlotWindow::new reserves exactly one fixed table lease and releases it on drop.
     let before_new = fx.store.budget_stats().used_bytes;
     let extra = SlotWindow::<TestRow>::new(fx.store.clone(), "budget-probe")?;
-    let expected_lease = WINDOW * size_of::<ArcSwapOption<TestRow>>();
+    let expected_lease = WINDOW * size_of::<SlotCell<TestRow>>();
     assert_eq!(
         fx.store.budget_stats().used_bytes - before_new,
         expected_lease
@@ -950,4 +954,129 @@ fn concurrent_all_3_views_batched_commit_and_retire() -> Result<()> {
         [25u8]
     );
     Ok(())
+}
+
+#[test]
+fn slot_window_failed_validation_drops_rejected_state_and_slots_before_retry() -> Result<()> {
+    struct DropCounter<'a>(&'a AtomicUsize);
+    impl Drop for DropCounter<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let fx = SlotWindowFixture::new()?;
+
+    // 1. Idle fast path: a generation mismatch drops the rejected state before the next attempt.
+    let idle_attempts = AtomicUsize::new(0);
+    let idle_drops = AtomicUsize::new(0);
+    let (state, result) = fx.window.capture_and_apply(
+        || {
+            let attempt = idle_attempts.fetch_add(1, Ordering::AcqRel);
+            if attempt == 0 {
+                fx.window.generation.fetch_add(2, Ordering::AcqRel);
+            } else {
+                assert_eq!(
+                    idle_drops.load(Ordering::Acquire),
+                    attempt,
+                    "rejected idle snapshot must be dropped before retry"
+                );
+            }
+            Ok(DropCounter(&idle_drops))
+        },
+        || 7usize,
+        |_| unreachable!("idle window must take empty fast path"),
+    )?;
+    assert_eq!(result, 7);
+    assert_eq!(idle_attempts.load(Ordering::Acquire), 2);
+    assert_eq!(idle_drops.load(Ordering::Acquire), 1);
+    drop(state);
+    assert_eq!(idle_drops.load(Ordering::Acquire), 2);
+
+    // 2. Non-idle path: a generation mismatch drops both rejected slot Arcs and state before retry.
+    fx.commit_tag(0, 123, false)?;
+    let observed_entry = fx
+        .window
+        .read_slots(|| None, |slots| Ok(slots.iter().flatten().next().cloned()))?;
+    let entry_ref = observed_entry.expect("occupied slot entry");
+    assert_eq!(Arc::strong_count(&entry_ref), 2);
+
+    let active_attempts = AtomicUsize::new(0);
+    let active_drops = AtomicUsize::new(0);
+    let (state, tag) = fx.window.capture_and_apply(
+        || {
+            let attempt = active_attempts.fetch_add(1, Ordering::AcqRel);
+            if attempt == 0 {
+                fx.window.generation.fetch_add(2, Ordering::AcqRel);
+            } else {
+                assert_eq!(
+                    active_drops.load(Ordering::Acquire),
+                    attempt,
+                    "rejected non-idle snapshot must be dropped before retry"
+                );
+                assert_eq!(
+                    Arc::strong_count(&entry_ref),
+                    2,
+                    "rejected slot Arc references must be dropped before retry"
+                );
+            }
+            Ok(DropCounter(&active_drops))
+        },
+        || unreachable!("occupied window must not take empty fast path"),
+        |slots| {
+            let found = slots.iter().flatten().next().expect("occupied entry").tag;
+            Ok(found)
+        },
+    )?;
+    assert_eq!(tag, 123);
+    assert_eq!(active_attempts.load(Ordering::Acquire), 2);
+    assert_eq!(active_drops.load(Ordering::Acquire), 1);
+    drop(state);
+    assert_eq!(active_drops.load(Ordering::Acquire), 2);
+    assert_eq!(Arc::strong_count(&entry_ref), 2);
+    Ok(())
+}
+
+#[test]
+fn slot_window_odd_generation_reader_backs_off_and_completes() -> Result<()> {
+    let fx = SlotWindowFixture::new()?;
+    fx.commit_tag(0, 77, false)?;
+
+    let writer_in_seq = AtomicBool::new(false);
+    let release_writer = AtomicBool::new(false);
+    thread::scope(|s| -> Result<()> {
+        let _release = StopOnDrop(&release_writer);
+        let writer = s.spawn(|| {
+            let _write = fx.window.write_lock.lock().expect("write lock");
+            let _seq = WriteSeqGuard::enter(&fx.window.generation);
+            writer_in_seq.store(true, Ordering::Release);
+            wait_until(
+                WAIT_TIMEOUT,
+                || release_writer.load(Ordering::Acquire),
+                "release odd-generation writer",
+            );
+        });
+
+        wait_until(
+            WAIT_TIMEOUT,
+            || writer_in_seq.load(Ordering::Acquire),
+            "writer to enter odd generation",
+        );
+
+        let reader = s.spawn(|| -> Result<u64> {
+            fx.window.read_slots(
+                || 0,
+                |slots| Ok(slots.iter().flatten().next().map_or(0, |r| r.tag)),
+            )
+        });
+
+        // Give the reader time to spin past BACKOFF_SPIN_LIMIT and yield while generation is odd.
+        #[allow(clippy::disallowed_methods)]
+        thread::sleep(Duration::from_millis(5));
+        release_writer.store(true, Ordering::Release);
+
+        writer.join().expect("writer panicked");
+        assert_eq!(reader.join().expect("reader panicked")?, 77);
+        Ok(())
+    })
 }
