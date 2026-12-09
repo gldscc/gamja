@@ -3,6 +3,7 @@
 
 pub mod aws_compat;
 pub mod idp;
+mod idp_oauth;
 
 use crate::IdVaultService;
 use auth::sigv4::SigV4Request;
@@ -69,7 +70,8 @@ pub async fn dispatch_raw(
         );
     }
 
-    if let Some(resp) = handle_sys_route(svc, method, path, headers, &body).await {
+    if let Some(resp) = handle_sys_route(svc, method, path, query, headers, &body, remote_ip).await
+    {
         return resp;
     }
 
@@ -94,54 +96,85 @@ async fn handle_sys_route(
     svc: &IdVaultService,
     method: &Method,
     path: &str,
+    query: &str,
     headers: &HeaderMap,
     body: &Bytes,
+    remote_ip: Option<IpAddr>,
 ) -> Option<Response<Full<Bytes>>> {
     match (method.clone(), path) {
         (Method::GET, "/v1/sys/seal-status") => match svc.keys.status() {
             Ok(st) => Some(json_resp(StatusCode::OK, &st)),
             Err(e) => Some(json_error_response(&e)),
         },
-        (Method::POST, "/v1/sys/init") => Some(match parse_json_or_empty(body) {
-            Ok(v) => {
-                let threshold = v
-                    .get("secret_threshold")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1) as u8;
-                let shares = v.get("secret_shares").and_then(Value::as_u64).unwrap_or(1) as u8;
-                match svc.keys.init_shamir(threshold, shares) {
-                    Ok(out) => {
-                        let keys_str: Vec<String> = out
-                            .iter()
-                            .map(|s| format!("{}:{}", s.index, s.value_b64))
-                            .collect();
-                        json_resp(StatusCode::OK, &json!({ "keys": keys_str, "shares": out }))
+        (Method::POST, "/v1/sys/init") => {
+            if let Err(e) =
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+            {
+                return Some(json_error_response(&e));
+            }
+            Some(match parse_json_or_empty(body) {
+                Ok(v) => {
+                    let threshold = v
+                        .get("secret_threshold")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1) as u8;
+                    let shares = v.get("secret_shares").and_then(Value::as_u64).unwrap_or(1) as u8;
+                    match svc.keys.init_shamir(threshold, shares) {
+                        Ok(out) => {
+                            let keys_str: Vec<String> = out
+                                .iter()
+                                .map(|s| format!("{}:{}", s.index, s.value_b64))
+                                .collect();
+                            json_resp(StatusCode::OK, &json!({ "keys": keys_str, "shares": out }))
+                        }
+                        Err(e) => json_error_response(&e),
                     }
-                    Err(e) => json_error_response(&e),
                 }
+                Err(e) => json_error_response(&e),
+            })
+        }
+        (Method::POST, "/v1/sys/unseal") => {
+            if let Err(e) =
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+            {
+                return Some(json_error_response(&e));
             }
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::POST, "/v1/sys/unseal") => Some(match parse_json(body) {
-            Ok(v) => {
-                let share = parse_share_input(&v);
-                match share.and_then(|s| svc.keys.submit_unseal_share(s)) {
-                    Ok(st) => json_resp(StatusCode::OK, &st),
-                    Err(e) => json_error_response(&e),
+            Some(match parse_json(body) {
+                Ok(v) => {
+                    let share = parse_share_input(&v);
+                    match share.and_then(|s| svc.keys.submit_unseal_share(s)) {
+                        Ok(st) => json_resp(StatusCode::OK, &st),
+                        Err(e) => json_error_response(&e),
+                    }
                 }
+                Err(e) => json_error_response(&e),
+            })
+        }
+        (Method::POST, "/v1/sys/seal") => {
+            if let Err(e) =
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+            {
+                return Some(json_error_response(&e));
             }
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::POST, "/v1/sys/seal") => Some(match svc.keys.seal() {
-            Ok(st) => json_resp(StatusCode::OK, &st),
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::GET, "/v1/sys/audit/verify") => Some(match svc.audit.verify_chain() {
-            Ok(count) => json_resp(StatusCode::OK, &json!({ "valid": true, "entries": count })),
-            Err(e) => json_error_response(&e),
-        }),
+            Some(match svc.keys.seal() {
+                Ok(st) => json_resp(StatusCode::OK, &st),
+                Err(e) => json_error_response(&e),
+            })
+        }
+        (Method::GET, "/v1/sys/audit/verify") => {
+            if let Err(e) =
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+            {
+                return Some(json_error_response(&e));
+            }
+            Some(match svc.audit.verify_chain() {
+                Ok(count) => json_resp(StatusCode::OK, &json!({ "valid": true, "entries": count })),
+                Err(e) => json_error_response(&e),
+            })
+        }
         (Method::POST, "/v1/sys/authz/manifest") => {
-            if let Err(e) = require_admin_or_sigv4(svc, method, path, "", headers, body, None).await
+            if let Err(e) =
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
             {
                 return Some(json_error_response(&e));
             }
@@ -158,7 +191,8 @@ async fn handle_sys_route(
             )
         }
         (Method::POST, "/v1/sys/authz/static-key") => {
-            if let Err(e) = require_admin_or_sigv4(svc, method, path, "", headers, body, None).await
+            if let Err(e) =
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
             {
                 return Some(json_error_response(&e));
             }
@@ -185,7 +219,7 @@ async fn handle_sys_route(
     }
 }
 
-async fn require_admin_or_sigv4(
+pub(crate) async fn require_admin_or_sigv4(
     svc: &IdVaultService,
     method: &Method,
     path: &str,
@@ -218,6 +252,56 @@ async fn require_admin_or_sigv4(
     }
 }
 
+pub(crate) struct IdpAuthzReq<'a> {
+    pub(crate) method: &'a Method,
+    pub(crate) path: &'a str,
+    pub(crate) query: &'a str,
+    pub(crate) headers: &'a HeaderMap,
+    pub(crate) body: &'a Bytes,
+    pub(crate) remote_ip: Option<IpAddr>,
+    pub(crate) tenant: Option<&'a str>,
+    pub(crate) action: &'a str,
+}
+
+pub(crate) async fn require_operator_or_tenant_iam(
+    svc: &IdVaultService,
+    req: IdpAuthzReq<'_>,
+) -> Result<()> {
+    if let Some(expected) = &svc.admin_token
+        && let Some(supplied) = bearer_or_vault_token(req.headers)
+        && model::crypto::ct_eq(supplied.as_bytes(), expected.as_bytes())
+    {
+        return Ok(());
+    }
+    let sig_req = SigV4Request {
+        method: req.method.as_str(),
+        path: req.path,
+        query: req.query,
+        headers: req.headers,
+        body: req.body.as_ref(),
+    };
+    let caller = svc
+        .iam
+        .verify_sigv4_with_peer(
+            sig_req,
+            &["iam", "sts", "kms", "secretsmanager"],
+            req.remote_ip,
+        )
+        .await?;
+    if caller.principal.namespace() == "root" {
+        return Ok(());
+    }
+    let Some(target_tenant) = req.tenant else {
+        return Err(Error::Unauthorized);
+    };
+    if caller.principal.namespace() != target_tenant {
+        return Err(Error::Unauthorized);
+    }
+    let resource = format!("arn:gamja:iam::{target_tenant}:idp/{target_tenant}");
+    svc.iam
+        .authorize_caller(&caller, req.action, &resource, &BTreeMap::new())
+}
+
 fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
     if let Some(obj) = v.get("share") {
         return serde_json::from_value(obj.clone())
@@ -240,6 +324,16 @@ fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
     }
     serde_json::from_str(raw)
         .map_err(|_| Error::InvalidArgument("expected '<idx>:<b64>' key".into()))
+}
+
+pub(crate) fn verified_client_ip(
+    svc: &IdVaultService,
+    headers: &HeaderMap,
+    remote_ip: Option<IpAddr>,
+) -> Option<IpAddr> {
+    svc.iam
+        .resolve_transport(remote_ip, headers, false)
+        .source_ip
 }
 
 pub(crate) fn bearer_or_vault_token(headers: &HeaderMap) -> Option<&str> {

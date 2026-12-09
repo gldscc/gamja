@@ -5,11 +5,16 @@ use crate::{
     tables::{VaultStore, set_ttl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::table::{AttributeValue, ConditionExpr};
 use model::{Error, Result, time::now_secs};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const PK_DEVICE_PREFIX: &str = "OIDC#DEVICE#";
 const SK_META: &str = "META";
+const STATE_PENDING: &str = "pending";
+const STATE_APPROVED: &str = "approved";
+const STATE_DENIED: &str = "denied";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoredDeviceCode {
@@ -54,8 +59,16 @@ pub(crate) fn start_device_authorization(
         expires_at_sec: exp,
     };
     let pk = format!("{PK_DEVICE_PREFIX}{device_code}");
-    store.put_json(store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+    store.put_json_if_absent(store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
         set_ttl(item, Some(exp));
+        item.insert(
+            "device_state".to_owned(),
+            AttributeValue::S(STATE_PENDING.to_owned()),
+        );
+        item.insert(
+            "client_id".to_owned(),
+            AttributeValue::S(client_id.to_owned()),
+        );
     })?;
     Ok(DeviceAuthReply {
         device_code,
@@ -70,6 +83,7 @@ pub(crate) fn start_device_authorization(
 pub(crate) fn approve_device_code(
     store: &VaultStore,
     device_code: &str,
+    tenant: &str,
     user_id: &str,
     approve: bool,
 ) -> Result<()> {
@@ -77,18 +91,45 @@ pub(crate) fn approve_device_code(
     let mut rec: StoredDeviceCode = store
         .get_json(store.ids.idp_tokens, &pk, SK_META)?
         .ok_or(Error::NotFound)?;
-    if rec.expires_at_sec <= now_secs() {
+    if rec.expires_at_sec <= now_secs()
+        || rec.tenant != tenant
+        || rec.denied
+        || rec.authorized_user_id.is_some()
+    {
         return Err(Error::Unauthorized);
     }
-    if approve {
+    let next_state = if approve {
         rec.authorized_user_id = Some(user_id.to_owned());
+        STATE_APPROVED
     } else {
         rec.denied = true;
-    }
+        STATE_DENIED
+    };
     let exp = Some(rec.expires_at_sec);
-    store.put_json(store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-        set_ttl(item, exp);
-    })
+    let cid = rec.client_id.clone();
+    let mut expr_attr_values = BTreeMap::new();
+    expr_attr_values.insert(
+        ":pending".to_owned(),
+        AttributeValue::S(STATE_PENDING.to_owned()),
+    );
+    let cond = ConditionExpr {
+        expression: "attribute_exists(pk) AND device_state = :pending".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values,
+    };
+    store
+        .put_json_if(store.ids.idp_tokens, &pk, SK_META, &rec, cond, |item| {
+            set_ttl(item, exp);
+            item.insert(
+                "device_state".to_owned(),
+                AttributeValue::S(next_state.to_owned()),
+            );
+            item.insert("client_id".to_owned(), AttributeValue::S(cid));
+        })
+        .map_err(|e| match e {
+            Error::Conflict(_) => Error::Unauthorized,
+            other => other,
+        })
 }
 
 pub(crate) fn consume_device_code(
@@ -97,15 +138,44 @@ pub(crate) fn consume_device_code(
     client_id: &str,
 ) -> Result<(String, String, String)> {
     let pk = format!("{PK_DEVICE_PREFIX}{device_code}");
-    let rec: StoredDeviceCode = store
-        .get_json(store.ids.idp_tokens, &pk, SK_META)?
-        .ok_or(Error::Unauthorized)?;
-    if rec.expires_at_sec <= now_secs() || rec.client_id != client_id || rec.denied {
-        return Err(Error::Unauthorized);
-    }
-    let Some(user_id) = rec.authorized_user_id else {
-        return Err(Error::Conflict("authorization_pending".into()));
+    let mut expr_attr_values = BTreeMap::new();
+    expr_attr_values.insert(
+        ":approved".to_owned(),
+        AttributeValue::S(STATE_APPROVED.to_owned()),
+    );
+    expr_attr_values.insert(":cid".to_owned(), AttributeValue::S(client_id.to_owned()));
+    let cond = ConditionExpr {
+        expression: "attribute_exists(pk) AND device_state = :approved AND client_id = :cid"
+            .to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values,
     };
-    store.delete_item(store.ids.idp_tokens, &pk, SK_META)?;
-    Ok((rec.tenant, user_id, rec.scope))
+    match store.delete_item_if_returning_old::<StoredDeviceCode>(
+        store.ids.idp_tokens,
+        &pk,
+        SK_META,
+        cond,
+    ) {
+        Ok(Some(rec)) => {
+            if rec.expires_at_sec <= now_secs() || rec.client_id != client_id || rec.denied {
+                return Err(Error::Unauthorized);
+            }
+            let user_id = rec.authorized_user_id.ok_or(Error::Unauthorized)?;
+            Ok((rec.tenant, user_id, rec.scope))
+        }
+        Ok(None) => Err(Error::Unauthorized),
+        Err(Error::Conflict(_)) => {
+            if let Some(rec) =
+                store.get_json::<StoredDeviceCode>(store.ids.idp_tokens, &pk, SK_META)?
+                && rec.expires_at_sec > now_secs()
+                && rec.client_id == client_id
+                && !rec.denied
+                && rec.authorized_user_id.is_none()
+            {
+                return Err(Error::Conflict("authorization_pending".into()));
+            }
+            Err(Error::Unauthorized)
+        }
+        Err(other) => Err(other),
+    }
 }

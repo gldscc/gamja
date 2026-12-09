@@ -399,7 +399,13 @@ impl Authorizer {
 
         match principal.kind() {
             PrincipalKind::RoleSession => {
-                if let Some(role_name) = principal.role_name()
+                // Fail closed: an OIDC bearer RoleSession must have gone through verified
+                // role assumption (carrying a non-empty role_session_name), never raw `aud`
+                // pass-through.
+                let bearer_role_verified = principal.auth_method() != AuthMethod::OidcBearer
+                    || principal.role_session_name().is_some_and(|s| !s.is_empty());
+                if bearer_role_verified
+                    && let Some(role_name) = principal.role_name()
                     && let Some(bundle) = self
                         .store
                         .load_role_bundle(principal.namespace(), role_name)?

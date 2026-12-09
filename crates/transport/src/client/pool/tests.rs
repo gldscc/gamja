@@ -233,3 +233,87 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     assert!(pool.peer_connection_cache_len() <= DEFAULT_PEER_CONNECTION_CACHE_CAPACITY);
     Ok(())
 }
+
+#[test]
+fn agent_pool_group_endpoint_fails_closed_for_unmapped_group_in_multi_agent_pool() -> Result<()> {
+    let pair = crate::tests::mtls_pair("pool-failclosed", PeerRole::Agent, PeerRole::Console)?;
+    let cfg = AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?;
+    let g1 = ReplicaGroupId([1; 16]);
+    let g2 = ReplicaGroupId([2; 16]);
+
+    // 1. Single-endpoint direct mode (empty group_leaders, 1 endpoint) routes to the sole agent.
+    let direct = AgentPool::direct(ep("agent-0", 1, 18_100, true), cfg.clone())?;
+    assert_eq!(direct.group_endpoint(g1)?.node_id, "agent-0");
+    assert!(direct.try_group_endpoint(g1).is_none());
+
+    // 2. Multi-agent pool with empty group_leaders: try_group_endpoint returns None so
+    //    controller-backed callers refresh topology on demand, while group_endpoint still
+    //    supports pre-group bootstrap via primary selection.
+    let pool = AgentPool::new(
+        vec![
+            ep("agent-a", 1, 18_101, true),
+            ep("agent-b", 2, 18_102, false),
+        ],
+        cfg,
+    )?;
+    assert!(pool.try_group_endpoint(g1).is_none());
+    assert_eq!(pool.group_endpoint(g1)?.node_id, "agent-a");
+
+    // 3. Multi-agent pool with only g1 mapped MUST fail closed for newly allocated g2.
+    let g1_rec = ReplicaGroupRecord {
+        group_id: g1,
+        leader_replica: ReplicaId([1; 16]),
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![ReplicaId([1; 16])],
+        erasure: None,
+        last_promotion_ms: 1,
+        sub_quorum_fail_closed: false,
+    };
+    let g2_rec = ReplicaGroupRecord {
+        group_id: g2,
+        leader_replica: ReplicaId([2; 16]),
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![ReplicaId([2; 16])],
+        erasure: None,
+        last_promotion_ms: 2,
+        sub_quorum_fail_closed: false,
+    };
+    pool.replace_group_leaders(1, std::slice::from_ref(&g1_rec))?;
+    assert_eq!(pool.group_endpoint(g1)?.node_id, "agent-a");
+    assert!(matches!(
+        pool.group_endpoint(g2),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // 4. Sub-quorum fail-closed group MUST fail closed even when endpoints are ready.
+    let mut g2_closed = g2_rec.clone();
+    g2_closed.sub_quorum_fail_closed = true;
+    pool.replace_group_leaders(2, &[g1_rec.clone(), g2_closed.clone()])?;
+    assert!(matches!(
+        pool.group_endpoint(g2),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // 5. All groups sub-quorum fail-closed => group_leaders becomes empty, MUST still fail closed
+    //    (never falling back to pool primary once replica-group topology has been published).
+    let mut g1_closed = g1_rec.clone();
+    g1_closed.sub_quorum_fail_closed = true;
+    pool.replace_group_leaders(3, &[g1_closed, g2_closed])?;
+    assert!(matches!(
+        pool.group_endpoint(g1),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        pool.group_endpoint(g2),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        pool.require_group_endpoint(g2),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // 6. Once topology refreshes with healthy g2 -> agent-b, group_endpoint resolves to agent-b.
+    pool.replace_group_leaders(4, &[g1_rec, g2_rec])?;
+    assert_eq!(pool.group_endpoint(g2)?.node_id, "agent-b");
+    Ok(())
+}

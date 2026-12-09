@@ -74,8 +74,10 @@ pub(super) fn is_id_vault_control_path(path: &str) -> bool {
 
 pub(super) fn is_id_vault_data_path(method: &str, path: &str) -> bool {
     (method.eq_ignore_ascii_case("POST") && path == "/sts")
+        || (method.eq_ignore_ascii_case("GET") && path == "/verify-email")
         || path.starts_with("/.well-known/")
         || path.starts_with("/oauth/")
+        || path.starts_with("/oauth2/")
         || path.starts_with("/v1/secret/data/")
         || path == "/v1/auth/kubernetes/login"
         || path == "/v1/auth/jwt/login"

@@ -90,13 +90,21 @@ impl DirectoryService {
     }
 
     pub fn create_user(&self, req: &CreateUserReq) -> Result<UserRecord> {
+        let password_hash = req.password.as_deref().map(hash_password).transpose()?;
+        self.create_user_with_hash(req, password_hash)
+    }
+
+    pub fn create_user_with_hash(
+        &self,
+        req: &CreateUserReq,
+        password_hash: Option<String>,
+    ) -> Result<UserRecord> {
         let (email, _) = canonicalize_email(&req.email)?;
         validate_principal_tags(&req.principal_tags)?;
         let tenant = self.get_or_default_tenant(&req.tenant)?;
         if !is_email_allowed(&email, &tenant.email_policy.allowed_email_domains)? {
             return Err(Error::Unauthorized);
         }
-        let password_hash = req.password.as_deref().map(hash_password).transpose()?;
         let now = now_ms();
         let user = UserRecord {
             tenant: req.tenant.clone(),
@@ -119,8 +127,27 @@ impl DirectoryService {
             scim_groups: Vec::new(),
             scim_roles: Vec::new(),
         };
-        self.put_user(&user)?;
+        self.put_user_if_absent(&user)?;
         Ok(user)
+    }
+
+    pub fn put_user_if_absent(&self, user: &UserRecord) -> Result<()> {
+        validate_principal_tags(&user.principal_tags)?;
+        let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
+        let entity_sk = format!("{}#{}", user.tenant, user.user_id);
+        let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
+        self.store
+            .put_json_if_absent(self.store.ids.idp_directory, &pk, SK_META, user, |item| {
+                item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
+                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
+                if let Some(email_pk) = gsi_email {
+                    item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
+                }
+                item.insert(
+                    "updated_at_ms".to_owned(),
+                    AttributeValue::N(user.updated_at_ms.to_string()),
+                );
+            })
     }
 
     pub fn put_user(&self, user: &UserRecord) -> Result<()> {
@@ -135,6 +162,10 @@ impl DirectoryService {
                 if let Some(email_pk) = gsi_email {
                     item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
                 }
+                item.insert(
+                    "updated_at_ms".to_owned(),
+                    AttributeValue::N(user.updated_at_ms.to_string()),
+                );
             })
     }
 
@@ -157,13 +188,14 @@ impl DirectoryService {
     }
 
     pub fn set_user_totp_secret(&self, tenant: &str, user_id: &str, secret: &[u8]) -> Result<()> {
-        let mut user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
         let dek = self.keys.tenant_dek(SYSTEM_TENANT)?;
         let aad = format!("user-totp\0{tenant}\0{user_id}");
-        let sealed = seal_aead(&dek, aad.as_bytes(), secret, 1)?;
-        user.totp_sealed_b64 = Some(STANDARD.encode(&sealed));
-        user.updated_at_ms = now_ms();
-        self.put_user(&user)
+        let sealed = STANDARD.encode(seal_aead(&dek, aad.as_bytes(), secret, 1)?);
+        self.update_user_cas(tenant, user_id, |user| {
+            user.totp_sealed_b64 = Some(sealed.clone());
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn add_user_passkey(
@@ -172,12 +204,106 @@ impl DirectoryService {
         user_id: &str,
         cred: PasskeyCredential,
     ) -> Result<()> {
-        let mut user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
-        user.passkeys
-            .retain(|p| p.credential_id_b64 != cred.credential_id_b64);
-        user.passkeys.push(cred);
-        user.updated_at_ms = now_ms();
-        self.put_user(&user)
+        self.update_user_cas(tenant, user_id, |user| {
+            user.passkeys
+                .retain(|p| p.credential_id_b64 != cred.credential_id_b64);
+            user.passkeys.push(cred.clone());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Atomically read-modify-write a `UserRecord` using optimistic CAS on `updated_at_ms`
+    /// (with legacy fallback on `attribute_not_exists(updated_at_ms) AND payload = :prev_payload`).
+    pub fn update_user_cas<F>(&self, tenant: &str, user_id: &str, mut f: F) -> Result<UserRecord>
+    where
+        F: FnMut(&mut UserRecord) -> Result<()>,
+    {
+        let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
+        for _ in 0..8 {
+            let (mut user, raw_prev): (UserRecord, String) = self
+                .store
+                .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
+                .ok_or(Error::NotFound)?;
+            let prev_updated = user.updated_at_ms;
+            f(&mut user)?;
+            user.updated_at_ms = now_ms().max(prev_updated.saturating_add(1));
+            match self.put_user_cas(&user, prev_updated, &raw_prev) {
+                Ok(()) => return Ok(user),
+                Err(Error::Conflict(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict("concurrent user update conflict".into()))
+    }
+
+    fn put_user_cas(&self, user: &UserRecord, prev_updated: u64, prev_payload: &str) -> Result<()> {
+        validate_principal_tags(&user.principal_tags)?;
+        let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
+        let entity_sk = format!("{}#{}", user.tenant, user.user_id);
+        let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
+        let mut expr_attr_values = BTreeMap::new();
+        expr_attr_values.insert(
+            ":prev".to_owned(),
+            AttributeValue::N(prev_updated.to_string()),
+        );
+        expr_attr_values.insert(
+            ":prev_payload".to_owned(),
+            AttributeValue::S(prev_payload.to_owned()),
+        );
+        let cond = contracts::table::ConditionExpr {
+            expression: "attribute_exists(pk) AND (updated_at_ms = :prev OR (attribute_not_exists(updated_at_ms) AND payload = :prev_payload))".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values,
+        };
+        self.store.put_json_if(
+            self.store.ids.idp_directory,
+            &pk,
+            SK_META,
+            user,
+            cond,
+            |item| {
+                item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
+                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
+                if let Some(email_pk) = gsi_email {
+                    item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
+                }
+                item.insert(
+                    "updated_at_ms".to_owned(),
+                    AttributeValue::N(user.updated_at_ms.to_string()),
+                );
+            },
+        )
+    }
+
+    /// Conditionally advance a passkey's signature counter using optimistic concurrency
+    /// on `updated_at_ms` (and legacy payload fallback) so concurrent assertion replays
+    /// cannot regress `sign_count`.
+    pub fn advance_passkey_sign_count(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        cred_id: &str,
+        expected_prev: u32,
+        new_sign_count: u32,
+    ) -> Result<()> {
+        self.update_user_cas(tenant, user_id, |user| {
+            let pk_cred = user
+                .passkeys
+                .iter_mut()
+                .find(|p| p.credential_id_b64 == cred_id)
+                .ok_or(Error::Unauthorized)?;
+            if pk_cred.sign_count != expected_prev || new_sign_count <= pk_cred.sign_count {
+                return Err(Error::Unauthorized);
+            }
+            pk_cred.sign_count = new_sign_count;
+            Ok(())
+        })
+        .map(|_| ())
+        .map_err(|e| match e {
+            Error::Conflict(_) => Error::Unauthorized,
+            other => other,
+        })
     }
 
     pub fn set_user_status(
@@ -186,11 +312,10 @@ impl DirectoryService {
         user_id: &str,
         status: UserStatus,
     ) -> Result<UserRecord> {
-        let mut user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
-        user.status = status;
-        user.updated_at_ms = now_ms();
-        self.put_user(&user)?;
-        Ok(user)
+        self.update_user_cas(tenant, user_id, |user| {
+            user.status = status;
+            Ok(())
+        })
     }
 
     pub fn create_group(
@@ -290,12 +415,21 @@ impl DirectoryService {
 
     pub fn upsert_client(
         &self,
-        mut client: OAuthClientRecord,
+        client: OAuthClientRecord,
         raw_secret: Option<&str>,
     ) -> Result<OAuthClientRecord> {
+        let hash = raw_secret.map(hash_password).transpose()?;
+        self.upsert_client_with_hash(client, hash)
+    }
+
+    pub fn upsert_client_with_hash(
+        &self,
+        mut client: OAuthClientRecord,
+        client_secret_hash: Option<String>,
+    ) -> Result<OAuthClientRecord> {
         validate_principal_tags(&client.principal_tags)?;
-        if let Some(secret) = raw_secret {
-            client.client_secret_hash = Some(hash_password(secret)?);
+        if let Some(hash) = client_secret_hash {
+            client.client_secret_hash = Some(hash);
         }
         let pk = format!("{PK_CLIENT_PREFIX}{}#{}", client.tenant, client.client_id);
         let gsi_cid = format!("{}#{}", client.tenant, client.client_id);

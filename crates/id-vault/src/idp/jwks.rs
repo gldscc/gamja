@@ -22,8 +22,15 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub(crate) const PK_JWKS_PREFIX: &str = "OIDC#JWKS";
-use crate::tables::SYSTEM_TENANT;
+use crate::{idp::directory::DirectoryService, tables::SYSTEM_TENANT};
 pub(crate) const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
+pub const VAULT_BEARER_AUDIENCE: &str = "gamja-id-vault";
+pub const TOKEN_USE_ACCESS: &str = "access";
+pub const TOKEN_USE_VAULT: &str = "vault";
+pub const TOKEN_PURPOSE_INTERACTIVE: &str = "interactive";
+pub const TOKEN_PURPOSE_EXCHANGED: &str = "exchanged";
+pub const TOKEN_PURPOSE_CLIENT: &str = "client_credentials";
+pub const TOKEN_PURPOSE_VAULT: &str = "vault";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AwsTagsClaim {
@@ -51,6 +58,18 @@ pub struct OidcClaims {
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_use: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_aud: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_role: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_tags: BTreeMap<String, String>,
     #[serde(
         rename = "https://aws.amazon.com/tags",
         skip_serializing_if = "Option::is_none"
@@ -63,12 +82,18 @@ pub(crate) struct ClaimsInput<'a> {
     pub(crate) tenant: &'a str,
     pub(crate) sub: &'a str,
     pub(crate) aud: &'a str,
+    pub(crate) token_use: &'a str,
+    pub(crate) token_purpose: &'a str,
+    pub(crate) auth_time: Option<u64>,
+    pub(crate) source_aud: Option<String>,
+    pub(crate) vault_role: Option<String>,
     pub(crate) email: Option<String>,
     pub(crate) email_verified: Option<bool>,
     pub(crate) groups: Vec<String>,
     pub(crate) scope: Option<String>,
     pub(crate) nonce: Option<String>,
     pub(crate) tags: &'a BTreeMap<String, String>,
+    pub(crate) session_tags: &'a BTreeMap<String, String>,
     pub(crate) transitive_tag_keys: &'a [String],
 }
 
@@ -97,6 +122,12 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
         groups: input.groups.clone(),
         scope: input.scope.clone(),
         nonce: input.nonce.clone(),
+        token_use: Some(input.token_use.to_owned()),
+        token_purpose: Some(input.token_purpose.to_owned()),
+        auth_time: input.auth_time,
+        source_aud: input.source_aud.clone(),
+        vault_role: input.vault_role.clone(),
+        session_tags: input.session_tags.clone(),
         aws_tags,
     })
 }
@@ -196,7 +227,16 @@ pub fn sign_jwt(store: &VaultStore, keys: &KeyHierarchy, claims: &OidcClaims) ->
     encode(&hdr, claims, &key).map_err(|_| Error::backend_message("JWT signing failed"))
 }
 
-pub fn verify_access_token(store: &VaultStore, issuer: &str, token: &str) -> Result<OidcClaims> {
+/// Verify an ES256 JWT against a strict list of expected audiences (fail-closed `aud` validation).
+pub fn verify_token_with_audience(
+    store: &VaultStore,
+    issuer: &str,
+    token: &str,
+    expected_aud: &[&str],
+) -> Result<OidcClaims> {
+    if expected_aud.is_empty() || expected_aud.iter().any(|a| a.is_empty()) {
+        return Err(Error::Unauthorized);
+    }
     let hdr = jsonwebtoken::decode_header(token).map_err(|_| Error::Unauthorized)?;
     let kid = hdr.kid.ok_or(Error::Unauthorized)?;
     if hdr.alg != Algorithm::ES256 {
@@ -210,7 +250,83 @@ pub fn verify_access_token(store: &VaultStore, issuer: &str, token: &str) -> Res
         DecodingKey::from_ec_components(&jwk.x_b64, &jwk.y_b64).map_err(|_| Error::Unauthorized)?;
     let mut val = Validation::new(Algorithm::ES256);
     val.set_issuer(&[issuer]);
-    val.validate_aud = false;
+    val.set_audience(expected_aud);
     let data = decode::<OidcClaims>(token, &key, &val).map_err(|_| Error::Unauthorized)?;
     Ok(data.claims)
+}
+
+/// Verify a Vault-scoped bearer token (`aud == VAULT_BEARER_AUDIENCE`, `token_use == "vault"`).
+pub fn verify_vault_bearer_token(
+    store: &VaultStore,
+    issuer: &str,
+    token: &str,
+) -> Result<OidcClaims> {
+    let claims = verify_token_with_audience(store, issuer, token, &[VAULT_BEARER_AUDIENCE])?;
+    if claims.token_use.as_deref() != Some(TOKEN_USE_VAULT) {
+        return Err(Error::Unauthorized);
+    }
+    if claims.vault_role.as_deref().is_none_or(str::is_empty) {
+        return Err(Error::Unauthorized);
+    }
+    if claims
+        .source_aud
+        .as_deref()
+        .is_none_or(|a| a.is_empty() || a == VAULT_BEARER_AUDIENCE)
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(claims)
+}
+
+/// Verify an OIDC access token whose `aud` must match an enabled registered OAuth client in the
+/// token's tenant (never disabling `aud` validation).
+pub fn verify_access_token(
+    store: &VaultStore,
+    dir: &DirectoryService,
+    issuer: &str,
+    token: &str,
+) -> Result<OidcClaims> {
+    let (tenant, aud) = peek_unverified_tenant_and_aud(token)?;
+    if aud.is_empty() || aud == VAULT_BEARER_AUDIENCE {
+        return Err(Error::Unauthorized);
+    }
+    let client = dir
+        .get_client(&tenant, &aud)?
+        .filter(|c| c.enabled)
+        .ok_or(Error::Unauthorized)?;
+    let claims = verify_token_with_audience(store, issuer, token, &[&client.client_id])?;
+    if claims.tenant != tenant {
+        return Err(Error::Unauthorized);
+    }
+    if let Some(ref tu) = claims.token_use
+        && tu != TOKEN_USE_ACCESS
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(claims)
+}
+
+fn peek_unverified_tenant_and_aud(token: &str) -> Result<(String, String)> {
+    let mut parts = token.split('.');
+    let _hdr = parts.next().ok_or(Error::Unauthorized)?;
+    let payload_b64 = parts.next().ok_or(Error::Unauthorized)?;
+    let _sig = parts.next().ok_or(Error::Unauthorized)?;
+    if parts.next().is_some() {
+        return Err(Error::Unauthorized);
+    }
+    let raw = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| Error::Unauthorized)?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| Error::Unauthorized)?;
+    let tenant = v
+        .get("tenant")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Unauthorized)?;
+    let aud = v
+        .get("aud")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Unauthorized)?;
+    Ok((tenant.to_owned(), aud.to_owned()))
 }

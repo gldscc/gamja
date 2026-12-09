@@ -973,7 +973,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     assert_eq!(
         ctrl_cli
             .create_table(&CreateTableRequest {
-                schema: sch,
+                schema: sch.clone(),
                 initial_partitions: 1
             })?
             .directory
@@ -1033,6 +1033,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     )?;
     pool.replace_group_leaders(1, &groups[..1])?;
     let pooled = pool.pooled_table_with_controller(ctrl_cli);
+    pooled.put_cached_schema(sch)?;
     pooled.put_cached_directory(d1)?;
 
     pooled.put_item(&put_req(tid, "pk-z", "sk-1", "upper", ReturnValues::None))?;

@@ -118,7 +118,7 @@ impl LiveTableBackend {
                     .ok_or(Error::NotFound)?
             }
         };
-        self.pool.table_client_for_group(range.group_id)
+        self.pooled.table_client_for_group(range.group_id)
     }
 }
 
@@ -138,8 +138,11 @@ impl TableControlPlane for LiveTableBackend {
             )));
         }
         let reply = if let Some(ctrl) = &self.controller {
-            ctrl.create_table(req)
-                .map_err(DynamoErrorMapper::from_model_error)?
+            let reply = ctrl
+                .create_table(req)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let _ = self.pooled.refresh_topology();
+            reply
         } else {
             let client = self
                 .pool
@@ -196,6 +199,7 @@ impl TableControlPlane for LiveTableBackend {
                 "access to platform-managed table '{table_name}' is forbidden"
             )));
         }
+        let _ = self.pooled.ensure_directory_topology(&reply.directory);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
         let _ = self.pooled.put_cached_directory(reply.directory.clone());
         Ok(reply)
@@ -1183,5 +1187,275 @@ mod tests {
         assert!(backend.describe_table("alpha").is_err());
 
         srv.shutdown().unwrap();
+    }
+
+    #[test]
+    fn create_table_refreshes_agent_pool_group_leaders_before_immediate_put_item() {
+        use contracts::{
+            agent::NodeState,
+            controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+            replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
+            table::{PutItemReq, PutItemResp, ReturnValues, TablePort},
+        };
+        use std::sync::atomic::AtomicBool;
+        use transport::{
+            ControllerClient, ControllerHandler, ControllerHttpResponse, start_controller_tls,
+        };
+
+        struct GroupScopedPort {
+            owns_table: bool,
+            puts: Arc<AtomicUsize>,
+        }
+        impl TestTablePort for GroupScopedPort {
+            fn put_item(&self, _req: &PutItemReq) -> model::Result<PutItemResp> {
+                self.puts.fetch_add(1, Ordering::AcqRel);
+                if self.owns_table {
+                    Ok(PutItemResp { attributes: None })
+                } else {
+                    Err(Error::NotFound)
+                }
+            }
+        }
+        impl_table_port!(GroupScopedPort);
+        impl VectorSearchPort for GroupScopedPort {
+            fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+                Err(Error::NotFound)
+            }
+            fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+                Err(Error::NotFound)
+            }
+        }
+        impl StreamConsumerPort for GroupScopedPort {
+            fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
+                Err(Error::NotFound)
+            }
+            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (ca, sc, sk, cc, ck) = test_mtls_pems();
+        let puts_a = Arc::new(AtomicUsize::new(0));
+        let puts_b = Arc::new(AtomicUsize::new(0));
+        // Primary agent-a does NOT host the newly created table; non-primary agent-b does.
+        let port_a = Arc::new(GroupScopedPort {
+            owns_table: false,
+            puts: Arc::clone(&puts_a),
+        });
+        let port_b = Arc::new(GroupScopedPort {
+            owns_table: true,
+            puts: Arc::clone(&puts_b),
+        });
+        let bind_zero = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let srv_a = start_multiplex_tls(
+            ServerConfig::mtls(bind_zero),
+            MultiplexServices::default().with_table(TableServices::from_ports(
+                port_a.clone(),
+                port_a.clone(),
+                port_a,
+            )),
+            &sc,
+            &sk,
+            &ca,
+        )
+        .unwrap();
+        let srv_b = start_multiplex_tls(
+            ServerConfig::mtls(bind_zero),
+            MultiplexServices::default().with_table(TableServices::from_ports(
+                port_b.clone(),
+                port_b.clone(),
+                port_b,
+            )),
+            &sc,
+            &sk,
+            &ca,
+        )
+        .unwrap();
+
+        let rep_a = ReplicaId([1; 16]);
+        let rep_b = ReplicaId([2; 16]);
+        let g1 = ReplicaGroupId([10; 16]);
+        let g2 = ReplicaGroupId([20; 16]);
+        let g1_rec = ReplicaGroupRecord {
+            group_id: g1,
+            leader_replica: rep_a,
+            term: AuthorityTerm(1),
+            members: vec![rep_a],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        };
+        let g2_rec = ReplicaGroupRecord {
+            group_id: g2,
+            leader_replica: rep_b,
+            term: AuthorityTerm(1),
+            members: vec![rep_b],
+            erasure: None,
+            last_promotion_ms: 2,
+            sub_quorum_fail_closed: false,
+        };
+
+        let created = Arc::new(AtomicBool::new(false));
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let created_h = Arc::clone(&created);
+        let discover_h = Arc::clone(&discover_calls);
+        let addr_a_str = srv_a.address().to_string();
+        let addr_b_str = srv_b.address().to_string();
+        let g1_h = g1_rec.clone();
+        let g2_h = g2_rec.clone();
+        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let created = Arc::clone(&created_h);
+            let discover = Arc::clone(&discover_h);
+            let addr_a = addr_a_str.clone();
+            let addr_b = addr_b_str.clone();
+            let g1 = g1_h.clone();
+            let g2 = g2_h.clone();
+            Box::pin(async move {
+                match req.path.as_str() {
+                    "/v1/ctrl/tables/create" => {
+                        let body: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
+                        created.store(true, Ordering::Release);
+                        let reply = CreateTableReply {
+                            directory: PartitionDirectorySnapshot {
+                                table_id: body.schema.id,
+                                epoch: 1,
+                                partitions: vec![PartitionRange {
+                                    id: PartitionId(1),
+                                    table_id: body.schema.id,
+                                    start_key: vec![],
+                                    end_key: None,
+                                    group_id: g2.group_id,
+                                    epoch: 1,
+                                }],
+                            },
+                            schema: body.schema,
+                        };
+                        ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                    }
+                    "/v1/ctrl/discover" => {
+                        discover.fetch_add(1, Ordering::AcqRel);
+                        let has_g2 = created.load(Ordering::Acquire);
+                        let reply = DiscoverReply {
+                            revision: if has_g2 { 2 } else { 1 },
+                            leader_id: rep_a,
+                            leader_addr: "https://127.0.0.1:7443".into(),
+                            controller_seeds: vec![],
+                            agents: vec![
+                                AgentRecord {
+                                    replica_id: rep_a,
+                                    node_id: "agent-a".into(),
+                                    pool_id: "01".repeat(16),
+                                    rack: "rack-1".into(),
+                                    rpc_addr: addr_a,
+                                    metrics_addr: None,
+                                    role: ReplicaRole::Primary,
+                                    node_state: NodeState::Active,
+                                    last_heartbeat_ms: 1000,
+                                    last_status: None,
+                                    zone: None,
+                                    media_class: None,
+                                    tier_role: None,
+                                    labels: Default::default(),
+                                    primary_affinity: None,
+                                },
+                                AgentRecord {
+                                    replica_id: rep_b,
+                                    node_id: "agent-b".into(),
+                                    pool_id: "01".repeat(16),
+                                    rack: "rack-2".into(),
+                                    rpc_addr: addr_b,
+                                    metrics_addr: None,
+                                    role: ReplicaRole::Follower,
+                                    node_state: NodeState::Active,
+                                    last_heartbeat_ms: 1000,
+                                    last_status: None,
+                                    zone: None,
+                                    media_class: None,
+                                    tier_role: None,
+                                    labels: Default::default(),
+                                    primary_affinity: None,
+                                },
+                            ],
+                            replica_groups: if has_g2 { vec![g1, g2] } else { vec![g1] },
+                        };
+                        ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                    }
+                    _ => ControllerHttpResponse::json(404, b"{}".to_vec()),
+                }
+            })
+        });
+        let ctrl_srv = start_controller_tls(
+            ServerConfig::mtls(bind_zero),
+            MultiplexServices::default().with_controller_api(handler),
+            &sc,
+            &sk,
+            &ca,
+        )
+        .unwrap();
+        let ctrl = ControllerClient::connect_mtls(
+            vec![format!("https://{}", ctrl_srv.address())],
+            &ca,
+            &cc,
+            &ck,
+        )
+        .unwrap();
+
+        let ep_a = AgentEndpoint {
+            node_id: "agent-a".into(),
+            replica_id: Some(rep_a),
+            address: srv_a.address(),
+            is_primary: true,
+            ready: true,
+        };
+        let ep_b = AgentEndpoint {
+            node_id: "agent-b".into(),
+            replica_id: Some(rep_b),
+            address: srv_b.address(),
+            is_primary: false,
+            ready: true,
+        };
+        let pool = AgentPool::new(
+            vec![ep_a.clone(), ep_b.clone()],
+            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
+        )
+        .unwrap();
+        pool.replace_topology(1, vec![ep_a, ep_b], &[g1_rec])
+            .unwrap();
+        assert!(pool.group_endpoint(g2).is_err());
+
+        let backend = LiveTableBackend::with_cache_capacity(pool.clone(), Some(ctrl), 8);
+        let schema = make_schema(783, "split_tbl", false, 5, 5);
+        backend
+            .create_table(&CreateTableRequest {
+                schema: schema.clone(),
+                initial_partitions: 1,
+            })
+            .unwrap();
+
+        // CreateTable MUST have refreshed AgentPool.group_leaders immediately without background polling.
+        assert_eq!(discover_calls.load(Ordering::Acquire), 1);
+        assert_eq!(pool.group_endpoint(g2).unwrap().node_id, "agent-b");
+
+        // Immediate PutItem deterministically routes to agent-b (0 calls to wrong primary agent-a).
+        let mut item = contracts::table::Item::new();
+        item.insert(
+            "pk".into(),
+            contracts::table::AttributeValue::S("k-000".into()),
+        );
+        backend
+            .pooled
+            .put_item(&PutItemReq {
+                table_id: schema.id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+        assert_eq!(puts_a.load(Ordering::Acquire), 0);
+        assert_eq!(puts_b.load(Ordering::Acquire), 1);
+
+        ctrl_srv.shutdown().unwrap();
+        srv_a.shutdown().unwrap();
+        srv_b.shutdown().unwrap();
     }
 }

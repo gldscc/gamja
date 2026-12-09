@@ -1401,3 +1401,217 @@ fn with_partition_moved_retry_respects_bound_and_never_retries_outcome_unknown()
     assert_eq!(unk_refreshes.load(Ordering::Acquire), 0);
     assert_eq!(unk_attempts.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Result<()> {
+    use crate::{ControllerHandler, ControllerHttpResponse, start_controller_tls};
+    use contracts::{
+        agent::NodeState,
+        controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+        replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    };
+
+    let pair = crate::tests::mtls_pair(
+        "pooled-ondemand-refresh",
+        pki::PeerRole::Agent,
+        pki::PeerRole::GatewayTable,
+    )?;
+    let tid = TableId(783);
+    let schema = sample_schema(783);
+    let group1 = ReplicaGroupId([11; 16]);
+    let group2 = ReplicaGroupId([22; 16]);
+    let rep_a = ReplicaId([1; 16]);
+    let rep_b = ReplicaId([2; 16]);
+
+    let agent_a = Arc::new(PartitionAgent::new(&[], &[], &[], vec![], vec![]));
+    let agent_b = Arc::new(PartitionAgent::new(&[], &[], &[], vec![], vec![]));
+    let srv_a = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(agent_a.clone(), agent_a.clone(), agent_a.clone())
+                .with_directory(agent_a.clone()),
+        ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
+    )?;
+    let srv_b = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(agent_b.clone(), agent_b.clone(), agent_b.clone())
+                .with_directory(agent_b.clone()),
+        ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
+    )?;
+
+    let ep_a = AgentEndpoint {
+        node_id: "agent-a".into(),
+        replica_id: Some(rep_a),
+        address: srv_a.address(),
+        is_primary: true,
+        ready: true,
+    };
+    let ep_b = AgentEndpoint {
+        node_id: "agent-b".into(),
+        replica_id: Some(rep_b),
+        address: srv_b.address(),
+        is_primary: false,
+        ready: true,
+    };
+    let g1_rec = ReplicaGroupRecord {
+        group_id: group1,
+        leader_replica: rep_a,
+        term: AuthorityTerm(1),
+        members: vec![rep_a],
+        erasure: None,
+        last_promotion_ms: 1,
+        sub_quorum_fail_closed: false,
+    };
+    let g2_rec = ReplicaGroupRecord {
+        group_id: group2,
+        leader_replica: rep_b,
+        term: AuthorityTerm(1),
+        members: vec![rep_b],
+        erasure: None,
+        last_promotion_ms: 2,
+        sub_quorum_fail_closed: false,
+    };
+
+    // Mock controller returns both groups on /v1/ctrl/discover (revision 2).
+    let discover_calls = Arc::new(AtomicUsize::new(0));
+    let discover_calls_h = Arc::clone(&discover_calls);
+    let addr_a_str = srv_a.address().to_string();
+    let addr_b_str = srv_b.address().to_string();
+    let g1_h = g1_rec.clone();
+    let g2_h = g2_rec.clone();
+    let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let calls = Arc::clone(&discover_calls_h);
+        let addr_a = addr_a_str.clone();
+        let addr_b = addr_b_str.clone();
+        let g1 = g1_h.clone();
+        let g2 = g2_h.clone();
+        Box::pin(async move {
+            if req.path == "/v1/ctrl/discover" {
+                calls.fetch_add(1, Ordering::AcqRel);
+                let reply = DiscoverReply {
+                    revision: 2,
+                    leader_id: rep_a,
+                    leader_addr: "https://127.0.0.1:7443".into(),
+                    controller_seeds: vec![],
+                    agents: vec![
+                        AgentRecord {
+                            replica_id: rep_a,
+                            node_id: "agent-a".into(),
+                            pool_id: "01".repeat(16),
+                            rack: "rack-1".into(),
+                            rpc_addr: addr_a,
+                            metrics_addr: None,
+                            role: ReplicaRole::Primary,
+                            node_state: NodeState::Active,
+                            last_heartbeat_ms: 1000,
+                            last_status: None,
+                            zone: None,
+                            media_class: None,
+                            tier_role: None,
+                            labels: Default::default(),
+                            primary_affinity: None,
+                        },
+                        AgentRecord {
+                            replica_id: rep_b,
+                            node_id: "agent-b".into(),
+                            pool_id: "01".repeat(16),
+                            rack: "rack-2".into(),
+                            rpc_addr: addr_b,
+                            metrics_addr: None,
+                            role: ReplicaRole::Follower,
+                            node_state: NodeState::Active,
+                            last_heartbeat_ms: 1000,
+                            last_status: None,
+                            zone: None,
+                            media_class: None,
+                            tier_role: None,
+                            labels: Default::default(),
+                            primary_affinity: None,
+                        },
+                    ],
+                    replica_groups: vec![g1, g2],
+                };
+                return ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap());
+            }
+            ControllerHttpResponse::json(
+                404,
+                crate::http_json::encode_status_error_body(404, "not found"),
+            )
+        })
+    });
+    let ctrl_srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
+    )?;
+    let ctrl = ControllerClient::connect_mtls(
+        vec![format!("https://{}", ctrl_srv.address())],
+        &pair.ca_pem,
+        &pair.cli_cert,
+        &pair.cli_key,
+    )?;
+
+    // Pool starts with ONLY group1 in group_leaders (stale topology before background poll).
+    let pool = AgentPool::new(
+        vec![ep_a.clone(), ep_b.clone()],
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+    )?;
+    pool.replace_topology(1, vec![ep_a, ep_b], &[g1_rec])?;
+    assert!(pool.group_endpoint(group2).is_err());
+
+    let cli = pool.pooled_table_with_controller(ctrl);
+    cli.put_cached_schema(schema)?;
+    cli.put_cached_directory(PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: PartitionId(1),
+            table_id: tid,
+            start_key: vec![],
+            end_key: None,
+            group_id: group2,
+            epoch: 1,
+        }],
+    })?;
+
+    // Immediate PutItem triggers on-demand topology refresh and routes deterministically to agent-b.
+    let mut item1 = Item::new();
+    item1.insert("pk".into(), AttributeValue::S("k-1".into()));
+    cli.put_item(&PutItemReq {
+        table_id: tid,
+        item: item1,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(discover_calls.load(Ordering::Acquire), 1);
+    assert_eq!(agent_a.rows.lock().len(), 0);
+    assert!(agent_b.rows.lock().contains_key("k-1"));
+    assert_eq!(pool.group_endpoint(group2)?.node_id, "agent-b");
+
+    // Second PutItem hits cached group_leaders with zero additional controller discover calls.
+    let mut item2 = Item::new();
+    item2.insert("pk".into(), AttributeValue::S("k-2".into()));
+    cli.put_item(&PutItemReq {
+        table_id: tid,
+        item: item2,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(discover_calls.load(Ordering::Acquire), 1);
+    assert_eq!(agent_a.rows.lock().len(), 0);
+    assert_eq!(agent_b.rows.lock().len(), 2);
+
+    ctrl_srv.shutdown()?;
+    srv_a.shutdown()?;
+    srv_b.shutdown()?;
+    Ok(())
+}

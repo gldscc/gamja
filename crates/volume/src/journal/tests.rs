@@ -164,6 +164,66 @@ fn embedded_binding_slot_validation_and_zero_external_files() -> Result<()> {
 }
 
 #[test]
+fn journal_queue_stats_are_shared_while_commit_queue_stats_are_store_local() -> Result<()> {
+    use model::io::{Class, with_class};
+
+    let dir = tempfile::tempdir()?;
+    let first = create_store(dir.path(), "first", 64 << 20, Limits::default());
+    let second = create_store(dir.path(), "second", 64 << 20, Limits::default());
+    approve_store(&first);
+    approve_store(&second);
+
+    let node = first.create_node_journal_admission(1, Duration::from_secs(2))?;
+    first.attach_node_journal_admission(node.clone())?;
+    second.attach_node_journal_admission(node)?;
+    let first_commit = first.commit_queue_stats();
+    let second_commit = second.commit_queue_stats();
+
+    let first_slot = with_class(Class::S3, || first.admit_journal())?;
+    let second_slot = with_class(Class::Block, || second.admit_journal())?;
+    thread::scope(|scope| -> Result<()> {
+        let pending = scope.spawn(|| with_class(Class::Nfs, || first.admit_journal()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let waiting = loop {
+            let stats = second.journal_queue_stats();
+            if stats.waiting == 1 {
+                break stats;
+            }
+            assert!(Instant::now() < deadline, "journal waiter did not register");
+            thread::yield_now();
+        };
+        assert_eq!(waiting, first.journal_queue_stats());
+        assert_eq!(waiting.classes[Class::Nfs as usize].waiting, 1);
+        drop(first_slot);
+        drop(pending.join().unwrap()?);
+        Ok(())
+    })?;
+    drop(second_slot);
+
+    let journal = second.journal_queue_stats();
+    assert_eq!(journal, first.journal_queue_stats());
+    assert!(journal.enabled);
+    assert_eq!((journal.waiting, journal.peak_waiting), (0, 1));
+    assert_eq!(journal.classes[Class::S3 as usize].started, 1);
+    assert_eq!(journal.classes[Class::Block as usize].started, 1);
+    let nfs = journal.classes[Class::Nfs as usize];
+    assert_eq!((nfs.queued, nfs.started), (1, 1));
+    assert_eq!(first.commit_queue_stats(), first_commit);
+    assert_eq!(second.commit_queue_stats(), second_commit);
+
+    with_class(Class::Control, || first.begin_write()?.abort())?;
+    let control = Class::Control as usize;
+    assert_eq!(
+        first.commit_queue_stats().classes[control].started,
+        first_commit.classes[control].started + 1
+    );
+    assert_eq!(second.commit_queue_stats(), second_commit);
+    assert_eq!(first.journal_queue_stats(), journal);
+    assert_eq!(second.journal_queue_stats(), journal);
+    Ok(())
+}
+
+#[test]
 fn journal_admission_borrowing_fairness_drain_and_fence_survival() -> Result<()> {
     use model::io::{Class, with_class};
     {

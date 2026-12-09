@@ -22,7 +22,7 @@ use contracts::table::{
 use model::{Error, Result};
 use serde::Serialize;
 use std::{cmp::Ordering, collections::HashMap, ffi::OsString};
-use transport::AgentPool;
+use transport::{AgentPool, ControllerClient};
 
 const VECTOR_USAGE: &str = "usage:
   gamja table vector create <table> [--table-id <id>] [--pk <attr[:string|number|binary]>] [--sk <attr[:string|number|binary]>] [--partitions <n>] [--dense <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4][:nlist]>] [--sparse <name:attr[:bm25|dot][:unicode|pretokenized][:k1_millis:b_millis]>] [--payload <name:attr:keyword|numeric|bool|tagset>] [--multivec <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4]>] [--dry-run]
@@ -92,10 +92,11 @@ fn cmd_hybrid(
     args: &[OsString],
     format: OutputFormat,
 ) -> Result<()> {
-    let (schema, dir, pool) = resolve_target_and_pool(conn, table)?;
+    let (schema, dir, pool, controller) = resolve_target_and_pool(conn, table)?;
     let req = build_hybrid_query_req(schema.id, args)?;
     let resp = dispatch_partitions(
         &pool,
+        controller.as_ref(),
         dir.as_ref(),
         |client| client.hybrid_query(&req),
         |r| merge_hybrid(r, req.fusion, req.top_k),
@@ -109,10 +110,11 @@ fn cmd_multivec(
     args: &[OsString],
     format: OutputFormat,
 ) -> Result<()> {
-    let (schema, dir, pool) = resolve_target_and_pool(conn, table)?;
+    let (schema, dir, pool, controller) = resolve_target_and_pool(conn, table)?;
     let req = build_multivec_query_req(schema.id, args)?;
     let resp = dispatch_partitions(
         &pool,
+        controller.as_ref(),
         dir.as_ref(),
         |client| client.multi_vector_query(&req),
         |r| merge_multivec(r, req.top_k),
@@ -134,25 +136,31 @@ fn resolve_schema_only(conn: &ConnectionFlags, table: &str) -> Result<TableSchem
 fn resolve_target_and_pool(
     conn: &ConnectionFlags,
     table: &str,
-) -> Result<(TableSchema, Option<PartitionDirectorySnapshot>, AgentPool)> {
+) -> Result<(
+    TableSchema,
+    Option<PartitionDirectorySnapshot>,
+    AgentPool,
+    Option<ControllerClient>,
+)> {
     match conn.connect_target()? {
         RemoteTarget::Controller(ctrl) => {
             let desc = resolve_controller_table(&ctrl, table)?;
             let pool = build_controller_agent_pool(conn, &ctrl)?;
-            Ok((desc.schema, Some(desc.directory), pool))
+            Ok((desc.schema, Some(desc.directory), pool, Some(ctrl)))
         }
         RemoteTarget::Agent(_) => {
             let pool = build_direct_pool(conn)?;
             let client = pool.table_client()?;
             let schema = resolve_agent_schema(&client, table)?;
             let dir = client.get_directory(schema.id).ok();
-            Ok((schema, dir, pool))
+            Ok((schema, dir, pool, None))
         }
     }
 }
 
 fn dispatch_partitions<R>(
     pool: &AgentPool,
+    controller: Option<&ControllerClient>,
     dir: Option<&PartitionDirectorySnapshot>,
     call: impl Fn(&transport::TableClient) -> Result<R>,
     merge: impl FnOnce(Vec<R>) -> Result<R>,
@@ -161,16 +169,12 @@ fn dispatch_partitions<R>(
         return call(&pool.table_client()?);
     };
     if let [only] = snapshot.partitions.as_slice() {
-        let client = pool
-            .table_client_for_group(only.group_id)
-            .or_else(|_| pool.table_client())?;
+        let client = pool.resolve_group_table_client(controller, only.group_id)?;
         return call(&client);
     }
     let mut responses = Vec::with_capacity(snapshot.partitions.len());
     for part in &snapshot.partitions {
-        let client = pool
-            .table_client_for_group(part.group_id)
-            .or_else(|_| pool.table_client())?;
+        let client = pool.resolve_group_table_client(controller, part.group_id)?;
         responses.push(call(&client)?);
     }
     merge(responses)
@@ -288,4 +292,146 @@ fn aggregate_plans(plans: &[QueryPlanInfo]) -> Option<QueryPlanInfo> {
         estimated_candidates,
         selectivity_bps,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        controller::ReplicaGroupRecord,
+        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+        table::{PartitionId, PartitionRange, TableId},
+    };
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use transport::{AgentEndpoint, AgentPoolConfig};
+
+    fn test_pool_with_g1() -> Result<(AgentPool, ReplicaGroupId, ReplicaGroupId)> {
+        let now = model::time::now_secs();
+        let (root, ca) = pki::CaAuthority::generate("cli-vector-test", now)?;
+        let kp = pki::generate_keypair_and_pop(|_| b"cli-vector-test".to_vec())?;
+        let leaf = ca.sign_leaf(&pki::LeafCertSpec {
+            serial: 1,
+            role: pki::PeerRole::Console,
+            node_id: "cli-test",
+            dns_names: &[],
+            ip_addrs: &[],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: 3600,
+            now_unix_secs: now,
+        })?;
+        let cfg = AgentPoolConfig::mtls(
+            root.cert_pem.as_bytes(),
+            leaf.cert_pem.as_bytes(),
+            kp.key_pem.as_bytes(),
+        )?;
+        let g1 = ReplicaGroupId([1; 16]);
+        let missing = ReplicaGroupId([99; 16]);
+        let r1 = ReplicaId([1; 16]);
+        let r2 = ReplicaId([2; 16]);
+        let ep1 = AgentEndpoint {
+            node_id: "agent-1".into(),
+            replica_id: Some(r1),
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 19_101)),
+            is_primary: true,
+            ready: true,
+        };
+        let ep2 = AgentEndpoint {
+            node_id: "agent-2".into(),
+            replica_id: Some(r2),
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 19_102)),
+            is_primary: false,
+            ready: true,
+        };
+        let pool = AgentPool::new(vec![ep1, ep2], cfg)?;
+        pool.replace_group_leaders(
+            1,
+            &[ReplicaGroupRecord {
+                group_id: g1,
+                leader_replica: r1,
+                term: AuthorityTerm(1),
+                members: vec![r1],
+                erasure: None,
+                last_promotion_ms: 1,
+                sub_quorum_fail_closed: false,
+            }],
+        )?;
+        Ok((pool, g1, missing))
+    }
+
+    #[test]
+    fn dispatch_partitions_fails_closed_for_unmapped_single_and_multi_partition() -> Result<()> {
+        let (pool, g1, missing) = test_pool_with_g1()?;
+        let tid = TableId(701);
+
+        // Single-partition directory pointing to an unmapped group MUST fail closed without
+        // invoking the operation on the pool primary.
+        let single_dir = PartitionDirectorySnapshot {
+            table_id: tid,
+            epoch: 1,
+            partitions: vec![PartitionRange {
+                id: PartitionId(1),
+                table_id: tid,
+                start_key: vec![],
+                end_key: None,
+                group_id: missing,
+                epoch: 1,
+            }],
+        };
+        let calls = AtomicUsize::new(0);
+        let err = dispatch_partitions(
+            &pool,
+            None,
+            Some(&single_dir),
+            |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        // Multi-partition directory with an unmapped second partition MUST fail closed instead
+        // of substituting pool primary for the missing group.
+        let multi_dir = PartitionDirectorySnapshot {
+            table_id: tid,
+            epoch: 1,
+            partitions: vec![
+                PartitionRange {
+                    id: PartitionId(1),
+                    table_id: tid,
+                    start_key: vec![],
+                    end_key: Some(vec![b'm']),
+                    group_id: g1,
+                    epoch: 1,
+                },
+                PartitionRange {
+                    id: PartitionId(2),
+                    table_id: tid,
+                    start_key: vec![b'm'],
+                    end_key: None,
+                    group_id: missing,
+                    epoch: 1,
+                },
+            ],
+        };
+        let err = dispatch_partitions(
+            &pool,
+            None,
+            Some(&multi_dir),
+            |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        Ok(())
+    }
 }

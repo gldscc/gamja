@@ -20,6 +20,7 @@ use std::{sync::Arc, time::Duration};
 
 const VERIFICATION_TTL_SECS: u64 = 15 * 60;
 const MAX_VERIFY_ATTEMPTS: u32 = 5;
+const MAX_INVALID_ATTEMPT_CAS_RETRIES: usize = 8;
 const RATE_LIMIT_CAP: usize = 4096;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_SENDS_PER_WINDOW: u32 = 5;
@@ -125,7 +126,7 @@ impl EmailVerifier {
         keys: &crate::crypto::KeyHierarchy,
         req: &SendVerificationReq,
     ) -> Result<SendVerificationResp> {
-        let mut user = self
+        let user = self
             .dir
             .get_user(&req.tenant, &req.user_id)?
             .ok_or(Error::NotFound)?;
@@ -144,9 +145,13 @@ impl EmailVerifier {
         }
 
         if req.email.is_some() && target_email != user.email {
-            user.pending_email = Some(target_email.clone());
-            user.updated_at_ms = now_ms();
-            self.dir.put_user(&user)?;
+            let pending = target_email.clone();
+            self.dir.update_user_cas(&req.tenant, &req.user_id, |u| {
+                if pending != u.email {
+                    u.pending_email = Some(pending.clone());
+                }
+                Ok(())
+            })?;
         }
 
         let mut rand_bytes = [0u8; 32];
@@ -178,6 +183,10 @@ impl EmailVerifier {
         self.store
             .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
                 set_ttl(item, Some(exp));
+                item.insert(
+                    "consumed".to_owned(),
+                    contracts::table::AttributeValue::Bool(false),
+                );
             })?;
 
         let settings = load_email_settings(&self.store, &req.tenant)?;
@@ -186,11 +195,11 @@ impl EmailVerifier {
             .map(|s| s.from_address.clone())
             .unwrap_or_else(|| "noreply@gamja.local".to_owned());
         let link = format!(
-            "{}/v1/idp/email/verify?tenant={}&user_id={}&magic_token={}",
+            "{}/verify-email?tenant={}&user_id={}&magic_token={}",
             self.issuer.trim_end_matches('/'),
-            req.tenant,
-            req.user_id,
-            magic_token
+            model::encoding::uri_encode(req.tenant.as_bytes()),
+            model::encoding::uri_encode(req.user_id.as_bytes()),
+            model::encoding::uri_encode(magic_token.as_bytes()),
         );
         let msg = MailMessage {
             from,
@@ -228,11 +237,16 @@ impl EmailVerifier {
 
     pub fn verify_code(&self, req: &VerifyEmailReq) -> Result<VerifyEmailResp> {
         let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
-        let mut rec: StoredEmailVerification = self
+        let (mut rec, raw_prev): (StoredEmailVerification, String) = self
             .store
-            .get_json(self.store.ids.idp_tokens, &pk, SK_META)?
+            .get_json_with_raw(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
-        if rec.consumed || rec.expires_at_sec <= now_secs() || rec.attempts >= MAX_VERIFY_ATTEMPTS {
+        if rec.consumed
+            || rec.expires_at_sec <= now_secs()
+            || rec.attempts >= MAX_VERIFY_ATTEMPTS
+            || rec.tenant != req.tenant
+            || rec.user_id != req.user_id
+        {
             return Err(Error::Unauthorized);
         }
 
@@ -254,51 +268,157 @@ impl EmailVerifier {
         };
 
         if !matched {
-            rec.attempts = rec.attempts.saturating_add(1);
-            if rec.attempts >= MAX_VERIFY_ATTEMPTS {
-                rec.consumed = true;
-            }
-            let exp = Some(rec.expires_at_sec);
-            self.store
-                .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-                    set_ttl(item, exp);
-                })?;
+            self.record_invalid_attempt(&pk, rec, raw_prev);
+            return Err(Error::Unauthorized);
+        }
+
+        let user = self
+            .dir
+            .get_user(&req.tenant, &req.user_id)?
+            .ok_or(Error::NotFound)?;
+        // Enforce strict binding between the verification token and the account's current or
+        // pending email address.
+        if rec.target_email != user.email
+            && user.pending_email.as_deref() != Some(rec.target_email.as_str())
+        {
             return Err(Error::Unauthorized);
         }
 
         rec.consumed = true;
         let exp = Some(rec.expires_at_sec);
+        let cond = exact_unconsumed_condition(&raw_prev);
         self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-                set_ttl(item, exp);
+            .put_json_if(
+                self.store.ids.idp_tokens,
+                &pk,
+                SK_META,
+                &rec,
+                cond,
+                |item| {
+                    set_ttl(item, exp);
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(true),
+                    );
+                },
+            )
+            .map_err(|e| match e {
+                Error::Conflict(_) => Error::Unauthorized,
+                other => other,
             })?;
 
-        let mut user = self
-            .dir
-            .get_user(&req.tenant, &req.user_id)?
-            .ok_or(Error::NotFound)?;
         let verified_at = now_ms();
-        if user.pending_email.as_deref() == Some(&rec.target_email) {
-            user.email = rec.target_email.clone();
-            user.pending_email = None;
-        }
-        user.email_verified = true;
-        user.email_verified_at_ms = Some(verified_at);
-        user.updated_at_ms = verified_at;
-        self.dir.put_user(&user)?;
+        let target_email = rec.target_email.clone();
+        let updated = self.dir.update_user_cas(&req.tenant, &req.user_id, |u| {
+            if target_email != u.email && u.pending_email.as_deref() != Some(target_email.as_str())
+            {
+                return Err(Error::Unauthorized);
+            }
+            if u.pending_email.as_deref() == Some(target_email.as_str()) {
+                u.email = target_email.clone();
+                u.pending_email = None;
+            }
+            u.email_verified = true;
+            u.email_verified_at_ms = Some(verified_at);
+            Ok(())
+        })?;
 
         self.audit.record(AuditInput {
             tenant: &req.tenant,
             actor: &req.user_id,
             action: "idp:VerifyEmail",
-            target: &user.email,
+            target: &updated.email,
             outcome: "ok",
         })?;
 
         Ok(VerifyEmailResp {
             verified: true,
-            email: user.email,
+            email: updated.email,
             email_verified_at_ms: verified_at,
         })
+    }
+
+    /// Atomically increment invalid-attempt accounting for the exact same challenge under a
+    /// bounded CAS retry loop, stopping if the challenge is consumed, expired, replaced, or
+    /// already at `MAX_VERIFY_ATTEMPTS`.
+    fn record_invalid_attempt(
+        &self,
+        pk: &str,
+        initial_rec: StoredEmailVerification,
+        initial_raw: String,
+    ) {
+        let orig_salt = initial_rec.salt;
+        let orig_otp_hash = initial_rec.otp_salted_hash;
+        let orig_magic_hash = initial_rec.magic_salted_hash;
+        let mut rec = initial_rec;
+        let mut raw_prev = initial_raw;
+
+        for round in 0..MAX_INVALID_ATTEMPT_CAS_RETRIES {
+            if round > 0 {
+                let Ok(Some((cur, cur_raw))) =
+                    self.store.get_json_with_raw::<StoredEmailVerification>(
+                        self.store.ids.idp_tokens,
+                        pk,
+                        SK_META,
+                    )
+                else {
+                    return;
+                };
+                if cur.consumed
+                    || cur.attempts >= MAX_VERIFY_ATTEMPTS
+                    || cur.expires_at_sec <= now_secs()
+                    || cur.salt != orig_salt
+                    || cur.otp_salted_hash != orig_otp_hash
+                    || cur.magic_salted_hash != orig_magic_hash
+                {
+                    return;
+                }
+                rec = cur;
+                raw_prev = cur_raw;
+            }
+
+            rec.attempts = rec.attempts.saturating_add(1);
+            if rec.attempts >= MAX_VERIFY_ATTEMPTS {
+                rec.consumed = true;
+            }
+            let exp = Some(rec.expires_at_sec);
+            let is_consumed = rec.consumed;
+            let cond = exact_unconsumed_condition(&raw_prev);
+            match self.store.put_json_if(
+                self.store.ids.idp_tokens,
+                pk,
+                SK_META,
+                &rec,
+                cond,
+                |item| {
+                    set_ttl(item, exp);
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(is_consumed),
+                    );
+                },
+            ) {
+                Ok(()) => return,
+                Err(Error::Conflict(_)) => continue,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn exact_unconsumed_condition(prev_payload: &str) -> contracts::table::ConditionExpr {
+    let mut expr_attr_values = std::collections::BTreeMap::new();
+    expr_attr_values.insert(
+        ":false".to_owned(),
+        contracts::table::AttributeValue::Bool(false),
+    );
+    expr_attr_values.insert(
+        ":prev".to_owned(),
+        contracts::table::AttributeValue::S(prev_payload.to_owned()),
+    );
+    contracts::table::ConditionExpr {
+        expression: "attribute_exists(pk) AND consumed = :false AND payload = :prev".to_owned(),
+        expr_attr_names: std::collections::BTreeMap::new(),
+        expr_attr_values,
     }
 }

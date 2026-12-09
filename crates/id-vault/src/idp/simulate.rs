@@ -34,9 +34,6 @@ pub fn simulate_token(
     for (k, v) in &user.principal_tags {
         tags.insert(k.clone(), v.clone());
     }
-    for (k, v) in &req.session_tags {
-        tags.insert(k.clone(), v.clone());
-    }
     let scope = if req.scopes.is_empty() {
         "openid profile email".to_owned()
     } else {
@@ -47,12 +44,18 @@ pub fn simulate_token(
         tenant: &req.tenant,
         sub: &user.user_id,
         aud: req.client_id.as_deref().unwrap_or("simulator"),
+        token_use: crate::idp::jwks::TOKEN_USE_ACCESS,
+        token_purpose: crate::idp::jwks::TOKEN_PURPOSE_INTERACTIVE,
+        auth_time: Some(model::time::now_secs()),
+        source_aud: None,
+        vault_role: None,
         email: Some(user.email.clone()),
         email_verified: Some(user.email_verified),
         groups: groups.clone(),
         scope: Some(scope),
         nonce: None,
         tags: &tags,
+        session_tags: &req.session_tags,
         transitive_tag_keys: &user.transitive_tag_keys,
     })?;
 
