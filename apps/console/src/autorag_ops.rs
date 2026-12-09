@@ -41,6 +41,7 @@ pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAu
 pub(crate) trait AutoRagBackend: Send + Sync {
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>>;
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
+    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
     fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>>;
     fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply>;
     fn delete_policy(&self, policy_id: &str) -> Result<()>;
@@ -79,6 +80,23 @@ impl AutoRagBackend for RpcAutoRagBackend {
             }
             AutoRagRpcResp::Status(None) => Err(Error::NotFound),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Status")),
+        }
+    }
+
+    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
+        match self
+            .client
+            .call(&AutoRagRpcReq::GetStatuses { policy_ids })?
+        {
+            AutoRagRpcResp::Statuses(statuses) => Ok(statuses
+                .into_iter()
+                .flatten()
+                .map(|mut status| {
+                    status.policy = status.policy.masked();
+                    *status
+                })
+                .collect()),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Statuses")),
         }
     }
 
@@ -159,6 +177,10 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
         Err(controller_unavailable())
     }
 
+    fn get_statuses(&self, _policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
+        Err(controller_unavailable())
+    }
+
     fn list_dlq(&self, _policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
         Err(controller_unavailable())
     }
@@ -203,6 +225,19 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             stats: rec.stats.clone(),
             dlq_entries: rec.dlq_entries.clone(),
         })
+    }
+
+    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
+        let records = self.records.lock();
+        Ok(policy_ids
+            .iter()
+            .filter_map(|id| records.get(id))
+            .cloned()
+            .map(|mut status| {
+                status.policy = status.policy.masked();
+                status
+            })
+            .collect())
     }
 
     fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
@@ -337,21 +372,14 @@ impl AutoRagCatalogService {
                 Err(err) => Err(err),
             };
         }
-        let policies = self.backend.list_policies()?;
-        let mut out = Vec::with_capacity(policies.len());
-        for policy in policies {
-            if let Some(b) = bucket
-                && policy.source_bucket != b
-            {
-                continue;
-            }
-            match self.backend.get_status(&policy.policy_id) {
-                Ok(status) => out.push(status),
-                Err(Error::NotFound) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(out)
+        let policy_ids = self
+            .backend
+            .list_policies()?
+            .into_iter()
+            .filter(|policy| bucket.is_none_or(|b| policy.source_bucket == b))
+            .map(|policy| policy.policy_id)
+            .collect();
+        self.backend.get_statuses(policy_ids)
     }
 
     pub fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
@@ -426,6 +454,7 @@ mod tests {
         );
         let listed = svc.list_statuses(Some("bucket-a"), None)?;
         assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].policy, created.policy);
         let replay = svc.replay_dlq("rag-1", None)?;
         assert_eq!(replay.attempted, 0);
         svc.delete_policy("rag-1")?;

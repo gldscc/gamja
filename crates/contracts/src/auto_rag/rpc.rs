@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Canonical `:7000` multiplexed RPC path for live Auto-RAG operations.
 pub const PATH_AUTORAG_CALL: &str = "/v1/autorag/call";
 
+/// Maximum number of policy IDs in one status batch on the wire.
+pub const MAX_AUTORAG_STATUS_BATCH: usize = 32;
+
 /// Snapshot of the agent-local P2 Auto-RAG queue and execution counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRagQueueStats {
@@ -60,6 +63,10 @@ pub enum AutoRagRpcReq {
         limit: usize,
     },
     DrainNow,
+    /// Read consecutive positions in this batch from one agent.
+    GetStatuses {
+        policy_ids: Vec<String>,
+    },
 }
 
 /// Typed binary-framed reply returned by `/v1/autorag/call`.
@@ -72,6 +79,9 @@ pub enum AutoRagRpcResp {
     ReplayReport(AutoRagDlqReplayReport),
     Drained(usize),
     Unit,
+    /// An ordered, nonempty prefix of the requested IDs. Missing policies occupy
+    /// a `None` slot. A large first status may use the single-item `Status` reply.
+    Statuses(Vec<Option<Box<AutoRagStatusReply>>>),
 }
 
 pub fn encode_autorag_rpc_req(req: &AutoRagRpcReq) -> Result<Vec<u8>> {
@@ -99,6 +109,16 @@ mod tests {
     fn autorag_rpc_wire_codec_contract() {
         let req = AutoRagRpcReq::QueueStats;
         let resp = AutoRagRpcResp::QueueStats(AutoRagQueueStats::default());
+        assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
+        assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
+    }
+
+    #[test]
+    fn autorag_status_batch_codec_contract() {
+        let req = AutoRagRpcReq::GetStatuses {
+            policy_ids: vec!["policy-1".to_owned()],
+        };
+        let resp = AutoRagRpcResp::Statuses(vec![None]);
         assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
         assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
     }

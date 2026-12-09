@@ -1009,6 +1009,15 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
             .map(|k| k.expose_secret()),
         Some("****4321")
     );
+    let AutoRagRpcResp::Statuses(statuses) = rag_rpc.call(&AutoRagRpcReq::GetStatuses {
+        policy_ids: vec!["missing-rag".into(), "console-rag-1".into()],
+    })?
+    else {
+        panic!("expected batched Auto-RAG statuses");
+    };
+    assert_eq!(statuses.len(), 2);
+    assert!(statuses[0].is_none());
+    assert_eq!(statuses[1].as_ref().unwrap().policy, listed_pols[0]);
 
     // Updating the policy without `api_key` preserves the unmasked secret in live runtime.
     let pol_update = j::<CreateAutoRagPolicyReq>(
