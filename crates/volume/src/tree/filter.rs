@@ -302,24 +302,20 @@ impl PrefixFilter {
                 max_blocks_each,
             };
             let mut prev_prefix = [0u8; MAX_INDEXED_PREFIX_LEN];
+            let mut external_prefix = [0u8; MAX_INDEXED_PREFIX_LEN];
             let mut prev_len = 0usize;
             let mut grow_points = false;
             let mut grow_prefixes = false;
 
             tree.visit_keys_sorted(reader, |key| {
                 filter.approx_keys = filter.approx_keys.saturating_add(1);
-                match key {
+                let prefix = match key {
                     KeyData::Inline(bytes) => {
                         let slice = bytes.as_slice();
                         if !filter.points.insert_hash(point_hash(slice)) {
                             grow_points = true;
                         }
-                        if !filter.insert_prefixes_lcp(slice, &prev_prefix[..prev_len]) {
-                            grow_prefixes = true;
-                        }
-                        let copy_len = slice.len().min(MAX_INDEXED_PREFIX_LEN);
-                        prev_prefix[..copy_len].copy_from_slice(&slice[..copy_len]);
-                        prev_len = copy_len;
+                        &slice[..slice.len().min(MAX_INDEXED_PREFIX_LEN)]
                     }
                     KeyData::External {
                         length,
@@ -332,21 +328,20 @@ impl PrefixFilter {
                         {
                             grow_points = true;
                         }
-                        let prefix = overflow::read_prefix(
+                        overflow::read_prefix_into(
                             reader,
                             *first,
                             *length,
                             codec::KEY_BLOB,
-                            MAX_INDEXED_PREFIX_LEN,
-                        )?;
-                        if !filter.insert_prefixes_lcp(&prefix, &prev_prefix[..prev_len]) {
-                            grow_prefixes = true;
-                        }
-                        let copy_len = prefix.len().min(MAX_INDEXED_PREFIX_LEN);
-                        prev_prefix[..copy_len].copy_from_slice(&prefix[..copy_len]);
-                        prev_len = copy_len;
+                            &mut external_prefix,
+                        )?
                     }
+                };
+                if !filter.insert_prefixes_lcp(prefix, &prev_prefix[..prev_len]) {
+                    grow_prefixes = true;
                 }
+                prev_len = prefix.len();
+                prev_prefix[..prev_len].copy_from_slice(prefix);
                 Ok(())
             })?;
 
@@ -447,6 +442,74 @@ impl PrefixFilter {
                 next_prefixes,
             )?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{device::Group, test_support::allocation::count_requests};
+
+    #[test]
+    fn repeated_rebuilds_preserve_membership_without_allocating_prefix_buffers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pages = Group::create_image(dir.path().join("filter"), 64 << 20)?;
+        let inline = [b'a'; MAX_INDEXED_PREFIX_LEN + 8];
+        // The first overflow page holds only seven bytes, so the indexed prefix spans two pages.
+        let mut external = [b'a'; overflow::DATA + 7];
+        external[inline.len()] = b'b';
+        let other_external = [b'c'; super::super::node::INLINE + 1];
+        let keep = [inline.as_slice(), &external, b"b", &other_external];
+        let remove = [b"x", b"y", b"z"];
+        let puts = keep
+            .into_iter()
+            .chain(remove.iter().map(|key| key.as_slice()))
+            .map(|key| Mutation {
+                key,
+                value: Some(b"value"),
+            })
+            .collect::<Vec<_>>();
+        let mut tree = Tree::empty().apply_batch(&mut pages, &puts)?;
+        // Tree traversal and Bloom tables allocate, but the fixture needs no
+        // allocations of the indexed prefix size outside external-prefix scratch.
+        let (initial, initial_allocations) = count_requests(MAX_INDEXED_PREFIX_LEN, || {
+            PrefixFilter::build_from_tree(&pages, &tree, 16 << 10)
+        });
+        let mut filter = initial?;
+
+        let assert_membership = |filter: &PrefixFilter| {
+            assert!(!filter.points.saturated);
+            assert!(!filter.prefixes.saturated);
+            for key in keep {
+                assert!(filter.may_contain_key(key));
+                for len in 0..=key.len() {
+                    assert!(
+                        filter.may_contain_prefix(&key[..len]),
+                        "prefix length {len}"
+                    );
+                }
+            }
+        };
+        assert_membership(&filter);
+        let mut rebuild_allocations = remove.map(|_| 0);
+        for (key, allocations) in remove.into_iter().zip(&mut rebuild_allocations) {
+            let delete = [Mutation { key, value: None }];
+            tree = tree.apply_batch(&mut pages, &delete)?;
+            let before = filter.approx_keys;
+            let (rebuilt, prefix_allocations) = count_requests(MAX_INDEXED_PREFIX_LEN, || {
+                filter.apply_mutations(&pages, &tree, &delete)
+            });
+            rebuilt?;
+            *allocations = prefix_allocations;
+            assert_eq!(filter.approx_keys, before - 1);
+            assert_eq!(filter.deletes_since_rebuild(), 0);
+            assert_membership(&filter);
+        }
+        assert!(
+            initial_allocations == 0 && rebuild_allocations.iter().all(|&count| count == 0),
+            "prefix allocations on initial build: {initial_allocations}; rebuilds: {rebuild_allocations:?}"
+        );
         Ok(())
     }
 }
