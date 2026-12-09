@@ -262,6 +262,15 @@ pub(super) fn merge_branch(
         &source_entries,
     )?;
 
+    if req.strategy == MergeStrategy::FastForward
+        && req.target_branch.is_main()
+        && !conflicts.is_empty()
+    {
+        return Err(Error::Conflict(
+            "fast-forward merge rejected: main keys changed since branch base generation".into(),
+        ));
+    }
+
     if req.strategy == MergeStrategy::FailOnConflict && !conflicts.is_empty() {
         return Ok(conflict_report(req, conflicts, now_ms));
     }
@@ -453,7 +462,10 @@ fn check_fast_forward_precondition_snap(
 ) -> Result<()> {
     if target_branch.is_main() {
         let current_main_gen = read_main_last_write_gen_snap(snap)?;
-        if current_main_gen > source_state.base_main_write_gen {
+        let effective_base_main_gen = source_state
+            .base_main_write_gen
+            .min(source_ref.base_generation);
+        if current_main_gen > effective_base_main_gen {
             return Err(Error::Conflict(
                 "fast-forward merge rejected: main changed since branch point".into(),
             ));

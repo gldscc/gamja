@@ -16,7 +16,7 @@ use branch::{
     MAX_BRANCH_DEPTH,
     codec::{State, decode_ref, encode_ref},
     keys,
-    view::get_branch_from_snapshot,
+    view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
 use contracts::branch::{
     AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchStatus, CreateBranchReq,
@@ -88,16 +88,18 @@ impl BranchStore {
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         let now_ms = self.now_ms();
-        let resolved_as_of_gen = match req.as_of {
-            Some(AsOfPoint::Generation(g)) => Some(self.resolve_as_of(AsOfPoint::Generation(g))?),
-            Some(AsOfPoint::TimestampMs(ts)) => {
-                Some(self.resolve_as_of(AsOfPoint::TimestampMs(ts))?)
-            }
-            Some(AsOfPoint::Latest) | None => None,
-        };
 
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
+        let resolved_as_of_gen = match req.as_of {
+            Some(AsOfPoint::Generation(g)) => {
+                Some(resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g))?)
+            }
+            Some(AsOfPoint::TimestampMs(ts)) => {
+                Some(resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts))?)
+            }
+            Some(AsOfPoint::Latest) | None => None,
+        };
         let meta_key = keys::branch_meta_key(&req.branch_id);
         if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
             return Err(Error::Conflict(
@@ -115,7 +117,7 @@ impl BranchStore {
             Some(AsOfPoint::TimestampMs(ts)) => ts,
             _ => now_ms,
         };
-        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?;
+        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
         drop(snap);
 
         let branch_ref = BranchRef {
