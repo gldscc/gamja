@@ -63,6 +63,9 @@ pub struct ApprovalJournal {
     /// entries awaiting commit: never visible, never checkpointed, and still removable.
     projected: AtomicU64,
     visible: [AtomicU64; 2],
+    /// Process-unique identity of this live journal instance, binding read cursors to the
+    /// in-memory lifecycle so cursors from before a reopen cannot pass generation checks.
+    instance: u64,
     /// Monotonic counter bumped whenever uncommitted records are truncated so pre-truncation
     /// sequential read cursors cannot be reused across a leader change.
     truncation_generation: AtomicU64,

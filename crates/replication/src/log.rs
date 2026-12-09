@@ -331,7 +331,7 @@ impl ReplicatedLog {
                     "approval journal lost entries the replicated archive still needs".into(),
                 ));
             };
-            if archived != 0 && first.order != archived + 1 {
+            if (archived != 0 && first.order != archived + 1) || first.order > target {
                 return Err(Error::Corruption(
                     "approval journal retired entries the replicated archive does not hold".into(),
                 ));

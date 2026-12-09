@@ -1014,3 +1014,79 @@ fn cursor_read_log_visits_bounded_proofs_and_reanchors_after_checkpoint_and_trun
     assert_eq!(terms, vec![(33, 2), (34, 2)]);
     Ok(())
 }
+
+/// A cursor issued by an earlier journal instance must be rejected after truncation, replacement
+/// with different payload lengths, and reopen (even though generation resets to zero, lane
+/// incarnations match on disk, and the cursor's order matches `after_order`).
+#[test]
+fn cursor_from_previous_journal_instance_is_rejected_after_truncate_and_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let stale_cursor = {
+        let store = create_pool(dir.path());
+        let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+        let initial: Vec<Vec<u8>> = (1..=8u64)
+            .map(|order| format!("short-{order:02}").into_bytes())
+            .collect();
+        let batch: Vec<ReplicatedRecord<'_>> = initial
+            .iter()
+            .enumerate()
+            .map(|(idx, payload)| ReplicatedRecord {
+                order: (idx + 1) as u64,
+                epoch: 1,
+                term: 1,
+                origin_incarnation: [0x11; 16],
+                origin_sequence: (idx + 1) as u64,
+                mutation: payload,
+                payload,
+            })
+            .collect();
+        journal.append_replicated(&batch)?;
+
+        let page = journal.read_log(0, None, 4, usize::MAX, true)?;
+        let cursor = page.cursor.expect("non-empty page must yield cursor");
+        assert_eq!(cursor.order(), 4);
+
+        // Truncate below the cursor's lane sequence and replace with differently-sized payloads so
+        // the old segment tail is invalid for the new sequence offsets.
+        journal.truncate_after(2)?;
+        let replacement: Vec<Vec<u8>> = (3..=8u64)
+            .map(|order| vec![(order as u8) + 0x40; 64])
+            .collect();
+        let new_batch: Vec<ReplicatedRecord<'_>> = replacement
+            .iter()
+            .enumerate()
+            .map(|(idx, payload)| ReplicatedRecord {
+                order: (idx + 3) as u64,
+                epoch: 1,
+                term: 2,
+                origin_incarnation: [0x22; 16],
+                origin_sequence: (idx + 3) as u64,
+                mutation: payload,
+                payload,
+            })
+            .collect();
+        journal.append_replicated(&new_batch)?;
+        cursor
+    };
+
+    // Reopen reloads the same on-disk lane incarnations and resets truncation_generation to 0.
+    let store = reopen_pool(dir.path());
+    let reopened = open_pair(&store, false, |_, _, _| Ok(()))?;
+    let page = reopened.read_log(4, Some(stale_cursor), 4, usize::MAX, true)?;
+    let observed: Vec<(u64, u64, usize)> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.order,
+                entry.term,
+                entry.payload.as_ref().map_or(0, Vec::len),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![(5, 2, 64), (6, 2, 64), (7, 2, 64), (8, 2, 64)]
+    );
+    Ok(())
+}

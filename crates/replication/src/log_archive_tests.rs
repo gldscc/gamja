@@ -5,7 +5,7 @@ use crate::{
     test_support::{grp_id, rep_id},
 };
 use contracts::replication::AuthorityTerm;
-use model::Result;
+use model::{Error, Result};
 use std::{path::Path, sync::Arc};
 use volume::{
     Limits, Store,
@@ -189,14 +189,19 @@ fn archive_extension_same_term_tail_visits_bounded_proofs() -> Result<()> {
     let port: Arc<dyn ApprovalApplyPort> = journal.clone();
     let log = ReplicatedLog::new(grp_id(1), rep_id(1), &port, archive.clone())?;
 
-    // Hold a 48-entry same-term tail with checkpoint fixed at 0 and archive in 12 frames of 4.
+    // Hold a 48-entry same-term tail with checkpoint fixed at 0 and interleave archive extension
+    // with projection in 12 frames of 4 (matching follower commit_through), measuring archive proof
+    // reads separately from projection reads.
     let total = 48u64;
     append_entries(&journal, 1, total, 1, 64)?;
-    let reads_before = journal.proof_read_count();
+    let mut reads_during_archive = 0u64;
     for step in (4..=total).step_by(4) {
+        let reads_before = journal.proof_read_count();
         assert_eq!(log.archive_through(step)?, step);
+        reads_during_archive += journal.proof_read_count() - reads_before;
+        assert_eq!(journal.project_through(step)?, step);
     }
-    let reads_during_archive = journal.proof_read_count() - reads_before;
+    assert_eq!(journal.projected_order(), total);
 
     // Without cursor resumption and archive-first prev_term, 12 incremental frames over 48 entries
     // perform ~576+ proof visits (quadratic). With cursor resumption, each proof is visited O(1) times.
@@ -303,5 +308,35 @@ fn archive_extension_term_boundary_checkpoint_restart_and_leader_change() -> Res
     }
     let archived = collect_archived_cursors(&archive, 52)?;
     assert_eq!(archived, expected);
+    Ok(())
+}
+
+#[test]
+fn archive_through_fails_closed_when_empty_archive_target_is_below_checkpoint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(dir.path(), true)?;
+    let journal = RealJournalPort::open(&store, true)?;
+    let archive = Arc::new(CatchupLog::open(
+        dir.path().join("catchup"),
+        store.clone(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let port: Arc<dyn ApprovalApplyPort> = journal.clone();
+    let log = ReplicatedLog::new(grp_id(3), rep_id(1), &port, archive.clone())?;
+
+    // Checkpoint through order 8 while order 9 stays held and the replicated archive is still empty.
+    append_entries(&journal, 1, 9, 1, 64)?;
+    assert_eq!(journal.project_through(8)?, 8);
+    assert_eq!(journal.checkpoint(8)?, 8);
+    assert_eq!(archive.last_order(), 0);
+
+    // Archiving through a target at or below the checkpoint must fail closed rather than spinning.
+    assert!(matches!(log.archive_through(5), Err(Error::Corruption(_))));
+    assert!(matches!(log.archive_through(8), Err(Error::Corruption(_))));
+    assert_eq!(archive.last_order(), 0);
+
+    // Archiving through the held order above the checkpoint still succeeds.
+    assert_eq!(log.archive_through(9)?, 9);
+    assert_eq!(archive.last_order(), 9);
     Ok(())
 }

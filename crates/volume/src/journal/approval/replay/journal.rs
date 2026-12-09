@@ -17,6 +17,8 @@ use std::sync::{
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
+static NEXT_JOURNAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 impl ApprovalJournal {
     /// Another checkpoint already holds the checkpoint lock (transient contention).
     pub const CHECKPOINT_BUSY: &'static str = "approval checkpoint is busy";
@@ -123,6 +125,7 @@ impl ApprovalJournal {
             term: AtomicU64::new(last_term),
             projected: AtomicU64::new(projected),
             visible: ends.map(|cut| AtomicU64::new(cut.sequence)),
+            instance: NEXT_JOURNAL_INSTANCE.fetch_add(1, Ordering::Relaxed),
             truncation_generation: AtomicU64::new(0),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal checkpointing.
             checkpoint: Mutex::new(()),

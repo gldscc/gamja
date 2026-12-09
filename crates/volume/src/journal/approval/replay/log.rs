@@ -37,6 +37,7 @@ pub struct LogEntry {
 pub struct LogReadCursor {
     order: u64,
     term: u64,
+    instance: u64,
     generation: u64,
     incarnations: [[u8; 16]; 2],
     lanes: [Cursor; 2],
@@ -122,7 +123,6 @@ impl ApprovalJournal {
         if target <= before {
             return Ok(before);
         }
-        self.truncation_generation.fetch_add(1, Ordering::Release);
         let visible = self.visible_sequences();
         let mut advanced = visible;
         let mut projected = before;
@@ -238,6 +238,7 @@ impl ApprovalJournal {
         let next_cursor = (!entries.is_empty()).then_some(LogReadCursor {
             order: last_order,
             term: last_term,
+            instance: self.instance,
             generation,
             incarnations,
             lanes: ends,
@@ -368,6 +369,7 @@ impl ApprovalJournal {
             return Ok((self.streams()?, None));
         };
         if candidate.order != after_order
+            || candidate.instance != self.instance
             || candidate.generation != generation
             || candidate.incarnations != incarnations
         {
