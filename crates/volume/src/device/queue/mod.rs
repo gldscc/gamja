@@ -7,7 +7,6 @@ mod tests;
 mod trace;
 
 pub(crate) use io_file::IoFile;
-pub(crate) use scheduler::IoLimits;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use scheduler::StagingReservation;
 pub use scheduler::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
@@ -16,17 +15,10 @@ pub(crate) use trace::{JournalPhase, journal_phase_probe_enabled};
 
 use super::Group;
 use crate::{Error, Result, Store};
+use scheduler::{DeviceQueue, IoLimits};
 use std::sync::OnceLock;
 
 impl Group {
-    /// Configure before serving; all handles on shared backing must agree on limits.
-    fn configure_io_queue(&self, limits: IoLimits) -> Result<()> {
-        for device in &self.devices {
-            device.physical.file.enable_queue(limits)?;
-        }
-        Ok(())
-    }
-
     fn io_limits(&self) -> Option<IoLimits> {
         self.devices.first()?.physical.file.queue.limits()
     }
@@ -69,24 +61,34 @@ impl Store {
         self.enable_device_queue_with_queue_limits(crate::DeviceQueueLimits::from_limits(limits))
     }
 
-    /// Configure the shared backing-device QoS queue from explicit [`crate::DeviceQueueLimits`].
+    /// Configure all current backing-device QoS queues from explicit [`crate::DeviceQueueLimits`].
+    /// If any queue has incompatible limits, leave every queue unchanged.
     pub fn enable_device_queue_with_queue_limits(
         &self,
         limits: crate::DeviceQueueLimits,
     ) -> Result<()> {
         let limits = IoLimits::new(limits.max_inflight, limits.max_transfer_bytes)?;
-        {
-            let group = self
-                .inner
-                .group
-                .lock()
-                .map_err(|_| Error::Corruption("device group lock poisoned".into()))?;
-            group.configure_io_queue(limits)?;
-        }
-        for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
-            segments.enable_io_queue(limits)?;
-        }
-        Ok(())
+        let group = self
+            .inner
+            .group
+            .lock()
+            .map_err(|_| Error::Corruption("device group lock poisoned".into()))?;
+        let member_files = group
+            .devices
+            .iter()
+            .map(|device| device.physical.file.as_ref());
+        let journal_files = self
+            .inner
+            .journal
+            .segments
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|segments| segments.io_file());
+        let queues: Vec<_> = member_files
+            .chain(journal_files)
+            .map(|file| file.queue.as_ref())
+            .collect();
+        DeviceQueue::enable_all(&queues, limits)
     }
 
     pub fn device_io_stats(&self) -> Result<Vec<DeviceIoStats>> {
