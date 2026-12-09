@@ -1,7 +1,7 @@
 //! Node-wide journal slots independent of any Store's write and recovery state.
 mod trace;
 use super::{
-    Admission, Kind, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error,
+    Admission, Inner, Kind, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error,
     queue::{CommitQueue, CommitQueueStats},
 };
 use crate::{
@@ -12,7 +12,7 @@ use model::OrderedMutexGuard;
 use parking_lot::{Condvar, Mutex};
 use std::{
     mem::size_of,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -21,14 +21,19 @@ const SLOTS: usize = 2;
 /// One node-wide limit shared by separate local owners. Its budget lease owns no Store.
 pub struct NodeJournalAdmission {
     state: Mutex<State>,
-    changed: Condvar,
     max_waiters: usize,
     timeout: Duration,
 }
 
 enum Fairness {
     Immediate { _memory: MemoryLease },
-    Queued(Box<CommitQueue>),
+    Queued(Box<CommitQueue<Arc<JournalWaiter>>>),
+}
+
+struct JournalWaiter {
+    // Identify the owner without retaining the Store that holds the coordinator.
+    owner: Weak<Inner>,
+    ready: Condvar,
 }
 
 struct State {
@@ -36,13 +41,25 @@ struct State {
     waiters: usize,
     fairness: Fairness,
     history: Option<Box<trace::History>>,
+    #[cfg(test)]
+    wakeups: usize,
 }
 
 impl State {
-    fn queue(&mut self) -> Option<&mut CommitQueue> {
+    fn queue(&mut self) -> Option<&mut CommitQueue<Arc<JournalWaiter>>> {
         match &mut self.fairness {
             Fairness::Immediate { .. } => None,
             Fairness::Queued(queue) => Some(queue),
+        }
+    }
+
+    fn notify_next(&mut self) {
+        if self.waiters != 0
+            && self.appends < SLOTS
+            && let Some((_, waiter)) = self.queue().and_then(|queue| queue.next())
+        {
+            // Each grant selects the next class. Leave any second slot for that handoff.
+            waiter.ready.notify_one();
         }
     }
 }
@@ -56,17 +73,23 @@ impl NodeJournalAdmission {
             if let Some(queue) = state.queue() {
                 queue.start(class);
             }
+            state.appends += 1;
         } else {
             let waiting = state.waiters;
             let queue = state
                 .queue()
                 .ok_or_else(|| Error::ResourceExhausted("shard append limit reached".into()))?;
             let waiter = store.register_journal_waiter()?;
-            let ticket = queue.push(
+            let signal = Arc::new(JournalWaiter {
+                owner: Arc::downgrade(&store.inner),
+                ready: Condvar::new(),
+            });
+            let ticket = queue.push_waiter(
                 class,
                 waiting,
                 self.max_waiters,
                 "journal append waiter limit reached",
+                signal.clone(),
             )?;
             state.waiters += 1;
             let initial = state.history.as_ref().map(|history| history.snapshot());
@@ -89,26 +112,37 @@ impl NodeJournalAdmission {
                 {
                     break Ok(());
                 }
-                self.changed.wait_for(&mut state, remaining);
+                // Enqueue, check eligibility, and park under the same lock used for signaling.
+                let _waited = signal.ready.wait_for(&mut state, remaining);
+                #[cfg(test)]
+                if !_waited.timed_out() {
+                    state.wakeups += 1;
+                }
             };
             state.waiters -= 1;
             let waited = start.elapsed();
+            let eligible = result.is_ok()
+                || (state.appends < SLOTS
+                    && state.queue().is_some_and(|queue| queue.is_next(ticket)));
             if let Some(initial) = initial
                 && (expired || waited >= Duration::from_millis(2))
+                && let Some(history) = state.history.as_mut()
             {
-                let eligible = state.appends < SLOTS
-                    && state.queue().is_some_and(|queue| queue.is_next(ticket));
-                if let Some(history) = state.history.as_mut() {
-                    capture = history
-                        .capture(initial, expired)
-                        .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
-                }
+                capture = history
+                    .capture(initial, expired)
+                    .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
             }
             if let Some(queue) = state.queue() {
                 queue.finish(ticket, waited, result.is_ok());
             }
+            drop(signal);
             drop(waiter);
-            self.changed.notify_all();
+            if result.is_ok() {
+                state.appends += 1;
+            }
+            if eligible {
+                state.notify_next();
+            }
             if model::io::trace::enabled()
                 && let Some(trace) = model::io::trace::current()
             {
@@ -122,7 +156,6 @@ impl NodeJournalAdmission {
                 return Err(error);
             }
         }
-        state.appends += 1;
         let traced_slot = state
             .history
             .as_mut()
@@ -133,9 +166,15 @@ impl NodeJournalAdmission {
         })
     }
 
-    pub(super) fn notify_waiters(&self) {
-        let _state = self.state.lock();
-        self.changed.notify_all();
+    pub(super) fn notify_owner_waiters(&self, owner: &Inner) {
+        let mut state = self.state.lock();
+        if let Some(queue) = state.queue() {
+            for waiter in queue.waiters() {
+                if std::ptr::eq(waiter.owner.as_ptr(), owner) {
+                    waiter.ready.notify_one();
+                }
+            }
+        }
     }
 
     fn stats(&self) -> CommitQueueStats {
@@ -159,7 +198,7 @@ impl Drop for NodeJournalPermit {
             .traced_slot
             .and_then(|slot| state.history.as_mut()?.release(slot));
         state.appends -= 1;
-        self.node.changed.notify_all();
+        state.notify_next();
         drop(state);
         if let Some(capture) = capture {
             capture.emit();
@@ -206,7 +245,7 @@ impl Store {
         let queue_bytes = if timeout.is_zero() {
             0
         } else {
-            size_of::<CommitQueue>()
+            size_of::<CommitQueue<Arc<JournalWaiter>>>()
         };
         let memory = self.reserve_memory(
             size_of::<NodeJournalAdmission>()
@@ -225,8 +264,9 @@ impl Store {
                 waiters: 0,
                 fairness,
                 history: tracing.then(|| Box::new(trace::History::default())),
+                #[cfg(test)]
+                wakeups: 0,
             }),
-            changed: Condvar::new(),
             max_waiters,
             timeout,
         }))
@@ -405,6 +445,90 @@ mod tests {
     use model::io::{Class, with_class};
     use std::thread;
 
+    fn wait_for_waiters(node: &NodeJournalAdmission, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // Reading under the scheduler lock orders the test after the waiter's park.
+        while node.stats().waiting != count {
+            assert!(Instant::now() < deadline, "journal waiter did not register");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn one_released_slot_wakes_one_waiter_per_grant_in_class_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "shared", 64 << 20, Limits::default());
+        let node = store.create_node_journal_admission(24, Duration::from_secs(2))?;
+        store.attach_node_journal_admission(node.clone())?;
+
+        let held = store.admit_journal()?;
+        let other_held = with_class(Class::Nfs, || store.admit_journal())?;
+        thread::scope(|scope| -> Result<()> {
+            let mut waiters = Vec::new();
+            // Queue each class in reverse service order, with multiple tickets per class.
+            let service_order = [Class::Block, Class::S3, Class::Nfs];
+            for (lane, class) in service_order.into_iter().enumerate().rev() {
+                for round in 0..4 {
+                    let store = &store;
+                    let waiter = scope.spawn(move || with_class(class, || store.admit_journal()));
+                    wait_for_waiters(&node, waiters.len() + 1);
+                    let rank = round * service_order.len() + lane;
+                    waiters.push((rank, waiter));
+                }
+            }
+            waiters.sort_by_key(|(rank, _)| *rank);
+            let total = waiters.len();
+            let mut slot = held;
+            for (rank, waiter) in waiters {
+                drop(slot);
+                slot = waiter.join().unwrap()?;
+                let state = node.state.lock();
+                assert_eq!(state.appends, SLOTS);
+                assert_eq!(state.waiters, total - rank - 1);
+                assert_eq!(state.wakeups, rank + 1);
+            }
+            drop((slot, other_held));
+            assert_eq!(node.state.lock().wakeups, total);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn canceled_head_hands_available_slot_to_successor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active = create_store(dir.path(), "active", 64 << 20, Limits::default());
+        let retiring = create_store(dir.path(), "retiring", 64 << 20, Limits::default());
+        let node = active.create_node_journal_admission(2, Duration::from_secs(2))?;
+        active.attach_node_journal_admission(node.clone())?;
+        retiring.attach_node_journal_admission(node.clone())?;
+        let held = active.admit_journal()?;
+        let other_held = active.admit_journal()?;
+        thread::scope(|scope| -> Result<()> {
+            let head = scope.spawn(|| retiring.admit_journal());
+            wait_for_waiters(&node, 1);
+            let next = scope.spawn(|| active.admit_journal());
+            wait_for_waiters(&node, 2);
+
+            // Close the owner after release selects its head and before the head can
+            // check local admission. The departing head alone must signal its successor.
+            let mut owner = retiring.inner.lock_admission()?;
+            scope.spawn(move || drop(held)).join().unwrap();
+            owner.set_draining();
+            drop(owner);
+
+            assert!(matches!(
+                head.join().unwrap(),
+                Err(Error::ResourceExhausted(ref reason)) if reason == "raw store is draining"
+            ));
+            let slot = next.join().unwrap()?;
+            let state = node.state.lock();
+            assert_eq!((state.appends, state.waiters, state.wakeups), (SLOTS, 0, 2));
+            drop(state);
+            drop((slot, other_held));
+            Ok(())
+        })
+    }
+
     #[test]
     fn draining_owner_cancels_same_class_tail_and_releases_waiter_leases() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -424,23 +548,15 @@ mod tests {
         let retiring_baseline = retiring.budget_stats().used_bytes;
 
         thread::scope(|scope| -> Result<()> {
-            // Observe registration under the node lock before starting each next
-            // waiter, so the retiring owner's tickets are all behind the live prefix.
-            let wait_for = |count| {
-                let deadline = Instant::now() + Duration::from_secs(1);
-                while node.stats().waiting != count {
-                    assert!(Instant::now() < deadline, "journal waiter did not register");
-                    thread::yield_now();
-                }
-            };
+            // Queue the retiring owner's tickets behind the live prefix.
             let first = scope.spawn(|| admit(&active));
-            wait_for(1);
+            wait_for_waiters(&node, 1);
             let second = scope.spawn(|| admit(&active));
-            wait_for(2);
+            wait_for_waiters(&node, 2);
             let third = scope.spawn(|| admit(&retiring));
-            wait_for(3);
+            wait_for_waiters(&node, 3);
             let fourth = scope.spawn(|| admit(&retiring));
-            wait_for(4);
+            wait_for_waiters(&node, 4);
 
             assert!(retiring.budget_stats().used_bytes > retiring_baseline);
             retiring.drain(Duration::from_secs(1))?;
@@ -472,6 +588,7 @@ mod tests {
             Ok(())
         })?;
         let stats = node.stats();
+        assert_eq!(node.state.lock().wakeups, 4);
         let lane = stats.classes[Class::S3 as usize];
         assert_eq!(
             (stats.waiting, lane.waiting, lane.started, lane.denied),
