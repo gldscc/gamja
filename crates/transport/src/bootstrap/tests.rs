@@ -13,6 +13,34 @@ use rustls::{
 };
 use std::net::{IpAddr, Ipv4Addr};
 
+#[test]
+fn renewal_start_failure_stops_and_joins_discovery() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+    let deadline = Duration::from_secs(10);
+    let result = BootstrapWorkers::start(
+        |stop| {
+            Ok(thread::Builder::new().spawn(move || {
+                started_tx.send(()).expect("renewal startup is waiting");
+                sleep_interruptible(&stop, deadline);
+                let _ = stopped_tx.send(stop.load(Ordering::Acquire));
+            })?)
+        },
+        |_| {
+            started_rx
+                .recv_timeout(deadline)
+                .expect("discovery worker started");
+            Err(std::io::Error::other("injected renewal spawn failure").into())
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(Error::Io(error)) if error.to_string() == "injected renewal spawn failure"
+    ));
+    assert_eq!(stopped_rx.try_recv(), Ok(true));
+}
+
 fn env_from(pairs: &[(&str, &str)]) -> Result<BootstrapConfig> {
     BootstrapConfig::from_env_with(|k| {
         pairs

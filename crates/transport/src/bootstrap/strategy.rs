@@ -1,10 +1,11 @@
 //! Mode-specific bootstrap strategies (`DirectAgentStrategy` and `ClusterStrategy`).
 
 use super::{
-    ActiveBootstrapMode, BootstrapHandle, BootstrapMode, DEFAULT_K8S_SA_TOKEN_FILE,
-    ENV_K8S_SA_TOKEN_FILE, PkiMaterial, TlsReloadCallback, agents_to_endpoints_with_groups,
-    config::resolve_ca_pin_with, parse_direct_agent_endpoint, pki_files::load_existing_pki,
-    renew_and_reload, resolve_first_addr, sleep_interruptible, write_pki_files_atomic,
+    ActiveBootstrapMode, BootstrapHandle, BootstrapMode, BootstrapWorkers,
+    DEFAULT_K8S_SA_TOKEN_FILE, ENV_K8S_SA_TOKEN_FILE, PkiMaterial, TlsReloadCallback,
+    agents_to_endpoints_with_groups, config::resolve_ca_pin_with, parse_direct_agent_endpoint,
+    pki_files::load_existing_pki, renew_and_reload, resolve_first_addr, sleep_interruptible,
+    write_pki_files_atomic,
 };
 use crate::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
@@ -127,6 +128,7 @@ impl BootstrapStrategy for DirectAgentStrategy {
         let (pool_cfg, pki_material) = self.load_tls_and_pool_config()?;
         let agent_pool = AgentPool::direct(AgentEndpoint::direct(resolved_addr), pool_cfg)?;
         Ok(BootstrapHandle {
+            _workers: BootstrapWorkers::default(),
             mode: ActiveBootstrapMode::DirectAgent,
             agent_pool,
             controller: None,
@@ -134,8 +136,6 @@ impl BootstrapStrategy for DirectAgentStrategy {
             dns_names: Vec::new(),
             ip_addrs: Vec::new(),
             on_tls_reload: None,
-            stop: Arc::new(AtomicBool::new(false)),
-            workers: Vec::new(),
         })
     }
 }
@@ -183,29 +183,33 @@ impl BootstrapStrategy for ClusterStrategy {
         let (agent_pool, initial_revision) = init_discovery_pool(&controller, pool_cfg)?;
 
         let pki_slot = Arc::new(RwLock::new(pki_material));
-        let stop = Arc::new(AtomicBool::new(false));
-        let workers = vec![
-            spawn_discovery_worker(
-                stop.clone(),
-                controller.clone(),
-                agent_pool.clone(),
-                initial_revision,
-                self.discover_wait_ms,
-            )?,
-            spawn_renewal_worker(RenewalWorkerConfig {
-                stop: stop.clone(),
-                controller: controller.clone(),
-                agent_pool: agent_pool.clone(),
-                pki: pki_slot.clone(),
-                dns_names: self.dns_names.clone(),
-                ip_addrs: self.ip_addrs.clone(),
-                on_tls_reload: on_tls_reload.clone(),
-                renew_before_secs: self.renew_before_secs,
-                poll_interval: self.background_poll_interval,
-            })?,
-        ];
+        let workers = BootstrapWorkers::start(
+            |stop| {
+                spawn_discovery_worker(
+                    stop,
+                    controller.clone(),
+                    agent_pool.clone(),
+                    initial_revision,
+                    self.discover_wait_ms,
+                )
+            },
+            |stop| {
+                spawn_renewal_worker(RenewalWorkerConfig {
+                    stop,
+                    controller: controller.clone(),
+                    agent_pool: agent_pool.clone(),
+                    pki: pki_slot.clone(),
+                    dns_names: self.dns_names.clone(),
+                    ip_addrs: self.ip_addrs.clone(),
+                    on_tls_reload: on_tls_reload.clone(),
+                    renew_before_secs: self.renew_before_secs,
+                    poll_interval: self.background_poll_interval,
+                })
+            },
+        )?;
 
         Ok(BootstrapHandle {
+            _workers: workers,
             mode: ActiveBootstrapMode::Cluster,
             agent_pool,
             controller: Some(controller),
@@ -213,8 +217,6 @@ impl BootstrapStrategy for ClusterStrategy {
             dns_names: self.dns_names,
             ip_addrs: self.ip_addrs,
             on_tls_reload,
-            stop,
-            workers,
         })
     }
 }
@@ -359,7 +361,7 @@ fn spawn_discovery_worker(
         .spawn(move || {
             let mut rev = initial_rev;
             sleep_interruptible(&stop, wait_schedule.initial_phase());
-            // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store.
+            // Acquire pairs with the Release store in `BootstrapWorkers::drop`.
             while !stop.load(Ordering::Acquire) {
                 let wait_ms = next_discover_wait_ms(&mut wait_schedule);
                 poll_discovery_once(
@@ -427,7 +429,7 @@ fn spawn_renewal_worker(cfg: RenewalWorkerConfig) -> Result<thread::JoinHandle<(
         .name("gamja-pki-renew".into())
         .spawn(move || {
             let mut first_wait = true;
-            // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store.
+            // Acquire pairs with the Release store in `BootstrapWorkers::drop`.
             while !cfg.stop.load(Ordering::Acquire) {
                 if cert_needs_renewal(&cfg.pki, cfg.renew_before_secs) {
                     let _ = renew_and_reload(

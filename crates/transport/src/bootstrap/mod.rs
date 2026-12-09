@@ -67,6 +67,8 @@ pub enum ActiveBootstrapMode {
 /// Active bootstrap runtime holding the hot-updated [`AgentPool`], optional [`ControllerClient`],
 /// live PKI material, and background discovery + cert renewal workers.
 pub struct BootstrapHandle {
+    // Stop and join workers before dropping the rest of the bootstrap state.
+    _workers: BootstrapWorkers,
     mode: ActiveBootstrapMode,
     agent_pool: AgentPool,
     controller: Option<ControllerClient>,
@@ -74,8 +76,6 @@ pub struct BootstrapHandle {
     dns_names: Vec<String>,
     ip_addrs: Vec<String>,
     on_tls_reload: Option<TlsReloadCallback>,
-    stop: Arc<AtomicBool>,
-    workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl BootstrapHandle {
@@ -131,23 +131,37 @@ impl BootstrapHandle {
     }
 
     /// Stop background discovery and certificate renewal threads cleanly.
-    pub fn shutdown(mut self) {
-        self.stop_workers();
-    }
-
-    fn stop_workers(&mut self) {
-        // Release pairs with Acquire loads in background worker loops and `sleep_interruptible`
-        // so any state updates before shutdown happen-before workers observe `stop == true`.
-        self.stop.store(true, Ordering::Release);
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+    pub fn shutdown(self) {
+        drop(self);
     }
 }
 
-impl Drop for BootstrapHandle {
+#[derive(Default)]
+struct BootstrapWorkers {
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl BootstrapWorkers {
+    fn start(
+        spawn_discovery: impl FnOnce(Arc<AtomicBool>) -> Result<thread::JoinHandle<()>>,
+        spawn_renewal: impl FnOnce(Arc<AtomicBool>) -> Result<thread::JoinHandle<()>>,
+    ) -> Result<Self> {
+        let mut workers = Self::default();
+        workers.handles.push(spawn_discovery(workers.stop.clone())?);
+        workers.handles.push(spawn_renewal(workers.stop.clone())?);
+        Ok(workers)
+    }
+}
+
+impl Drop for BootstrapWorkers {
     fn drop(&mut self) {
-        self.stop_workers();
+        // Release pairs with Acquire loads in background worker loops and `sleep_interruptible`
+        // so any state updates before shutdown happen-before workers observe `stop == true`.
+        self.stop.store(true, Ordering::Release);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -196,7 +210,7 @@ fn renew_and_reload(
 fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let step = Duration::from_millis(50);
     let mut remaining = total;
-    // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store for happens-before visibility.
+    // Acquire pairs with the Release store in `BootstrapWorkers::drop`.
     while !remaining.is_zero() && !stop.load(Ordering::Acquire) {
         let nap = remaining.min(step);
         // Dedicated OS-thread TLS bootstrap/rotation backoff loop.
