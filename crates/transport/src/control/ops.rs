@@ -27,6 +27,9 @@ pub struct OutboxListRequest {
     pub since_seq: u64,
     #[serde(default = "default_outbox_limit")]
     pub limit: usize,
+    /// Select the newest matching records. Results always ascend by sequence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest: bool,
 }
 
 const fn default_outbox_limit() -> usize {
@@ -38,6 +41,7 @@ impl Default for OutboxListRequest {
         Self {
             since_seq: 0,
             limit: default_outbox_limit(),
+            newest: false,
         }
     }
 }
@@ -143,7 +147,23 @@ impl ControllerClient {
         since_seq: u64,
         limit: usize,
     ) -> Result<Vec<OutboxEventRecord>> {
-        let req = OutboxListRequest { since_seq, limit };
+        self.query_outbox(OutboxListRequest {
+            since_seq,
+            limit,
+            newest: false,
+        })
+    }
+
+    /// Read up to `limit` newest retained records in ascending sequence order.
+    pub fn list_newest_outbox_events(&self, limit: usize) -> Result<Vec<OutboxEventRecord>> {
+        self.query_outbox(OutboxListRequest {
+            limit,
+            newest: true,
+            ..Default::default()
+        })
+    }
+
+    fn query_outbox(&self, req: OutboxListRequest) -> Result<Vec<OutboxEventRecord>> {
         req.validate()?;
         self.query_json("/v1/ctrl/events/outbox", &req, None)
     }
@@ -307,12 +327,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn outbox_list_defaults_to_forward_pagination_on_the_wire() {
+        let old_request = serde_json::json!({"since_seq": 12, "limit": 16});
+        let request: OutboxListRequest = serde_json::from_value(old_request.clone()).unwrap();
+        assert!(!request.newest);
+        assert_eq!(serde_json::to_value(request).unwrap(), old_request);
+    }
+
+    #[test]
     fn control_ops_request_validation() {
         assert!(OutboxListRequest::default().validate().is_ok());
         assert!(
             OutboxListRequest {
                 since_seq: 0,
-                limit: 0
+                limit: 0,
+                newest: true,
             }
             .validate()
             .is_err()
@@ -320,7 +349,8 @@ mod tests {
         assert!(
             OutboxListRequest {
                 since_seq: 0,
-                limit: 5000
+                limit: 5000,
+                newest: false,
             }
             .validate()
             .is_err()

@@ -51,10 +51,11 @@ pub(super) async fn handle_events_routes(
             if let Err(err) = consensus.require_readable_quorum() {
                 return propose_error_response(err);
             }
-            match consensus
-                .store()
-                .list_outbox_events(body.since_seq, body.limit)
-            {
+            let store = consensus.store();
+            if body.newest {
+                return ok_json_arcs(&store.list_newest_outbox_events(body.since_seq, body.limit));
+            }
+            match store.list_outbox_events(body.since_seq, body.limit) {
                 Ok(events) => ok_json_arcs(&events),
                 Err(err) => error_response(err),
             }

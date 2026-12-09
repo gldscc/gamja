@@ -222,7 +222,7 @@ impl crate::backend::AutopilotRuntimeBackend for FaultInjectingBackend {
         self.inner.snapshot_metadata()
     }
 
-    fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
+    fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)> {
         self.inner.live_decision_snapshot()
     }
 

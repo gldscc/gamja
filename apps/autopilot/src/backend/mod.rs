@@ -21,7 +21,7 @@ use transport::ControllerClient;
 /// maintenance synchronization for [`crate::service::AutopilotService`].
 pub(crate) trait AutopilotRuntimeBackend: ClusterBackend {
     fn snapshot_metadata(&self) -> Result<serde_json::Value, String>;
-    fn live_decision_snapshot(&self) -> (String, serde_json::Value);
+    fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)>;
     fn sync_maintenance_markers(
         &self,
         guard: &mut MaintenanceConflictGuard,
@@ -55,8 +55,8 @@ impl ControllerBackend {
     }
 
     /// Capture a live `ClusterFeatureVector` & `Tier2EvidenceDossier`-compatible snapshot
-    /// from `ControllerClient` (`cluster_snapshot`, `list_outbox_events(0, 16)`, `preflight_report`).
-    pub fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
+    /// Includes the newest 16 retained outbox events in ascending sequence order.
+    pub fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)> {
         snapshot::live_decision_snapshot(&self.controller)
     }
 
@@ -93,7 +93,7 @@ impl AutopilotRuntimeBackend for ControllerBackend {
         ControllerBackend::snapshot_metadata(self)
     }
 
-    fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
+    fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)> {
         ControllerBackend::live_decision_snapshot(self)
     }
 
@@ -194,8 +194,8 @@ impl AutopilotRuntimeBackend for MockDisconnectedBackend {
         Err("controller endpoint not configured (test mock)".to_owned())
     }
 
-    fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
-        ("default".to_owned(), serde_json::Value::Null)
+    fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)> {
+        Ok(("default".to_owned(), serde_json::Value::Null))
     }
 
     fn sync_maintenance_markers(

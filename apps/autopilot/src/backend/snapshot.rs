@@ -27,9 +27,11 @@ pub(super) fn snapshot_metadata(ctrl: &ControllerClient) -> Result<serde_json::V
     }))
 }
 
-pub(super) fn live_decision_snapshot(ctrl: &ControllerClient) -> (String, serde_json::Value) {
+pub(super) fn live_decision_snapshot(
+    ctrl: &ControllerClient,
+) -> model::Result<(String, serde_json::Value)> {
     let Ok(snap) = ctrl.cluster_snapshot() else {
-        return ("default".to_owned(), serde_json::Value::Null);
+        return Ok(("default".to_owned(), serde_json::Value::Null));
     };
 
     let agents: Vec<serde_json::Value> = snap
@@ -60,8 +62,8 @@ pub(super) fn live_decision_snapshot(ctrl: &ControllerClient) -> (String, serde_
         .collect();
     let maint = collect_in_flight_maintenance(&snap);
     let outbox_events: Vec<serde_json::Value> = ctrl
-        .list_outbox_events(0, 16)
-        .unwrap_or_default()
+        .list_newest_outbox_events(16)
+        .map_err(|err| model::Error::backend_message(format!("read recent outbox events: {err}")))?
         .into_iter()
         .map(|ev| {
             serde_json::json!({
@@ -89,7 +91,7 @@ pub(super) fn live_decision_snapshot(ctrl: &ControllerClient) -> (String, serde_
         "recent_outbox_events": outbox_events,
         "preflight_ready": preflight.as_ref().map(|p| p.ready),
     });
-    (cluster, details)
+    Ok((cluster, details))
 }
 
 pub(super) fn sync_maintenance_markers(
