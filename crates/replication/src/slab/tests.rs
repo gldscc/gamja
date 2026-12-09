@@ -573,6 +573,115 @@ fn max_slab_bytes_capacity_limit_fails_closed_and_reclaims_after_compaction() ->
 }
 
 #[test]
+fn batch_windows_preserve_capacity_order_and_atomic_publication() -> Result<()> {
+    use model::cdc::{GearTable, Sketch};
+
+    let dir = TempDir::new()?;
+    let targets: Vec<_> = (1..=6).map(|i| make_target(i, 100 - i, false)).collect();
+    let open = || -> Result<(SlabFabric, Arc<BlockTransport>)> {
+        let (transport, ring) = open_block_transport_for_targets(dir.path(), &targets)?;
+        let mut cfg = SlabConfig::new(targets.clone());
+        cfg.cache_budget_bytes = 0;
+        cfg.max_slab_bytes = Some(192 * 1024);
+        cfg.meta_ring = Some(ring);
+        let fabric = SlabFabric::new(cfg, transport.clone())?;
+        Ok((fabric, transport))
+    };
+    let (fabric, transport) = open()?;
+    assert_eq!(fabric.current_profile()?, ErasureProfile::RS_4_2);
+    let hit_raw = b"existing batch hit";
+    let hit = fabric.put(hit_raw)?;
+    let total_before = fabric.cas_index().total_bytes();
+
+    let chunk_len = 128 * 1024;
+    let compressible: Vec<_> = (1..=9).map(|byte| vec![byte; chunk_len]).collect();
+    let incompressible = [pseudo_random(100, chunk_len), pseudo_random(200, chunk_len)];
+    let mut rejected = vec![
+        (hit_raw.as_slice(), Sketch::ZERO),
+        (&incompressible[0], Sketch::ZERO),
+    ];
+    rejected.extend(
+        compressible[..7]
+            .iter()
+            .map(|raw| (raw.as_slice(), Sketch::ZERO)),
+    );
+    rejected.push((&incompressible[1], Sketch::ZERO));
+    rejected.push((hit_raw, Sketch::ZERO));
+
+    // The first 1 MiB window and the next window each fit independently, but their
+    // combined encoded payload exceeds capacity. The first window must stay unpublished.
+    assert!(matches!(
+        fabric.put_batch(&rejected),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(fabric.cas_index().total_bytes(), total_before);
+    assert_eq!(fabric.cas_index().slab_live_extents(hit.slab_id), Some(1));
+    for &(raw, _) in &rejected[1..rejected.len() - 1] {
+        assert_eq!(
+            fabric.cas_index().inspect_entry(ContentId::from_bytes(raw)),
+            None
+        );
+    }
+
+    // Raw bytes exceed the storage quota, but their encoded payload fits. The batch
+    // mixes a CAS hit, zero extent and an intra-batch duplicate across the window break.
+    let zero = [0u8; 16];
+    let mut accepted = vec![(hit_raw.as_slice(), Sketch::ZERO)];
+    accepted.extend(
+        compressible
+            .iter()
+            .map(|raw| (raw.as_slice(), GearTable::DEFAULT.sketch(raw))),
+    );
+    accepted.push((&zero, Sketch::ZERO));
+    accepted.push(accepted[1]);
+    let ptrs = fabric.put_batch(&accepted)?;
+    assert_eq!(ptrs.len(), accepted.len());
+    assert_eq!(ptrs[0], hit);
+    assert_eq!(ptrs[1], ptrs[ptrs.len() - 1]);
+    let first_stripe = fabric
+        .directory()
+        .lookup_stripe(ptrs[1].slab_id, ptrs[1].byte_offset)?;
+    let last_miss = ptrs[ptrs.len() - 3];
+    let last_stripe = fabric
+        .directory()
+        .lookup_stripe(last_miss.slab_id, last_miss.byte_offset)?;
+    assert_eq!(
+        first_stripe.header.stripe_index,
+        last_stripe.header.stripe_index
+    );
+    assert_eq!(ptrs[ptrs.len() - 2].codec, Codec::Zero);
+    assert_eq!(fabric.cas_index().slab_live_extents(hit.slab_id), Some(12));
+
+    drop((fabric, transport));
+    let (reopened, transport) = open()?;
+    assert_eq!(
+        reopened.cas_index().slab_live_extents(hit.slab_id),
+        Some(12)
+    );
+    for raw in &incompressible {
+        assert_eq!(
+            reopened
+                .cas_index()
+                .inspect_entry(ContentId::from_bytes(raw)),
+            None
+        );
+    }
+    let primary = reopened.locate(ptrs[1].slab_id).unwrap().primary_replica;
+    assert!(transport.fence_disk(ReplicaId(primary), "test primary unavailable"));
+    for (ptr, &(raw, _)) in ptrs.iter().zip(&accepted) {
+        assert_eq!(reopened.get(ptr)?.as_ref(), raw);
+    }
+    assert!(reopened.stats().reads.hedged_ec_repairs > 0);
+    reopened.release_batch(&ptrs)?;
+    reopened.release(&hit)?;
+    assert_eq!(reopened.cas_index().live_bytes(), 0);
+    for ptr in ptrs.iter().filter(|ptr| ptr.codec != Codec::Zero) {
+        assert_eq!(reopened.cas_index().inspect_entry(ptr.content_id), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn intra_batch_duplicate_chunks_dedup_upfront_and_track_exact_refcounts() -> Result<()> {
     let dir = TempDir::new()?;
     let targets = vec![make_target(1, 100, false)];
