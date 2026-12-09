@@ -397,3 +397,86 @@ impl Admission {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, test_support::create_store};
+    use model::io::{Class, with_class};
+    use std::thread;
+
+    #[test]
+    fn draining_owner_cancels_same_class_tail_and_releases_waiter_leases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active = create_store(dir.path(), "active", 64 << 20, Limits::default());
+        let retiring = create_store(dir.path(), "retiring", 64 << 20, Limits::default());
+        for store in [&active, &retiring] {
+            store.approve_backings(&store.stable_backing_ids()?.expect("image backing ID"))?;
+        }
+        let node = active.create_node_journal_admission(16, Duration::from_secs(2))?;
+        active.attach_node_journal_admission(node.clone())?;
+        retiring.attach_node_journal_admission(node.clone())?;
+
+        let admit = |store: &Store| with_class(Class::S3, || store.admit_journal());
+        let held = admit(&active)?;
+        let other_held = admit(&active)?;
+        let active_baseline = active.budget_stats().used_bytes;
+        let retiring_baseline = retiring.budget_stats().used_bytes;
+
+        thread::scope(|scope| -> Result<()> {
+            // Observe registration under the node lock before starting each next
+            // waiter, so the retiring owner's tickets are all behind the live prefix.
+            let wait_for = |count| {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while node.stats().waiting != count {
+                    assert!(Instant::now() < deadline, "journal waiter did not register");
+                    thread::yield_now();
+                }
+            };
+            let first = scope.spawn(|| admit(&active));
+            wait_for(1);
+            let second = scope.spawn(|| admit(&active));
+            wait_for(2);
+            let third = scope.spawn(|| admit(&retiring));
+            wait_for(3);
+            let fourth = scope.spawn(|| admit(&retiring));
+            wait_for(4);
+
+            assert!(retiring.budget_stats().used_bytes > retiring_baseline);
+            retiring.drain(Duration::from_secs(1))?;
+            for canceled in [third, fourth] {
+                assert!(matches!(
+                    canceled.join().unwrap(),
+                    Err(Error::ResourceExhausted(ref reason)) if reason == "raw store is draining"
+                ));
+            }
+            assert_eq!(retiring.budget_stats().used_bytes, retiring_baseline);
+            assert_eq!(retiring.activity().journal_waiters, 0);
+            let stats = node.stats();
+            assert_eq!((stats.waiting, stats.peak_waiting), (2, 4));
+            let lane = stats.classes[Class::S3 as usize];
+            assert_eq!(
+                (lane.waiting, lane.queued, lane.started, lane.denied),
+                (2, 4, 2, 2)
+            );
+
+            // Free just one slot at a time to exercise FIFO among the survivors.
+            drop(held);
+            let first = first.join().unwrap()?;
+            assert_eq!(node.stats().waiting, 1);
+            drop(first);
+            drop(second.join().unwrap()?);
+            assert_eq!(active.budget_stats().used_bytes, active_baseline);
+            assert_eq!(active.activity().journal_waiters, 0);
+            drop(other_held);
+            Ok(())
+        })?;
+        let stats = node.stats();
+        let lane = stats.classes[Class::S3 as usize];
+        assert_eq!(
+            (stats.waiting, lane.waiting, lane.started, lane.denied),
+            (0, 0, 4, 2)
+        );
+        Ok(())
+    }
+}

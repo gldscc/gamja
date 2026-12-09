@@ -4,7 +4,7 @@ pub(super) mod probe;
 use super::Store;
 use crate::{Error, Result, budget};
 use model::io::Class;
-use std::{collections::LinkedList, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 const CLASSES: usize = Class::ALL.len();
 
@@ -37,8 +37,10 @@ pub struct CommitQueueStats {
 
 #[derive(Default)]
 struct Lane {
-    // Nodes are covered by the existing per-waiter lease and freed on dequeue.
-    tickets: LinkedList<u64>,
+    // Monotonic IDs keep FIFO order and allow removal by key in O(log n).
+    // Tree nodes are covered by the existing per-waiter leases. Deletion
+    // rebalances the tree so storage tracks live tickets.
+    tickets: BTreeSet<u64>,
     stats: CommitClassStats,
 }
 
@@ -105,7 +107,7 @@ impl CommitQueue {
             .checked_add(1)
             .ok_or_else(|| Store::raw_writer_contention(Store::WRITER_ADMISSION_EXHAUSTED))?;
         let queue = &mut self.lanes[selected];
-        queue.tickets.push_back(self.next_ticket);
+        queue.tickets.insert(self.next_ticket);
         queue.stats.queued = queue.stats.queued.saturating_add(1);
         queue.stats.peak_waiting = queue.stats.peak_waiting.max(queue.tickets.len());
         self.peak_waiting = self.peak_waiting.max(waiting + 1);
@@ -118,7 +120,7 @@ impl CommitQueue {
     pub fn is_next(&self, ticket: Ticket) -> bool {
         for offset in 0..CLASSES {
             let index = (self.next_lane + offset) % CLASSES;
-            if let Some(id) = self.lanes[index].tickets.front() {
+            if let Some(id) = self.lanes[index].tickets.first() {
                 return index == ticket.lane && *id == ticket.id;
             }
         }
@@ -144,17 +146,20 @@ impl CommitQueue {
         let queue = &mut self.lanes[ticket.lane];
         if accepted {
             assert_eq!(
-                queue.tickets.pop_front(),
+                queue.tickets.pop_first(),
                 Some(ticket.id),
                 "wrong writer ticket"
             );
         } else {
-            assert_eq!(
-                queue.tickets.extract_if(|id| *id == ticket.id).next(),
-                Some(ticket.id),
+            assert!(
+                queue.tickets.remove(&ticket.id),
                 "missing canceled writer ticket"
             );
             queue.stats.denied = queue.stats.denied.saturating_add(1);
+        }
+        if queue.tickets.is_empty() {
+            // Drop any empty root allocation before the last waiter's lease ends.
+            queue.tickets.clear();
         }
         let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
         queue.stats.wait_ns = queue.stats.wait_ns.saturating_add(ns);
@@ -187,5 +192,57 @@ impl Store {
             return CommitQueueStats::default();
         };
         admission.queue.snapshot(admission.waiters)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_cancellation_preserves_fifo_and_class_rotation() -> Result<()> {
+        let mut queue = CommitQueue::new_unleased();
+        let mut push = |class, waiting| queue.push(class, waiting, 1024, "queue full");
+        let live = (0..256)
+            .map(|waiting| push(Class::S3, waiting))
+            .collect::<Result<Vec<_>>>()?;
+        let canceled = (256..512)
+            .map(|waiting| push(Class::S3, waiting))
+            .collect::<Result<Vec<_>>>()?;
+        let block = push(Class::Block, 512)?;
+
+        // Prefer S3 after Block, even when a burst of S3 tail tickets is canceled.
+        queue.start(Class::Block);
+        assert!(queue.is_next(live[0]));
+        for ticket in canceled.into_iter().rev() {
+            queue.finish(ticket, Duration::from_nanos(3), false);
+            assert!(queue.is_next(live[0]));
+        }
+        assert!(!queue.is_next(block));
+        queue.finish(live[0], Duration::from_nanos(3), false);
+        assert!(queue.is_next(live[1]));
+        queue.finish(live[1], Duration::from_nanos(2), true);
+        assert!(queue.is_next(block));
+        queue.finish(block, Duration::from_nanos(2), true);
+        for ticket in live.into_iter().skip(2) {
+            assert!(queue.is_next(ticket));
+            queue.finish(ticket, Duration::from_nanos(2), true);
+        }
+        assert!(!queue.is_next(block));
+        let stats = queue.snapshot(0);
+        assert_eq!((stats.waiting, stats.peak_waiting), (0, 513));
+        assert_eq!(
+            stats.classes[Class::S3 as usize],
+            CommitClassStats {
+                queued: 512,
+                started: 255,
+                denied: 257,
+                wait_ns: 257 * 3 + 255 * 2,
+                max_wait_ns: 3,
+                waiting: 0,
+                peak_waiting: 512,
+            }
+        );
+        Ok(())
     }
 }
