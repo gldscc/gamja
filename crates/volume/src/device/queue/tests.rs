@@ -18,14 +18,14 @@ fn device_queue_fairness_foreground_headroom_draining_and_directory_sharing() {
         let block = Class::Block as usize * IoOp::ALL.len() + IoOp::DurableWrite as usize;
         let mut state = State::default();
         state.next = FILES_FLUSH;
-        state.waiting[FILES_FLUSH] = 1;
+        state.waiting[FILES_FLUSH].push_back(Arc::default());
         assert_eq!(state.turn(limits), Some(FILES_FLUSH));
-        state.waiting[block] = 2;
+        state.waiting[block].resize_with(2, Arc::default);
         assert_eq!(state.turn(limits), Some(block));
-        state.waiting[block] -= 1;
+        state.waiting[block].pop_front();
         state.advance(block);
         assert_eq!(state.turn(limits), Some(FILES_FLUSH));
-        state.waiting[FILES_FLUSH] = 0;
+        state.waiting[FILES_FLUSH].pop_front();
         state.advance(FILES_FLUSH);
         assert_eq!(state.turn(limits), Some(block));
         assert!(!state.files_flush_yielded);
@@ -123,7 +123,7 @@ fn device_queue_fairness_foreground_headroom_draining_and_directory_sharing() {
         let stats = queue.stats().unwrap();
         let writes = stats.by_op[IoOp::DurableWrite as usize];
         assert_eq!((stats.inflight, stats.waiters, writes.waited), (0, 0, 5));
-        assert_eq!(writes.wakeups - writes.reparks, 5);
+        assert_eq!((writes.wakeups, writes.reparks), (5, 0));
     }
 
     // 4. Sibling files reuse their parent directory's DeviceQueue.
@@ -135,6 +135,92 @@ fn device_queue_fairness_foreground_headroom_draining_and_directory_sharing() {
     )
     .unwrap();
     assert!(Arc::ptr_eq(&directory.queue, &file.queue));
+}
+
+#[test]
+fn saturated_device_queue_wakes_once_per_waiter() {
+    const PER_LANE: usize = 6;
+    const WAITERS: usize = 2 * PER_LANE;
+    const TRANSFER: usize = crate::PAGE_BYTES;
+    let timeout = Duration::from_secs(5);
+    let queue = Arc::new(DeviceQueue::new_for_test(IoDomain::Unknown));
+    queue.enable(IoLimits::new(1, TRANSFER).unwrap()).unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let mut workers = Vec::new();
+
+    for ticket in 0..=WAITERS {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (class, op) = match ticket {
+            0 => (Class::Other, IoOp::Read),
+            1..=PER_LANE => (Class::Block, IoOp::DurableWrite),
+            _ => (Class::Nfs, IoOp::Read),
+        };
+        let queue_for_worker = Arc::clone(&queue);
+        let started = started_tx.clone();
+        let worker = thread::spawn(move || {
+            owner::with_class(class, || {
+                queue_for_worker.run(op, TRANSFER, None, || {
+                    started.send(ticket).unwrap();
+                    release_rx.recv_timeout(timeout).unwrap();
+                    Ok(TRANSFER)
+                })
+            })
+            .unwrap()
+        });
+        workers.push((Some(release_tx), worker));
+        if ticket == 0 {
+            assert_eq!(started_rx.recv_timeout(timeout).unwrap(), 0);
+        } else {
+            let start = Instant::now();
+            while queue.stats().unwrap().waiters != ticket {
+                assert!(start.elapsed() < timeout, "waiter {ticket} did not queue");
+                thread::yield_now();
+            }
+        }
+    }
+
+    workers[0].0.take().unwrap().send(()).unwrap();
+    let mut order = Vec::new();
+    for remaining in (0..WAITERS).rev() {
+        let ticket = started_rx.recv_timeout(timeout).unwrap();
+        order.push(ticket);
+        let stats = queue.stats().unwrap();
+        assert_eq!(
+            (stats.inflight, stats.inflight_bytes, stats.waiters),
+            (1, TRANSFER, remaining)
+        );
+        workers[ticket].0.take().unwrap().send(()).unwrap();
+    }
+    for (_, worker) in workers {
+        assert_eq!(worker.join().unwrap(), TRANSFER);
+    }
+
+    let stats = queue.stats().unwrap();
+    assert_eq!(
+        (stats.inflight, stats.inflight_bytes, stats.waiters),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        (
+            stats.peak_inflight,
+            stats.peak_inflight_bytes,
+            stats.peak_waiters
+        ),
+        (1, TRANSFER, WAITERS)
+    );
+    for (class, op) in [(Class::Block, IoOp::DurableWrite), (Class::Nfs, IoOp::Read)] {
+        let lane = stats.lane(class, op);
+        let requests = PER_LANE as u64;
+        assert_eq!(
+            (lane.operations, lane.waited, lane.wakeups, lane.reparks),
+            (requests, requests, requests, 0)
+        );
+        assert_eq!(lane.completed_bytes, requests * TRANSFER as u64);
+    }
+    let expected_order: Vec<_> = (1..=PER_LANE)
+        .flat_map(|ticket| [ticket, ticket + PER_LANE])
+        .collect();
+    assert_eq!(order, expected_order);
 }
 
 #[test]

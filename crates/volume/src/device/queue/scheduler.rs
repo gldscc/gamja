@@ -13,7 +13,7 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io,
     sync::{Arc, OnceLock, Weak},
@@ -148,7 +148,7 @@ pub(super) struct State {
     bytes: usize,
     backgrounds: usize,
     flushes: usize,
-    pub(super) waiting: [usize; LANES],
+    pub(super) waiting: [VecDeque<Arc<Condvar>>; LANES],
     waiters: usize,
     pub(super) next: usize,
     pub(super) files_flush_yielded: bool,
@@ -169,8 +169,8 @@ impl State {
     }
 
     pub(super) fn turn(&self, limits: IoLimits) -> Option<usize> {
-        let files_ready =
-            self.waiting[FILES_FLUSH] != 0 && self.can_start(Class::Control, IoOp::Flush, limits);
+        let files_ready = !self.waiting[FILES_FLUSH].is_empty()
+            && self.can_start(Class::Control, IoOp::Flush, limits);
         if files_ready && self.files_flush_yielded {
             return Some(FILES_FLUSH);
         }
@@ -181,7 +181,7 @@ impl State {
                     if lane == FILES_FLUSH {
                         return files_ready;
                     }
-                    self.waiting[lane] > 0
+                    !self.waiting[lane].is_empty()
                         && self.can_start(
                             Class::ALL[lane / IoOp::ALL.len()],
                             IoOp::ALL[lane % IoOp::ALL.len()],
@@ -201,8 +201,17 @@ impl State {
         self.next = (lane + 1) % LANES;
         if lane == FILES_FLUSH {
             self.files_flush_yielded = false;
-        } else if self.waiting[FILES_FLUSH] != 0 && foreground_durable(lane) {
+        } else if !self.waiting[FILES_FLUSH].is_empty() && foreground_durable(lane) {
             self.files_flush_yielded = true;
+        }
+    }
+
+    fn wake_next(&self, limits: IoLimits) {
+        if self.waiters != 0
+            && self.inflight < limits.depth
+            && let Some(lane) = self.turn(limits)
+        {
+            self.waiting[lane][0].notify_one();
         }
     }
 }
@@ -220,7 +229,6 @@ pub(crate) struct DeviceQueue {
     domain: IoDomain,
     limits: OnceLock<IoLimits>,
     state: Mutex<State>,
-    changed: Condvar,
     #[cfg(any(target_os = "linux", test))]
     staging_bytes: AtomicUsize,
     #[cfg(any(target_os = "linux", test))]
@@ -300,7 +308,6 @@ impl DeviceQueue {
             domain,
             limits: OnceLock::new(),
             state: Mutex::default(),
-            changed: Condvar::new(),
             #[cfg(any(target_os = "linux", test))]
             staging_bytes: AtomicUsize::new(0),
             #[cfg(any(target_os = "linux", test))]
@@ -378,7 +385,7 @@ impl DeviceQueue {
         file: Option<&File>,
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
-        let Some(&limits) = self.limits.get() else {
+        let Some(limits) = self.limits.get() else {
             if owner::trace::enabled()
                 && let Some(trace) = owner::trace::current()
             {
@@ -432,15 +439,20 @@ impl DeviceQueue {
         let mut state = self.state.lock();
         let blocked_by_durable = op.flush() && state.flushes != 0;
         let mut wakeups: u64 = 0;
-        if state.waiters != 0 || !state.can_start(class, op, limits) {
-            state.waiting[lane] += 1;
+        if state.waiters != 0 || !state.can_start(class, op, *limits) {
+            let ready = Arc::new(Condvar::new());
+            state.waiting[lane].push_back(Arc::clone(&ready));
             state.waiters += 1;
-            while state.turn(limits) != Some(lane) {
+            // Keep queue position, eligibility and parking under the same lock.
+            while !Arc::ptr_eq(&state.waiting[lane][0], &ready) || state.turn(*limits) != Some(lane)
+            {
                 state.peak_waiters = state.peak_waiters.max(state.waiters);
-                self.changed.wait(&mut state);
+                // A newly queued Files flush can change which foreground lane gets the turn.
+                state.wake_next(*limits);
+                ready.wait(&mut state);
                 wakeups = wakeups.saturating_add(1);
             }
-            state.waiting[lane] -= 1;
+            state.waiting[lane].pop_front();
             state.waiters -= 1;
         }
         state.advance(lane);
@@ -451,9 +463,7 @@ impl DeviceQueue {
         state.peak_inflight = state.peak_inflight.max(state.inflight);
         state.peak_bytes = state.peak_bytes.max(state.bytes);
         debug_assert!(state.bytes <= limits.bytes);
-        if state.waiters != 0 && state.inflight < limits.depth {
-            self.changed.notify_all();
-        }
+        state.wake_next(*limits);
         let started = Instant::now();
         if op.flush() && state.flushes == 1 {
             state.durable_busy_since = Some(started);
@@ -462,6 +472,7 @@ impl DeviceQueue {
         drop(state);
         let mut permit = Submit {
             queue: self,
+            limits,
             class,
             op,
             bytes,
@@ -573,6 +584,7 @@ impl DeviceQueue {
 
 struct Submit<'a> {
     queue: &'a DeviceQueue,
+    limits: &'a IoLimits,
     class: Class,
     op: IoOp,
     bytes: usize,
@@ -616,9 +628,7 @@ impl Drop for Submit<'_> {
             max_wait_ns: wait,
             service_ns: service,
         });
-        if state.waiters != 0 {
-            self.queue.changed.notify_all();
-        }
+        state.wake_next(*self.limits);
     }
 }
 
