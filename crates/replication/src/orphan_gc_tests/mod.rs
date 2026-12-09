@@ -3,8 +3,8 @@
 mod harness;
 
 use self::harness::{
-    PendingDeleteReplOp, ReplicatedNode, cluster_targets, count_raw_pending_delete_kv_keys,
-    has_shard, open_cluster_transport,
+    ReplicatedNode, cluster_targets, count_raw_pending_delete_kv_keys, has_shard,
+    open_cluster_transport,
 };
 use crate::{
     DEFAULT_ORPHAN_DELETE_GRACE_MS, ElectionOutcome, ErasureProfile, OrphanReason, OrphanShardGc,
@@ -18,7 +18,7 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaId},
     slab::{SlabId, SlabPort},
 };
-use model::Result;
+use model::{Error, Result};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use volume::Limits;
 
@@ -169,6 +169,8 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         else {
             panic!("expected r3 to win Term 1 election");
         };
+        let coord_r3 = Arc::new(coord_r3);
+        r3.attach_primary(1, Arc::clone(&coord_r3));
         assert_eq!(
             r3.state.load_meta()?.unwrap().current_term,
             AuthorityTerm(1)
@@ -227,21 +229,17 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         );
         assert_eq!(fabric.retired_slab_count(), 2);
 
-        // Replicate the full retired-slab pending-delete backlog through Raft quorum.
+        // Production `OrphanShardGc::retire_slab` -> `ReplState::enqueue_shard_deletes`
+        // automatically encodes and replicates `TKV1` batches through `KvDurabilityPort`.
         let queued_page =
             r3.state
                 .list_shard_deletes_page(None, None, MAX_PENDING_DELETE_SCAN_LIMIT, false)?;
         assert_eq!(queued_page.entries.len(), (SHARDS_PER_SLAB * 2) as usize);
-        r3.replicate_op(
-            &coord_r3,
-            1,
-            &PendingDeleteReplOp::Enqueue(queued_page.entries.clone()),
-        )?;
 
         // Fence the target replica of the first queued entry so tick 1 records a retryable
-        // failure, then tick 2 advances past it and physically deletes the second shard.
+        // failure, then tick 2 advances past it, physically deletes the second shard, and
+        // replicates its `TKV1` deletion through `ReplState::remove_pending_shard_delete`.
         let first_pending = queued_page.entries[0].0;
-        let second_pending = queued_page.entries[1].0;
         assert!(local.fence_disk(
             first_pending.target_replica,
             "transient disk fault before restart"
@@ -251,16 +249,7 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         let s2 = gc.sweep_pending_deletes(&fabric, past_grace)?;
         assert_eq!((s2.retryable_failures, s2.deleted), (0, 1));
 
-        // Replicate removal of the deleted shard and advance followers' committed projection.
-        r3.replicate_op(
-            &coord_r3,
-            1,
-            &PendingDeleteReplOp::Remove {
-                slab_id: second_pending.slab_id,
-                shard_index: second_pending.shard_index,
-                target_replica: second_pending.target_replica,
-            },
-        )?;
+        // Advance followers' committed projection and verify all 3 replicas agree.
         r1.sync_from(&r3, &coord_r3)?;
         r2.sync_from(&r3, &coord_r3)?;
 
@@ -270,6 +259,7 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 SHARDS_PER_SLAB * 2 - 1
             );
         }
+        r3.detach_primary();
         coord_r3.planned_step_down(AuthorityTerm(1), Duration::from_secs(2))?;
         coord_r3.shutdown();
         (r1, r2, r3)
@@ -293,6 +283,21 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 expected_remaining as usize
             );
         }
+        // Unpromoted followers must fail closed on pending-delete mutations until elected Primary.
+        let sample_pending = r2
+            .state
+            .list_pending_shard_deletes(1)?
+            .into_iter()
+            .next()
+            .expect("restarted follower must retain pending deletes");
+        assert!(matches!(
+            r2.state.remove_pending_shard_delete(
+                sample_pending.slab_id,
+                sample_pending.shard_index,
+                sample_pending.target_replica,
+            ),
+            Err(Error::Conflict(_))
+        ));
 
         let (local, rings) = open_cluster_transport(dir.path(), NODES)?;
         let mut cfg = SlabConfig::new(cluster_targets(NODES));
@@ -338,6 +343,8 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         else {
             panic!("expected r2 to win Term 2 election with r1");
         };
+        let coord_r2 = Arc::new(coord_r2);
+        r2.attach_primary(2, Arc::clone(&coord_r2));
         assert_eq!(
             r2.state.load_meta()?.unwrap().current_term,
             AuthorityTerm(2)
@@ -360,9 +367,6 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
             },
         )?;
 
-        let inherited = r2
-            .state
-            .list_pending_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
         let mut total_deleted = 0u64;
         for _ in 0..10 {
             if r2.state.count_pending_shard_deletes()? == 0 {
@@ -375,17 +379,6 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
             total_deleted += report.deleted;
         }
         assert_eq!(total_deleted, expected_remaining);
-        for entry in inherited {
-            r2.replicate_op(
-                &coord_r2,
-                2,
-                &PendingDeleteReplOp::Remove {
-                    slab_id: entry.slab_id,
-                    shard_index: entry.shard_index,
-                    target_replica: entry.target_replica,
-                },
-            )?;
-        }
         r1.sync_from(&r2, &coord_r2)?;
 
         for node in [&r1, &r2] {
@@ -422,31 +415,11 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 .enqueued_shards,
             SHARDS_PER_SLAB
         );
-        let slab4_entries = r2
-            .state
-            .list_shard_deletes_page(None, None, MAX_PENDING_DELETE_SCAN_LIMIT, false)?
-            .entries;
-        r2.replicate_op(
-            &coord_r2,
-            2,
-            &PendingDeleteReplOp::Enqueue(slab4_entries.clone()),
-        )?;
 
         let after_slab4_grace = past_grace + DEFAULT_ORPHAN_DELETE_GRACE_MS + 1;
         for _ in 0..3 {
             let report = follower_gc.sweep_pending_deletes(&follower_fabric, after_slab4_grace)?;
             assert_eq!((report.deleted, report.retryable_failures), (2, 0));
-        }
-        for (entry, _) in slab4_entries {
-            r2.replicate_op(
-                &coord_r2,
-                2,
-                &PendingDeleteReplOp::Remove {
-                    slab_id: entry.slab_id,
-                    shard_index: entry.shard_index,
-                    target_replica: entry.target_replica,
-                },
-            )?;
         }
         r1.sync_from(&r2, &coord_r2)?;
 
@@ -473,6 +446,7 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
             "only survivor slab3 shards may remain on disk, found: {remaining_shards:?}"
         );
 
+        r2.detach_primary();
         coord_r2.shutdown();
         (r1, r2)
     };

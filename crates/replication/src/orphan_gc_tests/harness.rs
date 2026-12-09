@@ -2,8 +2,8 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{
     ApprovalApplyPort, BlockTransport, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES,
-    PENDING_SHARD_DELETE_PREFIX, PendingShardDelete, QuorumCoordinator, QuorumPeer, ReplState,
-    ReplicaApplier,
+    PENDING_SHARD_DELETE_PREFIX, QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier,
+    WRITE_WAIT,
     test_support::{make_target, rep_id, sim_offline},
 };
 use bytes::Bytes;
@@ -14,16 +14,20 @@ use contracts::{
         ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, ReplicatedEntry,
     },
     slab::SlabId,
+    storage::{
+        KvBatchOp, KvDurabilityPort, TKV1_MAGIC, Tkv1Limits, decode_tkv1_with,
+        is_authoritative_kv_key,
+    },
 };
 use model::{ChunkId, Error, Result};
+use parking_lot::RwLock;
 use placement::replication::ReplicaTarget;
-use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 use volume::{
-    Limits, Store,
+    KvOp, Limits, Store,
     block_container::{MIN_CONTAINER_CAPACITY, RingWal},
     device::Group,
     journal::{
@@ -84,53 +88,49 @@ pub(super) fn count_raw_pending_delete_kv_keys(store: &Store) -> Result<usize> {
     Ok(count)
 }
 
-const PENDING_DELETE_REPL_TAG: &[u8] = b"OPDQ";
-
-#[derive(Serialize, Deserialize)]
-pub(super) enum PendingDeleteReplOp {
-    Enqueue(Vec<(PendingShardDelete, u64)>),
-    Remove {
-        slab_id: SlabId,
-        shard_index: u8,
-        target_replica: ReplicaId,
-    },
-}
-
-fn apply_pending_delete_op(
-    state: &ReplState,
+fn apply_tkv1_record(
+    store: &Store,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
 ) -> Result<()> {
-    if decision.mutation != PENDING_DELETE_REPL_TAG {
+    if !decision.mutation.starts_with(TKV1_MAGIC) {
         return Ok(());
     }
     let mut raw = vec![0u8; record.payload_bytes() as usize];
     payload.read(&mut raw)?;
-    let op: PendingDeleteReplOp = serde_json::from_slice(&raw)
-        .map_err(|e| Error::Corruption(format!("decode pending delete repl op: {e}").into()))?;
-    match op {
-        PendingDeleteReplOp::Enqueue(entries) => {
-            state.enqueue_shard_deletes(&entries)?;
-        }
-        PendingDeleteReplOp::Remove {
-            slab_id,
-            shard_index,
-            target_replica,
-        } => {
-            state.remove_pending_shard_delete(slab_id, shard_index, target_replica)?;
+    let ops = decode_tkv1_with(
+        &raw,
+        &Tkv1Limits::default(),
+        is_authoritative_kv_key,
+        |op| op,
+    )?;
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let mut kv_ops = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            KvBatchOp::Put(k, v) => kv_ops.push(KvOp::Put(k, v)),
+            KvBatchOp::Delete(k) => kv_ops.push(KvOp::Delete(k)),
+            KvBatchOp::AssertAbsent(_) | KvBatchOp::AssertEq(_, _) => {
+                return Err(Error::InvalidArgument(
+                    "unexpected conditional guard in TKV1 replication harness".into(),
+                ));
+            }
         }
     }
+    store.commit_kv_ops(&kv_ops, WRITE_WAIT)?;
     Ok(())
 }
 
-struct PendingDeleteJournalPort {
+struct Tkv1JournalPort {
     exec: Executor<(), (), 16>,
-    pub(super) state: Arc<ReplState>,
+    store: Arc<Store>,
 }
 
-impl PendingDeleteJournalPort {
-    fn open(store: &Arc<Store>, state: Arc<ReplState>, create: bool) -> Result<Arc<Self>> {
+impl Tkv1JournalPort {
+    fn open(store: Arc<Store>, create: bool) -> Result<Arc<Self>> {
         let container = store.block_container();
         let shards = if create {
             [
@@ -143,18 +143,18 @@ impl PendingDeleteJournalPort {
                 Shard::open_embedded(container, store.clone(), 1, true)?,
             ]
         };
-        let state_for_recover = Arc::clone(&state);
+        let store_for_recover = Arc::clone(&store);
         let journal = ApprovalJournal::recover(shards, move |payload, record, decision| {
-            apply_pending_delete_op(&state_for_recover, payload, record, decision)
+            apply_tkv1_record(&store_for_recover, payload, record, decision)
         })?;
         Ok(Arc::new(Self {
             exec: Executor::new(journal)?,
-            state,
+            store,
         }))
     }
 }
 
-impl ApprovalApplyPort for PendingDeleteJournalPort {
+impl ApprovalApplyPort for Tkv1JournalPort {
     fn last_order(&self) -> u64 {
         self.exec.last_order()
     }
@@ -173,7 +173,7 @@ impl ApprovalApplyPort for PendingDeleteJournalPort {
     fn project_through(&self, order: u64) -> Result<u64> {
         self.exec
             .project_through(order, |payload, record, decision| {
-                apply_pending_delete_op(&self.state, payload, record, decision)
+                apply_tkv1_record(&self.store, payload, record, decision)
             })
     }
     fn truncate_after(&self, order: u64) -> Result<()> {
@@ -210,6 +210,79 @@ impl ApprovalApplyPort for PendingDeleteJournalPort {
     fn notify_checkpoint_if_needed(&self) {}
 }
 
+struct ReplicatedKvDurability {
+    replica: ReplicaId,
+    journal: Arc<Tkv1JournalPort>,
+    primary: RwLock<Option<(u64, Arc<QuorumCoordinator>)>>,
+}
+
+impl ReplicatedKvDurability {
+    fn new(replica: ReplicaId, journal: Arc<Tkv1JournalPort>) -> Arc<Self> {
+        Arc::new(Self {
+            replica,
+            journal,
+            primary: RwLock::new(None),
+        })
+    }
+
+    fn attach_primary(&self, term: u64, coord: Arc<QuorumCoordinator>) {
+        *self.primary.write() = Some((term, coord));
+    }
+
+    fn detach_primary(&self) {
+        *self.primary.write() = None;
+    }
+
+    fn active_primary(&self) -> Result<(u64, Arc<QuorumCoordinator>)> {
+        self.primary
+            .read()
+            .as_ref()
+            .map(|(term, coord)| (*term, Arc::clone(coord)))
+            .ok_or_else(|| Error::Conflict("replica is not active Primary".into()))
+    }
+}
+
+impl KvDurabilityPort for ReplicatedKvDurability {
+    fn before_write(&self, _scope_id: u64) -> Result<()> {
+        let _ = self.active_primary()?;
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        let (term, coord) = self.active_primary()?;
+        let _ = decode_tkv1_with(
+            encoded_ops,
+            &Tkv1Limits::default(),
+            is_authoritative_kv_key,
+            |op| op,
+        )?;
+        let order = self.journal.last_order() + 1;
+        let payload = Bytes::copy_from_slice(encoded_ops);
+        let entry = ReplicatedEntry {
+            shard_id: 0,
+            order,
+            epoch: 1,
+            origin_incarnation: self.replica.0,
+            origin_sequence: order,
+            mutation: TKV1_MAGIC.to_vec(),
+            payload_hash: ChunkId::from_bytes(&payload),
+            payload,
+        };
+        self.journal.append_replicated_batch(&[ReplicatedRecord {
+            order,
+            epoch: entry.epoch,
+            term,
+            origin_incarnation: entry.origin_incarnation,
+            origin_sequence: entry.origin_sequence,
+            mutation: &entry.mutation,
+            payload: &entry.payload,
+        }])?;
+        coord.replicate_entries(vec![entry])?;
+        self.journal.project_through(order)?;
+        Ok(true)
+    }
+}
+
 struct PartitionedPeer(ReplicaId);
 
 impl QuorumReplica for PartitionedPeer {
@@ -237,7 +310,8 @@ pub(super) struct ReplicatedNode {
     clog: PathBuf,
     pub(super) store: Arc<Store>,
     pub(super) state: Arc<ReplState>,
-    journal: Arc<PendingDeleteJournalPort>,
+    durability: Arc<ReplicatedKvDurability>,
+    journal: Arc<Tkv1JournalPort>,
     pub(super) applier: Arc<ReplicaApplier>,
 }
 
@@ -277,10 +351,12 @@ impl ReplicatedNode {
             clog,
             store,
             state,
+            durability,
             journal,
             applier,
         } = self;
-        drop((applier, journal, state, store));
+        durability.detach_primary();
+        drop((applier, durability, journal, state, store));
         let store = Self::open_store(&image, false)?;
         Self::open_inner(group, id, image, clog, store, false)
     }
@@ -293,8 +369,12 @@ impl ReplicatedNode {
         store: Arc<Store>,
         create: bool,
     ) -> Result<Self> {
-        let state = Arc::new(ReplState::new(Arc::clone(&store)));
-        let journal = PendingDeleteJournalPort::open(&store, Arc::clone(&state), create)?;
+        let journal = Tkv1JournalPort::open(Arc::clone(&store), create)?;
+        let durability = ReplicatedKvDurability::new(id, Arc::clone(&journal));
+        let state = Arc::new(ReplState::with_durability(
+            Arc::clone(&store),
+            Arc::clone(&durability) as Arc<dyn KvDurabilityPort>,
+        ));
         let catchup = Arc::new(CatchupLog::open(
             clog.clone(),
             Arc::clone(&store),
@@ -314,9 +394,18 @@ impl ReplicatedNode {
             clog,
             store,
             state,
+            durability,
             journal,
             applier,
         })
+    }
+
+    pub(super) fn attach_primary(&self, term: u64, coord: Arc<QuorumCoordinator>) {
+        self.durability.attach_primary(term, coord);
+    }
+
+    pub(super) fn detach_primary(&self) {
+        self.durability.detach_primary();
     }
 
     pub(super) fn peer(&self) -> QuorumPeer {
@@ -333,39 +422,6 @@ impl ReplicatedNode {
             node: format!("partitioned-{}", self.id.0[15]),
             client: Arc::new(PartitionedPeer(self.id)),
         }
-    }
-
-    pub(super) fn replicate_op(
-        &self,
-        coord: &QuorumCoordinator,
-        term: u64,
-        op: &PendingDeleteReplOp,
-    ) -> Result<()> {
-        let order = self.journal.last_order() + 1;
-        let payload = Bytes::from(
-            serde_json::to_vec(op)
-                .map_err(|e| Error::Corruption(format!("encode op: {e}").into()))?,
-        );
-        let entry = ReplicatedEntry {
-            shard_id: 0,
-            order,
-            epoch: 1,
-            origin_incarnation: self.id.0,
-            origin_sequence: order,
-            mutation: PENDING_DELETE_REPL_TAG.to_vec(),
-            payload_hash: ChunkId::from_bytes(&payload),
-            payload,
-        };
-        self.journal.append_replicated_batch(&[ReplicatedRecord {
-            order,
-            epoch: entry.epoch,
-            term,
-            origin_incarnation: entry.origin_incarnation,
-            origin_sequence: entry.origin_sequence,
-            mutation: &entry.mutation,
-            payload: &entry.payload,
-        }])?;
-        coord.replicate_entries(vec![entry])
     }
 
     pub(super) fn sync_from(&self, leader: &Self, coord: &QuorumCoordinator) -> Result<()> {

@@ -2,7 +2,7 @@
 //! deletions.
 
 use super::{
-    MAX_PENDING_DELETE_SCAN_LIMIT, META_KEY, PENDING_SHARD_DELETE_PREFIX,
+    MAX_PENDING_DELETE_SCAN_LIMIT, META_KEY, PENDING_DELETE_KEY_BYTES, PENDING_SHARD_DELETE_PREFIX,
     PENDING_SHARD_DELETE_PREFIX_END, PendingShardDelete, ReplMeta, StoredPendingShardDelete,
     codec::{
         decode_meta, decode_pending_delete, decode_pending_delete_key, encode_meta,
@@ -13,10 +13,11 @@ use crate::WRITE_WAIT;
 use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     slab::SlabId,
+    storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
-use model::{Error, Result};
-use std::{cmp::Ordering, sync::Arc};
-use volume::Store;
+use model::{DatasetId, Error, Result};
+use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
+use volume::{KvOp, Store};
 
 /// Canonical lexicographic key for `\x80repl/pending-shard-delete/v1/` entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,11 +69,16 @@ pub(crate) struct PendingDeletePage {
 #[derive(Clone)]
 pub struct ReplState {
     store: Arc<Store>,
+    durability: Arc<dyn KvDurabilityPort>,
 }
 
 impl ReplState {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self::with_durability(store, Arc::new(NoopKvDurabilityPort))
+    }
+
+    pub fn with_durability(store: Arc<Store>, durability: Arc<dyn KvDurabilityPort>) -> Self {
+        Self { store, durability }
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -249,37 +255,58 @@ impl ReplState {
         for (entry, _) in entries {
             entry.validate()?;
         }
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            let mut written = 0usize;
-            for &(entry, shard_bytes) in entries {
-                let key =
-                    pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica);
-                let merged = match tx.get(&key)? {
-                    Some(raw) => {
-                        let existing = decode_pending_delete(&raw)?;
-                        StoredPendingShardDelete {
-                            entry: PendingShardDelete {
-                                grace_until_ms: existing
-                                    .entry
-                                    .grace_until_ms
-                                    .max(entry.grace_until_ms),
-                                enqueued_at_ms: existing
-                                    .entry
-                                    .enqueued_at_ms
-                                    .min(entry.enqueued_at_ms),
-                                ..entry
-                            },
-                            shard_bytes: existing.shard_bytes.max(shard_bytes),
-                        }
-                    }
-                    None => StoredPendingShardDelete { entry, shard_bytes },
-                };
-                let encoded = encode_pending_delete(&merged)?;
-                tx.put(&key, &encoded)?;
-                written += 1;
-            }
-            Ok(written)
-        })
+        self.durability.before_write(DatasetId::SYSTEM.0)?;
+        let snap = self.store.snapshot()?;
+        let mut merged_by_key: BTreeMap<[u8; PENDING_DELETE_KEY_BYTES], StoredPendingShardDelete> =
+            BTreeMap::new();
+        for &(entry, shard_bytes) in entries {
+            let key = pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica);
+            let existing = if let Some(prev) = merged_by_key.get(&key) {
+                Some(*prev)
+            } else if let Some(raw) = snap.get(&key)? {
+                Some(decode_pending_delete(&raw)?)
+            } else {
+                None
+            };
+            let merged = match existing {
+                Some(prev) => StoredPendingShardDelete {
+                    entry: PendingShardDelete {
+                        grace_until_ms: prev.entry.grace_until_ms.max(entry.grace_until_ms),
+                        enqueued_at_ms: prev.entry.enqueued_at_ms.min(entry.enqueued_at_ms),
+                        ..entry
+                    },
+                    shard_bytes: prev.shard_bytes.max(shard_bytes),
+                },
+                None => StoredPendingShardDelete { entry, shard_bytes },
+            };
+            merged_by_key.insert(key, merged);
+        }
+        drop(snap);
+
+        let mut encoded_entries: Vec<(
+            [u8; PENDING_DELETE_KEY_BYTES],
+            [u8; super::PENDING_DELETE_BINARY_BYTES],
+        )> = Vec::with_capacity(merged_by_key.len());
+        for (key, merged) in merged_by_key {
+            encoded_entries.push((key, encode_pending_delete(&merged)?));
+        }
+        let encoded = encode_tkv1_ops(
+            encoded_entries
+                .iter()
+                .map(|(k, v)| KvBatchOp::Put(k.as_slice(), v.as_slice())),
+            encoded_entries.len() * (PENDING_DELETE_KEY_BYTES + super::PENDING_DELETE_BINARY_BYTES),
+        )?;
+        if !self
+            .durability
+            .commit_kv_ops(DatasetId::SYSTEM.0, &encoded)?
+        {
+            let kv_ops: Vec<KvOp<'_>> = encoded_entries
+                .iter()
+                .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                .collect();
+            self.store.commit_kv_ops(&kv_ops, WRITE_WAIT)?;
+        }
+        Ok(entries.len())
     }
 
     /// List up to `limit` pending shard deletions in lexicographic order.
@@ -481,14 +508,20 @@ impl ReplState {
             ));
         }
         target_replica.validate()?;
+        self.durability.before_write(DatasetId::SYSTEM.0)?;
         let db_key = pending_delete_key(slab_id, shard_index, target_replica);
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            if tx.get(&db_key)?.is_none() {
-                return Ok(false);
-            }
-            tx.delete(&db_key)?;
-            Ok(true)
-        })
+        if self.store.get(&db_key)?.is_none() {
+            return Ok(false);
+        }
+        let encoded = encode_tkv1_ops([KvBatchOp::Delete(&db_key)], PENDING_DELETE_KEY_BYTES + 16)?;
+        if !self
+            .durability
+            .commit_kv_ops(DatasetId::SYSTEM.0, &encoded)?
+        {
+            self.store
+                .commit_kv_ops(&[KvOp::Delete(&db_key)], WRITE_WAIT)?;
+        }
+        Ok(true)
     }
 
     /// Return `true` if any pending shard deletion remains persisted for `slab_id`.

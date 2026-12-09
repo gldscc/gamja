@@ -51,6 +51,11 @@ pub const BLOCK_KEY_PREFIX: &[u8] = b"\x82pool/block/v1/";
 /// Exact byte length of a replicated block sector key (`PREFIX + shard(4) + volume(16) + sector(8)`).
 /// Restricting `TKV1` block writes to exact sector keys prevents forging 35-byte volume control/attachment state.
 pub const BLOCK_SECTOR_KEY_BYTES: usize = BLOCK_KEY_PREFIX.len() + 4 + 16 + 8;
+/// Reserved `volume::Store` keyspace prefix for replicated Tier 2 pending shard deletions.
+pub const PENDING_SHARD_DELETE_KEY_PREFIX: &[u8] = b"\x80repl/pending-shard-delete/v1/";
+/// Exact byte length of a replicated pending shard delete key (`PREFIX + slab_id(8) + shard_index(1) + replica(16)`).
+pub const PENDING_SHARD_DELETE_KEY_BYTES: usize =
+    PENDING_SHARD_DELETE_KEY_PREFIX.len() + 8 + 1 + 16;
 
 /// Returns `true` when `key` belongs to one of the authoritative pure-KV engine namespaces
 /// replicated through `TKV1` Tier-1 `ApprovalJournal` batches.
@@ -71,6 +76,8 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(OPS_KEY_PREFIX)
         || key.starts_with(WORM_KEY_PREFIX)
         || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
+        || (key.starts_with(PENDING_SHARD_DELETE_KEY_PREFIX)
+            && key.len() == PENDING_SHARD_DELETE_KEY_BYTES)
 }
 
 /// Outcome of committing a conditional `TKV1` batch through [`KvDurabilityPort`].
@@ -436,6 +443,16 @@ mod tests {
             OwnedKvBatchOp::Put(b"\x82ops/ilm/cold/1/k".to_vec(), b"cold".to_vec()),
             OwnedKvBatchOp::Put(b"\x82ops/quota/ds_bytes/1".to_vec(), b"1024".to_vec()),
             OwnedKvBatchOp::Put(b"\x82worm_lock/w1".to_vec(), b"worm".to_vec()),
+            OwnedKvBatchOp::Put(
+                [
+                    PENDING_SHARD_DELETE_KEY_PREFIX,
+                    &1u64.to_be_bytes(),
+                    &[2u8],
+                    &[3u8; 16],
+                ]
+                .concat(),
+                b"pending-delete".to_vec(),
+            ),
         ];
 
         assert_unchecksummed_codec_contract(
@@ -448,15 +465,18 @@ mod tests {
             decode_tkv1_owned(bytes, &Tkv1Limits::default(), is_authoritative_kv_key)
         });
 
-        // Unauthorized namespaces must still fail closed.
-        let bad = encode_tkv1_owned(&[OwnedKvBatchOp::Put(
-            b"\x80pool/secret".to_vec(),
-            b"bad".to_vec(),
-        )])
-        .unwrap();
-        assert!(matches!(
-            decode_tkv1_owned(&bad, &Tkv1Limits::default(), is_authoritative_kv_key),
-            Err(Error::InvalidArgument(_))
-        ));
+        // Unauthorized namespaces and malformed-length pending-delete keys must fail closed.
+        for bad_key in [
+            b"\x80pool/secret".as_slice(),
+            b"\x80repl/meta/v1".as_slice(),
+            b"\x80repl/pending-shard-delete/v1/short".as_slice(),
+        ] {
+            let bad = encode_tkv1_owned(&[OwnedKvBatchOp::Put(bad_key.to_vec(), b"bad".to_vec())])
+                .unwrap();
+            assert!(matches!(
+                decode_tkv1_owned(&bad, &Tkv1Limits::default(), is_authoritative_kv_key),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
     }
 }
