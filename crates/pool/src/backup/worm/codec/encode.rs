@@ -12,7 +12,7 @@ use crate::{
         validate_snapshot_id,
         worm::{
             SealWormSnapshotReq, WormObjectInput,
-            roots::{encode_receipt, worm_obj_key, worm_pin_key, worm_snap_key},
+            roots::{encode_receipt, worm_lock_key, worm_obj_key, worm_pin_key, worm_snap_key},
         },
     },
     blob::{format as blob_format, keys as blob_keys},
@@ -236,6 +236,71 @@ pub(in crate::backup::worm) fn build_and_validate_lock_record(
     Ok(record)
 }
 
+/// Resolve a WORM seal retry targeting an already-persisted `lock_id`.
+///
+/// - Exact effective deadline match (`existing.retain_until_ms == candidate.retain_until_ms`)
+///   returns `Ok(None)` so the caller returns `existing` without mutating storage.
+/// - Delayed same-duration retry with a strictly later `retain_until_ms` returns
+///   `Ok(Some((updated, [lock_entry, pin_entry])))` so the caller monotonically extends and
+///   persists both `worm_lock/` and `worm_pin/` to match the retry's later deadline.
+/// - Any shorter deadline (`candidate.retain_until_ms < existing.retain_until_ms`), differing
+///   retention duration, or differing target/actor fails closed with [`Error::Conflict`].
+pub(in crate::backup::worm) type WormLockExtension = (WormLockRecord, [(Vec<u8>, Vec<u8>); 2]);
+
+pub(in crate::backup::worm) fn resolve_worm_lock_replay(
+    existing: &WormLockRecord,
+    candidate: &WormLockRecord,
+) -> Result<Option<WormLockExtension>> {
+    let conflict = || {
+        Error::Conflict(
+            format!(
+                "WORM lock '{}' already exists and is immutable",
+                candidate.lock_id
+            )
+            .into(),
+        )
+    };
+    if existing.lock_id != candidate.lock_id
+        || existing.target != candidate.target
+        || existing.sealed_by != candidate.sealed_by
+    {
+        return Err(conflict());
+    }
+    if existing.retain_until_ms == candidate.retain_until_ms {
+        return Ok(None);
+    }
+    if candidate.retain_until_ms < existing.retain_until_ms {
+        return Err(conflict());
+    }
+    let existing_duration = existing
+        .retain_until_ms
+        .saturating_sub(existing.sealed_at_ms);
+    let candidate_duration = candidate
+        .retain_until_ms
+        .saturating_sub(candidate.sealed_at_ms);
+    if existing_duration != candidate_duration {
+        return Err(conflict());
+    }
+    let mut updated = existing.clone();
+    updated.sealed_at_ms = candidate.sealed_at_ms;
+    updated.retain_until_ms = candidate.retain_until_ms;
+    let entries = [
+        (worm_lock_key(&updated.lock_id), encode_worm_lock(&updated)?),
+        (
+            worm_pin_key(updated.target.base_generation, &updated.lock_id),
+            encode_worm_pin_payload(&updated).to_vec(),
+        ),
+    ];
+    Ok(Some((updated, entries)))
+}
+
+fn encode_worm_pin_payload(record: &WormLockRecord) -> [u8; 16] {
+    let mut pin_payload = [0u8; 16];
+    pin_payload[..8].copy_from_slice(&record.sealed_at_ms.to_be_bytes());
+    pin_payload[8..].copy_from_slice(&record.retain_until_ms.to_be_bytes());
+    pin_payload
+}
+
 pub(in crate::backup::worm) fn sort_and_validate_objects(
     objects: &[WormObjectInput],
 ) -> Result<Vec<&WormObjectInput>> {
@@ -400,12 +465,9 @@ pub(in crate::backup::worm) fn append_manifest_and_pin_writes(
     let encoded_header = encode_worm_snapshot_header(&header)?;
     kv_writes.push((worm_snap_key(&record.lock_id), encoded_header));
 
-    let mut pin_payload = [0u8; 16];
-    pin_payload[..8].copy_from_slice(&record.sealed_at_ms.to_be_bytes());
-    pin_payload[8..].copy_from_slice(&record.retain_until_ms.to_be_bytes());
     kv_writes.push((
         worm_pin_key(record.target.base_generation, &record.lock_id),
-        pin_payload.to_vec(),
+        encode_worm_pin_payload(record).to_vec(),
     ));
     Ok(())
 }

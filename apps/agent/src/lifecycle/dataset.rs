@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 //! Shared dataset resolution and constants for `gamja-agent` ILM & snapshot lifecycle workers.
 
-use crate::catalog::Catalog;
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     ops::SnapshotSchedule,
 };
-use model::DatasetId;
+use model::{DatasetId, Result};
 use pool::SnapshotSchedulePolicy;
 use std::collections::BTreeMap;
 
@@ -29,12 +28,13 @@ pub(crate) struct ResolvedDataset {
 /// - `"share:<name>"` / `"volume:<name>"`: active share matching `<name>`
 /// - `"dataset-<id>"` / `"dataset:<id>"`: active container with numeric dataset `<id>`
 /// - plain `"<name>"`: matching bucket, else matching share, else numeric dataset `<id>`
-pub(crate) fn resolve_target_datasets(catalog: &Catalog, selector: &str) -> Vec<ResolvedDataset> {
-    let buckets = catalog
-        .containers(ContainerKind::Bucket)
-        .unwrap_or_default();
-    let shares = catalog.containers(ContainerKind::Share).unwrap_or_default();
-    resolve_from_containers(&buckets, &shares, selector)
+pub(crate) fn resolve_target_datasets(
+    catalog: &(impl Directory + ?Sized),
+    selector: &str,
+) -> Result<Vec<ResolvedDataset>> {
+    let buckets = catalog.containers(ContainerKind::Bucket)?;
+    let shares = catalog.containers(ContainerKind::Share)?;
+    Ok(resolve_from_containers(&buckets, &shares, selector))
 }
 
 pub(crate) fn resolve_from_containers(
@@ -291,5 +291,78 @@ mod tests {
         assert!(long_snap.len() <= 128);
         assert!(scheduled_principal_id(&long_id).len() <= 128);
         assert!(bounded_reason(&long_id).len() <= 256);
+    }
+
+    struct StubDirectory {
+        buckets: std::result::Result<Vec<Container>, &'static str>,
+        shares: std::result::Result<Vec<Container>, &'static str>,
+    }
+
+    impl Directory for StubDirectory {
+        fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+            let res = match kind {
+                ContainerKind::Bucket => &self.buckets,
+                ContainerKind::Share => &self.shares,
+            };
+            res.clone()
+                .map_err(|msg| model::Error::Corruption(msg.into()))
+        }
+
+        fn create(&self, _: contracts::containers::Create) -> Result<Container> {
+            Err(model::Error::InvalidArgument("unused in stub".into()))
+        }
+
+        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
+            Err(model::Error::InvalidArgument("unused in stub".into()))
+        }
+
+        fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
+            Err(model::Error::InvalidArgument("unused in stub".into()))
+        }
+    }
+
+    #[test]
+    fn resolve_target_datasets_propagates_bucket_and_share_errors_and_preserves_valid_empty() {
+        let bucket_fail = StubDirectory {
+            buckets: Err("bucket catalog corrupted"),
+            shares: Ok(vec![mk_container(ContainerKind::Share, "docs", 30)]),
+        };
+        assert!(matches!(
+            resolve_target_datasets(&bucket_fail, "*"),
+            Err(model::Error::Corruption(ref msg)) if msg.contains("bucket catalog corrupted")
+        ));
+        assert!(matches!(
+            resolve_target_datasets(&bucket_fail, "share:docs"),
+            Err(model::Error::Corruption(ref msg)) if msg.contains("bucket catalog corrupted")
+        ));
+
+        let share_fail = StubDirectory {
+            buckets: Ok(vec![mk_container(ContainerKind::Bucket, "logs", 10)]),
+            shares: Err("share catalog corrupted"),
+        };
+        assert!(matches!(
+            resolve_target_datasets(&share_fail, "*"),
+            Err(model::Error::Corruption(ref msg)) if msg.contains("share catalog corrupted")
+        ));
+        assert!(matches!(
+            resolve_target_datasets(&share_fail, "bucket:logs"),
+            Err(model::Error::Corruption(ref msg)) if msg.contains("share catalog corrupted")
+        ));
+
+        let healthy = StubDirectory {
+            buckets: Ok(vec![mk_container(ContainerKind::Bucket, "logs", 10)]),
+            shares: Ok(vec![]),
+        };
+        assert_eq!(
+            resolve_target_datasets(&healthy, "missing").unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            resolve_target_datasets(&healthy, "bucket:logs").unwrap(),
+            vec![ResolvedDataset {
+                name: "logs".into(),
+                dataset_id: DatasetId(10),
+            }]
+        );
     }
 }

@@ -13,7 +13,10 @@ use contracts::{
         WormLockRecord, derive_worm_lock_id, validate_path_safe_id,
     },
 };
-use model::{Error, Result, time::now_ms};
+use model::{
+    Error, Result,
+    time::{Clock, SystemClock},
+};
 use std::{sync::Arc, time::Duration};
 use transport::{
     QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest, ShieldClient,
@@ -78,6 +81,7 @@ pub struct ShieldService<'a> {
     ctx: ControllerServiceCtx<'a>,
     consensus: &'a ConsensusEngine,
     worm_executor: Option<Arc<dyn WormStorageExecutor>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<'a> ShieldService<'a> {
@@ -90,6 +94,7 @@ impl<'a> ShieldService<'a> {
             ctx: ControllerServiceCtx::new(consensus, actor, actor_role),
             consensus,
             worm_executor: None,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -101,11 +106,34 @@ impl<'a> ShieldService<'a> {
         actor_role: PeerRole,
         worm_executor: Arc<dyn WormStorageExecutor>,
     ) -> Self {
+        Self::with_worm_executor_and_clock(
+            consensus,
+            actor,
+            actor_role,
+            worm_executor,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// Construct a [`ShieldService`] with explicit [`WormStorageExecutor`] and [`Clock`] ports.
+    #[cfg(test)]
+    pub fn with_worm_executor_and_clock(
+        consensus: &'a ConsensusEngine,
+        actor: impl Into<String>,
+        actor_role: PeerRole,
+        worm_executor: Arc<dyn WormStorageExecutor>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             ctx: ControllerServiceCtx::new(consensus, actor, actor_role),
             consensus,
             worm_executor: Some(worm_executor),
+            clock,
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
     }
 
     fn execute_worm_seal(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
@@ -143,7 +171,7 @@ impl<'a> ShieldService<'a> {
     pub fn update_policy(&self, policy: &ShieldPolicy) -> Result<ShieldPolicy> {
         policy.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = now_ms();
+        let now_ms = self.now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_policy_update",
@@ -165,7 +193,7 @@ impl<'a> ShieldService<'a> {
     pub fn seal_worm_snapshot(&self, req: &SealWormRequest) -> Result<WormLockRecord> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = now_ms();
+        let now_ms = self.now_ms();
         let sealed_at_ms = req.sealed_at_ms.unwrap_or(now_ms);
         let retain_until_ms = match req.retain_until_ms {
             Some(ts) => ts,
@@ -252,7 +280,7 @@ impl<'a> ShieldService<'a> {
             .unwrap_or_else(|| "operator-approved WORM snapshot restore".to_owned());
         let agents = super::online_storage_agents(self.consensus, "WORM", "restore")?;
         self.execute_worm_restore(&agents, req)?;
-        let now_ms = now_ms();
+        let now_ms = self.now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_worm_restore",
@@ -287,7 +315,7 @@ impl<'a> ShieldService<'a> {
         validate_path_safe_id(lock_id, "invalid worm lock_id")?;
         self.ctx.require_leader()?;
         let prior = (*self.ctx.store().get_worm_lock(lock_id)?).clone();
-        let now_ms = now_ms();
+        let now_ms = self.now_ms();
         if !prior.can_expire_at(now_ms) {
             return Err(Error::Unauthorized);
         }
@@ -312,7 +340,7 @@ impl<'a> ShieldService<'a> {
     pub fn quarantine_principal(&self, req: &QuarantineRequest) -> Result<QuarantinedPrincipal> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = now_ms();
+        let now_ms = self.now_ms();
         let incident_id = req
             .incident_id
             .clone()
@@ -359,7 +387,7 @@ impl<'a> ShieldService<'a> {
             .get_quarantined_principal(principal_id)
             .ok_or(Error::NotFound)?)
         .clone();
-        let now_ms = now_ms();
+        let now_ms = self.now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_unquarantine",
@@ -420,7 +448,7 @@ mod tests {
             metrics_addr: None,
             role: ReplicaRole::Primary,
             node_state: state,
-            last_heartbeat_ms: now_ms(),
+            last_heartbeat_ms: model::time::now_ms(),
             last_status: None,
             zone: None,
             media_class: None,
@@ -598,6 +626,119 @@ mod tests {
             node.store().get_worm_lock("worm-exp"),
             Err(Error::NotFound)
         ));
+
+        drop(svc);
+        node.shutdown().unwrap();
+    }
+
+    #[test]
+    fn delayed_two_agent_worm_retry_aligns_controller_and_agent_deadlines() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct ManualClock(AtomicU64);
+        impl Clock for ManualClock {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        struct TwoAgentRetryExecutor {
+            fail_agent2: AtomicBool,
+            agent_deadlines: Mutex<BTreeMap<String, u64>>,
+        }
+        impl WormStorageExecutor for TwoAgentRetryExecutor {
+            fn seal_worm(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
+                let retain_until_ms = req
+                    .retain_until_ms
+                    .expect("controller sets retain_until_ms");
+                for agent in agents {
+                    if agent.node_id == "agent-2" && self.fail_agent2.load(Ordering::SeqCst) {
+                        return Err(Error::Corruption(
+                            "agent-2 catalog resolution failed".into(),
+                        ));
+                    }
+                    let mut deadlines = self.agent_deadlines.lock();
+                    if let Some(&existing) = deadlines.get(&agent.node_id)
+                        && retain_until_ms < existing
+                    {
+                        return Err(Error::Conflict("cannot shorten WORM retention".into()));
+                    }
+                    deadlines.insert(agent.node_id.clone(), retain_until_ms);
+                }
+                Ok(())
+            }
+            fn restore_worm(
+                &self,
+                _agents: &[Arc<AgentRecord>],
+                _req: &RestoreWormRequest,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn delete_worm(&self, agents: &[Arc<AgentRecord>], _lock_id: &str) -> Result<()> {
+                let mut deadlines = self.agent_deadlines.lock();
+                for agent in agents {
+                    deadlines.remove(&agent.node_id);
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = start_test_controller(dir.path());
+        register_agent(&node, 1, "agent-1", NodeState::Active);
+        register_agent(&node, 2, "agent-2", NodeState::Active);
+
+        let clock = Arc::new(ManualClock(AtomicU64::new(10_000)));
+        let exec = Arc::new(TwoAgentRetryExecutor {
+            fail_agent2: AtomicBool::new(true),
+            agent_deadlines: Mutex::new(BTreeMap::new()),
+        });
+        let svc = ShieldService::with_worm_executor_and_clock(
+            node.consensus(),
+            "cli-admin",
+            PeerRole::CliAdmin,
+            exec.clone(),
+            clock.clone(),
+        );
+
+        // Attempt 1 at t0 = 10_000: agent-1 seals with t0 + 3600s, agent-2 fails catalog resolution.
+        let req = seal_req("worm-delayed-2a", None, None);
+        assert!(matches!(
+            svc.seal_worm_snapshot(&req),
+            Err(Error::Corruption(_))
+        ));
+        assert!(svc.status().unwrap().active_worm_locks.is_empty());
+        assert_eq!(
+            exec.agent_deadlines.lock().get("agent-1").copied(),
+            Some(3_610_000)
+        );
+        assert_eq!(exec.agent_deadlines.lock().get("agent-2").copied(), None);
+
+        // Advance clock to t1 = 12_500 > t0, recover agent-2, and retry with the same lock_id + duration.
+        clock.0.store(12_500, Ordering::SeqCst);
+        exec.fail_agent2.store(false, Ordering::SeqCst);
+        let committed = svc.seal_worm_snapshot(&req).unwrap();
+        assert_eq!(committed.sealed_at_ms, 12_500);
+        assert_eq!(committed.retain_until_ms, 3_612_500);
+        assert_eq!(
+            exec.agent_deadlines.lock().get("agent-1").copied(),
+            Some(3_612_500)
+        );
+        assert_eq!(
+            exec.agent_deadlines.lock().get("agent-2").copied(),
+            Some(3_612_500)
+        );
+
+        // Early deletion at t0 + duration (3_610_000) fails closed; deletion at t1 + duration succeeds.
+        clock.0.store(3_610_000, Ordering::SeqCst);
+        assert!(matches!(
+            svc.delete_worm_lock("worm-delayed-2a"),
+            Err(Error::Unauthorized)
+        ));
+        clock.0.store(3_612_500, Ordering::SeqCst);
+        let deleted = svc.delete_worm_lock("worm-delayed-2a").unwrap();
+        assert_eq!(deleted.retain_until_ms, 3_612_500);
 
         drop(svc);
         node.shutdown().unwrap();
