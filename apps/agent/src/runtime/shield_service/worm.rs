@@ -55,14 +55,18 @@ impl AgentShieldRpc {
             .sealed_by
             .clone()
             .unwrap_or_else(|| DEFAULT_AGENT_PRINCIPAL.to_owned());
-        let (selector, _) = split_scope_selector(&req.target.scope);
-        let targets = resolve_target_datasets(self.runtime.catalog(), selector);
-        let worm = if targets.len() == 1 {
-            self.worm_store_for_dataset(targets[0].dataset_id)?
+        let (selector, prefix) = split_scope_selector(&req.target.scope);
+        let dataset_ids: Vec<DatasetId> =
+            resolve_target_datasets(self.runtime.catalog().as_ref(), selector)?
+                .into_iter()
+                .map(|t| t.dataset_id)
+                .collect();
+        let worm = if dataset_ids.len() == 1 {
+            self.worm_store_for_dataset(dataset_ids[0])?
         } else {
             self.primary_worm_store()?
         };
-        let (objects, pinned_receipts) = self.collect_scope_objects(&req.target.scope)?;
+        let (objects, pinned_receipts) = self.collect_scope_objects(&dataset_ids, prefix)?;
         let seal_req = SealWormSnapshotReq {
             lock_id,
             target: req.target.clone(),
@@ -119,26 +123,25 @@ impl AgentShieldRpc {
 
     fn collect_scope_objects(
         &self,
-        scope: &str,
+        dataset_ids: &[DatasetId],
+        prefix: &str,
     ) -> Result<(Vec<WormObjectInput>, Vec<model::PreparedReceipt>)> {
         let Some(objects_svc) = self.runtime.objects() else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let (selector, prefix) = split_scope_selector(scope);
-        let targets = resolve_target_datasets(self.runtime.catalog(), selector);
-        if targets.is_empty() {
+        if dataset_ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut objects = Vec::new();
         let mut pinned_receipts = Vec::new();
 
-        for target in targets {
-            let worm = self.worm_store_for_dataset(target.dataset_id)?;
+        for &dataset_id in dataset_ids {
+            let worm = self.worm_store_for_dataset(dataset_id)?;
             let snap = worm.snapshot()?;
             let mut after: Option<String> = None;
             loop {
                 let page = match objects_svc.list_objects(
-                    target.dataset_id,
+                    dataset_id,
                     prefix,
                     after.as_deref(),
                     MAX_OBJECT_BATCH,

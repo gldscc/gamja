@@ -206,3 +206,66 @@ fn snapshot_exceeding_max_objects_fails_closed_with_zero_worm_seals() -> Result<
     assert!(worm.list_worm_locks()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn tick_propagates_catalog_errors_without_recording_tick_or_sealing_and_preserves_valid_empty()
+-> Result<()> {
+    let h = TestHarness::open("catalog-error")?;
+    let ds = h.create_bucket("logs")?;
+    h.put_obj(ds.dataset_id, "app.log", b"line1\n")?;
+    let worm = WormLockStore::new(Arc::clone(&h.storage));
+
+    // Valid empty selector: increments skipped_missing_dataset and records the tick cleanly.
+    h.runtime
+        .sync_schedules(&[test_schedule("sched-missing", "nonexistent")])?;
+    let empty_report = h.runtime.tick_at(60_000, None)?;
+    assert_eq!(empty_report.skipped_missing_dataset, 1);
+    assert_eq!(empty_report.snapshots_created, 0);
+    assert_eq!(h.runtime.stats().ticks_total, 1);
+    assert!(worm.list_worm_locks()?.is_empty());
+
+    // Corrupt CatalogKv control row: tick must fail with Corruption without incrementing
+    // skipped_missing_dataset or ticks_total and without creating any WORM seal.
+    h.runtime
+        .sync_schedules(&[test_schedule("sched-logs", "logs")])?;
+    let control_key = b"\x81pool/protocol/v1/\x0acontainers\0control";
+    let original = h
+        .storage
+        .snapshot()?
+        .get(control_key)?
+        .expect("catalog control row must exist")
+        .to_vec();
+    let mut corrupted = original.clone();
+    corrupted[0] ^= 0xFF;
+    h.storage
+        .transaction_wait(std::time::Duration::from_secs(2), |tx| {
+            tx.put(control_key, &corrupted)
+        })?;
+
+    let err = h.runtime.tick_at(120_000, None).unwrap_err();
+    assert!(
+        matches!(err, Error::Corruption(_)),
+        "expected catalog Corruption error, got {err:?}"
+    );
+    assert_eq!(
+        h.runtime.stats().ticks_total,
+        1,
+        "catalog error must not record a completed tick"
+    );
+    assert!(
+        worm.list_worm_locks()?.is_empty(),
+        "catalog error must not create any scheduled snapshot seal"
+    );
+
+    // After catalog recovery, the next tick seals cleanly.
+    h.storage
+        .transaction_wait(std::time::Duration::from_secs(2), |tx| {
+            tx.put(control_key, &original)
+        })?;
+    let recovered = h.runtime.tick_at(180_000, None)?;
+    assert_eq!(recovered.skipped_missing_dataset, 0);
+    assert_eq!(recovered.snapshots_created, 1);
+    assert_eq!(h.runtime.stats().ticks_total, 2);
+    assert_eq!(worm.list_worm_locks()?.len(), 1);
+    Ok(())
+}

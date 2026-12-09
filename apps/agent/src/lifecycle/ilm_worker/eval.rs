@@ -53,7 +53,7 @@ impl AgentIlmRuntime {
             if policy.validate().is_err() || policy.rules.is_empty() {
                 continue;
             }
-            let targets = resolve_target_datasets(&self.catalog, &policy.dataset);
+            let targets = resolve_target_datasets(self.catalog.as_ref(), &policy.dataset)?;
             if targets.is_empty() {
                 continue;
             }
@@ -369,6 +369,131 @@ mod tests {
         runtime.tick_at(now_ms, None)?;
         assert!(runtime.cursors.is_empty());
         assert!(runtime.cursors.capacity() >= super::super::MAX_ILM_CURSORS);
+
+        Ok(())
+    }
+
+    #[test]
+    fn tick_propagates_catalog_errors_without_wiping_cursors_and_preserves_valid_empty_selectors()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("ilm-catalog-err.img");
+        drop(pool::Pool::create_image(
+            &image,
+            16 << 20,
+            volume::Limits::default(),
+        )?);
+        let owner = Arc::new(pool::approval::Owner::open_for_serving(
+            &[image],
+            volume::Limits::default(),
+        )?);
+        struct NoUploads;
+        impl UploadActivity for NoUploads {
+            fn has_pending(&self, _: DatasetId) -> model::Result<bool> {
+                Ok(false)
+            }
+        }
+        let uploads = Arc::new(NoUploads);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
+        let catalog = Catalog::open(
+            owner.clone(),
+            Arc::clone(&router),
+            &toml::from_str("devices = []").unwrap(),
+            None,
+            uploads,
+        )?;
+        let objects = owner.pool().offline_user_objects();
+        let runtime = AgentIlmRuntime::new(
+            router,
+            owner.runtime().clone(),
+            catalog.clone(),
+            objects.clone(),
+            2,
+        );
+
+        let active = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "active".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        for i in 0..3 {
+            objects.put_object_bytes(
+                DatasetId(active.dataset),
+                &format!("data/obj-{i}.bin"),
+                b"v",
+                ObjectCondition::Missing,
+                b"",
+            )?;
+        }
+
+        let p_active = test_policy("p-active", "active");
+        let p_missing = test_policy("p-missing", "missing-bucket");
+        runtime.sync_policies(&[p_active, p_missing.clone()])?;
+
+        let now_ms = 1_700_000_000_000;
+        let report = runtime.tick_at(now_ms, None)?;
+        assert_eq!(report.policies_evaluated, 1);
+        assert_eq!(runtime.stats().ticks_total, 1);
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-active".into(), active.dataset))
+                .flatten()
+                .is_some(),
+            "active bucket should hold a pagination cursor before catalog fault"
+        );
+
+        // Corrupt the CatalogKv control row in volume::Store to trigger Error::Corruption.
+        let control_key = b"\x81pool/protocol/v1/\x0acontainers\0control";
+        let original = owner
+            .raw_store()
+            .snapshot()?
+            .get(control_key)?
+            .expect("catalog control row must exist")
+            .to_vec();
+        let mut corrupted = original.clone();
+        corrupted[0] ^= 0xFF;
+        owner
+            .raw_store()
+            .transaction_wait(std::time::Duration::from_secs(2), |tx| {
+                tx.put(control_key, &corrupted)
+            })?;
+
+        let err = runtime.tick_at(now_ms + 1_000, None).unwrap_err();
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "expected catalog Corruption error, got {err:?}"
+        );
+        assert_eq!(
+            runtime.stats().ticks_total,
+            1,
+            "failed catalog resolution must not increment ticks_total"
+        );
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-active".into(), active.dataset))
+                .flatten()
+                .is_some(),
+            "failed catalog resolution must preserve active pagination cursors"
+        );
+
+        // Restore catalog control row and verify valid empty selector returns Ok(report)
+        // while pruning cursors for removed policies.
+        owner
+            .raw_store()
+            .transaction_wait(std::time::Duration::from_secs(2), |tx| {
+                tx.put(control_key, &original)
+            })?;
+        runtime.sync_policies(&[p_missing])?;
+        let empty_report = runtime.tick_at(now_ms + 2_000, None)?;
+        assert_eq!(empty_report.policies_evaluated, 0);
+        assert_eq!(runtime.stats().ticks_total, 2);
+        assert!(runtime.cursors.is_empty());
 
         Ok(())
     }

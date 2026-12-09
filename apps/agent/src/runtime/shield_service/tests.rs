@@ -279,3 +279,149 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
     srv.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn worm_seal_fails_closed_on_catalog_error_allows_retry_and_preserves_valid_empty_scope()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("worm-catalog-err.img");
+    drop(pool::Pool::create_image(
+        &image,
+        32 << 20,
+        volume::Limits::default(),
+    )?);
+    let owner = Arc::new(pool::approval::Owner::open_for_serving(
+        &[image],
+        volume::Limits::default(),
+    )?);
+    let _approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+    let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
+    let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+    cfg.datasets.buckets_enabled = true;
+    let catalog = Catalog::open(owner.clone(), Arc::clone(&router), &cfg, None, uploads)?;
+    let bucket = catalog.create(Create {
+        kind: ContainerKind::Bucket,
+        name: "finance".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let ds = DatasetId(bucket.dataset);
+
+    let user_objects = owner.user_objects();
+    let shield = Arc::new(AgentShieldRuntime::new(
+        "agent-worm-catalog-err",
+        Arc::clone(&router),
+        catalog,
+    ));
+    let wrapped = shield.wrap_objects(user_objects);
+    wrapped.put_object(
+        ds,
+        "ledger.csv",
+        &mut Cursor::new(b"acct,balance\nA001,100000\n"),
+        ObjectCondition::Missing,
+        b"text/csv",
+    )?;
+    let rpc = AgentShieldRpc::new(Arc::clone(&shield));
+
+    // Corrupt CatalogKv control row to force Catalog::containers to fail with Corruption.
+    let control_key = b"\x81pool/protocol/v1/\x0acontainers\0control";
+    let original = owner
+        .raw_store()
+        .snapshot()?
+        .get(control_key)?
+        .expect("catalog control row must exist")
+        .to_vec();
+    let mut corrupted = original.clone();
+    corrupted[0] ^= 0xFF;
+    owner
+        .raw_store()
+        .transaction_wait(Duration::from_secs(2), |tx| tx.put(control_key, &corrupted))?;
+
+    let seal_req = SealWormRequest {
+        lock_id: Some("worm-retry-1".into()),
+        target: WormLockTarget {
+            scope: "bucket:finance".into(),
+            snapshot_id: "snap-retry-1".into(),
+            branch_id: None,
+            base_generation: 1,
+            principal_id: "user:alice".into(),
+            reason: "catalog fault fail-closed test".into(),
+        },
+        retain_secs: 3600,
+        sealed_at_ms: Some(10_000),
+        retain_until_ms: Some(3_610_000),
+        sealed_by: Some("controller".into()),
+    };
+    let err = rpc.handle_worm_seal(&seal_req).unwrap_err();
+    assert!(
+        matches!(err, Error::Corruption(_)),
+        "expected catalog Corruption error, got {err:?}"
+    );
+
+    // Zero WORM locks, object entries, or GC pin generations may exist on any shard.
+    for shard in router.healthy_shards() {
+        assert!(
+            shard.worm_lock_store().list_worm_locks()?.is_empty(),
+            "failed catalog resolution must write zero WORM locks"
+        );
+    }
+    assert!(
+        owner
+            .raw_store()
+            .snapshot()?
+            .scan_prefix(b"\x82worm_obj/", None, 4)?
+            .entries
+            .is_empty(),
+        "failed catalog resolution must write zero WORM object rows"
+    );
+    assert_eq!(
+        max_worm_pin_generation(&owner.raw_store().snapshot()?)?,
+        None
+    );
+
+    // Restore catalog control row and retry with the exact same lock_id: must succeed and capture ledger.csv.
+    owner
+        .raw_store()
+        .transaction_wait(Duration::from_secs(2), |tx| tx.put(control_key, &original))?;
+    rpc.handle_worm_seal(&seal_req)?;
+
+    let primary_worm = router.healthy_shards()[0].worm_lock_store();
+    let locks = primary_worm.list_worm_locks()?;
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].lock_id, "worm-retry-1");
+    let restored = primary_worm.restore_from_worm_lock("worm-retry-1")?;
+    assert_eq!(restored.objects.len(), 1);
+    assert_eq!(restored.objects[0].key, "ledger.csv");
+
+    // Legitimate empty scope (`Ok(vec![])`) still seals cleanly on primary_worm_store() with 0 objects.
+    let empty_req = SealWormRequest {
+        lock_id: Some("worm-empty-1".into()),
+        target: WormLockTarget {
+            scope: "bucket:nonexistent".into(),
+            snapshot_id: "snap-empty-1".into(),
+            branch_id: None,
+            base_generation: 1,
+            principal_id: "user:alice".into(),
+            reason: "valid empty scope seal".into(),
+        },
+        retain_secs: 3600,
+        sealed_at_ms: Some(10_000),
+        retain_until_ms: Some(3_610_000),
+        sealed_by: Some("controller".into()),
+    };
+    rpc.handle_worm_seal(&empty_req)?;
+    let empty_restored = primary_worm.restore_from_worm_lock("worm-empty-1")?;
+    assert!(empty_restored.objects.is_empty());
+
+    Ok(())
+}

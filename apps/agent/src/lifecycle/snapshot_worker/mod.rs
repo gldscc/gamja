@@ -252,7 +252,7 @@ impl AgentSnapshotRuntime {
                 report.skipped_disabled += 1;
                 continue;
             }
-            let targets = resolve_target_datasets(&self.catalog, &schedule.dataset);
+            let targets = resolve_target_datasets(self.catalog.as_ref(), &schedule.dataset)?;
             if targets.is_empty() {
                 report.skipped_missing_dataset += 1;
                 continue;
