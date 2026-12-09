@@ -21,19 +21,20 @@ pub use worm::{
 use model::{
     Error, Result,
     crypto::ct_eq,
-    fs::{atomic_write, ensure_dir},
+    fs::{atomic_write_with, ensure_dir},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
 pub const DEFAULT_BACKUP_BLOCK_SIZE: usize = 64 * 1024;
 const MIN_BACKUP_BLOCK_SIZE: usize = 512;
 const MAX_BACKUP_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+const MAX_BACKUP_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const BUNDLE_MAGIC: &[u8; 8] = &model::binary::Magic::PoolBackupBundle.as_8();
 const CHUNK_RECORD_HEADER_BYTES: usize = 32 + 4; // blake3[32] + len[u32 le]
 const MAX_ID_BYTES: usize = 128;
@@ -106,12 +107,14 @@ pub struct BackupManifest {
 }
 
 impl BackupManifest {
-    fn compute_checksum(&self) -> Result<String> {
-        let mut canonical = self.clone();
-        canonical.manifest_checksum_hex.clear();
-        let bytes = serde_json::to_vec(&canonical)
-            .map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
-        Ok(model::hex::encode(blake3::hash(&bytes).as_bytes()))
+    fn compute_checksum(&mut self) -> Result<String> {
+        // The v1 checksum covers compact JSON with an empty checksum field.
+        let checksum = std::mem::take(&mut self.manifest_checksum_hex);
+        let mut hasher = blake3::Hasher::new();
+        let result = serde_json::to_writer(&mut hasher, &*self);
+        self.manifest_checksum_hex = checksum;
+        result.map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
+        Ok(model::hex::encode(hasher.finalize().as_bytes()))
     }
 
     fn seal(&mut self) -> Result<()> {
@@ -119,7 +122,7 @@ impl BackupManifest {
         Ok(())
     }
 
-    fn verify_checksum(&self) -> Result<()> {
+    fn verify_checksum(&mut self) -> Result<()> {
         if self.version != 1 {
             return Err(Error::Corruption(
                 "unsupported backup manifest version".into(),
@@ -132,6 +135,52 @@ impl BackupManifest {
             ));
         }
         Ok(())
+    }
+
+    fn write_to(&self, path: &Path) -> Result<()> {
+        atomic_write_with(path, None, |file| {
+            let mut output = ManifestWriter {
+                writer: BufWriter::new(file),
+                remaining: MAX_BACKUP_MANIFEST_BYTES,
+                limit_exceeded: false,
+            };
+            serde_json::to_writer_pretty(&mut output, self).map_err(|err| {
+                if output.limit_exceeded {
+                    Error::ResourceExhausted(
+                        format!("backup manifest exceeds {MAX_BACKUP_MANIFEST_BYTES}-byte limit")
+                            .into(),
+                    )
+                } else if err.is_io() {
+                    Error::Io(err.into())
+                } else {
+                    Error::InvalidArgument("failed to encode backup manifest".into())
+                }
+            })?;
+            output.flush()?;
+            Ok(())
+        })
+    }
+}
+
+struct ManifestWriter<W> {
+    writer: W,
+    remaining: usize,
+    limit_exceeded: bool,
+}
+
+impl<W: Write> Write for ManifestWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            self.limit_exceeded = true;
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }
 
@@ -255,6 +304,8 @@ impl IncrementalBackupEngine {
     /// duplicate keys fail closed with [`Error::InvalidArgument`].
     /// When `base_snapshot_id` is provided, blocks already verified in the base snapshot chain
     /// are referenced by BLAKE3 extent without copying their bytes into the new chunk bundle.
+    /// Manifests that exceed the verification read limit fail with
+    /// [`Error::ResourceExhausted`] before the snapshot is published.
     pub fn create_backup<I, R>(
         &self,
         snapshot_id: &str,
@@ -431,10 +482,7 @@ impl IncrementalBackupEngine {
             manifest_checksum_hex: String::new(),
         };
         manifest.seal()?;
-
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
-        atomic_write(&dir.join("manifest.json"), &manifest_bytes, None)?;
+        manifest.write_to(&dir.join("manifest.json"))?;
         Ok(manifest)
     }
 

@@ -140,6 +140,50 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
 }
 
 #[test]
+fn backup_manifest_size_limit_matches_verification_and_restore() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
+    let make_backup = |id, key| {
+        engine.create_backup(
+            id,
+            None,
+            1_000,
+            [Ok(BackupObjectInput::from_bytes(1, key, 1, vec![42]))],
+        )
+    };
+    let manifest_size = |id| -> Result<u64> {
+        Ok(fs::metadata(engine.snapshot_dir(id).join("manifest.json"))?.len())
+    };
+
+    // Equal-width snapshot IDs keep the JSON overhead constant. Each control
+    // character in the key takes six bytes in JSON (a Unicode escape).
+    make_backup("base", "x".to_owned())?;
+    let limit = 16 * 1024 * 1024;
+    let padding = usize::try_from(limit - manifest_size("base")?).unwrap();
+    let mut key = "\u{1}".repeat(padding / 6);
+    key.push_str(&"x".repeat(padding % 6 + 1));
+
+    make_backup("fits", key.clone())?;
+    assert_eq!(manifest_size("fits")?, limit);
+    assert_eq!(engine.verify_backup("fits")?.verified_chunks, 1);
+    let restored = engine.restore_pitr(PitrTarget::SnapshotId("fits".into()), |meta, stream| {
+        assert_eq!(meta.key, key);
+        let mut payload = Vec::new();
+        stream.write_to(&mut payload)?;
+        assert_eq!(payload, [42]);
+        Ok(())
+    })?;
+    assert_eq!(restored.restored_objects, 1);
+
+    key.push('x');
+    let result = make_backup("over", key);
+    assert!(matches!(result, Err(Error::ResourceExhausted(_))));
+    assert!(!engine.snapshot_dir("over").exists());
+    assert!(!engine.snapshot_dir(".tmp-over").exists());
+    Ok(())
+}
+
+#[test]
 fn streaming_backup_and_restore_bound_peak_payload_memory_across_many_objects() -> Result<()> {
     use std::sync::{
         Arc,
