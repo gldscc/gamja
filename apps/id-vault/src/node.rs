@@ -323,11 +323,13 @@ async fn converge_cluster_loop(
         let on_reload = reloader.callback();
         let attempt =
             tokio::task::spawn_blocking(move || transport::bootstrap(cfg_clone, Some(on_reload)))
-                .await;
-        if let Ok(Ok(h)) = attempt
-            && let Ok(tls) = reloader.install(&h)
-        {
-            break (h, tls);
+                .await
+                .map_err(|_| model::Error::ResourceExhausted("bootstrap worker failed".into()))
+                .and_then(|r| r)
+                .and_then(|h| reloader.install(&h).map(|tls| (h, tls)));
+        match attempt {
+            Ok(ready) => break ready,
+            Err(err) => log_converge_retry("cluster bootstrap", &err, backoff),
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -348,13 +350,13 @@ async fn converge_cluster_loop(
             return;
         }
         let p_clone = pool.clone();
-        let wait_ok =
+        let waited =
             tokio::task::spawn_blocking(move || p_clone.wait_ready(Duration::from_millis(250)))
                 .await
-                .is_ok_and(|r| r.is_ok());
-
-        if wait_ok
-            && let Ok((auth, trk)) = activate_cluster_vault(
+                .map_err(|_| model::Error::ResourceExhausted("agent wait worker failed".into()))
+                .and_then(|r| r);
+        match waited {
+            Ok(_) => match activate_cluster_vault(
                 &slot,
                 &pool,
                 controller.clone(),
@@ -362,8 +364,11 @@ async fn converge_cluster_loop(
                 svc_cfg.clone(),
             )
             .await
-        {
-            break (auth, trk);
+            {
+                Ok(activated) => break activated,
+                Err(err) => log_converge_retry("vault activation", &err, backoff),
+            },
+            Err(err) => log_converge_retry("agent pool wait", &err, backoff),
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -403,6 +408,20 @@ async fn converge_cluster_loop(
             }
         }
     }
+}
+
+/// Structured warning for one failed cold-boot converge attempt (retried after `backoff`), so a
+/// `gamja-id` stuck in `Bootstrapping` names its cause instead of failing `/readyz` silently.
+fn log_converge_retry(stage: &str, err: &model::Error, backoff: Duration) {
+    model::log::warn(
+        "gamja-id",
+        "cold-boot converge attempt failed; retrying",
+        &[
+            model::log::Field::display("stage", &stage),
+            model::log::Field::display("error", err),
+            model::log::Field::debug("backoff", &backoff),
+        ],
+    );
 }
 
 /// Cluster peers allowed on `:8084`: `gamja-edge-data` (public ingress), `gw-rdb` (Data API

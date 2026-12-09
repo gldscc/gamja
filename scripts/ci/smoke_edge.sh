@@ -80,6 +80,22 @@ dump_diagnostics() {
     log "diagnostics: logs ${svc} (last 50 lines)"
     compose --profile init logs --no-color --tail 50 "${svc}" >&2 || true
   done < <(compose --profile init config --services 2>/dev/null)
+  dump_unhealthy_probes
+}
+
+# `compose logs` shows only what a service printed; a container that is up but failing its
+# healthcheck needs the Docker health-probe results (exit code + probe output) to be diagnosable.
+dump_unhealthy_probes() {
+  local id name health
+  while read -r id; do
+    [[ -n "${id}" ]] || continue
+    name="$(docker inspect --format '{{.Name}}' "${id}" 2>/dev/null)" || continue
+    health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${id}" 2>/dev/null)" || continue
+    [[ -n "${health}" && "${health}" != healthy ]] || continue
+    log "diagnostics: ${name#/} health=${health}; last healthcheck probes"
+    docker inspect --format '{{range .State.Health.Log}}{{.Start}} exit={{.ExitCode}} {{printf "%q" .Output}}{{println}}{{end}}' \
+      "${id}" >&2 || true
+  done < <(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT}")
 }
 
 set_env() { sed -i.bak "/^$1=/d" "${WORK}/.env" && echo "$1=$2" >>"${WORK}/.env"; }
