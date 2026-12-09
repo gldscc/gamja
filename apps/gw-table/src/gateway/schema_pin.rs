@@ -33,6 +33,30 @@ impl PinnedSchemaExecutor {
             max_entries,
         }
     }
+
+    fn collect_fences(&self) -> Vec<(TableId, u64)> {
+        self.pinned
+            .lock()
+            .values()
+            .map(|e| (e.schema.id, e.schema.incarnation_fingerprint()))
+            .collect()
+    }
+
+    fn apply_table_fences(&self, port: Arc<dyn TablePort>) -> Arc<dyn TablePort> {
+        let fences = self.collect_fences();
+        if fences.is_empty() {
+            return port;
+        }
+        port.with_schema_fences(&fences).unwrap_or(port)
+    }
+
+    fn apply_scan_fences(&self, port: Arc<dyn TableScanPort>) -> Arc<dyn TableScanPort> {
+        let fences = self.collect_fences();
+        if fences.is_empty() {
+            return port;
+        }
+        port.with_schema_fences(&fences).unwrap_or(port)
+    }
 }
 
 impl PartitionExecutor for PinnedSchemaExecutor {
@@ -100,11 +124,13 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-        self.inner.port_for_partition(table_id, partition_id)
+        let port = self.inner.port_for_partition(table_id, partition_id)?;
+        Ok(self.apply_table_fences(port))
     }
 
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-        self.inner.primary_port()
+        let port = self.inner.primary_port()?;
+        Ok(self.apply_table_fences(port))
     }
 
     fn scan_port_for_partition(
@@ -112,11 +138,13 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        self.inner.scan_port_for_partition(table_id, partition_id)
+        let port = self.inner.scan_port_for_partition(table_id, partition_id)?;
+        Ok(self.apply_scan_fences(port))
     }
 
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        self.inner.primary_scan_port()
+        let port = self.inner.primary_scan_port()?;
+        Ok(self.apply_scan_fences(port))
     }
 
     fn branch_port(&self) -> Option<&dyn TableBranchPort> {
@@ -175,6 +203,10 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "schema_pin_tests.rs"]
+mod regression_tests;
 
 #[cfg(test)]
 mod tests {

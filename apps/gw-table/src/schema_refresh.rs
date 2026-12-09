@@ -32,9 +32,22 @@ struct CooldownEntry {
     expires_at: Instant,
 }
 
+/// Outcome returned by [`SchemaRefreshCoalescer::refresh_outcome`].
+pub(crate) enum RefreshResult {
+    /// Fresh schema returned from the leader RPC or cooldown cache.
+    Refreshed(Arc<TableSchema>),
+    /// Table was definitively reported `NotFound` within the cooldown window.
+    NotFoundCooldown,
+    /// In-flight refresh was fenced by a concurrent DDL invalidation and must not be cached.
+    Fenced,
+    /// Coalescer bypassed (waiter timed out, leader errored, or in-flight table cap reached).
+    Bypassed,
+}
+
 enum InflightOutcome {
     Pending,
     Refreshed(Arc<TableSchema>),
+    Fenced,
     Failed,
 }
 
@@ -61,6 +74,9 @@ impl InflightCell {
 struct CoalescerState {
     inflight: HashMap<String, Arc<InflightCell>>,
     cooldown: HashMap<String, CooldownEntry>,
+    generations: HashMap<String, u64>,
+    next_gen: u64,
+    floor_gen: u64,
 }
 
 impl CoalescerState {
@@ -68,6 +84,27 @@ impl CoalescerState {
         Self {
             inflight: HashMap::new(),
             cooldown: HashMap::new(),
+            generations: HashMap::new(),
+            next_gen: 1,
+            floor_gen: 0,
+        }
+    }
+
+    fn current_generation(&self, table_name: &str) -> u64 {
+        self.generations
+            .get(table_name)
+            .copied()
+            .unwrap_or(self.floor_gen)
+    }
+
+    fn bump_generation(&mut self, table_name: &str, max_entries: usize) {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let next = self.next_gen;
+        if !self.generations.contains_key(table_name) && self.generations.len() >= max_entries {
+            self.floor_gen = next;
+            self.generations.clear();
+        } else {
+            self.generations.insert(table_name.to_owned(), next);
         }
     }
 
@@ -127,7 +164,10 @@ enum DispatchPlan {
     Wait(Arc<InflightCell>),
     CooldownHit(CooldownOutcome),
     CapacityFull,
-    Leader(Arc<InflightCell>),
+    Leader {
+        cell: Arc<InflightCell>,
+        generation: u64,
+    },
 }
 
 /// Bounded synchronous singleflight coalescer + TTL cooldown cache for schema refreshes.
@@ -156,13 +196,22 @@ impl SchemaRefreshCoalescer {
         }
     }
 
-    /// Clear any cached cooldown entry for `table_name` (e.g. after local `CreateTable`/`DeleteTable`).
+    /// Clear any cached cooldown entry, fence any in-flight refresh, and detach it so
+    /// post-DDL callers start a fresh flight (e.g. after local `CreateTable`/`DeleteTable`).
     pub(crate) fn invalidate(&self, table_name: &str) {
-        let mut state = self.state.lock();
-        state.cooldown.remove(table_name);
+        let detached = {
+            let mut state = self.state.lock();
+            state.cooldown.remove(table_name);
+            state.bump_generation(table_name, self.max_entries);
+            state.inflight.remove(table_name)
+        };
+        if let Some(cell) = detached {
+            cell.publish(InflightOutcome::Fenced);
+        }
     }
 
     /// Coalesce a schema-mismatch refresh for `table_name`, executing `fetch` with no locks held.
+    #[cfg(test)]
     pub(crate) fn refresh<F>(
         &self,
         table_name: &str,
@@ -171,49 +220,109 @@ impl SchemaRefreshCoalescer {
     where
         F: FnOnce() -> Result<Arc<TableSchema>, DynamoError>,
     {
+        match self.refresh_outcome(table_name, fetch)? {
+            RefreshResult::Refreshed(schema) => Ok(Some(schema)),
+            RefreshResult::NotFoundCooldown | RefreshResult::Fenced | RefreshResult::Bypassed => {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Coalesce a cold cache-miss fetch for `table_name` with any active in-flight refresh
+    /// without reading or populating the mismatch cooldown cache.
+    pub(crate) fn coalesce_miss<F>(
+        &self,
+        table_name: &str,
+        fetch: F,
+    ) -> Result<RefreshResult, DynamoError>
+    where
+        F: FnOnce() -> Result<Arc<TableSchema>, DynamoError>,
+    {
+        self.dispatch(table_name, false, fetch)
+    }
+
+    /// Coalesce a schema refresh or cache-miss fetch for `table_name`, distinguishing
+    /// `Refreshed`, `NotFoundCooldown`, `Fenced`, and `Bypassed` outcomes.
+    pub(crate) fn refresh_outcome<F>(
+        &self,
+        table_name: &str,
+        fetch: F,
+    ) -> Result<RefreshResult, DynamoError>
+    where
+        F: FnOnce() -> Result<Arc<TableSchema>, DynamoError>,
+    {
+        self.dispatch(table_name, true, fetch)
+    }
+
+    fn dispatch<F>(
+        &self,
+        table_name: &str,
+        use_cooldown: bool,
+        fetch: F,
+    ) -> Result<RefreshResult, DynamoError>
+    where
+        F: FnOnce() -> Result<Arc<TableSchema>, DynamoError>,
+    {
         let plan = {
             let mut state = self.state.lock();
             let now = Instant::now();
             if let Some(cell) = state.inflight.get(table_name) {
                 DispatchPlan::Wait(Arc::clone(cell))
-            } else if let Some(outcome) = state.get_cooldown(table_name, now) {
+            } else if use_cooldown && let Some(outcome) = state.get_cooldown(table_name, now) {
                 DispatchPlan::CooldownHit(outcome)
             } else if state.inflight.len() >= self.max_entries {
                 DispatchPlan::CapacityFull
             } else {
                 let cell = Arc::new(InflightCell::new());
+                let generation = state.current_generation(table_name);
                 state
                     .inflight
                     .insert(table_name.to_owned(), Arc::clone(&cell));
-                DispatchPlan::Leader(cell)
+                DispatchPlan::Leader { cell, generation }
             }
         };
 
         match plan {
             DispatchPlan::Wait(cell) => Ok(self.wait_for_leader(&cell)),
-            DispatchPlan::CooldownHit(CooldownOutcome::Refreshed(schema)) => Ok(Some(schema)),
-            DispatchPlan::CooldownHit(CooldownOutcome::NotFound) | DispatchPlan::CapacityFull => {
-                Ok(None)
+            DispatchPlan::CooldownHit(CooldownOutcome::Refreshed(schema)) => {
+                Ok(RefreshResult::Refreshed(schema))
             }
-            DispatchPlan::Leader(cell) => {
+            DispatchPlan::CooldownHit(CooldownOutcome::NotFound) => {
+                Ok(RefreshResult::NotFoundCooldown)
+            }
+            DispatchPlan::CapacityFull => Ok(RefreshResult::Bypassed),
+            DispatchPlan::Leader { cell, generation } => {
                 let guard = LeaderGuard {
                     coalescer: self,
                     table_name: table_name.to_owned(),
                     cell,
+                    generation,
+                    populate_cooldown: use_cooldown,
                     completed: false,
                 };
                 let result = fetch();
-                match &result {
-                    Ok(schema) => guard.finish_ok(Arc::clone(schema)),
-                    Err(err) => guard.finish_err(err),
+                match result {
+                    Ok(schema) => {
+                        if guard.finish_ok(Arc::clone(&schema)) {
+                            Ok(RefreshResult::Fenced)
+                        } else {
+                            Ok(RefreshResult::Refreshed(schema))
+                        }
+                    }
+                    Err(err) => {
+                        if guard.finish_err(&err) {
+                            Ok(RefreshResult::Fenced)
+                        } else {
+                            Err(err)
+                        }
+                    }
                 }
-                result.map(Some)
             }
         }
     }
 
     #[cfg(test)]
-    fn wait_for_waiters(&self, table_name: &str, expected_waiters: usize) {
+    pub(crate) fn wait_for_waiters(&self, table_name: &str, expected_waiters: usize) {
         loop {
             let count = self
                 .state
@@ -229,22 +338,25 @@ impl SchemaRefreshCoalescer {
         }
     }
 
-    fn wait_for_leader(&self, cell: &InflightCell) -> Option<Arc<TableSchema>> {
+    fn wait_for_leader(&self, cell: &InflightCell) -> RefreshResult {
         let deadline = Instant::now() + self.wait_timeout;
         let mut guard = cell.outcome.lock();
         loop {
             match &*guard {
                 InflightOutcome::Pending => {
                     if Instant::now() >= deadline {
-                        return None;
+                        return RefreshResult::Bypassed;
                     }
                     let res = cell.cv.wait_until(&mut guard, deadline);
                     if res.timed_out() && matches!(*guard, InflightOutcome::Pending) {
-                        return None;
+                        return RefreshResult::Bypassed;
                     }
                 }
-                InflightOutcome::Refreshed(schema) => return Some(Arc::clone(schema)),
-                InflightOutcome::Failed => return None,
+                InflightOutcome::Refreshed(schema) => {
+                    return RefreshResult::Refreshed(Arc::clone(schema));
+                }
+                InflightOutcome::Fenced => return RefreshResult::Fenced,
+                InflightOutcome::Failed => return RefreshResult::Bypassed,
             }
         }
     }
@@ -255,33 +367,48 @@ struct LeaderGuard<'a> {
     coalescer: &'a SchemaRefreshCoalescer,
     table_name: String,
     cell: Arc<InflightCell>,
+    generation: u64,
+    populate_cooldown: bool,
     completed: bool,
 }
 
 impl LeaderGuard<'_> {
-    fn finish_ok(mut self, schema: Arc<TableSchema>) {
-        {
+    fn finish_ok(mut self, schema: Arc<TableSchema>) -> bool {
+        let fenced = {
             let mut state = self.coalescer.state.lock();
             let now = Instant::now();
             state.remove_inflight_if_same(&self.table_name, &self.cell);
-            state.insert_cooldown(
-                self.table_name.clone(),
-                CooldownOutcome::Refreshed(Arc::clone(&schema)),
-                now,
-                self.coalescer.cooldown_ttl,
-                self.coalescer.max_entries,
-            );
+            let fenced = state.current_generation(&self.table_name) != self.generation;
+            if !fenced && self.populate_cooldown {
+                state.insert_cooldown(
+                    self.table_name.clone(),
+                    CooldownOutcome::Refreshed(Arc::clone(&schema)),
+                    now,
+                    self.coalescer.cooldown_ttl,
+                    self.coalescer.max_entries,
+                );
+            }
+            fenced
+        };
+        if fenced {
+            self.cell.publish(InflightOutcome::Fenced);
+        } else {
+            self.cell.publish(InflightOutcome::Refreshed(schema));
         }
-        self.cell.publish(InflightOutcome::Refreshed(schema));
         self.completed = true;
+        fenced
     }
 
-    fn finish_err(mut self, err: &DynamoError) {
-        {
+    fn finish_err(mut self, err: &DynamoError) -> bool {
+        let fenced = {
             let mut state = self.coalescer.state.lock();
             let now = Instant::now();
             state.remove_inflight_if_same(&self.table_name, &self.cell);
-            if err.code == DynamoErrorCode::ResourceNotFoundException {
+            let fenced = state.current_generation(&self.table_name) != self.generation;
+            if !fenced
+                && self.populate_cooldown
+                && err.code == DynamoErrorCode::ResourceNotFoundException
+            {
                 state.insert_cooldown(
                     self.table_name.clone(),
                     CooldownOutcome::NotFound,
@@ -290,9 +417,15 @@ impl LeaderGuard<'_> {
                     self.coalescer.max_entries,
                 );
             }
+            fenced
+        };
+        if fenced {
+            self.cell.publish(InflightOutcome::Fenced);
+        } else {
+            self.cell.publish(InflightOutcome::Failed);
         }
-        self.cell.publish(InflightOutcome::Failed);
         self.completed = true;
+        fenced
     }
 }
 
@@ -310,246 +443,5 @@ impl Drop for LeaderGuard<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::make_schema;
-    use std::sync::{
-        Barrier,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    fn test_schema(id: u64, name: &str, pk: &str) -> Arc<TableSchema> {
-        let mut s = make_schema(id, name, false, 100, 100);
-        s.key_schema.partition_key.name = pk.to_owned();
-        Arc::new(s)
-    }
-
-    fn internal_err(msg: &str) -> DynamoError {
-        DynamoError::new(DynamoErrorCode::InternalServerError, msg)
-    }
-
-    #[test]
-    fn singleflight_coalesces_concurrent_refreshes_and_converges_stale_callers() {
-        let coalescer = Arc::new(SchemaRefreshCoalescer::new(
-            16,
-            SCHEMA_MISMATCH_REFRESH_COOLDOWN,
-        ));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let v2 = test_schema(2, "orders", "user_id");
-
-        let c_leader = Arc::clone(&coalescer);
-        let calls_leader = Arc::clone(&calls);
-        let entered_leader = Arc::clone(&entered);
-        let release_leader = Arc::clone(&release);
-        let v2_leader = Arc::clone(&v2);
-        let leader_handle = std::thread::spawn(move || {
-            c_leader.refresh("orders", || {
-                calls_leader.fetch_add(1, Ordering::SeqCst);
-                entered_leader.wait();
-                release_leader.wait();
-                Ok(v2_leader)
-            })
-        });
-
-        // Wait until the leader is inside `fetch` with no locks held.
-        entered.wait();
-
-        let mut waiters = Vec::new();
-        for _ in 0..4 {
-            let c = Arc::clone(&coalescer);
-            let cnt = Arc::clone(&calls);
-            waiters.push(std::thread::spawn(move || {
-                c.refresh("orders", || {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    Err(internal_err("waiter must not invoke fetch"))
-                })
-            }));
-        }
-
-        // Wait deterministically until all 4 waiters have attached to the in-flight cell.
-        coalescer.wait_for_waiters("orders", 4);
-        release.wait();
-
-        let leader_res = leader_handle.join().unwrap().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&leader_res, &v2));
-        for h in waiters {
-            let res = h.join().unwrap().unwrap().unwrap();
-            assert!(Arc::ptr_eq(&res, &v2));
-        }
-
-        // Subsequent stale-V1 caller inside the 1s cooldown window also gets V2 with 0 RPCs.
-        let cooldown_res = coalescer
-            .refresh("orders", || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(internal_err("cooldown hit must not invoke fetch"))
-            })
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&cooldown_res, &v2));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // Local DDL invalidation clears cooldown and allows the next refresh.
-        coalescer.invalidate("orders");
-        let v3 = test_schema(3, "orders", "acct_id");
-        let after_inv = coalescer
-            .refresh("orders", || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::clone(&v3))
-            })
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&after_inv, &v3));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn transient_error_does_not_poison_cooldown_and_wakes_waiters() {
-        let coalescer = Arc::new(SchemaRefreshCoalescer::new(
-            16,
-            SCHEMA_MISMATCH_REFRESH_COOLDOWN,
-        ));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-
-        let c_leader = Arc::clone(&coalescer);
-        let e_leader = Arc::clone(&entered);
-        let r_leader = Arc::clone(&release);
-        let leader = std::thread::spawn(move || {
-            c_leader.refresh("orders", || {
-                e_leader.wait();
-                r_leader.wait();
-                Err(internal_err("transient rpc error"))
-            })
-        });
-
-        entered.wait();
-        let c_waiter = Arc::clone(&coalescer);
-        let waiter = std::thread::spawn(move || {
-            c_waiter.refresh("orders", || unreachable!("waiter joins leader"))
-        });
-
-        coalescer.wait_for_waiters("orders", 1);
-        release.wait();
-
-        assert!(leader.join().unwrap().is_err());
-        assert!(waiter.join().unwrap().unwrap().is_none());
-
-        // Immediately after transient failure, next caller is NOT blocked by cooldown.
-        let v2 = test_schema(2, "orders", "pk");
-        let recovered = coalescer
-            .refresh("orders", || Ok(Arc::clone(&v2)))
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&recovered, &v2));
-    }
-
-    #[test]
-    fn leader_panic_wakes_waiters_and_does_not_poison_cooldown() {
-        let coalescer = Arc::new(SchemaRefreshCoalescer::new(
-            16,
-            SCHEMA_MISMATCH_REFRESH_COOLDOWN,
-        ));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-
-        let c_leader = Arc::clone(&coalescer);
-        let e_leader = Arc::clone(&entered);
-        let r_leader = Arc::clone(&release);
-        let leader = std::thread::spawn(move || {
-            let _ = c_leader.refresh("orders", || -> Result<Arc<TableSchema>, DynamoError> {
-                e_leader.wait();
-                r_leader.wait();
-                panic!("simulated leader panic");
-            });
-        });
-
-        entered.wait();
-        let c_waiter = Arc::clone(&coalescer);
-        let waiter = std::thread::spawn(move || {
-            c_waiter.refresh("orders", || unreachable!("waiter joins leader"))
-        });
-
-        coalescer.wait_for_waiters("orders", 1);
-        release.wait();
-
-        assert!(leader.join().is_err());
-        assert!(waiter.join().unwrap().unwrap().is_none());
-
-        // Coalescer remains healthy and unpoisoned after leader unwind.
-        let v2 = test_schema(2, "orders", "pk");
-        let next = coalescer
-            .refresh("orders", || Ok(Arc::clone(&v2)))
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&next, &v2));
-    }
-
-    #[test]
-    fn definitive_not_found_caches_cooldown_and_suppresses_repeat_rpcs() {
-        let coalescer = SchemaRefreshCoalescer::new(16, SCHEMA_MISMATCH_REFRESH_COOLDOWN);
-        let calls = AtomicUsize::new(0);
-        let err = coalescer
-            .refresh("missing", || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(DynamoError::new(
-                    DynamoErrorCode::ResourceNotFoundException,
-                    "table not found",
-                ))
-            })
-            .unwrap_err();
-        assert_eq!(err.code, DynamoErrorCode::ResourceNotFoundException);
-        let second = coalescer
-            .refresh("missing", || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(internal_err("must hit NotFound cooldown"))
-            })
-            .unwrap();
-        assert!(second.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn waiter_timeout_and_capacity_bounds_never_wedge_or_grow_unbounded() {
-        let coalescer = Arc::new(SchemaRefreshCoalescer::with_wait_timeout(
-            1,
-            SCHEMA_MISMATCH_REFRESH_COOLDOWN,
-            Duration::from_millis(25),
-        ));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let v1 = test_schema(1, "t1", "pk");
-
-        let c_leader = Arc::clone(&coalescer);
-        let e_leader = Arc::clone(&entered);
-        let r_leader = Arc::clone(&release);
-        let v1_leader = Arc::clone(&v1);
-        let leader = std::thread::spawn(move || {
-            c_leader.refresh("t1", || {
-                e_leader.wait();
-                r_leader.wait();
-                Ok(v1_leader)
-            })
-        });
-
-        entered.wait();
-        // Second distinct table hits max_entries == 1 capacity cap and returns Ok(None) without RPC.
-        let cap_hit = coalescer
-            .refresh("t2", || {
-                Err(internal_err("must not invoke when inflight full"))
-            })
-            .unwrap();
-        assert!(cap_hit.is_none());
-
-        // Waiter on "t1" times out cleanly after 25ms without wedging.
-        let timed_out = coalescer
-            .refresh("t1", || Err(internal_err("waiter must not invoke")))
-            .unwrap();
-        assert!(timed_out.is_none());
-
-        release.wait();
-        let res = leader.join().unwrap().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&res, &v1));
-    }
-}
+#[path = "schema_refresh_tests.rs"]
+mod tests;

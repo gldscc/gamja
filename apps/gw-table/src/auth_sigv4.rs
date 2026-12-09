@@ -139,17 +139,25 @@ impl SigV4Verifier {
             .map_err(map_gateway_error)?;
 
         let leading_ctx = LeadingKeysContext::from_auth_ctx(table_name, ctx);
+        let op_requires_leading_keys = ctx
+            .op
+            .is_some_and(crate::leading_keys::requires_leading_keys);
         let loader = move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
             let mut leading_keys = Vec::new();
-            if needs.needs_leading_keys
-                && let Some(lctx) = leading_ctx.as_ref()
-            {
-                leading_keys = crate::leading_keys::extract_for_table(
-                    lctx.op,
-                    &lctx.table,
-                    lctx.body.as_ref(),
-                    lctx.executor.as_ref(),
-                )?;
+            if needs.needs_leading_keys {
+                if let Some(lctx) = leading_ctx.as_ref() {
+                    leading_keys = crate::leading_keys::extract_for_table(
+                        lctx.op,
+                        &lctx.table,
+                        lctx.body.as_ref(),
+                        lctx.executor.as_ref(),
+                    )?;
+                } else if op_requires_leading_keys {
+                    return Err(model::Error::invalid_input(
+                        "leading key context",
+                        "LeadingKeys authorization context is unavailable for key-bearing operation",
+                    ));
+                }
             }
             Ok(LazyResourceContext {
                 leading_keys,

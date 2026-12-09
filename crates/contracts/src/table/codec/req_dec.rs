@@ -1,6 +1,6 @@
 //! Binary wire decoder for `TableRpcRequest`.
 
-use super::{Reader, TableRpcRequest};
+use super::{MAX_SCHEMA_FENCES, Reader, TableRpcRequest};
 use crate::table::{
     dto::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
@@ -162,8 +162,33 @@ impl<'a> Reader<'a> {
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
             tag @ (14..=17 | 20 | 23..=25) => self.read_directory_metrics_req(tag),
             tag @ (18..=19 | 26) => self.read_cdc_req(tag),
+            27 => self.read_fenced_req(),
             _ => Err(Error::corruption("unknown table RPC request tag")),
         }
+    }
+
+    fn read_fenced_req(&mut self) -> Result<TableRpcRequest> {
+        let len = self.u32()? as usize;
+        if len == 0 || len > MAX_SCHEMA_FENCES {
+            return Err(Error::corruption("schema fence count out of bounds"));
+        }
+        let mut fences = Vec::with_capacity(len);
+        for _ in 0..len {
+            let table_id = TableId(self.u64()?);
+            table_id.validate()?;
+            let incarnation = self.u64()?;
+            fences.push((table_id, incarnation));
+        }
+        let inner = self.read_rpc_req()?;
+        if matches!(inner, TableRpcRequest::Fenced { .. }) {
+            return Err(Error::corruption(
+                "nested schema incarnation fences are not allowed",
+            ));
+        }
+        Ok(TableRpcRequest::Fenced {
+            fences,
+            inner: Box::new(inner),
+        })
     }
 
     fn read_crud_req(&mut self, tag: u8) -> Result<TableRpcRequest> {

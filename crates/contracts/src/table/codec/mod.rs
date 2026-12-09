@@ -89,6 +89,25 @@ pub enum TableRpcRequest {
     ListTables,
     DeleteTable(TableId),
     ApplyGsiBatch(ApplyGsiBatchReq),
+    /// Data-plane RPC fenced against one or more authorized `(TableId, incarnation_fingerprint)` pairs.
+    Fenced {
+        fences: Vec<(TableId, u64)>,
+        inner: Box<TableRpcRequest>,
+    },
+}
+
+/// Maximum number of `(TableId, incarnation_fingerprint)` entries in a single fenced table RPC.
+pub const MAX_SCHEMA_FENCES: usize = 128;
+
+impl TableRpcRequest {
+    /// Returns the underlying unfenced request when wrapped in [`TableRpcRequest::Fenced`].
+    #[inline]
+    pub fn unwrap_fenced(&self) -> &Self {
+        match self {
+            Self::Fenced { inner, .. } => inner.as_ref(),
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -110,6 +110,7 @@ fn authorize_platform_request(
     role: Option<PeerRole>,
     req: &TableRpcRequest,
 ) -> Result<()> {
+    let req = req.unwrap_fenced();
     let dir = require_directory(services)?;
     if let TableRpcRequest::GetTableSchemaByName(name) = req {
         let schema = dir.get_table_schema_by_name(name)?;

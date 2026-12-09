@@ -14,6 +14,7 @@ use super::{
     schema::{PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
+use std::sync::Arc;
 
 /// Synchronous local/RPC port for `O(1)` / `O(log N + K)` item CRUD, indexed queries, batches, and 2PC transactions.
 ///
@@ -35,12 +36,25 @@ pub trait TablePort: Send + Sync {
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()>;
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot>;
+
+    /// Returns a view of this port that fences data-plane operations for the given
+    /// `(TableId, incarnation_fingerprint)` pairs, failing closed if the target table's
+    /// current [`TableSchema::incarnation_fingerprint`] does not match.
+    fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        None
+    }
 }
 
 /// Dedicated full-table `Scan` capability port, injected exclusively into `apps/gw-table`
 /// (DynamoDB `Scan` API) and `apps/console` (bounded operator item browser).
 pub trait TableScanPort: Send + Sync {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp>;
+
+    /// Returns a view of this scan port that fences scans against the given
+    /// `(TableId, incarnation_fingerprint)` pairs.
+    fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        None
+    }
 }
 
 /// Vector index search, hybrid sparse+dense search, multi-vector search, and segment compaction port.
@@ -58,6 +72,12 @@ pub trait VectorSearchPort: Send + Sync {
         Err(Error::InvalidArgument(
             "multi_vector_query is not supported".into(),
         ))
+    }
+
+    /// Returns a view of this vector port that fences search operations against the given
+    /// `(TableId, incarnation_fingerprint)` pairs.
+    fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        None
     }
 }
 

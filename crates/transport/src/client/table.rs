@@ -19,6 +19,7 @@ use contracts::table::{
     encode_rpc_request,
 };
 use model::{Error, Result};
+use std::sync::Arc;
 
 /// Synchronous binary client for `:7000` `/v1/table/{op,admin,split}` and
 /// `/v1/platform-table/{rpc,ensure}` endpoints.
@@ -26,6 +27,7 @@ use model::{Error, Result};
 pub struct TableClient {
     connection: Connection,
     is_platform: bool,
+    schema_fences: Arc<[(TableId, u64)]>,
 }
 
 impl TableClient {
@@ -48,7 +50,14 @@ impl TableClient {
         Self {
             connection,
             is_platform: false,
+            schema_fences: Arc::from([]),
         }
+    }
+
+    fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
+        let mut cloned = self.clone();
+        cloned.schema_fences = Arc::from(fences);
+        cloned
     }
 
     /// Route `TablePort` / `PartitionDirectoryPort` calls exclusively through `QosTier::P0`
@@ -64,8 +73,18 @@ impl TableClient {
     }
 
     fn call_op(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
+        let fenced;
+        let wire_req = if self.schema_fences.is_empty() {
+            req
+        } else {
+            fenced = TableRpcRequest::Fenced {
+                fences: self.schema_fences.to_vec(),
+                inner: Box::new(req.clone()),
+            };
+            &fenced
+        };
         if self.is_platform {
-            let payload = encode_platform_rpc_request(req)?;
+            let payload = encode_platform_rpc_request(wire_req)?;
             let raw = self.connection.raw_binary(
                 table_wire::PATH_PLATFORM_RPC,
                 payload,
@@ -73,7 +92,7 @@ impl TableClient {
             )?;
             decode_platform_rpc_response(&raw)
         } else {
-            self.call_table_rpc(table_wire::PATH_OP, req)
+            self.call_table_rpc(table_wire::PATH_OP, wire_req)
         }
     }
 
@@ -191,6 +210,10 @@ impl TablePort for TableClient {
             _ => Err(unexpected_resp()),
         }
     }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        Some(Arc::new(self.with_fences(fences)))
+    }
 }
 
 impl TableScanPort for TableClient {
@@ -199,6 +222,10 @@ impl TableScanPort for TableClient {
             TableRpcResponse::Scan(r) => Ok(r),
             _ => Err(unexpected_resp()),
         }
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 
@@ -229,6 +256,10 @@ impl VectorSearchPort for TableClient {
             TableRpcResponse::MultiVectorQuery(r) => Ok(r),
             _ => Err(unexpected_resp()),
         }
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 

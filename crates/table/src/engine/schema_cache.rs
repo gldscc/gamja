@@ -316,12 +316,30 @@ impl TableEngine {
         self.schema_catalog.note_non_ddl_commit(pre_gen, post_gen);
     }
 
+    pub(crate) fn verify_schema_fence(&self, schema: &TableSchema) -> Result<()> {
+        if let Some((_, expected)) = self.schema_fences.iter().find(|(tid, _)| *tid == schema.id) {
+            let actual = schema.incarnation_fingerprint();
+            if actual != *expected {
+                return Err(Error::Conflict(
+                    format!(
+                        "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
+                        schema.name, schema.id.0
+                    )
+                    .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_table_schema_from_snap(
         &self,
         snap: &volume::Snapshot,
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
-        self.schema_catalog.get_from_snap(snap, table_id)
+        let schema = self.schema_catalog.get_from_snap(snap, table_id)?;
+        self.verify_schema_fence(&schema)?;
+        Ok(schema)
     }
 
     pub(crate) fn get_table_schema_for_write(
@@ -333,7 +351,9 @@ impl TableEngine {
             .snapshot_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
             .generation();
-        self.schema_catalog.get_for_write(tx, pre_gen, table_id)
+        let schema = self.schema_catalog.get_for_write(tx, pre_gen, table_id)?;
+        self.verify_schema_fence(&schema)?;
+        Ok(schema)
     }
 
     /// Looks up a table schema by validated `TableName`.

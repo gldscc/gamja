@@ -66,6 +66,45 @@ impl TableSchema {
         TableName::parse(&self.name)
     }
 
+    /// Returns a deterministic non-zero 64-bit fingerprint identifying this table
+    /// incarnation (`id`, `name`, `created_at_ms`, and canonical `key_schema`).
+    ///
+    /// Used to fence data-plane reads, writes, and 2PC operations against
+    /// same-`TableId` delete+recreate races between authorization and execution.
+    pub fn incarnation_fingerprint(&self) -> u64 {
+        fn attr_tag(kind: super::keys::AttributeType) -> u8 {
+            match kind {
+                super::keys::AttributeType::String => 1,
+                super::keys::AttributeType::Number => 2,
+                super::keys::AttributeType::Binary => 3,
+            }
+        }
+        let mut buf = Vec::with_capacity(96 + self.name.len());
+        buf.extend_from_slice(b"gamja-table-incarnation-v1");
+        buf.extend_from_slice(&self.id.0.to_be_bytes());
+        buf.extend_from_slice(&(self.name.len() as u64).to_be_bytes());
+        buf.extend_from_slice(self.name.as_bytes());
+        buf.extend_from_slice(&self.created_at_ms.to_be_bytes());
+        let pk = &self.key_schema.partition_key;
+        buf.extend_from_slice(&(pk.name.len() as u64).to_be_bytes());
+        buf.extend_from_slice(pk.name.as_bytes());
+        buf.push(attr_tag(pk.kind));
+        match &self.key_schema.sort_key {
+            Some(sk) => {
+                buf.push(1u8);
+                buf.extend_from_slice(&(sk.name.len() as u64).to_be_bytes());
+                buf.extend_from_slice(sk.name.as_bytes());
+                buf.push(attr_tag(sk.kind));
+            }
+            None => buf.push(0u8),
+        }
+        let digest = model::crypto::sha256(&buf);
+        let fp = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        if fp == 0 { 1 } else { fp }
+    }
+
     /// Returns `true` when this table is owned by a Gamja platform service (`_gamja.*`).
     #[inline]
     pub const fn is_platform_managed(&self) -> bool {

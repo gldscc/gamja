@@ -11,14 +11,40 @@ use crate::{
         decode_attr_names, decode_attr_values, decode_item, decode_key, decode_return_values,
         encode_item, encode_key, estimate_item_bytes,
     },
-    error::{DynamoError, DynamoErrorMapper},
+    error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
 use contracts::table::{
     ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, KeyCondition, KeySchema, PutItemReq,
     QueryReq, TableKey, TableSchema, UpdateExpr, UpdateItemReq,
 };
 use serde_json::{Map, Value};
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
+
+/// Execute `run` against `initial_schema`, retrying once against a refreshed schema when the
+/// retired `TableId` fails with a definitive `ResourceNotFoundException` (e.g. table recreated
+/// with an identical key schema under a new `TableId`, where item key extraction succeeded on
+/// the stale pin).
+fn exec_with_stale_table_retry<T>(
+    executor: &dyn PartitionExecutor,
+    table_name: &str,
+    initial_schema: Arc<TableSchema>,
+    mut run: impl FnMut(&TableSchema) -> Result<T, DynamoError>,
+) -> Result<(Arc<TableSchema>, T), DynamoError> {
+    match run(&initial_schema) {
+        Ok(val) => Ok((initial_schema, val)),
+        Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
+            executor.invalidate_table(initial_schema.id);
+            if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
+                && fresh.id != initial_schema.id
+            {
+                let val = run(&fresh)?;
+                return Ok((fresh, val));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 pub(super) fn handle_put_item(
     body: &Value,
@@ -31,28 +57,43 @@ pub(super) fn handle_put_item(
         .get("Item")
         .ok_or_else(|| DynamoError::validation("PutItem requires Item"))?;
     let item = decode_item(item_val)?;
-    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
+    let table_name = require_table_name(body)?;
+    let (schema, initial_key) = resolve_schema_and_extract(executor, table_name, |s| {
         TableKey::from_item(&item, &s.key_schema)
             .map_err(|e| DynamoError::validation(e.to_string()))
     })?;
     let wcu = write_cost_wcu(estimate_item_bytes(&item));
-    admission.admit_write(schema.id, schema.throughput, wcu)?;
-
-    let pk_bytes = key
-        .encode_partition_key()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let req = PutItemReq {
-        table_id: schema.id,
-        item,
-        condition: parse_opt_condition(obj)?,
-        return_values: decode_return_values(obj.get("ReturnValues"))?,
-    };
-    let resp = match &branch_ctx {
-        Some(ctx) => {
-            crate::branch::ensure_branch_port(executor.branch_port())?.put_item_branch(&req, ctx)?
+    let condition = parse_opt_condition(obj)?;
+    let return_values = decode_return_values(obj.get("ReturnValues"))?;
+    let initial_id = schema.id;
+    let mut initial_key = Some(initial_key);
+    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+        let key = if s.id == initial_id {
+            match initial_key.take() {
+                Some(k) => k,
+                None => TableKey::from_item(&item, &s.key_schema)
+                    .map_err(|e| DynamoError::validation(e.to_string()))?,
+            }
+        } else {
+            TableKey::from_item(&item, &s.key_schema)
+                .map_err(|e| DynamoError::validation(e.to_string()))?
+        };
+        admission.admit_write(s.id, s.throughput, wcu)?;
+        let pk_bytes = key
+            .encode_partition_key()
+            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        let req = PutItemReq {
+            table_id: s.id,
+            item: item.clone(),
+            condition: condition.clone(),
+            return_values,
+        };
+        match &branch_ctx {
+            Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
+                .put_item_branch(&req, ctx),
+            None => exec_for_key(executor, s.id, &pk_bytes, |port| port.put_item(&req)),
         }
-        None => exec_for_key(executor, schema.id, &pk_bytes, |port| port.put_item(&req))?,
-    };
+    })?;
     Ok(encode_attributes_resp(resp.attributes.as_ref()))
 }
 
@@ -66,35 +107,44 @@ pub(super) fn handle_get_item(
     let key_val = obj
         .get("Key")
         .ok_or_else(|| DynamoError::validation("GetItem requires Key"))?;
-    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
-        decode_key(key_val, &s.key_schema)
-    })?;
+    let table_name = require_table_name(body)?;
+    let (schema, initial_key) =
+        resolve_schema_and_extract(executor, table_name, |s| decode_key(key_val, &s.key_schema))?;
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    admission.admit_read(
-        schema.id,
-        schema.throughput,
-        read_cost_rcu(consistent_read, 4096),
-    )?;
-
-    let pk_bytes = key
-        .encode_partition_key()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let req = GetItemReq {
-        table_id: schema.id,
-        key,
-        consistent_read,
-        projection_expr: opt_str(obj, "ProjectionExpression"),
-        expr_attr_names: decode_attr_names(obj.get("ExpressionAttributeNames"))?,
-    };
-    let resp = match &branch_ctx {
-        Some(ctx) => {
-            crate::branch::ensure_branch_port(executor.branch_port())?.get_item_branch(&req, ctx)?
+    let rcu = read_cost_rcu(consistent_read, 4096);
+    let projection_expr = opt_str(obj, "ProjectionExpression");
+    let expr_attr_names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
+    let initial_id = schema.id;
+    let mut initial_key = Some(initial_key);
+    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+        let key = if s.id == initial_id {
+            match initial_key.take() {
+                Some(k) => k,
+                None => decode_key(key_val, &s.key_schema)?,
+            }
+        } else {
+            decode_key(key_val, &s.key_schema)?
+        };
+        admission.admit_read(s.id, s.throughput, rcu)?;
+        let pk_bytes = key
+            .encode_partition_key()
+            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        let req = GetItemReq {
+            table_id: s.id,
+            key,
+            consistent_read,
+            projection_expr: projection_expr.clone(),
+            expr_attr_names: expr_attr_names.clone(),
+        };
+        match &branch_ctx {
+            Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
+                .get_item_branch(&req, ctx),
+            None => exec_for_key(executor, s.id, &pk_bytes, |port| port.get_item(&req)),
         }
-        None => exec_for_key(executor, schema.id, &pk_bytes, |port| port.get_item(&req))?,
-    };
+    })?;
     let mut out = Map::new();
     if let Some(item) = resp.item {
         out.insert("Item".into(), Value::Object(encode_item(&item)));
@@ -112,10 +162,9 @@ pub(super) fn handle_update_item(
     let key_val = obj
         .get("Key")
         .ok_or_else(|| DynamoError::validation("UpdateItem requires Key"))?;
-    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
-        decode_key(key_val, &s.key_schema)
-    })?;
-    admission.admit_write(schema.id, schema.throughput, write_cost_wcu(1024))?;
+    let table_name = require_table_name(body)?;
+    let (schema, initial_key) =
+        resolve_schema_and_extract(executor, table_name, |s| decode_key(key_val, &s.key_schema))?;
 
     let update_expr = obj
         .get("UpdateExpression")
@@ -145,23 +194,35 @@ pub(super) fn handle_update_item(
             None,
         ),
     };
-    let pk_bytes = key
-        .encode_partition_key()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let req = UpdateItemReq {
-        table_id: schema.id,
-        key,
-        update,
-        condition,
-        return_values: decode_return_values(obj.get("ReturnValues"))?,
-    };
-    let resp = match &branch_ctx {
-        Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
-            .update_item_branch(&req, ctx)?,
-        None => exec_for_key(executor, schema.id, &pk_bytes, |port| {
-            port.update_item(&req)
-        })?,
-    };
+    let return_values = decode_return_values(obj.get("ReturnValues"))?;
+    let initial_id = schema.id;
+    let mut initial_key = Some(initial_key);
+    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+        let key = if s.id == initial_id {
+            match initial_key.take() {
+                Some(k) => k,
+                None => decode_key(key_val, &s.key_schema)?,
+            }
+        } else {
+            decode_key(key_val, &s.key_schema)?
+        };
+        admission.admit_write(s.id, s.throughput, write_cost_wcu(1024))?;
+        let pk_bytes = key
+            .encode_partition_key()
+            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        let req = UpdateItemReq {
+            table_id: s.id,
+            key,
+            update: update.clone(),
+            condition: condition.clone(),
+            return_values,
+        };
+        match &branch_ctx {
+            Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
+                .update_item_branch(&req, ctx),
+            None => exec_for_key(executor, s.id, &pk_bytes, |port| port.update_item(&req)),
+        }
+    })?;
     Ok(encode_attributes_resp(resp.attributes.as_ref()))
 }
 
@@ -175,26 +236,38 @@ pub(super) fn handle_delete_item(
     let key_val = obj
         .get("Key")
         .ok_or_else(|| DynamoError::validation("DeleteItem requires Key"))?;
-    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
-        decode_key(key_val, &s.key_schema)
+    let table_name = require_table_name(body)?;
+    let (schema, initial_key) =
+        resolve_schema_and_extract(executor, table_name, |s| decode_key(key_val, &s.key_schema))?;
+    let condition = parse_opt_condition(obj)?;
+    let return_values = decode_return_values(obj.get("ReturnValues"))?;
+    let initial_id = schema.id;
+    let mut initial_key = Some(initial_key);
+    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+        let key = if s.id == initial_id {
+            match initial_key.take() {
+                Some(k) => k,
+                None => decode_key(key_val, &s.key_schema)?,
+            }
+        } else {
+            decode_key(key_val, &s.key_schema)?
+        };
+        admission.admit_write(s.id, s.throughput, write_cost_wcu(1024))?;
+        let pk_bytes = key
+            .encode_partition_key()
+            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        let req = DeleteItemReq {
+            table_id: s.id,
+            key,
+            condition: condition.clone(),
+            return_values,
+        };
+        match &branch_ctx {
+            Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
+                .delete_item_branch(&req, ctx),
+            None => exec_for_key(executor, s.id, &pk_bytes, |port| port.delete_item(&req)),
+        }
     })?;
-    admission.admit_write(schema.id, schema.throughput, write_cost_wcu(1024))?;
-    let pk_bytes = key
-        .encode_partition_key()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let req = DeleteItemReq {
-        table_id: schema.id,
-        key,
-        condition: parse_opt_condition(obj)?,
-        return_values: decode_return_values(obj.get("ReturnValues"))?,
-    };
-    let resp = match &branch_ctx {
-        Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
-            .delete_item_branch(&req, ctx)?,
-        None => exec_for_key(executor, schema.id, &pk_bytes, |port| {
-            port.delete_item(&req)
-        })?,
-    };
     Ok(encode_attributes_resp(resp.attributes.as_ref()))
 }
 
@@ -205,18 +278,15 @@ pub(super) fn handle_query(
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Query")?;
-    let schema = executor.resolve_schema(require_table_name(body)?)?;
+    let table_name = require_table_name(body)?;
+    let schema = executor.resolve_schema(table_name)?;
     let index_name = opt_str(obj, "IndexName");
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let limit = obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize;
-    admission.admit_read(
-        schema.id,
-        schema.throughput,
-        read_cost_rcu(consistent_read, 4096),
-    )?;
+    let rcu = read_cost_rcu(consistent_read, 4096);
 
     let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
@@ -246,57 +316,60 @@ pub(super) fn handle_query(
             None,
         ),
     };
+    let projection_expr = opt_str(obj, "ProjectionExpression");
+    let scan_index_forward = obj
+        .get("ScanIndexForward")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
-    let last_key_schema = effective_query_key_schema(&schema, index_name.as_deref())?;
-    let exclusive_start_key = match obj.get("ExclusiveStartKey") {
-        Some(v) => {
-            crate::leading_keys::resolve_query_partition_key(obj, &schema)
-                .map_err(|e| DynamoError::validation(e.to_string()))?;
-            Some(decode_key(v, last_key_schema.as_ref())?)
-        }
-        None => None,
-    };
-
-    let req = QueryReq {
-        table_id: schema.id,
-        index_name,
-        key_condition,
-        filter,
-        projection_expr: opt_str(obj, "ProjectionExpression"),
-        expr_attr_names: names,
-        consistent_read,
-        scan_index_forward: obj
-            .get("ScanIndexForward")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        limit,
-        exclusive_start_key,
-    };
-
-    let resp = match &branch_ctx {
-        Some(ctx) => {
-            crate::branch::ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx)?
-        }
-        None => {
-            if let Some(pk_bytes) = req.extract_base_partition_key_bytes(&schema) {
-                exec_for_key(executor, schema.id, &pk_bytes, |port| port.query(&req))?
-            } else if let Some((index_name, gsi_pk)) = req.extract_gsi_partition_key_bytes(&schema)
-            {
-                let dir = executor.directory(schema.id)?;
-                let range = dir
-                    .locate_gsi(index_name, &gsi_pk)
-                    .map_err(DynamoErrorMapper::from_model_error)?;
-                let port = executor.port_for_partition(schema.id, range.id)?;
-                port.query(&req)
-                    .map_err(DynamoErrorMapper::from_model_error)?
-            } else {
-                executor
-                    .primary_port()?
-                    .query(&req)
-                    .map_err(DynamoErrorMapper::from_model_error)?
+    let (active_schema, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+        admission.admit_read(s.id, s.throughput, rcu)?;
+        let last_key_schema = effective_query_key_schema(s, index_name.as_deref())?;
+        let exclusive_start_key = match obj.get("ExclusiveStartKey") {
+            Some(v) => {
+                crate::leading_keys::resolve_query_partition_key(obj, s)
+                    .map_err(|e| DynamoError::validation(e.to_string()))?;
+                Some(decode_key(v, last_key_schema.as_ref())?)
+            }
+            None => None,
+        };
+        let req = QueryReq {
+            table_id: s.id,
+            index_name: index_name.clone(),
+            key_condition: key_condition.clone(),
+            filter: filter.clone(),
+            projection_expr: projection_expr.clone(),
+            expr_attr_names: names.clone(),
+            consistent_read,
+            scan_index_forward,
+            limit,
+            exclusive_start_key,
+        };
+        match &branch_ctx {
+            Some(ctx) => {
+                crate::branch::ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx)
+            }
+            None => {
+                if let Some(pk_bytes) = req.extract_base_partition_key_bytes(s) {
+                    exec_for_key(executor, s.id, &pk_bytes, |port| port.query(&req))
+                } else if let Some((idx_name, gsi_pk)) = req.extract_gsi_partition_key_bytes(s) {
+                    let dir = executor.directory(s.id)?;
+                    let range = dir
+                        .locate_gsi(idx_name, &gsi_pk)
+                        .map_err(DynamoErrorMapper::from_model_error)?;
+                    let port = executor.port_for_partition(s.id, range.id)?;
+                    port.query(&req)
+                        .map_err(DynamoErrorMapper::from_model_error)
+                } else {
+                    executor
+                        .primary_port()?
+                        .query(&req)
+                        .map_err(DynamoErrorMapper::from_model_error)
+                }
             }
         }
-    };
+    })?;
+    let last_key_schema = effective_query_key_schema(&active_schema, index_name.as_deref())?;
 
     let items: Vec<Value> = resp
         .items

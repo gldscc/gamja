@@ -137,6 +137,7 @@ impl QueryPlan for DensePlan {
         req.include_item = include_item;
     }
 
+    #[cfg(test)]
     fn set_table_id(req: &mut Self::Req, table_id: TableId) {
         req.table_id = table_id;
     }

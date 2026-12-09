@@ -11,6 +11,23 @@ use contracts::table::{
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
+/// Returns `true` when `op` operates on item partition keys and therefore requires
+/// `dynamodb:LeadingKeys` extraction whenever an authorization policy references it.
+pub(crate) const fn requires_leading_keys(op: TargetOp) -> bool {
+    matches!(
+        op,
+        TargetOp::PutItem
+            | TargetOp::GetItem
+            | TargetOp::UpdateItem
+            | TargetOp::DeleteItem
+            | TargetOp::Query
+            | TargetOp::BatchGetItem
+            | TargetOp::BatchWriteItem
+            | TargetOp::TransactGetItems
+            | TargetOp::TransactWriteItems
+    )
+}
+
 /// Extract deduplicated partition key string values for `table_name` under `op`.
 pub(crate) fn extract_for_table(
     op: TargetOp,
@@ -18,25 +35,21 @@ pub(crate) fn extract_for_table(
     body: &Value,
     executor: &dyn PartitionExecutor,
 ) -> model::Result<Vec<String>> {
-    let mut schema = match executor.resolve_schema(table_name) {
-        Ok(s) => s,
-        Err(err) if op == TargetOp::Query => {
-            return Err(model::Error::invalid_input(
-                "query leading key schema resolution",
-                format!("table '{table_name}': {}", err.message),
-            ));
-        }
-        Err(_) => return Ok(Vec::new()),
-    };
+    if !requires_leading_keys(op) {
+        return Ok(Vec::new());
+    }
+    let mut schema = executor.resolve_schema(table_name).map_err(|err| {
+        model::Error::invalid_input(
+            "leading key schema resolution",
+            format!("table '{table_name}': {}", err.message),
+        )
+    })?;
     let Some(obj) = body.as_object() else {
         executor.lock_authz_schema(table_name, schema);
-        if op == TargetOp::Query {
-            return Err(model::Error::invalid_input(
-                "query leading key extraction",
-                "Query request body must be a JSON object",
-            ));
-        }
-        return Ok(Vec::new());
+        return Err(model::Error::invalid_input(
+            "leading key extraction",
+            "request body must be a JSON object",
+        ));
     };
     let spec = TableOpSpec::for_op(op);
     let mut keys = BTreeSet::new();
@@ -45,17 +58,40 @@ pub(crate) fn extract_for_table(
             executor.lock_authz_schema(table_name, schema);
             Ok(keys.into_iter().collect())
         }
-        Ok(true) => {
-            if let Ok(Some(fresh)) = executor.try_refresh_schema_on_mismatch(table_name)
-                && fresh.as_ref() != schema.as_ref()
-            {
+        Ok(true) => match executor.try_refresh_schema_on_mismatch(table_name) {
+            Ok(Some(fresh)) if fresh.as_ref() != schema.as_ref() => {
                 keys.clear();
-                let _ = spec.extract_leading_keys(obj, table_name, &fresh, &mut keys)?;
+                let still_mismatch =
+                    spec.extract_leading_keys(obj, table_name, &fresh, &mut keys)?;
                 schema = fresh;
+                executor.lock_authz_schema(table_name, schema);
+                if still_mismatch {
+                    return Err(model::Error::invalid_input(
+                        "leading key extraction",
+                        format!(
+                            "table '{table_name}': unable to extract partition key under refreshed schema"
+                        ),
+                    ));
+                }
+                Ok(keys.into_iter().collect())
             }
-            executor.lock_authz_schema(table_name, schema);
-            Ok(keys.into_iter().collect())
-        }
+            Ok(_) => {
+                executor.lock_authz_schema(table_name, schema);
+                Err(model::Error::invalid_input(
+                    "leading key extraction",
+                    format!(
+                        "table '{table_name}': partition key missing or mismatched for LeadingKeys authorization"
+                    ),
+                ))
+            }
+            Err(err) => {
+                executor.lock_authz_schema(table_name, schema);
+                Err(model::Error::invalid_input(
+                    "leading key schema refresh",
+                    format!("table '{table_name}': {}", err.message),
+                ))
+            }
+        },
         Err(err) => {
             if let Ok(Some(fresh)) = executor.try_refresh_schema_on_mismatch(table_name)
                 && fresh.as_ref() != schema.as_ref()

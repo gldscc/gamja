@@ -1,6 +1,6 @@
 //! Binary wire encoder for `TableRpcRequest`.
 
-use super::{TableRpcRequest, Writer};
+use super::{MAX_SCHEMA_FENCES, TableRpcRequest, Writer};
 use crate::table::{
     dto::{
         AckCdcReq, BatchGetReq, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CompactVectorsReq,
@@ -190,7 +190,33 @@ impl Writer<'_> {
             }
             TableRpcRequest::DeleteTable(id) => self.write_table_id_req(25, *id),
             TableRpcRequest::ApplyGsiBatch(r) => self.write_apply_gsi_batch(r),
+            TableRpcRequest::Fenced { fences, inner } => self.write_fenced(fences, inner),
         }
+    }
+
+    fn write_fenced(&mut self, fences: &[(TableId, u64)], inner: &TableRpcRequest) -> Result<()> {
+        if fences.is_empty() || fences.len() > MAX_SCHEMA_FENCES {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "schema fence count {} out of bounds (1..={MAX_SCHEMA_FENCES})",
+                    fences.len()
+                )
+                .into(),
+            ));
+        }
+        if matches!(inner, TableRpcRequest::Fenced { .. }) {
+            return Err(Error::InvalidArgument(
+                "nested schema incarnation fences are not allowed".into(),
+            ));
+        }
+        self.u8(27);
+        self.len_u32(fences.len(), "schema fences")?;
+        for (table_id, incarnation) in fences {
+            table_id.validate()?;
+            self.u64(table_id.0);
+            self.u64(*incarnation);
+        }
+        self.write_rpc_req(inner)
     }
 
     fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {

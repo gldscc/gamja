@@ -22,18 +22,20 @@ const TABLE_NAME_CACHE_CAP: usize = 4096;
 
 /// Routes `:7000` table data, vector, CDC, directory, split, and platform-table DDL calls
 /// deterministically across healthy [`MicroStoreShard`]s by [`TableId`] with zero primary fallback.
+#[derive(Clone)]
 pub struct MicroStoreTableRouter {
     pub(super) router: Arc<MicroStoreRouter>,
     pub(super) config: TableRuntimeConfig,
     pub(super) slab: Arc<dyn SlabPort>,
     pub(super) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
-    pub(super) engines: Mutex<HashMap<u32, Arc<TableRuntime>>>,
-    pub(super) ddl_lock: Mutex<()>,
-    pub(super) name_index: ShardedCache<String, TableId>,
+    pub(super) engines: Arc<Mutex<HashMap<u32, Arc<TableRuntime>>>>,
+    pub(super) ddl_lock: Arc<Mutex<()>>,
+    pub(super) name_index: Arc<ShardedCache<String, TableId>>,
     pub(super) gsi_router: Arc<ArcSwapOption<Arc<dyn GsiPartitionRouter>>>,
-    pub(super) auto_rag_reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
-    pub(super) auto_rag_tokio: ArcSwapOption<tokio::runtime::Handle>,
+    pub(super) auto_rag_reader: Arc<ArcSwapOption<Arc<dyn AutoRagObjectReader>>>,
+    pub(super) auto_rag_tokio: Arc<ArcSwapOption<tokio::runtime::Handle>>,
     pub(super) auto_rag_wake: ShutdownSignal,
+    pub(super) schema_fences: Arc<[(TableId, u64)]>,
 }
 
 impl MicroStoreTableRouter {
@@ -48,13 +50,55 @@ impl MicroStoreTableRouter {
             config,
             slab,
             maintenance,
-            engines: Mutex::new(HashMap::new()),
-            ddl_lock: Mutex::new(()),
-            name_index: ShardedCache::new(TABLE_NAME_CACHE_CAP),
+            engines: Arc::new(Mutex::new(HashMap::new())),
+            ddl_lock: Arc::new(Mutex::new(())),
+            name_index: Arc::new(ShardedCache::new(TABLE_NAME_CACHE_CAP)),
             gsi_router: Arc::new(ArcSwapOption::empty()),
-            auto_rag_reader: ArcSwapOption::empty(),
-            auto_rag_tokio: ArcSwapOption::empty(),
+            auto_rag_reader: Arc::new(ArcSwapOption::empty()),
+            auto_rag_tokio: Arc::new(ArcSwapOption::empty()),
             auto_rag_wake: ShutdownSignal::new(),
+            schema_fences: Arc::from([]),
+        }
+    }
+
+    fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
+        let mut cloned = self.clone();
+        cloned.schema_fences = Arc::from(fences);
+        cloned
+    }
+
+    pub(super) fn table_port_for_runtime(&self, rt: Arc<TableRuntime>) -> Arc<dyn TablePort> {
+        if self.schema_fences.is_empty() {
+            rt
+        } else {
+            Arc::new(rt.engine().with_schema_fences(&self.schema_fences))
+        }
+    }
+
+    pub(super) fn table_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn TablePort>> {
+        let rt = self.engine_for_table(table_id)?;
+        Ok(self.table_port_for_runtime(rt))
+    }
+
+    fn scan_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn TableScanPort>> {
+        let rt = self.engine_for_table(table_id)?;
+        if self.schema_fences.is_empty() {
+            Ok(rt)
+        } else {
+            Ok(Arc::new(
+                rt.engine().with_schema_fences(&self.schema_fences),
+            ))
+        }
+    }
+
+    fn vector_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn VectorSearchPort>> {
+        let rt = self.engine_for_table(table_id)?;
+        if self.schema_fences.is_empty() {
+            Ok(rt)
+        } else {
+            Ok(Arc::new(
+                rt.engine().with_schema_fences(&self.schema_fences),
+            ))
         }
     }
 
@@ -200,13 +244,25 @@ macro_rules! delegate_table_tid {
 }
 
 impl TablePort for MicroStoreTableRouter {
-    delegate_table_tid!(
-        put_item(PutItemReq) -> PutItemResp;
-        get_item(GetItemReq) -> GetItemResp;
-        update_item(UpdateItemReq) -> UpdateItemResp;
-        delete_item(DeleteItemReq) -> DeleteItemResp;
-        query(QueryReq) -> QueryResp;
-    );
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.table_port_for_table(req.table_id)?.put_item(req)
+    }
+
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.table_port_for_table(req.table_id)?.get_item(req)
+    }
+
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.table_port_for_table(req.table_id)?.update_item(req)
+    }
+
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.table_port_for_table(req.table_id)?.delete_item(req)
+    }
+
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.table_port_for_table(req.table_id)?.query(req)
+    }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_get_sharded(req)
@@ -233,23 +289,46 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.engine_for_table(table_id)?.table_metrics(table_id)
+        self.table_port_for_table(table_id)?.table_metrics(table_id)
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 
 impl TableScanPort for MicroStoreTableRouter {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.engine_for_table(req.table_id)?.scan(req)
+        self.scan_port_for_table(req.table_id)?.scan(req)
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 
 impl VectorSearchPort for MicroStoreTableRouter {
-    delegate_table_tid!(
-        vector_query(VectorQueryReq) -> VectorQueryResp;
-        compact_vectors(CompactVectorsReq) -> CompactVectorsResp;
-        hybrid_query(HybridQueryReq) -> HybridQueryResp;
-        multi_vector_query(MultiVectorQueryReq) -> MultiVectorQueryResp;
-    );
+    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
+        self.vector_port_for_table(req.table_id)?.vector_query(req)
+    }
+
+    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        self.vector_port_for_table(req.table_id)?
+            .compact_vectors(req)
+    }
+
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        self.vector_port_for_table(req.table_id)?.hybrid_query(req)
+    }
+
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        self.vector_port_for_table(req.table_id)?
+            .multi_vector_query(req)
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(self.with_fences(fences)))
+    }
 }
 
 impl StreamConsumerPort for MicroStoreTableRouter {

@@ -407,3 +407,83 @@ impl TableEngine {
         compute_put_delete_return(req.return_values, old_item.as_ref(), None)
     }
 }
+
+#[cfg(test)]
+mod incarnation_fence_tests {
+    use super::*;
+    use contracts::table::{
+        AttributeType, AttributeValue, KeyAttribute, KeyScalar, KeySchema, ProvisionedThroughput,
+        ReturnValues, TableOwnership, TablePort, TableSchema,
+    };
+    use model::Error;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn schema(id: u64, pk_name: &str, created_at_ms: u64) -> TableSchema {
+        TableSchema {
+            id: TableId(id),
+            name: "orders".to_owned(),
+            ownership: TableOwnership::User,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: pk_name.to_owned(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms,
+        }
+    }
+
+    #[test]
+    fn same_id_delete_recreate_rejects_fenced_write_before_mutating_recreated_table() {
+        let (_dir, store) = crate::test_support::temp_store("fence.img", 16 << 20).unwrap();
+        let engine = TableEngine::new_for_test(Arc::clone(&store));
+
+        let v1 = schema(42, "tenant_id", 1_000);
+        engine.create_table(&v1).unwrap();
+        let fenced_v1 = engine.with_schema_fences(&[(v1.id, v1.incarnation_fingerprint())]);
+
+        // Delete and recreate with the SAME TableId(42) and a different partition key.
+        engine.delete_table(v1.id).unwrap();
+        let v2 = schema(42, "other_pk", 2_000);
+        engine.create_table(&v2).unwrap();
+
+        let mut item = Item::new();
+        item.insert("tenant_id".into(), AttributeValue::S("alice".into()));
+        item.insert("other_pk".into(), AttributeValue::S("victim".into()));
+
+        let err = fenced_v1
+            .put_item(&PutItemReq {
+                table_id: v1.id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .expect_err("fenced write from old incarnation must fail closed on recreated table");
+        assert!(matches!(err, Error::Conflict(_)), "unexpected err: {err:?}");
+
+        // Verify zero items were written under "victim" on the recreated table.
+        let got = engine
+            .get_item(&GetItemReq {
+                table_id: v2.id,
+                key: TableKey {
+                    pk: KeyScalar::String("victim".into()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap();
+        assert!(got.item.is_none());
+    }
+}

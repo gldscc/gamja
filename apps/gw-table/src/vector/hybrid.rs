@@ -91,6 +91,7 @@ impl QueryPlan for HybridPlan {
         req.include_item = include_item;
     }
 
+    #[cfg(test)]
     fn set_table_id(req: &mut Self::Req, table_id: TableId) {
         req.table_id = table_id;
     }
@@ -225,6 +226,7 @@ impl QueryPlan for MultiVecPlan {
         req.include_item = include_item;
     }
 
+    #[cfg(test)]
     fn set_table_id(req: &mut Self::Req, table_id: TableId) {
         req.table_id = table_id;
     }

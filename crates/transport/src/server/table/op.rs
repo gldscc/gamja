@@ -400,6 +400,7 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::CreateTable(s) => vec![(s.id, true)],
         TableRpcRequest::ListTables => Vec::new(),
         TableRpcRequest::DeleteTable(id) => vec![(*id, true)],
+        TableRpcRequest::Fenced { inner, .. } => collect_request_targets(inner),
     }
 }
 
@@ -407,6 +408,7 @@ fn reject_platform_managed_on_user_path(
     services: &TableServices,
     req: &TableRpcRequest,
 ) -> Result<()> {
+    let req = req.unwrap_fenced();
     if let TableRpcRequest::GetTableSchemaByName(name) = req
         && is_platform_table_name(name.as_str())
     {
@@ -486,5 +488,46 @@ pub(super) fn exec_rpc_request(
         TableRpcRequest::CreateTable(s) => ctx.crud(CrudOp::CreateTable(s)),
         TableRpcRequest::ListTables => ctx.crud(CrudOp::ListTables),
         TableRpcRequest::DeleteTable(id) => ctx.crud(CrudOp::DeleteTable(id)),
+        TableRpcRequest::Fenced { fences, inner } => {
+            if matches!(&*inner, TableRpcRequest::Fenced { .. }) {
+                return Err(Error::InvalidArgument(
+                    "nested schema incarnation fences are not allowed".into(),
+                ));
+            }
+            let mut fenced = services.clone();
+            let mut enforced_by_port = false;
+            if let Some(table) = services.table.with_schema_fences(&fences) {
+                fenced.table = table;
+                enforced_by_port = true;
+            }
+            if let Some(scan) = &services.scan
+                && let Some(fenced_scan) = scan.with_schema_fences(&fences)
+            {
+                fenced.scan = Some(fenced_scan);
+                enforced_by_port = true;
+            }
+            if let Some(vector) = &services.vector
+                && let Some(fenced_vector) = vector.with_schema_fences(&fences)
+            {
+                fenced.vector = Some(fenced_vector);
+                enforced_by_port = true;
+            }
+            if !enforced_by_port && let Some(dir) = services.directory.as_deref() {
+                for (tid, expected) in &fences {
+                    let schema = dir.get_table_schema(*tid)?;
+                    let actual = schema.incarnation_fingerprint();
+                    if actual != *expected {
+                        return Err(Error::Conflict(
+                            format!(
+                                "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
+                                schema.name, tid.0
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+            }
+            exec_rpc_request(&fenced, role, *inner, metrics, allow_platform, encode_resp)
+        }
     }
 }
