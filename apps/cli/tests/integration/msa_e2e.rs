@@ -44,7 +44,7 @@ use std::{
 use transport::{
     AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient,
     bootstrap::write_pki_files_atomic,
-    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method},
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode},
 };
 
 const ADMIN_PW: &str = "Gamja-MSA-E2E-Admin-Pass-2026!";
@@ -304,9 +304,85 @@ fn hmac256(k: &[u8], m: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// SigV4 client for the API gateway listeners that serve only cluster mTLS (`gw-table`
+/// `:8000`, `gw-sqs` `:8085`, `gw-rdb` `:8086`, `gw-function` `:8087`, `gamja-id` `:8084`).
+/// It reaches them the way `gamja-edge-data` does: it presents a `PeerRole::Edge` leaf enrolled
+/// from the test controller with a join token and verifies the gateway leaf against the cluster
+/// CA and its `127.0.0.1` SAN. It offers only `http/1.1` ALPN, which every such listener serves
+/// next to `h2`.
+#[derive(Clone)]
+pub(crate) struct EdgePeerClient {
+    http: HttpClient,
+}
+
+impl EdgePeerClient {
+    pub(crate) fn enroll(cc: &ControllerClient, controller: &str, node_id: &str) -> Self {
+        let token = JoinToken::parse(&issue_token_rpc(cc, PeerRole::Edge, node_id)).unwrap();
+        let (reply, keypair) = ControllerClient::enroll_with_token(
+            &[controller.to_owned()],
+            &token,
+            node_id,
+            vec!["localhost".into()],
+            vec!["127.0.0.1".into()],
+        )
+        .unwrap();
+        let material = pki::tls::ClusterPeerMaterial::from_pem(
+            reply.cert_pem.as_bytes(),
+            keypair.key_pem.as_bytes(),
+            reply.ca_cert_pem.as_bytes(),
+        )
+        .unwrap();
+        let mut tls = (*material.client_config().unwrap()).clone();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let http = HttpClient::new(HttpClientConfig {
+            tls: TlsMode::Custom(Arc::new(tls)),
+            https_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        Self { http }
+    }
+
+    /// Send one SigV4-signed request to a cluster mTLS gateway listener at `addr`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn sigv4(
+        &self,
+        addr: SocketAddr,
+        svc: &str,
+        ak: &str,
+        sk: &str,
+        method: &str,
+        path: &str,
+        target: Option<&str>,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        sigv4_send(
+            &self.http, "https", addr, svc, ak, sk, method, path, target, body,
+        )
+        .await
+    }
+}
+
+/// Plaintext SigV4 request for loopback listeners that still serve HTTP/1.1 (`gw-s3`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sigv4_request(
     c: &HttpClient,
+    addr: SocketAddr,
+    svc: &str,
+    ak: &str,
+    sk: &str,
+    method: &str,
+    path: &str,
+    target: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    sigv4_send(c, "http", addr, svc, ak, sk, method, path, target, body).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sigv4_send(
+    c: &HttpClient,
+    scheme: &str,
     addr: SocketAddr,
     svc: &str,
     ak: &str,
@@ -374,7 +450,7 @@ pub(crate) async fn sigv4_request(
 
     let mut req = HttpRequest::new(
         Method::from_bytes(method.as_bytes()).unwrap(),
-        format!("http://{host}{path}"),
+        format!("{scheme}://{host}{path}"),
     )
     .header("host", &host)
     .unwrap()
