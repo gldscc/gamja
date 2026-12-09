@@ -9,17 +9,20 @@ mod fanout_tests;
 mod ports;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod topology_fail_closed_tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
 use self::cache::TableDirectoryCache;
-use super::{AgentPool, TableClient};
+use super::{AgentEndpoint, AgentPool, TableClient};
 use crate::{
     bootstrap::agents_to_endpoints_with_groups,
     control::{ControllerClient, DescribeTableReply, DescribeTableRequest, TableDirectoryRequest},
 };
 use contracts::{
     controller::DiscoverRequest,
+    replication::ReplicaGroupId,
     table::{
         EnsurePlatformTablesReply, EnsurePlatformTablesRequest, Item, MAX_ITEM_BYTES,
         MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
@@ -179,6 +182,66 @@ impl PooledTableClient {
         self.cache.clear();
     }
 
+    /// Refresh `AgentPool` endpoints and `group_leaders` from the controller discovery endpoint.
+    ///
+    /// Returns `Ok(true)` when a controller is configured and topology was fetched, or
+    /// `Ok(false)` in direct (controller-less) mode. Never holds any lock across network I/O.
+    pub fn refresh_topology(&self) -> Result<bool> {
+        let Some(ctrl) = &self.controller else {
+            return Ok(false);
+        };
+        let reply = ctrl.discover(&DiscoverRequest {
+            since_revision: 0,
+            wait_timeout_ms: 0,
+        })?;
+        let eps = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
+        if !eps.is_empty() {
+            self.pool
+                .replace_topology(reply.revision, eps, &reply.replica_groups)?;
+        }
+        Ok(true)
+    }
+
+    /// Ensure `AgentPool` has a ready leader mapping for every `ReplicaGroupId` referenced by
+    /// `directory`, refreshing cluster topology once from the controller if any group is missing.
+    pub fn ensure_directory_topology(&self, directory: &PartitionDirectorySnapshot) -> Result<()> {
+        if self.controller.is_none() {
+            return Ok(());
+        }
+        if directory
+            .partitions
+            .iter()
+            .any(|part| self.pool.try_group_endpoint(part.group_id).is_none())
+        {
+            let _ = self.refresh_topology()?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the leader endpoint for `group_id`, refreshing `AgentPool` topology from the
+    /// controller on demand when `group_id` is missing or its leader is not yet ready.
+    pub fn resolve_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
+        if let Some(ep) = self.pool.try_group_endpoint(group_id) {
+            return Ok(ep);
+        }
+        if self.controller.is_some() {
+            self.refresh_topology()?;
+            return self.pool.require_group_endpoint(group_id);
+        }
+        if self.directory_fetcher.is_none() {
+            // Direct controller-less mode (`get_directory` came from `primary_client()`, which may
+            // report an agent-local default group_id even on a shared controller-populated pool).
+            return self.pool.primary_endpoint();
+        }
+        self.pool.group_endpoint(group_id)
+    }
+
+    /// Resolve a [`TableClient`] for `group_id`, refreshing cluster topology on demand if needed.
+    pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
+        let ep = self.resolve_group_endpoint(group_id)?;
+        self.pool.table_client_at(ep.address)
+    }
+
     /// Refresh ONLY `table_id`'s cached [`PartitionDirectorySnapshot`] on demand from the
     /// fetcher, controller, or peer, replacing its LRU entry in O(1).
     pub fn refresh_directory(&self, table_id: TableId) -> Result<Arc<PartitionDirectorySnapshot>> {
@@ -187,17 +250,7 @@ impl PooledTableClient {
         let fresh = if let Some(fetcher) = &self.directory_fetcher {
             fetcher(table_id)?
         } else if let Some(ctrl) = &self.controller {
-            if let Ok(reply) = ctrl.discover(&DiscoverRequest {
-                since_revision: 0,
-                wait_timeout_ms: 0,
-            }) {
-                let eps = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
-                if !eps.is_empty() {
-                    let _ = self
-                        .pool
-                        .replace_topology(reply.revision, eps, &reply.replica_groups);
-                }
-            }
+            let _ = self.refresh_topology();
             ctrl.table_directory(&TableDirectoryRequest::by_id(table_id))?
         } else {
             self.primary_client()?.get_directory(table_id)?
@@ -225,6 +278,7 @@ impl PooledTableClient {
     ) -> Result<Arc<TableSchema>> {
         let fetched = if let Some(ctrl) = &self.controller {
             let desc = via_ctrl(ctrl)?;
+            let _ = self.ensure_directory_topology(&desc.directory);
             let _ = self.put_cached_directory(desc.directory);
             desc.schema
         } else {
@@ -290,7 +344,7 @@ impl PooledTableClient {
         &self,
         range: &PartitionRange,
     ) -> Result<(SocketAddr, Arc<TableClient>)> {
-        let ep = self.pool.group_endpoint(range.group_id)?;
+        let ep = self.resolve_group_endpoint(range.group_id)?;
         Ok((ep.address, self.client_at(ep.address)?))
     }
 

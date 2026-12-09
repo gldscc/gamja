@@ -14,7 +14,7 @@ use contracts::table::{
     PartitionDirectorySnapshot, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
-use transport::{AgentPool, TableClient};
+use transport::{AgentPool, ControllerClient, TableClient};
 
 #[cfg(test)]
 mod tests;
@@ -33,41 +33,25 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
     contracts::table::json_codec::build_user_table_schema(req, crate::shared::now_ms())
 }
 
-pub(crate) fn primary_table_client(
-    pool: &AgentPool,
-    dir: Option<&PartitionDirectorySnapshot>,
-) -> Result<TableClient> {
-    if let Some(d) = dir
-        && let Some(first) = d.partitions.first()
-        && let Ok(client) = pool.table_client_for_group(first.group_id)
-    {
-        return Ok(client);
-    }
-    pool.table_client()
-}
-
 pub(crate) fn client_for_key(
     pool: &AgentPool,
+    controller: Option<&ControllerClient>,
     dir: Option<&PartitionDirectorySnapshot>,
     table_id: TableId,
     key: &TableKey,
 ) -> Result<TableClient> {
     if let Some(d) = dir
-        && d.partitions.len() > 1
+        && !d.partitions.is_empty()
     {
         let pk_bytes = key.encode_partition_key()?;
-        if let Ok(part) = d.locate(&pk_bytes)
-            && let Ok(client) = pool.table_client_for_group(part.group_id)
-        {
-            return Ok(client);
-        }
+        let part = d.locate(&pk_bytes)?;
+        return pool.resolve_group_table_client(controller, part.group_id);
     }
-    let client = primary_table_client(pool, dir)?;
+    let client = pool.table_client()?;
     if dir.is_none()
         && let Ok(range) = client.route_key(table_id, &key.encode_partition_key()?)
-        && let Ok(routed) = pool.table_client_for_group(range.group_id)
     {
-        return Ok(routed);
+        return pool.resolve_group_table_client(controller, range.group_id);
     }
     Ok(client)
 }

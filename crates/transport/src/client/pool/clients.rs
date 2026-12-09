@@ -1,5 +1,6 @@
 use super::{
-    AgentPool, PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
+    AgentEndpoint, AgentPool, PooledAgentClient, PooledCatalogClient, PooledFilesClient,
+    PooledObjectClient,
 };
 use crate::{
     client::{
@@ -97,6 +98,37 @@ impl AgentPool {
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
         let ep = self.group_endpoint(group_id)?;
         self.table_client_at(ep.address)
+    }
+
+    /// Resolve the ready leader endpoint for `group_id`, always failing closed when unmapped
+    /// or not ready (never falling back to the primary endpoint, even when `group_leaders` is empty).
+    pub fn require_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
+        self.try_group_endpoint(group_id).ok_or_else(|| {
+            model::Error::ResourceExhausted(
+                format!("replica group leader unavailable for group {group_id}").into(),
+            )
+        })
+    }
+
+    /// Resolve a [`TableClient`] for an authoritative partition `group_id`.
+    ///
+    /// Uses the lock-free `try_group_endpoint` fast path first; on a miss, refreshes cluster
+    /// topology via `controller` when present (failing closed if still unavailable) or falls
+    /// back to [`Self::table_client_for_group`] in direct/controller-less mode.
+    pub fn resolve_group_table_client(
+        &self,
+        controller: Option<&crate::control::ControllerClient>,
+        group_id: ReplicaGroupId,
+    ) -> Result<TableClient> {
+        if let Some(ep) = self.try_group_endpoint(group_id) {
+            return self.table_client_at(ep.address);
+        }
+        if let Some(ctrl) = controller {
+            return self
+                .pooled_table_with_controller(ctrl.clone())
+                .table_client_for_group(group_id);
+        }
+        self.table_client_for_group(group_id)
     }
 
     pub fn table_client_at(&self, address: SocketAddr) -> Result<TableClient> {

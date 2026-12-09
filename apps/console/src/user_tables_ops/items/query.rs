@@ -50,8 +50,15 @@ pub fn query_table_items(
     };
 
     match req.mode.as_str() {
-        "get" => run_get_item(pool, dir.as_ref(), &schema, &req, opts.branch_ctx),
-        "query" => run_query_items(pool, dir.as_ref(), &schema, &req, opts),
+        "get" => run_get_item(
+            pool,
+            controller,
+            dir.as_ref(),
+            &schema,
+            &req,
+            opts.branch_ctx,
+        ),
+        "query" => run_query_items(pool, controller, dir.as_ref(), &schema, &req, opts),
         "scan" => run_scan_items(pool, controller, dir.as_ref(), &schema, opts),
         _ => Err(Error::InvalidArgument(
             "query mode must be 'get', 'query', or 'scan'".into(),
@@ -87,6 +94,7 @@ fn build_items_response(
 
 fn run_get_item(
     pool: &AgentPool,
+    controller: Option<&ControllerClient>,
     dir: Option<&PartitionDirectorySnapshot>,
     schema: &TableSchema,
     req: &TableItemsQueryRequest,
@@ -127,7 +135,7 @@ fn run_get_item(
             }
         }
     } else {
-        let client = client_for_key(pool, dir, schema.id, &key)?;
+        let client = client_for_key(pool, controller, dir, schema.id, &key)?;
         client.get_item(&get_req)?
     };
     let items: Vec<Value> = resp.item.into_iter().map(item_to_json).collect();
@@ -141,6 +149,7 @@ fn run_get_item(
 
 fn run_query_items(
     pool: &AgentPool,
+    controller: Option<&ControllerClient>,
     dir: Option<&PartitionDirectorySnapshot>,
     schema: &TableSchema,
     req: &TableItemsQueryRequest,
@@ -197,7 +206,7 @@ fn run_query_items(
             _ => return Err(Error::backend_message("unexpected branch Query response")),
         }
     } else {
-        let client = client_for_key(pool, dir, schema.id, &key_for_route)?;
+        let client = client_for_key(pool, controller, dir, schema.id, &key_for_route)?;
         client.query(&query_req)?
     };
     build_items_response(resp.items, resp.last_evaluated_key)
