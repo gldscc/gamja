@@ -210,3 +210,156 @@ async fn pre_body_auth_route_limit_and_shared_budget_reject_before_continue() {
         OK,
     );
 }
+
+#[tokio::test]
+async fn service_invocation_rejects_query_qualifier_tampering_and_enforces_source_policy() {
+    use auth::authz::{ServiceInvocationClaims, sign_service_invocation_headers};
+    use http::{HeaderName, HeaderValue, StatusCode};
+
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    assert_status(
+        &fixture
+            .create(
+                "s3-target",
+                ROLE,
+                3,
+                &[("index.js", "exports.handler = () => true;")],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    let pub_resp = fixture
+        .request(
+            Method::POST,
+            &format!("{FUNCTIONS}/s3-target/versions"),
+            Some(serde_json::json!({})),
+            &[],
+        )
+        .await;
+    assert_status(&pub_resp, StatusCode::CREATED);
+    let alias_resp = fixture
+        .request(
+            Method::POST,
+            &format!("{FUNCTIONS}/s3-target/aliases"),
+            Some(serde_json::json!({ "Name": "prod", "FunctionVersion": "1" })),
+            &[],
+        )
+        .await;
+    assert_status(&alias_resp, StatusCode::CREATED);
+
+    // Grant s3.amazonaws.com permission for bucket `allowed-bucket` in namespace `root` on unqualified target.
+    let add_perm = fixture
+        .request(
+            Method::POST,
+            &format!("{FUNCTIONS}/s3-target/policy"),
+            Some(serde_json::json!({
+                "StatementId": "s3-allow",
+                "Action": "lambda:InvokeFunction",
+                "Principal": "s3.amazonaws.com",
+                "SourceArn": "arn:aws:s3:::allowed-bucket",
+                "SourceAccount": "root"
+            })),
+            &[],
+        )
+        .await;
+    assert_status(&add_perm, StatusCode::CREATED);
+
+    let fn_arn = "arn:aws:lambda:us-east-1:root:function:s3-target";
+    let encoded_arn = model::encoding::uri_encode(fn_arn.as_bytes());
+    let path = format!("{FUNCTIONS}/{encoded_arn}/invocations");
+    let send_signed = |request_path: &str,
+                       signed_path: &str,
+                       invocation_type: &str,
+                       source_arn: &str,
+                       source_account: &str,
+                       body: serde_json::Value| {
+        let claims = ServiceInvocationClaims {
+            service_principal: "s3.amazonaws.com".to_owned(),
+            source_arn: source_arn.to_owned(),
+            source_account: source_account.to_owned(),
+        };
+        let mut req = fixture.prepare(Method::POST, request_path, Some(body));
+        req.headers.insert(
+            HeaderName::from_static("x-amz-invocation-type"),
+            HeaderValue::from_str(invocation_type).unwrap(),
+        );
+        let signed = sign_service_invocation_headers(
+            fixture.authority(),
+            "POST",
+            signed_path,
+            invocation_type,
+            &claims,
+            &req.body,
+            model::time::now_secs(),
+        )
+        .unwrap();
+        for (k, v) in signed {
+            req.headers.insert(
+                HeaderName::from_static(k),
+                HeaderValue::from_str(&v).unwrap(),
+            );
+        }
+        fixture.send(req)
+    };
+
+    // 1. Valid same-namespace DryRun succeeds (204 No Content).
+    let ok_dry_run = send_signed(
+        &path,
+        &path,
+        "DryRun",
+        "arn:aws:s3:::allowed-bucket",
+        "root",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_status(&ok_dry_run, StatusCode::NO_CONTENT);
+
+    // 2. Appending an unsigned ?Qualifier=prod query parameter to a validly signed request MUST fail closed (403).
+    let tampered_path = format!("{path}?Qualifier=prod");
+    let tampered = send_signed(
+        &tampered_path,
+        &path,
+        "DryRun",
+        "arn:aws:s3:::allowed-bucket",
+        "root",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_status(&tampered, StatusCode::FORBIDDEN);
+
+    // 3. Mismatched SourceArn is denied (403).
+    let wrong_bucket = send_signed(
+        &path,
+        &path,
+        "DryRun",
+        "arn:aws:s3:::other-bucket",
+        "root",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_status(&wrong_bucket, StatusCode::FORBIDDEN);
+
+    // 4. Mismatched SourceAccount/namespace is denied (403).
+    let wrong_ns = send_signed(
+        &path,
+        &path,
+        "DryRun",
+        "arn:aws:s3:::allowed-bucket",
+        "other-ns",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_status(&wrong_ns, StatusCode::FORBIDDEN);
+
+    // 5. Valid asynchronous Event invocation succeeds (202 Accepted) and reaches the Function invocation queue.
+    let ok_event = send_signed(
+        &path,
+        &path,
+        "Event",
+        "arn:aws:s3:::allowed-bucket",
+        "root",
+        serde_json::json!({"Records": [{"eventVersion": "2.1", "eventName": "ObjectCreated:Put"}]}),
+    )
+    .await;
+    assert_status(&ok_event, StatusCode::ACCEPTED);
+}

@@ -1,249 +1,16 @@
-//! S3 -> SQS & Function bucket notification configuration (`PutBucketNotificationConfiguration` /
-//! `GetBucketNotificationConfiguration`) and official `aws:s3` `Records[]` v2.1 event dispatch.
+//! S3 notification XML DTO conversion, rule matching, and AWS v2.1 event payload builders.
 
-use crate::{Gateway, authentication::authorize};
-use async_trait::async_trait;
+use super::{
+    BucketNotificationConfig, BucketNotificationRule, EVENT_SEQ, EventRequestContext,
+    FunctionNotificationRule,
+};
 use model::{
-    Result,
     encoding::uri_encode,
     time::{format_rfc3339_utc, now_ms, now_secs},
 };
-use s3s::{S3Request, S3Response, S3Result, dto::*};
-use serde::{Deserialize, Serialize};
+use s3s::{S3Result, dto::*};
 use serde_json::json;
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Single S3 -> SQS bucket notification rule.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketNotificationRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub queue_arn: String,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-}
-
-/// Single S3 -> Function bucket notification rule (mapped at the AWS S3 wire boundary to/from
-/// `LambdaFunctionConfigurations`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FunctionNotificationRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub function_arn: String,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-}
-
-/// Persisted bucket notification configuration (`SQS` queue rules and `Function` trigger rules).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketNotificationConfig {
-    #[serde(default)]
-    pub queue_configurations: Vec<BucketNotificationRule>,
-    #[serde(default)]
-    pub function_configurations: Vec<FunctionNotificationRule>,
-}
-
-pub type NotificationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-
-/// Port for reading and persisting per-bucket notification rules (`_gamja.s3.notifications`).
-pub trait NotificationConfigStore: Send + Sync {
-    fn get_bucket_notification<'a>(
-        &'a self,
-        bucket: &'a str,
-    ) -> NotificationFuture<'a, Option<BucketNotificationConfig>>;
-
-    fn put_bucket_notification<'a>(
-        &'a self,
-        bucket: &'a str,
-        cfg: &'a BucketNotificationConfig,
-    ) -> NotificationFuture<'a, ()>;
-}
-
-/// Port for delivering `aws:s3` `Records[]` JSON payloads directly into `gamja-sqs`.
-pub trait SqsEventDispatcher: Send + Sync {
-    fn dispatch_event(
-        &self,
-        queue_arn: String,
-        bucket: String,
-        body_json: String,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-}
-
-/// Hexagonal port for asynchronously invoking a Gamja V8 Function on S3 bucket events
-/// and validating destination permissions on `PutBucketNotificationConfiguration`.
-#[async_trait]
-pub trait FunctionEventDispatcher: Send + Sync {
-    async fn dispatch_s3_event(
-        &self,
-        function_arn: &str,
-        source_bucket_arn: &str,
-        source_namespace: &str,
-        payload_json: String,
-    ) -> std::result::Result<(), String>;
-
-    async fn validate_s3_trigger(
-        &self,
-        function_arn: &str,
-        source_bucket_arn: &str,
-        source_namespace: &str,
-    ) -> std::result::Result<(), String>;
-}
-
-pub(crate) async fn get_bucket_notification_configuration(
-    gateway: &Gateway,
-    req: S3Request<GetBucketNotificationConfigurationInput>,
-) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
-    authorize(&gateway.state, &req, &req.input.bucket, false)?;
-    let cfg = match &gateway.state.config.security.notification_store {
-        Some(store) => store
-            .get_bucket_notification(&req.input.bucket)
-            .await
-            .map_err(crate::object::storage_error)?
-            .unwrap_or_default(),
-        None => BucketNotificationConfig::default(),
-    };
-    Ok(S3Response::new(to_s3s_output(&cfg)))
-}
-
-pub(crate) async fn put_bucket_notification_configuration(
-    gateway: &Gateway,
-    req: S3Request<PutBucketNotificationConfigurationInput>,
-) -> S3Result<S3Response<PutBucketNotificationConfigurationOutput>> {
-    authorize(&gateway.state, &req, &req.input.bucket, true)?;
-    let Some(store) = &gateway.state.config.security.notification_store else {
-        return Err(s3s::s3_error!(
-            NotImplemented,
-            "Bucket notification configuration store is not configured"
-        ));
-    };
-    let cfg = from_s3s_input(&req.input.notification_configuration)?;
-    for rule in &cfg.queue_configurations {
-        contracts::sqs::parse_queue_arn(&rule.queue_arn).map_err(|e| {
-            s3s::S3Error::with_message(s3s::S3ErrorCode::InvalidArgument, e.message)
-        })?;
-    }
-    if !cfg.function_configurations.is_empty() {
-        let Some(dispatcher) = &gateway.state.config.security.function_dispatcher else {
-            return Err(s3s::S3Error::with_message(
-                s3s::S3ErrorCode::InvalidArgument,
-                "Unable to validate the following destination configurations",
-            ));
-        };
-        let bucket_arn = format!("arn:aws:s3:::{}", req.input.bucket);
-        let source_namespace = resolve_bucket_namespace(gateway, &req.input.bucket).await;
-        for rule in &cfg.function_configurations {
-            if !rule.function_arn.starts_with("arn:")
-                || dispatcher
-                    .validate_s3_trigger(&rule.function_arn, &bucket_arn, &source_namespace)
-                    .await
-                    .is_err()
-            {
-                return Err(s3s::S3Error::with_message(
-                    s3s::S3ErrorCode::InvalidArgument,
-                    "Unable to validate the following destination configurations",
-                ));
-            }
-        }
-    }
-    store
-        .put_bucket_notification(&req.input.bucket, &cfg)
-        .await
-        .map_err(crate::object::storage_error)?;
-    Ok(S3Response::new(
-        PutBucketNotificationConfigurationOutput::default(),
-    ))
-}
-
-async fn resolve_bucket_namespace(gateway: &Gateway, bucket: &str) -> String {
-    let Some(authz) = &gateway.state.config.security.authorizer else {
-        return "root".to_owned();
-    };
-    let store = std::sync::Arc::clone(authz.store());
-    let bucket_owned = bucket.to_owned();
-    tokio::task::spawn_blocking(move || store.get_bucket_owner(&bucket_owned))
-        .await
-        .ok()
-        .and_then(|res| res.ok())
-        .flatten()
-        .map_or_else(|| "root".to_owned(), |rec| rec.owner_namespace)
-}
-
-pub(crate) async fn emit_object_event(
-    gateway: &Gateway,
-    bucket: &str,
-    key: &str,
-    event_name: &str,
-    size: Option<i64>,
-    e_tag: Option<String>,
-) {
-    let Some(store) = &gateway.state.config.security.notification_store else {
-        return;
-    };
-    let sink = &gateway.state.config.security.notification_sink;
-    let fn_disp = &gateway.state.config.security.function_dispatcher;
-    if sink.is_none() && fn_disp.is_none() {
-        return;
-    }
-    let Ok(Some(cfg)) = store.get_bucket_notification(bucket).await else {
-        return;
-    };
-    if let Some(sink) = sink {
-        for rule in cfg.queue_configurations {
-            if !rule_matches(&rule, event_name, key) {
-                continue;
-            }
-            let body = build_s3_event_record_json(
-                "us-east-1",
-                bucket,
-                key,
-                event_name,
-                rule.id.as_deref().unwrap_or(""),
-                size,
-                e_tag.as_deref(),
-            );
-            let _ = sink
-                .dispatch_event(rule.queue_arn, bucket.to_owned(), body)
-                .await;
-        }
-    }
-    if let Some(fn_disp) = fn_disp
-        && !cfg.function_configurations.is_empty()
-    {
-        let bucket_arn = format!("arn:aws:s3:::{bucket}");
-        let source_namespace = resolve_bucket_namespace(gateway, bucket).await;
-        for rule in cfg.function_configurations {
-            if !function_rule_matches(&rule, event_name, key) {
-                continue;
-            }
-            let body = build_s3_event_record_json(
-                "us-east-1",
-                bucket,
-                key,
-                event_name,
-                rule.id.as_deref().unwrap_or(""),
-                size,
-                e_tag.as_deref(),
-            );
-            let _ = fn_disp
-                .dispatch_s3_event(&rule.function_arn, &bucket_arn, &source_namespace, body)
-                .await;
-        }
-    }
-}
+use std::sync::atomic::Ordering;
 
 pub(crate) fn extract_etag(etag: Option<&ETag>) -> Option<String> {
     etag.map(|e| match e {
@@ -301,7 +68,9 @@ fn build_key_filter(
     }
 }
 
-fn from_s3s_input(cfg: &NotificationConfiguration) -> S3Result<BucketNotificationConfig> {
+pub(super) fn from_s3s_input(
+    cfg: &NotificationConfiguration,
+) -> S3Result<BucketNotificationConfig> {
     let mut rules = Vec::new();
     if let Some(ref list) = cfg.queue_configurations {
         for q in list {
@@ -347,6 +116,7 @@ fn from_s3s_input(cfg: &NotificationConfiguration) -> S3Result<BucketNotificatio
                 events,
                 prefix,
                 suffix,
+                bucket_generation: None,
             });
         }
     }
@@ -356,7 +126,9 @@ fn from_s3s_input(cfg: &NotificationConfiguration) -> S3Result<BucketNotificatio
     })
 }
 
-fn to_s3s_output(cfg: &BucketNotificationConfig) -> GetBucketNotificationConfigurationOutput {
+pub(super) fn to_s3s_output(
+    cfg: &BucketNotificationConfig,
+) -> GetBucketNotificationConfigurationOutput {
     let queue_configurations = if cfg.queue_configurations.is_empty() {
         None
     } else {
@@ -450,18 +222,7 @@ fn matches_event_and_key(
     })
 }
 
-/// Build the official AWS S3 Event Notification v2.1 `Records[]` JSON payload.
-pub fn build_s3_event_record_json(
-    region: &str,
-    bucket: &str,
-    key: &str,
-    event_name: &str,
-    config_id: &str,
-    size: Option<i64>,
-    e_tag: Option<&str>,
-) -> String {
-    let event_short = event_name.strip_prefix("s3:").unwrap_or(event_name);
-    let ts = format_rfc3339_utc(now_secs());
+fn build_object_json(key: &str, size: Option<i64>, e_tag: Option<&str>) -> serde_json::Value {
     let seq = format!(
         "{:016x}{:08x}",
         now_ms(),
@@ -479,6 +240,22 @@ pub fn build_s3_event_record_json(
             obj_map.insert("eTag".into(), json!(tag));
         }
     }
+    obj
+}
+
+/// Build the official AWS S3 Event Notification v2.1 `Records[]` JSON payload (SQS path).
+pub fn build_s3_event_record_json(
+    region: &str,
+    bucket: &str,
+    key: &str,
+    event_name: &str,
+    config_id: &str,
+    size: Option<i64>,
+    e_tag: Option<&str>,
+) -> String {
+    let event_short = event_name.strip_prefix("s3:").unwrap_or(event_name);
+    let ts = format_rfc3339_utc(now_secs());
+    let obj = build_object_json(key, size, e_tag);
     json!({
         "Records": [{
             "eventVersion": "2.1",
@@ -492,6 +269,57 @@ pub fn build_s3_event_record_json(
                 "configurationId": config_id,
                 "bucket": {
                     "name": bucket,
+                    "arn": format!("arn:aws:s3:::{bucket}")
+                },
+                "object": obj
+            }
+        }]
+    })
+    .to_string()
+}
+
+/// Build the documented AWS S3 Event Notification v2.1 `Records[]` JSON payload for Function
+/// triggers, including `requestParameters`, `responseElements`, and `s3.bucket.ownerIdentity`.
+pub fn build_function_s3_event_record_json(
+    region: &str,
+    bucket: &str,
+    key: &str,
+    event_name: &str,
+    config_id: &str,
+    object_meta: (Option<i64>, Option<&str>),
+    owner_and_ctx: (&str, &EventRequestContext),
+) -> String {
+    let (size, e_tag) = object_meta;
+    let (owner_principal_id, ctx) = owner_and_ctx;
+    let event_short = event_name.strip_prefix("s3:").unwrap_or(event_name);
+    let ts = format_rfc3339_utc(now_secs());
+    let obj = build_object_json(key, size, e_tag);
+    let principal_id = if ctx.principal_id.is_empty() {
+        "gamja:s3"
+    } else {
+        ctx.principal_id.as_str()
+    };
+    json!({
+        "Records": [{
+            "eventVersion": "2.1",
+            "eventSource": "aws:s3",
+            "awsRegion": region,
+            "eventTime": ts,
+            "eventName": event_short,
+            "userIdentity": { "principalId": principal_id },
+            "requestParameters": {
+                "sourceIPAddress": ctx.source_ip
+            },
+            "responseElements": {
+                "x-amz-request-id": ctx.request_id,
+                "x-amz-id-2": ctx.host_id
+            },
+            "s3": {
+                "s3SchemaVersion": "1.0",
+                "configurationId": config_id,
+                "bucket": {
+                    "name": bucket,
+                    "ownerIdentity": { "principalId": owner_principal_id },
                     "arn": format!("arn:aws:s3:::{bucket}")
                 },
                 "object": obj
@@ -557,6 +385,7 @@ mod tests {
                 events: vec!["s3:ObjectCreated:Put".into(), "s3:ObjectRemoved:*".into()],
                 prefix: Some("uploads/".into()),
                 suffix: Some(".jpg".into()),
+                bucket_generation: None,
             }],
         };
         let out = to_s3s_output(&cfg);

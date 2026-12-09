@@ -338,7 +338,13 @@ impl FunctionPolicyStore for MemMetadata {
                     "The RevisionId provided ({expected}) does not match the latest RevisionId."
                 )));
             }
-            (None, _) => {}
+            (None, Some(existing)) => {
+                return Err(FunctionError::PreconditionFailed(format!(
+                    "A policy already exists with RevisionId ({}); expected no existing policy.",
+                    existing.revision_id
+                )));
+            }
+            (None, None) => {}
         }
         tables.policies.insert(pk, record.clone());
         Ok(record)

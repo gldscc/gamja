@@ -753,3 +753,118 @@ async fn event_invoke_config_cas_and_zero_residual_on_delete() {
     }
     assert_eq!(objects.len(), 0);
 }
+
+#[tokio::test]
+async fn concurrent_first_add_permission_preserves_all_statements_in_metadata_store() {
+    use function::ports::FunctionPolicyStore;
+    use function::record::FunctionPolicyRecord;
+
+    let (_table, store) = metadata();
+    let objects = Arc::new(MemObjects::new());
+    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
+    let service = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            bundles,
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+
+    // Create the target function.
+    request(
+        &service,
+        Method::POST,
+        FUNCTIONS,
+        json!({
+            "FunctionName": "race-fn",
+            "Runtime": "nodejs22.x",
+            "Role": ROLE,
+            "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") }
+        }),
+        201,
+    )
+    .await;
+
+    // 1. Store-level insert-only expectation: putting with expected_revision_id=None fails with
+    //    PreconditionFailed once a policy row exists.
+    let first = FunctionPolicyRecord {
+        namespace: NS.into(),
+        function_name: "race-fn".into(),
+        qualifier: String::new(),
+        policy_json: r#"{"Version":"2012-10-17","Id":"default","Statement":[{"Sid":"seed","Effect":"Allow","Principal":{"Service":"s3.amazonaws.com"},"Action":"lambda:InvokeFunction","Resource":"arn:aws:lambda:us-east-1:acme:function:race-fn"}]}"#.into(),
+        revision_id: "rev-1".into(),
+        last_modified_ms: 1,
+    };
+    store
+        .put_function_policy(first.clone(), None)
+        .await
+        .unwrap();
+    let duplicate = FunctionPolicyRecord {
+        revision_id: "rev-2".into(),
+        ..first
+    };
+    let conflict = store.put_function_policy(duplicate, None).await;
+    assert!(
+        matches!(conflict, Err(FunctionError::PreconditionFailed(_))),
+        "expected PreconditionFailed on insert-only put over existing policy, got {conflict:?}"
+    );
+    store
+        .delete_function_policy(NS, "race-fn", "", "rev-1")
+        .await
+        .unwrap();
+
+    // 2. Service-level concurrent first AddPermission race: 4 concurrent callers with no prior
+    //    policy and no RevisionId must all succeed and all 4 statements must be preserved.
+    let add = |sid: &'static str, bucket: &'static str| {
+        let svc = Arc::clone(&service);
+        async move {
+            request(
+                &svc,
+                Method::POST,
+                &format!("{FUNCTIONS}/race-fn/policy"),
+                json!({
+                    "StatementId": sid,
+                    "Action": "lambda:InvokeFunction",
+                    "Principal": "s3.amazonaws.com",
+                    "SourceArn": format!("arn:aws:s3:::{bucket}"),
+                    "SourceAccount": NS
+                }),
+                201,
+            )
+            .await
+        }
+    };
+    let (_r1, _r2, _r3, _r4) = tokio::join!(
+        add("stmt-1", "bucket-1"),
+        add("stmt-2", "bucket-2"),
+        add("stmt-3", "bucket-3"),
+        add("stmt-4", "bucket-4"),
+    );
+
+    let got = request(
+        &service,
+        Method::GET,
+        &format!("{FUNCTIONS}/race-fn/policy"),
+        Value::Null,
+        200,
+    )
+    .await;
+    let doc: Value = serde_json::from_str(got["Policy"].as_str().unwrap()).unwrap();
+    let sids: std::collections::BTreeSet<&str> = doc["Statement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["Sid"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sids,
+        ["stmt-1", "stmt-2", "stmt-3", "stmt-4"]
+            .into_iter()
+            .collect()
+    );
+}

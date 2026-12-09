@@ -256,6 +256,14 @@ impl FunctionGatewayApp {
         req: LambdaHttpRequest,
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> LambdaHttpResponse {
+        if !req.query.is_empty() {
+            return LambdaHttpResponse::error(
+                &FunctionError::AccessDenied(
+                    "service invocations do not permit query parameters".into(),
+                ),
+                &req.request_id,
+            );
+        }
         let invocation_type = req
             .headers
             .get(X_AMZ_INVOCATION_TYPE)

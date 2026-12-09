@@ -66,7 +66,12 @@ impl PlatformFunctionMetadataStore {
                         "The RevisionId provided ({expected}) does not match the latest RevisionId."
                     )));
                 }
-                (None, Some(old)) => old.cas(&old.record.revision_id),
+                (None, Some(old)) => {
+                    return Err(FunctionError::PreconditionFailed(format!(
+                        "A policy already exists with RevisionId ({}); expected no existing policy.",
+                        old.record.revision_id
+                    )));
+                }
                 (None, None) => self.policies.existence(false),
             };
             let mut actions = Vec::with_capacity(2);

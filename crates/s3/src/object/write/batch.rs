@@ -41,10 +41,10 @@ enum EntryOutcome {
     Error(BatchError),
 }
 
-pub(crate) async fn delete_objects(
+pub(crate) async fn delete_objects_with_outcomes(
     gateway: &Gateway,
     req: S3Request<DeleteObjectsInput>,
-) -> S3Result<S3Response<DeleteObjectsOutput>> {
+) -> S3Result<(S3Response<DeleteObjectsOutput>, Vec<String>)> {
     let dataset = authorize(&gateway.state, &req, &req.input.bucket, true)?;
     let objects = &req.input.delete.objects;
     if objects.is_empty() || objects.len() > MAX_DELETE_OBJECTS {
@@ -108,7 +108,8 @@ pub(crate) async fn delete_objects(
         }
     }
 
-    Ok(S3Response::new(partition_outcomes(outcomes, quiet)))
+    let (output, deleted_keys) = partition_outcomes(outcomes, quiet);
+    Ok((S3Response::new(output), deleted_keys))
 }
 
 fn validate_entry(obj: &ObjectIdentifier) -> Result<(), BatchError> {
@@ -219,12 +220,19 @@ fn execute_targets(
         .map_err(storage_error)
 }
 
-fn partition_outcomes(outcomes: Vec<Option<EntryOutcome>>, quiet: bool) -> DeleteObjectsOutput {
+fn partition_outcomes(
+    outcomes: Vec<Option<EntryOutcome>>,
+    quiet: bool,
+) -> (DeleteObjectsOutput, Vec<String>) {
     let mut deleted = Vec::new();
+    let mut deleted_keys = Vec::new();
     let mut errors = Vec::new();
     for outcome in outcomes.into_iter().flatten() {
         match outcome {
             EntryOutcome::Deleted(entry) => {
+                if let Some(ref key) = entry.key {
+                    deleted_keys.push(key.clone());
+                }
                 if !quiet {
                     deleted.push(entry);
                 }
@@ -232,11 +240,14 @@ fn partition_outcomes(outcomes: Vec<Option<EntryOutcome>>, quiet: bool) -> Delet
             EntryOutcome::Error(err) => errors.push(err),
         }
     }
-    DeleteObjectsOutput {
-        deleted: (!quiet && !deleted.is_empty()).then_some(deleted),
-        errors: (!errors.is_empty()).then_some(errors),
-        request_charged: None,
-    }
+    (
+        DeleteObjectsOutput {
+            deleted: (!quiet && !deleted.is_empty()).then_some(deleted),
+            errors: (!errors.is_empty()).then_some(errors),
+            request_charged: None,
+        },
+        deleted_keys,
+    )
 }
 
 #[cfg(test)]
