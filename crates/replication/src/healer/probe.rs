@@ -5,7 +5,7 @@ use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{ChunkId, Error, crypto::ct_eq, exec::global_fanout_pool};
 use placement::replication::ReplicaTarget;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -71,12 +71,15 @@ pub(super) fn probe_slab(
             if !verify_checksums {
                 return match transport.describe_slab(rep, slab_id) {
                     Ok(Some(payload)) => {
+                        let stripe_offsets: HashSet<_> = payload
+                            .stripes
+                            .iter()
+                            .filter(|s| usize::from(s.shard_index) == idx)
+                            .map(|s| (s.frame.header.logical_offset, s.disk_offset))
+                            .collect();
                         let ok = stripes.iter().all(|s| {
-                            let expected_off = s.shard_disk_offsets[idx];
-                            payload.stripes.iter().any(|ps| {
-                                usize::from(ps.shard_index) == idx
-                                    && ps.frame.header.logical_offset == s.header.logical_offset
-                                    && Some(ps.disk_offset) == expected_off
+                            s.shard_disk_offsets[idx].is_some_and(|disk_offset| {
+                                stripe_offsets.contains(&(s.header.logical_offset, disk_offset))
                             })
                         });
                         if ok {
