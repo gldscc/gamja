@@ -11,7 +11,7 @@ use model::time::Clock;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Barrier,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -455,6 +455,116 @@ async fn drain_waits_for_active_permits_and_blocks_new_admissions() {
     tokio::time::timeout(Duration::from_secs(1), iso.drain())
         .await
         .expect("idempotent drain");
+}
+
+#[test]
+fn drain_keeps_semaphore_sealed_against_delayed_acquire_after_guard() {
+    let iso = PlaneIsolation::new(test_limits(
+        PlaneBudgetLimits {
+            max_concurrent: 2,
+            rate_limit_rps: 0,
+            burst: 0,
+        },
+        PlaneBudgetLimits {
+            max_concurrent: 2,
+            rate_limit_rps: 0,
+            burst: 0,
+        },
+        PlaneBudgetLimits {
+            max_concurrent: 2,
+            rate_limit_rps: 0,
+            burst: 0,
+        },
+        5,
+    ))
+    .expect("valid");
+
+    // Hold one active in-flight permit so drain must wait for it before sealing.
+    let in_flight = iso
+        .try_acquire_post_auth(PlaneClass::Data)
+        .expect("in-flight data permit");
+
+    let passed_guard = Arc::new(Barrier::new(2));
+    let before_close = Arc::new(Barrier::new(2));
+    let attempt_done = Arc::new(Barrier::new(2));
+    let after_drain = Arc::new(Barrier::new(2));
+
+    // Thread simulating a request that passed `is_draining()` before drain
+    // started, then paused right before calling `PlaneSlot::try_acquire`.
+    let iso_req = Arc::clone(&iso);
+    let passed_guard_req = Arc::clone(&passed_guard);
+    let before_close_req = Arc::clone(&before_close);
+    let attempt_done_req = Arc::clone(&attempt_done);
+    let after_drain_req = Arc::clone(&after_drain);
+    let delayed_request = std::thread::spawn(move || {
+        assert!(
+            !iso_req.is_draining(),
+            "request must observe draining == false before pausing"
+        );
+        passed_guard_req.wait();
+
+        // Unblocked after `drain` acquires full capacity and right before `close()`.
+        before_close_req.wait();
+        let err_before_close = iso_req
+            .data
+            .try_acquire(iso_req.limits.concurrency_retry_after_secs)
+            .expect_err("delayed request must be rejected while drain holds full capacity");
+        assert_eq!(err_before_close.plane, AdmissionPlane::Data);
+        assert_eq!(err_before_close.reason, RejectionReason::ConcurrencyLimit);
+        assert_eq!(err_before_close.retry_after_secs, 5);
+        attempt_done_req.wait();
+
+        // After `drain` closes the semaphore and drops its full-capacity permit,
+        // the semaphore must remain permanently sealed.
+        after_drain_req.wait();
+        let err_after_drain = iso_req
+            .data
+            .try_acquire(iso_req.limits.concurrency_retry_after_secs)
+            .expect_err("delayed request must stay rejected after drain completes");
+        assert_eq!(err_after_drain.plane, AdmissionPlane::Data);
+        assert_eq!(err_after_drain.reason, RejectionReason::ConcurrencyLimit);
+        assert_eq!(err_after_drain.retry_after_secs, 5);
+    });
+
+    // Wait until the delayed request has passed `is_draining()`.
+    passed_guard.wait();
+
+    let iso_drain = Arc::clone(&iso);
+    let drain_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
+        rt.block_on(async move {
+            iso_drain.draining.store(true, Ordering::Release);
+            iso_drain
+                .data
+                .drain_with_after_acquire_hook(|| {
+                    before_close.wait();
+                    attempt_done.wait();
+                })
+                .await;
+        });
+    });
+
+    // Release the active permit so `drain` can acquire full capacity and seal.
+    drop(in_flight);
+    drain_thread.join().expect("drain thread finished cleanly");
+
+    // Upon drain return, the semaphore is closed and no permit remains active.
+    assert!(iso.data.semaphore.is_closed());
+    let snap = iso.snapshot();
+    assert_eq!(snap.data.inflight, 0);
+
+    // Let the delayed request verify the semaphore stays sealed after drain returns.
+    after_drain.wait();
+    delayed_request
+        .join()
+        .expect("delayed request thread finished cleanly");
+
+    let final_snap = iso.snapshot();
+    assert_eq!(final_snap.data.inflight, 0);
+    assert_eq!(final_snap.data.admitted_total, 1);
+    assert_eq!(final_snap.data.rejected_concurrency_total, 2);
 }
 
 #[tokio::test]

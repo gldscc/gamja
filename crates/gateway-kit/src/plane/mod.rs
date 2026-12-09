@@ -196,10 +196,21 @@ impl PlaneSlot {
     }
 
     async fn drain(&self) {
-        if let Ok(max_permits) = u32::try_from(self.max_concurrent) {
-            let _held = self.semaphore.acquire_many(max_permits).await;
-        }
+        self.drain_with_after_acquire_hook(|| {}).await;
+    }
+
+    async fn drain_with_after_acquire_hook(&self, after_acquire: impl FnOnce()) {
+        let held = if let Ok(max_permits) = u32::try_from(self.max_concurrent) {
+            self.semaphore.acquire_many(max_permits).await.ok()
+        } else {
+            None
+        };
+        after_acquire();
+        // Seal the semaphore while still holding all capacity permits so a
+        // request that passed `is_draining()` before drain started cannot
+        // acquire a slot between permit release and `close()`.
         self.semaphore.close();
+        drop(held);
     }
 }
 
