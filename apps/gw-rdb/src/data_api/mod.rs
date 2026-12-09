@@ -206,15 +206,6 @@ impl RdsDataApiApp {
                 peer_ip,
             )
             .await?;
-        let db_user = resolve_and_verify_db_user(
-            self.secret_resolver.as_deref(),
-            self.backend.as_ref(),
-            &cluster,
-            secret_arn,
-            &id.secret_creds,
-        )
-        .await?;
-
         let caller = TxCallerIdentity {
             principal: &id.principal,
             namespace: &id.namespace,
@@ -224,6 +215,14 @@ impl RdsDataApiApp {
             .as_deref()
             .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster, caller))
             .transpose()?;
+        let db_user = resolve_and_verify_db_user(
+            self.secret_resolver.as_deref(),
+            self.backend.as_ref(),
+            &cluster,
+            secret_arn,
+            &id.secret_creds,
+        )
+        .await?;
         let session = build_session(
             cluster,
             req.database,
@@ -324,15 +323,6 @@ impl RdsDataApiApp {
                 peer_ip,
             )
             .await?;
-        let db_user = resolve_and_verify_db_user(
-            self.secret_resolver.as_deref(),
-            self.backend.as_ref(),
-            &cluster,
-            secret_arn,
-            &id.secret_creds,
-        )
-        .await?;
-
         let caller = TxCallerIdentity {
             principal: &id.principal,
             namespace: &id.namespace,
@@ -342,6 +332,14 @@ impl RdsDataApiApp {
             .as_deref()
             .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster, caller))
             .transpose()?;
+        let db_user = resolve_and_verify_db_user(
+            self.secret_resolver.as_deref(),
+            self.backend.as_ref(),
+            &cluster,
+            secret_arn,
+            &id.secret_creds,
+        )
+        .await?;
         let session = build_session(
             cluster,
             req.database,

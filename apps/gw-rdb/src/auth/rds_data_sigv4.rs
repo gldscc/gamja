@@ -17,6 +17,8 @@ const ALLOWED_SERVICES: &[&str] = &["rds-data"];
 #[derive(Clone)]
 pub struct RdsDataIdentity {
     pub access_key: String,
+    /// Distinct verified IAM principal identifier (`Principal::userid`, unique per static key
+    /// or STS session issuance).
     pub principal: String,
     pub namespace: String,
     pub secret_creds: SecretLookupCreds,
@@ -105,6 +107,17 @@ impl RdsDataVerifier {
         }
 
         let namespace = verified.namespace().to_owned();
+        let principal = verified
+            .session
+            .authz_principal()
+            .map(contracts::authz::Principal::userid)
+            .filter(|uid| !uid.is_empty())
+            .or_else(|| {
+                let uid = verified.session.user_id();
+                (!uid.is_empty()).then_some(uid)
+            })
+            .unwrap_or(verified.access_key.as_str())
+            .to_owned();
         let secret_creds = SecretLookupCreds {
             access_key: verified.access_key.clone(),
             secret_key: Zeroizing::new(
@@ -123,7 +136,7 @@ impl RdsDataVerifier {
         };
         Ok(RdsDataIdentity {
             access_key: verified.access_key,
-            principal: verified.session.credential.principal,
+            principal,
             namespace,
             secret_creds,
         })
