@@ -20,11 +20,19 @@ pub const STRICT_MASK: u64 = 0x0000_0000_5935_b353;
 pub const RELAXED_MASK: u64 = 0x0000_0000_5935_3351;
 
 /// Variable-length FastCDC chunking boundaries (`64 <= min_bytes <= target_bytes <= max_bytes`).
+///
+/// Use [`Self::new`] to normalize raw bounds before passing them to a chunker.
+///
+/// ```compile_fail,E0451
+/// use model::cdc::FastCdcParams;
+///
+/// let params = FastCdcParams { min_bytes: 65, target_bytes: 64, max_bytes: 128 };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastCdcParams {
-    pub min_bytes: usize,
-    pub target_bytes: usize,
-    pub max_bytes: usize,
+    min_bytes: usize,
+    target_bytes: usize,
+    max_bytes: usize,
 }
 
 impl FastCdcParams {
@@ -35,7 +43,8 @@ impl FastCdcParams {
         max_bytes: MAX_BYTES,
     };
 
-    /// Construct bounded FastCDC parameters (`64 <= min_bytes <= target_bytes <= max_bytes`).
+    /// Raise the minimum to at least 64, the target to at least that minimum, and
+    /// the maximum to at least that target.
     pub fn new(min_bytes: usize, target_bytes: usize, max_bytes: usize) -> Self {
         let min_b = min_bytes.max(64);
         let target_b = target_bytes.max(min_b);
@@ -45,6 +54,21 @@ impl FastCdcParams {
             target_bytes: target_b,
             max_bytes: max_b,
         }
+    }
+
+    /// Return the minimum length at which boundary scanning starts.
+    pub const fn min_bytes(self) -> usize {
+        self.min_bytes
+    }
+
+    /// Return the target length at which the relaxed mask applies.
+    pub const fn target_bytes(self) -> usize {
+        self.target_bytes
+    }
+
+    /// Return the maximum chunk length in bytes.
+    pub const fn max_bytes(self) -> usize {
+        self.max_bytes
     }
 }
 
@@ -382,12 +406,19 @@ fn mix_group(group: &[u64]) -> u64 {
 }
 
 /// Stream `input` through one reusable `max_bytes` buffer with zero per-chunk allocation.
+///
+/// A zero `max_bytes` returns [`Error::InvalidArgument`] before reading input or calling callbacks.
 pub fn stream_chunks_with(
     input: &mut dyn Read,
     max_bytes: usize,
     mut next_cut: impl FnMut(&[u8]) -> Result<usize>,
     mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    if max_bytes == 0 {
+        return Err(Error::InvalidArgument(
+            "FastCDC buffer capacity must be positive".into(),
+        ));
+    }
     let mut buffer = vec![0u8; max_bytes];
     let mut length = 0usize;
     let mut eof = false;
@@ -579,6 +610,10 @@ mod tests {
             slice_cuts.push((cut, ChunkId::from_bytes(&base[offset..offset + cut])));
             offset += cut;
         }
+        assert_eq!(
+            slice_cuts.iter().map(|&(cut, _)| cut).collect::<Vec<_>>(),
+            [31_166, 49_439, 118_400, 114_166, 89_482, 78_899, 42_736]
+        );
 
         let mut streamed = Vec::new();
         table
@@ -665,5 +700,53 @@ mod tests {
                 max_bytes: 1024,
             }
         );
+    }
+
+    #[test]
+    fn normalized_params_work_across_cutters() {
+        let params = FastCdcParams::new(65, 64, 0);
+        assert_eq!(params.min_bytes(), 65);
+        assert_eq!(params.target_bytes(), 65);
+        assert_eq!(params.max_bytes(), 65);
+
+        let input = [0; 128];
+        assert_eq!(GearTable::DEFAULT.cut_next(&input, params), 65);
+        assert_eq!(
+            GearTable::DEFAULT.cut_with_super_features(&input, params).0,
+            65
+        );
+
+        let mut cuts = Vec::new();
+        chunk_with_super_features(&mut io::Cursor::new(input), params, |chunk, _| {
+            cuts.push(chunk.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cuts, [65, 63]);
+
+        static TABLE: PairGearTable =
+            PairGearTable::new(STRICT_MASK, RELAXED_MASK, [0; 256], [0; 256]);
+        let mut scanner = PairScanner::new(&TABLE, params);
+        assert_eq!(scanner.cut(&input[..64], false), None);
+        assert_eq!(scanner.cut(&input, false), Some(65));
+        assert_eq!(scanner.cut(&input[65..], true), Some(63));
+    }
+
+    #[test]
+    fn zero_stream_capacity_fails_before_reading_or_calling_callbacks() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("zero capacity must not read input");
+            }
+        }
+
+        let result = stream_chunks_with(
+            &mut Unreadable,
+            0,
+            |_| panic!("zero capacity must not compute a cut"),
+            |_| panic!("zero capacity must not deliver a chunk"),
+        );
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
     }
 }
