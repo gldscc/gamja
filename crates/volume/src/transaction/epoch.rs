@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{Error, Result};
@@ -170,44 +170,13 @@ impl ReadViewRegistry {
         self.state.fetch_and(!COLLECTING_BIT, Ordering::SeqCst);
     }
 
-    fn encode_ms(&self, instant: Instant) -> u64 {
-        let signed: i64 = if instant >= self.epoch_origin {
-            instant
-                .saturating_duration_since(self.epoch_origin)
-                .as_millis()
-                .min(i64::MAX as u128) as i64
-        } else {
-            // Floor toward negative infinity so `encode_ms(now) - encode_ms(now - d) >= d`
-            // holds without off-by-1ms truncation across the epoch origin.
-            let micros = self
-                .epoch_origin
-                .saturating_duration_since(instant)
-                .as_micros();
-            -(micros.div_ceil(1000).min(i64::MAX as u128) as i64)
-        };
-        signed.cast_unsigned()
+    fn encode_created(&self, created: Instant) -> Option<u64> {
+        let offset = created.checked_duration_since(self.epoch_origin)?;
+        u64::try_from(offset.as_nanos()).ok()
     }
 
-    fn decode_instant(&self, encoded_ms: u64) -> Instant {
-        let signed = encoded_ms.cast_signed();
-        if signed >= 0 {
-            self.epoch_origin + std::time::Duration::from_millis(signed as u64)
-        } else {
-            self.epoch_origin
-                .checked_sub(std::time::Duration::from_millis(signed.unsigned_abs()))
-                .unwrap_or(self.epoch_origin)
-        }
-    }
-
-    fn age_from_encoded(&self, now: Instant, encoded_ms: u64) -> std::time::Duration {
-        let now_signed = self.encode_ms(now).cast_signed();
-        let created_signed = encoded_ms.cast_signed();
-        let diff_ms = now_signed.saturating_sub(created_signed);
-        if diff_ms <= 0 {
-            std::time::Duration::ZERO
-        } else {
-            std::time::Duration::from_millis(diff_ms as u64)
-        }
+    fn decode_created(&self, created_ns: u64) -> Instant {
+        self.epoch_origin + Duration::from_nanos(created_ns)
     }
 
     pub(crate) fn try_acquire_raw(&self, max_read_views: usize, allow_closed: bool) -> Result<()> {
@@ -245,10 +214,11 @@ impl ReadViewRegistry {
         allow_closed: bool,
     ) -> Result<ViewSlotGuard<'a>> {
         self.try_acquire_raw(max_read_views, allow_closed)?;
-        let created_ms = self.encode_ms(Instant::now());
+        let created_ns = self.encode_created(Instant::now());
         let idx = current_epoch_slot();
-        let epoch_slot = self.slots[idx]
-            .try_acquire(created_ms)
+        // Out-of-range creation timestamps use the existing overflow path.
+        let epoch_slot = created_ns
+            .and_then(|created_ns| self.slots[idx].try_acquire(created_ns))
             .map(|seq| (idx as u16, seq));
         Ok(ViewSlotGuard {
             registry: self,
@@ -305,8 +275,8 @@ impl ReadViewRegistry {
     pub(crate) fn pin_created(&self, pin: &PinHandle) -> Option<Instant> {
         match pin {
             PinHandle::EpochSlot { idx, seq } => self.slots[*idx as usize]
-                .snapshot_created_ms(*seq)
-                .map(|ms| self.decode_instant(ms)),
+                .snapshot_created_ns(*seq)
+                .map(|ns| self.decode_created(ns)),
             PinHandle::Overflow(pin) => (!pin.is_revoked()).then_some(pin.created),
         }
     }
@@ -369,8 +339,9 @@ impl ReadViewRegistry {
     pub(crate) fn oldest_pinned_age_secs(&self, now: Instant) -> u64 {
         let mut max_age = 0u64;
         for slot in &self.slots {
-            if let Some(created_ms) = slot.active_created_ms() {
-                max_age = max_age.max(self.age_from_encoded(now, created_ms).as_secs());
+            if let Some(created_ns) = slot.active_created_ns() {
+                let age = now.saturating_duration_since(self.decode_created(created_ns));
+                max_age = max_age.max(age.as_secs());
             }
         }
         for shard in &self.shards {
@@ -384,11 +355,12 @@ impl ReadViewRegistry {
         max_age
     }
 
-    pub(crate) fn count_expired_pins(&self, now: Instant, ttl: std::time::Duration) -> usize {
+    pub(crate) fn count_expired_pins(&self, now: Instant, ttl: Duration) -> usize {
+        let is_expired = |created| now.saturating_duration_since(created) >= ttl;
         let mut count = 0usize;
         for slot in &self.slots {
-            if let Some(created_ms) = slot.active_created_ms()
-                && self.age_from_encoded(now, created_ms) >= ttl
+            if let Some(created_ns) = slot.active_created_ns()
+                && is_expired(self.decode_created(created_ns))
             {
                 count += 1;
             }
@@ -398,19 +370,17 @@ impl ReadViewRegistry {
             count += guard
                 .views
                 .values()
-                .filter(|pin| {
-                    !pin.is_revoked() && now.saturating_duration_since(pin.created) >= ttl
-                })
+                .filter(|pin| !pin.is_revoked() && is_expired(pin.created))
                 .count();
         }
         count
     }
 
-    pub(crate) fn expire_stale_pins(&self, now: Instant, ttl: std::time::Duration) -> u64 {
+    pub(crate) fn expire_stale_pins(&self, now: Instant, ttl: Duration) -> u64 {
+        let is_expired = |created| now.saturating_duration_since(created) >= ttl;
         let mut expired = 0u64;
         for slot in &self.slots {
-            if slot.try_revoke_if_stale(|created_ms| self.age_from_encoded(now, created_ms) >= ttl)
-            {
+            if slot.try_revoke_if_stale(|created_ns| is_expired(self.decode_created(created_ns))) {
                 expired = expired.saturating_add(1);
             }
         }
@@ -418,7 +388,7 @@ impl ReadViewRegistry {
             let mut guard = shard.lock();
             let mut revoked_ids = Vec::new();
             for (&id, pin) in &guard.views {
-                if !pin.is_revoked() && now.saturating_duration_since(pin.created) >= ttl {
+                if !pin.is_revoked() && is_expired(pin.created) {
                     pin.revoked.store(true, Ordering::Release);
                     revoked_ids.push(id);
                     expired = expired.saturating_add(1);
@@ -442,5 +412,42 @@ impl ReadViewRegistry {
     #[cfg(test)]
     pub(crate) fn active_overflow_view_count(&self) -> usize {
         self.shards.iter().map(|s| s.lock().views.len()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, PinHandle, ReadViewRegistry};
+
+    #[test]
+    fn slot_and_overflow_pins_expire_at_the_same_ttl_boundary() {
+        for (offset, ttl) in [
+            (Duration::from_micros(900), Duration::from_micros(500)),
+            (Duration::from_nanos(999_999), Duration::from_nanos(1)),
+        ] {
+            let registry = ReadViewRegistry::default();
+            let created = registry.epoch_origin + offset;
+            let slot = registry.epoch_slot(0);
+            let seq = slot
+                .try_acquire(registry.encode_created(created).unwrap())
+                .unwrap();
+            slot.publish_generation(1);
+            let slot_pin = PinHandle::EpochSlot { idx: 0, seq };
+            let overflow_pin = PinHandle::Overflow(registry.lock_shard(0).insert(0, 1, created));
+
+            let deadline = created + ttl;
+            let before_deadline = deadline - Duration::from_nanos(1);
+            assert_eq!(registry.count_expired_pins(before_deadline, ttl), 0);
+            assert_eq!(registry.expire_stale_pins(before_deadline, ttl), 0);
+            assert_eq!(registry.pin_created(&slot_pin), Some(created));
+            assert_eq!(registry.pin_created(&overflow_pin), Some(created));
+
+            assert_eq!(registry.count_expired_pins(deadline, ttl), 2);
+            assert_eq!(registry.expire_stale_pins(deadline, ttl), 2);
+            assert!(registry.is_pin_revoked(&slot_pin));
+            assert!(registry.is_pin_revoked(&overflow_pin));
+            assert_eq!(registry.count_expired_pins(deadline, ttl), 0);
+            assert_eq!(registry.expire_stale_pins(deadline, ttl), 0);
+        }
     }
 }
