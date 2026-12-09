@@ -181,8 +181,8 @@ impl Writer<'_> {
             }
             TableRpcRequest::CreateTable(schema) => {
                 schema.validate()?;
-                self.u8(23);
-                self.write_schema(schema)
+                self.u8(28);
+                self.write_schema_v2(schema)
             }
             TableRpcRequest::ListTables => {
                 self.u8(24);

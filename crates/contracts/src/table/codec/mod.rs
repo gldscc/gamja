@@ -55,6 +55,7 @@ enum FrameKind {
     TransactAction = 7,
     EnsurePlatformReq = 8,
     EnsurePlatformReply = 9,
+    TableSchemaV2 = 10,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,15 +231,35 @@ pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     schema.validate()?;
-    encode_framed(FrameKind::TableSchema, |w| w.write_schema(schema))
+    encode_framed(FrameKind::TableSchemaV2, |w| w.write_schema_v2(schema))
 }
 
 pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
-    decode_framed(bytes, FrameKind::TableSchema, |r| {
-        let schema = r.read_schema()?;
-        schema.validate()?;
-        Ok(schema)
-    })
+    if bytes.len() > MAX_WIRE_FRAME_BYTES || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
+        return Err(Error::corruption("invalid table wire frame size"));
+    }
+    if &bytes[..6] != TABLE_WIRE_MAGIC {
+        return Err(Error::corruption("invalid table wire magic"));
+    }
+    let with_incarnation = match bytes[6] {
+        k if k == FrameKind::TableSchema as u8 => false,
+        k if k == FrameKind::TableSchemaV2 as u8 => true,
+        _ => return Err(Error::corruption("unexpected table wire frame kind")),
+    };
+    let mut r = Reader {
+        buf: &bytes[7..],
+        max_item_bytes: MAX_ITEM_BYTES,
+    };
+    let schema = if with_incarnation {
+        r.read_schema_v2()?
+    } else {
+        r.read_schema_v1()?
+    };
+    if !r.buf.is_empty() {
+        return Err(Error::corruption("trailing bytes in table wire frame"));
+    }
+    schema.validate()?;
+    Ok(schema)
 }
 
 pub fn encode_partition_range(range: &PartitionRange) -> Result<Vec<u8>> {

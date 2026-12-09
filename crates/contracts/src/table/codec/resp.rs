@@ -44,6 +44,8 @@ enum RespTag {
     HybridQuery = 18,
     MultiVectorQuery = 19,
     TableList = 20,
+    TableSchemaV2 = 21,
+    TableListV2 = 22,
 }
 
 impl RespTag {
@@ -62,14 +64,14 @@ impl RespTag {
             TableRpcResponse::Ack => Self::Ack,
             TableRpcResponse::VectorQuery(_) => Self::VectorQuery,
             TableRpcResponse::CompactVectors(_) => Self::CompactVectors,
-            TableRpcResponse::TableSchema(_) => Self::TableSchema,
+            TableRpcResponse::TableSchema(_) => Self::TableSchemaV2,
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
             TableRpcResponse::PollCdc(_) => Self::PollCdc,
             TableRpcResponse::Metrics(_) => Self::Metrics,
             TableRpcResponse::HybridQuery(_) => Self::HybridQuery,
             TableRpcResponse::MultiVectorQuery(_) => Self::MultiVectorQuery,
-            TableRpcResponse::TableList(_) => Self::TableList,
+            TableRpcResponse::TableList(_) => Self::TableListV2,
         }
     }
 
@@ -96,6 +98,8 @@ impl RespTag {
             18 => Ok(Self::HybridQuery),
             19 => Ok(Self::MultiVectorQuery),
             20 => Ok(Self::TableList),
+            21 => Ok(Self::TableSchemaV2),
+            22 => Ok(Self::TableListV2),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -171,7 +175,7 @@ impl Writer<'_> {
                 self.u8(tag as u8);
                 self.vec(tables, |w, s| {
                     s.validate()?;
-                    w.write_schema(s)
+                    w.write_schema_v2(s)
                 })
             }
         }
@@ -250,8 +254,8 @@ impl Writer<'_> {
 
     fn write_validated_schema_resp(&mut self, s: &TableSchema) -> Result<()> {
         s.validate()?;
-        self.u8(RespTag::TableSchema as u8);
-        self.write_schema(s)
+        self.u8(RespTag::TableSchemaV2 as u8);
+        self.write_schema_v2(s)
     }
 
     fn write_validated_directory_resp(&mut self, d: &PartitionDirectorySnapshot) -> Result<()> {
@@ -347,7 +351,10 @@ impl<'a> Reader<'a> {
                 self.read_compact_vectors_resp()?,
             )),
             RespTag::TableSchema => Ok(TableRpcResponse::TableSchema(Box::new(
-                self.read_validated_schema_resp()?,
+                self.read_validated_schema_resp(false)?,
+            ))),
+            RespTag::TableSchemaV2 => Ok(TableRpcResponse::TableSchema(Box::new(
+                self.read_validated_schema_resp(true)?,
             ))),
             RespTag::DirectorySnapshot => Ok(TableRpcResponse::DirectorySnapshot(
                 self.read_validated_directory_resp()?,
@@ -364,7 +371,12 @@ impl<'a> Reader<'a> {
                 self.read_multi_vector_query_resp()?,
             )),
             RespTag::TableList => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
-                let s = r.read_schema()?;
+                let s = r.read_schema_v1()?;
+                s.validate()?;
+                Ok(s)
+            })?)),
+            RespTag::TableListV2 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
+                let s = r.read_schema_v2()?;
                 s.validate()?;
                 Ok(s)
             })?)),
@@ -441,8 +453,12 @@ impl<'a> Reader<'a> {
 
     // -- Schema & Topology responses -----------------------------------------
 
-    fn read_validated_schema_resp(&mut self) -> Result<TableSchema> {
-        let s = self.read_schema()?;
+    fn read_validated_schema_resp(&mut self, with_incarnation: bool) -> Result<TableSchema> {
+        let s = if with_incarnation {
+            self.read_schema_v2()?
+        } else {
+            self.read_schema_v1()?
+        };
         s.validate()?;
         Ok(s)
     }
@@ -825,7 +841,7 @@ mod tests {
                     segment_bytes: 2048,
                 }),
             ),
-            (13, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
+            (21, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
@@ -880,7 +896,7 @@ mod tests {
                     }),
                 }),
             ),
-            (20, TableRpcResponse::TableList(vec![schema])),
+            (22, TableRpcResponse::TableList(vec![schema])),
         ];
 
         assert_eq!(cases.len(), 21);
@@ -898,7 +914,7 @@ mod tests {
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
-        assert!(decode_rpc_response(&frame(21, &[])).is_err());
+        assert!(decode_rpc_response(&frame(23, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());

@@ -168,7 +168,7 @@ impl Writer<'_> {
         });
     }
 
-    pub(crate) fn write_schema(&mut self, s: &TableSchema) -> Result<()> {
+    fn write_schema_body(&mut self, s: &TableSchema) -> Result<()> {
         self.u64(s.id.0);
         self.str(&s.name)?;
         match s.ownership {
@@ -245,6 +245,12 @@ impl Writer<'_> {
         self.u64(s.throughput.read_capacity_units);
         self.u64(s.throughput.write_capacity_units);
         self.u64(s.created_at_ms);
+        Ok(())
+    }
+
+    /// Encodes a version 2 `TableSchema` payload including the trailing `incarnation: u64`.
+    pub(crate) fn write_schema_v2(&mut self, s: &TableSchema) -> Result<()> {
+        self.write_schema_body(s)?;
         self.u64(s.incarnation);
         Ok(())
     }

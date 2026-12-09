@@ -295,3 +295,85 @@ fn query_and_batch_ops_refresh_on_mismatch_and_pin_against_concurrent_invalidati
         &v1
     ));
 }
+
+#[test]
+fn upgraded_gateway_fences_pre_upgrade_zero_incarnation_and_rejects_v2_recreation() {
+    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+
+    // Simulate a pre-upgrade table decoded from v1 bytes (`incarnation: 0`).
+    let mut legacy_v1 = schema_with_keys(42, "orders", "tenant_id", None, 1_700_000_000_000);
+    legacy_v1.incarnation = 0;
+    let legacy_v1 = Arc::new(legacy_v1);
+    let v1_fp = legacy_v1.incarnation_fingerprint();
+    assert_ne!(v1_fp, 0);
+
+    // Phase 1: Upgraded gateway dispatches a fenced PutItem against the existing pre-upgrade table.
+    let storage = Arc::new(FencedMemStorage::new());
+    storage.create_table(&legacy_v1);
+    let inner = Arc::new(FencedExecutor::new(
+        Arc::clone(&storage),
+        Arc::clone(&legacy_v1),
+    ));
+    let pinned_ok = Arc::new(PinnedSchemaExecutor::new(
+        Arc::clone(&inner) as Arc<dyn PartitionExecutor>,
+        8,
+    ));
+    let put_body = json!({
+        "TableName": "orders",
+        "Item": { "tenant_id": { "S": "alice" } }
+    });
+    assert_eq!(
+        extract_for_table(TargetOp::PutItem, "orders", &put_body, pinned_ok.as_ref()).unwrap(),
+        vec!["alice".to_owned()]
+    );
+    let coord_ok = TransactCoordinator::new(Arc::clone(&pinned_ok) as Arc<dyn PartitionExecutor>);
+    dispatch_target(
+        "DynamoDB_20120810.PutItem",
+        &put_body,
+        &UnusedBackend,
+        pinned_ok.as_ref(),
+        &UnusedBackend,
+        &coord_ok,
+        &admission,
+    )
+    .expect("upgraded gateway must interoperate with existing pre-upgrade v1 table");
+    assert_eq!(storage.rows.lock().len(), 1);
+
+    // Phase 2: Same table deleted and recreated on an upgraded node with identical TableId, name,
+    // key_schema, and created_at_ms, receiving a newly allocated non-zero v2 incarnation.
+    let mut recreated_v2 = (*legacy_v1).clone();
+    recreated_v2.incarnation = contracts::table::allocate_table_incarnation();
+    assert_ne!(recreated_v2.incarnation, 0);
+    let recreated_v2 = Arc::new(recreated_v2);
+    assert_ne!(v1_fp, recreated_v2.incarnation_fingerprint());
+
+    let pinned_stale = Arc::new(PinnedSchemaExecutor::new(
+        Arc::clone(&inner) as Arc<dyn PartitionExecutor>,
+        8,
+    ));
+    let put_bob = json!({
+        "TableName": "orders",
+        "Item": { "tenant_id": { "S": "bob" } }
+    });
+    // Authorize against the pre-upgrade v1 schema, then swap storage to the recreated v2 table
+    // before execution.
+    assert_eq!(
+        extract_for_table(TargetOp::PutItem, "orders", &put_bob, pinned_stale.as_ref()).unwrap(),
+        vec!["bob".to_owned()]
+    );
+    storage.create_table(&recreated_v2);
+    let coord_stale =
+        TransactCoordinator::new(Arc::clone(&pinned_stale) as Arc<dyn PartitionExecutor>);
+    let err = dispatch_target(
+        "DynamoDB_20120810.PutItem",
+        &put_bob,
+        &UnusedBackend,
+        pinned_stale.as_ref(),
+        &UnusedBackend,
+        &coord_stale,
+        &admission,
+    )
+    .expect_err("stale pre-upgrade v1 fence must fail closed against recreated v2 table");
+    assert_eq!(err.code, DynamoErrorCode::InternalServerError);
+    assert_eq!(storage.rows.lock().len(), 1);
+}
