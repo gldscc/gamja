@@ -12,6 +12,8 @@ mod wire_xml;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_cluster;
+#[cfg(test)]
 mod tests_receive_budget;
 
 pub use config::SqsGatewayConfig;

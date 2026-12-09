@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod cluster_tests;
 #[path = "../gateway_backend.rs"]
 pub(crate) mod gateway_backend;
 pub mod router;

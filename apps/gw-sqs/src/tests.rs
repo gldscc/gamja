@@ -53,7 +53,7 @@ struct QueueEntry {
 }
 
 #[derive(Default)]
-struct StubSqsBackend {
+pub(crate) struct StubSqsBackend {
     queues: Mutex<HashMap<String, QueueEntry>>,
     receive_pause: Mutex<Option<oneshot::Receiver<()>>>,
 }

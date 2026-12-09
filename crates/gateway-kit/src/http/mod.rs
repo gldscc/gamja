@@ -9,6 +9,8 @@ mod client;
 mod cluster_tls;
 mod h2;
 mod server;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub use budget::{
     BodyBudgetGuard, BodyByteBudget, BodyCollectError, BodyReadError, BudgetedBody,

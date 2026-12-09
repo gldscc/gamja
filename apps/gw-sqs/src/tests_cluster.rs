@@ -1,0 +1,88 @@
+//! gw-sqs over cluster HTTP/2 mTLS: the shared listener contract (SigV4 `:authority` without
+//! `Host`, `Host`/`:authority` mismatch `400`, unauthorized `PeerRole` `403`).
+
+use crate::{
+    auth_sigv4::SigV4Verifier,
+    config::default_max_inflight_response_bytes,
+    gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},
+    tests::StubSqsBackend,
+};
+use contracts::sqs::SqsPort;
+use gateway_kit::http::test_support::{
+    ClusterTestPki, SignedCall, assert_cluster_api_contract, signed_h2_request,
+    static_key_authority,
+};
+use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig};
+use http::{Method, StatusCode};
+use pki::PeerRole;
+use std::{sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::watch};
+
+#[tokio::test]
+async fn cluster_h2_listener_contract() {
+    let (authority, ak, sk) = static_key_authority(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}"#,
+    )
+    .await;
+    let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let app = SqsGatewayApp::new(
+        backend,
+        verifier,
+        SqsGatewayLimits {
+            max_active_requests: 8,
+            max_body_bytes: 64 * 1024,
+            max_inflight_body_bytes: 1024 * 1024,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+        },
+    );
+    let pki = ClusterTestPki::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server = tokio::spawn(serve_http(
+        listener,
+        Some(pki.slot(PeerRole::GatewaySqs, "gw-sqs-0")),
+        app,
+        8,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        stop_rx,
+    ));
+    let call = SignedCall {
+        method: Method::POST,
+        path: "/",
+        service: "sqs",
+        region: "us-east-1",
+        headers: &[
+            ("x-amz-target", "AmazonSQS.ListQueues"),
+            ("content-type", "application/x-amz-json-1.0"),
+        ],
+        body: b"{}",
+    };
+    assert_cluster_api_contract(
+        &pki,
+        addr,
+        PeerRole::GatewayFunction,
+        PeerRole::GatewayS3,
+        || signed_h2_request(addr.port(), &ak, &sk, &call),
+        |resp| resp.status() == StatusCode::OK,
+    )
+    .await;
+
+    // gw-function -> gw-sqs: the `ClusterHttpClient` gw-function dials with, as
+    // `PeerRole::GatewayFunction`, against the real gw-sqs listener and allowlist.
+    let function = ClusterHttpClient::new(
+        Some(pki.slot(PeerRole::GatewayFunction, "gw-function-0")),
+        ClusterHttpClientConfig::default(),
+    );
+    let mut req = signed_h2_request(addr.port(), &ak, &sk, &call);
+    *req.version_mut() = http::Version::HTTP_11;
+    let resp = function.send(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let _ = stop_tx.send(true);
+    let _ = server.await;
+}

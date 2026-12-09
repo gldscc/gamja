@@ -28,7 +28,9 @@ use gamja_gw_function::{
 };
 use gateway_kit::{
     http::{
-        BodyByteBudget, Http1ServerConfig, collect_budgeted_body, parse_content_length, serve_http1,
+        BodyByteBudget, ClusterHttpClient, ClusterHttpClientConfig, Http1ServerConfig,
+        HttpServerConfig, PeerRole, collect_budgeted_body, parse_content_length, serve_api_http,
+        serve_http1, test_support::ClusterTestPki, verified_peer,
     },
     sigv4::GatewaySigV4Authorizer,
 };
@@ -105,6 +107,12 @@ pub struct Fixture {
     pub s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
     pub sqs_deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
     pub sqs_denied: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// Verified mTLS `PeerRole` of every caller the clustered mock gw-sqs served.
+    pub sqs_peer_roles: Arc<parking_lot::Mutex<Vec<PeerRole>>>,
+    /// Cluster PKI of a [`Fixture::start_clustered`] fixture (gateway served over h2 mTLS).
+    pub cluster: Option<Arc<ClusterTestPki>>,
+    edge_client: Option<ClusterHttpClient>,
+    origin: String,
     pub async_queue: Arc<dyn AsyncInvocationQueue>,
     s3_state: Arc<MockS3State>,
     authority: Arc<Authority>,
@@ -128,14 +136,22 @@ impl Fixture {
     }
 
     pub async fn start_with_s3_access(pass_role: PassRole, s3_resources: &[&str]) -> Self {
-        Self::start_with_caller(pass_role, "root", None, s3_resources, Default::default()).await
+        Self::start_with_caller(
+            pass_role,
+            "root",
+            None,
+            s3_resources,
+            Default::default(),
+            None,
+        )
+        .await
     }
 
     pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
         let mut config = FunctionGatewayConfig::default();
         config.internal_gateways.s3_endpoint = Some(s3_endpoint);
         config.max_body_bytes = 128 * 1024 * 1024;
-        Self::start_with_caller(PassRole::Lambda, "root", None, s3_resources, config).await
+        Self::start_with_caller(PassRole::Lambda, "root", None, s3_resources, config, None).await
     }
 
     pub async fn start_in_namespace(
@@ -149,6 +165,22 @@ impl Fixture {
             boundary_policy,
             s3_resources,
             Default::default(),
+            None,
+        )
+        .await
+    }
+
+    /// Serve the gateway over cluster h2 mTLS (PeerRole::GatewayFunction leaf) and dial gw-sqs
+    /// (a mock enforcing the real `Edge`/`GatewayFunction` allowlist) through `ClusterHttpClient`.
+    pub async fn start_clustered() -> Self {
+        let pki = Arc::new(ClusterTestPki::new());
+        Self::start_with_caller(
+            PassRole::Lambda,
+            "root",
+            None,
+            &[],
+            Default::default(),
+            Some(pki),
         )
         .await
     }
@@ -159,7 +191,11 @@ impl Fixture {
         boundary_policy: Option<Value>,
         s3_resources: &[&str],
         mut config: FunctionGatewayConfig,
+        cluster: Option<Arc<ClusterTestPki>>,
     ) -> Self {
+        let fn_slot = cluster
+            .as_ref()
+            .map(|pki| pki.slot(PeerRole::GatewayFunction, "gw-function-0"));
         let table = Arc::new(MemTable::new());
         let tables = PlatformTableClient::from_unified(table.clone());
         let mut auth_cfg = Config::new("http://127.0.0.1:8087").unwrap();
@@ -173,10 +209,15 @@ impl Fixture {
         let s3 = mock_s3(authority.clone(), s3_gate.clone(), s3_state.clone()).await;
         let sqs_deliveries = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sqs_denied = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sqs_peer_roles = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sqs_srv = mock_sqs(
             authority.clone(),
             sqs_deliveries.clone(),
             sqs_denied.clone(),
+            sqs_peer_roles.clone(),
+            cluster
+                .as_ref()
+                .map(|pki| pki.slot(PeerRole::GatewaySqs, "gw-sqs-0")),
         )
         .await;
         let listener = listen().await;
@@ -187,7 +228,10 @@ impl Fixture {
             .internal_gateways
             .s3_endpoint
             .get_or_insert_with(|| format!("http://{}", s3.addr));
-        config.internal_gateways.sqs_endpoint = Some(format!("http://{}", sqs_srv.addr));
+        config.internal_gateways.sqs_endpoint = Some(match cluster {
+            Some(_) => format!("https://localhost:{}", sqs_srv.addr.port()),
+            None => format!("http://{}", sqs_srv.addr),
+        });
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
         let stub_sqs: Arc<dyn SqsPort> = Arc::new(InMemorySqsPort::default());
@@ -205,7 +249,7 @@ impl Fixture {
                 extra_env: Vec::new(),
             },
             async_queue.clone(),
-            None,
+            fn_slot.clone(),
         )
         .unwrap();
         let workers = AsyncWorkerPool::spawn(
@@ -224,7 +268,7 @@ impl Fixture {
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
-            None,
+            fn_slot,
             app,
             8,
             Duration::from_secs(5),
@@ -239,6 +283,18 @@ impl Fixture {
             s3_gate,
             sqs_deliveries,
             sqs_denied,
+            sqs_peer_roles,
+            edge_client: cluster.as_ref().map(|pki| {
+                ClusterHttpClient::new(
+                    Some(pki.slot(PeerRole::Edge, "edge-0")),
+                    ClusterHttpClientConfig::default(),
+                )
+            }),
+            origin: match cluster {
+                Some(_) => format!("localhost:{}", addr.port()),
+                None => addr.to_string(),
+            },
+            cluster,
             async_queue,
             s3_state,
             authority,
@@ -410,10 +466,9 @@ impl Fixture {
         let (p, query) = path.split_once('?').unwrap_or((path, ""));
         let date = model::time::format_amz_date(model::time::now_secs());
         let hash = sha256_hex(&request.body);
-        request.headers.insert(
-            http::header::HOST,
-            self.gateway.addr.to_string().parse().unwrap(),
-        );
+        request
+            .headers
+            .insert(http::header::HOST, self.origin.parse().unwrap());
         request.headers.insert(amz::DATE, date.parse().unwrap());
         request
             .headers
@@ -444,7 +499,12 @@ impl Fixture {
     }
 
     pub fn prepare(&self, method: Method, path: &str, payload: Option<Value>) -> HttpRequest {
-        let mut request = HttpRequest::new(method, format!("http://{}{path}", self.gateway.addr));
+        let scheme = if self.edge_client.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let mut request = HttpRequest::new(method, format!("{scheme}://{}{path}", self.origin));
         if let Some(payload) = payload {
             request.body = payload.to_string().into();
             request.headers.insert(
@@ -459,10 +519,9 @@ impl Fixture {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let date = model::time::format_amz_date(model::time::now_secs());
         let hash = sha256_hex(&request.body);
-        request.headers.insert(
-            http::header::HOST,
-            self.gateway.addr.to_string().parse().unwrap(),
-        );
+        request
+            .headers
+            .insert(http::header::HOST, self.origin.parse().unwrap());
         request.headers.insert(amz::DATE, date.parse().unwrap());
         request
             .headers
@@ -495,8 +554,24 @@ impl Fixture {
         self.gateway.addr
     }
 
-    pub async fn send(&self, request: HttpRequest) -> HttpResponse {
-        self.client.send(request).await.unwrap()
+    /// Send through the public edge hop: plain HTTP, or HTTP/2 mTLS as `PeerRole::Edge` (no
+    /// `Host` header; the signed host is the `:authority`) for a clustered fixture.
+    pub async fn send(&self, mut request: HttpRequest) -> HttpResponse {
+        match &self.edge_client {
+            Some(edge) => {
+                request.headers.remove(http::header::HOST);
+                edge.send_signed(request).await.unwrap()
+            }
+            None => self.client.send(request).await.unwrap(),
+        }
+    }
+
+    /// The fixture caller's static key `(access_key, secret_key)`.
+    pub fn credentials(&self) -> (String, String) {
+        (
+            self.key.access_key.clone(),
+            self.key.secret_access_key.expose_secret().to_owned(),
+        )
     }
 
     pub async fn create(
@@ -1098,86 +1173,102 @@ async fn mock_sqs(
     authority: Arc<Authority>,
     deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
     denied: Arc<parking_lot::Mutex<Vec<String>>>,
+    peer_roles: Arc<parking_lot::Mutex<Vec<PeerRole>>>,
+    tls: Option<gateway_kit::http::ClusterTlsSlot>,
 ) -> Server {
     let listener = listen().await;
     let addr = listener.local_addr().unwrap();
     let (stop, stopping) = watch::channel(false);
-    let task = tokio::spawn(serve_http1(
-        listener,
-        Http1ServerConfig {
-            max_connections: 8,
-            header_timeout: Duration::from_secs(5),
-            drain_timeout: Duration::from_secs(5),
-        },
-        stopping,
-        move |request, _| {
-            let authority = Arc::clone(&authority);
-            let deliveries = Arc::clone(&deliveries);
-            let denied = Arc::clone(&denied);
-            async move {
-                let (parts, body) = request.into_parts();
-                let budget = Arc::new(BodyByteBudget::new(512 * 1024));
-                let body = collect_budgeted_body(
-                    body,
-                    parse_content_length(&parts.headers),
-                    512 * 1024,
-                    &budget,
-                    Duration::from_secs(5),
-                )
-                .await
-                .unwrap();
-                let signature = authority
-                    .verify_sigv4_session(
-                        SigV4Request {
-                            method: parts.method.as_str(),
-                            path: parts.uri.path(),
-                            query: parts.uri.query().unwrap_or_default(),
-                            headers: &parts.headers,
-                            body: &body,
-                        },
-                        REGION,
-                        &["sqs"],
-                    )
-                    .await;
-                let (status, resp_body) = match signature {
-                    Ok((key, _)) if key.starts_with("ASIA") => {
-                        let token = parts
-                            .headers
-                            .get(amz::SECURITY_TOKEN)
-                            .unwrap()
-                            .to_str()
-                            .unwrap();
-                        let parsed: Value = serde_json::from_slice(&body).unwrap();
-                        let queue_url = parsed["QueueUrl"].as_str().unwrap();
-                        let (ns, queue_name) =
-                            contracts::sqs::parse_queue_url_parts(queue_url, "root").unwrap();
-                        let resource = contracts::sqs::format_queue_arn(REGION, &ns, &queue_name);
-                        if authority
-                            .authorize(&key, Some(token), "sqs:SendMessage", &resource)
-                            .await
-                            .unwrap()
-                        {
-                            let msg_body: Value =
-                                serde_json::from_str(parsed["MessageBody"].as_str().unwrap())
-                                    .unwrap();
-                            deliveries.lock().push((resource, msg_body));
-                            (StatusCode::OK, r#"{"MessageId":"dest-1"}"#)
-                        } else {
-                            denied.lock().push(resource);
-                            (
-                                StatusCode::FORBIDDEN,
-                                r#"{"__type":"AccessDeniedException"}"#,
-                            )
-                        }
-                    }
-                    _ => (StatusCode::UNAUTHORIZED, r#"{"__type":"InvalidSignature"}"#),
-                };
-                let mut response =
-                    Response::new(Full::new(Bytes::from_static(resp_body.as_bytes())));
-                *response.status_mut() = status;
-                response
+    let handler = move |request: http::Request<hyper::body::Incoming>, _| {
+        let authority = Arc::clone(&authority);
+        let deliveries = Arc::clone(&deliveries);
+        let denied = Arc::clone(&denied);
+        let peer_roles = Arc::clone(&peer_roles);
+        async move {
+            let (parts, body) = request.into_parts();
+            if let Some(peer) = verified_peer(&parts.extensions) {
+                peer_roles.lock().push(peer.role);
             }
-        },
-    ));
+            let budget = Arc::new(BodyByteBudget::new(512 * 1024));
+            let body = collect_budgeted_body(
+                body,
+                parse_content_length(&parts.headers),
+                512 * 1024,
+                &budget,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let signature = authority
+                .verify_sigv4_session(
+                    SigV4Request {
+                        method: parts.method.as_str(),
+                        path: parts.uri.path(),
+                        query: parts.uri.query().unwrap_or_default(),
+                        headers: &parts.headers,
+                        body: &body,
+                    },
+                    REGION,
+                    &["sqs"],
+                )
+                .await;
+            let (status, resp_body) = match signature {
+                Ok((key, _)) if key.starts_with("ASIA") => {
+                    let token = parts
+                        .headers
+                        .get(amz::SECURITY_TOKEN)
+                        .unwrap()
+                        .to_str()
+                        .unwrap();
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    let queue_url = parsed["QueueUrl"].as_str().unwrap();
+                    let (ns, queue_name) =
+                        contracts::sqs::parse_queue_url_parts(queue_url, "root").unwrap();
+                    let resource = contracts::sqs::format_queue_arn(REGION, &ns, &queue_name);
+                    if authority
+                        .authorize(&key, Some(token), "sqs:SendMessage", &resource)
+                        .await
+                        .unwrap()
+                    {
+                        let msg_body: Value =
+                            serde_json::from_str(parsed["MessageBody"].as_str().unwrap()).unwrap();
+                        deliveries.lock().push((resource, msg_body));
+                        (StatusCode::OK, r#"{"MessageId":"dest-1"}"#)
+                    } else {
+                        denied.lock().push(resource);
+                        (
+                            StatusCode::FORBIDDEN,
+                            r#"{"__type":"AccessDeniedException"}"#,
+                        )
+                    }
+                }
+                _ => (StatusCode::UNAUTHORIZED, r#"{"__type":"InvalidSignature"}"#),
+            };
+            let mut response = Response::new(Full::new(Bytes::from_static(resp_body.as_bytes())));
+            *response.status_mut() = status;
+            response
+        }
+    };
+    let task = match tls {
+        // Same allowlist as the real gw-sqs `:8085` listener.
+        Some(tls) => tokio::spawn(serve_api_http(
+            listener,
+            Some(tls),
+            HttpServerConfig::api(8, Duration::from_secs(5), Duration::from_secs(5))
+                .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]),
+            stopping,
+            handler,
+        )),
+        None => tokio::spawn(serve_http1(
+            listener,
+            Http1ServerConfig {
+                max_connections: 8,
+                header_timeout: Duration::from_secs(5),
+                drain_timeout: Duration::from_secs(5),
+            },
+            stopping,
+            handler,
+        )),
+    };
     Server { addr, stop, task }
 }

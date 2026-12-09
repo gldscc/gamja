@@ -3,6 +3,8 @@
 
 #[path = "e2e_function/async_invoke.rs"]
 mod async_invoke;
+#[path = "e2e_function/cluster.rs"]
+mod cluster;
 #[path = "e2e_function/defenses.rs"]
 mod defenses;
 #[path = "e2e_function/esm_authz.rs"]
