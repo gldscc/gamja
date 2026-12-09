@@ -11,6 +11,14 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from deploy_edge import (  # noqa: E402
+    check_caddy_edge_data_routes,
+    check_edge_data_only_ingress,
+    check_edge_data_service,
+    check_helm_edge_data,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = ROOT / "deploy" / "docker"
 
@@ -150,66 +158,6 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
             env[key] = str(value)
     run([str(bin_dir / binary_name), "check-config"], environment=env)
 
-
-# #646: these routes reach their cluster-mTLS-only gateways exclusively through gamja-edge-data.
-EDGE_DATA_UPSTREAM = "gamja-edge-data:8443"
-EDGE_DATA_ROUTES = (
-    "@sqs_target", "@sqs_signed", "@lambda_signed", "@rdb_data_signed", "@rdb_data_paths",
-    "@id_vault_target", "@id_vault_signed", "@id_vault_sts", "@id_vault_paths", "@table_target",
-)
-EDGE_DATA_GATEWAYS = {
-    "gamja-gw-table": "8000", "gamja-gw-sqs": "8085", "gamja-gw-function": "8087",
-    "gamja-gw-rdb": "8086", "gamja-id": "8084",
-}
-
-
-def caddy_handle_body(caddy: str, matcher: str) -> str:
-    start = caddy.find(f"handle {matcher} {{")
-    if start < 0:
-        raise SystemExit(f"Caddyfile missing required route: handle {matcher}")
-    end = caddy.find("}", start)
-    return caddy[start:end]
-
-
-def check_caddy_edge_data_routes(caddy: str):
-    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-console:8080", EDGE_DATA_UPSTREAM):
-        if upstream not in caddy:
-            raise SystemExit(f"Caddyfile missing required MSA upstream: {upstream}")
-    for name, port in EDGE_DATA_GATEWAYS.items():
-        if f"{name}:{port}" in caddy:
-            raise SystemExit(f"Caddyfile must NOT proxy {name}:{port} directly (route via {EDGE_DATA_UPSTREAM})")
-    snippet = caddy[caddy.index("(edge_data) {"):caddy.index("(id_vault) {")]
-    if EDGE_DATA_UPSTREAM not in snippet or "versions h2c" not in snippet:
-        raise SystemExit(f"Caddyfile (edge_data) snippet must reverse_proxy {EDGE_DATA_UPSTREAM} over h2c")
-    id_vault = caddy[caddy.index("(id_vault) {"):]
-    if "import edge_data" not in id_vault[:id_vault.index("}")]:
-        raise SystemExit("Caddyfile (id_vault) snippet must import edge_data")
-    for matcher in EDGE_DATA_ROUTES:
-        body = caddy_handle_body(caddy, matcher)
-        if "import edge_data" not in body and "import id_vault" not in body:
-            raise SystemExit(f"Caddyfile handle {matcher} must route through gamja-edge-data")
-
-
-def check_edge_data_service(label: str, services: dict):
-    edge = services.get("gamja-edge-data")
-    if edge is None:
-        raise SystemExit(f"Compose {label}: missing gamja-edge-data (sole entry for the cluster-mTLS gateways)")
-    env = edge.get("environment") or {}
-    if str(env.get("GAMJA_EDGE_UPSTREAM_TLS")).lower() != "true":
-        raise SystemExit(f"Compose {label}: gamja-edge-data must dial gateways over mTLS (GAMJA_EDGE_UPSTREAM_TLS=true)")
-    if "gamja-internal" not in (edge.get("networks") or {}):
-        raise SystemExit(f"Compose {label}: gamja-edge-data must attach to gamja-internal to reach the gateways")
-    published = [(str(p.get("published")), int(p["target"])) for p in edge.get("ports") or []]
-    if label == "direct":
-        if env.get("GAMJA_EDGE_TLS_MODE") != "tls" or published != [("8444", 8443)]:
-            raise SystemExit(f"Compose direct: gamja-edge-data must publish only 8444->8443 over rustls TLS, got {published} mode={env.get('GAMJA_EDGE_TLS_MODE')}")
-    elif published:
-        raise SystemExit(f"Compose {label}: gamja-edge-data must stay behind gamja-proxy, got {published}")
-    for name in EDGE_DATA_GATEWAYS:
-        gw_env = (services.get(name) or {}).get("environment") or {}
-        trusted = sorted(k for k in gw_env if k.startswith("GAMJA_TRUSTED_PROXY_"))
-        if trusted:
-            raise SystemExit(f"Compose {label}: {name} trusts only verified PeerRole::Edge peers; drop {trusted}")
 
 
 def check_docker(bin_dir: Path):
@@ -393,20 +341,6 @@ def check_helm_autopilot(bin_dir: Path):
         if bad.returncode == 0:
             raise SystemExit(f"Helm must reject {reason}")
     print("Helm autopilot opt-in (default=false, enabled=true, check-config, 443/11434 egress isolation) verified.")
-
-
-def check_edge_data_only_ingress(by_id: dict, component: str, port: int):
-    """#646: a cluster-mTLS gateway is never selected by public-http; only edge-data reaches it."""
-    public_np = by_id[("NetworkPolicy", "test-gamja-public-http")]["spec"]
-    public_pods = public_np["podSelector"]["matchExpressions"][0]["values"]
-    if component in public_pods or "edge-data" not in public_pods:
-        raise SystemExit(f"Helm public-http NetworkPolicy must select edge-data and never {component}, got {public_pods}")
-    np = by_id.get(("NetworkPolicy", f"test-gamja-{component}-from-edge-data"))
-    if np is None:
-        raise SystemExit(f"Helm must render NetworkPolicy test-gamja-{component}-from-edge-data")
-    ports = {p["port"] for rule in np["spec"]["ingress"] for p in rule.get("ports", [])}
-    if ports != {port}:
-        raise SystemExit(f"Helm {component}-from-edge-data must admit only TCP {port}, got {ports}")
 
 
 def check_helm_id_vault(bin_dir: Path):
@@ -632,52 +566,6 @@ def check_helm_function(bin_dir: Path):
     print(f"Helm function opt-in (default=false, check-config, strict gw-function-egress, {len(rejections)} rejections) verified.")
 
 
-def check_helm_edge_data():
-    """#646: API ingress hosts reach the cluster-mTLS gateways only through gamja-edge-data."""
-    hosts = {
-        "tableHost": ("table", "table.gamja.example.invalid", "gw-table"),
-        "sqsHost": ("sqs", "sqs.gamja.example.invalid", "gw-sqs"),
-        "functionHost": ("function", "lambda.gamja.example.invalid", "gw-function"),
-        "rdbDataHost": ("rdb", "rds-data.gamja.example.invalid", "gw-rdb"),
-        "idVaultHost": ("idVault", "id.gamja.example.invalid", "id-vault"),
-    }
-    args = [
-        "--set", "ingress.enabled=true",
-        "--set", "ingress.className=nginx",
-        "--set", "ingress.tlsSecretName=gamja-tls",
-        "--set", "auth.publicOrigin=https://gamja.example.invalid",
-        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
-        "--set", "idVault.externalEgressCIDRs[0]=198.51.100.0/24",
-        "--set", "networkPolicy.enabled=true",
-        "--set", "networkPolicy.httpCIDRs[0]=10.240.10.0/24",
-    ]
-    for key, (component, host, _) in hosts.items():
-        args += ["--set", f"{component}.enabled=true", "--set", f"ingress.{key}={host}"]
-    docs = render_helm_docs(*args)
-    by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
-    rules = {r["host"]: r for r in by_id[("Ingress", "test-gamja")]["spec"]["rules"]}
-    for _, host, _ in hosts.values():
-        backends = {p["backend"]["service"]["name"] for p in rules[host]["http"]["paths"]}
-        if backends != {"test-gamja-edge-data"}:
-            raise SystemExit(f"Helm Ingress host {host} must route only to test-gamja-edge-data, got {backends}")
-    ingress_json = json.dumps(by_id[("Ingress", "test-gamja")])
-    for _, _, svc in hosts.values():
-        if f'"test-gamja-{svc}"' in ingress_json:
-            raise SystemExit(f"Helm Ingress must NOT reference test-gamja-{svc} directly (cluster mTLS only)")
-    edge_toml = by_id[("ConfigMap", "test-gamja-edge-data")]["data"]["edge-data.toml"]
-    for needle in ("upstream_tls = true", 'trusted_outer_cidrs = ["10.240.10.0/24"]'):
-        if needle not in edge_toml:
-            raise SystemExit(f"Helm edge-data.toml missing `{needle}`")
-    for _, _, svc in hosts.values():
-        if f'addr = "test-gamja-{svc}:' not in edge_toml:
-            raise SystemExit(f"Helm edge-data.toml missing mTLS upstream for test-gamja-{svc}")
-    gateway_cm = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "test-gamja-config")
-    for name in ("gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
-        if "trusted_proxy" in gateway_cm.get(name, ""):
-            raise SystemExit(f"Helm {name} must not trust proxy CIDRs (forwarded headers come only from PeerRole::Edge)")
-    print("Helm edge-data ingress routing (5 hosts -> edge-data, mTLS upstreams, no gateway CIDR trust) verified.")
-
-
 def check_helm(bin_dir: Path):
     if not shutil.which("helm") or not shutil.which("ruby"):
         raise SystemExit("Helm and Ruby's standard YAML parser are required for chart validation")
@@ -687,7 +575,7 @@ def check_helm(bin_dir: Path):
     check_helm_autopilot(bin_dir)
     check_helm_id_vault(bin_dir)
     check_helm_function(bin_dir)
-    check_helm_edge_data()
+    check_helm_edge_data(render_helm_docs)
 
 
 def main():
