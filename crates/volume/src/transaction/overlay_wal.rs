@@ -27,14 +27,6 @@ pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
     }
 }
 
-#[cfg(test)]
-static WAL_SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn wal_sync_count() -> usize {
-    WAL_SYNCS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 pub(super) type OverlayEntries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 pub(super) struct OverlayWal {
@@ -134,7 +126,6 @@ impl OverlayWal {
         })?;
         #[cfg(test)]
         {
-            WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.syncs += 1;
         }
         self.ring_last_seq = seq;
@@ -280,7 +271,7 @@ mod tests {
         );
         let (threads, ops_per_thread) = (8usize, 12usize);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
-        let syncs_before = wal_sync_count();
+        let syncs_before = store.overlay_wal_sync_count()?;
         let handles: Vec<_> = (0..threads)
             .map(|tid| {
                 let (s, b) = (store.clone(), barrier.clone());
@@ -312,8 +303,22 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let total_syncs = wal_sync_count() - syncs_before;
-        assert!(total_syncs > 0 && total_syncs <= threads * ops_per_thread);
+        // Put unrelated syncs inside the measurement window so a global counter
+        // would exceed the upper bound even if the tested writers coalesce.
+        let unrelated_store =
+            create_store(dir.path(), "wal-unrelated.img", 32 << 20, Limits::default());
+        let max_syncs = threads * ops_per_thread;
+        for _ in 0..max_syncs {
+            unrelated_store.put_kv(b"unrelated", b"value")?;
+        }
+        assert_eq!(unrelated_store.overlay_wal_sync_count()?, max_syncs);
+        drop(unrelated_store);
+
+        let total_syncs = store.overlay_wal_sync_count()? - syncs_before;
+        assert!(
+            (1..=max_syncs).contains(&total_syncs),
+            "expected 1..={max_syncs} syncs, observed {total_syncs}"
+        );
         drop(store);
 
         let reopened = open_store(dir.path(), "wal-group-commit.img", Limits::default());
