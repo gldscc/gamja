@@ -15,6 +15,11 @@ use tokio::{
 };
 
 pub(super) const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const H2_FRAME_HEADER_LEN: usize = 9;
+const H2_FRAME_TYPE_SETTINGS: u8 = 0x04;
+const H2_FLAG_ACK: u8 = 0x01;
+/// RFC 9113 §4.2 initial default `SETTINGS_MAX_FRAME_SIZE` before server SETTINGS are received.
+const H2_MAX_INITIAL_SETTINGS_PAYLOAD: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DetectedProtocol {
@@ -22,21 +27,19 @@ pub(super) enum DetectedProtocol {
     Http2,
 }
 
-/// Zero-allocation IO wrapper that replays already-read protocol detection bytes
-/// before delegating directly to the underlying stream.
+/// IO wrapper that replays already-read protocol startup bytes (preface + initial SETTINGS frame)
+/// before delegating directly to the underlying stream and releasing the prefix buffer.
 pub(super) struct PrefixedIo<I> {
-    prefix: [u8; H2_CLIENT_PREFACE.len()],
+    prefix: Vec<u8>,
     pos: usize,
-    len: usize,
     inner: I,
 }
 
 impl<I> PrefixedIo<I> {
-    pub(super) fn new(prefix: [u8; H2_CLIENT_PREFACE.len()], len: usize, inner: I) -> Self {
+    pub(super) fn new(prefix: Vec<u8>, inner: I) -> Self {
         Self {
             prefix,
             pos: 0,
-            len,
             inner,
         }
     }
@@ -49,10 +52,14 @@ impl<I: AsyncRead + Unpin> AsyncRead for PrefixedIo<I> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.pos < this.len {
-            let n = (this.len - this.pos).min(buf.remaining());
+        if this.pos < this.prefix.len() {
+            let n = (this.prefix.len() - this.pos).min(buf.remaining());
             buf.put_slice(&this.prefix[this.pos..this.pos + n]);
             this.pos += n;
+            if this.pos == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.pos = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -77,13 +84,46 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<I> {
     }
 }
 
-/// Read up to 24 bytes under `deadline` to classify plaintext connections as HTTP/2 (`h2c`)
-/// or HTTP/1.1 before handing off to Hyper, preventing pre-detection permit starvation.
+/// Read and validate the client's mandatory initial HTTP/2 SETTINGS frame (RFC 9113 §3.4 & §6.5)
+/// immediately following the 24-byte preface magic, returning `magic || settings_header || payload`.
+async fn read_h2_initial_settings_frame<I: AsyncRead + Unpin>(stream: &mut I) -> Option<Vec<u8>> {
+    let mut hdr = [0u8; H2_FRAME_HEADER_LEN];
+    stream.read_exact(&mut hdr).await.ok()?;
+
+    let payload_len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    let frame_type = hdr[3];
+    let flags = hdr[4];
+    let stream_id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+
+    if frame_type != H2_FRAME_TYPE_SETTINGS
+        || (flags & H2_FLAG_ACK) != 0
+        || stream_id != 0
+        || payload_len > H2_MAX_INITIAL_SETTINGS_PAYLOAD
+        || !payload_len.is_multiple_of(6)
+    {
+        return None;
+    }
+
+    let mut prefix =
+        Vec::with_capacity(H2_CLIENT_PREFACE.len() + H2_FRAME_HEADER_LEN + payload_len);
+    prefix.extend_from_slice(H2_CLIENT_PREFACE);
+    prefix.extend_from_slice(&hdr);
+    if payload_len > 0 {
+        let payload_start = prefix.len();
+        prefix.resize(payload_start + payload_len, 0);
+        stream.read_exact(&mut prefix[payload_start..]).await.ok()?;
+    }
+    Some(prefix)
+}
+
+/// Read under `deadline` to classify plaintext connections as HTTP/2 (`h2c`) or HTTP/1.1 before
+/// handing off to Hyper. For HTTP/2, the same startup deadline covers both the 24-byte preface
+/// magic and the complete initial SETTINGS frame to prevent post-magic permit starvation.
 pub(super) async fn detect_protocol_bounded<I: AsyncRead + Unpin>(
     stream: &mut I,
     deadline: Duration,
     conn_stop: &mut watch::Receiver<bool>,
-) -> Option<(DetectedProtocol, [u8; H2_CLIENT_PREFACE.len()], usize)> {
+) -> Option<(DetectedProtocol, Vec<u8>)> {
     tokio::select! {
         biased;
         _ = transport::wait_for_shutdown_signal(conn_stop) => None,
@@ -97,22 +137,23 @@ pub(super) async fn detect_protocol_bounded<I: AsyncRead + Unpin>(
                 }
                 filled += n;
                 if buf[..filled] != H2_CLIENT_PREFACE[..filled] {
-                    return Some((DetectedProtocol::Http1, buf, filled));
+                    return Some((DetectedProtocol::Http1, buf[..filled].to_vec()));
                 }
             }
-            Some((DetectedProtocol::Http2, buf, filled))
+            let prefix = read_h2_initial_settings_frame(stream).await?;
+            Some((DetectedProtocol::Http2, prefix))
         }) => res.ok().flatten(),
     }
 }
 
-/// Read and validate the 24-byte HTTP/2 client connection preface under `deadline`,
-/// rejecting stalled or protocol-mismatched peers before entering Hyper's HTTP/2 parser.
+/// Read and validate the 24-byte HTTP/2 client connection preface and complete initial SETTINGS
+/// frame under `deadline`, rejecting stalled or protocol-mismatched peers before entering Hyper.
 #[cfg(feature = "http-mtls")]
-pub(super) async fn verify_h2_preface_bounded<I: AsyncRead + Unpin>(
+pub(super) async fn read_h2_startup_bounded<I: AsyncRead + Unpin>(
     stream: &mut I,
     deadline: Duration,
     conn_stop: &mut watch::Receiver<bool>,
-) -> Option<[u8; H2_CLIENT_PREFACE.len()]> {
+) -> Option<Vec<u8>> {
     tokio::select! {
         biased;
         _ = transport::wait_for_shutdown_signal(conn_stop) => None,
@@ -129,7 +170,7 @@ pub(super) async fn verify_h2_preface_bounded<I: AsyncRead + Unpin>(
                     return None;
                 }
             }
-            Some(buf)
+            read_h2_initial_settings_frame(stream).await
         }) => res.ok().flatten(),
     }
 }

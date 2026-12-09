@@ -2,7 +2,7 @@
 //! fail-closed `PeerRole` allowlist enforcement, and graceful drain.
 
 #[cfg(feature = "http-mtls")]
-use super::h2::verify_h2_preface_bounded;
+use super::h2::read_h2_startup_bounded;
 use super::h2::{
     DetectedProtocol, Http2Tuning, PrefixedIo, build_http1_builder, build_http2_builder,
     detect_protocol_bounded, normalize_h2_authority_host,
@@ -201,22 +201,22 @@ async fn serve_http_connection<I, F, Fut, B>(
         }
         #[cfg(feature = "http-mtls")]
         ConnectionProtocol::Http2Only => {
-            let Some(preface) =
-                verify_h2_preface_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
+            let Some(prefix) =
+                read_h2_startup_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
             else {
                 return;
             };
-            let io = PrefixedIo::new(preface, preface.len(), stream);
+            let io = PrefixedIo::new(prefix, stream);
             serve_http2_connection(io, &config.http2, config.drain_timeout, conn_stop, svc).await;
         }
         ConnectionProtocol::Auto => {
             let started = tokio::time::Instant::now();
-            let Some((detected, buf, len)) =
+            let Some((detected, prefix)) =
                 detect_protocol_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
             else {
                 return;
             };
-            let io = PrefixedIo::new(buf, len, stream);
+            let io = PrefixedIo::new(prefix, stream);
             match detected {
                 DetectedProtocol::Http1 => {
                     let remaining = config.header_timeout.saturating_sub(started.elapsed());

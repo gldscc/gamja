@@ -24,3 +24,6 @@ mod h2_tests;
 
 #[cfg(test)]
 mod server_tests;
+
+#[cfg(test)]
+mod h2_startup_tests;
