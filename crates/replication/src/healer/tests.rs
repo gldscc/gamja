@@ -9,7 +9,10 @@ use crate::{
 };
 use contracts::slab::{ShardLoc, SlabPort};
 use model::{ChunkId, Error, STRIPE_CHUNK_BYTES};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use volume::{Limits, block_container::MIN_CONTAINER_CAPACITY};
 
 #[derive(Default)]
@@ -407,13 +410,14 @@ fn sweep_preserves_grace_for_slabs_skipped_at_bandwidth_brake() -> Result<()> {
 }
 
 #[derive(Default)]
-struct FailRepairReadback {
+struct RepairReadbackTransport {
     local: BlockTransport,
     replacement: Mutex<Option<ReplicaId>>,
     appended_bytes: AtomicU64,
+    retire_on_readback: OnceLock<Weak<SlabFabric>>,
 }
 
-impl ShardTransport for FailRepairReadback {
+impl ShardTransport for RepairReadbackTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -446,11 +450,21 @@ impl ShardTransport for FailRepairReadback {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
-        if *self.replacement.lock() == Some(replica) {
-            return Err(Error::backend_message("injected repair readback failure"));
+        if *self.replacement.lock() != Some(replica) {
+            return self
+                .local
+                .read_range(replica, slab_id, shard_index, offset, len);
         }
-        self.local
-            .read_range(replica, slab_id, shard_index, offset, len)
+        let Some(fabric) = self.retire_on_readback.get() else {
+            return Err(Error::backend_message("injected repair readback failure"));
+        };
+        let bytes = self
+            .local
+            .read_range(replica, slab_id, shard_index, offset, len)?;
+        // Retire after the replacement write and before the healer can verify and publish it.
+        let fabric = fabric.upgrade().expect("healer must hold the fabric");
+        assert!(fabric.retire_slab_for_gc(slab_id)?.is_some());
+        Ok(bytes)
     }
 
     fn repair_range(
@@ -480,10 +494,19 @@ fn failed_repair_readback_consumes_live_rebalance_budget() -> Result<()> {
     assert_failed_repair_throttles_retry(4 * REBALANCE_BYTES_PER_MBPS)
 }
 
-fn assert_failed_repair_throttles_retry(policy_rate: u64) -> Result<()> {
+struct RepairReadbackFixture {
+    _dir: tempfile::TempDir,
+    healer: SelfHealer,
+    transport: Arc<RepairReadbackTransport>,
+    slab_id: SlabId,
+    shard_bytes: u64,
+    clock: Arc<ManualClock>,
+}
+
+fn repair_readback_fixture(policy_rate: u64) -> Result<RepairReadbackFixture> {
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "heal.img", 64 << 20, Limits::default())?;
-    let transport = Arc::new(FailRepairReadback::default());
+    let transport = Arc::new(RepairReadbackTransport::default());
     let mut targets: Vec<_> = (1..=4)
         .map(|id| make_target(id, &format!("rack-{id}")))
         .collect();
@@ -541,6 +564,61 @@ fn assert_failed_repair_throttles_retry(policy_rate: u64) -> Result<()> {
         clock.clone(),
     )?
     .with_rebalance_throttle(Arc::new(AtomicU32::new(1)));
+    Ok(RepairReadbackFixture {
+        _dir: dir,
+        healer,
+        transport,
+        slab_id,
+        shard_bytes,
+        clock,
+    })
+}
+
+#[test]
+fn retirement_before_publication_does_not_count_as_repair() -> Result<()> {
+    let RepairReadbackFixture {
+        _dir,
+        healer,
+        transport,
+        slab_id,
+        shard_bytes,
+        ..
+    } = repair_readback_fixture(STRIPE_CHUNK_BYTES as u64)?;
+    transport
+        .retire_on_readback
+        .set(Arc::downgrade(&healer.fabric))
+        .unwrap();
+    let budget_before = healer.state.lock().bucket.available_bytes();
+
+    let report = healer.sweep()?;
+
+    assert_eq!(report.stripes_degraded, 1);
+    assert_eq!(report.stripes_repaired, 0);
+    assert_eq!(report.shards_repaired, 0);
+    assert_eq!(report.corrupt_shards_healed, 0);
+    assert_eq!(report.bytes_repaired, 0);
+    assert_eq!(
+        transport.appended_bytes.load(Ordering::Relaxed),
+        shard_bytes
+    );
+    assert_eq!(
+        healer.state.lock().bucket.available_bytes(),
+        budget_before - shard_bytes
+    );
+    assert!(healer.fabric.directory().locate(slab_id).is_none());
+    assert!(healer.fabric.directory().slab_stripes(slab_id).is_empty());
+    Ok(())
+}
+
+fn assert_failed_repair_throttles_retry(policy_rate: u64) -> Result<()> {
+    let RepairReadbackFixture {
+        _dir,
+        healer,
+        transport,
+        shard_bytes,
+        clock,
+        ..
+    } = repair_readback_fixture(policy_rate)?;
 
     let limiting_rate = policy_rate.min(REBALANCE_BYTES_PER_MBPS);
     assert!(shard_bytes <= limiting_rate);

@@ -456,7 +456,9 @@ impl SelfHealer {
         let corrupt_healed = pushed.corrupt_healed;
         let repaired_bytes = pushed.repaired_bytes;
 
-        self.commit_repaired_slab(slab_id, shard_bytes_sum, &location, &assignments, pushed)?;
+        if !self.commit_repaired_slab(slab_id, shard_bytes_sum, &location, &assignments, pushed)? {
+            return Ok(false);
+        }
         report.stripes_repaired += 1;
         report.shards_repaired += repaired_shards;
         report.corrupt_shards_healed += corrupt_healed;
@@ -553,12 +555,12 @@ impl SelfHealer {
         old_location: &SlabLoc,
         assignments: &[HealAssignment],
         pushed: PushedSlab,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self
             .fabric
             .commit_healed_slab(slab_id, pushed.new_location, pushed.new_stripes)?
         {
-            return Ok(());
+            return Ok(false);
         }
 
         let relocated: Vec<(u8, ReplicaId)> = assignments
@@ -579,7 +581,7 @@ impl SelfHealer {
                 .first_unhealthy_seen
                 .remove(&(slab_id, assignment.shard_idx));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn record_last_report(&self, report: &ReconcileReport) {
