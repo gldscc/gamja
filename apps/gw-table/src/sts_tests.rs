@@ -1,11 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_types)]
-use crate::{TableGatewayConfig, error::DynamoErrorCode, test_support::format_amz_date};
+use crate::{TableGatewayConfig, error::DynamoErrorCode};
 use auth::{
     Authority, Config,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
     identity::{Identity, IdentityProvider},
-    sigv4::{SigV4Credentials, sha256_hex, sign_v4 as auth_sign_v4},
     sts::VerifiedWebIdentityInput,
 };
 use contracts::{
@@ -16,13 +15,14 @@ use contracts::{
     },
     test_support::MemTable,
 };
+use gateway_kit::http::{
+    ClusterTlsReloader, ClusterTlsSlot,
+    test_support::{SignedCall, h2_send, signed_h2_request},
+};
+use http::Method;
 use model::Result;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
 
 struct Creds(String, String, Option<String>);
 
@@ -30,115 +30,42 @@ fn now_secs() -> u64 {
     model::time::now_secs()
 }
 
-async fn http(
+/// Send a SigV4 (`ASIA...` + session token) DynamoDB call to gw-table over its only listener
+/// path: cluster mTLS HTTP/2, dialed as `client` (a `PeerRole::Edge` leaf, like `gamja-edge`).
+async fn ddb(
+    client: &ClusterTlsSlot,
     addr: SocketAddr,
-    m: &str,
-    path: &str,
-    hdrs: &[(&str, &str)],
-    body: &[u8],
-) -> (u16, Vec<(String, String)>, String) {
-    let mut req = format!(
-        "{m} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (k, v) in hdrs {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
-    let mut raw = vec![];
-    s.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, resp) = text.split_once("\r\n\r\n").unwrap();
-    let mut lines = head.lines();
-    let st = lines
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let rh = lines
-        .filter_map(|l| {
-            l.split_once(':')
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().into()))
-        })
-        .collect();
-    (st, rh, resp.into())
-}
-
-async fn signed(
-    addr: SocketAddr,
-    path: &str,
-    ct: &str,
-    tgt: Option<&str>,
-    svc: &str,
+    op: &str,
     c: &Creds,
-    body: &[u8],
-) -> (u16, String) {
-    let (host, dt, hash) = (
-        addr.to_string(),
-        format_amz_date(now_secs()),
-        sha256_hex(body),
-    );
-    let mut sh = vec![
-        ("host", host.as_str()),
-        (contracts::headers::amz::CONTENT_SHA256, &hash),
-        (contracts::headers::amz::DATE, &dt),
-    ];
-    if let Some(t) = c.2.as_deref() {
-        sh.push((contracts::headers::amz::SECURITY_TOKEN, t));
-    }
-    if let Some(t) = tgt {
-        sh.push((contracts::headers::amz::TARGET, t));
-    }
-    sh.sort_by_key(|a| a.0);
-    let az = auth_sign_v4(
-        SigV4Credentials {
-            access_key: &c.0,
-            secret_key: &c.1,
-            region: "us-east-1",
-            service: svc,
-        },
-        "POST",
-        path,
-        "",
-        &sh,
-        &dt,
-        &hash,
-    );
-    let mut h = vec![
-        ("Content-Type", ct),
-        ("X-Amz-Date", &dt),
-        ("X-Amz-Content-Sha256", &hash),
-        ("Authorization", &az),
-    ];
-    if let Some(t) = tgt {
-        h.push(("X-Amz-Target", t));
-    }
-    if let Some(t) = c.2.as_deref() {
-        h.push(("X-Amz-Security-Token", t));
-    }
-    let (st, _, resp) = http(addr, "POST", path, &h, body).await;
-    (st, resp)
-}
-
-async fn ddb(addr: SocketAddr, op: &str, c: &Creds, body: &Value) -> (u16, Value) {
+    body: &Value,
+) -> (u16, Value) {
     let tgt = format!("DynamoDB_20120810.{op}");
-    let (st, s) = signed(
+    let body = serde_json::to_vec(body).unwrap();
+    let mut headers = vec![
+        ("content-type", "application/x-amz-json-1.0"),
+        ("x-amz-target", tgt.as_str()),
+    ];
+    if let Some(t) = c.2.as_deref() {
+        headers.push(("x-amz-security-token", t));
+    }
+    let call = SignedCall {
+        method: Method::POST,
+        path: "/",
+        service: "dynamodb",
+        region: "us-east-1",
+        headers: &headers,
+        body: &body,
+    };
+    let resp = h2_send(
+        client,
         addr,
-        "/",
-        "application/json",
-        Some(&tgt),
-        "dynamodb",
-        c,
-        &serde_json::to_vec(body).unwrap(),
+        signed_h2_request(addr.port(), &c.0, &c.1, &call),
     )
     .await;
-    (st, serde_json::from_str(&s).unwrap_or(Value::Null))
+    (
+        resp.status().as_u16(),
+        serde_json::from_slice(resp.body()).unwrap_or(Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -248,6 +175,10 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     };
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayTable, "gw-table-1")?;
+    // gw-table serves its API only over cluster mTLS (allowlist `Edge`, `GatewayFunction`);
+    // the SigV4 client reaches it the way `gamja-edge` does.
+    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
+    let edge = ClusterTlsReloader::new().install_material(&edge_cert, &edge_key, &ca)?;
     let tls_dir_guard = tempfile::tempdir().map_err(model::Error::backend)?;
     let client_tls_dir = tls_dir_guard.path().join("client-tls");
     transport::bootstrap::write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
@@ -294,7 +225,7 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     ));
 
     // 1. Before quarantine: SigV4 + IAM passes (request reaches table backend rather than AccessDeniedException).
-    let (_, pre_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
+    let (_, pre_body) = ddb(&edge, addr, "PutItem", &sts_creds, &put_body).await;
     assert_ne!(pre_body["__type"].as_str(), deny.as_deref());
 
     // 2. Agent publishes principal in `_gamja.shield.quarantine` -> gw-table syncs & denies!
@@ -316,7 +247,7 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     gw.sync_quarantine_now()?;
     assert!(gw.authority().unwrap().is_quarantined(&sts_creds.0));
 
-    let (q_st, q_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
+    let (q_st, q_body) = ddb(&edge, addr, "PutItem", &sts_creds, &put_body).await;
     assert_eq!(q_st, 400);
     assert_eq!(q_body["__type"].as_str(), deny.as_deref());
 
@@ -327,7 +258,7 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     ))?;
     gw.sync_quarantine_now()?;
     assert!(!gw.authority().unwrap().is_quarantined(&sts_creds.0));
-    let (_, post_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
+    let (_, post_body) = ddb(&edge, addr, "PutItem", &sts_creds, &put_body).await;
     assert_ne!(post_body["__type"].as_str(), deny.as_deref());
 
     gw.shutdown().await?;
