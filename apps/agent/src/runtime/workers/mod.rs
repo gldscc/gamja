@@ -19,40 +19,40 @@ use crate::{
 use contracts::{
     agent::NodeState,
     containers::{Directory, Kind as ContainerKind},
-    controller::{ClusterMapEpoch, HeartbeatReply, WatchTopologyDeltaReply},
+    controller::{ClusterMapEpoch, HeartbeatReply},
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, JitterSchedule, Result};
 use pki::now_ms;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::{
-    ClusterMapState, ControllerClient, control::GroupPromotionResult,
+    ControllerClient, SharedClusterMap, control::GroupPromotionResult,
     control::PromotionAuditRequest,
 };
 
+/// Upper bound on how long the epoch worker waits for a shared cluster-map change before
+/// re-checking shutdown and retrying any still-unhandled epoch from local state.
+const EPOCH_CHANGE_WAIT: Duration = Duration::from_secs(1);
+
 pub(super) fn epoch_watch_loop(
     controller: ControllerClient,
+    cluster_map: SharedClusterMap,
     admin: Arc<AgentAdminService>,
     tree_state: Arc<TreeSyncState>,
     slab_plane: Arc<SlabPlane>,
     replication: Option<Arc<ReplicationCluster>>,
     signal: ShutdownSignal,
 ) {
-    let mut cluster_map = ClusterMapState::default();
+    let mut seen_revision = 0u64;
     let mut last_handled_epoch = 0u64;
-    let mut retry_schedule = JitterSchedule::new_default(Duration::from_millis(250));
     while !signal.is_stopped() {
-        let req = cluster_map.watch_request(1_000);
-        let Ok(reply) = controller.watch_topology_delta(&req) else {
-            if !signal.wait_interval(retry_schedule.next_interval()) {
-                break;
-            }
-            continue;
-        };
+        cluster_map.wait_for_change(seen_revision, EPOCH_CHANGE_WAIT);
         if signal.is_stopped() {
             break;
         }
-        let Some(epoch_map) = local_epoch_view(&mut cluster_map, reply, last_handled_epoch) else {
+        let Some(epoch_map) =
+            local_epoch_view(&cluster_map, &mut seen_revision, last_handled_epoch)
+        else {
             continue;
         };
         tree_state.sync_from_epoch(&epoch_map);
@@ -264,6 +264,7 @@ pub(super) fn maintenance_loop(
 
 pub(super) struct ControllerLoopContext<'a> {
     pub(super) controller: ControllerClient,
+    pub(super) cluster_map: &'a SharedClusterMap,
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
     pub(super) slab_plane: &'a Arc<SlabPlane>,
@@ -284,37 +285,29 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
     spawn_control_sync_and_heartbeat_workers(ctx, initial, interval)
 }
 
-/// Apply one watch reply to the local [`ClusterMapState`] and return a locally materialized
-/// `ClusterMapEpoch` when topology changed or an epoch is still unhandled (e.g. a promotion
-/// audit must be retried). `TreePosition` is then derived locally from this view, so failover
-/// never fetches `/v1/ctrl/tree-position` full snapshots. Gaps reset the state fail-closed and
-/// the next watch request performs a `since_revision = 0` full resync.
+/// Materialize the shared [`SharedClusterMap`] (kept fresh by the bootstrap `/v1/ctrl/watch-delta`
+/// worker) as a `ClusterMapEpoch` when its revision moved past `seen_revision` or an epoch is
+/// still unhandled (e.g. a promotion audit must be retried). `TreePosition` is then derived
+/// locally from this view, so failover never fetches `/v1/ctrl/tree-position` full snapshots.
+/// Returns `None` while the map is unloaded (fail-closed resync pending).
 fn local_epoch_view(
-    cluster_map: &mut ClusterMapState,
-    reply: WatchTopologyDeltaReply,
+    cluster_map: &SharedClusterMap,
+    seen_revision: &mut u64,
     last_handled_epoch: u64,
 ) -> Option<ClusterMapEpoch> {
-    match cluster_map.apply_watch_reply(reply) {
-        Ok(changed) if changed || cluster_map.cluster_epoch() > last_handled_epoch => {
-            Some(cluster_map.to_cluster_map_epoch())
-        }
-        Ok(_) => None,
-        Err(err) => {
-            model::log::warn(
-                "gamja-agent",
-                "cluster map watch gap; forcing full resync",
-                &[model::log::Field::display("error", &err)],
-            );
-            None
-        }
+    let view = cluster_map.snapshot()?;
+    if view.revision == *seen_revision && view.epoch <= last_handled_epoch {
+        return None;
     }
+    *seen_revision = view.revision;
+    Some(view)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use contracts::{
-        controller::{SnapshotResyncCursor, TopologyDelta},
+        controller::{SnapshotResyncCursor, TopologyDelta, WatchTopologyDeltaReply},
         replication::ReplicaId,
     };
 
@@ -346,8 +339,14 @@ mod tests {
 
     #[test]
     fn epoch_advance_is_materialized_locally_and_noop_retries_unhandled_epoch() {
-        let mut map = ClusterMapState::default();
-        let first = local_epoch_view(&mut map, snapshot(5, 1), 0).expect("initial snapshot");
+        let map = SharedClusterMap::default();
+        let mut seen = 0;
+        assert!(
+            local_epoch_view(&map, &mut seen, 0).is_none(),
+            "unloaded map"
+        );
+        assert!(map.apply_if_current(0, snapshot(5, 1)).unwrap());
+        let first = local_epoch_view(&map, &mut seen, 0).expect("initial snapshot");
         assert_eq!((first.revision, first.epoch, first.min_term), (5, 1, 1));
         let advance = WatchTopologyDeltaReply {
             delta: Some(TopologyDelta {
@@ -358,17 +357,24 @@ mod tests {
             }),
             ..reply(10, 2)
         };
-        let view = local_epoch_view(&mut map, advance, 1).expect("epoch advance");
+        assert!(map.apply_if_current(5, advance).unwrap());
+        let view = local_epoch_view(&map, &mut seen, 1).expect("epoch advance");
         assert_eq!((view.revision, view.epoch, view.min_term), (10, 2, 2));
-        // Unhandled epoch (e.g. failed promotion audit) is retried on NOOP without any RPC.
-        assert!(local_epoch_view(&mut map, reply(10, 2), 1).is_some());
-        assert!(local_epoch_view(&mut map, reply(10, 2), 2).is_none());
+        // Unhandled epoch (e.g. failed promotion audit) is retried from local state without RPC.
+        assert!(!map.apply_if_current(10, reply(10, 2)).unwrap());
+        assert!(local_epoch_view(&map, &mut seen, 1).is_some());
+        assert!(local_epoch_view(&map, &mut seen, 2).is_none());
+        // A reply for a stale `since_revision` (raced by another local consumer) is discarded.
+        assert!(!map.apply_if_current(5, snapshot(4, 1)).unwrap());
+        assert_eq!(map.read(|s| s.revision()), 10);
     }
 
     #[test]
     fn gap_and_partial_pages_reset_to_full_resync_without_exposing_state() {
-        let mut map = ClusterMapState::default();
-        local_epoch_view(&mut map, snapshot(3, 1), 0).expect("initial snapshot");
+        let map = SharedClusterMap::default();
+        let mut seen = 0;
+        map.apply_if_current(0, snapshot(3, 1)).unwrap();
+        local_epoch_view(&map, &mut seen, 0).expect("initial snapshot");
         let partial = WatchTopologyDeltaReply {
             next_snapshot_cursor: Some(SnapshotResyncCursor {
                 snapshot_revision: 12,
@@ -378,9 +384,10 @@ mod tests {
             }),
             ..snapshot(12, 2)
         };
-        assert!(local_epoch_view(&mut map, partial, 1).is_none());
-        assert_eq!(map.watch_request(1_000).since_revision, 3);
-        assert!(local_epoch_view(&mut map, reply(9, 1), 1).is_none());
-        assert_eq!(map.watch_request(1_000).since_revision, 0);
+        assert!(map.apply_if_current(3, partial).is_err());
+        assert_eq!(map.read(|s| s.watch_request(1_000).since_revision), 3);
+        assert!(map.apply_if_current(3, reply(9, 1)).is_err());
+        assert_eq!(map.read(|s| s.watch_request(1_000).since_revision), 0);
+        assert!(local_epoch_view(&map, &mut seen, 1).is_none());
     }
 }

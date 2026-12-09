@@ -7,8 +7,7 @@
 
 use super::{base_cfg, sign_leaf};
 use contracts::{
-    controller::{ControlDomainRevisions, DiscoverReply},
-    replication::ReplicaId,
+    controller::ControlDomainRevisions,
     security_shield::{QuarantineTarget, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
 };
 use gamja_agent::AgentNode;
@@ -169,17 +168,10 @@ fn agent_controller_shield_sync_propagates_quarantine_policy_and_survives_outage
         Box::pin(async move {
             let rev = rev_h.load(Ordering::Acquire);
             match req.path.as_str() {
-                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&DiscoverReply {
-                        revision: rev,
-                        leader_id: ReplicaId([1u8; 16]),
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: vec![],
-                        replica_groups: vec![],
-                    })
-                    .unwrap(),
+                    contracts::test_support::watch_delta_snapshot_body(&req.body, rev, &[], &[])
+                        .unwrap(),
                 ),
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
@@ -347,17 +339,10 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
         let ingested_h = ingested_h.clone();
         Box::pin(async move {
             match req.path.as_str() {
-                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&DiscoverReply {
-                        revision: 1,
-                        leader_id: ReplicaId([1u8; 16]),
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: vec![],
-                        replica_groups: vec![],
-                    })
-                    .unwrap(),
+                    contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &[], &[])
+                        .unwrap(),
                 ),
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,

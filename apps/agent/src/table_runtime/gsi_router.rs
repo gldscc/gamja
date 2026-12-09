@@ -5,7 +5,6 @@
 use super::workers::GsiRecordSink;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
-    controller::DiscoverRequest,
     replication::ReplicaGroupId,
     table::{
         ApplyGsiBatchReq, GsiMutation, PartitionDirectorySnapshot, PartitionId, PartitionRange,
@@ -26,10 +25,7 @@ use table::{
     },
     workers::GsiApplier,
 };
-use transport::{
-    ControllerClient, DirectPeerPool, TableDirectoryRequest,
-    bootstrap::agents_to_endpoints_with_groups,
-};
+use transport::{ControllerClient, DirectPeerPool, SharedClusterMap, TableDirectoryRequest};
 
 const DIR_CACHE_CAP: usize = 1024;
 const DIR_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -131,6 +127,7 @@ pub struct ClusterGsiPartitionRouter {
     local_partition_id: PartitionId,
     local_group_id: ReplicaGroupId,
     controller: ControllerClient,
+    cluster_map: SharedClusterMap,
     peer_pool: Arc<DirectPeerPool>,
     dir_cache: ShardedTtlClockCache<TableId, Arc<PartitionDirectorySnapshot>>,
     group_addrs: ArcSwap<HashMap<ReplicaGroupId, SocketAddr>>,
@@ -141,12 +138,14 @@ impl ClusterGsiPartitionRouter {
         local_partition_id: PartitionId,
         local_group_id: ReplicaGroupId,
         controller: ControllerClient,
+        cluster_map: SharedClusterMap,
         peer_pool: Arc<DirectPeerPool>,
     ) -> Self {
         Self {
             local_partition_id,
             local_group_id,
             controller,
+            cluster_map,
             peer_pool,
             dir_cache: ShardedTtlClockCache::new(DIR_CACHE_CAP, DIR_CACHE_TTL),
             group_addrs: ArcSwap::from_pointee(HashMap::new()),
@@ -154,21 +153,23 @@ impl ClusterGsiPartitionRouter {
     }
 
     fn refresh_group_addrs(&self) -> Result<Arc<HashMap<ReplicaGroupId, SocketAddr>>> {
-        let reply = self.controller.discover(&DiscoverRequest {
-            since_revision: 0,
-            wait_timeout_ms: 0,
-        })?;
-        let eps = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
-        let addr_by_replica: HashMap<_, _> = eps
-            .iter()
-            .filter_map(|ep| ep.replica_id.map(|rep| (rep, ep.address)))
-            .collect();
-        let mut map = HashMap::new();
-        for grp in &reply.replica_groups {
-            if let Some(&addr) = addr_by_replica.get(&grp.leader_replica) {
-                map.insert(grp.group_id, addr);
-            }
-        }
+        // Incremental shared-map sync (no `/v1/ctrl/discover` full snapshot); lock never held
+        // across the RPC.
+        self.cluster_map.sync(&self.controller, 0)?;
+        let map = self.cluster_map.read(|state| {
+            let addr_by_replica: HashMap<_, _> = state
+                .endpoints()
+                .into_iter()
+                .filter_map(|ep| ep.replica_id.map(|rep| (rep, ep.address)))
+                .collect();
+            state
+                .replica_groups()
+                .filter_map(|grp| {
+                    let addr = addr_by_replica.get(&grp.leader_replica)?;
+                    Some((grp.group_id, *addr))
+                })
+                .collect::<HashMap<_, _>>()
+        });
         let arc = Arc::new(map);
         self.group_addrs.store(Arc::clone(&arc));
         Ok(arc)

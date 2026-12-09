@@ -6,6 +6,8 @@
 //! regression, `requires_full_resync`, partial paged snapshot, or bound violation fails closed:
 //! the state resets so the next [`ClusterMapState::watch_request`] asks for `since_revision = 0`.
 
+use super::agents_to_endpoints_with_groups;
+use crate::{AgentEndpoint, AgentPool, control::ControllerClient};
 use contracts::{
     agent::NodeState,
     controller::{
@@ -15,7 +17,12 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
 };
 use model::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use parking_lot::{Condvar, Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// Bounded local cluster map maintained from `watch_topology_delta` replies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -208,6 +215,91 @@ impl ClusterMapState {
             replica_groups: self.replica_groups.values().cloned().collect(),
             unavailable_replicas: self.unavailable_replicas.iter().copied().collect(),
         }
+    }
+
+    /// Deterministic [`AgentEndpoint`]s derived locally (no `/v1/ctrl/discover` round trip).
+    pub fn endpoints(&self) -> Vec<AgentEndpoint> {
+        agents_to_endpoints_with_groups(self.agents.values(), self.replica_groups.values())
+    }
+
+    /// Publish endpoints + group leaders into `pool`; a no-op until a snapshot is loaded.
+    pub fn publish_to_pool(&self, pool: &AgentPool) -> Result<()> {
+        if !self.loaded {
+            return Ok(());
+        }
+        let groups: Vec<ReplicaGroupRecord> = self.replica_groups.values().cloned().collect();
+        pool.replace_topology(self.revision, self.endpoints(), &groups)
+    }
+}
+
+/// Clonable [`ClusterMapState`] shared by every local consumer of one process (bootstrap
+/// discovery worker, `PooledTableClient`, agent workers). The mutex is never held across
+/// network I/O: a reply whose request raced with a concurrent sync is discarded, and the
+/// winner's state is used instead.
+#[derive(Clone, Debug, Default)]
+pub struct SharedClusterMap {
+    inner: Arc<SharedInner>,
+}
+
+#[derive(Debug, Default)]
+struct SharedInner {
+    state: Mutex<ClusterMapState>,
+    changed: Condvar,
+}
+
+impl SharedClusterMap {
+    /// Issue one bounded `/v1/ctrl/watch-delta` long-poll and apply the reply.
+    /// Returns `Ok(true)` when this call changed the local map.
+    pub fn sync(&self, controller: &ControllerClient, wait_timeout_ms: u64) -> Result<bool> {
+        let request = self.inner.state.lock().watch_request(wait_timeout_ms);
+        let reply = controller.watch_topology_delta(&request)?;
+        self.apply_if_current(request.since_revision, reply)
+    }
+
+    /// Apply `reply` only if the map is still at the `since_revision` it was requested for.
+    pub fn apply_if_current(
+        &self,
+        since_revision: u64,
+        reply: WatchTopologyDeltaReply,
+    ) -> Result<bool> {
+        let mut state = self.inner.state.lock();
+        if state.watch_request(0).since_revision != since_revision {
+            return Ok(false);
+        }
+        let changed = state.apply_watch_reply(reply)?;
+        drop(state);
+        if changed {
+            self.inner.changed.notify_all();
+        }
+        Ok(changed)
+    }
+
+    /// Run `f` against the current local state (no network I/O under the lock).
+    pub fn read<R>(&self, f: impl FnOnce(&ClusterMapState) -> R) -> R {
+        f(&self.inner.state.lock())
+    }
+
+    /// Materialized [`ClusterMapEpoch`] view, or `None` until a full snapshot is loaded.
+    pub fn snapshot(&self) -> Option<ClusterMapEpoch> {
+        self.read(|state| state.is_loaded().then(|| state.to_cluster_map_epoch()))
+    }
+
+    /// Block up to `timeout` until the loaded revision differs from `seen_revision`.
+    /// Returns the current loaded revision (`0` while unloaded).
+    pub fn wait_for_change(&self, seen_revision: u64, timeout: Duration) -> u64 {
+        let mut state = self.inner.state.lock();
+        if loaded_revision(&state) == seen_revision {
+            let _ = self.inner.changed.wait_for(&mut state, timeout);
+        }
+        loaded_revision(&state)
+    }
+}
+
+fn loaded_revision(state: &ClusterMapState) -> u64 {
+    if state.is_loaded() {
+        state.revision()
+    } else {
+        0
     }
 }
 

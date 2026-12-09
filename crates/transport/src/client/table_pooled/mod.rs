@@ -17,11 +17,10 @@ pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 use self::cache::TableDirectoryCache;
 use super::{AgentEndpoint, AgentPool, TableClient};
 use crate::{
-    bootstrap::agents_to_endpoints_with_groups,
+    bootstrap::SharedClusterMap,
     control::{ControllerClient, DescribeTableReply, DescribeTableRequest, TableDirectoryRequest},
 };
 use contracts::{
-    controller::DiscoverRequest,
     replication::ReplicaGroupId,
     table::{
         EnsurePlatformTablesReply, EnsurePlatformTablesRequest, Item, MAX_ITEM_BYTES,
@@ -41,6 +40,7 @@ use std::{net::SocketAddr, sync::Arc};
 pub struct PooledTableClient {
     pool: AgentPool,
     controller: Option<ControllerClient>,
+    cluster_map: SharedClusterMap,
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
     cache: Arc<TableDirectoryCache>,
     is_platform: bool,
@@ -68,6 +68,7 @@ impl PooledTableClient {
         Self {
             pool,
             controller,
+            cluster_map: SharedClusterMap::default(),
             directory_fetcher: None,
             cache: Arc::new(TableDirectoryCache::new(cap)),
             is_platform: false,
@@ -182,24 +183,22 @@ impl PooledTableClient {
         self.cache.clear();
     }
 
-    /// Refresh `AgentPool` endpoints and `group_leaders` from the controller discovery endpoint.
+    /// Refresh `AgentPool` endpoints and `group_leaders` via one non-blocking incremental
+    /// `/v1/ctrl/watch-delta` sync of the local [`SharedClusterMap`].
     ///
-    /// Returns `Ok(true)` when a controller is configured and topology was fetched, or
+    /// Returns `Ok(true)` when a controller is configured and topology was synced, or
     /// `Ok(false)` in direct (controller-less) mode. Never holds any lock across network I/O.
     pub fn refresh_topology(&self) -> Result<bool> {
         let Some(ctrl) = &self.controller else {
             return Ok(false);
         };
-        let reply = ctrl.discover(&DiscoverRequest {
-            since_revision: 0,
-            wait_timeout_ms: 0,
-        })?;
-        let eps = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
-        if !eps.is_empty() {
-            self.pool
-                .replace_topology(reply.revision, eps, &reply.replica_groups)?;
-        }
-        Ok(true)
+        self.cluster_map.sync(ctrl, 0)?;
+        self.cluster_map.read(|state| {
+            if state.agents().len() > 0 {
+                state.publish_to_pool(&self.pool)?;
+            }
+            Ok(true)
+        })
     }
 
     /// Ensure `AgentPool` has a ready leader mapping for every `ReplicaGroupId` referenced by

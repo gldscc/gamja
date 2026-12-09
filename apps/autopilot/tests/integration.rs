@@ -690,7 +690,7 @@ fn start_mock_controller(
                     let leaf = ca.sign_leaf(&LeafCertSpec { serial: 10, role: PeerRole::Autopilot, node_id: &p.node_id, dns_names: &p.dns_names, ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)], pubkey_sec1: &p.pubkey_sec1, ttl_secs: LEAF_CERT_TTL_SECS, now_unix_secs: s }).unwrap();
                     raw_ok(format!(r#"{{"cluster_id":{},"role":"autopilot","node_id":{},"serial":10,"ca_cert_pem":{},"cert_pem":{},"issued_at_ms":{},"expires_at_ms":{}}}"#, to_j(&ca.cluster_id()), to_j(&p.node_id), to_j(&st.ca_pem), to_j(&leaf.cert_pem), s * 1000, (s + LEAF_CERT_TTL_SECS) * 1000))
                 }
-                "/v1/ctrl/discover" => raw_ok(format!(r#"{{"revision":5,"leader_id":"{}","leader_addr":"https://127.0.0.1:7443","controller_seeds":[],"agents":{},"replica_groups":{}}}"#, rep(1).to_hex(), to_j(&g.agents), to_j(&g.groups))),
+                "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 5, &g.agents, &g.groups).unwrap()),
                 "/v1/ctrl/cluster/snapshot" => {
                     let mut agents = g.agents.clone();
                     if st.maint_active.load(Ordering::Acquire) { for a in agents.iter_mut().filter(|a| a.node_id == "node-maint") { if let Some(ls) = a.last_status.as_mut() { ls.in_flight_maintenance = vec![MaintenanceKind::Scrub]; } } }

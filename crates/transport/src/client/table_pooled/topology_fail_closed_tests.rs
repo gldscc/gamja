@@ -5,7 +5,7 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+    controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     table::{
         AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
@@ -201,7 +201,7 @@ fn run_fail_closed_case(all_sub_quorum_discovery: bool) -> Result<()> {
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
         let calls = Arc::clone(&calls_h);
         Box::pin(async move {
-            if req.path == "/v1/ctrl/discover" {
+            if req.path == "/v1/ctrl/watch-delta" {
                 calls.fetch_add(1, Ordering::AcqRel);
                 if !all_sub_quorum_discovery {
                     return ControllerHttpResponse::json(
@@ -218,18 +218,17 @@ fn run_fail_closed_case(all_sub_quorum_discovery: bool) -> Result<()> {
                     last_promotion_ms: 2,
                     sub_quorum_fail_closed: true,
                 };
-                let reply = DiscoverReply {
-                    revision: 2,
-                    leader_id: rep_a,
-                    leader_addr: "https://127.0.0.1:7443".into(),
-                    controller_seeds: vec![],
-                    agents: vec![
+                let reply = contracts::test_support::watch_delta_snapshot_body(
+                    &req.body,
+                    2,
+                    &[
                         agent_record(rep_a, "agent-a", addr_a, ReplicaRole::Primary),
                         agent_record(rep_b, "agent-b", addr_b, ReplicaRole::Follower),
                     ],
-                    replica_groups: vec![closed(group1, rep_a), closed(group2, rep_b)],
-                };
-                return ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap());
+                    &[closed(group1, rep_a), closed(group2, rep_b)],
+                )
+                .unwrap();
+                return ControllerHttpResponse::binary(200, reply);
             }
             ControllerHttpResponse::json(
                 404,

@@ -6,10 +6,9 @@ use super::{base_cfg, env_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{ControlDomainRevisions, DiscoverReply},
+    controller::ControlDomainRevisions,
     object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota},
-    replication::ReplicaId,
     security_shield::WormLockTarget,
 };
 use gamja_agent::{AgentNode, lifecycle::scheduled_snapshot_id};
@@ -684,17 +683,10 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
         Box::pin(async move {
             let rev = rev_h.load(Ordering::Acquire);
             match req.path.as_str() {
-                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&DiscoverReply {
-                        revision: rev,
-                        leader_id: ReplicaId([1u8; 16]),
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: vec![],
-                        replica_groups: vec![],
-                    })
-                    .unwrap(),
+                    contracts::test_support::watch_delta_snapshot_body(&req.body, rev, &[], &[])
+                        .unwrap(),
                 ),
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,

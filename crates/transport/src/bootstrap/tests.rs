@@ -1,6 +1,6 @@
 use super::*;
 use contracts::{
-    controller::DiscoverReply,
+    controller::ClusterMapEpoch,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use model::env;
@@ -187,7 +187,7 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
 
 const DISCOVERY_GROUP_COUNT: u16 = 1024;
 
-fn discovery_snapshot(group_count: u16) -> DiscoverReply {
+fn discovery_snapshot(group_count: u16) -> ClusterMapEpoch {
     let mut agents = Vec::new();
     let mut replica_groups = Vec::new();
     for group in 1..=group_count {
@@ -229,13 +229,13 @@ fn discovery_snapshot(group_count: u16) -> DiscoverReply {
         });
     }
     agents.reverse();
-    DiscoverReply {
+    ClusterMapEpoch {
+        epoch: 1,
         revision: 7,
-        leader_id: ReplicaId([1; 16]),
-        leader_addr: "https://127.0.0.1:7443".into(),
-        controller_seeds: vec![],
+        min_term: 1,
         agents,
         replica_groups,
+        unavailable_replicas: vec![],
     }
 }
 
@@ -311,7 +311,7 @@ fn table_directory_cache_miss_applies_large_discovery_snapshot() -> Result<()> {
     use std::sync::atomic::AtomicUsize;
 
     let reply = discovery_snapshot(DISCOVERY_GROUP_COUNT);
-    let discovery_body = serde_json::to_vec(&reply).unwrap();
+    let snapshot = reply.clone();
     let table_id = TableId(42);
     let partition = PartitionRange {
         table_id,
@@ -332,10 +332,15 @@ fn table_directory_cache_miss_applies_large_discovery_snapshot() -> Result<()> {
     let observed = Arc::clone(&requests);
     let handler: Arc<ControllerHandler> = Arc::new(move |req: ControllerHttpRequest| {
         let body = match (observed.fetch_add(1, Ordering::Relaxed), req.path.as_str()) {
-            (0, "/v1/ctrl/discover") => {
-                let request: DiscoverRequest = serde_json::from_slice(&req.body).unwrap();
-                assert_eq!(request, DiscoverRequest::default());
-                discovery_body.clone()
+            (0, "/v1/ctrl/watch-delta") => {
+                let body = contracts::test_support::watch_delta_snapshot_body(
+                    &req.body,
+                    snapshot.revision,
+                    &snapshot.agents,
+                    &snapshot.replica_groups,
+                )
+                .unwrap();
+                return Box::pin(async move { ControllerHttpResponse::binary(200, body) });
             }
             (1, "/v1/ctrl/tables/directory") => {
                 let request: TableDirectoryRequest = serde_json::from_slice(&req.body).unwrap();
@@ -392,7 +397,7 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
         ControllerHttpRequest, ControllerHttpResponse, MultiplexServices, ServerConfig,
         start_controller_tls,
     };
-    use contracts::controller::{DiscoverReply, DiscoverRequest, EnrollK8sRequest, EnrollReply};
+    use contracts::controller::{EnrollK8sRequest, EnrollReply, WatchTopologyDeltaRequest};
     use pki::{enroll_k8s_pop_message, peer_principal, verify_pop};
     use std::{net::SocketAddr, path::PathBuf};
 
@@ -510,7 +515,7 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
                     };
                     ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
                 }
-                "/v1/ctrl/discover" => {
+                "/v1/ctrl/watch-delta" => {
                     let Some(peer) = req.peer else {
                         return ControllerHttpResponse::json(
                             401,
@@ -519,15 +524,11 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
                     };
                     assert_eq!(peer.role, PeerRole::GatewayS3);
                     assert_eq!(peer.node_id, "gw-s3-pod-0");
-                    let reply = DiscoverReply {
-                        revision: 7,
-                        leader_id: contracts::replication::ReplicaId([1; 16]),
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: vec![],
-                        replica_groups: vec![],
-                    };
-                    ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                    ControllerHttpResponse::binary(
+                        200,
+                        contracts::test_support::watch_delta_snapshot_body(&req.body, 7, &[], &[])
+                            .unwrap(),
+                    )
                 }
                 _ => ControllerHttpResponse::json(
                     404,
@@ -549,7 +550,7 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
     // 1. Non-enrollment route MUST still be rejected with 401 when no client cert is presented.
     let unauth_discover = pinned_https_post_json(
         &origin,
-        "/v1/ctrl/discover",
+        "/v1/ctrl/watch-delta",
         ca_pin,
         br#"{"since_revision":0,"wait_timeout_ms":0}"#,
         Duration::from_secs(5),
@@ -592,9 +593,11 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
         enrolled.cert_pem.as_bytes(),
         kp.key_pem.as_bytes(),
     )?;
-    let disc = mtls.discover(&DiscoverRequest {
+    let disc = mtls.watch_topology_delta(&WatchTopologyDeltaRequest {
         since_revision: 0,
         wait_timeout_ms: 0,
+        max_delta_entries: None,
+        snapshot_cursor: None,
     })?;
     assert_eq!(disc.revision, 7);
 

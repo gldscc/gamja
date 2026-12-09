@@ -1,9 +1,9 @@
 //! Mode-specific bootstrap strategies (`DirectAgentStrategy` and `ClusterStrategy`).
 
 use super::{
-    ActiveBootstrapMode, BootstrapHandle, BootstrapMode, BootstrapWorkers,
-    DEFAULT_K8S_SA_TOKEN_FILE, ENV_K8S_SA_TOKEN_FILE, PkiMaterial, TlsReloadCallback,
-    agents_to_endpoints_with_groups, config::resolve_ca_pin_with, parse_direct_agent_endpoint,
+    ActiveBootstrapMode, BootstrapHandle, BootstrapMode, BootstrapWorkers, ClusterMapState,
+    DEFAULT_K8S_SA_TOKEN_FILE, ENV_K8S_SA_TOKEN_FILE, PkiMaterial, SharedClusterMap,
+    TlsReloadCallback, config::resolve_ca_pin_with, parse_direct_agent_endpoint,
     pki_files::load_existing_pki, renew_and_reload, resolve_first_addr, sleep_interruptible,
     write_pki_files_atomic,
 };
@@ -11,7 +11,7 @@ use crate::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
     control::{ControllerClient, read_file},
 };
-use contracts::controller::{DiscoverRequest, MAX_DISCOVER_WAIT_MS};
+use contracts::controller::MAX_DISCOVER_WAIT_MS;
 use model::{Error, JitterSchedule, Result, crypto::ct_eq_32, env, fs::read_text};
 use parking_lot::RwLock;
 use pki::{JoinToken, cert_pem_sha256_pin, now_secs};
@@ -132,6 +132,7 @@ impl BootstrapStrategy for DirectAgentStrategy {
             mode: ActiveBootstrapMode::DirectAgent,
             agent_pool,
             controller: None,
+            cluster_map: SharedClusterMap::default(),
             pki: Some(Arc::new(RwLock::new(pki_material))),
             dns_names: Vec::new(),
             ip_addrs: Vec::new(),
@@ -180,7 +181,8 @@ impl BootstrapStrategy for ClusterStrategy {
             &pki_material.cert_pem,
             &pki_material.key_pem,
         )?;
-        let (agent_pool, initial_revision) = init_discovery_pool(&controller, pool_cfg)?;
+        let cluster_map = SharedClusterMap::default();
+        let agent_pool = init_discovery_pool(&controller, &cluster_map, pool_cfg)?;
 
         let pki_slot = Arc::new(RwLock::new(pki_material));
         let workers = BootstrapWorkers::start(
@@ -189,7 +191,7 @@ impl BootstrapStrategy for ClusterStrategy {
                     stop,
                     controller.clone(),
                     agent_pool.clone(),
-                    initial_revision,
+                    cluster_map.clone(),
                     self.discover_wait_ms,
                 )
             },
@@ -213,6 +215,7 @@ impl BootstrapStrategy for ClusterStrategy {
             mode: ActiveBootstrapMode::Cluster,
             agent_pool,
             controller: Some(controller),
+            cluster_map,
             pki: Some(pki_slot),
             dns_names: self.dns_names,
             ip_addrs: self.ip_addrs,
@@ -326,31 +329,25 @@ impl ClusterStrategy {
 
 fn init_discovery_pool(
     controller: &ControllerClient,
+    cluster_map: &SharedClusterMap,
     pool_cfg: AgentPoolConfig,
-) -> Result<(AgentPool, u64)> {
-    // Initial non-blocking discovery snapshot to populate AgentPool immediately.
-    let initial_reply = controller.discover(&DiscoverRequest {
-        since_revision: 0,
-        wait_timeout_ms: 0,
-    })?;
-    let initial_endpoints =
-        agents_to_endpoints_with_groups(&initial_reply.agents, &initial_reply.replica_groups);
-    let agent_pool = AgentPool::new(initial_endpoints.clone(), pool_cfg)?;
-    if initial_reply.revision > 0 || !initial_reply.replica_groups.is_empty() {
-        let _ = agent_pool.replace_topology(
-            initial_reply.revision,
-            initial_endpoints,
-            &initial_reply.replica_groups,
-        );
-    }
-    Ok((agent_pool, initial_reply.revision))
+) -> Result<AgentPool> {
+    // Initial non-blocking full-resync watch to populate AgentPool immediately.
+    cluster_map.sync(controller, 0)?;
+    cluster_map.read(|state| {
+        let agent_pool = AgentPool::new(state.endpoints(), pool_cfg)?;
+        if state.revision() > 0 || state.replica_groups().len() > 0 {
+            state.publish_to_pool(&agent_pool)?;
+        }
+        Ok(agent_pool)
+    })
 }
 
 fn spawn_discovery_worker(
     stop: Arc<AtomicBool>,
     controller: ControllerClient,
     pool: AgentPool,
-    initial_rev: u64,
+    cluster_map: SharedClusterMap,
     discover_wait_ms: u64,
 ) -> Result<thread::JoinHandle<()>> {
     let step_wait = discover_wait_ms.min(MAX_DISCOVER_WAIT_MS).min(500);
@@ -359,17 +356,17 @@ fn spawn_discovery_worker(
     let handle = thread::Builder::new()
         .name("gamja-discover".into())
         .spawn(move || {
-            let mut rev = initial_rev;
+            let mut published = cluster_map.read(ClusterMapState::revision);
             sleep_interruptible(&stop, wait_schedule.initial_phase());
             // Acquire pairs with the Release store in `BootstrapWorkers::drop`.
             while !stop.load(Ordering::Acquire) {
                 let wait_ms = next_discover_wait_ms(&mut wait_schedule);
-                poll_discovery_once(
+                watch_topology_once(
                     &stop,
                     &controller,
                     &pool,
-                    &mut rev,
-                    wait_ms,
+                    &cluster_map,
+                    (wait_ms, &mut published),
                     &mut retry_schedule,
                 );
             }
@@ -387,27 +384,28 @@ pub(super) fn next_discover_wait_ms(schedule: &mut JitterSchedule) -> u64 {
         .clamp(1, MAX_DISCOVER_WAIT_MS)
 }
 
-fn poll_discovery_once(
+/// One incremental `/v1/ctrl/watch-delta` step. Publishes to `pool` whenever the shared map's
+/// revision moved past `published`, including advances applied by other local consumers.
+fn watch_topology_once(
     stop: &AtomicBool,
     controller: &ControllerClient,
     pool: &AgentPool,
-    rev: &mut u64,
-    step_wait: u64,
+    cluster_map: &SharedClusterMap,
+    (step_wait, published): (u64, &mut u64),
     retry_schedule: &mut JitterSchedule,
 ) {
-    let Ok(reply) = controller.discover(&DiscoverRequest {
-        since_revision: *rev,
-        wait_timeout_ms: step_wait,
-    }) else {
+    if cluster_map.sync(controller, step_wait).is_err() {
         sleep_interruptible(stop, retry_schedule.next_interval());
         return;
-    };
-    if reply.revision <= *rev {
-        return;
     }
-    *rev = reply.revision;
-    let eps = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
-    let _ = pool.replace_topology(*rev, eps, &reply.replica_groups);
+    cluster_map.read(|state| {
+        if state.is_loaded()
+            && state.revision() != *published
+            && state.publish_to_pool(pool).is_ok()
+        {
+            *published = state.revision();
+        }
+    });
 }
 
 struct RenewalWorkerConfig {

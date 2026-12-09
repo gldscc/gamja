@@ -2181,7 +2181,7 @@ impl TlsClusterHarness {
                 };
                 let z32 = [0u8; 32];
                 match req.path.as_str() {
-                    "/v1/ctrl/discover" => ok(&json!({"revision":1,"leader_id":rep1,"leader_addr":"https://127.0.0.1:7443","controller_seeds":[],"agents":agents,"replica_groups":groups})),
+                    "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &agents, &groups).unwrap()),
                     "/v1/ctrl/cluster/snapshot" => ok(&json!({"cluster_id":"tls-cluster","revision":1,"term":1,"committed_order":1,"applied_order":1,"leader_id":rep1,"leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":agents,"replica_groups":groups,"ca_sha256_pin":z32,"active_join_tokens":0,"issued_certs_count":3,"audit_head_seq":1,"audit_head_hash":z32,"captured_at_ms":1700000000000u64})),
                     "/v1/ctrl/tables/create" => { let mut p: CreateTableRequest = js(&req.body); let mut g = ts.lock().unwrap(); let tid = TableId(g.next_id); g.next_id += 1; p.schema.id = tid; g.by_name.insert(p.schema.name.clone(), p.schema.clone()); g.by_id.insert(tid.0, p.schema.clone()); ok(&json!({"schema": p.schema, "directory": mk_dir(tid)})) }
                     "/v1/ctrl/tables/describe" => { let p: DescribeTableRequest = js(&req.body); let g = ts.lock().unwrap(); p.table_id.and_then(|id| g.by_id.get(&id.0).cloned()).or_else(|| p.table_name.as_deref().and_then(|n| g.by_name.get(n).cloned())).map_or_else(nf, |s| ok(&json!({"directory": mk_dir(s.id), "schema": s}))) }

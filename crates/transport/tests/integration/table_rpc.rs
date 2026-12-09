@@ -1,7 +1,7 @@
 use super::common::{TestCerts, mtls_addr};
 use contracts::{
     admission::Credits,
-    controller::{AgentRecord, DiscoverReply, DiscoverRequest, ReplicaGroupRecord},
+    controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     table::*,
 };
@@ -873,18 +873,11 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             let (dc, sc, d1, d2, sk, ag, gr) = &*st;
             let ok = |v: Vec<u8>| ControllerHttpResponse::json(200, v);
             match req.path.as_str() {
-                "/v1/ctrl/discover" => {
-                    let _: DiscoverRequest = serde_json::from_slice(&req.body).unwrap();
-                    ok(serde_json::to_vec(&DiscoverReply {
-                        revision: 2,
-                        leader_id: r1,
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: ag.clone(),
-                        replica_groups: gr.clone(),
-                    })
-                    .unwrap())
-                }
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
+                    200,
+                    contracts::test_support::watch_delta_snapshot_body(&req.body, 2, ag, gr)
+                        .unwrap(),
+                ),
                 "/v1/ctrl/tables/create" => {
                     let p: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
                     p.validate().unwrap();

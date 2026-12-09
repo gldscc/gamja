@@ -1220,17 +1220,10 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                     )
                     .unwrap(),
                 ),
-                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&contracts::controller::DiscoverReply {
-                        revision: 1,
-                        leader_id: ReplicaId([1u8; 16]),
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: vec![],
-                        replica_groups: vec![],
-                    })
-                    .unwrap(),
+                    contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &[], &[])
+                        .unwrap(),
                 ),
                 "/v1/ctrl/ops/runtime-limits" => ControllerHttpResponse::json(
                     200,
