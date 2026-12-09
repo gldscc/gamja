@@ -7,31 +7,49 @@ use std::sync::{Arc, atomic::AtomicUsize};
 
 const LOANS: usize = 2;
 const MAX: usize = model::cdc::MAX_BYTES;
-const _: () = assert!((LOANS + 1) * MAX < READ_BYTES);
+const LOAN_BYTES: usize = LOANS * MAX;
+const _: () = assert!(LOAN_BYTES + MAX <= READ_BYTES);
 
 pub(super) struct Scope {
     available_credits: CachePadded<AtomicUsize>,
     waiters: CachePadded<AtomicUsize>,
     wait_lock: CachePadded<Mutex<()>>,
     available: Condvar,
-    _memory: MemoryLease,
+    memory: MemoryLease,
     snapshot: Snapshot,
     counters: Arc<FrameCounters>,
 }
 impl Scope {
     pub fn new(memory: MemoryLease, snapshot: Snapshot, counters: Arc<FrameCounters>) -> Arc<Self> {
+        debug_assert!(memory.bytes() >= LOAN_BYTES + MAX);
         Arc::new(Self {
             available_credits: CachePadded::new(AtomicUsize::new(LOANS)),
             waiters: CachePadded::new(AtomicUsize::new(0)),
             wait_lock: CachePadded::new(Mutex::new(())),
             available: Condvar::new(),
-            _memory: memory,
+            memory,
             snapshot,
             counters,
         })
     }
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+    pub fn prefetch_bytes(&self) -> usize {
+        // Prior batches may still have two retained chunk owners when the next batch is fetched.
+        self.memory.bytes() - LOAN_BYTES
+    }
+    pub fn reserve_prefetch_overflow(
+        &self,
+        first_extent_bytes: usize,
+    ) -> Result<Option<MemoryLease>> {
+        // Only a cold delta base can make a single extent exceed the frame prefetch budget.
+        // Hold the supplemental lease through decoding. The result fits in the regular scope.
+        first_extent_bytes
+            .checked_sub(self.prefetch_bytes())
+            .filter(|&bytes| bytes > 0)
+            .map(|bytes| self.snapshot.reserve_memory(bytes))
+            .transpose()
     }
     pub fn acquire(self: &Arc<Self>) -> Loan {
         loop {
