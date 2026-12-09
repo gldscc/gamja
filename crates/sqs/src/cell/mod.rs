@@ -185,6 +185,7 @@ pub struct QueueRuntime {
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
     pub(crate) delayed_count: AtomicUsize,
+    pub(crate) write_fence: parking_lot::RwLock<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +245,7 @@ impl QueueRuntime {
         queue: &QueueRecord,
         req: SendMessageInput<'_>,
     ) -> SqsResult<SendMessageResp> {
+        let _write_guard = self.acquire_write_guard()?;
         let body_len = req.message_body.len();
         if body_len > queue.max_message_size {
             return Err(SqsError::invalid_param(format!(
@@ -488,6 +490,14 @@ impl QueueRuntime {
     }
 
     pub fn purge(&self) -> SqsResult<()> {
+        let fenced = self.write_fence.write();
+        if *fenced {
+            return Err(SqsError::non_existent_queue());
+        }
+        self.purge_inner()
+    }
+
+    pub(super) fn purge_inner(&self) -> SqsResult<()> {
         let mut timers = Vec::new();
         for cell_lock in &self.cells {
             let mut shard = cell_lock.lock();
@@ -531,6 +541,7 @@ impl QueueRuntime {
         seq: u64,
         payload: &PayloadStorage,
     ) -> SqsResult<()> {
+        let _write_guard = self.acquire_write_guard()?;
         self.durable.delete_message(&self.qhash, cell, seq)?;
         self.durable.release_payload(payload);
         Ok(())

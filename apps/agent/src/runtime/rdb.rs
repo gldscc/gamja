@@ -28,6 +28,15 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
         Ok(shard.engine_composition_store().0)
     }
 
+    fn pin_store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
+        let shard = self.router.pin_key_healthy(shard_key)?;
+        Ok(shard.engine_composition_store().0)
+    }
+
+    fn unpin_shard(&self, shard_key: &[u8]) -> Result<()> {
+        self.router.unpin_key(shard_key)
+    }
+
     fn durability_for_store(&self, store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
         let id = store.id();
         let shards = self.router.shards();

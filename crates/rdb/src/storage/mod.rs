@@ -22,6 +22,16 @@ pub trait RdbStoreRouter: Send + Sync {
     /// Resolve the healthy [`volume::Store`] owning the logical database-root shard key.
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>>;
 
+    /// Resolve and durably pin the healthy [`volume::Store`] owning `shard_key` for write paths.
+    fn pin_store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
+        self.store_for_shard(shard_key)
+    }
+
+    /// Reclaim any durable route pin after a root database family has been dropped and reclaimed.
+    fn unpin_shard(&self, _shard_key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// Resolve the shard-scoped [`KvDurabilityPort`] owning `store` (defaults to standalone no-op).
     fn durability_for_store(&self, _store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
         Ok(Arc::new(NoopKvDurabilityPort))

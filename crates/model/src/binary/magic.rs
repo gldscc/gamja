@@ -204,6 +204,8 @@ define_magics! {
     PoolTelemetryRollupBucket => b"TRB1",
     /// Pool telemetry ring rollup envelope sealed frame (`crates/pool/src/telemetry_rollup/types.rs`).
     PoolTelemetryRingEnvelope => b"TRE1",
+    /// Pool MicroStore durable shard route pin (`crates/pool/src/microstore/routing.rs`).
+    PoolMicroStoreRoute => b"GJMSR1",
 
     // --- Auth & NFS state (crates/auth, crates/nfs) ---
     /// Auth authority master key record (`crates/auth/src/records/mod.rs`).
@@ -389,7 +391,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 111);
+        assert_eq!(Magic::ALL.len(), 112);
     }
 
     #[test]

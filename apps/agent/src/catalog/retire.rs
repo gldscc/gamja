@@ -149,6 +149,7 @@ impl Catalog {
                         value: None,
                     });
                 }
+                self.microstore_router.unpin_dataset(ds)?;
                 self.records.apply(&changes)?;
             }
         }

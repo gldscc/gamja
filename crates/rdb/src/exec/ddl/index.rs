@@ -88,7 +88,7 @@ impl RdbEngine {
         };
 
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_database(root_db_id)?;
+        let store = self.pin_store_for_database(root_db_id)?;
         let durability = self
             .store_router
             .durability_for_store(&store)
@@ -251,7 +251,7 @@ impl RdbEngine {
         };
 
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_database(root_db_id)?;
+        let store = self.pin_store_for_database(root_db_id)?;
         let durability = self
             .store_router
             .durability_for_store(&store)

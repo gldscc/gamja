@@ -301,7 +301,11 @@ impl Catalog {
             if is_follower {
                 return Ok(());
             }
-            if let Err(error) = self.initialize(&record) {
+            if let Err(error) = self
+                .microstore_router
+                .pin_dataset_healthy(DatasetId(record.container.dataset))
+                .and_then(|_| self.initialize(&record))
+            {
                 if capacity_error(&error) || matches!(error, Error::Conflict(_)) {
                     model::log::warn(
                         "gamja-agent",
@@ -435,7 +439,11 @@ impl Catalog {
             let f = if self.root_nfs_dataset == Some(dataset.0) {
                 self.pool.filesystem(dataset, create)?
             } else {
-                let shard = self.microstore_router.shard_for_dataset_healthy(dataset)?;
+                let shard = if create {
+                    self.microstore_router.pin_dataset_healthy(dataset)?
+                } else {
+                    self.microstore_router.shard_for_dataset_healthy(dataset)?
+                };
                 shard.filesystem(dataset, create)?
             };
             f.set_inode_limit(LOCAL_INODE_MAX)?;

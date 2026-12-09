@@ -12,8 +12,9 @@ mod scope;
 pub(crate) mod tier;
 
 pub use branch::{
-    BlockBranchVolume, clone_volume_cow_branch, get_block_volume, list_block_volumes,
-    open_volume_cow_branch, restore_volume_cow_branch,
+    BlockBranchVolume, clone_volume_cow_branch, get_block_volume, has_live_block_volume,
+    list_block_volumes, open_volume_cow_branch, restore_volume_cow_branch,
+    visit_live_block_volumes,
 };
 pub use migration::{CowRelocation, RelocationAdmin};
 pub use tier::{ColdConfig, ColdStats, SCAN_INTERVAL as COLD_SCAN_INTERVAL};

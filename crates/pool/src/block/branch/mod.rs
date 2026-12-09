@@ -134,3 +134,52 @@ pub fn get_block_volume(
     }
     Ok(None)
 }
+
+/// Visit every non-retired block volume stripe persisted in `snap` without a 1,024-record cap.
+pub fn visit_live_block_volumes(
+    snap: &volume::Snapshot,
+    mut visit: impl FnMut(VolumeId) -> Result<()>,
+) -> Result<()> {
+    if !snap.may_contain_prefix(PREFIX) {
+        return Ok(());
+    }
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = snap.scan_prefix(PREFIX, cursor.as_deref(), 1)?;
+        let Some((key, val)) = page.entries.first() else {
+            break;
+        };
+        if !key.starts_with(PREFIX) {
+            break;
+        }
+        if key.len() == SCOPE_BYTES {
+            let vol_id = VolumeId(model::binary::read_bytes::<16>(
+                &key[SHARD_PREFIX_BYTES..SCOPE_BYTES],
+            )?);
+            let state = State::decode(val)?;
+            if state.status != Status::Retired {
+                visit(vol_id)?;
+            }
+            cursor = Some(scope_skip_cursor(key).to_vec());
+        } else if key.len() > SCOPE_BYTES {
+            cursor = Some(scope_skip_cursor(&key[..SCOPE_BYTES]).to_vec());
+        } else {
+            cursor = Some(key.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Return `true` if `store` still contains any non-retired block stripe for `volume`.
+pub fn has_live_block_volume(store: &Store, volume: VolumeId) -> Result<bool> {
+    volume.validate()?;
+    let snap = store.snapshot()?;
+    let mut found = false;
+    visit_live_block_volumes(&snap, |vol_id| {
+        if vol_id == volume {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}

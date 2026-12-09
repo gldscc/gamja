@@ -10,11 +10,15 @@
 mod health;
 mod provision;
 mod quorum_sync;
+mod routing;
+#[cfg(test)]
+mod routing_tests;
 mod shard;
 #[cfg(test)]
 mod tests;
 
 pub use provision::open_primary_shard_store;
+pub use routing::sqs_queue_route_key;
 
 use crate::{
     Pool,
@@ -234,21 +238,24 @@ impl MicroStoreShard {
 }
 
 /// Borrowed guard exposing the currently mounted [`MicroStoreShard`] slice without incrementing `Arc` refcounts.
-struct ShardSliceGuard(arc_swap::Guard<Arc<Vec<Arc<MicroStoreShard>>>>);
+struct ShardSliceGuard(arc_swap::Guard<Arc<routing::RouterTopology>>);
 
 impl Deref for ShardSliceGuard {
     type Target = [Arc<MicroStoreShard>];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.0.as_slice()
+        self.0.shards.as_slice()
     }
 }
 
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
-/// live hot-disk addition, single node-wide [`MemoryBudget`], and per-shard health isolation.
+/// live hot-disk addition, durable route pinning, single node-wide [`MemoryBudget`], and
+/// per-shard health isolation.
+///
+/// Canonical lock order: `add_lock` -> `route_lock` -> `registered_disks`.
 pub struct MicroStoreRouter {
-    shards: CachePadded<ArcSwap<Vec<Arc<MicroStoreShard>>>>,
+    topology: CachePadded<ArcSwap<routing::RouterTopology>>,
     config: MicroStoreConfig,
     memory_budget: Arc<MemoryBudget>,
     image_capacity: u64,
@@ -257,6 +264,9 @@ pub struct MicroStoreRouter {
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
     registered_disks: Mutex<BTreeSet<String>>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
+    route_lock: Mutex<()>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
     add_lock: Mutex<()>,
@@ -313,8 +323,10 @@ impl MicroStoreRouter {
             )?);
         }
 
+        let (topology, next_id) = routing::bootstrap_topology_and_routes(initial_shards, false)?;
+
         Ok(Self {
-            shards: CachePadded::new(ArcSwap::from_pointee(initial_shards)),
+            topology: CachePadded::new(ArcSwap::from_pointee(topology)),
             config,
             memory_budget,
             image_capacity,
@@ -322,6 +334,8 @@ impl MicroStoreRouter {
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             registered_disks: Mutex::new(seen_disks),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
+            route_lock: Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             add_lock: Mutex::new(()),
         })
@@ -375,7 +389,7 @@ impl MicroStoreRouter {
 
         let mut seen_disks = BTreeSet::new();
         seen_disks.insert(primary_disk.disk_id.clone());
-        let mut initial_shards = vec![Arc::new(MicroStoreShard {
+        let mut initial_shards = vec![MicroStoreShard {
             shard_id: 0,
             disk_id: primary_disk.disk_id.clone(),
             media_class: primary_disk.media_class,
@@ -384,7 +398,7 @@ impl MicroStoreRouter {
             store,
             owner: primary_owner,
             health: health::ShardHealthState::new(),
-        })];
+        }];
         let mut next_id = 1u32;
 
         if config.shard_count_for(&primary_disk)? > 1 {
@@ -417,8 +431,10 @@ impl MicroStoreRouter {
             )?);
         }
 
+        let (topology, next_id) = routing::bootstrap_topology_and_routes(initial_shards, true)?;
+
         Ok(Self {
-            shards: CachePadded::new(ArcSwap::from_pointee(initial_shards)),
+            topology: CachePadded::new(ArcSwap::from_pointee(topology)),
             config,
             memory_budget,
             image_capacity,
@@ -426,6 +442,8 @@ impl MicroStoreRouter {
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             registered_disks: Mutex::new(seen_disks),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
+            route_lock: Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             add_lock: Mutex::new(()),
         })
@@ -455,14 +473,14 @@ impl MicroStoreRouter {
 
     /// Borrow the currently mounted [`MicroStoreShard`] slice via wait-free `ArcSwap::load()`.
     pub fn shards(&self) -> impl Deref<Target = [Arc<MicroStoreShard>]> + '_ {
-        ShardSliceGuard(self.shards.load())
+        ShardSliceGuard(self.topology.load())
     }
 
     /// Return Shard `0` (the primary Raft-anchor shard of this node).
     pub fn primary_shard(&self) -> Arc<MicroStoreShard> {
-        let shards = self.shards.load();
-        debug_assert!(!shards.is_empty());
-        Arc::clone(&shards[0])
+        let topo = self.topology.load();
+        debug_assert!(!topo.shards.is_empty());
+        Arc::clone(&topo.shards[0])
     }
 
     /// Return Shard `0`'s serving [`Owner`].
@@ -472,27 +490,29 @@ impl MicroStoreRouter {
 
     /// Lookup a mounted shard by its numeric `shard_id`.
     pub fn shard_by_id(&self, shard_id: u32) -> Option<Arc<MicroStoreShard>> {
-        self.shards
-            .load()
-            .iter()
-            .find(|s| s.shard_id == shard_id)
-            .cloned()
+        self.topology.load().shard_by_id(shard_id)
     }
 
-    /// Deterministically route an arbitrary byte `key` via BLAKE3 rendezvous hashing.
+    /// Deterministically route an arbitrary byte `key` via pinned assignment or BLAKE3 rendezvous hashing.
     pub fn shard_for_key(&self, key: &[u8]) -> Arc<MicroStoreShard> {
-        self.route_with_domain(b"gamja/microstore/key/v1", key)
+        self.topology.load().resolve_key(key)
     }
 
-    /// Deterministically route a [`DatasetId`] via BLAKE3 rendezvous hashing.
+    /// Deterministically route a [`DatasetId`] via pinned assignment or BLAKE3 rendezvous hashing.
     pub fn shard_for_dataset(&self, id: DatasetId) -> Arc<MicroStoreShard> {
-        self.route_with_domain(b"gamja/microstore/dataset/v1", &id.0.to_be_bytes())
+        self.topology.load().resolve_dataset(id)
     }
 
     fn lock_disks(&self) -> Result<MutexGuard<'_, BTreeSet<String>>> {
         self.registered_disks
             .lock()
             .map_err(|_| Error::OutcomeUnknown("micro-store disk registry lock poisoned".into()))
+    }
+
+    pub(crate) fn lock_routes(&self) -> Result<MutexGuard<'_, ()>> {
+        self.route_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("micro-store route lock poisoned".into()))
     }
 
     /// Dynamically attach a new physical disk live without shutting down or blocking existing shards.
@@ -515,7 +535,7 @@ impl MicroStoreRouter {
 
         let mut candidate_next_id = self.next_shard_id.load(Ordering::Acquire);
         let disk_id = disk.disk_id.clone();
-        let new_shards = open_disk_shards(
+        let new_shards: Vec<Arc<MicroStoreShard>> = open_disk_shards(
             &self.config,
             disk,
             self.image_capacity,
@@ -523,7 +543,10 @@ impl MicroStoreRouter {
             &self.memory_budget,
             &mut candidate_next_id,
             false,
-        )?;
+        )?
+        .into_iter()
+        .map(Arc::new)
+        .collect();
         let added_ids: Vec<u32> = new_shards.iter().map(|s| s.shard_id).collect();
         let primary_rt = self.primary_shard().owner.runtime().clone();
         if let Some(coord) = primary_rt.quorum() {
@@ -535,47 +558,28 @@ impl MicroStoreRouter {
                 shard.owner.runtime().set_follower_mode();
             }
         }
-        self.lock_disks()?.insert(disk_id);
 
-        // Swap the live Arc<Vec<...>> atomically after all disk I/O has completed.
-        let current = self.shards.load();
-        let mut updated = Vec::with_capacity(current.len() + new_shards.len());
-        updated.extend(current.iter().cloned());
-        updated.extend(new_shards);
-        self.shards.store(Arc::new(updated));
+        // Serialize topology expansion with concurrent route pinning (`add_lock -> route_lock`),
+        // backfill-pinning any pre-existing shard data durably on each owning shard before exposing
+        // new shards.
+        let _route_guard = self.lock_routes()?;
+        let current = self.topology.load();
+        let discovered = routing::discover_unpinned_routes(&current)?;
+        routing::persist_shard_identities(&new_shards)?;
+        routing::persist_discovered_routes(&current, &discovered)?;
+
+        let mut updated = (**current).clone();
+        updated.dataset_routes.extend(discovered.datasets);
+        updated.key_routes.extend(discovered.keys);
+        updated.shards.extend(new_shards);
+
+        self.lock_disks()?.insert(disk_id);
+        self.topology.store(Arc::new(updated));
         self.next_shard_id
             .store(candidate_next_id, Ordering::Release);
 
         Ok(added_ids)
     }
-
-    fn route_with_domain(&self, domain: &[u8], key: &[u8]) -> Arc<MicroStoreShard> {
-        let shards = self.shards.load();
-        debug_assert!(!shards.is_empty());
-        rendezvous_select(shards.iter(), domain, key).unwrap_or_else(|| Arc::clone(&shards[0]))
-    }
-}
-
-pub(crate) fn rendezvous_select<'a>(
-    shards: impl Iterator<Item = &'a Arc<MicroStoreShard>>,
-    domain: &[u8],
-    key: &[u8],
-) -> Option<Arc<MicroStoreShard>> {
-    let mut best: Option<(u64, u32, &'a Arc<MicroStoreShard>)> = None;
-    for shard in shards {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(domain);
-        hasher.update(&shard.shard_id.to_be_bytes());
-        hasher.update(key);
-        let digest = hasher.finalize();
-        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest.as_bytes();
-        let score = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-        let rank = (score, shard.shard_id);
-        if best.is_none_or(|(bs, bi, _)| rank > (bs, bi)) {
-            best = Some((score, shard.shard_id, shard));
-        }
-    }
-    best.map(|(_, _, shard)| Arc::clone(shard))
 }
 
 fn validate_disk_id(disk_id: &str) -> Result<()> {

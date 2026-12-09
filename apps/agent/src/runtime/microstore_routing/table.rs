@@ -125,7 +125,8 @@ impl MicroStoreTableRouter {
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),
         }
-        let eng = self.engine_for_table(schema.id)?;
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let eng = self.resolve_shard_engine(&shard)?;
         eng.create_table(schema)?;
         self.name_index.insert(schema.name.clone(), schema.id);
         Ok(())
@@ -137,11 +138,20 @@ impl MicroStoreTableRouter {
         let _ddl = self.ddl_lock.lock();
         let eng = self.engine_for_table(table_id)?;
         let existing_name = eng.get_table_schema(table_id).ok().map(|s| s.name);
-        eng.delete_table(table_id)?;
-        if let Some(name) = existing_name {
-            self.name_index.remove(&name);
+        match eng.delete_table(table_id) {
+            Ok(()) => {
+                if let Some(name) = existing_name {
+                    self.name_index.remove(&name);
+                }
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+                Ok(())
+            }
+            Err(Error::NotFound) => {
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+                Err(Error::NotFound)
+            }
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     /// Fan out `list_tables` across all healthy [`MicroStoreShard`]s in deterministic `TableId` order.
@@ -347,7 +357,8 @@ impl TableSplitPort for MicroStoreTableRouter {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         let _ddl = self.ddl_lock.lock();
-        self.engine_for_table(schema.id)?
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        self.resolve_shard_engine(&shard)?
             .sync_table_schema(schema)?;
         self.name_index.insert(schema.name.clone(), schema.id);
         Ok(())
@@ -358,11 +369,20 @@ impl TableSplitPort for MicroStoreTableRouter {
         let _ddl = self.ddl_lock.lock();
         let eng = self.engine_for_table(table_id)?;
         let existing_name = eng.get_table_schema(table_id).ok().map(|s| s.name);
-        eng.drop_table_schema(table_id)?;
-        if let Some(name) = existing_name {
-            self.name_index.remove(&name);
+        match eng.drop_table_schema(table_id) {
+            Ok(()) => {
+                if let Some(name) = existing_name {
+                    self.name_index.remove(&name);
+                }
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+                Ok(())
+            }
+            Err(Error::NotFound) => {
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+                Err(Error::NotFound)
+            }
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 }
 
@@ -403,7 +423,8 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
                         let table_id = TableId(next_id);
                         next_id = next_id.saturating_add(1);
                         let schema = spec.to_table_schema(table_id, model::time::now_ms())?;
-                        let eng = self.engine_for_table(table_id)?;
+                        let shard = self.router.pin_key_healthy(&table_id.0.to_be_bytes())?;
+                        let eng = self.resolve_shard_engine(&shard)?;
                         eng.create_table(&schema)?;
                         self.name_index.insert(schema.name.clone(), schema.id);
                         ensured.push(EnsuredPlatformTable {

@@ -92,6 +92,16 @@ impl MicroStoreBlockRouter {
         self.shard_owner(&shard, block_shard)
     }
 
+    /// Resolve and durably pin the replicated owner for `(volume, block_shard)` on write/create paths.
+    pub fn owner_for_write(
+        &self,
+        volume: VolumeId,
+        block_shard: ShardId,
+    ) -> Result<Arc<ApprovedBlock>> {
+        let shard = self.router.pin_key_healthy(&volume.0)?;
+        self.shard_owner(&shard, block_shard)
+    }
+
     /// Resolve the backing [`MicroStoreShard`] for `volume`.
     pub fn shard_for_volume(&self, volume: VolumeId) -> Result<Arc<MicroStoreShard>> {
         self.router.shard_for_key_healthy(&volume.0)
@@ -239,12 +249,12 @@ impl BlockOwner for MicroStoreBlockRouter {
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        self.owner_for(access.volume, access.shard)?
+        self.owner_for_write(access.volume, access.shard)?
             .write(access, offset, input)
     }
 
     fn write_and_flush(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        self.owner_for(access.volume, access.shard)?
+        self.owner_for_write(access.volume, access.shard)?
             .write_and_flush(access, offset, input)
     }
 
@@ -281,7 +291,9 @@ impl BlockAdmin for MicroStoreBlockStripeAdmin {
     }
 
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
-        self.owner(volume)?.create(volume, epoch, bytes)
+        self.router
+            .owner_for_write(volume, self.shard)?
+            .create(volume, epoch, bytes)
     }
 
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
@@ -306,7 +318,14 @@ impl BlockAdmin for MicroStoreBlockStripeAdmin {
     }
 
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
-        self.owner(volume)?.delete(volume, epoch)
+        let shard = self.router.router.shard_for_key_healthy(&volume.0)?;
+        self.router
+            .shard_owner(&shard, self.shard)?
+            .delete(volume, epoch)?;
+        if !shard.has_live_block_volume(volume)? {
+            self.router.router.unpin_key(&volume.0)?;
+        }
+        Ok(())
     }
 
     fn import(&self) -> Option<&dyn BlockImport> {
@@ -346,7 +365,9 @@ impl BlockAdmin for MicroStoreBlockStripeAdmin {
 
 impl BlockImport for MicroStoreBlockStripeAdmin {
     fn begin_import(&self, import: RelocationImport, resume: bool) -> Result<RelocationTicket> {
-        self.owner(import.volume)?.begin_import(import, resume)
+        self.router
+            .owner_for_write(import.volume, self.shard)?
+            .begin_import(import, resume)
     }
 
     fn import_rows(
@@ -366,7 +387,8 @@ impl BlockImport for MicroStoreBlockStripeAdmin {
         sequence: u64,
         changes: &[RelocationChange<'_>],
     ) -> Result<()> {
-        self.owner(import.volume)?
+        self.router
+            .owner_for_write(import.volume, self.shard)?
             .import_batch(import, revision, sequence, changes)
     }
 
@@ -377,7 +399,8 @@ impl BlockImport for MicroStoreBlockStripeAdmin {
         sequence: u64,
         changes: &[RelocationChange<'_>],
     ) -> Result<()> {
-        self.owner(import.volume)?
+        self.router
+            .owner_for_write(import.volume, self.shard)?
             .import_reserved_batch(import, revision, sequence, changes)
     }
 
@@ -387,7 +410,8 @@ impl BlockImport for MicroStoreBlockStripeAdmin {
     }
 
     fn publish_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()> {
-        self.owner(import.volume)?
+        self.router
+            .owner_for_write(import.volume, self.shard)?
             .publish_import(import, revision, sequence)
     }
 }

@@ -232,6 +232,14 @@ impl RdbEngine {
             .map_err(RdbError::from_model_error)
     }
 
+    /// Resolve and durably pin the single authoritative shard [`Store`] owning `root_db_id` for writes.
+    pub(crate) fn pin_store_for_database(&self, root_db_id: u32) -> RdbResult<Arc<Store>> {
+        let key = shard_key_for_database(root_db_id);
+        self.store_router
+            .pin_store_for_shard(&key)
+            .map_err(RdbError::from_model_error)
+    }
+
     pub(crate) fn resolve_table_and_indexes(
         &self,
         session: &RdbSessionContext,
@@ -420,7 +428,11 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_database(root_db_id)?;
+        let store = if read_only {
+            self.store_for_database(root_db_id)?
+        } else {
+            self.pin_store_for_database(root_db_id)?
+        };
         let durability = self
             .store_router
             .durability_for_store(&store)
