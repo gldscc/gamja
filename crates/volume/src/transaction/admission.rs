@@ -34,6 +34,8 @@ struct JournalWaiter {
     // Identify the owner without retaining the Store that holds the coordinator.
     owner: Weak<Inner>,
     ready: Condvar,
+    #[cfg(test)]
+    before_recheck: Mutex<()>,
 }
 
 struct State {
@@ -83,6 +85,8 @@ impl NodeJournalAdmission {
             let signal = Arc::new(JournalWaiter {
                 owner: Arc::downgrade(&store.inner),
                 ready: Condvar::new(),
+                #[cfg(test)]
+                before_recheck: Mutex::new(()),
             });
             let ticket = queue.push_waiter(
                 class,
@@ -117,6 +121,12 @@ impl NodeJournalAdmission {
                 #[cfg(test)]
                 if !_waited.timed_out() {
                     state.wakeups += 1;
+                    // Let tests pause this waiter while other permits release their slots.
+                    if signal.before_recheck.try_lock().is_none() {
+                        parking_lot::MutexGuard::unlocked(&mut state, || {
+                            drop(signal.before_recheck.lock());
+                        });
+                    }
                 }
             };
             state.waiters -= 1;
@@ -489,6 +499,46 @@ mod tests {
             }
             drop((slot, other_held));
             assert_eq!(node.state.lock().wakeups, total);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn successful_grant_hands_second_available_slot_to_successor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "shared", 64 << 20, Limits::default());
+        let node = store.create_node_journal_admission(2, Duration::from_secs(2))?;
+        store.attach_node_journal_admission(node.clone())?;
+        let held = store.admit_journal()?;
+        let other_held = store.admit_journal()?;
+
+        thread::scope(|scope| -> Result<()> {
+            let admit = || with_class(Class::S3, || store.admit_journal());
+            let head = scope.spawn(admit);
+            wait_for_waiters(&node, 1);
+            let next = scope.spawn(admit);
+            wait_for_waiters(&node, 2);
+
+            let signal = node.state.lock().queue().unwrap().next().unwrap().1.clone();
+            // Both releases select the same head while it is paused before its recheck.
+            let pause = signal.before_recheck.lock();
+            drop((held, other_held));
+            {
+                let state = node.state.lock();
+                assert_eq!((state.appends, state.waiters), (0, 2));
+            }
+            drop(pause);
+
+            let first = head.join().unwrap()?;
+            let second = next
+                .join()
+                .unwrap()
+                .expect("head should wake its successor");
+            {
+                let state = node.state.lock();
+                assert_eq!((state.appends, state.waiters, state.wakeups), (SLOTS, 0, 2));
+            }
+            drop((first, second));
             Ok(())
         })
     }
