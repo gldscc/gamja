@@ -52,6 +52,35 @@ networkPolicy:
     matchLabels:
       kubernetes.io/metadata.name: kube-system
 
+# io_uring seccomp profile for the data plane. The storage engine requires io_uring with no
+# buffered fallback, and container runtimes' default seccomp profiles may deny it. The controller
+# (state store) runs under `seccompProfile: {type: Localhost, localhostProfile: gamja/gamja-io_uring.json}`,
+# which is deploy/seccomp/gamja-io_uring.json (Moby's default profile plus io_uring_setup,
+# io_uring_enter and io_uring_register only). Every other pod keeps RuntimeDefault; nothing
+# falls back to Unconfined. The node must hold that file at <kubeletRootDir>/seccomp/gamja/.
+# - provisioner: "daemonset" -> a capability-free root DaemonSet copies the chart's ConfigMap
+#   (rendered from deploy/seccomp/gamja-io_uring.json) to every matching node. Its hostPath
+#   volume needs a namespace whose Pod Security admission allows hostPath (privileged level).
+# - provisioner: "external"  -> you place the same file on every node yourself (node image,
+#   configuration management); the chart renders no installer.
+seccomp:
+  ioUring:
+    provisioner: daemonset
+    kubeletRootDir: /var/lib/kubelet
+    nodeSelector: {}
+    # Default: every node, so pods with any toleration find the profile.
+    tolerations:
+      - operator: Exists
+    resources:
+      requests:
+        cpu: 5m
+        memory: 8Mi
+        ephemeral-storage: 1Mi
+      limits:
+        cpu: 50m
+        memory: 32Mi
+        ephemeral-storage: 16Mi
+
 nodeSelector: {}
 affinity: {}
 topologySpreadConstraints: []

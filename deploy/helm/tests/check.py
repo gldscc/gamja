@@ -13,6 +13,11 @@ DEPLOY = Path(__file__).resolve().parents[2]
 HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
 CSI_CHART = HELM_CHART / "charts" / "csi"
+SECCOMP_PROFILE = DEPLOY / "seccomp" / "gamja-io_uring.json"
+IO_URING_SECCOMP = {"type": "Localhost", "localhostProfile": "gamja/gamja-io_uring.json"}
+# Pods whose binary opens a `volume` device (io_uring), by chart and component label.
+IO_URING_COMPONENTS = {HELM_CHART: {"agent", "format", "inspection"}, CTRL_CHART: {"controller"}, CSI_CHART: set()}
+POD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job"}
 RUBY_YAML_JSON = 'require "yaml"; require "json"; puts JSON.generate(YAML.load_stream(STDIN.read).compact)'
 
 
@@ -44,7 +49,53 @@ def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="stora
         if not ok:
             assert result.returncode, f"invalid values unexpectedly rendered: {values}"
             return result.stderr
-        return json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=result.stdout).stdout)
+        docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=result.stdout).stdout)
+        check_seccomp(docs, chart, values or {})
+        return docs
+
+
+def check_seccomp(docs, chart, values):
+    """Every render: only io_uring pods run the Localhost profile; it is deploy/seccomp's file."""
+    assert "Unconfined" not in json.dumps(docs), f"{chart.name}: a pod renders an Unconfined seccomp profile"
+    io_uring = IO_URING_COMPONENTS[chart]
+    for doc in docs:
+        if doc["kind"] not in POD_KINDS:
+            continue
+        template = doc["spec"]["template"]
+        spec = template["spec"]
+        component = template["metadata"]["labels"].get("app.kubernetes.io/component")
+        name = (doc["kind"], doc["metadata"]["name"])
+        actual = spec.get("securityContext", {}).get("seccompProfile")
+        privileged = any(c.get("securityContext", {}).get("privileged") for c in spec["containers"])
+        if component in io_uring:
+            assert actual == IO_URING_SECCOMP, (name, actual)
+        elif privileged:  # The CSI node plugin: the runtime never filters privileged containers.
+            assert actual is None, (name, actual)
+        else:
+            assert actual == {"type": "RuntimeDefault"}, (name, actual)
+        for container in spec.get("initContainers", []) + spec["containers"]:
+            assert "seccompProfile" not in container.get("securityContext", {}), (name, container["name"])
+    if not io_uring:
+        return
+    link = chart / "files" / "seccomp" / SECCOMP_PROFILE.name
+    assert link.is_symlink() and link.resolve() == SECCOMP_PROFILE, f"{link} must be a symlink to {SECCOMP_PROFILE}"
+    installer = [d for d in docs if d["metadata"].get("labels", {}).get("app.kubernetes.io/component") == "seccomp-installer"]
+    provisioner = values.get("seccomp", {}).get("ioUring", {}).get("provisioner", "daemonset")
+    if provisioner == "external":
+        assert not installer, f"{chart.name}: provisioner external must not render the installer"
+        return
+    assert sorted(d["kind"] for d in installer) == ["ConfigMap", "DaemonSet"], installer
+    profile = one(installer, "ConfigMap")["data"]
+    assert list(profile) == [SECCOMP_PROFILE.name]
+    assert profile[SECCOMP_PROFILE.name].encode() == SECCOMP_PROFILE.read_bytes(), (
+        f"{chart.name}: rendered seccomp profile diverges from {SECCOMP_PROFILE}")
+    ds = one(installer, "DaemonSet")["spec"]["template"]["spec"]
+    kubelet_root = values.get("seccomp", {}).get("ioUring", {}).get("kubeletRootDir", "/var/lib/kubelet")
+    host = {"path": f"{kubelet_root.rstrip('/')}/seccomp/gamja", "type": "DirectoryOrCreate"}
+    assert [v["hostPath"] for v in ds["volumes"] if "hostPath" in v] == [host], ds["volumes"]
+    sec = ds["containers"][0]["securityContext"]
+    assert sec["capabilities"]["drop"] == ["ALL"] and sec["allowPrivilegeEscalation"] is False
+    assert not sec.get("privileged") and not ds.get("hostNetwork") and not ds.get("hostPID")
 
 
 def all_of(docs, kind):
@@ -122,7 +173,7 @@ def check_controller_chart(bin_dir: Path) -> int:
     assert np1["policyTypes"] == ["Ingress", "Egress"]
     assert np1["egress"] == []
 
-    cm1 = one(single, "ConfigMap")["data"]
+    cm1 = one(single, "ConfigMap", suffix="-config")["data"]
     assert list(cm1.keys()) == ["controller-0.json"]
     with tempfile.TemporaryDirectory(prefix="gamja-ctrl-cfg-") as d:
         p = Path(d) / "controller-0.json"
@@ -133,7 +184,7 @@ def check_controller_chart(bin_dir: Path) -> int:
     ha = render({**base_values, "replicas": 3}, chart=CTRL_CHART, namespace="gamja-control")
     sts3 = one(ha, "StatefulSet")["spec"]
     assert sts3["replicas"] == 3
-    cm3 = one(ha, "ConfigMap")["data"]
+    cm3 = one(ha, "ConfigMap", suffix="-config")["data"]
     assert sorted(cm3.keys()) == ["controller-0.json", "controller-1.json", "controller-2.json"]
     np3 = one(ha, "NetworkPolicy")["spec"]
     assert len(np3["egress"]) == 2  # peer :7443 mesh + DNS :53
@@ -270,12 +321,37 @@ def check_csi_chart(bin_dir: Path) -> int:
     return 2
 
 
+def check_seccomp_provisioners():
+    """render() asserts the profile split; here: both provisioners for every io_uring workload."""
+    storage = {"volumeMode": "Filesystem", "imageCapacityBytes": 1073741824}
+    format_job = {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "sec01"}
+    cases = [
+        ({}, ["StatefulSet"]),
+        ({"daemon": {"enabled": False}, "storage": storage, "formatJob": format_job}, ["Job"]),
+        ({"daemon": {"enabled": False}, "inspectionJob": {"enabled": True, "operationId": "sec02"}}, ["Job"]),
+    ]
+    for values, expected in cases:
+        for seccomp in ({"provisioner": "external"}, {"provisioner": "daemonset", "kubeletRootDir": "/var/lib/k0s/kubelet/"}):
+            docs = render({**values, "seccomp": {"ioUring": seccomp}})
+            localhost = sorted(
+                d["kind"] for d in docs
+                if d["kind"] in POD_KINDS and d["spec"]["template"]["spec"]["securityContext"].get("seccompProfile") == IO_URING_SECCOMP
+            )
+            assert localhost == expected, (values, localhost)
+    ctrl = {"networkPolicy": {"ingressClients": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/part-of": "gamja"}}]}}
+    external = render({**ctrl, "seccomp": {"ioUring": {"provisioner": "external"}}}, chart=CTRL_CHART, namespace="gamja-control")
+    assert one(external, "StatefulSet")["spec"]["template"]["spec"]["securityContext"]["seccompProfile"] == IO_URING_SECCOMP
+    assert not all_of(external, "DaemonSet")
+    installer = one(render(ctrl, chart=CTRL_CHART, namespace="gamja-control"), "DaemonSet")
+    assert installer["spec"]["selector"]["matchLabels"]["app.kubernetes.io/component"] == "seccomp-installer"
+
+
 def check_agent_pod_security(docs):
     sts = one(docs, "StatefulSet", suffix="-agent")["spec"]
     assert sts["updateStrategy"] == {"type": "OnDelete"}
     spec = sts["template"]["spec"]
     assert spec["automountServiceAccountToken"] is False
-    assert spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert spec["securityContext"]["seccompProfile"] == IO_URING_SECCOMP
     assert not spec.get("hostNetwork", False) and not spec.get("hostPID", False)
     c = spec["containers"][0]
     sec = c["securityContext"]
@@ -688,6 +764,8 @@ def main():
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxSpoolBytes": 1024}},
         {"idVault": {"enabled": True, "replicaCount": 2}},
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "spoolSizeLimit": "1Gi"}},
+        {"seccomp": {"ioUring": {"provisioner": "none"}}},
+        {"seccomp": {"ioUring": {"provisioner": "daemonset", "kubeletRootDir": "var/lib/kubelet"}}},
     ]
     for proto in ("s3", "registry"):
         for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:
@@ -711,6 +789,7 @@ def main():
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
 
+    check_seccomp_provisioners()
     csi_rejections = check_csi_chart(bin_dir)
     total_rejections = ctrl_rejections + len(invalid) + 6 + csi_rejections
     print(

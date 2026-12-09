@@ -21,6 +21,12 @@ helm upgrade --install gamja-controller oci://ghcr.io/gldscc/charts/gamja-contro
 - Single-node mode (`replicas: 1`) auto-generates its Root CA and controller certificate on first startup.
 - Three-node mode (`replicas: 3`) requires initializing the ensemble PKI once with `gamja-controller init` and placing the generated `/var/lib/gamja/controller/pki` files into each replica's PVC before starting.
 
+## io_uring seccomp profile (node requirement)
+
+`gamja-controller` keeps its state store on io_uring with no buffered fallback, so its Pods run under `seccompProfile: {type: Localhost, localhostProfile: gamja/gamja-io_uring.json}` instead of `RuntimeDefault`, and never `Unconfined`. The profile is [`deploy/seccomp/gamja-io_uring.json`](../seccomp/gamja-io_uring.json) (Moby's default profile plus `io_uring_setup`, `io_uring_enter`, and `io_uring_register`), read through the chart symlink `files/seccomp/gamja-io_uring.json`. Kubelet loads it from `<kubelet-root>/seccomp/gamja/gamja-io_uring.json`. `seccomp.ioUring.provisioner: daemonset` (default) renders a capability-free UID 0 DaemonSet that copies it there through `hostPath`, so the namespace's Pod Security admission must allow `hostPath`. `external` renders no installer and expects you to place the same file on each node. See [the MSA chart's section](../helm/README.md#io_uring-seccomp-profile-node-requirement) for details.
+
+**한국어 요약:** `gamja-controller`는 상태 저장소에 `io_uring`을 사용하므로 `RuntimeDefault` 대신 `Localhost` 프로필 `gamja/gamja-io_uring.json`으로 실행하며 `Unconfined`로 폴백하지 않습니다. 원본은 `deploy/seccomp/gamja-io_uring.json` 하나입니다. 기본값 `seccomp.ioUring.provisioner: daemonset`은 DaemonSet이 각 노드의 `<kubelet-root>/seccomp/gamja/`에 프로필을 복사하고(`hostPath` 허용 필요), `external`은 운영자가 같은 파일을 직접 배치해야 합니다.
+
 ## Zero-Touch Kubernetes SA Auto-Enrollment (`k8sEnroll`)
 
 Enable `k8sEnroll.enabled: true` so `deploy/helm` Pods enroll automatically via `POST /v1/ctrl/enroll-k8s` using read-only projected `serviceAccountToken`s (`audience: gamja-enroll`, `expirationSeconds: 600`) without manual `GAMJA_JOIN_TOKEN` Secrets:

@@ -120,3 +120,32 @@ app.kubernetes.io/component: controller
 -}}
 {{- $cfg | toPrettyJson -}}
 {{- end -}}
+
+{{- /* The controller state store uses io_uring: the deploy/seccomp/gamja-io_uring.json Localhost
+profile (files/seccomp symlink). Never Unconfined. */}}
+{{- define "controller.ioUringSeccompProfile" -}}
+seccompProfile:
+  type: Localhost
+  localhostProfile: gamja/gamja-io_uring.json
+{{- end -}}
+
+{{- define "controller.ioUringSeccompJson" -}}
+{{- $profile := .Files.Get "files/seccomp/gamja-io_uring.json" -}}
+{{- if not $profile -}}
+{{- fail "files/seccomp/gamja-io_uring.json is missing; it must be the symlink to deploy/seccomp/gamja-io_uring.json" -}}
+{{- end -}}
+{{- $profile -}}
+{{- end -}}
+
+{{- define "controller.seccompInstallerSelector" -}}
+app.kubernetes.io/name: gamja-controller
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: seccomp-installer
+{{- end -}}
+
+{{- define "controller.seccompInstallerLabels" -}}
+{{ include "controller.seccompInstallerSelector" . }}
+app.kubernetes.io/part-of: gamja
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
+{{- end -}}

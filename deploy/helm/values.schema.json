@@ -2,6 +2,24 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "seccomp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ioUring": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provisioner"],
+          "properties": {
+            "provisioner": { "type": "string", "enum": ["daemonset", "external"] },
+            "kubeletRootDir": { "type": "string", "pattern": "^/[^\\s]*$" },
+            "nodeSelector": { "type": "object" },
+            "tolerations": { "type": "array", "maxItems": 64 },
+            "resources": { "type": "object" }
+          }
+        }
+      }
+    },
     "csi": {
       "type": "object",
       "properties": {

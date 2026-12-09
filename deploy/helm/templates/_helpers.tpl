@@ -101,12 +101,27 @@ app.kubernetes.io/component: {{ $comp }}
 {{- printf "%s-agent" (include "gamja.fullname" .) -}}
 {{- end -}}
 
+{{- /* io_uring data plane (gamja-agent and the storage format/inspection Jobs) only: the
+deploy/seccomp/gamja-io_uring.json Localhost profile (files/seccomp symlink). Never Unconfined. */}}
+{{- define "gamja.ioUringSeccompProfile" -}}
+seccompProfile:
+  type: Localhost
+  localhostProfile: gamja/gamja-io_uring.json
+{{- end -}}
+
+{{- define "gamja.ioUringSeccompJson" -}}
+{{- $profile := .Files.Get "files/seccomp/gamja-io_uring.json" -}}
+{{- if not $profile -}}
+{{- fail "files/seccomp/gamja-io_uring.json is missing; it must be the symlink to deploy/seccomp/gamja-io_uring.json" -}}
+{{- end -}}
+{{- $profile -}}
+{{- end -}}
+
 {{- define "gamja.agentPodSecurity" -}}
 runAsUser: {{ .Values.agent.securityContext.runAsUser }}
 runAsGroup: {{ .Values.agent.securityContext.runAsGroup }}
 runAsNonRoot: {{ ne (int .Values.agent.securityContext.runAsUser) 0 }}
-seccompProfile:
-  type: RuntimeDefault
+{{ include "gamja.ioUringSeccompProfile" . }}
 {{- if ne .Values.agent.securityContext.fsGroup nil }}
 fsGroup: {{ .Values.agent.securityContext.fsGroup }}
 {{- end }}
