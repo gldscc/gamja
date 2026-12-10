@@ -390,7 +390,6 @@ mod tests {
                         &format!("https://idp-{rev}.example.test"),
                         "console",
                     )),
-                    scim: crate::ScimConfig::new(),
                     ..ExternalAuthState::default()
                 })
                 .await?;
@@ -455,5 +454,49 @@ mod tests {
         assert!(saml_snap.idp_certificate_configured);
         assert_eq!(saml_snap.clock_skew_secs, 90);
         Ok(())
+    }
+
+    #[test]
+    fn external_auth_state_default_validates_without_workarounds() {
+        let state = ExternalAuthState::default();
+        assert!(state.oidc.is_none());
+        assert!(state.saml.is_none());
+        let expected_scim = ScimConfig::new();
+        assert_eq!(state.scim.enabled, expected_scim.enabled);
+        assert_eq!(state.scim.max_users, expected_scim.max_users);
+        assert_eq!(state.scim.max_groups, expected_scim.max_groups);
+        assert_eq!(state.scim.max_tokens, expected_scim.max_tokens);
+        assert_eq!(
+            state.scim.static_bearer_token.as_deref(),
+            expected_scim.static_bearer_token.as_deref()
+        );
+        assert!(state.validate(false).is_ok());
+        assert!(state.validate(true).is_ok());
+
+        let custom = ExternalAuthState {
+            scim: ScimConfig {
+                max_users: 1000,
+                max_groups: 200,
+                max_tokens: 32,
+                ..ScimConfig::default()
+            },
+            ..ExternalAuthState::default()
+        };
+        assert_eq!(custom.scim.max_users, 1000);
+        assert_eq!(custom.scim.max_groups, 200);
+        assert_eq!(custom.scim.max_tokens, 32);
+        assert!(custom.validate(false).is_ok());
+
+        let invalid = ExternalAuthState {
+            scim: ScimConfig {
+                max_users: 0,
+                ..ScimConfig::default()
+            },
+            ..ExternalAuthState::default()
+        };
+        assert!(matches!(
+            invalid.validate(false),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }
