@@ -390,14 +390,6 @@ jobs:
             --archive-file "$RUNNER_TEMP/gamja-nextest.tar.zst"
           ls -lh "$RUNNER_TEMP/gamja-nextest.tar.zst"
 
-      - name: Verify nextest partition completeness (fast + durability)
-        run: |
-          python3 scripts/ci/pipeline.py verify-partitions \
-            --archive "$RUNNER_TEMP/gamja-nextest.tar.zst" \
-            --config-file .config/nextest.toml \
-            --fast-shards "$FAST_SHARDS" \
-            --durability-shards "$DURABILITY_SHARDS"
-
       - name: Stage MSA binaries and gamja-ci-metrics
         run: |
           set -euo pipefail

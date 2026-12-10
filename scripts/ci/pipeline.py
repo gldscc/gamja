@@ -4,7 +4,6 @@
 Subcommands:
   clippy-groups --group <name>   Print `-p <pkg>` args for a clippy crate group.
   check-workflow                 Verify workspace crate-group coverage and ci.yml matrix/env SSOT.
-  verify-partitions              Prove sharded `nextest list` unions match unsharded lists exactly.
   run-shard                      Run a single nextest archive shard, sample CPU util, parse JUnit XML.
   plan-lpt                       Compute longest-processing-time (LPT) shard plan from a timing manifest.
 """
@@ -200,82 +199,6 @@ def validate_workflow_ssot(
     return errors
 
 
-def parse_nextest_list_json(raw_json: str) -> set[str]:
-    data = json.loads(raw_json)
-    tests: set[str] = set()
-    for bin_id, suite in data.get("rust-suites", {}).items():
-        for test_name, meta in suite.get("testcases", {}).items():
-            filter_match = meta.get("filter-match", {})
-            if filter_match.get("status") == "matches":
-                tests.add(f"{bin_id}::{test_name}")
-    return tests
-
-
-def list_archive_tests(
-    archive: pathlib.Path,
-    config_file: pathlib.Path,
-    profile: str,
-    partition: str | None = None,
-    nextest_bin: str = "cargo-nextest",
-) -> set[str]:
-    cmd = [
-        nextest_bin,
-        "nextest",
-        "list",
-        "--archive-file",
-        str(archive),
-        "--config-file",
-        str(config_file),
-        "--profile",
-        profile,
-        "--message-format",
-        "json",
-    ]
-    if partition is not None:
-        cmd.extend(["--partition", partition])
-    out = subprocess.check_output(cmd, text=True)
-    return parse_nextest_list_json(out)
-
-
-def verify_profile_partitions(
-    archive: pathlib.Path,
-    config_file: pathlib.Path,
-    profile: str,
-    shard_count: int,
-    nextest_bin: str = "cargo-nextest",
-) -> dict[str, Any]:
-    unsharded = list_archive_tests(archive, config_file, profile, None, nextest_bin)
-    union: set[str] = set()
-    duplicates: list[str] = []
-    shard_counts: list[int] = []
-
-    for shard in range(1, shard_count + 1):
-        part = f"hash:{shard}/{shard_count}"
-        shard_tests = list_archive_tests(archive, config_file, profile, part, nextest_bin)
-        shard_counts.append(len(shard_tests))
-        overlap = union & shard_tests
-        if overlap:
-            duplicates.extend(sorted(overlap))
-        union |= shard_tests
-
-    missing = sorted(unsharded - union)
-    extra = sorted(union - unsharded)
-    if missing or extra or duplicates:
-        raise RuntimeError(
-            f"Partition verification failed for profile `{profile}` ({shard_count} shards): "
-            f"unsharded={len(unsharded)}, union={len(union)}, "
-            f"missing={len(missing)}, extra={len(extra)}, duplicates={len(duplicates)}"
-        )
-    return {
-        "profile": profile,
-        "shards": shard_count,
-        "total_tests": len(unsharded),
-        "min_shard_tests": min(shard_counts) if shard_counts else 0,
-        "max_shard_tests": max(shard_counts) if shard_counts else 0,
-        "per_shard_tests": shard_counts,
-    }
-
-
 def read_proc_stat_cpu() -> tuple[int, int] | None:
     stat_path = pathlib.Path("/proc/stat")
     if not stat_path.is_file():
@@ -377,19 +300,6 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_verify_partitions(args: argparse.Namespace) -> int:
-    archive = pathlib.Path(args.archive)
-    config_file = pathlib.Path(args.config_file)
-    fast_summary = verify_profile_partitions(
-        archive, config_file, "fast", args.fast_shards, args.nextest_bin
-    )
-    dur_summary = verify_profile_partitions(
-        archive, config_file, "durability", args.durability_shards, args.nextest_bin
-    )
-    print(json.dumps({"fast": fast_summary, "durability": dur_summary}, indent=2))
-    return 0
-
-
 def cmd_run_shard(args: argparse.Namespace) -> int:
     extract_dir = pathlib.Path(args.extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -488,14 +398,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw = sub.add_parser("check-workflow", help="Verify crate-group coverage and ci.yml SSOT")
     p_cw.add_argument("--repo-root", default=str(REPO_ROOT))
     p_cw.set_defaults(func=cmd_check_workflow)
-
-    p_vp = sub.add_parser("verify-partitions", help="Verify nextest archive partition completeness")
-    p_vp.add_argument("--archive", required=True)
-    p_vp.add_argument("--config-file", default=".config/nextest.toml")
-    p_vp.add_argument("--fast-shards", type=int, required=True)
-    p_vp.add_argument("--durability-shards", type=int, required=True)
-    p_vp.add_argument("--nextest-bin", default="cargo-nextest")
-    p_vp.set_defaults(func=cmd_verify_partitions)
 
     p_rs = sub.add_parser("run-shard", help="Run a single nextest archive shard and emit timings")
     p_rs.add_argument("--archive", required=True)

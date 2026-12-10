@@ -28,24 +28,6 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertIn("missing", joined)
         self.assertIn("unknown", joined)
 
-    def test_parse_nextest_list_json_only_counts_matched_tests(self) -> None:
-        raw = """
-        {
-          "rust-suites": {
-            "vol::integration": {
-              "testcases": {
-                "t_match": { "filter-match": { "status": "matches" } },
-                "t_skip": { "filter-match": { "status": "mismatch" } }
-              }
-            }
-          }
-        }
-        """
-        self.assertEqual(
-            pipeline.parse_nextest_list_json(raw),
-            {"vol::integration::t_match"},
-        )
-
     def test_parse_junit_xml_extracts_durations(self) -> None:
         xml = """<?xml version="1.0" encoding="UTF-8"?>
         <testsuites>
