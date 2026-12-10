@@ -332,6 +332,62 @@ fn scrub_report_merge_saturates_counters_at_u64_max() {
 }
 
 #[test]
+fn local_extent_cursor_restarts_at_changed_root_and_finishes_at_exact_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("scrub-root.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let store = pool.raw_store();
+    let scrubber = BitRotScrubber::with_config(
+        Arc::clone(&store),
+        ScrubConfig {
+            max_extents_per_tick: 1,
+            verify_payload_read: false,
+            ..ScrubConfig::default()
+        },
+    )?;
+    let payload = [42; volume::PAGE_BYTES];
+    store.transaction(|tx| tx.put(b"first", &payload))?;
+    let root_before = store.snapshot()?.root();
+
+    let tick = scrubber.scrub_extents()?;
+    assert_eq!(tick.extents_checked, 1);
+    assert!(tick.findings.is_empty());
+
+    store.transaction(|tx| tx.put(b"second", &payload))?;
+    let mut expected_pages = 0;
+    {
+        let snap = store.snapshot()?;
+        assert_ne!(snap.root(), root_before);
+        volume::tree::Tree::new(snap.root()).visit_pages(&snap, |_| {
+            expected_pages += 1;
+            Ok(())
+        })?;
+    }
+    assert!(expected_pages >= 3);
+    for i in 1..=expected_pages {
+        let tick = scrubber.scrub_extents()?;
+        assert_eq!(tick.extents_checked, 1);
+        if i == expected_pages {
+            assert!(matches!(
+                tick.findings.as_slice(),
+                [ScrubFinding::PassCompleted(
+                    ScrubPassSummary::Extents { .. }
+                )]
+            ));
+        } else {
+            assert!(tick.findings.is_empty());
+        }
+    }
+    let next_pass = scrubber.scrub_extents()?;
+    assert_eq!(next_pass.extents_checked, 1);
+    assert!(next_pass.findings.is_empty());
+    Ok(())
+}
+
+#[test]
 fn scrub_report_merge_preserves_output_order_and_public_json() -> Result<()> {
     let cases = [
         (

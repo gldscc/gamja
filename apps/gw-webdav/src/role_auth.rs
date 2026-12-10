@@ -5,6 +5,7 @@ use auth::{
     authz::AuthzRequest,
     http::{
         front_door::{CsrfOriginGuard, ParsedAuthorization, TrustedProxy},
+        is_dav_path,
         role_session::RoleSessionResolver,
         text_plain_response,
     },
@@ -59,8 +60,7 @@ impl WebdavRoleGateway {
     }
 
     pub(crate) fn is_role_first_dav_request(req: &Request<Incoming>) -> bool {
-        let path = req.uri().path();
-        if path != "/dav" && !path.starts_with("/dav/") {
+        if !is_dav_path(req.uri().path()) {
             return false;
         }
         match ParsedAuthorization::from_headers(req.headers()) {

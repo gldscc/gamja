@@ -10,7 +10,7 @@ use std::{
 const RING_HEADER_MAGIC: &[u8; 8] = &model::binary::Magic::PoolTelemetryRingHeader.as_8();
 pub(super) const RING_HEADER_BYTES: usize = 64;
 const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
-const RECORD_HEADER_BYTES: usize = 56;
+pub(super) const RECORD_HEADER_BYTES: usize = 56;
 /// Bytes retained between scan chunks so split magic values are not missed.
 pub(super) const RECORD_SCAN_OVERLAP_BYTES: usize = RECORD_MAGIC.len() - 1;
 

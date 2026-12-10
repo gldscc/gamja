@@ -267,11 +267,12 @@ impl AuthTable {
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
         })?;
-        let Some(item) = resp.item else {
-            return Ok(None);
-        };
-        match item.get("val") {
-            Some(AttributeValue::B(bytes)) => Ok(Some(bytes.clone())),
+        resp.item.map(Self::take_value).transpose()
+    }
+
+    fn take_value(mut item: Item) -> Result<Vec<u8>> {
+        match item.remove("val") {
+            Some(AttributeValue::B(bytes)) => Ok(bytes),
             _ => Err(Error::Corruption(
                 "auth table item missing binary 'val'".into(),
             )),
@@ -333,96 +334,112 @@ impl AuthTable {
         after: Option<&str>,
         limit: usize,
     ) -> Result<AuthKeyPage> {
+        let (keys, next_cursor) =
+            self.query_page(prefix, after, limit, "full_key", |key, _, _| Ok(Some(key)))?;
+        Ok(AuthKeyPage { keys, next_cursor })
+    }
+
+    pub(crate) fn list_records<T>(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<(Vec<T>, Option<String>)> {
+        self.query_page(
+            prefix,
+            after,
+            limit,
+            "full_key, val",
+            |key, item, primary| {
+                if primary {
+                    decode(&Self::take_value(item)?).map(Some)
+                } else {
+                    self.load(&key)?.as_deref().map(&decode).transpose()
+                }
+            },
+        )
+    }
+
+    fn query_page<T>(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        primary_projection: &str,
+        map: impl Fn(String, Item, bool) -> Result<Option<T>>,
+    ) -> Result<(Vec<T>, Option<String>)> {
         if limit == 0 {
-            return Ok(AuthKeyPage::default());
+            return Ok((Vec::new(), None));
         }
         let Some(table_id) = self.resolve_ro()? else {
-            return Ok(AuthKeyPage::default());
+            return Ok((Vec::new(), None));
         };
-        let capped = limit.min(MAX_QUERY_LIMIT);
         let (pk_opt, sk_prefix) = self.kind.split_prefix(prefix);
-        let (items, last_key) = if let Some(pk) = pk_opt {
-            let exclusive_start_key = after.map(|k| self.table_key(k));
-            let (kc_expr, vals) = if sk_prefix.is_empty() {
-                (
-                    "pk = :pk".to_owned(),
-                    BTreeMap::from([(":pk".to_owned(), AttributeValue::S(pk))]),
-                )
+        let primary = pk_opt.is_some();
+        let (index_name, partition_attr, partition_value, sort_attr, exclusive_start_key) =
+            if let Some(pk) = pk_opt {
+                (None, "pk", pk, "sk", after.map(|key| self.table_key(key)))
             } else {
+                let start = after.map(|key| TableKey {
+                    pk: KeyScalar::String("all".to_owned()),
+                    sk: Some(KeyScalar::String(key.to_owned())),
+                });
                 (
-                    "pk = :pk AND begins_with(sk, :sk)".to_owned(),
-                    BTreeMap::from([
-                        (":pk".to_owned(), AttributeValue::S(pk)),
-                        (":sk".to_owned(), AttributeValue::S(sk_prefix)),
-                    ]),
+                    Some("by_key".to_owned()),
+                    "key_bucket",
+                    "all".to_owned(),
+                    "full_key",
+                    start,
                 )
             };
-            let resp = self.client.tables().query(&QueryReq {
-                table_id,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: kc_expr,
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: vals,
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: capped,
-                exclusive_start_key,
-            })?;
-            (resp.items, resp.last_evaluated_key)
+        let mut expression = format!("{partition_attr} = :pk");
+        let mut expr_attr_values =
+            BTreeMap::from([(":pk".to_owned(), AttributeValue::S(partition_value))]);
+        if !sk_prefix.is_empty() {
+            expression.push_str(&format!(" AND begins_with({sort_attr}, :sk)"));
+            expr_attr_values.insert(":sk".to_owned(), AttributeValue::S(sk_prefix));
+        }
+        let projection = if primary {
+            primary_projection
         } else {
-            let exclusive_start_key = after.map(|k| TableKey {
-                pk: KeyScalar::String("all".to_owned()),
-                sk: Some(KeyScalar::String(k.to_owned())),
-            });
-            let (kc_expr, vals) = if prefix.is_empty() {
-                (
-                    "key_bucket = :kb".to_owned(),
-                    BTreeMap::from([(":kb".to_owned(), AttributeValue::S("all".to_owned()))]),
-                )
-            } else {
-                (
-                    "key_bucket = :kb AND begins_with(full_key, :fk)".to_owned(),
-                    BTreeMap::from([
-                        (":kb".to_owned(), AttributeValue::S("all".to_owned())),
-                        (":fk".to_owned(), AttributeValue::S(prefix.to_owned())),
-                    ]),
-                )
-            };
-            let resp = self.client.tables().query(&QueryReq {
-                table_id,
-                index_name: Some("by_key".to_owned()),
-                key_condition: KeyCondition {
-                    expression: kc_expr,
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: vals,
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-                scan_index_forward: true,
-                limit: capped,
-                exclusive_start_key,
-            })?;
-            (resp.items, resp.last_evaluated_key)
+            "full_key"
         };
-        let mut keys = Vec::with_capacity(items.len());
-        for item in &items {
-            if let Some(AttributeValue::S(full_key)) = item.get("full_key") {
-                keys.push(full_key.clone());
+        let resp = self.client.tables().query(&QueryReq {
+            table_id,
+            index_name,
+            key_condition: KeyCondition {
+                expression,
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values,
+            },
+            filter: None,
+            projection_expr: Some(projection.to_owned()),
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: primary,
+            scan_index_forward: true,
+            limit: limit.min(MAX_QUERY_LIMIT),
+            exclusive_start_key,
+        })?;
+        let mut records = Vec::with_capacity(resp.items.len());
+        let mut next_cursor = None;
+        let mut rows = resp
+            .items
+            .into_iter()
+            .filter_map(|mut item| match item.remove("full_key") {
+                Some(AttributeValue::S(key)) => Some((key, item)),
+                _ => None,
+            })
+            .peekable();
+        while let Some((key, item)) = rows.next() {
+            if resp.last_evaluated_key.is_some() && rows.peek().is_none() {
+                next_cursor = Some(key.clone());
+            }
+            if let Some(value) = map(key, item, primary)? {
+                records.push(value);
             }
         }
-        let next_cursor = if last_key.is_some() {
-            keys.last().cloned()
-        } else {
-            None
-        };
-        Ok(AuthKeyPage { keys, next_cursor })
+        Ok((records, next_cursor))
     }
 
     /// Incremental sync via GSI `by_epoch` (`epoch_bucket = "all" AND epoch > after_epoch`).
