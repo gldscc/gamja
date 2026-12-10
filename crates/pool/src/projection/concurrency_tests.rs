@@ -162,10 +162,12 @@ fn create_waits_for_branch_mutation_section_and_never_reuses_reserved_id() -> Re
 
     let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
     let nkey = keys::proj_next_inode_key(&pid);
-    let mutation = view.begin_mutation();
     let reserved = next_inode_counter(&pool, &branch, &pid)?;
     let (started_tx, started_rx) = mpsc::channel();
     let created = thread::scope(|scope| -> Result<u64> {
+        // Acquire inside the scope callback so early `?` returns or unwinds drop the guard
+        // before `thread::scope` joins the contending worker.
+        let mutation = view.begin_mutation();
         let worker = scope.spawn(|| -> Result<u64> {
             started_tx.send(()).expect("test receiver alive");
             Ok(contender
