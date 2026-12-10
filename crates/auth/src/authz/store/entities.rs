@@ -1,7 +1,7 @@
 //! Policy, Role, Bucket Resource Policy CRUD, bundle resolution, and cursor-paginated listing.
 
 use super::{
-    AuthzStore, condition_for, decode_json, encode_json, ns_counts_key, policy_key,
+    AuthzStore, condition_for, decode_json, encode_json, ns_counts_key, ns_key, policy_key,
     resource_s3_key, role_key,
 };
 use crate::authz::types::{
@@ -20,7 +20,10 @@ use contracts::{
     validation::validate_bucket_name,
 };
 use model::{ChunkId, Error, Result, time::now_secs};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 impl AuthzStore {
     /// Create or update a managed IAM policy (`authz/v1/ns/<ns>/policy/<name>`).
@@ -480,23 +483,65 @@ impl AuthzStore {
         let Some(role) = self.get_role(ns, name)? else {
             return Ok(None);
         };
-        let mut attached_policies = Vec::with_capacity(role.attached_policies.len());
-        let mut boundaries: BTreeMap<String, Arc<NamespaceRecord>> = BTreeMap::new();
-        self.load_ns_boundary_cached(&role.namespace, &mut boundaries)?;
+        validate_namespace(&role.namespace)?;
 
+        let mut attached_keys = Vec::with_capacity(role.attached_policies.len());
+        let mut policy_keys = Vec::with_capacity(
+            role.attached_policies.len() + usize::from(role.permission_boundary.is_some()),
+        );
         for raw_ref in &role.attached_policies {
             let pref = PolicyRef::parse(raw_ref, &role.namespace)?;
-            if let Some(pol) = self.get_policy(&pref.namespace, &pref.name)? {
-                self.load_ns_boundary_cached(&pol.namespace, &mut boundaries)?;
-                attached_policies.push(pol);
-            }
+            let pkey = policy_key(&pref.namespace, &pref.name);
+            attached_keys.push(pkey.clone());
+            policy_keys.push(pkey);
         }
-        let permission_boundary = if let Some(ref pb_ref) = role.permission_boundary {
+        let pb_key = if let Some(ref pb_ref) = role.permission_boundary {
             let pref = PolicyRef::parse(pb_ref, &role.namespace)?;
-            self.get_policy(&pref.namespace, &pref.name)?
+            let pkey = policy_key(&pref.namespace, &pref.name);
+            policy_keys.push(pkey.clone());
+            Some(pkey)
         } else {
             None
         };
+
+        let policy_raw = self.authz.load_batch(&policy_keys)?;
+        let mut attached_policies = Vec::with_capacity(attached_keys.len());
+        let mut required_namespaces = BTreeSet::new();
+        required_namespaces.insert(role.namespace.as_str());
+
+        for pkey in &attached_keys {
+            if let Some(raw) = policy_raw.get(pkey) {
+                let pol: ManagedPolicyRecord = decode_json(raw)?;
+                attached_policies.push(pol);
+            }
+        }
+        for pol in &attached_policies {
+            required_namespaces.insert(pol.namespace.as_str());
+        }
+
+        let permission_boundary = match pb_key.as_ref().and_then(|key| policy_raw.get(key)) {
+            Some(raw) => Some(decode_json::<ManagedPolicyRecord>(raw)?),
+            None => None,
+        };
+
+        let mut ns_entries = Vec::with_capacity(required_namespaces.len());
+        let mut ns_keys = Vec::with_capacity(required_namespaces.len());
+        for required_ns in required_namespaces {
+            validate_namespace(required_ns)?;
+            let nkey = ns_key(required_ns);
+            ns_entries.push((required_ns, nkey.clone()));
+            ns_keys.push(nkey);
+        }
+
+        let ns_raw = self.authz.load_batch(&ns_keys)?;
+        let mut boundaries: BTreeMap<String, Arc<NamespaceRecord>> = BTreeMap::new();
+        for (required_ns, nkey) in ns_entries {
+            if let Some(raw) = ns_raw.get(&nkey) {
+                let rec: NamespaceRecord = decode_json(raw)?;
+                boundaries.insert(required_ns.to_owned(), Arc::new(rec));
+            }
+        }
+
         Ok(Some(ResolvedRoleBundle {
             role,
             attached_policies,
@@ -519,3 +564,7 @@ impl AuthzStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "entities_tests.rs"]
+mod tests;

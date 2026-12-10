@@ -183,3 +183,268 @@ fn list_since_epoch_projects_metadata_only_and_skips_malformed_rows() -> Result<
     assert_eq!(counting.read_calls(), 0);
     Ok(())
 }
+
+#[test]
+fn load_batch_deduplicates_chunks_consistent_reads_and_rejects_malformed_items() -> Result<()> {
+    let counting = Arc::new(CountingMemTable::default());
+    let table = AuthTable::new(counting.into_client(), AuthTableKind::Policies);
+
+    assert!(table.load_batch(&[])?.is_empty());
+    assert_eq!(counting.read_calls(), 0);
+
+    // Missing key on an empty table returns an empty map via a single consistent batch_get.
+    assert!(
+        table
+            .load_batch(&["authz/v1/ns/missing".to_owned()])?
+            .is_empty()
+    );
+    assert_eq!(counting.batch_get_calls(), 1);
+
+    let total_saved = MAX_BATCH_GET_ITEMS + 5;
+    let mut keys = Vec::with_capacity(total_saved + 3);
+    for idx in 0..total_saved {
+        let key = format!("authz/v1/ns/t/policy/p{idx:03}");
+        table.save(&key, format!("val-{idx:03}").as_bytes())?;
+        keys.push(key);
+    }
+    // Include duplicates and a missing key to verify deduplication and omission.
+    keys.push(keys[0].clone());
+    keys.push(keys[1].clone());
+    keys.push("authz/v1/ns/t/policy/missing".to_owned());
+
+    counting.reset_read_counts();
+    let loaded = table.load_batch(&keys)?;
+    assert_eq!(loaded.len(), total_saved);
+    assert_eq!(
+        loaded.get(&keys[0]).map(Vec::as_slice),
+        Some(b"val-000".as_slice())
+    );
+    assert_eq!(
+        loaded.get(&keys[total_saved - 1]).map(Vec::as_slice),
+        Some(format!("val-{:03}", total_saved - 1).as_bytes())
+    );
+    assert!(!loaded.contains_key("authz/v1/ns/t/policy/missing"));
+    assert_eq!(counting.get_calls(), 0);
+    assert_eq!(counting.batch_get_calls(), 2);
+    assert_eq!(
+        counting.batch_get_key_counts(),
+        vec![MAX_BATCH_GET_ITEMS, 6]
+    );
+    assert_eq!(counting.last_batch_get_consistent(), Some(true));
+    assert_eq!(
+        counting.last_batch_get_projection().as_deref(),
+        Some("full_key, val")
+    );
+
+    // Malformed items missing full_key or binary val fail closed with Corruption.
+    let table_id = table.ensure_rw()?;
+    for (key, full_key_attr, val_attr) in [
+        (
+            "authz/v1/ns/bad_no_full_key",
+            None,
+            Some(AttributeValue::B(b"v".to_vec())),
+        ),
+        (
+            "authz/v1/ns/bad_no_val",
+            Some(AttributeValue::S("authz/v1/ns/bad_no_val".to_owned())),
+            None,
+        ),
+        (
+            "authz/v1/ns/bad_wrong_val",
+            Some(AttributeValue::S("authz/v1/ns/bad_wrong_val".to_owned())),
+            Some(AttributeValue::S("not-bytes".to_owned())),
+        ),
+    ] {
+        let (pk, sk) = AuthTableKind::Policies.split_key(key);
+        let mut item = BTreeMap::from([
+            ("pk".to_owned(), AttributeValue::S(pk)),
+            ("sk".to_owned(), AttributeValue::S(sk)),
+        ]);
+        if let Some(fk) = full_key_attr {
+            item.insert("full_key".to_owned(), fk);
+        }
+        if let Some(v) = val_attr {
+            item.insert("val".to_owned(), v);
+        }
+        table.client.tables().put_item(&PutItemReq {
+            table_id,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        assert!(matches!(
+            table.load_batch(&[key.to_owned()]),
+            Err(Error::Corruption(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn load_batch_retries_unprocessed_keys_and_fails_closed_when_exhausted() -> Result<()> {
+    use contracts::{
+        table::{
+            AbortTransactReq, BatchGetResp, BatchGetTableItems, BatchWriteReq, BatchWriteResp,
+            CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+            EnsurePlatformTablesRequest, GetItemResp, PartitionDirectoryPort,
+            PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort,
+            PrepareTransactReq, PrepareTransactResp, PutItemResp, QueryResp, TableMetricsSnapshot,
+            TableName, TablePort, TableSchema, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+        test_support::MemTable,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct UnprocessedBatchTable {
+        inner: MemTable,
+        remaining_partial_rounds: AtomicUsize,
+        batch_calls: AtomicUsize,
+    }
+
+    impl TablePort for UnprocessedBatchTable {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.batch_calls.fetch_add(1, Ordering::AcqRel);
+            let mut resp = self.inner.batch_get(req)?;
+            if self
+                .remaining_partial_rounds
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                let mut tables = Vec::with_capacity(req.tables.len());
+                for t in &req.tables {
+                    let split = t.keys.len() / 2;
+                    let sub_req = BatchGetReq {
+                        tables: vec![BatchGetTableKeys {
+                            table_id: t.table_id,
+                            keys: t.keys[..split].to_vec(),
+                            consistent_read: t.consistent_read,
+                            projection_expr: t.projection_expr.clone(),
+                            expr_attr_names: t.expr_attr_names.clone(),
+                        }],
+                    };
+                    let mut items = if split > 0 {
+                        self.inner
+                            .batch_get(&sub_req)?
+                            .tables
+                            .into_iter()
+                            .flat_map(|tb| tb.items)
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    items.reverse();
+                    tables.push(BatchGetTableItems {
+                        table_id: t.table_id,
+                        items,
+                        unprocessed_keys: t.keys[split..].to_vec(),
+                    });
+                }
+                return Ok(BatchGetResp { tables });
+            }
+            for t in &mut resp.tables {
+                t.items.reverse();
+            }
+            Ok(resp)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    impl PartitionDirectoryPort for UnprocessedBatchTable {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+            self.inner.is_platform_managed_table(table_id)
+        }
+    }
+
+    impl PlatformTableEnsurePort for UnprocessedBatchTable {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
+        }
+    }
+
+    let mock = Arc::new(UnprocessedBatchTable {
+        inner: MemTable::new(),
+        remaining_partial_rounds: AtomicUsize::new(2),
+        batch_calls: AtomicUsize::new(0),
+    });
+    let table = AuthTable::new(
+        PlatformTableClient::from_unified(Arc::clone(&mock)),
+        AuthTableKind::Policies,
+    );
+    let keys = vec![
+        "authz/v1/ns/a/policy/p1".to_owned(),
+        "authz/v1/ns/a/policy/p2".to_owned(),
+        "authz/v1/ns/a/policy/p3".to_owned(),
+        "authz/v1/ns/a/policy/p4".to_owned(),
+    ];
+    for (i, k) in keys.iter().enumerate() {
+        table.save(k, format!("v{i}").as_bytes())?;
+    }
+
+    // Two partial rounds succeed within MAX_BATCH_GET_RETRIES despite reversed item order.
+    let loaded = table.load_batch(&keys)?;
+    assert_eq!(loaded.len(), 4);
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(
+            loaded.get(k).map(Vec::as_slice),
+            Some(format!("v{i}").as_bytes())
+        );
+    }
+    assert_eq!(mock.batch_calls.load(Ordering::Acquire), 3);
+
+    // Exhausting MAX_BATCH_GET_RETRIES fails closed instead of silently dropping unprocessed keys.
+    mock.remaining_partial_rounds
+        .store(MAX_BATCH_GET_RETRIES + 5, Ordering::Release);
+    let err = table.load_batch(&keys).unwrap_err();
+    assert!(
+        err.to_string().contains("unprocessed"),
+        "expected unprocessed keys error, got: {err}"
+    );
+    Ok(())
+}
