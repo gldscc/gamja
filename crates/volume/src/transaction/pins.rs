@@ -13,6 +13,13 @@ pub(crate) const EPOCH_SLOT_COUNT: usize = 256;
 pub(crate) const SLOT_INACTIVE: u64 = u64::MAX;
 pub(crate) const SLOT_PENDING: u64 = u64::MAX - 1;
 
+const SEQ_STATE_MASK: u64 = 0b11;
+const SEQ_STEP: u64 = 0b100;
+const STATE_INACTIVE: u64 = 0b00;
+const STATE_ADMITTING: u64 = 0b01;
+const STATE_LIVE: u64 = 0b10;
+const STATE_ADMITTING_EXPIRED: u64 = 0b11;
+
 /// Default maximum lifetime of a pinned read `Snapshot` under normal disk usage (30 minutes).
 pub const DEFAULT_SNAPSHOT_PIN_TTL: Duration = Duration::from_secs(1800);
 /// Default tightened snapshot pin lifetime when disk usage reaches `HIGH_PRESSURE_DISK_USAGE_PCT` (5 minutes).
@@ -62,23 +69,54 @@ impl SnapshotPinPolicy {
     }
 }
 
+/// Exclusive admission token for one `EpochSlot` while it is in `STATE_ADMITTING` (or
+/// `STATE_ADMITTING_EXPIRED`).
+///
+/// Consuming this token via [`EpochSlot::finalize_admission`] transitions the slot to `STATE_LIVE`
+/// and yields the finalized `live_seq` for `PinHandle::EpochSlot`. Every non-live exit must
+/// consume it via [`EpochSlot::abort_admission`], which `ViewSlotGuard` enforces via RAII `Drop`.
+#[derive(Debug)]
+#[must_use = "an EpochSlotAdmission must be finalized or aborted to release the epoch slot"]
+pub(crate) struct EpochSlotAdmission {
+    seq: u64,
+}
+
+/// Result of attempting to expire one `EpochSlot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetireOutcome {
+    NotExpired,
+    /// Live slot transitioned `STATE_LIVE -> STATE_INACTIVE` (retired); the caller owns
+    /// [`EpochSlot::release_retired`] after crossing every read-epoch barrier.
+    RetiredLive,
+    /// Admitting slot transitioned `STATE_ADMITTING -> STATE_ADMITTING_EXPIRED`; the admitting
+    /// `ViewSlotGuard` remains the sole owner that releases `generation = SLOT_INACTIVE`.
+    RevokedAdmitting,
+}
+
 /// Wait-free atomic EBR slot for one active read snapshot.
 ///
-/// Ownership protocol:
-/// - `generation == SLOT_INACTIVE`: slot is idle (`seq` is even).
-/// - `generation == SLOT_PENDING`: caller exclusively owns the slot via `SLOT_INACTIVE -> SLOT_PENDING`
-///   CAS while initializing metadata (`created_ns`, odd `seq`) and linearizing `published` before
-///   publishing `generation < SLOT_PENDING`.
-/// - `generation < SLOT_PENDING` and odd `seq`: slot is live; teardown (`release` or
-///   `try_retire_if_stale`) claims the slot exclusively via `seq -> seq.wrapping_add(1)` CAS,
-///   preventing ABA across slot reuse.
-/// - `generation < SLOT_PENDING` and even `seq`: slot is retired (logically revoked) but its
-///   generation still protects reclaim until the expiring caller crosses every read-epoch barrier
-///   and calls `release_retired`. Slot reuse is impossible while `generation != SLOT_INACTIVE`.
+/// Single-owner state machine encoded in the low 2 bits of `seq` (`seq & 0b11`), with each
+/// acquisition cycle advancing the upper bits by `SEQ_STEP` (`4`) to prevent ABA:
+/// - `STATE_INACTIVE (0b00)` + `generation == SLOT_INACTIVE`: slot is idle and acquirable via
+///   `SLOT_INACTIVE -> SLOT_PENDING` CAS.
+/// - `STATE_ADMITTING (0b01)`: caller exclusively owns the slot through [`EpochSlotAdmission`].
+///   `stage_generation` exposes candidate `< SLOT_PENDING` generations to `min_active_reader_gen`
+///   across retries without making the slot releasable by expiry.
+/// - `STATE_ADMITTING_EXPIRED (0b11)`: expiry revoked an in-progress admission via
+///   `STATE_ADMITTING -> STATE_ADMITTING_EXPIRED` CAS without releasing `generation`. The
+///   admitting guard fails closed (`stage_generation`/`finalize_admission` reject) and remains the
+///   sole owner that advances `seq` to the next `STATE_INACTIVE` cycle and resets `generation =
+///   SLOT_INACTIVE` in `abort_admission`.
+/// - `STATE_LIVE (0b10)` + `generation < SLOT_PENDING`: slot is finalized; teardown (`release` or
+///   `try_retire_if_stale`) claims the slot exclusively via `STATE_LIVE -> next STATE_INACTIVE`
+///   CAS, preventing ABA and dual release.
+/// - `STATE_INACTIVE (0b00)` + `generation < SLOT_PENDING`: slot is retired (logically revoked)
+///   and owned exclusively by `RetiredPins` until every read-epoch barrier is crossed and
+///   `release_retired` restores `generation = SLOT_INACTIVE`.
 pub(crate) struct EpochSlot {
-    pub(crate) generation: AtomicU64,
-    pub(crate) seq: AtomicU64,
-    pub(crate) created_ns: AtomicU64,
+    generation: AtomicU64,
+    seq: AtomicU64,
+    created_ns: AtomicU64,
 }
 
 impl EpochSlot {
@@ -90,7 +128,7 @@ impl EpochSlot {
         }
     }
 
-    pub(crate) fn try_acquire(&self, created_ns: u64) -> Option<u64> {
+    pub(crate) fn try_acquire(&self, created_ns: u64) -> Option<EpochSlotAdmission> {
         if self
             .generation
             .compare_exchange(
@@ -103,29 +141,81 @@ impl EpochSlot {
         {
             return None;
         }
-        let next_seq = self.seq.load(Ordering::Relaxed).wrapping_add(1);
-        debug_assert!((next_seq & 1) == 1);
+        let base = self.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(base & SEQ_STATE_MASK, STATE_INACTIVE);
+        let admitting_seq = base | STATE_ADMITTING;
         self.created_ns.store(created_ns, Ordering::Relaxed);
-        self.seq.store(next_seq, Ordering::Release);
-        Some(next_seq)
+        self.seq.store(admitting_seq, Ordering::Release);
+        Some(EpochSlotAdmission { seq: admitting_seq })
     }
 
     #[inline]
-    pub(crate) fn publish_generation(&self, generation: u64) {
+    pub(crate) fn is_admission_expired(&self, admission: &EpochSlotAdmission) -> bool {
+        debug_assert_eq!(admission.seq & SEQ_STATE_MASK, STATE_ADMITTING);
+        self.seq.load(Ordering::Acquire) != admission.seq
+    }
+
+    /// Stage a candidate root generation for reclaim visibility while keeping exclusive admission
+    /// ownership. Fails closed if expiry has already revoked this admission.
+    #[inline]
+    pub(crate) fn stage_generation(
+        &self,
+        admission: &EpochSlotAdmission,
+        generation: u64,
+    ) -> Result<()> {
+        debug_assert_eq!(admission.seq & SEQ_STATE_MASK, STATE_ADMITTING);
+        debug_assert!(generation < SLOT_PENDING);
+        if self.seq.load(Ordering::Acquire) != admission.seq {
+            return Err(super::read::pin_expired());
+        }
         self.generation.store(generation, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Atomically transition an owned admission from `STATE_ADMITTING` to `STATE_LIVE`, returning
+    /// the finalized live sequence on success or returning the unfinalized token for RAII abort.
+    pub(crate) fn finalize_admission(
+        &self,
+        admission: EpochSlotAdmission,
+    ) -> std::result::Result<u64, EpochSlotAdmission> {
+        debug_assert_eq!(admission.seq & SEQ_STATE_MASK, STATE_ADMITTING);
+        debug_assert!(self.generation.load(Ordering::Acquire) < SLOT_PENDING);
+        let live_seq = (admission.seq & !SEQ_STATE_MASK) | STATE_LIVE;
+        match self.seq.compare_exchange(
+            admission.seq,
+            live_seq,
+            Ordering::SeqCst,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(live_seq),
+            Err(_) => Err(admission),
+        }
+    }
+
+    /// Sole release path for an unfinalized admission (whether still `STATE_ADMITTING` or
+    /// `STATE_ADMITTING_EXPIRED`). Advances `seq` to the next inactive cycle before clearing
+    /// `generation = SLOT_INACTIVE` so no new acquirer or racing expiry can observe stale state.
+    pub(crate) fn abort_admission(&self, admission: EpochSlotAdmission) {
+        debug_assert_eq!(admission.seq & SEQ_STATE_MASK, STATE_ADMITTING);
+        let next_inactive = (admission.seq & !SEQ_STATE_MASK).wrapping_add(SEQ_STEP);
+        self.seq.store(next_inactive, Ordering::Release);
+        self.generation.store(SLOT_INACTIVE, Ordering::SeqCst);
     }
 
     #[inline]
-    pub(crate) fn is_revoked_for(&self, expected_seq: u64) -> bool {
-        self.seq.load(Ordering::Acquire) != expected_seq
+    pub(crate) fn is_revoked_for(&self, expected_live_seq: u64) -> bool {
+        debug_assert_eq!(expected_live_seq & SEQ_STATE_MASK, STATE_LIVE);
+        self.seq.load(Ordering::Acquire) != expected_live_seq
     }
 
-    pub(crate) fn release(&self, expected_seq: u64) {
+    pub(crate) fn release(&self, expected_live_seq: u64) {
+        debug_assert_eq!(expected_live_seq & SEQ_STATE_MASK, STATE_LIVE);
+        let next_inactive = (expected_live_seq & !SEQ_STATE_MASK).wrapping_add(SEQ_STEP);
         if self
             .seq
             .compare_exchange(
-                expected_seq,
-                expected_seq.wrapping_add(1),
+                expected_live_seq,
+                next_inactive,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -135,61 +225,92 @@ impl EpochSlot {
         }
     }
 
-    /// Generation protected from reclaim by this slot: live views and retired views whose
-    /// read-epoch barrier has not yet been crossed both count.
+    /// Generation protected from reclaim by this slot: staged admissions, live views, and retired
+    /// views whose read-epoch barrier has not yet been crossed all count.
     #[inline]
     pub(crate) fn protected_generation(&self) -> Option<u64> {
         let generation = self.generation.load(Ordering::SeqCst);
         (generation < SLOT_PENDING).then_some(generation)
     }
 
-    pub(crate) fn snapshot_created_ns(&self, expected_seq: u64) -> Option<u64> {
+    pub(crate) fn snapshot_created_ns(&self, expected_live_seq: u64) -> Option<u64> {
+        debug_assert_eq!(expected_live_seq & SEQ_STATE_MASK, STATE_LIVE);
         let seq1 = self.seq.load(Ordering::Acquire);
-        if seq1 != expected_seq || (seq1 & 1) == 0 {
+        if seq1 != expected_live_seq {
             return None;
         }
-        self.live_created_ns(seq1)
+        self.created_ns_for_seq(seq1)
     }
 
     pub(crate) fn active_created_ns(&self) -> Option<u64> {
         let seq1 = self.seq.load(Ordering::Acquire);
-        self.live_created_ns(seq1)
-    }
-
-    /// Creation timestamp of the live view identified by odd `seq`, or `None` once it is
-    /// released, retired, or still pending publication.
-    fn live_created_ns(&self, seq: u64) -> Option<u64> {
-        if (seq & 1) == 0 || self.generation.load(Ordering::Acquire) >= SLOT_PENDING {
+        if (seq1 & SEQ_STATE_MASK) != STATE_LIVE {
             return None;
         }
+        self.created_ns_for_seq(seq1)
+    }
+
+    /// Creation timestamp validated against `seq` to prevent reading across slot reuse.
+    fn created_ns_for_seq(&self, seq: u64) -> Option<u64> {
         let created_ns = self.created_ns.load(Ordering::Acquire);
         (self.seq.load(Ordering::Acquire) == seq).then_some(created_ns)
     }
 
-    /// Logically revoke a stale live view while keeping its generation protected from reclaim.
-    ///
-    /// The caller owns the retired slot and must call [`Self::release_retired`] only after every
-    /// read-epoch barrier has been crossed.
-    pub(crate) fn try_retire_if_stale(&self, is_expired: impl FnOnce(u64) -> bool) -> bool {
-        let seq = self.seq.load(Ordering::Acquire);
-        let Some(created_ns) = self.live_created_ns(seq) else {
-            return false;
-        };
-        is_expired(created_ns)
-            && self
-                .seq
-                .compare_exchange(
-                    seq,
-                    seq.wrapping_add(1),
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
+    /// Logically revoke a stale live view (retiring it for barrier-guarded release) or mark an
+    /// in-progress stale admission expired so its owning guard aborts and releases the slot.
+    pub(crate) fn try_retire_if_stale(
+        &self,
+        mut is_expired: impl FnMut(u64) -> bool,
+    ) -> RetireOutcome {
+        let mut seq = self.seq.load(Ordering::Acquire);
+        loop {
+            let state = seq & SEQ_STATE_MASK;
+            if state != STATE_LIVE && state != STATE_ADMITTING {
+                return RetireOutcome::NotExpired;
+            }
+            let base = seq & !SEQ_STATE_MASK;
+            let live_seq = base | STATE_LIVE;
+            let created_ns = self.created_ns.load(Ordering::Acquire);
+            let seq_check = self.seq.load(Ordering::Acquire);
+            if seq_check != seq {
+                if state == STATE_ADMITTING && seq_check == live_seq {
+                    seq = live_seq;
+                    continue;
+                }
+                return RetireOutcome::NotExpired;
+            }
+            if !is_expired(created_ns) {
+                return RetireOutcome::NotExpired;
+            }
+            let (next_seq, outcome) = if state == STATE_LIVE {
+                (base.wrapping_add(SEQ_STEP), RetireOutcome::RetiredLive)
+            } else {
+                (
+                    base | STATE_ADMITTING_EXPIRED,
+                    RetireOutcome::RevokedAdmitting,
                 )
-                .is_ok()
+            };
+            match self
+                .seq
+                .compare_exchange(seq, next_seq, Ordering::SeqCst, Ordering::Acquire)
+            {
+                Ok(_) => return outcome,
+                Err(observed) if state == STATE_ADMITTING && observed == live_seq => {
+                    // This exact acquisition just finalized `ADMITTING -> LIVE`; retry once to
+                    // retire the newly live snapshot.
+                    seq = live_seq;
+                }
+                Err(_) => return RetireOutcome::NotExpired,
+            }
+        }
     }
 
     /// Drop the reclaim protection of a slot this caller retired via [`Self::try_retire_if_stale`].
     pub(crate) fn release_retired(&self) {
-        debug_assert!((self.seq.load(Ordering::Acquire) & 1) == 0);
+        debug_assert_eq!(
+            self.seq.load(Ordering::Acquire) & SEQ_STATE_MASK,
+            STATE_INACTIVE
+        );
         debug_assert!(self.generation.load(Ordering::Acquire) < SLOT_PENDING);
         self.generation.store(SLOT_INACTIVE, Ordering::SeqCst);
     }
@@ -326,13 +447,15 @@ impl Store {
             return 0;
         }
         let expired = retired.len();
-        // Barrier: wait for all in-flight physical reads across every epoch shard to complete
-        // while the retired generations still hold back reclaim.
-        for shard in &self.inner.reads.epoch {
-            let barrier = shard.0.write();
-            drop(barrier);
+        if retired.needs_read_barrier() {
+            // Barrier: wait for all in-flight physical reads across every epoch shard to complete
+            // while the retired generations still hold back reclaim.
+            for shard in &self.inner.reads.epoch {
+                let barrier = shard.0.write();
+                drop(barrier);
+            }
+            self.inner.reads.views.release_retired(retired);
         }
-        self.inner.reads.views.release_retired(retired);
         expired
     }
 }

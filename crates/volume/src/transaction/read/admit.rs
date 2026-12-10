@@ -29,7 +29,12 @@ type AdmittedView = (
 );
 
 enum EpochAdmitOutcome {
-    Admitted(SnapshotReader, Arc<PrefixFilter>, Arc<OverlaySnapshot>),
+    Admitted(
+        SnapshotReader,
+        Arc<PrefixFilter>,
+        Arc<OverlaySnapshot>,
+        PinHandle,
+    ),
     Unchanged,
     OverflowFallback,
 }
@@ -77,6 +82,21 @@ impl Store {
         &self,
         skip_if_generation: Option<u64>,
     ) -> Result<Option<AdmittedView>> {
+        self.admit_published_view_with_hooks(
+            skip_if_generation,
+            |_, _, _| {},
+            |_, _| {},
+            |_, _, _| {},
+        )
+    }
+
+    fn admit_published_view_with_hooks(
+        &self,
+        skip_if_generation: Option<u64>,
+        on_after_stage: impl FnMut(u16, usize, u64),
+        on_before_retry: impl FnMut(u16, usize),
+        on_before_finalize: impl FnMut(u16, usize, u64),
+    ) -> Result<Option<AdmittedView>> {
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -89,16 +109,18 @@ impl Store {
             self.limits().max_read_views,
             false,
         )?;
-        if let Some((idx, seq)) = guard.epoch_slot() {
-            match self.admit_via_epoch_slot(idx, seq, skip_if_generation)? {
-                EpochAdmitOutcome::Admitted(reader, filter, overlay) => {
-                    guard.disarm();
-                    return Ok(Some(self.finish_admitted_view(
-                        reader,
-                        filter,
-                        overlay,
-                        PinHandle::EpochSlot { idx, seq },
-                    )));
+        if guard.has_epoch_slot() {
+            match self.admit_via_epoch_slot(
+                &mut guard,
+                skip_if_generation,
+                on_after_stage,
+                on_before_retry,
+                on_before_finalize,
+            )? {
+                EpochAdmitOutcome::Admitted(reader, filter, overlay, pin_handle) => {
+                    return Ok(Some(
+                        self.finish_admitted_view(reader, filter, overlay, pin_handle),
+                    ));
                 }
                 EpochAdmitOutcome::Unchanged => return Ok(None),
                 EpochAdmitOutcome::OverflowFallback => {
@@ -109,15 +131,69 @@ impl Store {
         self.admit_via_overflow_shard(&mut guard, skip_if_generation)
     }
 
+    #[cfg(test)]
+    pub(in crate::transaction) fn snapshot_with_admit_hooks(
+        &self,
+        on_after_stage: impl FnMut(u16, usize, u64),
+        on_before_retry: impl FnMut(u16, usize),
+        on_before_finalize: impl FnMut(u16, usize, u64),
+    ) -> Result<Snapshot> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let (reader, filter, overlay, permit, pin) = self
+            .admit_published_view_with_hooks(
+                None,
+                on_after_stage,
+                on_before_retry,
+                on_before_finalize,
+            )?
+            .ok_or_else(|| Error::Corruption("missing unconditional snapshot view".into()))?;
+        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        Ok(self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin))
+    }
+
+    #[cfg(test)]
+    pub(in crate::transaction) fn get_if_gen_changed_with_admit_hooks(
+        &self,
+        key: &[u8],
+        generation: u64,
+        on_after_stage: impl FnMut(u16, usize, u64),
+        on_before_retry: impl FnMut(u16, usize),
+        on_before_finalize: impl FnMut(u16, usize, u64),
+    ) -> Result<Option<(u64, Option<Value>)>> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let Some((reader, filter, overlay, permit, pin)) = self.admit_published_view_with_hooks(
+            Some(generation),
+            on_after_stage,
+            on_before_retry,
+            on_before_finalize,
+        )?
+        else {
+            return Ok(None);
+        };
+        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        let view = self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin);
+        Ok(Some((view.generation(), view.get(key)?)))
+    }
+
     fn admit_via_epoch_slot(
         &self,
-        idx: u16,
-        seq: u64,
+        guard: &mut crate::transaction::ViewSlotGuard<'_>,
         skip_if_generation: Option<u64>,
+        mut on_after_stage: impl FnMut(u16, usize, u64),
+        mut on_before_retry: impl FnMut(u16, usize),
+        mut on_before_finalize: impl FnMut(u16, usize, u64),
     ) -> Result<EpochAdmitOutcome> {
-        let slot = self.inner.reads.views.epoch_slot(idx);
+        #[cfg(test)]
+        let slot_idx = guard.epoch_slot_index().unwrap_or(0);
+        #[cfg(not(test))]
+        let slot_idx = 0u16;
+        let mut attempt = 0usize;
         loop {
-            if slot.seq.load(Ordering::Acquire) != seq {
+            if guard.is_epoch_slot_expired() {
                 return Err(pin_expired());
             }
             let overlay_before = self.inner.delta_overlay.load();
@@ -138,21 +214,28 @@ impl Store {
             if generation >= SLOT_PENDING {
                 return Ok(EpochAdmitOutcome::OverflowFallback);
             }
-            // Linearization point: store reader generation (`SeqCst`), issue a `SeqCst` fence,
-            // then re-check `published` so `min_active_reader_gen` cannot miss this reader.
-            slot.publish_generation(generation);
+            // Linearization point: stage reader generation (`SeqCst`) while holding exclusive
+            // admission ownership, issue a `SeqCst` fence, then re-check `published` so
+            // `min_active_reader_gen` cannot miss this reader.
+            guard.stage_epoch_generation(generation)?;
+            on_after_stage(slot_idx, attempt, generation);
             std::sync::atomic::fence(Ordering::SeqCst);
             let published_after = self.inner.reads.published.load();
             if published_after
                 .as_ref()
                 .is_some_and(|recheck| Arc::ptr_eq(view, recheck))
             {
+                on_before_finalize(slot_idx, attempt, generation);
+                let pin_handle = guard.finalize_epoch_slot()?;
                 return Ok(EpochAdmitOutcome::Admitted(
                     view.reader.clone(),
                     view.filter.clone(),
                     Arc::clone(&overlay_before),
+                    pin_handle,
                 ));
             }
+            on_before_retry(slot_idx, attempt);
+            attempt += 1;
         }
     }
 
