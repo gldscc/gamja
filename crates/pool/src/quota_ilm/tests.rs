@@ -129,7 +129,11 @@ fn quota_enforcer_sync_rules_headroom_and_removal_preserve_counters() -> Result<
     assert_eq!(enforcer.usage(&s_bucket)?.logical_bytes, 400);
     assert!(enforcer.remove_rule(&s_bucket));
     assert!(!enforcer.has_rules());
-    assert!(enforcer.try_apply_usage_delta(&s_bucket, 10, 10).is_none());
+    assert!(
+        enforcer
+            .settle_usage_delta(&s_bucket, 10, 10, &mut QuotaReservation::default())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -316,15 +320,19 @@ fn quota_reservations_never_over_admit_concurrent_writers_at_the_hard_cap() -> R
             s.spawn(|| {
                 barrier.wait();
                 for _ in 0..ROUNDS {
-                    let Some(held) = enforcer.try_reserve(std::slice::from_ref(&scope), CHUNK)
-                    else {
+                    // Streaming writers open at zero bytes and grow; admission and settlement
+                    // share the scope ledger lock, so no growth can pass against a committed
+                    // value another writer has already settled past.
+                    let mut held = enforcer
+                        .try_reserve(std::slice::from_ref(&scope), 0)
+                        .unwrap();
+                    if !enforcer.try_grow(&mut held, std::slice::from_ref(&scope), CHUNK) {
                         continue;
-                    };
-                    // Commit order: apply usage first, release the reservation afterwards. A
-                    // committing writer's bytes briefly sit in both counters (conservative), so
-                    // the invariant is that committed usage never passes the cap.
-                    enforcer.apply_usage_delta(&scope, 100, 100).unwrap();
-                    assert!(enforcer.usage(&scope).unwrap().logical_bytes <= HARD);
+                    }
+                    let (usage, _) = enforcer
+                        .settle_usage_delta(&scope, 100, 100, &mut held)
+                        .unwrap();
+                    assert!(usage.logical_bytes <= HARD);
                     admitted.fetch_add(CHUNK, Ordering::Relaxed);
                     drop(held);
                 }
@@ -367,12 +375,14 @@ fn quota_reservation_is_all_or_nothing_across_scopes_and_released_on_abort() -> 
     let mut streaming = enforcer
         .try_reserve(&scopes, 0)
         .ok_or(model::Error::NotFound)?;
-    assert!(enforcer.try_grow(&mut streaming, 200));
-    assert!(!enforcer.try_grow(&mut streaming, 301));
+    assert!(enforcer.try_grow(&mut streaming, &scopes, 200));
+    assert!(!enforcer.try_grow(&mut streaming, &scopes, 301));
     assert_eq!(streaming.bytes(), 200);
     assert_eq!(enforcer.reserved_bytes(&bucket), 200);
-    assert!(enforcer.try_grow(&mut streaming, 300));
-    assert!(streaming.warn());
+    assert_eq!(enforcer.reserved_bytes(&tenant), 200);
+    assert!(enforcer.try_grow(&mut streaming, &scopes, 300));
+    drop(streaming);
+    assert_eq!(enforcer.reserved_bytes(&tenant), 0);
     Ok(())
 }
 
@@ -432,7 +442,6 @@ fn held_reservation_gates_hard_cap_but_not_soft_warning_on_committed_usage() -> 
     let held = enforcer
         .try_reserve(std::slice::from_ref(&scope), 300)
         .ok_or(model::Error::NotFound)?;
-    assert!(!held.warn());
     enforcer.apply_usage_delta(&scope, 300, 300)?;
     assert_eq!(enforcer.check_capacity(&scope, 0, 0)?, QuotaDecision::Allow);
 
@@ -449,6 +458,124 @@ fn held_reservation_gates_hard_cap_but_not_soft_warning_on_committed_usage() -> 
     assert_eq!(
         enforcer.check_capacity(&scope, 401, 401)?,
         QuotaDecision::WarnNearSoft
+    );
+    Ok(())
+}
+
+#[test]
+fn reservation_admission_is_serialized_with_usage_settlement() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::bucket("settle");
+    let scopes = std::slice::from_ref(&scope);
+    enforcer.set_rule(scope.clone(), hard_rule(1_000), 0)?;
+
+    // Writer A opens a streaming write with nothing committed and nothing reserved.
+    let mut a = enforcer
+        .try_reserve(scopes, 0)
+        .ok_or(model::Error::NotFound)?;
+    // Writer B reserves, publishes, and settles 600 bytes before A grows: the pending counter is
+    // back at zero, but the settlement committed the bytes in the same critical section.
+    let mut b = enforcer
+        .try_reserve(scopes, 600)
+        .ok_or(model::Error::NotFound)?;
+    let (usage, decision) = enforcer
+        .settle_usage_delta(&scope, 600, 600, &mut b)
+        .ok_or(model::Error::NotFound)?;
+    assert_eq!((usage.logical_bytes, decision), (600, QuotaDecision::Allow));
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+    drop(b);
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+
+    // A's growth is admitted against the settled usage, never a stale committed snapshot.
+    assert!(!enforcer.try_grow(&mut a, scopes, 600));
+    assert_eq!((a.bytes(), enforcer.reserved_bytes(&scope)), (0, 0));
+    assert!(enforcer.try_grow(&mut a, scopes, 400));
+    let (usage, _) = enforcer
+        .settle_usage_delta(&scope, 400, 400, &mut a)
+        .ok_or(model::Error::NotFound)?;
+    assert_eq!(usage.logical_bytes, 1_000);
+    drop(a);
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+    Ok(())
+}
+
+#[test]
+fn try_grow_revalidates_held_bytes_against_lowered_cap_and_recreated_scope() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::bucket("refresh");
+    let scopes = std::slice::from_ref(&scope);
+    enforcer.sync_rules(&[(scope.clone(), hard_rule(1_000))], 0)?;
+    let mut staged = enforcer
+        .try_reserve(scopes, 600)
+        .ok_or(model::Error::NotFound)?;
+
+    // The cap drops below the already-held bytes: revalidation without growth fails closed and
+    // leaves the hold untouched, while a hold that fits the new cap is accepted.
+    enforcer.sync_rules(&[(scope.clone(), hard_rule(500))], 0)?;
+    assert!(!enforcer.try_grow(&mut staged, scopes, 600));
+    assert_eq!(
+        (staged.bytes(), enforcer.reserved_bytes(&scope)),
+        (600, 600)
+    );
+    assert!(enforcer.try_grow(&mut staged, scopes, 500));
+    assert_eq!(enforcer.reserved_bytes(&scope), 500);
+
+    // The rule is removed and reinstalled: the new counter was never charged by the old hold,
+    // so revalidation charges it and sees the new writer's bytes.
+    enforcer.sync_rules(&[], 0)?;
+    enforcer.sync_rules(&[(scope.clone(), hard_rule(1_000))], 0)?;
+    let other = enforcer
+        .try_reserve(scopes, 500)
+        .ok_or(model::Error::NotFound)?;
+    assert!(!enforcer.try_grow(&mut staged, scopes, 600));
+    assert_eq!(enforcer.reserved_bytes(&scope), 500);
+    assert!(enforcer.try_grow(&mut staged, scopes, 500));
+    assert_eq!(enforcer.reserved_bytes(&scope), 1_000);
+    drop(other);
+    drop(staged);
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+    Ok(())
+}
+
+#[test]
+fn settled_soft_warning_ignores_other_writers_pending_holds() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::tenant("soft");
+    let scopes = std::slice::from_ref(&scope);
+    // Warning threshold: 80% of 500 = 400 bytes.
+    let rule = QuotaRule {
+        soft_bytes: Some(500),
+        hard_bytes: Some(1_000),
+        max_iops: None,
+        max_bandwidth_bps: None,
+        warn_at_pct: 80,
+    };
+    enforcer.set_rule(scope.clone(), rule, 0)?;
+
+    // A separate 300-byte write is pending while a 200-byte write settles: 200 committed bytes
+    // stay below the threshold, so no warning is raised. The pending write then aborts.
+    let pending = enforcer
+        .try_reserve(scopes, 300)
+        .ok_or(model::Error::NotFound)?;
+    let mut write = enforcer
+        .try_reserve(scopes, 200)
+        .ok_or(model::Error::NotFound)?;
+    let (_, decision) = enforcer
+        .settle_usage_delta(&scope, 200, 200, &mut write)
+        .ok_or(model::Error::NotFound)?;
+    assert_eq!(decision, QuotaDecision::Allow);
+    drop(pending);
+
+    // Only this write's own committed growth crosses the threshold.
+    let mut write = enforcer
+        .try_reserve(scopes, 200)
+        .ok_or(model::Error::NotFound)?;
+    let (usage, decision) = enforcer
+        .settle_usage_delta(&scope, 200, 200, &mut write)
+        .ok_or(model::Error::NotFound)?;
+    assert_eq!(
+        (usage.logical_bytes, decision),
+        (400, QuotaDecision::WarnNearSoft)
     );
     Ok(())
 }

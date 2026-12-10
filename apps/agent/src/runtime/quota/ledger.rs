@@ -13,7 +13,10 @@ use contracts::{
     storage::KvBatchOp,
 };
 use model::{DatasetId, binary::read_u64_be};
-use pool::{MicroStoreRouter, MicroStoreShard, QuotaDecision, QuotaScope, scan_prefix_paged};
+use pool::{
+    MicroStoreRouter, MicroStoreShard, QuotaDecision, QuotaReservation, QuotaScope,
+    scan_prefix_paged,
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -162,38 +165,33 @@ impl AgentQuotaRuntime {
         }
     }
 
+    /// Settle a write's committed `delta` on every scope and release `reservation` in the same
+    /// per-scope critical section. The soft warning is evaluated on committed usage after the
+    /// settlement, so other writers' pending holds never raise it.
     pub(super) fn record_delta(
         &self,
         dataset: DatasetId,
         scopes: &[QuotaScope],
         delta: i64,
-        warn_hint: bool,
+        mut reservation: QuotaReservation,
     ) {
         if delta != 0 {
             self.record_dataset_delta(dataset, delta);
         }
-        if scopes.is_empty() {
-            return;
-        }
         let mut warned_scope: Option<(&QuotaScope, u64)> = None;
         for scope in scopes {
-            let usage = if delta != 0 {
-                self.enforcer.try_apply_usage_delta(scope, delta, delta)
-            } else {
-                self.enforcer.usage(scope).ok()
-            };
+            let settled = self
+                .enforcer
+                .settle_usage_delta(scope, delta, delta, &mut reservation);
             if delta > 0
                 && warned_scope.is_none()
-                && (warn_hint
-                    || matches!(
-                        self.enforcer.check_capacity(scope, 0, 0),
-                        Ok(QuotaDecision::WarnNearSoft)
-                    ))
+                && let Some((usage, decision)) = settled
+                && !matches!(decision, QuotaDecision::Allow)
             {
-                let used = usage.map_or(0, |u| u.logical_bytes);
-                warned_scope = Some((scope, used));
+                warned_scope = Some((scope, usage.logical_bytes));
             }
         }
+        drop(reservation);
         if let Some((scope, used_bytes)) = warned_scope {
             self.soft_warnings_total.fetch_add(1, Ordering::Relaxed);
             model::log::warn(

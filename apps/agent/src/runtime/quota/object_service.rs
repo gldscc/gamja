@@ -11,11 +11,43 @@ use model::{DatasetId, Error, ObjectCondition, ObjectInfo, PublicationRequest, R
 use pool::{QuotaReservation, QuotaScope};
 use std::{io::Read, sync::Arc};
 
+/// Size of the object currently stored at `key`, which a write to that target replaces and
+/// credits back. Callers sample it while holding the target's [`ObjectTargets`] lock and keep
+/// holding it through publication and settlement, so no concurrent mutation of the same target
+/// can replace that version first and claim the same credit.
+///
+/// [`ObjectTargets`]: super::ObjectTargets
+fn existing_size(
+    objects: &dyn ObjectService,
+    quota: &AgentQuotaRuntime,
+    dataset: DatasetId,
+    key: &str,
+    condition: ObjectCondition,
+    has_scopes: bool,
+) -> u64 {
+    if condition == ObjectCondition::Missing {
+        return 0;
+    }
+    if !has_scopes && quota.tracked_dataset_bytes(dataset) == 0 {
+        return 0;
+    }
+    objects
+        .head_object(dataset, key)
+        .ok()
+        .map_or(0, |info| info.size)
+}
+
 struct QuotaPreparingPut {
     inner: Box<dyn PreparingPut>,
+    objects: Arc<dyn ObjectService>,
     quota: Arc<AgentQuotaRuntime>,
     dataset: DatasetId,
-    scopes: Vec<QuotaScope>,
+    key: String,
+    /// Every scope the put may be charged against, captured with the caller's principal at
+    /// prepare time and re-filtered against the active rules on each reservation change.
+    candidates: Vec<QuotaScope>,
+    /// Replaced size sampled at prepare time; only an admission estimate; publication re-samples
+    /// it under the target lock before settling.
     prev_size: u64,
     /// Hard-quota growth held for this staged put; released on drop if it is never published.
     reservation: QuotaReservation,
@@ -25,12 +57,14 @@ struct QuotaPreparingPut {
 impl PreparingPut for QuotaPreparingPut {
     fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         let next = self.fed_bytes.saturating_add(bytes.len() as u64);
-        if !self.scopes.is_empty() {
-            self.quota
-                .grow_reservation(&mut self.reservation, next.saturating_sub(self.prev_size))?;
-        }
+        let scopes = self.quota.active_scopes(&self.candidates);
+        self.quota.grow_reservation(
+            &mut self.reservation,
+            &scopes,
+            next.saturating_sub(self.prev_size),
+        )?;
         self.quota
-            .check_stream_bandwidth(&self.scopes, bytes.len() as u64)?;
+            .check_stream_bandwidth(&scopes, bytes.len() as u64)?;
         self.fed_bytes = next;
         self.inner.feed(bytes)
     }
@@ -42,28 +76,41 @@ impl PreparingPut for QuotaPreparingPut {
     ) -> PutFuture<'a, ObjectInfo> {
         let Self {
             inner,
+            objects,
             quota,
             dataset,
-            scopes,
-            prev_size,
+            key,
+            candidates,
+            prev_size: _,
             mut reservation,
             fed_bytes,
         } = *self;
         Box::pin(async move {
-            let effective_prev = if put.condition == ObjectCondition::Missing {
-                0
-            } else {
-                prev_size
-            };
-            if !scopes.is_empty() {
-                quota
-                    .grow_reservation(&mut reservation, fed_bytes.saturating_sub(effective_prev))?;
-            }
+            let _target = quota.object_targets.lock_async(dataset, &key).await;
+            // Revalidate against the rules active now (a cap lowered or a rule re-created since
+            // prepare) and the version this publish actually replaces, even when every byte is
+            // already held.
+            let scopes = quota.active_scopes(&candidates);
+            let prev_size = existing_size(
+                objects.as_ref(),
+                &quota,
+                dataset,
+                &key,
+                put.condition,
+                !scopes.is_empty(),
+            );
+            quota.grow_reservation(
+                &mut reservation,
+                &scopes,
+                fed_bytes.saturating_sub(prev_size),
+            )?;
             let info = inner.publish(put, worker).await?;
-            let delta = signed_delta(info.size, effective_prev);
-            // Commit usage before releasing the reservation so the growth is never uncounted.
-            quota.record_delta(dataset, &scopes, delta, reservation.warn());
-            drop(reservation);
+            quota.record_delta(
+                dataset,
+                &scopes,
+                signed_delta(info.size, prev_size),
+                reservation,
+            );
             Ok(info)
         })
     }
@@ -71,6 +118,9 @@ impl PreparingPut for QuotaPreparingPut {
 
 /// [`ObjectService`] wrapper enforcing tenant/bucket byte quotas and rate limits on live writes
 /// and crediting freed bytes on overwrites, renames, and deletions.
+///
+/// Every mutation holds its target's lock from sampling the replaced size until its usage delta
+/// is settled, so each replaced version is credited exactly once.
 pub struct QuotaObjectService {
     inner: Arc<dyn ObjectService>,
     quota: Arc<AgentQuotaRuntime>,
@@ -88,16 +138,14 @@ impl QuotaObjectService {
         condition: ObjectCondition,
         has_scopes: bool,
     ) -> u64 {
-        if condition == ObjectCondition::Missing {
-            return 0;
-        }
-        if !has_scopes && self.quota.tracked_dataset_bytes(dataset) == 0 {
-            return 0;
-        }
-        self.inner
-            .head_object(dataset, key)
-            .ok()
-            .map_or(0, |info| info.size)
+        existing_size(
+            self.inner.as_ref(),
+            &self.quota,
+            dataset,
+            key,
+            condition,
+            has_scopes,
+        )
     }
 
     fn admit_buffered_and_commit(
@@ -108,6 +156,7 @@ impl QuotaObjectService {
         condition: ObjectCondition,
         commit: impl FnOnce() -> Result<ObjectInfo>,
     ) -> Result<ObjectInfo> {
+        let _target = self.quota.object_targets.lock(dataset, &[key]);
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, condition, !scopes.is_empty());
         let net_add = new_bytes.saturating_sub(prev_size);
@@ -115,16 +164,18 @@ impl QuotaObjectService {
             .quota
             .admit_known_write(dataset, &scopes, net_add, new_bytes)?;
         let info = commit()?;
-        let delta = signed_delta(info.size, prev_size);
-        // Commit usage before releasing the reservation so the growth is never uncounted.
-        self.quota
-            .record_delta(dataset, &scopes, delta, reservation.warn());
-        drop(reservation);
+        self.quota.record_delta(
+            dataset,
+            &scopes,
+            signed_delta(info.size, prev_size),
+            reservation,
+        );
         Ok(info)
     }
 
-    /// Settle a streamed write: commit the published delta before releasing its reservation, or
-    /// surface the quota error that aborted the stream. Dropping `reservation` releases the hold.
+    /// Settle a streamed write: commit the published delta and release its reservation in one
+    /// step, or surface the quota error that aborted the stream. Dropping `reservation` releases
+    /// the hold.
     fn commit_streamed(
         &self,
         dataset: DatasetId,
@@ -136,10 +187,12 @@ impl QuotaObjectService {
     ) -> Result<ObjectInfo> {
         match result {
             Ok(info) => {
-                let delta = signed_delta(info.size, prev_size);
-                self.quota
-                    .record_delta(dataset, scopes, delta, reservation.warn());
-                drop(reservation);
+                self.quota.record_delta(
+                    dataset,
+                    scopes,
+                    signed_delta(info.size, prev_size),
+                    reservation,
+                );
                 Ok(info)
             }
             Err(err) => Err(exceeded.unwrap_or(err)),
@@ -167,6 +220,7 @@ impl ObjectService for QuotaObjectService {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
+        let _target = self.quota.object_targets.lock(dataset, &[key]);
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, condition, !scopes.is_empty());
         if scopes.is_empty() {
@@ -195,7 +249,8 @@ impl ObjectService for QuotaObjectService {
         key: &str,
         bytes: usize,
     ) -> Result<Option<PutPreparation>> {
-        let scopes = self.quota.resolve_scopes(dataset, false);
+        let candidates = self.quota.scope_candidates(dataset, false);
+        let scopes = self.quota.active_scopes(&candidates);
         let prev_size = self.existing_size(dataset, key, ObjectCondition::Any, !scopes.is_empty());
         let net_add = (bytes as u64).saturating_sub(prev_size);
         let reservation = self.quota.admit_known_write(dataset, &scopes, net_add, 0)?;
@@ -203,9 +258,11 @@ impl ObjectService for QuotaObjectService {
             Some(PutPreparation::Ingest(prep)) => {
                 Ok(Some(PutPreparation::Ingest(Box::new(QuotaPreparingPut {
                     inner: prep,
+                    objects: Arc::clone(&self.inner),
                     quota: Arc::clone(&self.quota),
                     dataset,
-                    scopes,
+                    key: key.to_owned(),
+                    candidates,
                     prev_size,
                     reservation,
                     fed_bytes: 0,
@@ -252,17 +309,26 @@ impl ObjectService for QuotaObjectService {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()> {
+        let _target = self.quota.object_targets.lock(dataset, &[key]);
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, ObjectCondition::Any, !scopes.is_empty());
         self.inner.delete_object(dataset, key, condition)?;
         if prev_size > 0 {
-            self.quota
-                .record_delta(dataset, &scopes, signed_delta(0, prev_size), false);
+            self.quota.record_delta(
+                dataset,
+                &scopes,
+                signed_delta(0, prev_size),
+                QuotaReservation::default(),
+            );
         }
         Ok(())
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
+        let _targets = self
+            .quota
+            .object_targets
+            .lock(dataset, &[source, destination]);
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_dest = if source == destination {
             0
@@ -276,8 +342,12 @@ impl ObjectService for QuotaObjectService {
         };
         self.inner.rename_object(dataset, source, destination)?;
         if prev_dest > 0 {
-            self.quota
-                .record_delta(dataset, &scopes, signed_delta(0, prev_dest), false);
+            self.quota.record_delta(
+                dataset,
+                &scopes,
+                signed_delta(0, prev_dest),
+                QuotaReservation::default(),
+            );
         }
         Ok(())
     }
@@ -373,6 +443,7 @@ impl ObjectPublication for QuotaObjectService {
             return Ok(existing);
         }
         let dataset = request.dataset_id;
+        let _target = self.quota.object_targets.lock(dataset, &[&request.key]);
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size =
             self.existing_size(dataset, &request.key, request.condition, !scopes.is_empty());

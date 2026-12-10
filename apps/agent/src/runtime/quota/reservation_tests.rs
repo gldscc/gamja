@@ -20,20 +20,20 @@ use std::{
     },
 };
 
-const HARD: u64 = 1_000;
+pub(super) const HARD: u64 = 1_000;
 
 // Field order is drop order: the runtime and owner close before the approval workers stop and
 // the backing image directory is removed.
-struct Fixture {
-    quota: Arc<AgentQuotaRuntime>,
-    dataset: DatasetId,
-    owner: Arc<pool::approval::Owner>,
+pub(super) struct Fixture {
+    pub(super) quota: Arc<AgentQuotaRuntime>,
+    pub(super) dataset: DatasetId,
+    pub(super) owner: Arc<pool::approval::Owner>,
     _approval: crate::lifecycle::ApprovalWorkers,
     _dir: tempfile::TempDir,
 }
 
 /// Boot a single-image owner with one bucket `name` and a hard cap of [`HARD`] on `tenant_id`.
-fn fixture(name: &str, tenant_id: &str) -> Result<Fixture> {
+pub(super) fn fixture(name: &str, tenant_id: &str) -> Result<Fixture> {
     struct NoUploads;
     impl UploadActivity for NoUploads {
         fn has_pending(&self, _: DatasetId) -> Result<bool> {
@@ -91,13 +91,13 @@ fn fixture(name: &str, tenant_id: &str) -> Result<Fixture> {
     })
 }
 
-type Hook = Box<dyn Fn() + Send + Sync>;
+pub(super) type Hook = Box<dyn Fn() + Send + Sync>;
 
 /// Object backend that runs `during_publish` while a put is in flight and can fail publication.
-struct HookObjects {
-    inner: Arc<dyn ObjectService>,
-    during_publish: OnceLock<Hook>,
-    fail_publish: AtomicBool,
+pub(super) struct HookObjects {
+    pub(super) inner: Arc<dyn ObjectService>,
+    pub(super) during_publish: OnceLock<Hook>,
+    pub(super) fail_publish: AtomicBool,
 }
 
 impl ObjectService for HookObjects {
@@ -169,7 +169,7 @@ impl Read for FailingReader {
     }
 }
 
-fn is_exhausted<T>(result: &Result<T>) -> bool {
+pub(super) fn is_exhausted<T>(result: &Result<T>) -> bool {
     matches!(result, Err(Error::ResourceExhausted(_)))
 }
 

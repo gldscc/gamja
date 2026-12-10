@@ -37,10 +37,30 @@ pub fn parse_quota_scope(tenant_id: &str) -> QuotaScope {
 }
 
 impl AgentQuotaRuntime {
+    /// Return the quota scopes with an active rule that a write to `dataset` is charged against.
     pub(super) fn resolve_scopes(&self, dataset: DatasetId, is_file: bool) -> Vec<QuotaScope> {
         if !self.enforcer.has_rules() {
             return Vec::new();
         }
+        self.active_scopes(&self.scope_candidates(dataset, is_file))
+    }
+
+    /// Keep only the `candidates` that currently have an installed rule.
+    pub(super) fn active_scopes(&self, candidates: &[QuotaScope]) -> Vec<QuotaScope> {
+        if !self.enforcer.has_rules() {
+            return Vec::new();
+        }
+        candidates
+            .iter()
+            .filter(|scope| self.enforcer.has_scope(scope))
+            .cloned()
+            .collect()
+    }
+
+    /// Every scope a write to `dataset` under the current principal could be charged against,
+    /// whether or not a rule is installed for it yet. A staged put captures these at prepare time
+    /// so it can revalidate against the rules active at publication.
+    pub(super) fn scope_candidates(&self, dataset: DatasetId, is_file: bool) -> Vec<QuotaScope> {
         let container_name = self.resolve_container_name(dataset, is_file);
         let dataset_tag = format!("dataset-{}", dataset.0);
         let principal = current_principal();
@@ -77,11 +97,7 @@ impl AgentQuotaRuntime {
         if !candidates.contains(&wildcard) {
             candidates.push(wildcard);
         }
-
         candidates
-            .into_iter()
-            .filter(|scope| self.enforcer.has_scope(scope))
-            .collect()
     }
 
     /// Admit a write whose net byte growth (`net_add_bytes`) and I/O transfer size (`io_bytes`)
@@ -89,8 +105,8 @@ impl AgentQuotaRuntime {
     /// hard cap, then consuming rate-limit tokens.
     ///
     /// The caller must keep the returned [`QuotaReservation`] alive until the write is published
-    /// and its committed delta recorded; dropping it on any failure path releases the hold.
-    /// [`QuotaReservation::warn`] reports whether a matched scope crossed its soft threshold.
+    /// and then settle it through `record_delta`; dropping it on any failure path releases the
+    /// hold.
     pub(super) fn admit_known_write(
         &self,
         dataset: DatasetId,
@@ -127,15 +143,17 @@ impl AgentQuotaRuntime {
         Ok(reservation)
     }
 
-    /// Grow `reservation` so it covers `target_bytes` of net growth, failing closed with a hard
-    /// quota rejection when any matched scope would exceed its cap.
+    /// Revalidate `reservation` against the rules currently active for `scopes` and resize it to
+    /// `target_bytes` of net growth, failing closed with a hard quota rejection when any scope
+    /// would exceed its cap. The check runs even when the hold does not grow, so a cap lowered
+    /// (or a rule re-created) after admission is enforced before publication.
     pub(super) fn grow_reservation(
         &self,
         reservation: &mut QuotaReservation,
+        scopes: &[QuotaScope],
         target_bytes: u64,
     ) -> Result<()> {
-        if target_bytes <= reservation.bytes() || self.enforcer.try_grow(reservation, target_bytes)
-        {
+        if self.enforcer.try_grow(reservation, scopes, target_bytes) {
             return Ok(());
         }
         self.record_hard_rejection();
@@ -218,7 +236,10 @@ impl Read for QuotaCountingReader<'_> {
         }
         let next = self.read_bytes.saturating_add(n as u64);
         let growth = next.saturating_sub(self.reclaim_bytes);
-        if let Err(err) = self.quota.grow_reservation(self.reservation, growth) {
+        if let Err(err) = self
+            .quota
+            .grow_reservation(self.reservation, self.scopes, growth)
+        {
             self.exceeded = Some(err);
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
