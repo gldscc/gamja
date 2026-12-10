@@ -225,6 +225,7 @@ impl TelemetryRingBuffer {
         Ok(self.state.lock().file_len)
     }
 
+    /// Durable next-sequence watermark, or `u64::MAX` when exhausted.
     pub fn next_seq(&self) -> Result<u64> {
         Ok(self.state.lock().header.next_seq)
     }
@@ -240,6 +241,7 @@ impl TelemetryRingBuffer {
     }
 
     /// Append a bounded record, wrapping cleanly over oldest records when reaching the ceiling.
+    /// Returns `ResourceExhausted` rather than reusing a sequence when the watermark is exhausted.
     pub fn append(&self, timestamp_ms: u64, payload: &[u8]) -> Result<u64> {
         validate_ring_payload(payload, self.data_capacity)?;
         let mut state = self.state.lock();
@@ -247,6 +249,7 @@ impl TelemetryRingBuffer {
     }
 
     /// Non-blocking append that uses `try_lock` and returns `Ok(None)` if contended.
+    /// Has the same sequence exhaustion behavior as [`Self::append`].
     pub fn try_append(&self, timestamp_ms: u64, payload: &[u8]) -> Result<Option<u64>> {
         validate_ring_payload(payload, self.data_capacity)?;
         let Some(mut state) = self.state.try_lock() else {
@@ -338,6 +341,135 @@ mod tests {
                 },
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn telemetry_ring_recovery_preserves_acknowledged_cursor() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        enum Damage {
+            CorruptNewest,
+            TruncateNewest,
+            TruncateAll,
+        }
+
+        for damage in [
+            Damage::CorruptNewest,
+            Damage::TruncateNewest,
+            Damage::TruncateAll,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let capacity = MIN_TELEMETRY_RING_CAPACITY_BYTES;
+            let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+            let first = ring.append(1, b"survivor").unwrap();
+            let prefix_len = ring.file_len().unwrap();
+            let acknowledged = ring.append(2, b"newest").unwrap();
+            let identity = ring.identity();
+            let path = ring.path().to_owned();
+            drop(ring);
+
+            // Lose acknowledged record bytes while leaving the published
+            // watermark intact. The scanner may recover one record or none.
+            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+            let expected_survivors: &[u64] = match damage {
+                Damage::CorruptNewest => {
+                    file.seek(SeekFrom::End(-1)).unwrap();
+                    file.write_all(b"x").unwrap();
+                    &[first]
+                }
+                Damage::TruncateNewest => {
+                    file.set_len(prefix_len + codec::RECORD_HEADER_BYTES as u64)
+                        .unwrap();
+                    &[first]
+                }
+                Damage::TruncateAll => {
+                    file.set_len(RING_HEADER_BYTES as u64).unwrap();
+                    &[]
+                }
+            };
+            file.sync_all().unwrap();
+            drop(file);
+
+            let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+            assert_eq!(ring.identity(), identity);
+            assert_eq!(ring.next_seq().unwrap(), acknowledged + 1);
+            assert_eq!(
+                ring.read_recent(10)
+                    .unwrap()
+                    .iter()
+                    .map(|record| record.seq)
+                    .collect::<Vec<_>>(),
+                expected_survivors
+            );
+            assert!(ring.read_since(acknowledged, 10).unwrap().is_empty());
+            let replacement = ring.append(3, b"replacement").unwrap();
+            assert_eq!(replacement, acknowledged + 1);
+            drop(ring);
+
+            let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+            assert_eq!(ring.identity(), identity);
+            assert_eq!(ring.next_seq().unwrap(), replacement + 1);
+            assert_eq!(
+                ring.read_since(acknowledged, 10).unwrap(),
+                vec![RingRecord {
+                    seq: replacement,
+                    timestamp_ms: 3,
+                    payload: b"replacement".to_vec(),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_ring_recovery_keeps_sequence_exhaustion_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = MIN_TELEMETRY_RING_CAPACITY_BYTES;
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+        let identity = ring.identity();
+        let path = ring.path().to_owned();
+        drop(ring);
+
+        // Seed the last reservable sequence without iterating the sequence space.
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        write_test_headers(&mut file, identity, capacity as u64, u64::MAX - 1);
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+        let last = ring.append(1, b"last sequence").unwrap();
+        assert_eq!(last, u64::MAX - 1);
+        assert_eq!(ring.next_seq().unwrap(), u64::MAX);
+        drop(ring);
+
+        // A valid record ahead of the validated header advances the watermark
+        // to exhaustion, just as a terminal header with no surviving records does.
+        write_test_headers(&mut file, identity, capacity as u64, last);
+        for lose_records in [false, true] {
+            if lose_records {
+                file.set_len(RING_HEADER_BYTES as u64).unwrap();
+                file.sync_all().unwrap();
+            }
+            let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+            assert_eq!(ring.identity(), identity);
+            assert_eq!(ring.next_seq().unwrap(), u64::MAX);
+            let before = model::fs::read_bounded(&path, capacity).unwrap();
+            assert!(matches!(
+                ring.append(2, b"cannot reserve"),
+                Err(Error::ResourceExhausted(_))
+            ));
+            assert!(matches!(
+                ring.try_append(2, b"cannot reserve"),
+                Err(Error::ResourceExhausted(_))
+            ));
+            assert_eq!(ring.next_seq().unwrap(), u64::MAX);
+            assert_eq!(model::fs::read_bounded(&path, capacity).unwrap(), before);
+            let inspection = TelemetryRingBuffer::inspect(&path, 10).unwrap();
+            assert_eq!(inspection.next_seq, u64::MAX);
+            if lose_records {
+                assert!(inspection.recent_records.is_empty());
+            } else {
+                assert_eq!(inspection.recent_records.len(), 1);
+                assert_eq!(inspection.recent_records[0].seq, last);
+            }
+            assert!(ring.read_since(last, 10).unwrap().is_empty());
         }
     }
 
