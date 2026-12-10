@@ -2,8 +2,6 @@ use crate::{
     server::Gateway,
     wire::{self, Error, Reply, Result},
 };
-use http_body_util::{BodyExt, StreamBody};
-use hyper::body::Frame;
 mod read;
 pub(crate) fn channel(
     state: &crate::server::State,
@@ -19,74 +17,17 @@ pub(crate) fn channel(
     )
     .map_err(Into::into)
 }
+/// A HEAD response advertises the selected representation without opening a body stream.
+pub(crate) fn head_object_reply(
+    total: u64,
+    media: &str,
+    digest: &str,
+    range: Option<(u64, u64)>,
+) -> Reply {
+    response_headers(total, media, digest, range)
+}
+
 impl Gateway {
-    pub(crate) async fn object_reply(
-        &self,
-        object: model::ObjectInfo,
-        media: String,
-        digest: String,
-        head: bool,
-        range: Option<(u64, u64)>,
-    ) -> Result<Reply> {
-        let (offset, length) = range.unwrap_or((0, object.size));
-        let mut response = response_headers(object.size, &media, &digest, range);
-        if !head && length > 0 {
-            let permit = self
-                .state
-                .workers
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::busy())?;
-            if self.state.objects.verified_frames(&object).is_some() {
-                let (mut writer, rx) = streaming::frame_channel(
-                    streaming::Config {
-                        buffer_bytes: self.state.config.stream_buffer_bytes,
-                        buffer_count: self.state.config.stream_buffer_count,
-                    },
-                    length,
-                    self.state.config.memory_reserve.as_ref(),
-                )?;
-                let producer = writer.hold_until_last_frame(Box::new(permit))?;
-                let objects = self.state.objects.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _producer = producer;
-                    let mut writer = writer;
-                    let result = objects
-                        .verified_frames(&object)
-                        .ok_or(model::Error::InvalidArgument(
-                            "verified source unavailable".into(),
-                        ))
-                        .and_then(|source| {
-                            source.get_range_frames(&object, offset, length, &mut writer)
-                        });
-                    writer.finish(result.map_err(|_| {
-                        std::io::Error::other("registry verified content read failed")
-                    }));
-                });
-                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                    rx.recv().await.map(|value| (value.map(Frame::data), rx))
-                });
-                *response.body_mut() = StreamBody::new(stream).boxed_unsync();
-                return Ok(response);
-            }
-            let (mut writer, rx) = channel(&self.state, length)?;
-            let objects = self.state.objects.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let objects = objects;
-                let result = objects.get_range(&object, offset, length, &mut writer);
-                writer.finish(
-                    result.map_err(|_| std::io::Error::other("registry content read failed")),
-                );
-            });
-            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|value| (value.map(Frame::data), rx))
-            });
-            *response.body_mut() = StreamBody::new(stream).boxed_unsync();
-        }
-        Ok(response)
-    }
     pub(crate) async fn blob(
         &self,
         repo: String,
@@ -170,14 +111,12 @@ impl Gateway {
             error.range = Some(format!("bytes */{}", object.size));
             error
         })?;
-        self.object_reply(
-            object,
-            "application/octet-stream".into(),
-            digest,
-            method == http::Method::HEAD,
+        Ok(head_object_reply(
+            object.size,
+            "application/octet-stream",
+            &digest,
             range,
-        )
-        .await
+        ))
     }
 }
 
