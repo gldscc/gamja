@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod ilm;
+#[cfg(test)]
+mod pacing_tests;
 mod quota;
 #[cfg(test)]
 mod tests;

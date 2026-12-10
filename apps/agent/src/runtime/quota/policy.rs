@@ -3,8 +3,8 @@
 
 use super::{AgentQuotaRuntime, QUOTA_HARD_LIMIT_MSG, QUOTA_RATE_LIMIT_MSG};
 use crate::runtime::shield::current_principal;
-use model::{DatasetId, Error, Result, time::now_ms};
-use pool::{QuotaDecision, QuotaReservation, QuotaScope, RateLimitDecision};
+use model::{DatasetId, Error, Result};
+use pool::{QuotaReservation, QuotaScope, RateLimitDecision};
 use std::{
     io::{self, Read},
     sync::atomic::Ordering,
@@ -125,20 +125,19 @@ impl AgentQuotaRuntime {
             return Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
         };
 
-        let ts = now_ms();
-        for scope in scopes {
-            // The reservation already holds this write's growth, so only the store availability
-            // gate and the token buckets are evaluated here.
-            let adm = shard.admit_quota_write(&self.enforcer, scope, 0, 0, io_bytes, ts)?;
-            if !adm.is_allowed() {
-                self.record_hard_rejection();
-                let msg = if matches!(adm.capacity, QuotaDecision::RejectHardLimit) {
-                    QUOTA_HARD_LIMIT_MSG
-                } else {
-                    QUOTA_RATE_LIMIT_MSG
-                };
-                return Err(Error::ResourceExhausted(msg.into()));
-            }
+        if shard.is_fenced() || shard.is_draining() {
+            return Err(Error::ResourceExhausted(
+                "pool storage is fenced or draining".into(),
+            ));
+        }
+        let ts = self.now_ms();
+        let (iops_limit, bandwidth_limit) =
+            self.enforcer.check_rate_limits(scopes, 1, io_bytes, ts)?;
+        if !matches!(iops_limit, RateLimitDecision::Allow)
+            || !matches!(bandwidth_limit, RateLimitDecision::Allow)
+        {
+            self.record_hard_rejection();
+            return Err(Error::ResourceExhausted(QUOTA_RATE_LIMIT_MSG.into()));
         }
         Ok(reservation)
     }
@@ -168,15 +167,23 @@ impl AgentQuotaRuntime {
         if scopes.is_empty() || chunk_bytes == 0 {
             return Ok(());
         }
-        let ts = now_ms();
-        for scope in scopes {
-            let (_, bw) = self.enforcer.check_rate_limit(scope, 0, chunk_bytes, ts)?;
-            if !matches!(bw, RateLimitDecision::Allow) {
-                self.record_hard_rejection();
-                return Err(Error::ResourceExhausted(QUOTA_RATE_LIMIT_MSG.into()));
-            }
+        let ts = self.now_ms();
+        let (_, bw) = self
+            .enforcer
+            .check_rate_limits(scopes, 0, chunk_bytes, ts)?;
+        if !matches!(bw, RateLimitDecision::Allow) {
+            self.record_hard_rejection();
+            return Err(Error::ResourceExhausted(QUOTA_RATE_LIMIT_MSG.into()));
         }
         Ok(())
+    }
+
+    pub(super) fn stream_read_cap(&self, scopes: &[QuotaScope], requested: usize) -> usize {
+        self.enforcer
+            .bandwidth_read_budget(scopes, self.now_ms())
+            .map_or(requested, |budget| {
+                requested.min(usize::try_from(budget).unwrap_or(usize::MAX))
+            })
     }
 
     pub(super) fn record_hard_rejection(&self) {
@@ -230,7 +237,8 @@ impl Read for QuotaCountingReader<'_> {
                 QUOTA_HARD_LIMIT_MSG,
             ));
         }
-        let n = self.inner.read(buf)?;
+        let cap = self.quota.stream_read_cap(self.scopes, buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
         if n == 0 {
             return Ok(0);
         }

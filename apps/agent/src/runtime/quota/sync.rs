@@ -3,7 +3,7 @@
 
 use super::{AgentQuotaRuntime, parse_quota_scope};
 use contracts::ops::TenantQuota;
-use model::{Result, time::now_ms};
+use model::Result;
 use pool::{QuotaRule, QuotaScope};
 use std::{collections::BTreeSet, sync::atomic::Ordering};
 use transport::ControllerClient;
@@ -24,7 +24,7 @@ impl AgentQuotaRuntime {
         }
 
         let existing: BTreeSet<QuotaScope> = self.enforcer.active_scopes().into_iter().collect();
-        let ts = now_ms();
+        let ts = self.now_ms();
         self.enforcer.sync_rules(&mapped, ts)?;
         for (scope, _) in &mapped {
             if !existing.contains(scope)
