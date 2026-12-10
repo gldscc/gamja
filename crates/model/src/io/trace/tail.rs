@@ -13,7 +13,7 @@ const RECENT: usize = RECORDS - Class::ALL.len();
 const COOLDOWN: Duration = Duration::from_secs(1);
 
 pub(super) fn threshold_us() -> Option<u64> {
-    std::env::var("GAMJA_IO_REQUEST_TAIL_US")
+    std::env::var(crate::env::IO_REQUEST_TAIL_US)
         .ok()?
         .parse()
         .ok()

@@ -1,6 +1,7 @@
 image:
   repository: ghcr.io/gldscc/gamja-csi
-  tag: "0.2.0"
+  # Empty `tag` derives from `.Chart.AppVersion` automatically.
+  tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 sidecars:

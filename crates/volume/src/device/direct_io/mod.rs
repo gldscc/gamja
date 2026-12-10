@@ -101,7 +101,8 @@ pub(super) fn fast_sync_enabled() -> bool {
     #[cfg(any(test, feature = "test-fast-sync"))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("GAMJA_TEST_FAST_SYNC").is_some_and(|v| v == "1"))
+        *ENABLED
+            .get_or_init(|| std::env::var_os(model::env::TEST_FAST_SYNC).is_some_and(|v| v == "1"))
     }
     #[cfg(not(any(test, feature = "test-fast-sync")))]
     {

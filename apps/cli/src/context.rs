@@ -117,7 +117,7 @@ impl ContextsFile {
         if let Some(name) = explicit_name {
             return self.lookup_named(name).map(Some);
         }
-        if let Ok(env_name) = env::var("GAMJA_CONTEXT") {
+        if let Ok(env_name) = env::var(model::env::CONTEXT) {
             let trimmed = env_name.trim();
             if !trimmed.is_empty() {
                 return self.lookup_named(trimmed).map(Some);
@@ -148,7 +148,7 @@ impl ContextsFile {
 }
 
 pub fn contexts_file_path() -> PathBuf {
-    if let Ok(explicit) = env::var("GAMJA_CONTEXTS_FILE")
+    if let Ok(explicit) = env::var(model::env::CONTEXTS_FILE)
         && !explicit.trim().is_empty()
     {
         return PathBuf::from(explicit.trim());

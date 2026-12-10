@@ -25,7 +25,7 @@ spec:
       {{- end }}
       containers:
         - name: inspect
-          image: {{ include "gamja.imageRef" .Values.images.cli | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.cli) | quote }}
           imagePullPolicy: {{ .Values.images.cli.pullPolicy }}
           command: [/usr/local/bin/gamja]
           args: [storage, inspect-devices, /etc/gamja/agent.toml]

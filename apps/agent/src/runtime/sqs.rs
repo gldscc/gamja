@@ -50,12 +50,12 @@ pub fn build_sqs_extension(
     ensure: Arc<dyn PlatformTableEnsurePort>,
 ) -> SqsRpcExtension {
     let mut config = SqsConfig::default();
-    if let Ok(region) = std::env::var("GAMJA_SQS_REGION")
+    if let Ok(region) = std::env::var(model::env::SQS_REGION)
         && !region.trim().is_empty()
     {
         config.region = region;
     }
-    if let Ok(base) = std::env::var("GAMJA_SQS_ENDPOINT_BASE")
+    if let Ok(base) = std::env::var(model::env::SQS_ENDPOINT_BASE)
         && !base.trim().is_empty()
     {
         config.endpoint_base = base;

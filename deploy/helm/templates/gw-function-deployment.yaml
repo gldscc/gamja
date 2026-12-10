@@ -49,7 +49,7 @@ spec:
       {{- end }}
       containers:
         - name: gw-function
-          image: {{ include "gamja.imageRef" .Values.images.gwFunction | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.gwFunction) | quote }}
           imagePullPolicy: {{ .Values.images.gwFunction.pullPolicy }}
           command: [/usr/local/bin/gamja-gw-function]
           args: [serve, /etc/gamja/gw-function.toml]

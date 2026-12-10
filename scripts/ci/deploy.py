@@ -23,43 +23,16 @@ from seccomp_profile import check_compose_seccomp  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = ROOT / "deploy" / "docker"
+COMPONENTS_MANIFEST = ROOT / "deploy" / "components.json"
 
-MSA_COMPONENTS = (
-    "controller",
-    "agent",
-    "console",
-    "autopilot",
-    "gw-s3",
-    "gw-nfs",
-    "gw-registry",
-    "gw-webdav",
-    "gw-table",
-    "gw-sqs",
-    "gw-function",
-    "gw-rdb",
-    "id-vault",
-    "csi",
-    "cli",
-)
 
-REQUIRED_BINARIES = (
-    "gamja-controller",
-    "gamja-agent",
-    "gamja-console",
-    "gamja-autopilot",
-    "gamja-gw-s3",
-    "gamja-gw-nfs",
-    "gamja-gw-registry",
-    "gamja-gw-webdav",
-    "gamja-gw-table",
-    "gamja-gw-sqs",
-    "gamja-gw-function",
-    "gamja-gw-rdb",
-    "gamja-id",
-    "gamja-csi",
-    "gamja",
-    "gamja-edge",
-)
+def load_components_manifest() -> dict:
+    return json.loads(COMPONENTS_MANIFEST.read_text(encoding="utf-8"))
+
+
+MANIFEST = load_components_manifest()
+MSA_COMPONENTS = tuple(c["id"] for c in MANIFEST["components"])
+REQUIRED_BINARIES = tuple(c["binary"] for c in MANIFEST["components"])
 
 
 def run(arguments, *, cwd=ROOT, environment=None):
@@ -163,8 +136,200 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
 
 
 
+def parse_yaml_file(path: Path) -> dict:
+    ruby_yaml = 'require "yaml"; require "json"; puts JSON.generate(YAML.safe_load(STDIN.read))'
+    out = subprocess.run(
+        ["ruby", "-e", ruby_yaml],
+        input=path.read_text(encoding="utf-8"),
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    return json.loads(out)
+
+
+def check_component_manifest():
+    registry = MANIFEST["registry"]
+    env_example = {}
+    for line in (DOCKER_DIR / ".env.example").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env_example[k.strip()] = v.strip()
+    if "GAMJA_BUCKETS" in env_example:
+        raise SystemExit("deploy/docker/.env.example must NOT contain deleted GAMJA_BUCKETS")
+
+    helm_values = parse_yaml_file(ROOT / "deploy" / "helm" / "values.yaml")
+    ctrl_values = parse_yaml_file(ROOT / "deploy" / "controller" / "values.yaml")
+    csi_values = parse_yaml_file(ROOT / "deploy" / "helm" / "charts" / "csi" / "values.yaml")
+    chart_values = {
+        "deploy/helm": helm_values,
+        "deploy/controller": ctrl_values,
+        "deploy/helm/charts/csi": csi_values,
+    }
+    caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text(encoding="utf-8")
+
+    for comp in MANIFEST["components"]:
+        cid = comp["id"]
+        df = ROOT / comp["dockerfile"]
+        if not df.is_file():
+            raise SystemExit(f"Missing per-component Dockerfile: {df}")
+        df_text = df.read_text(encoding="utf-8")
+        expose_ports = []
+        for line in df_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("EXPOSE "):
+                expose_ports.extend(int(tok) for tok in stripped.split()[1:])
+        if sorted(expose_ports) != sorted(comp["exposePorts"]):
+            raise SystemExit(
+                f"{df}: EXPOSE {expose_ports} does not match deploy/components.json exposePorts {comp['exposePorts']}"
+            )
+
+        if cid != "csi":
+            expected_local = f"{comp['image']}:local"
+            actual_local = env_example.get(comp["envVar"])
+            if actual_local != expected_local:
+                raise SystemExit(
+                    f"deploy/docker/.env.example: {comp['envVar']}={actual_local!r}, expected {expected_local!r}"
+                )
+
+        # Verify Helm values.yaml repository matches SSOT and tag is empty (derived from Chart.AppVersion).
+        vals = chart_values[comp["helmChart"]]
+        node = vals
+        for part in comp["helmValuesKey"].split("."):
+            node = node[part]
+        expected_repo = f"{registry}/{comp['image']}"
+        if node.get("repository") != expected_repo:
+            raise SystemExit(
+                f"{comp['helmChart']}/values.yaml ({comp['helmValuesKey']}.repository): "
+                f"got {node.get('repository')!r}, expected {expected_repo!r}"
+            )
+        if node.get("tag") != "":
+            raise SystemExit(
+                f"{comp['helmChart']}/values.yaml ({comp['helmValuesKey']}.tag) must be empty to derive from Chart.AppVersion, "
+                f"got {node.get('tag')!r}"
+            )
+
+        # Verify Helm values.yaml default container ports match SSOT.
+        section = comp.get("helmPortSection")
+        if section:
+            sec_vals = helm_values[section]
+            expected_ports = comp["ports"]
+            if "metrics" in expected_ports and int(sec_vals["metricsPort"]) != expected_ports["metrics"]:
+                raise SystemExit(
+                    f"deploy/helm/values.yaml {section}.metricsPort={sec_vals['metricsPort']} != SSOT {expected_ports['metrics']}"
+                )
+            for key, helm_key in (("rpc", "rpcPort"), ("http", "port"), ("nfs", "port"), ("pgwire", "port"), ("dataApi", "dataApiPort"), ("https", "port")):
+                if key in expected_ports and int(sec_vals[helm_key]) != expected_ports[key]:
+                    raise SystemExit(
+                        f"deploy/helm/values.yaml {section}.{helm_key}={sec_vals[helm_key]} != SSOT {expected_ports[key]}"
+                    )
+        elif cid == "controller":
+            if int(ctrl_values["ports"]["rpc"]) != comp["ports"]["rpc"] or int(ctrl_values["ports"]["metrics"]) != comp["ports"]["metrics"]:
+                raise SystemExit(f"deploy/controller/values.yaml ports {ctrl_values['ports']} != SSOT {comp['ports']}")
+
+        upstream = comp.get("caddyUpstream")
+        if upstream and upstream not in caddy:
+            raise SystemExit(f"Caddyfile missing SSOT upstream {upstream} for component {cid}")
+
+    print(f"Component SSOT ({COMPONENTS_MANIFEST.relative_to(ROOT)}): all {len(MANIFEST['components'])} images, tags, and internal ports verified")
+
+
+def check_compose_internal_ports(label: str, services: dict):
+    by_svc = {c["composeService"]: c for c in MANIFEST["components"] if c.get("composeService")}
+    for svc_name, svc in services.items():
+        env = svc.get("environment") or {}
+        if "GAMJA_BUCKETS" in env:
+            raise SystemExit(f"Compose {label}: service '{svc_name}' must NOT set deleted GAMJA_BUCKETS")
+        base_svc = "gamja-agent" if svc_name.startswith("gamja-agent-") else svc_name
+        comp = by_svc.get(base_svc)
+        if not comp:
+            continue
+        for bind_var, expected_port in (comp.get("composeBindVars") or {}).items():
+            actual = env.get(bind_var)
+            expected_bind = f"0.0.0.0:{expected_port}"
+            if actual != expected_bind:
+                raise SystemExit(
+                    f"Compose {label}: {svc_name} {bind_var}={actual!r} != SSOT {expected_bind!r}"
+                )
+        metrics_port = (comp.get("ports") or {}).get("metrics")
+        hc = svc.get("healthcheck") or {}
+        hc_test = hc.get("test") or []
+        if metrics_port and hc_test:
+            hc_str = " ".join(str(x) for x in hc_test)
+            if f":{metrics_port}/readyz" not in hc_str:
+                raise SystemExit(
+                    f"Compose {label}: {svc_name} healthcheck must probe :{metrics_port}/readyz, got {hc_test}"
+                )
+
+
+def check_compose_agent_gateway_parity(label: str, services: dict):
+    agents = [svc for name, svc in services.items() if name == "gamja-agent" or name.startswith("gamja-agent-")]
+    if not agents:
+        return
+    if "gamja-gw-sqs" in services:
+        gw_sqs_env = services["gamja-gw-sqs"].get("environment") or {}
+        for agent in agents:
+            a_env = agent.get("environment") or {}
+            if a_env.get("GAMJA_SQS_REGION") != gw_sqs_env.get("GAMJA_SQS_REGION"):
+                raise SystemExit(
+                    f"Compose {label}: agent GAMJA_SQS_REGION={a_env.get('GAMJA_SQS_REGION')!r} != gw-sqs {gw_sqs_env.get('GAMJA_SQS_REGION')!r}"
+                )
+            if "GAMJA_SQS_ENDPOINT_BASE" not in a_env:
+                raise SystemExit(f"Compose {label}: agent missing GAMJA_SQS_ENDPOINT_BASE env var")
+    if "gamja-gw-rdb" in services:
+        gw_rdb_env = services["gamja-gw-rdb"].get("environment") or {}
+        for agent in agents:
+            a_env = agent.get("environment") or {}
+            for key in ("GAMJA_RDB_REGION", "GAMJA_RDB_CLUSTER"):
+                if a_env.get(key) != gw_rdb_env.get(key):
+                    raise SystemExit(
+                        f"Compose {label}: agent {key}={a_env.get(key)!r} != gw-rdb {gw_rdb_env.get(key)!r}"
+                    )
+
+
+def check_compose_host_port_overrides(compose: list[str]):
+    # Verify host-port overrides change only published host ports, never container targets or internal binds.
+    override_env = clean_gamja_env()
+    override_env.update({
+        "GAMJA_HTTPS_PORT": "18443",
+        "GAMJA_NFS_PORT": "12049",
+        "GAMJA_EDGE_DATA_HTTPS_PORT": "18444",
+    })
+    rendered = json.loads(
+        run(
+            compose + ["--env-file", ".env.example", "-f", "compose.yaml", "--profile", "nfs", "config", "--format", "json"],
+            cwd=DOCKER_DIR,
+            environment=override_env,
+        )
+    )
+    svcs = rendered["services"]
+    proxy_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-proxy"].get("ports") or []]
+    nfs_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-gw-nfs"].get("ports") or []]
+    if proxy_ports != [("18443", 8443)]:
+        raise SystemExit(f"Compose host-port override: expected gamja-proxy 18443->8443, got {proxy_ports}")
+    if nfs_ports != [("12049", 2049)]:
+        raise SystemExit(f"Compose host-port override: expected gamja-gw-nfs 12049->2049, got {nfs_ports}")
+    check_compose_internal_ports("host-port-override", svcs)
+
+    direct = json.loads(
+        run(
+            compose + ["--env-file", ".env.example", "-f", "compose.yaml", "-f", "compose.direct.yaml", "config", "--format", "json"],
+            cwd=DOCKER_DIR,
+            environment=override_env,
+        )
+    )
+    edge_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-data"].get("ports") or []]
+    if edge_ports != [("18444", 8443)]:
+        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-data 18444->8443, got {edge_ports}")
+    check_compose_internal_ports("direct-host-port-override", direct["services"])
+    print("Compose host-port overrides: published host ports override cleanly without mutating internal listener ports")
+
+
 def check_docker(bin_dir: Path):
     check_dockerfiles()
+    check_component_manifest()
     check_controller_configs(bin_dir)
 
     caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text()
@@ -197,9 +362,10 @@ def check_docker(bin_dir: Path):
          {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "init-ha-controllers"}),
     ]
 
+    clean_env = clean_gamja_env()
     for label, extra_args, nfs_enabled, expected_services in profiles:
         command = compose + ["--env-file", ".env.example", *extra_args, "config", "--format", "json"]
-        rendered = json.loads(run(command, cwd=DOCKER_DIR))
+        rendered = json.loads(run(command, cwd=DOCKER_DIR, environment=clean_env))
 
         # 1. Verify strict 2-Zone network topology: gamja-internal MUST have internal: true.
         networks = rendered.get("networks") or {}
@@ -244,6 +410,8 @@ def check_docker(bin_dir: Path):
             # 3. Validate service config with the ACTUAL standalone MSA binary.
             check_service_env_config(bin_dir, svc_name, svc, label)
 
+        check_compose_internal_ports(label, services)
+        check_compose_agent_gateway_parity(label, services)
         check_edge_data_service(label, services)
         check_edge_compose_argv(bin_dir, label, services)
         check_compose_seccomp(label, services)
@@ -254,6 +422,8 @@ def check_docker(bin_dir: Path):
                 raise SystemExit(f"Compose autopilot: gamja-console must proxy to https://gamja-autopilot:8082, got {console_env.get('GAMJA_AUTOPILOT_URL')}")
 
         print(f"Compose {label}: 2-Zone/4-Port topology & real MSA binary check-config verified ({len(services)} services)")
+
+    check_compose_host_port_overrides(compose)
 
 
 def render_helm_docs(*extra_args: str) -> list[dict]:

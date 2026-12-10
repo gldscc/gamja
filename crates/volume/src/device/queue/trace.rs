@@ -66,14 +66,15 @@ pub(super) fn current_journal_trace() -> Option<JournalTrace> {
 
 pub(crate) fn journal_phase_probe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("GAMJA_IO_JOURNAL_PHASE_PROBE").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| {
+        std::env::var_os(model::env::IO_JOURNAL_PHASE_PROBE).is_some_and(|v| v == "1")
+    })
 }
 
 pub(super) fn journal_phase_slow_ns() -> u64 {
     static MINIMUM: OnceLock<u64> = OnceLock::new();
     *MINIMUM.get_or_init(|| {
-        std::env::var("GAMJA_IO_JOURNAL_SLOW_US")
+        std::env::var(model::env::IO_JOURNAL_SLOW_US)
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0)

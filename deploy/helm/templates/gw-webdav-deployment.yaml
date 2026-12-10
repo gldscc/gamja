@@ -49,7 +49,7 @@ spec:
       {{- end }}
       containers:
         - name: gw-webdav
-          image: {{ include "gamja.imageRef" .Values.images.gwWebdav | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.gwWebdav) | quote }}
           imagePullPolicy: {{ .Values.images.gwWebdav.pullPolicy }}
           command: [/usr/local/bin/gamja-gw-webdav]
           args: [serve, /etc/gamja/gw-webdav.toml]

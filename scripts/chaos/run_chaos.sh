@@ -11,7 +11,6 @@ MODE="lab"
 ACTION="run"
 SELECTED_SCENARIO=""
 DRY_RUN=0
-REQUIRE_TARGET=0
 
 RUN_ID="gamja-chaos-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 CHAOS_PROJECT="${RUN_ID}"
@@ -32,7 +31,6 @@ Options:
   --scenario <name>    Run or inspect only the named scenario from scenarios.json
   --quick              Use fast deterministic simulation / bounded local process mode (GAMJA_TEST_FAST_SYNC=1)
   --lab                Use full OS-sync durability mode (GAMJA_TEST_FAST_SYNC=0, default)
-  --require-target     Fail if the chaos_nemesis cargo-nextest integration target is not wired yet
   -h, --help           Show this help message
 
 Examples:
@@ -158,10 +156,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --lab)
       MODE="lab"
-      shift
-      ;;
-    --require-target)
-      REQUIRE_TARGET=1
       shift
       ;;
     -h|--help)
@@ -368,7 +362,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
       pkg_expr="package(${spkg}) & "
     fi
     echo "[dry-run] scenario=${sid} bounds=(cpus=${scpus}, mem=${smem}MiB, disk=${sdisk}MiB, timeout=${stimeout}s)"
-    echo "[dry-run]   cmd: GAMJA_TEST_FAST_SYNC=${FAST_SYNC_VAL} GAMJA_CHAOS_MODE=${MODE} GAMJA_CHAOS_SCENARIO=${sid} GAMJA_CHAOS_SCENARIOS_FILE=${SCENARIOS_FILE} cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile ${sprofile} -E '${pkg_expr}binary(${sbin}) & ${sfilter}'"
+    echo "[dry-run]   cmd: GAMJA_TEST_FAST_SYNC=${FAST_SYNC_VAL} cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile ${sprofile} -E '${pkg_expr}binary(${sbin}) & ${sfilter}'"
   done <<<"${PLAN_LINES}"
   echo "[dry-run] cleanup_trap: enabled (pids + run-scoped docker containers/volumes/networks + tmpdir)"
   exit 0
@@ -379,20 +373,8 @@ TRACKED_PIDS_FILE="${CHAOS_TMPDIR}/pids"
 : >"${TRACKED_PIDS_FILE}"
 
 if [[ "${TARGET_WIRED}" -eq 0 ]]; then
-  echo "[pre-check] scenarios.json validated (${MODE} mode); chaos_nemesis target is not wired yet (Wave 2)."
-  while IFS='|' read -r sid sprofile spkg sbin sfilter scpus smem sdisk stimeout; do
-    [[ -n "${sid}" ]] || continue
-    pkg_expr=""
-    if [[ -n "${spkg}" ]]; then
-      pkg_expr="package(${spkg}) & "
-    fi
-    echo "[pre-check] ready: scenario=${sid} profile=${sprofile} filter='${pkg_expr}binary(${sbin}) & ${sfilter}' bounds=(cpus=${scpus}, mem=${smem}MiB, disk=${sdisk}MiB, timeout=${stimeout}s)"
-  done <<<"${PLAN_LINES}"
-  if [[ "${REQUIRE_TARGET}" -eq 1 ]]; then
-    echo "error: --require-target was set, but no 'chaos_nemesis' integration target exists in cargo metadata" >&2
-    exit 1
-  fi
-  exit 0
+  echo "error: no 'chaos_nemesis' integration target exists in cargo metadata" >&2
+  exit 1
 fi
 
 while IFS='|' read -r sid sprofile spkg sbin sfilter scpus smem sdisk stimeout; do
@@ -401,20 +383,8 @@ while IFS='|' read -r sid sprofile spkg sbin sfilter scpus smem sdisk stimeout; 
   if [[ -n "${spkg}" ]]; then
     pkg_expr="package(${spkg}) & "
   fi
-  scenario_tmp="${CHAOS_TMPDIR}/${sid}"
-  mkdir -p "${scenario_tmp}"
   echo "[run] scenario=${sid} mode=${MODE} profile=${sprofile} cpus<=${scpus} mem<=${smem}MiB disk<=${sdisk}MiB timeout=${stimeout}s"
   GAMJA_TEST_FAST_SYNC="${FAST_SYNC_VAL}" \
-  GAMJA_CHAOS_MODE="${MODE}" \
-  GAMJA_CHAOS_RUN_ID="${RUN_ID}" \
-  GAMJA_CHAOS_PROJECT="${CHAOS_PROJECT}" \
-  GAMJA_CHAOS_SCENARIO="${sid}" \
-  GAMJA_CHAOS_SCENARIOS_FILE="${SCENARIOS_FILE}" \
-  GAMJA_CHAOS_TMPDIR="${scenario_tmp}" \
-  GAMJA_CHAOS_MAX_CPUS="${scpus}" \
-  GAMJA_CHAOS_MAX_MEMORY_MIB="${smem}" \
-  GAMJA_CHAOS_MAX_DISK_MIB="${sdisk}" \
-  GAMJA_CHAOS_TIMEOUT_SECONDS="${stimeout}" \
   cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile "${sprofile}" -E "${pkg_expr}binary(${sbin}) & ${sfilter}"
 done <<<"${PLAN_LINES}"
 

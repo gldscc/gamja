@@ -47,7 +47,7 @@ spec:
       {{- end }}
       containers:
         - name: autopilot
-          image: {{ include "gamja.imageRef" .Values.images.autopilot | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.autopilot) | quote }}
           imagePullPolicy: {{ .Values.images.autopilot.pullPolicy }}
           command: [/usr/local/bin/gamja-autopilot]
           args: [serve, /etc/gamja/autopilot.toml]

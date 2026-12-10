@@ -49,7 +49,7 @@ spec:
       {{- end }}
       containers:
         - name: console
-          image: {{ include "gamja.imageRef" .Values.images.console | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.console) | quote }}
           imagePullPolicy: {{ .Values.images.console.pullPolicy }}
           command: [/usr/local/bin/gamja-console]
           args: [serve, /etc/gamja/console.toml]

@@ -45,7 +45,7 @@ spec:
       {{- end }}
       containers:
         - name: install
-          image: {{ include "gamja.imageRef" .Values.images.cli | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.cli) | quote }}
           imagePullPolicy: {{ .Values.images.cli.pullPolicy }}
           # deploy/seccomp/install-io_uring-profile.sh, shared by both charts.
           command: [/bin/sh, /profile/install-io_uring-profile.sh]

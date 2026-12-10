@@ -79,13 +79,13 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbE
     {
         config.default_cluster = cluster;
     }
-    if let Ok(pw) = std::env::var("GAMJA_RDB_BOOTSTRAP_PASSWORD")
+    if let Ok(pw) = std::env::var(model::env::RDB_BOOTSTRAP_PASSWORD)
         && !pw.is_empty()
         && let Ok(verifier) = rdb::catalog::scram::hash_scram_sha256(&pw)
     {
         config.bootstrap_scram_verifier = Some(verifier);
     }
-    if let Ok(raw_timeout) = std::env::var("GAMJA_RDB_IDLE_TX_TIMEOUT_MS")
+    if let Ok(raw_timeout) = std::env::var(model::env::RDB_IDLE_TX_TIMEOUT_MS)
         && let Ok(ms) = raw_timeout.trim().parse::<u64>()
     {
         config.idle_in_transaction_timeout_ms = ms;

@@ -50,7 +50,7 @@ spec:
       {{- end }}
       containers:
         - name: id-vault
-          image: {{ include "gamja.imageRef" .Values.images.idVault | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.idVault) | quote }}
           imagePullPolicy: {{ .Values.images.idVault.pullPolicy }}
           command: [/usr/local/bin/gamja-id]
           args: [serve, /etc/gamja/id-vault.toml]
