@@ -1,8 +1,8 @@
 //! Platform-table persistence adapter for `_gamja.auth.{policies, resource_policies, sessions}`.
 
 use contracts::table::{
-    AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
-    KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableId, TableKey,
+    AttributeValue, ConditionExpr, EnsurePlatformTableSpec, FilterExpr, GetItemReq, Item,
+    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableId, TableKey,
     TransactWriteAction, TransactWriteReq,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
@@ -461,7 +461,16 @@ impl AuthTable {
                     (":ep".to_owned(), AttributeValue::N(after_epoch.to_string())),
                 ]),
             },
-            filter: None,
+            // Preserve binary-payload eligibility before projecting metadata. Query's
+            // limit counts evaluated rows, including those rejected by this filter.
+            filter: Some(FilterExpr {
+                expression: "attribute_type(val, :binary_type)".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":binary_type".to_owned(),
+                    AttributeValue::S("B".to_owned()),
+                )]),
+            }),
             projection_expr: Some("full_key, epoch".to_owned()),
             expr_attr_names: BTreeMap::new(),
             consistent_read: false,

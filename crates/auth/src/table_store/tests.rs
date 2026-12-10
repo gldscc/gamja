@@ -109,23 +109,48 @@ fn list_since_epoch_projects_metadata_only_and_skips_malformed_rows() -> Result<
         AuthRecordMutation::put("authz/v1/ns/b", RecordCondition::Missing, b"pb".to_vec())
             .with_epoch(2),
         AuthRecordMutation::put("authz/v1/ns/c", RecordCondition::Missing, b"pc".to_vec())
-            .with_epoch(5),
+            .with_epoch(6),
+        AuthRecordMutation::put("authz/v1/ns/empty", RecordCondition::Missing, Vec::new())
+            .with_epoch(7),
     ])?;
     let table_id = table.ensure_rw()?;
-    table.client.tables().put_item(&PutItemReq {
-        table_id,
-        item: BTreeMap::from([
+    for (name, epoch, full_key, val) in [
+        (
+            "no_key",
+            3,
+            None,
+            Some(AttributeValue::B(b"payload".to_vec())),
+        ),
+        ("no_val", 4, Some("authz/v1/ns/no_val"), None),
+        (
+            "wrong_type",
+            5,
+            Some("authz/v1/ns/wrong_type"),
+            Some(AttributeValue::S("not-bytes".to_owned())),
+        ),
+    ] {
+        let mut item = BTreeMap::from([
             ("pk".to_owned(), AttributeValue::S("namespaces".to_owned())),
-            ("sk".to_owned(), AttributeValue::S("bad".to_owned())),
+            ("sk".to_owned(), AttributeValue::S(name.to_owned())),
             (
                 "epoch_bucket".to_owned(),
                 AttributeValue::S("all".to_owned()),
             ),
-            ("epoch".to_owned(), AttributeValue::N("3".to_owned())),
-        ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+            ("epoch".to_owned(), AttributeValue::N(epoch.to_string())),
+        ]);
+        if let Some(key) = full_key {
+            item.insert("full_key".to_owned(), AttributeValue::S(key.to_owned()));
+        }
+        if let Some(val) = val {
+            item.insert("val".to_owned(), val);
+        }
+        table.client.tables().put_item(&PutItemReq {
+            table_id,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
 
     let rows = table.list_since_epoch(1, 10)?;
     assert_eq!(
@@ -141,9 +166,20 @@ fn list_since_epoch_projects_metadata_only_and_skips_malformed_rows() -> Result<
             },
             EpochRecord {
                 key: "authz/v1/ns/c".to_owned(),
-                epoch: 5,
+                epoch: 6,
+            },
+            EpochRecord {
+                key: "authz/v1/ns/empty".to_owned(),
+                epoch: 7,
             },
         ]
     );
+    // Rejected rows still consume the evaluation budget; do not refill from epoch 6.
+    assert_eq!(table.list_since_epoch(1, 4)?, rows[..1]);
+    assert!(table.list_since_epoch(3, 1)?.is_empty());
+    assert!(table.list_since_epoch(4, 1)?.is_empty());
+    // A zero request limit still clamps to one evaluated row.
+    assert_eq!(table.list_since_epoch(5, 0)?, rows[1..2]);
+    assert_eq!(counting.read_calls(), 0);
     Ok(())
 }
