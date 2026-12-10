@@ -4,8 +4,9 @@ use crate::config::WebdavGatewayConfig;
 use auth::{
     authz::AuthzRequest,
     http::{
+        boxed_reply,
         front_door::{CsrfOriginGuard, FrontDoorTransport, ParsedAuthorization},
-        is_dav_path,
+        is_dav_path, quarantine_denial,
         role_session::RoleSessionResolver,
         text_plain_response,
     },
@@ -14,7 +15,6 @@ use auth::{
 use contracts::authz::Principal;
 use gateway_kit::security::SecuritySyncTracker;
 use http::{StatusCode, header};
-use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming};
 use model::{Error, Result, time::now_ms};
 use std::{net::IpAddr, sync::Arc};
@@ -72,29 +72,10 @@ impl WebdavRoleGateway {
     ) -> DavReply {
         match self.handle_role_dav_inner(request, transport).await {
             Ok(resp) => resp,
-            Err(Error::Unauthorized) => {
-                if self.sync_tracker.is_stale_configured(now_ms()) {
-                    return boxed_text(
-                        StatusCode::FORBIDDEN,
-                        "WebDAV security state synchronization is stale",
-                    );
-                }
-                let mut r = boxed_text(StatusCode::UNAUTHORIZED, "WebDAV request denied");
-                r.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    header::HeaderValue::from_static(
-                        "Basic realm=\"Gamja WebDAV (OIDC token)\", charset=\"UTF-8\"",
-                    ),
-                );
-                r
-            }
             Err(err) => {
-                if err.to_string().contains("quarantined") {
-                    return boxed_text(StatusCode::FORBIDDEN, contracts::QUARANTINED_MSG);
-                }
-                let status = StatusCode::from_u16(err.http_status())
-                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                boxed_text(status, "WebDAV request denied")
+                let sync_stale = matches!(err, Error::Unauthorized)
+                    && self.sync_tracker.is_stale_configured(now_ms());
+                map_role_dav_error(&err, sync_stale)
             }
         }
     }
@@ -213,7 +194,113 @@ fn webdav_resource_arn(share: &str, path: &str, wildcard_child: bool) -> String 
     }
 }
 
-fn boxed_text(status: StatusCode, body: &'static str) -> DavReply {
-    text_plain_response(status.as_u16(), body)
-        .map(|full| full.map_err(|never| match never {}).boxed_unsync())
+fn map_role_dav_error(err: &Error, sync_stale: bool) -> DavReply {
+    if matches!(err, Error::Unauthorized) {
+        if sync_stale {
+            return boxed_text(
+                StatusCode::FORBIDDEN.as_u16(),
+                "WebDAV security state synchronization is stale",
+            );
+        }
+        let mut r = boxed_text(StatusCode::UNAUTHORIZED.as_u16(), "WebDAV request denied");
+        r.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static(
+                "Basic realm=\"Gamja WebDAV (OIDC token)\", charset=\"UTF-8\"",
+            ),
+        );
+        return r;
+    }
+    if let Some((status, message)) = quarantine_denial(err) {
+        return boxed_text(status, message);
+    }
+    boxed_text(err.http_status(), "WebDAV request denied")
+}
+
+fn boxed_text(status: u16, body: &'static str) -> DavReply {
+    boxed_reply(text_plain_response(status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    async fn read_body(reply: DavReply) -> String {
+        let bytes = reply
+            .into_body()
+            .collect()
+            .await
+            .expect("collect reply body")
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("utf8 reply body")
+    }
+
+    #[tokio::test]
+    async fn maps_typed_quarantine_error_via_canonical_denial_mapper() {
+        let reply = map_role_dav_error(&contracts::QuarantineSet::denied_error(), false);
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        assert!(reply.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(read_body(reply).await, contracts::QUARANTINED_MSG);
+    }
+
+    #[tokio::test]
+    async fn does_not_misclassify_non_quarantine_error_mentioning_quarantined() {
+        let conflict = Error::Conflict("path contains quarantined prefix".into());
+        let reply = map_role_dav_error(&conflict, false);
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        assert!(reply.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(read_body(reply).await, "WebDAV request denied");
+
+        let invalid = Error::InvalidArgument("quarantined header value".into());
+        let reply = map_role_dav_error(&invalid, false);
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        assert!(reply.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(read_body(reply).await, "WebDAV request denied");
+
+        let backend = Error::backend_message("backend quarantined shard");
+        let reply = map_role_dav_error(&backend, false);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reply.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(read_body(reply).await, "WebDAV request denied");
+    }
+
+    #[tokio::test]
+    async fn preserves_unauthorized_challenge_and_stale_sync_denial() {
+        let fresh = map_role_dav_error(&Error::Unauthorized, false);
+        assert_eq!(fresh.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            fresh
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Basic realm=\"Gamja WebDAV (OIDC token)\", charset=\"UTF-8\"")
+        );
+        assert_eq!(read_body(fresh).await, "WebDAV request denied");
+
+        let stale = map_role_dav_error(&Error::Unauthorized, true);
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+        assert!(stale.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(
+            read_body(stale).await,
+            "WebDAV security state synchronization is stale"
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_non_quarantine_error_status_mapping() {
+        let not_found = map_role_dav_error(&Error::NotFound, false);
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        assert!(not_found.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(read_body(not_found).await, "WebDAV request denied");
+
+        let exhausted = map_role_dav_error(&Error::ResourceExhausted("limit reached".into()), true);
+        assert_eq!(
+            exhausted.status(),
+            StatusCode::from_u16(Error::ResourceExhausted("limit reached".into()).http_status())
+                .unwrap()
+        );
+        assert!(exhausted.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(read_body(exhausted).await, "WebDAV request denied");
+    }
 }
