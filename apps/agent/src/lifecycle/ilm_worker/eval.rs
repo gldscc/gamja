@@ -11,9 +11,14 @@ use contracts::{
     ops::IlmPolicy,
 };
 use gateway_kit::ShutdownSignal;
-use model::{Error, ObjectInfo, ObjectVersion, Result};
-use pool::{IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
+use model::{DatasetId, Error, ObjectVersion, Result};
+use pool::{IlmObject, IlmPlan, IlmStorageClass, quota_ilm::is_internal_system_key};
 use std::collections::{BTreeMap, BTreeSet};
+
+struct PreparedBatch {
+    plan: IlmPlan,
+    versions: BTreeMap<String, ObjectVersion>,
+}
 
 impl AgentIlmRuntime {
     /// Execute one bounded deterministic ILM sweep at `now_ms`, honoring optional `signal`.
@@ -53,7 +58,6 @@ impl AgentIlmRuntime {
                 }
                 if self.evaluate_target_batch(
                     policy,
-                    &policy.rules,
                     target,
                     &mut retention,
                     now_ms,
@@ -78,12 +82,46 @@ impl AgentIlmRuntime {
     fn evaluate_target_batch(
         &self,
         policy: &IlmPolicy,
-        pool_rules: &[IlmRule],
         target: &ResolvedDataset,
         retention: &mut RetentionView,
         now_ms: u64,
         report: &mut IlmTickReport,
     ) -> Result<bool> {
+        let Some(PreparedBatch { plan, versions }) = self.prepare_target_batch(
+            policy,
+            target,
+            retention,
+            now_ms,
+            report,
+            |dataset, key, version| self.is_marked_cold(dataset, key, version),
+        )?
+        else {
+            return Ok(false);
+        };
+
+        self.execute_expirations(
+            policy,
+            target,
+            &plan.to_expire,
+            &versions,
+            retention,
+            report,
+        )?;
+        self.execute_transitions(policy, target, &plan.to_cold, &versions, now_ms, report);
+        Ok(true)
+    }
+
+    /// Prepare a complete page before publishing its next cursor. Durable transition markers
+    /// are consulted only after the evaluator has selected the winning action for each object.
+    fn prepare_target_batch(
+        &self,
+        policy: &IlmPolicy,
+        target: &ResolvedDataset,
+        retention: &RetentionView,
+        now_ms: u64,
+        report: &mut IlmTickReport,
+        mut read_marker: impl FnMut(DatasetId, &str, ObjectVersion) -> Result<bool>,
+    ) -> Result<Option<PreparedBatch>> {
         let cursor_key = (policy.policy_id.clone(), target.dataset_id.0);
         let mut after = self.cursors.get(&cursor_key).flatten();
 
@@ -96,7 +134,7 @@ impl AgentIlmRuntime {
                     .list_objects(target.dataset_id, "", after.as_deref(), page_limit)
                 {
                     Ok(page) => page,
-                    Err(Error::NotFound) => return Ok(false),
+                    Err(Error::NotFound) => return Ok(None),
                     Err(err) => return Err(err),
                 };
             listed.extend(page.objects);
@@ -105,12 +143,10 @@ impl AgentIlmRuntime {
                 break;
             }
         }
-        self.cursors.insert(cursor_key, after);
-
-        let mut versions: BTreeMap<String, ObjectVersion> = BTreeMap::new();
         let mut candidates: Vec<IlmObject> = Vec::with_capacity(listed.len());
+        let mut candidate_versions = Vec::with_capacity(listed.len());
 
-        for obj in &listed {
+        for obj in listed {
             report.objects_scanned += 1;
             if is_internal_system_key(obj.key.as_bytes()) {
                 report.skipped_internal += 1;
@@ -129,16 +165,16 @@ impl AgentIlmRuntime {
                 report.skipped_worm += 1;
                 continue;
             }
-            let Some(created_at_ms) = resolve_object_created_at_ms(obj, decoded_meta.as_ref())
+            let Some(created_at_ms) = resolve_object_created_at_ms(&obj, decoded_meta.as_ref())
             else {
                 report.skipped_untracked += 1;
                 continue;
             };
-            let storage_class = self.resolve_storage_class(obj, decoded_meta.as_ref())?;
-            versions.insert(obj.key.clone(), obj.version);
+            let storage_class = metadata_storage_class(decoded_meta.as_ref());
+            candidate_versions.push(obj.version);
             candidates.push(IlmObject {
                 dataset_id: obj.dataset_id.0,
-                key: obj.key.clone(),
+                key: obj.key,
                 created_at_ms,
                 size_bytes: obj.size,
                 storage_class,
@@ -150,41 +186,50 @@ impl AgentIlmRuntime {
             || target_shard.is_fenced()
             || target_shard.is_draining()
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let plan = target_shard.evaluate_ilm(pool_rules, &candidates, now_ms)?;
+        let mut plan = target_shard.evaluate_ilm(&policy.rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
-        self.execute_expirations(
-            policy,
-            target,
-            &plan.to_expire,
-            &versions,
-            retention,
-            report,
-        )?;
-        self.execute_transitions(policy, target, &plan.to_cold, &versions, now_ms, report);
-        Ok(true)
-    }
+        // The version travels alongside its candidate without a second key allocation.
+        // Only winners have their keys copied by the pure evaluator; move those original
+        // candidate identities into the execution map rather than cloning them again.
+        let versions: BTreeMap<_, _> = candidates
+            .into_iter()
+            .zip(candidate_versions)
+            .map(|(candidate, version)| (candidate.key, version))
+            .collect();
 
-    fn resolve_storage_class(
-        &self,
-        obj: &ObjectInfo,
-        meta: Option<&ObjectMeta>,
-    ) -> Result<IlmStorageClass> {
-        if let Some(meta) = meta
-            && meta.metadata.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case(STORAGE_CLASS_META_KEY) && v.eq_ignore_ascii_case("cold")
-            })
-        {
-            return Ok(IlmStorageClass::Cold);
+        let mut pending = Vec::with_capacity(plan.to_cold.len());
+        for action in plan.to_cold {
+            let version = versions.get(&action.key).ok_or_else(|| {
+                Error::Corruption("ILM transition has no candidate version".into())
+            })?;
+            if !read_marker(DatasetId(action.dataset_id), &action.key, *version)? {
+                pending.push(action);
+            }
         }
-        if self.is_marked_cold(obj.dataset_id, &obj.key, obj.version)? {
-            return Ok(IlmStorageClass::Cold);
-        }
-        Ok(IlmStorageClass::Hot)
+        plan.to_cold = pending;
+        self.cursors.insert(cursor_key, after);
+        Ok(Some(PreparedBatch { plan, versions }))
     }
 }
+
+fn metadata_storage_class(meta: Option<&ObjectMeta>) -> IlmStorageClass {
+    if meta.is_some_and(|meta| {
+        meta.metadata.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(STORAGE_CLASS_META_KEY) && v.eq_ignore_ascii_case("cold")
+        })
+    }) {
+        IlmStorageClass::Cold
+    } else {
+        IlmStorageClass::Hot
+    }
+}
+
+#[cfg(test)]
+#[path = "cold_marker_tests.rs"]
+mod cold_marker_tests;
 
 #[cfg(test)]
 mod tests {
