@@ -103,9 +103,16 @@ impl RemoteBucketStorage {
         }
     }
 
-    fn root_share_dataset(&self) -> Option<u64> {
-        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref()).ok()?;
-        shares.iter().find(|c| c.slot == 0).map(|c| c.dataset)
+    fn check_mkdir(&self, bucket: &str) -> Result<()> {
+        let (bucket, _) = self.resolve_bucket(bucket)?;
+        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref())?;
+        let root_dataset = shares.iter().find(|c| c.slot == 0).map(|c| c.dataset);
+        if root_dataset == Some(bucket.dataset) {
+            return Err(Error::InvalidArgument(
+                "empty POSIX directories use the file-share interface".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn version(&self, dataset: DatasetId, key: &str, expected: &str) -> Result<ObjectInfo> {
@@ -204,10 +211,7 @@ impl UserCatalog for RemoteBucketStorage {
 
 impl Storage for RemoteBucketStorage {
     fn supports_mkdir(&self, bucket: &str) -> bool {
-        let Ok((c, _)) = self.resolve_bucket(bucket) else {
-            return false;
-        };
-        Some(c.dataset) != self.root_share_dataset()
+        self.check_mkdir(bucket).is_ok()
     }
 
     fn shares(&self) -> Vec<Share> {
@@ -276,11 +280,7 @@ impl Storage for RemoteBucketStorage {
     }
 
     fn mkdir(&self, bucket: &str, path: &str) -> Result<()> {
-        if !self.supports_mkdir(bucket) {
-            return Err(Error::InvalidArgument(
-                "empty POSIX directories use the file-share interface".into(),
-            ));
-        }
+        self.check_mkdir(bucket)?;
         let key = format!("{}/", path.trim_end_matches('/'));
         self.upload(bucket, &key, &mut std::io::empty())?;
         Ok(())
