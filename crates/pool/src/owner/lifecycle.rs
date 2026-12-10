@@ -4,12 +4,12 @@ use crate::blob::NativeBlob;
 use arc_swap::ArcSwapOption;
 use contracts::replication::ReplicaId;
 use metadata::MetadataStore;
-use model::{CachePadded, Error, Result};
+use model::{CachePadded, Error, ExponentialBackoff, Result};
 use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use volume::{Limits, Store, device::Group};
 
@@ -17,6 +17,9 @@ use super::{
     MAX_REGISTERED_ENTRIES, Pool, ShardedWeakRegistry,
     format::{self, FORMAT, FORMAT_KEY},
 };
+
+/// Live deferred-publication retry cadence after delivery or acknowledgement failures.
+const PUBLICATION_RETRY_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(100, 10_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MetadataRole {
@@ -232,6 +235,7 @@ impl Pool {
             protocol_service,
             files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             files_approval: CachePadded::new(ArcSwapOption::empty()),
+            publication_retry: crate::storage::PublicationRetry::new(PUBLICATION_RETRY_BACKOFF),
         }
     }
 
@@ -254,6 +258,21 @@ impl Pool {
             }
         }
         Ok(())
+    }
+
+    /// Live counterpart of the open-time [`Self::reconcile_publication_outbox`]: retry deferred
+    /// publication notifications and acknowledgements on a running owner, one bounded batch per
+    /// armed metadata role, with exponential backoff after failures.
+    pub fn retry_deferred_publications(
+        &self,
+        now: Instant,
+    ) -> Option<crate::storage::PublicationRetryAttempt> {
+        self.publication_retry
+            .tick(&[self.objects.as_ref(), self.system_objects.as_ref()], now)
+    }
+
+    pub fn publication_retry_progress(&self) -> crate::storage::PublicationRetryProgress {
+        self.publication_retry.progress()
     }
 
     pub fn id(&self) -> [u8; 16] {

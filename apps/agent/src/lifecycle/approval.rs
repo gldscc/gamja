@@ -19,6 +19,7 @@ use volume::journal::approval::ApprovalJournal;
 
 const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
+const PUBLICATION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const CHECKPOINT_STOPPING_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(1, 2);
 const CHECKPOINT_CONTENTION_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(2, 20);
 const CHECKPOINT_RESOURCE_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(5, 50);
@@ -304,28 +305,90 @@ fn is_checkpoint_backpressure(error: &Error) -> bool {
         )
 }
 
+trait CheckpointDriver {
+    fn checkpoint_batch_limit(&self) -> usize;
+    fn pending_total(&self) -> Result<usize>;
+    fn checkpoint(&self, batch: usize) -> Result<usize>;
+    fn require_healthy(&self) -> Result<()>;
+    fn retry_deferred_publications(&self, now: Instant);
+    fn wait_checkpoint(&self, timeout: Duration);
+}
+
+impl CheckpointDriver for Runtime {
+    fn checkpoint_batch_limit(&self) -> usize {
+        Runtime::checkpoint_batch_limit(self)
+    }
+
+    fn pending_total(&self) -> Result<usize> {
+        Ok(self.pending_status()?.total)
+    }
+
+    fn checkpoint(&self, batch: usize) -> Result<usize> {
+        Runtime::checkpoint(self, batch)
+    }
+
+    fn require_healthy(&self) -> Result<()> {
+        Runtime::require_healthy(self)
+    }
+
+    fn retry_deferred_publications(&self, now: Instant) {
+        retry_deferred_publications(self, now);
+    }
+
+    fn wait_checkpoint(&self, timeout: Duration) {
+        Runtime::wait_checkpoint(self, timeout);
+    }
+}
+
 fn checkpoint_loop(
     runtime: Arc<Runtime>,
     checkpoint_signal: Arc<CheckpointSignal>,
     failed: Arc<AtomicBool>,
 ) {
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
-    let batch = runtime.checkpoint_batch_limit();
+    run_checkpoint_loop(
+        &*runtime,
+        &checkpoint_signal,
+        &failed,
+        PUBLICATION_RETRY_INTERVAL,
+    );
+    guard.disarm();
+}
+
+fn run_checkpoint_loop(
+    driver: &impl CheckpointDriver,
+    checkpoint_signal: &CheckpointSignal,
+    failed: &AtomicBool,
+    publication_retry_interval: Duration,
+) {
+    let batch = driver.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
     let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;
     let mut contention_backoff = CHECKPOINT_CONTENTION_BACKOFF;
     let mut resource_backoff = CHECKPOINT_RESOURCE_BACKOFF;
+    let mut next_publication_retry = Instant::now();
     loop {
         let stopping = checkpoint_signal.is_stopped();
-        let pending = match runtime.pending_status() {
-            Ok(status) => status.total,
+        let pending = match driver.pending_total() {
+            Ok(total) => total,
             Err(_) => {
                 failed.store(true, Ordering::Release);
                 break;
             }
         };
         if pending > 0 {
-            match io::with_class(io::Class::Background, || runtime.checkpoint(batch)) {
+            if !stopping {
+                let now = Instant::now();
+                if now >= next_publication_retry {
+                    if driver.require_healthy().is_err() {
+                        failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    driver.retry_deferred_publications(now);
+                    next_publication_retry = Instant::now() + publication_retry_interval;
+                }
+            }
+            match io::with_class(io::Class::Background, || driver.checkpoint(batch)) {
                 Ok(0) => {
                     if stopping {
                         break;
@@ -340,7 +403,7 @@ fn checkpoint_loop(
                 }
                 Err(error)
                     if ApprovalJournal::is_checkpoint_contention(&error)
-                        && runtime.require_healthy().is_ok() =>
+                        && driver.require_healthy().is_ok() =>
                 {
                     if stopping {
                         stopping_retries += 1;
@@ -356,13 +419,13 @@ fn checkpoint_loop(
                 Err(error)
                     if is_checkpoint_backpressure(&error)
                         && !stopping
-                        && runtime.require_healthy().is_ok() =>
+                        && driver.require_healthy().is_ok() =>
                 {
                     checkpoint_signal.wait_backoff(resource_backoff.next_delay(), false);
                     continue;
                 }
                 Err(_) => {
-                    if !(stopping && runtime.require_healthy().is_ok()) {
+                    if !(stopping && driver.require_healthy().is_ok()) {
                         failed.store(true, Ordering::Release);
                     }
                     break;
@@ -375,13 +438,49 @@ fn checkpoint_loop(
         if stopping {
             break;
         }
-        if runtime.require_healthy().is_err() {
+        if driver.require_healthy().is_err() {
             failed.store(true, Ordering::Release);
             break;
         }
-        runtime.wait_checkpoint(CHECKPOINT_WAIT);
+        driver.retry_deferred_publications(Instant::now());
+        next_publication_retry = Instant::now() + publication_retry_interval;
+        driver.wait_checkpoint(CHECKPOINT_WAIT);
     }
-    guard.disarm();
+}
+
+/// Drive the owner's bounded live outbox retry so deferred publication notifications and
+/// acknowledgements clear without an owner restart; failures back off inside the Pool.
+fn retry_deferred_publications(runtime: &Runtime, now: Instant) {
+    let pool = runtime.pool();
+    let Some(attempt) = io::with_class(io::Class::Background, || {
+        pool.retry_deferred_publications(now)
+    }) else {
+        return;
+    };
+    let progress = pool.publication_retry_progress();
+    let applied = model::log::Field::usize("applied", attempt.applied);
+    let total = model::log::Field::u64("total_applied", progress.applied);
+    let failures = model::log::Field::u64("failures", progress.failures);
+    let pending = model::log::Field::bool("pending", attempt.pending);
+    match &attempt.error {
+        Some(error) => model::log::warn(
+            "gamja-agent",
+            "deferred publication retry failed",
+            &[
+                applied,
+                total,
+                failures,
+                pending,
+                model::log::Field::display("error", error),
+            ],
+        ),
+        None if attempt.applied > 0 => model::log::info(
+            "gamja-agent",
+            "deferred publications reconciled",
+            &[applied, total, failures, pending],
+        ),
+        None => {}
+    }
 }
 
 #[cfg(test)]
@@ -445,5 +544,124 @@ mod tests {
         signal.signal_failed();
         waiter.join().unwrap();
         assert!(start.elapsed() < Duration::from_millis(250));
+    }
+
+    #[derive(Clone, Copy)]
+    enum CheckpointBehavior {
+        Progress,
+        Contention,
+        Backpressure,
+    }
+
+    struct BusyCheckpointDriver {
+        signal: Arc<CheckpointSignal>,
+        behavior: CheckpointBehavior,
+        healthy: AtomicBool,
+        checkpoints: std::sync::atomic::AtomicUsize,
+        retry_attempts: std::sync::atomic::AtomicUsize,
+        transient_faults_left: std::sync::atomic::AtomicUsize,
+        recovered: AtomicBool,
+    }
+
+    impl BusyCheckpointDriver {
+        fn new(
+            signal: Arc<CheckpointSignal>,
+            behavior: CheckpointBehavior,
+            transient_faults: usize,
+        ) -> Self {
+            Self {
+                signal,
+                behavior,
+                healthy: AtomicBool::new(true),
+                checkpoints: std::sync::atomic::AtomicUsize::new(0),
+                retry_attempts: std::sync::atomic::AtomicUsize::new(0),
+                transient_faults_left: std::sync::atomic::AtomicUsize::new(transient_faults),
+                recovered: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl CheckpointDriver for BusyCheckpointDriver {
+        fn checkpoint_batch_limit(&self) -> usize {
+            16
+        }
+
+        fn pending_total(&self) -> Result<usize> {
+            // Drain cleanly once stopped so the worker terminates after recovery.
+            Ok(usize::from(!self.signal.is_stopped()))
+        }
+
+        fn checkpoint(&self, _batch: usize) -> Result<usize> {
+            self.checkpoints.fetch_add(1, Ordering::AcqRel);
+            self.signal.wait_backoff(Duration::from_millis(1), false);
+            match self.behavior {
+                CheckpointBehavior::Progress => Ok(1),
+                CheckpointBehavior::Contention => Err(Error::ResourceExhausted(
+                    ApprovalJournal::CHECKPOINT_BUSY.into(),
+                )),
+                CheckpointBehavior::Backpressure => {
+                    Err(Error::ResourceExhausted("memory budget".into()))
+                }
+            }
+        }
+
+        fn require_healthy(&self) -> Result<()> {
+            if self.healthy.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(Error::OutcomeUnknown("fenced".into()))
+            }
+        }
+
+        fn retry_deferred_publications(&self, _now: Instant) {
+            self.retry_attempts.fetch_add(1, Ordering::AcqRel);
+            if self
+                .transient_faults_left
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return;
+            }
+            self.recovered.store(true, Ordering::Release);
+            if self.checkpoints.load(Ordering::Acquire) >= 2 {
+                self.signal.signal_stop();
+            }
+        }
+
+        fn wait_checkpoint(&self, _timeout: Duration) {}
+    }
+
+    #[test]
+    fn checkpoint_loop_recovers_deferred_publication_under_continuous_checkpoints() {
+        for behavior in [
+            CheckpointBehavior::Progress,
+            CheckpointBehavior::Contention,
+            CheckpointBehavior::Backpressure,
+        ] {
+            let signal = Arc::new(CheckpointSignal::new());
+            let failed = AtomicBool::new(false);
+            let driver = BusyCheckpointDriver::new(signal.clone(), behavior, 1);
+
+            run_checkpoint_loop(&driver, &signal, &failed, Duration::from_millis(5));
+
+            assert!(!failed.load(Ordering::Acquire));
+            assert!(driver.recovered.load(Ordering::Acquire));
+            assert!(driver.retry_attempts.load(Ordering::Acquire) >= 2);
+            assert!(driver.checkpoints.load(Ordering::Acquire) >= 2);
+        }
+    }
+
+    #[test]
+    fn checkpoint_loop_fails_closed_when_unhealthy_under_continuous_checkpoints() {
+        let signal = Arc::new(CheckpointSignal::new());
+        let failed = AtomicBool::new(false);
+        let driver = BusyCheckpointDriver::new(signal.clone(), CheckpointBehavior::Progress, 0);
+        driver.healthy.store(false, Ordering::Release);
+
+        run_checkpoint_loop(&driver, &signal, &failed, Duration::from_millis(5));
+
+        assert!(failed.load(Ordering::Acquire));
+        assert_eq!(driver.retry_attempts.load(Ordering::Acquire), 0);
+        assert_eq!(driver.checkpoints.load(Ordering::Acquire), 0);
     }
 }

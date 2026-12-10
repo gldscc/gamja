@@ -12,28 +12,29 @@ use model::{
 };
 
 #[derive(Default)]
-struct Fixture {
-    events: Vec<&'static str>,
-    next_op: u128,
-    request: Option<UploadRequest>,
-    decision: Option<OperationDecision>,
-    content: Option<Vec<u8>>,
-    prepare_failure: bool,
-    commit_reply_lost: bool,
-    commit_unresolved: bool,
-    commit_error: Option<fn() -> Error>,
-    notification_failures: usize,
-    outbox_override: Option<Vec<OperationDecision>>,
-    queued: Option<OperationDecision>,
-    acknowledgement_failures: usize,
-    publication: Option<ObjectInfo>,
-    reserved: Option<UploadRequest>,
-    listing: Option<ObjectPage>,
+pub(super) struct Fixture {
+    pub(super) events: Vec<&'static str>,
+    pub(super) next_op: u128,
+    pub(super) request: Option<UploadRequest>,
+    pub(super) decision: Option<OperationDecision>,
+    pub(super) content: Option<Vec<u8>>,
+    pub(super) prepare_failure: bool,
+    pub(super) commit_reply_lost: bool,
+    pub(super) commit_unresolved: bool,
+    pub(super) commit_error: Option<fn() -> Error>,
+    pub(super) notification_failures: usize,
+    pub(super) fail_notification_op: Option<OperationId>,
+    pub(super) outbox_override: Option<Vec<OperationDecision>>,
+    pub(super) queued: Option<OperationDecision>,
+    pub(super) acknowledgement_failures: usize,
+    pub(super) publication: Option<ObjectInfo>,
+    pub(super) reserved: Option<UploadRequest>,
+    pub(super) listing: Option<ObjectPage>,
 }
 
-type Shared = Arc<Mutex<Fixture>>;
-struct Metadata(Shared);
-struct Blob(Shared);
+pub(super) type Shared = Arc<Mutex<Fixture>>;
+pub(super) struct Metadata(Shared);
+pub(super) struct Blob(Shared);
 
 impl MetadataPort for Metadata {
     fn decision_outbox(&self) -> &dyn DecisionOutbox {
@@ -125,6 +126,10 @@ impl DecisionOutbox for Metadata {
         if s.acknowledgement_failures > 0 {
             s.acknowledgement_failures -= 1;
             return Err(io::Error::other("ack unavailable").into());
+        }
+        if let Some(queue) = s.outbox_override.as_mut() {
+            queue.retain(|queued| queued != decision);
+            return Ok(());
         }
         if s.decision.as_ref() != Some(decision) {
             return Err(Error::Conflict("wrong decision".into()));
@@ -264,6 +269,12 @@ impl BlobPort for Blob {
             s.notification_failures -= 1;
             return Err(io::Error::new(io::ErrorKind::ConnectionReset, "notification lost").into());
         }
+        if s.fail_notification_op
+            .is_some_and(|op| decision_cursor(decision).is_ok_and(|(_, id)| id == op))
+        {
+            s.fail_notification_op = None;
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "notification lost").into());
+        }
         if matches!(decision, OperationDecision::Aborted(_)) {
             s.content = None;
         }
@@ -271,7 +282,7 @@ impl BlobPort for Blob {
     }
 }
 
-fn req(op: u128) -> UploadRequest {
+pub(super) fn req(op: u128) -> UploadRequest {
     UploadRequest {
         dataset_id: DatasetId(3),
         operation_id: OperationId(op),
@@ -280,7 +291,7 @@ fn req(op: u128) -> UploadRequest {
     }
 }
 
-fn setup() -> (Storage<Metadata, Blob>, Shared) {
+pub(super) fn setup() -> (Storage<Metadata, Blob>, Shared) {
     let s = Arc::new(Mutex::new(Fixture::default()));
     (Storage::new(Metadata(s.clone()), Blob(s.clone())), s)
 }

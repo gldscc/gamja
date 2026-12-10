@@ -8,6 +8,7 @@ mod object;
 pub use object::ObjectCommitParams;
 mod read;
 mod recovery;
+pub use recovery::{PublicationRetry, PublicationRetryAttempt, PublicationRetryProgress};
 mod upload;
 mod validation;
 
@@ -15,6 +16,7 @@ use contracts::{BlobPort, MetadataPort};
 use model::{
     CommittedObject, Error, ObjectInfo, ObjectMutation, OperationCursor, OperationDecision,
 };
+use std::sync::atomic::AtomicBool;
 
 /// Metadata already contains the durable decision even when its notification is deferred.
 #[derive(Debug)]
@@ -71,11 +73,18 @@ pub struct ReconcileBatch {
 pub struct Storage<M, B> {
     pub(crate) metadata: M,
     pub(crate) blob: B,
+    /// Armed after a durable decision's notification or acknowledgement was deferred, so the
+    /// live [`PublicationRetry`] owner drains the outbox without an owner restart.
+    deferred: AtomicBool,
 }
 
 impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     pub fn new(metadata: M, blob: B) -> Self {
-        Self { metadata, blob }
+        Self {
+            metadata,
+            blob,
+            deferred: AtomicBool::new(false),
+        }
     }
 }
 
