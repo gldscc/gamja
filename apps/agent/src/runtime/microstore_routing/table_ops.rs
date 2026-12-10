@@ -152,7 +152,7 @@ impl MicroStoreTableRouter {
         &self,
         mut f: impl FnMut(&TableRuntime) -> Result<usize>,
     ) -> Result<usize> {
-        let rt = match self.primary_engine() {
+        let rt = match Self::primary_engine(self) {
             Ok(rt) => rt,
             Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => return Ok(0),
             Err(err) => return Err(err),
