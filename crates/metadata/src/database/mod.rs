@@ -47,6 +47,21 @@ fn collect_prefix_keys(
     Ok(keys)
 }
 
+fn remove_prefix_keys(
+    table: &mut kv::Table<'_, '_, &[u8], &[u8]>,
+    prefix: &[u8; 8],
+    limit: usize,
+) -> Result<usize> {
+    let keys = collect_prefix_keys(table, prefix, limit)?;
+    let mut removed = 0usize;
+    for k in &keys {
+        if table.remove(k.as_slice())?.is_some() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn count_prefix_keys(table: &kv::ReadOnlyTable<&[u8], &[u8]>, prefix: &[u8; 8]) -> Result<usize> {
     let mut count = 0usize;
     for row in table.range::<&[u8]>((Bound::Included(prefix.as_slice()), Bound::Unbounded))? {
@@ -133,6 +148,53 @@ impl MetadataStore {
         self.op_batches.remove(&dataset.0);
     }
 
+    /// Return `true` if `OUTBOX` still contains at least one deferred decision for `dataset`.
+    pub fn has_dataset_outbox_entries(&self, dataset: DatasetId) -> Result<bool> {
+        let prefix = dataset.0.to_be_bytes();
+        let tx = self.database.begin_read()?;
+        let outbox = tx.open_table(crate::outbox::OUTBOX)?;
+        if let Some(row) = outbox
+            .range::<&[u8]>((Bound::Included(prefix.as_slice()), Bound::Unbounded))?
+            .next()
+        {
+            let (k, _) = row?;
+            return Ok(k.value().starts_with(&prefix));
+        }
+        Ok(false)
+    }
+
+    /// Delete up to `batch_limit` deferred decision notifications in `OUTBOX` for `dataset`
+    /// without disturbing `OPERATIONS`, `OBJECTS`, or blob state.
+    ///
+    /// Returns the number of outbox entries deleted in this step (`0` proves no deferred
+    /// notifications remain for `dataset`).
+    pub fn purge_dataset_outbox_batch(
+        &self,
+        dataset: DatasetId,
+        batch_limit: usize,
+    ) -> Result<usize> {
+        if batch_limit == 0 {
+            return Err(Error::InvalidArgument(
+                "purge batch limit must be >= 1".into(),
+            ));
+        }
+        let prefix = dataset.0.to_be_bytes();
+        let tx = self.database.begin_write_for(dataset.0)?;
+        let deleted = {
+            let mut outbox = tx.open_table(crate::outbox::OUTBOX)?;
+            remove_prefix_keys(&mut outbox, &prefix, batch_limit)?
+        };
+        if deleted > 0 {
+            tx.commit()?;
+            let _ = self
+                .outbox_len
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(deleted as u64))
+                });
+        }
+        Ok(deleted)
+    }
+
     /// Delete up to `batch_limit` metadata keys belonging to `dataset` across `OUTBOX`,
     /// `PUBLICATIONS`, `OPERATIONS`, `OBJECTS`, and `OP_COUNTERS`.
     ///
@@ -148,48 +210,30 @@ impl MetadataStore {
         let tx = self.database.begin_write_for(dataset.0)?;
         let mut remaining = batch_limit;
         let mut deleted = 0usize;
-        let mut outbox_deleted = 0u64;
-
-        {
+        let outbox_deleted = {
             let mut outbox = tx.open_table(crate::outbox::OUTBOX)?;
-            let keys = collect_prefix_keys(&outbox, &prefix, remaining)?;
-            for k in &keys {
-                if outbox.remove(k.as_slice())?.is_some() {
-                    outbox_deleted += 1;
-                    deleted += 1;
-                }
-            }
-            remaining = remaining.saturating_sub(keys.len());
-        }
+            let removed = remove_prefix_keys(&mut outbox, &prefix, remaining)?;
+            deleted += removed;
+            remaining = remaining.saturating_sub(removed);
+            removed as u64
+        };
         if remaining > 0 {
             let mut pubs = tx.open_table(crate::namespace::publication::PUBLICATIONS)?;
-            let keys = collect_prefix_keys(&pubs, &prefix, remaining)?;
-            for k in &keys {
-                if pubs.remove(k.as_slice())?.is_some() {
-                    deleted += 1;
-                }
-            }
-            remaining = remaining.saturating_sub(keys.len());
+            let removed = remove_prefix_keys(&mut pubs, &prefix, remaining)?;
+            deleted += removed;
+            remaining = remaining.saturating_sub(removed);
         }
         if remaining > 0 {
             let mut ops = tx.open_table(OPERATIONS)?;
-            let keys = collect_prefix_keys(&ops, &prefix, remaining)?;
-            for k in &keys {
-                if ops.remove(k.as_slice())?.is_some() {
-                    deleted += 1;
-                }
-            }
-            remaining = remaining.saturating_sub(keys.len());
+            let removed = remove_prefix_keys(&mut ops, &prefix, remaining)?;
+            deleted += removed;
+            remaining = remaining.saturating_sub(removed);
         }
         if remaining > 0 {
             let mut objs = tx.open_table(OBJECTS)?;
-            let keys = collect_prefix_keys(&objs, &prefix, remaining)?;
-            for k in &keys {
-                if objs.remove(k.as_slice())?.is_some() {
-                    deleted += 1;
-                }
-            }
-            remaining = remaining.saturating_sub(keys.len());
+            let removed = remove_prefix_keys(&mut objs, &prefix, remaining)?;
+            deleted += removed;
+            remaining = remaining.saturating_sub(removed);
         }
         if remaining > 0 {
             let mut counters = tx.open_table(OP_COUNTERS)?;
