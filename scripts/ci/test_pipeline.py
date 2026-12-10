@@ -58,6 +58,22 @@ class TestPipelineHelpers(unittest.TestCase):
         ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual(pipeline.validate_workflow_ssot(ci_yml), [])
 
+    def test_validate_workflow_ssot_rejects_attempt_scoped_artifacts_and_missing_overwrite(
+        self,
+    ) -> None:
+        ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        bad_attempt = ci_yml.replace(
+            "name: nextest-archive",
+            "name: nextest-archive-attempt-${{ github.run_attempt }}",
+            1,
+        )
+        attempt_errors = "\n".join(pipeline.validate_workflow_ssot(bad_attempt))
+        self.assertIn("attempt-scoped name", attempt_errors)
+
+        bad_overwrite = ci_yml.replace("          overwrite: true\n", "", 1)
+        overwrite_errors = "\n".join(pipeline.validate_workflow_ssot(bad_overwrite))
+        self.assertIn("must set `overwrite: true`", overwrite_errors)
+
     def test_validate_metrics_partition_passes_on_real_configs(self) -> None:
         nextest_toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
         dur_filter = (pipeline.REPO_ROOT / ".config/nextest.durability.filter").read_text(

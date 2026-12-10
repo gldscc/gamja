@@ -285,6 +285,39 @@ def validate_workflow_ssot(
             f"to cover `{METRICS_TEST_FILTER}` excluded from test-fast shards"
         )
 
+    # Verify all artifact uploads/downloads use stable per-run names (no run_attempt
+    # or `-attempt-` suffix) and every upload-artifact sets `overwrite: true` so
+    # `gh run rerun --failed` resolves artifacts from earlier attempts and full
+    # reruns replace them cleanly.
+    lines = ci_yml_text.splitlines()
+    for idx, line in enumerate(lines):
+        m = re.match(r"^(\s*)uses:\s*actions/(upload|download)-artifact@", line)
+        if not m:
+            continue
+        action = m.group(2)
+        uses_indent = len(m.group(1))
+        block_lines: list[str] = []
+        for follow in lines[idx + 1 :]:
+            if follow.strip() == "":
+                block_lines.append(follow)
+                continue
+            follow_indent = len(follow) - len(follow.lstrip(" "))
+            if follow_indent < uses_indent or follow.lstrip().startswith("-"):
+                break
+            block_lines.append(follow)
+        block = "\n".join(block_lines)
+        name_match = re.search(r"^\s+name:\s*(.+?)\s*$", block, re.MULTILINE)
+        artifact_name = name_match.group(1).strip().strip("'\"") if name_match else "<unnamed>"
+        if "run_attempt" in artifact_name or "-attempt-" in artifact_name:
+            errors.append(
+                f"ci.yml line {idx + 1}: {action}-artifact uses attempt-scoped name "
+                f"`{artifact_name}`; use one stable per-run artifact name"
+            )
+        if action == "upload" and not re.search(r"^\s+overwrite:\s*true\s*$", block, re.MULTILINE):
+            errors.append(
+                f"ci.yml line {idx + 1}: upload-artifact `{artifact_name}` must set `overwrite: true`"
+            )
+
     return errors
 
 

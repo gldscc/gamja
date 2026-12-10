@@ -112,11 +112,12 @@ jobs:
       - name: Upload built dashboard UI assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          name: dashboard-ui-dist
           path: |
             crates/dashboard/ui/dist-user
             crates/dashboard/ui/dist-admin
           if-no-files-found: error
+          overwrite: true
           retention-days: 1
 
   web:
@@ -260,7 +261,7 @@ jobs:
       - name: Download built dashboard UI assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          name: dashboard-ui-dist
           path: crates/dashboard/ui
 
       - name: Install lld linker
@@ -349,7 +350,7 @@ jobs:
       - name: Download built dashboard UI assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          name: dashboard-ui-dist
           path: crates/dashboard/ui
 
       - name: Install lld linker
@@ -415,18 +416,20 @@ jobs:
       - name: Upload nextest archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nextest-archive-attempt-${{ github.run_attempt }}
+          name: nextest-archive
           path: ${{ runner.temp }}/gamja-nextest.tar.zst
           compression-level: 0
           if-no-files-found: error
+          overwrite: true
           retention-days: 1
 
       - name: Upload staged MSA binaries artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: msa-bins-attempt-${{ github.run_attempt }}
+          name: msa-bins
           path: ${{ runner.temp }}/msa-bins
           if-no-files-found: error
+          overwrite: true
           retention-days: 1
 
       - name: Show sccache statistics
@@ -462,13 +465,13 @@ jobs:
       - name: Download built dashboard UI assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          name: dashboard-ui-dist
           path: crates/dashboard/ui
 
       - name: Download nextest archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nextest-archive-attempt-${{ github.run_attempt }}
+          name: nextest-archive
           path: ${{ runner.temp }}
 
       - name: Run fast shard ${{ matrix.shard }}/${{ env.FAST_SHARDS }}
@@ -491,11 +494,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nextest-timings-fast-s${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          name: nextest-timings-fast-s${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/shard-timing.json
             ${{ github.workspace }}/target/nextest/fast/junit.xml
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
 
   test-durability:
@@ -524,13 +528,13 @@ jobs:
       - name: Download built dashboard UI assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          name: dashboard-ui-dist
           path: crates/dashboard/ui
 
       - name: Download nextest archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nextest-archive-attempt-${{ github.run_attempt }}
+          name: nextest-archive
           path: ${{ runner.temp }}
 
       - name: Run durability shard ${{ matrix.shard }}/${{ env.DURABILITY_SHARDS }}
@@ -553,11 +557,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nextest-timings-durability-s${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          name: nextest-timings-durability-s${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/shard-timing.json
             ${{ github.workspace }}/target/nextest/durability/junit.xml
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
 
   metrics:
@@ -580,13 +585,13 @@ jobs:
       - name: Download nextest archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nextest-archive-attempt-${{ github.run_attempt }}
+          name: nextest-archive
           path: ${{ runner.temp }}
 
       - name: Download staged MSA binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: msa-bins-attempt-${{ github.run_attempt }}
+          name: msa-bins
           path: ${{ runner.temp }}/msa-bins
 
       - id: collect-ci-metrics
@@ -626,9 +631,10 @@ jobs:
         if: ${{ !cancelled() && steps.stage-metrics-baseline.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ci-metrics-baseline-attempt-${{ github.run_attempt }}
+          name: ci-metrics-baseline
           path: ${{ runner.temp }}/metrics-baseline/metrics-baseline.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
       - id: restore-metrics-baseline
@@ -747,7 +753,7 @@ jobs:
       - name: Download staged MSA binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: msa-bins-attempt-${{ github.run_attempt }}
+          name: msa-bins
           path: ${{ runner.temp }}/msa-bins
 
       - name: Run MSA deploy render checks and CLI/script smoke
@@ -793,7 +799,7 @@ jobs:
         if: steps.filter.outputs.run == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          name: dashboard-ui-dist
           path: crates/dashboard/ui
 
       - name: Cache bookworm smoke build
