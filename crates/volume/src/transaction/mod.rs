@@ -13,6 +13,8 @@ mod maintenance;
 mod overlay_wal;
 #[forbid(unsafe_code)]
 mod overlay_wal_ring;
+#[cfg(test)]
+mod pin_drain_tests;
 mod pins;
 mod profile;
 mod queue;
