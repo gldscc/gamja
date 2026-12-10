@@ -1,5 +1,6 @@
 //! Pure role-only authorization configuration, stored record schemas, and request/response DTOs.
 
+use super::cache::MIN_EFFECTIVE_CACHE_BYTES;
 use contracts::authz::{
     AuthzQuotas, Decision, LintReport, PolicyKind, Principal, Recorder,
     arn::normalize_account_to_namespace, compile_policy, lint_policy, parse_arn,
@@ -52,7 +53,9 @@ impl Default for AuthzConfig {
 impl AuthzConfig {
     pub fn validate(&self) -> Result<()> {
         self.quotas.validate()?;
-        if self.security_max_staleness_secs == 0 || self.effective_cache_bytes < 4096 {
+        if self.security_max_staleness_secs == 0
+            || self.effective_cache_bytes < MIN_EFFECTIVE_CACHE_BYTES
+        {
             return Err(Error::InvalidArgument(
                 "invalid authz staleness or cache configuration".into(),
             ));

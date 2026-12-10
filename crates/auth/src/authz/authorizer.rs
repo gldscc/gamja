@@ -238,7 +238,7 @@ impl Authorizer {
             return Ok(false);
         }
         let bucket = extract_s3_bucket_from_resource(wildcard_arn);
-        let (input, _) = self.build_effective_input(principal, &req, bucket)?;
+        let input = self.build_effective_input(principal, &req, bucket)?;
         let action_lower = action.to_ascii_lowercase();
         let mut docs: Vec<&contracts::authz::CompiledPolicy> = input
             .identity_docs
@@ -379,11 +379,9 @@ impl Authorizer {
             return Ok(hit.set);
         }
 
-        let (input, doc_ids) = self.build_effective_input(principal, req, bucket.as_deref())?;
+        let input = self.build_effective_input(principal, req, bucket.as_deref())?;
         let built = Arc::new(EffectiveSet::build(input)?);
-        let doc_ids_arc = Arc::new(doc_ids);
-        self.cache
-            .insert_effective(cache_key, Arc::clone(&built), doc_ids_arc);
+        self.cache.insert_effective(cache_key, Arc::clone(&built));
         Ok(built)
     }
 
@@ -392,9 +390,8 @@ impl Authorizer {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         bucket: Option<&str>,
-    ) -> Result<(EffectiveSetInput, Vec<String>)> {
+    ) -> Result<EffectiveSetInput> {
         let mut input = EffectiveSetInput::default();
-        let mut doc_ids = Vec::new();
         let mut ns_boundaries = BTreeMap::new();
 
         match principal.kind() {
@@ -413,7 +410,6 @@ impl Authorizer {
                 {
                     for pol in &bundle.attached_policies {
                         let doc_id = format!("policy:{}/{}", pol.namespace, pol.name);
-                        doc_ids.push(doc_id.clone());
                         input.identity_docs.push(AuthzDoc {
                             doc_id,
                             authoring_namespace: pol.namespace.clone(),
@@ -426,7 +422,6 @@ impl Authorizer {
                     if let Some(ref inline_json) = bundle.role.inline_policy_json {
                         let doc_id =
                             format!("inline:{}/{}", bundle.role.namespace, bundle.role.name);
-                        doc_ids.push(doc_id.clone());
                         input.identity_docs.push(AuthzDoc {
                             doc_id,
                             authoring_namespace: bundle.role.namespace.clone(),
@@ -436,7 +431,6 @@ impl Authorizer {
                     }
                     if let Some(ref pb) = bundle.permission_boundary {
                         let doc_id = format!("boundary:{}/{}", pb.namespace, pb.name);
-                        doc_ids.push(doc_id.clone());
                         input.permission_boundary = Some(AuthzDoc {
                             doc_id,
                             authoring_namespace: pb.namespace.clone(),
@@ -454,7 +448,6 @@ impl Authorizer {
                     && let Some(policy) = peer_policy_for_role_name(role_name)
                 {
                     let doc_id = format!("peer-builtin:{role_name}");
-                    doc_ids.push(doc_id.clone());
                     input.identity_docs.push(AuthzDoc {
                         doc_id,
                         authoring_namespace: "root".to_owned(),
@@ -468,7 +461,6 @@ impl Authorizer {
                     self.store
                         .load_ns_boundary_cached(principal.namespace(), &mut ns_boundaries)?;
                     let doc_id = format!("static-inline:{}", principal.arn());
-                    doc_ids.push(doc_id.clone());
                     input.identity_docs.push(AuthzDoc {
                         doc_id,
                         authoring_namespace: principal.namespace().to_owned(),
@@ -481,7 +473,6 @@ impl Authorizer {
         }
 
         if let Some(session_json) = req.session_policy_json {
-            doc_ids.push("session:inline".to_owned());
             input.session_policy = Some(AuthzDoc {
                 doc_id: "session:inline".to_owned(),
                 authoring_namespace: principal.namespace().to_owned(),
@@ -498,7 +489,6 @@ impl Authorizer {
             self.store
                 .load_ns_boundary_cached(&res_pol.authoring_namespace, &mut ns_boundaries)?;
             let doc_id = format!("resource:s3/{}", res_pol.bucket);
-            doc_ids.push(doc_id.clone());
             input.resource_policy = Some(AuthzDoc {
                 doc_id,
                 authoring_namespace: res_pol.authoring_namespace,
@@ -512,7 +502,6 @@ impl Authorizer {
             self.store
                 .load_ns_boundary_cached(&res_ns, &mut ns_boundaries)?;
             let doc_id = format!("resource:{}", req.resource);
-            doc_ids.push(doc_id.clone());
             input.resource_policy = Some(AuthzDoc {
                 doc_id,
                 authoring_namespace: res_ns,
@@ -524,7 +513,6 @@ impl Authorizer {
         for (ns, ns_rec) in ns_boundaries {
             if let Some(ref b_json) = ns_rec.boundary_policy_json {
                 let doc_id = format!("ns-boundary:{ns}");
-                doc_ids.push(doc_id.clone());
                 input.namespace_boundaries.insert(
                     ns.clone(),
                     AuthzDoc {
@@ -537,7 +525,7 @@ impl Authorizer {
             }
         }
 
-        Ok((input, doc_ids))
+        Ok(input)
     }
 }
 
