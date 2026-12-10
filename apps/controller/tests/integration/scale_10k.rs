@@ -176,9 +176,16 @@ fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result
             c.heartbeat_interval_ms,
             c.failover_grace_ms,
             c.failover_check_interval_ms,
-        ) = (300, 5_000, 60_000);
+        ) = (300, 5_000, 0);
     }
     let (mut nodes, ldr, seeds, _) = start_three_nodes(&configs, listeners)?;
+    assert!(
+        nodes
+            .iter()
+            .flatten()
+            .all(|n| !n.has_background_failover_reconciler()),
+        "manual-reconcile grace test must disable background FailoverReconciler on all nodes"
+    );
     let admin = mk_admin(seeds.clone(), &init)?;
 
     let mut agents = Vec::new();
@@ -329,9 +336,13 @@ fn leader_grace_window_suppresses_expired_lease_during_grace_and_fences_after_gr
         cfg.heartbeat_interval_ms,
         cfg.failover_grace_ms,
         cfg.failover_check_interval_ms,
-    ) = (300, 200, 60_000);
+    ) = (300, 200, 0);
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
+    assert!(
+        !node.has_background_failover_reconciler(),
+        "manual-reconcile grace test must disable background FailoverReconciler"
+    );
     let admin = mk_admin(seeds, &init)?;
 
     let (r1, r2, r3) = (replica_id(1), replica_id(2), replica_id(3));

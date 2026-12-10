@@ -142,7 +142,8 @@ impl ControllerNode {
         };
 
         consensus.start_background()?;
-        let failover = (config.failover_grace_ms != 0)
+        let failover = config
+            .background_failover_reconciler_enabled()
             .then(|| FailoverReconciler::start(consensus.clone()))
             .transpose()?;
         let hooks_worker = Some(svc::hooks::start_outbox_dispatcher(

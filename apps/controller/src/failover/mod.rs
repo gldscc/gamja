@@ -52,9 +52,10 @@ pub struct FailoverReconciler {
 
 impl FailoverReconciler {
     /// Start the leader-gated background failover detector thread.
-    /// When `failover_grace_ms == 0`, automatic failover is disabled (manual ops still work).
+    /// When `failover_grace_ms == 0` or `failover_check_interval_ms == 0`, the background loop is
+    /// disabled (manual reconcile ops still work when `failover_grace_ms > 0`).
     pub fn start(consensus: Arc<ConsensusEngine>) -> Result<Self> {
-        if consensus.config().failover_grace_ms == 0 {
+        if !consensus.config().background_failover_reconciler_enabled() {
             return Ok(Self { worker: None });
         }
         let interval = Duration::from_millis(consensus.config().failover_check_interval_ms);
