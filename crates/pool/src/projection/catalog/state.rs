@@ -26,10 +26,12 @@ use volume::Store;
 pub(super) const DELETING_VALUE: &[u8] = &[];
 
 /// Durable evidence that a deletion reclaimed every inode row. It stays under the same key
-/// (and therefore keeps the owning shard discoverable by `List` and startup route backfill)
-/// until the routed owner has released the route pin, then is removed by
-/// [`ProjectionStore::release_reclaimed_projection`]. A sealed projection record is never one
-/// byte long, so neither marker can collide with a mounted value.
+/// (and therefore keeps the owning shard discoverable by `List`) until the routed owner has
+/// released the route pin, then is removed by [`ProjectionStore::release_reclaimed_projection`].
+/// Once confirmed empty (zero inode rows), router backfill skips it so expansion or startup
+/// never resurrects a released pin or consumes route capacity; if a create stages inode rows
+/// over the marker, backfill continues to pin the shard. A sealed projection record is never
+/// one byte long, so neither marker can collide with a mounted value.
 pub(super) const RECLAIMED_VALUE: &[u8] = &[0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +56,25 @@ impl CatalogState {
             Self::Deleting | Self::Reclaimed => Ok(None),
         }
     }
+}
+
+/// Returns whether a `\x82proj/<id>` catalog entry is a confirmed completed deletion:
+/// a reclaimed marker with zero remaining `\x82proj_inode/<id>\0` rows.
+///
+/// Single authority shared by [`ProjectionStore::is_deletion_reclaimed`] and MicroStore
+/// route backfill: mounted records, deleting intents, and reclaimed markers with staged
+/// inode rows all require routing, while confirmed empty reclaimed markers do not.
+pub(crate) fn is_confirmed_reclaimed_entry(
+    snap: &volume::Snapshot,
+    id_bytes: &[u8],
+    value: &[u8],
+) -> Result<bool> {
+    if CatalogState::from_value(value) != CatalogState::Reclaimed {
+        return Ok(false);
+    }
+    let prefix = keys::proj_inode_prefix_bytes(id_bytes);
+    let page = snap.scan_prefix(&prefix, None, 1)?;
+    Ok(!page.entries.iter().any(|(key, _)| key.starts_with(&prefix)))
 }
 
 /// Embedded cross-protocol zero-copy unified view catalog and POSIX/range engine.
@@ -143,17 +164,10 @@ impl ProjectionStore {
     /// so its route must keep targeting this shard until a same-id retry reconciles it.
     pub fn is_deletion_reclaimed(&self, projection_id: &ProjectionId) -> Result<bool> {
         let snap = self.store.snapshot()?;
-        let reclaimed = snap
-            .get_with(&keys::proj_meta_key(projection_id), |raw| {
-                Ok(CatalogState::from_value(raw) == CatalogState::Reclaimed)
-            })?
-            .unwrap_or(false);
-        if !reclaimed {
-            return Ok(false);
-        }
-        let prefix = keys::proj_inode_prefix(projection_id);
-        let page = snap.scan_prefix(&prefix, None, 1)?;
-        Ok(!page.entries.iter().any(|(key, _)| key.starts_with(&prefix)))
+        snap.get_with(&keys::proj_meta_key(projection_id), |raw| {
+            is_confirmed_reclaimed_entry(&snap, projection_id.as_bytes(), raw)
+        })
+        .map(|opt| opt.unwrap_or(false))
     }
 
     /// Fetch projection metadata by [`ProjectionId`].

@@ -120,7 +120,9 @@ impl AgentProjectionRpc {
     /// on the original owner. The pin is released only while it still targets `shard`, so a
     /// same-id create already routed elsewhere keeps its pin. The marker is removed after the
     /// unpin, so an interrupted or failed step is retried from durable evidence by a later
-    /// `List` (startup backfill re-pins an unpinned marker to its owning shard).
+    /// `List` across all healthy shards; router backfill ignores confirmed empty reclaimed
+    /// markers so concurrent expansion or restart never resurrects a released pin or consumes
+    /// route capacity.
     fn release_reclaimed_route(
         &self,
         shard: &MicroStoreShard,
@@ -1758,11 +1760,12 @@ mod tests {
         }
         assert_eq!(env.router.pinned_route_count(), 4);
 
-        // Reopen: startup backfill re-pins the unpinned marker to its owning shard.
+        // Reopen: startup backfill skips the confirmed empty reclaimed marker (`before_release`),
+        // so its released pin is never resurrected; `List` still discovers and removes the marker.
         let env = env.reopen()?;
-        assert_eq!(env.router.pinned_route_count(), 5);
+        assert_eq!(env.router.pinned_route_count(), 4);
         assert!(
-            env.router
+            !env.router
                 .is_key_pinned(&projection_route_key(before_release.as_bytes()))
         );
 
@@ -1942,6 +1945,92 @@ mod tests {
             ));
         }
         let reopened = env.reopen()?;
+        assert_eq!(reopened.router.pinned_route_count(), 0);
+        for prefix in [
+            ROUTE_KV_PREFIX,
+            pool::projection::PROJ_PREFIX,
+            pool::projection::PROJ_INODE_PREFIX,
+        ] {
+            assert_eq!(count_prefix_keys(&reopened.router, prefix)?, 0);
+        }
+        Ok(())
+    }
+
+    /// #992 review: topology expansion (`add_disk`) or startup backfill running after `unpin_key`
+    /// returns and before `release_reclaimed_projection` removes the confirmed empty reclaimed
+    /// marker must not resurrect the released route pin. After reopen, `List` removes any
+    /// interrupted marker cleanly with zero residual keys or pins.
+    #[test]
+    fn backfill_between_unpin_and_marker_release_does_not_resurrect_pin() -> Result<()> {
+        let mut env = TestEnv::open(4)?;
+        let expanded = ProjectionId::parse("reclaimed-during-expansion")?;
+        let interrupted = ProjectionId::parse("reclaimed-before-reopen")?;
+
+        for id in [&expanded, &interrupted] {
+            env.rpc
+                .handle(ProjectionRpcReq::Create(Box::new(make_create_req(
+                    id.as_str(),
+                    ProjectionMode::ReadOnly,
+                ))))?;
+        }
+
+        // Reach the exact window between `unpin_key` and `release_reclaimed_projection` for both
+        // projections: deletion is durably reclaimed (0 inode rows), and the route pin is gone.
+        let expanded_shard = env.rpc.shard_for_projection(&expanded)?;
+        let expanded_rk = projection_route_key(expanded.as_bytes());
+        AgentProjectionRpc::store_for_shard(&expanded_shard).delete_projection(
+            &DeleteProjectionReq {
+                projection_id: expanded.clone(),
+            },
+        )?;
+        env.router.unpin_key(&expanded_rk)?;
+
+        let interrupted_shard = env.rpc.shard_for_projection(&interrupted)?;
+        let interrupted_rk = projection_route_key(interrupted.as_bytes());
+        AgentProjectionRpc::store_for_shard(&interrupted_shard).delete_projection(
+            &DeleteProjectionReq {
+                projection_id: interrupted.clone(),
+            },
+        )?;
+        env.router.unpin_key(&interrupted_rk)?;
+        assert_eq!(env.router.pinned_route_count(), 0);
+
+        // Concurrent live disk expansion runs `discover_unpinned_routes` while both confirmed
+        // empty reclaimed markers are still present on disk. Neither may be re-pinned.
+        let new_disk = DiskSpec {
+            disk_id: format!("disk-{}", env.shard_count),
+            control_path: env.dir.path().join(format!("disk-{}", env.shard_count)),
+            devices: Vec::new(),
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        };
+        let added = env.router.add_disk(new_disk)?;
+        assert_eq!(added.len(), 1);
+        env.shard_count += 1;
+        assert!(!env.router.is_key_pinned(&expanded_rk));
+        assert!(!env.router.is_key_pinned(&interrupted_rk));
+        assert_eq!(env.router.pinned_route_count(), 0);
+
+        // Completing `release_reclaimed_projection` on `expanded` leaves zero residue for it.
+        assert!(
+            AgentProjectionRpc::store_for_shard(&expanded_shard)
+                .release_reclaimed_projection(&expanded)?
+        );
+        assert_eq!(count_projection_rows(&env.router, &expanded)?, 0);
+        assert!(!env.router.is_key_pinned(&expanded_rk));
+        drop(expanded_shard);
+        drop(interrupted_shard);
+
+        // Reopen with `interrupted`'s confirmed empty reclaimed marker still unremoved: startup
+        // backfill must not resurrect its pin, and `List` must clean up the marker cleanly.
+        let reopened = env.reopen()?;
+        assert!(!reopened.router.is_key_pinned(&expanded_rk));
+        assert!(!reopened.router.is_key_pinned(&interrupted_rk));
+        assert_eq!(reopened.router.pinned_route_count(), 0);
+        match reopened.rpc.handle(ProjectionRpcReq::List)? {
+            ProjectionRpcResp::List(items) => assert!(items.is_empty()),
+            other => panic!("expected empty List, got {other:?}"),
+        }
         assert_eq!(reopened.router.pinned_route_count(), 0);
         for prefix in [
             ROUTE_KV_PREFIX,

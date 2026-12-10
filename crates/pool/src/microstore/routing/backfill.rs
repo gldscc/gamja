@@ -276,10 +276,14 @@ fn discover_shard_keys(
     })?;
 
     // 3. Projections (`\x82proj/<projection_id>`).
+    // Confirmed empty reclaimed markers are excluded so disk expansion and startup backfill
+    // never resurrect a released pin or fail for route capacity before `List` removes the
+    // marker. Mounted, deleting, and reclaimed-with-staging states still require pinning.
     let proj_prefix = crate::projection::keys::PROJ_PREFIX;
-    crate::scan::scan_prefix_paged(snap, proj_prefix).visit(|key, _| {
+    crate::scan::scan_prefix_paged(snap, proj_prefix).visit(|key, value| {
         if let Some(suffix) = key.strip_prefix(proj_prefix)
             && !suffix.is_empty()
+            && !crate::projection::is_confirmed_reclaimed_entry(snap, suffix, value)?
         {
             record_key_pin(
                 projection_route_key(suffix),
