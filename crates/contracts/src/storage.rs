@@ -37,9 +37,10 @@ pub const RDB_INTERNAL_PREFIX: &[u8] = b"\x83rdb_";
 /// Reserved `volume::Store` keyspace prefixes for SQS queue cells and deduplication records.
 pub const SQS_KEY_PREFIX: &[u8] = b"\x82sqs/";
 pub const SQS_CELL_PREFIX: &[u8] = b"SQS1\0";
-/// Reserved `volume::Store` keyspace prefixes for unified projection catalogs and virtual inodes.
-pub const PROJ_KEY_PREFIX: &[u8] = b"\x82proj/";
-pub const PROJ_INODE_KEY_PREFIX: &[u8] = b"\x82proj_inode/";
+/// Reserved `volume::Store` keyspace prefix for projection catalog records.
+pub const PROJ_PREFIX: &[u8] = b"\x82proj/";
+/// Reserved `volume::Store` keyspace prefix for projection virtual inode metadata.
+pub const PROJ_INODE_PREFIX: &[u8] = b"\x82proj_inode/";
 /// Reserved `volume::Store` keyspace prefixes for container catalog KV records.
 pub const CAT_KEY_PREFIX: &[u8] = b"\x82cat/";
 pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
@@ -73,8 +74,8 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(RDB_INTERNAL_PREFIX)
         || key.starts_with(SQS_KEY_PREFIX)
         || key.starts_with(SQS_CELL_PREFIX)
-        || key.starts_with(PROJ_KEY_PREFIX)
-        || key.starts_with(PROJ_INODE_KEY_PREFIX)
+        || key.starts_with(PROJ_PREFIX)
+        || key.starts_with(PROJ_INODE_PREFIX)
         || key.starts_with(CAT_KEY_PREFIX)
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
         || key.starts_with(OPS_KEY_PREFIX)
