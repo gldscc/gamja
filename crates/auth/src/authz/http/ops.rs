@@ -9,10 +9,7 @@ use crate::{
     Authority,
     authz::{
         bootstrap::PolicyDocInput,
-        types::{
-            ActorAuthority, AuthzRequest, MutateReply, UpsertNamespaceInput, UpsertPolicyInput,
-            UpsertResourcePolicyInput, UpsertRoleInput,
-        },
+        types::{ActorAuthority, AuthzRequest, MutateReply, PolicyInput, RoleUpsertInput},
     },
     http::wire,
 };
@@ -127,13 +124,13 @@ impl Authority {
             .boundary_policy_json
             .map(PolicyDocInput::into_json_string)
             .transpose()?;
-        let lint = if let Some(ref json_str) = boundary_json {
+        let (boundary_policy, lint) = if let Some(json_str) = boundary_json {
             match validate_policy_or_lint_error(json_str, PolicyKind::Boundary, opts.validate)? {
-                Ok(l) => l,
+                Ok((p, l)) => (Some(PolicyInput::Validated(p)), l),
                 Err(resp) => return Ok(resp),
             }
         } else {
-            None
+            (None, None)
         };
         if opts.dry_run {
             return dry_run_namespace_reply(&namespace, lint);
@@ -141,14 +138,12 @@ impl Authority {
         let store = self.authz_store().clone();
         let (item, epoch) = self
             .run_authz_blocking(move || {
-                store.upsert_namespace(
+                store.upsert_namespace_with_policy(
                     &actor,
-                    UpsertNamespaceInput {
-                        namespace,
-                        display_name: body.display_name,
-                        description: body.description,
-                        boundary_policy_json: boundary_json,
-                    },
+                    namespace,
+                    body.display_name,
+                    body.description,
+                    boundary_policy,
                 )
             })
             .await?;
@@ -167,19 +162,25 @@ impl Authority {
         }
         validate_namespace(&namespace)?;
         let policy_json = body.policy_json.into_json_string()?;
-        let lint =
-            match validate_policy_or_lint_error(&policy_json, PolicyKind::Boundary, opts.validate)?
-            {
-                Ok(l) => l,
-                Err(resp) => return Ok(resp),
-            };
+        let (policy, lint) = match validate_policy_or_lint_error(
+            policy_json,
+            PolicyKind::Boundary,
+            opts.validate,
+        )? {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
         if opts.dry_run {
             return dry_run_namespace_reply(&namespace, lint);
         }
         let store = self.authz_store().clone();
         let (item, epoch) = self
             .run_authz_blocking(move || {
-                store.set_namespace_boundary(&actor, &namespace, Some(policy_json))
+                store.set_namespace_boundary_with_policy(
+                    &actor,
+                    &namespace,
+                    Some(PolicyInput::Validated(policy)),
+                )
             })
             .await?;
         wire::json(&MutateReply { item, epoch, lint })
@@ -195,28 +196,23 @@ impl Authority {
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
         let policy_json = policy.into_json_string()?;
-        let lint = match validate_policy_or_lint_error(
-            &policy_json,
-            PolicyKind::Managed,
-            opts.validate,
-        )? {
-            Ok(l) => l,
-            Err(resp) => return Ok(resp),
-        };
+        let (policy, lint) =
+            match validate_policy_or_lint_error(policy_json, PolicyKind::Managed, opts.validate)? {
+                Ok(v) => v,
+                Err(resp) => return Ok(resp),
+            };
         if opts.dry_run {
             return dry_run_entity_reply(&namespace, &name, lint);
         }
         let store = self.authz_store().clone();
         let (item, epoch) = self
             .run_authz_blocking(move || {
-                store.upsert_policy(
+                store.upsert_policy_with_policy(
                     &actor,
-                    UpsertPolicyInput {
-                        namespace,
-                        name,
-                        description,
-                        policy_json,
-                    },
+                    namespace,
+                    name,
+                    description,
+                    PolicyInput::Validated(policy),
                 )
             })
             .await?;
@@ -236,33 +232,37 @@ impl Authority {
             .inline_policy_json
             .map(PolicyDocInput::into_json_string)
             .transpose()?;
-        let lint =
-            match validate_policy_or_lint_error(&trust_json, PolicyKind::RoleTrust, opts.validate)?
-            {
-                Ok(l) => l,
+        let (trust_policy, lint) = match validate_policy_or_lint_error(
+            trust_json,
+            PolicyKind::RoleTrust,
+            opts.validate,
+        )? {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
+        let inline_policy = if let Some(inline_str) = inline_json {
+            match validate_policy_or_lint_error(inline_str, PolicyKind::Inline, opts.validate)? {
+                Ok((p, _)) => Some(PolicyInput::Validated(p)),
                 Err(resp) => return Ok(resp),
-            };
-        if let Some(ref inline_str) = inline_json
-            && let Err(resp) =
-                validate_policy_or_lint_error(inline_str, PolicyKind::Inline, opts.validate)?
-        {
-            return Ok(resp);
-        }
+            }
+        } else {
+            None
+        };
         if opts.dry_run {
             return dry_run_entity_reply(&namespace, &name, lint);
         }
         let store = self.authz_store().clone();
         let (item, epoch) = self
             .run_authz_blocking(move || {
-                store.upsert_role(
+                store.upsert_role_with_policies(
                     &actor,
-                    UpsertRoleInput {
+                    RoleUpsertInput {
                         namespace,
                         name,
                         description: body.description,
-                        trust_policy_json: trust_json,
+                        trust_policy: PolicyInput::Validated(trust_policy),
                         attached_policies: body.attached_policies,
-                        inline_policy_json: inline_json,
+                        inline_policy,
                         permission_boundary: body.permission_boundary,
                         max_session_secs: body.max_session_secs,
                         allow_console_admin: body.allow_console_admin,
@@ -290,12 +290,14 @@ impl Authority {
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
         let policy_json = body.policy_json.into_json_string()?;
-        let lint =
-            match validate_policy_or_lint_error(&policy_json, PolicyKind::Resource, opts.validate)?
-            {
-                Ok(l) => l,
-                Err(resp) => return Ok(resp),
-            };
+        let (policy, lint) = match validate_policy_or_lint_error(
+            policy_json,
+            PolicyKind::Resource,
+            opts.validate,
+        )? {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
         if opts.dry_run {
             return wire::json(&serde_json::json!({
                 "dry_run": true,
@@ -306,13 +308,11 @@ impl Authority {
         let store = self.authz_store().clone();
         let (item, epoch) = self
             .run_authz_blocking(move || {
-                store.put_resource_policy(
+                store.put_resource_policy_with_policy(
                     &actor,
-                    UpsertResourcePolicyInput {
-                        bucket,
-                        authoring_namespace: body.authoring_namespace,
-                        policy_json,
-                    },
+                    bucket,
+                    body.authoring_namespace,
+                    PolicyInput::Validated(policy),
                 )
             })
             .await?;

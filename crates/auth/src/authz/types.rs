@@ -465,25 +465,110 @@ pub(crate) fn validate_optional_text(
     Ok(())
 }
 
+/// Proof that an IAM policy JSON document has been compiled/validated for `kind`.
+///
+/// Constructible only inside `authz::types`, allowing HTTP and bootstrap callers to pass
+/// pre-validated documents into `AuthzStore` without recompiling while preserving authoritative
+/// store-boundary validation for all direct `AuthzStore` callers.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedPolicyJson {
+    json: String,
+    kind: PolicyKind,
+}
+
+impl ValidatedPolicyJson {
+    pub(crate) fn compile(json: String, kind: PolicyKind) -> Result<Self> {
+        compile_policy(&json, kind)?;
+        Ok(Self { json, kind })
+    }
+
+    pub(crate) fn as_json(&self) -> &str {
+        &self.json
+    }
+
+    pub(crate) fn into_inner_for(self, expected: PolicyKind) -> Result<String> {
+        if self.kind != expected {
+            compile_policy(&self.json, expected)?;
+        }
+        Ok(self.json)
+    }
+}
+
+/// Store-boundary policy JSON input: raw (compiled by `AuthzStore`) or already validated.
+#[derive(Clone, Debug)]
+pub(crate) enum PolicyInput {
+    Raw(String),
+    Validated(ValidatedPolicyJson),
+}
+
+impl PolicyInput {
+    pub(crate) fn into_validated_json(self, kind: PolicyKind) -> Result<String> {
+        match self {
+            Self::Raw(json) => ValidatedPolicyJson::compile(json, kind)?.into_inner_for(kind),
+            Self::Validated(policy) => policy.into_inner_for(kind),
+        }
+    }
+}
+
+/// Internal role upsert input carrying raw or pre-validated policy documents.
+#[derive(Clone, Debug)]
+pub(crate) struct RoleUpsertInput {
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) trust_policy: PolicyInput,
+    pub(crate) attached_policies: Vec<String>,
+    pub(crate) inline_policy: Option<PolicyInput>,
+    pub(crate) permission_boundary: Option<String>,
+    pub(crate) max_session_secs: u64,
+    pub(crate) allow_console_admin: bool,
+    pub(crate) enabled: bool,
+}
+
+impl From<UpsertRoleInput> for RoleUpsertInput {
+    fn from(input: UpsertRoleInput) -> Self {
+        Self {
+            namespace: input.namespace,
+            name: input.name,
+            description: input.description,
+            trust_policy: PolicyInput::Raw(input.trust_policy_json),
+            attached_policies: input.attached_policies,
+            inline_policy: input.inline_policy_json.map(PolicyInput::Raw),
+            permission_boundary: input.permission_boundary,
+            max_session_secs: input.max_session_secs,
+            allow_console_admin: input.allow_console_admin,
+            enabled: input.enabled,
+        }
+    }
+}
+
+/// Typed outcome of validating (and optionally linting) an IAM policy document.
+#[derive(Clone, Debug)]
+pub(crate) enum PolicyValidationOutcome {
+    Valid {
+        policy: ValidatedPolicyJson,
+        lint: Option<LintReport>,
+    },
+    LintFailed(LintReport),
+}
+
 pub(crate) fn validate_policy_doc_and_lint(
-    json: &str,
+    json: String,
     kind: PolicyKind,
     run_lint: bool,
-) -> Result<Option<LintReport>> {
+) -> Result<PolicyValidationOutcome> {
     if run_lint {
-        let report = lint_policy(json, kind);
+        let report = lint_policy(&json, kind);
         if !report.valid {
-            let msg = report
-                .issues
-                .first()
-                .map(|i| i.message.clone())
-                .unwrap_or_else(|| "invalid IAM policy".to_owned());
-            return Err(Error::InvalidArgument(msg.into()));
+            return Ok(PolicyValidationOutcome::LintFailed(report));
         }
-        return Ok(Some(report));
+        return Ok(PolicyValidationOutcome::Valid {
+            policy: ValidatedPolicyJson { json, kind },
+            lint: Some(report),
+        });
     }
-    compile_policy(json, kind)?;
-    Ok(None)
+    let policy = ValidatedPolicyJson::compile(json, kind)?;
+    Ok(PolicyValidationOutcome::Valid { policy, lint: None })
 }
 
 /// Extract the bucket name from an S3 resource ARN (`arn:{aws,gamja}:s3:::<bucket>[/<key>]`).

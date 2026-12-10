@@ -6,15 +6,15 @@ use super::{
 };
 use crate::authz::types::{
     ActorAuthority, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord,
-    NamespaceCounts, NamespaceRecord, PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord,
-    RoleRecord, UpsertPolicyInput, UpsertResourcePolicyInput, UpsertRoleInput,
-    validate_optional_text,
+    NamespaceCounts, NamespaceRecord, PolicyInput, PolicyRef, ResolvedRoleBundle,
+    ResourcePolicyRecord, RoleRecord, RoleUpsertInput, UpsertPolicyInput,
+    UpsertResourcePolicyInput, UpsertRoleInput, validate_optional_text,
 };
 use crate::cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate};
 use crate::table_store::{AuthRecordMutation, RecordCondition};
 use contracts::{
     authz::{
-        PolicyKind, canonical_role_key, compile_policy, validate_namespace, validate_policy_name,
+        PolicyKind, canonical_role_key, validate_namespace, validate_policy_name,
         validate_role_name,
     },
     validation::validate_bucket_name,
@@ -32,16 +32,33 @@ impl AuthzStore {
         actor: &ActorAuthority,
         input: UpsertPolicyInput,
     ) -> Result<(ManagedPolicyRecord, u64)> {
-        validate_namespace(&input.namespace)?;
-        validate_policy_name(&input.name)?;
-        if !actor.can_mutate_namespace(&input.namespace) {
+        self.upsert_policy_with_policy(
+            actor,
+            input.namespace,
+            input.name,
+            input.description,
+            PolicyInput::Raw(input.policy_json),
+        )
+    }
+
+    pub(crate) fn upsert_policy_with_policy(
+        &self,
+        actor: &ActorAuthority,
+        namespace: String,
+        name: String,
+        description: Option<String>,
+        policy: PolicyInput,
+    ) -> Result<(ManagedPolicyRecord, u64)> {
+        validate_namespace(&namespace)?;
+        validate_policy_name(&name)?;
+        if !actor.can_mutate_namespace(&namespace) {
             return Err(Error::Unauthorized);
         }
-        validate_optional_text(input.description.as_deref(), 512, "invalid description")?;
-        compile_policy(&input.policy_json, PolicyKind::Managed)?;
+        validate_optional_text(description.as_deref(), 512, "invalid description")?;
+        let policy_json = policy.into_validated_json(PolicyKind::Managed)?;
 
-        let pkey = policy_key(&input.namespace, &input.name);
-        let ckey = ns_counts_key(&input.namespace);
+        let pkey = policy_key(&namespace, &name);
+        let ckey = ns_counts_key(&namespace);
         let now = now_secs();
 
         cas_mutate(
@@ -54,8 +71,8 @@ impl AuthzStore {
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
                 if let Some((mut prev, prev_raw)) = existing {
-                    prev.description = input.description.clone();
-                    prev.policy_json = input.policy_json.clone();
+                    prev.description = description.clone();
+                    prev.policy_json = policy_json.clone();
                     prev.version = prev.version.saturating_add(1);
                     prev.updated_at = now;
                     return Ok(CasStep::Apply {
@@ -89,10 +106,10 @@ impl AuthzStore {
                     .checked_add(1)
                     .ok_or_else(|| Error::Corruption("policy counter overflow".into()))?;
                 let record = ManagedPolicyRecord {
-                    namespace: input.namespace.clone(),
-                    name: input.name.clone(),
-                    description: input.description.clone(),
-                    policy_json: input.policy_json.clone(),
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                    description: description.clone(),
+                    policy_json: policy_json.clone(),
                     version: 1,
                     created_at: now,
                     updated_at: now,
@@ -173,17 +190,19 @@ impl AuthzStore {
     pub(in crate::authz) fn validate_and_normalize_role_refs(
         &self,
         actor: &ActorAuthority,
-        input: &UpsertRoleInput,
+        namespace: &str,
+        attached_policies: &[String],
+        permission_boundary: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>)> {
-        if input.attached_policies.len() > MAX_ATTACHED_POLICIES {
+        if attached_policies.len() > MAX_ATTACHED_POLICIES {
             return Err(Error::InvalidArgument(
                 "role attached_policies exceeds limit of 20".into(),
             ));
         }
-        let mut attached = Vec::with_capacity(input.attached_policies.len());
-        for raw_ref in &input.attached_policies {
-            let pref = PolicyRef::parse(raw_ref, &input.namespace)?;
-            if !actor.can_attach_policy(&input.namespace, &pref.namespace, &pref.name) {
+        let mut attached = Vec::with_capacity(attached_policies.len());
+        for raw_ref in attached_policies {
+            let pref = PolicyRef::parse(raw_ref, namespace)?;
+            if !actor.can_attach_policy(namespace, &pref.namespace, &pref.name) {
                 return Err(Error::Unauthorized);
             }
             if self
@@ -204,9 +223,9 @@ impl AuthzStore {
                 attached.push(canon);
             }
         }
-        let boundary = if let Some(ref raw_pb) = input.permission_boundary {
-            let pref = PolicyRef::parse(raw_pb, &input.namespace)?;
-            if !actor.can_attach_policy(&input.namespace, &pref.namespace, &pref.name) {
+        let boundary = if let Some(raw_pb) = permission_boundary {
+            let pref = PolicyRef::parse(raw_pb, namespace)?;
+            if !actor.can_attach_policy(namespace, &pref.namespace, &pref.name) {
                 return Err(Error::Unauthorized);
             }
             if self
@@ -235,6 +254,14 @@ impl AuthzStore {
         actor: &ActorAuthority,
         input: UpsertRoleInput,
     ) -> Result<(RoleRecord, u64)> {
+        self.upsert_role_with_policies(actor, input.into())
+    }
+
+    pub(crate) fn upsert_role_with_policies(
+        &self,
+        actor: &ActorAuthority,
+        input: RoleUpsertInput,
+    ) -> Result<(RoleRecord, u64)> {
         validate_namespace(&input.namespace)?;
         validate_role_name(&input.name)?;
         if !actor.can_mutate_namespace(&input.namespace) {
@@ -246,12 +273,19 @@ impl AuthzStore {
                 "role max_session_secs must be within 300..=43200".into(),
             ));
         }
-        compile_policy(&input.trust_policy_json, PolicyKind::RoleTrust)?;
-        if let Some(ref inline_json) = input.inline_policy_json {
-            compile_policy(inline_json, PolicyKind::Inline)?;
-        }
-        let (attached_policies, permission_boundary) =
-            self.validate_and_normalize_role_refs(actor, &input)?;
+        let trust_policy_json = input
+            .trust_policy
+            .into_validated_json(PolicyKind::RoleTrust)?;
+        let inline_policy_json = input
+            .inline_policy
+            .map(|p| p.into_validated_json(PolicyKind::Inline))
+            .transpose()?;
+        let (attached_policies, permission_boundary) = self.validate_and_normalize_role_refs(
+            actor,
+            &input.namespace,
+            &input.attached_policies,
+            input.permission_boundary.as_deref(),
+        )?;
 
         let rkey = role_key(&input.namespace, &input.name);
         let ckey = ns_counts_key(&input.namespace);
@@ -267,9 +301,9 @@ impl AuthzStore {
 
                 if let Some((mut prev, prev_raw)) = existing {
                     prev.description = input.description.clone();
-                    prev.trust_policy_json = input.trust_policy_json.clone();
+                    prev.trust_policy_json = trust_policy_json.clone();
                     prev.attached_policies = attached_policies.clone();
-                    prev.inline_policy_json = input.inline_policy_json.clone();
+                    prev.inline_policy_json = inline_policy_json.clone();
                     prev.permission_boundary = permission_boundary.clone();
                     prev.max_session_secs = input.max_session_secs;
                     prev.allow_console_admin = input.allow_console_admin;
@@ -309,9 +343,9 @@ impl AuthzStore {
                     namespace: input.namespace.clone(),
                     name: input.name.clone(),
                     description: input.description.clone(),
-                    trust_policy_json: input.trust_policy_json.clone(),
+                    trust_policy_json: trust_policy_json.clone(),
                     attached_policies: attached_policies.clone(),
-                    inline_policy_json: input.inline_policy_json.clone(),
+                    inline_policy_json: inline_policy_json.clone(),
                     permission_boundary: permission_boundary.clone(),
                     max_session_secs: input.max_session_secs,
                     allow_console_admin: input.allow_console_admin,
@@ -403,17 +437,32 @@ impl AuthzStore {
         actor: &ActorAuthority,
         input: UpsertResourcePolicyInput,
     ) -> Result<(ResourcePolicyRecord, u64)> {
-        validate_bucket_name(&input.bucket)?;
-        validate_namespace(&input.authoring_namespace)?;
-        if !actor.can_mutate_namespace(&input.authoring_namespace) {
+        self.put_resource_policy_with_policy(
+            actor,
+            input.bucket,
+            input.authoring_namespace,
+            PolicyInput::Raw(input.policy_json),
+        )
+    }
+
+    pub(crate) fn put_resource_policy_with_policy(
+        &self,
+        actor: &ActorAuthority,
+        bucket: String,
+        authoring_namespace: String,
+        policy: PolicyInput,
+    ) -> Result<(ResourcePolicyRecord, u64)> {
+        validate_bucket_name(&bucket)?;
+        validate_namespace(&authoring_namespace)?;
+        if !actor.can_mutate_namespace(&authoring_namespace) {
             return Err(Error::Unauthorized);
         }
-        compile_policy(&input.policy_json, PolicyKind::Resource)?;
-        let rkey = resource_s3_key(&input.bucket);
+        let policy_json = policy.into_validated_json(PolicyKind::Resource)?;
+        let rkey = resource_s3_key(&bucket);
         let record = ResourcePolicyRecord {
-            bucket: input.bucket,
-            authoring_namespace: input.authoring_namespace,
-            policy_json: input.policy_json,
+            bucket,
+            authoring_namespace,
+            policy_json,
             updated_at: now_secs(),
         };
         let encoded = encode_json(&record)?;

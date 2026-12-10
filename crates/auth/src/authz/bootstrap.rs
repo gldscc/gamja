@@ -3,8 +3,8 @@
 use super::{
     store::AuthzStore,
     types::{
-        ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput,
-        UpsertRoleInput,
+        ActorAuthority, PolicyInput, UpsertNamespaceInput, UpsertResourcePolicyInput,
+        UpsertRoleInput, ValidatedPolicyJson,
     },
 };
 pub use contracts::authz::{
@@ -108,23 +108,22 @@ pub fn apply_manifest(
     }
 
     for pol in manifest.policies {
-        let policy_json = pol.policy.into_json_string()?;
-        contracts::authz::compile_policy(&policy_json, PolicyKind::Managed)?;
+        // A persisted match is not proof of validity under the current compiler.
+        let policy =
+            ValidatedPolicyJson::compile(pol.policy.into_json_string()?, PolicyKind::Managed)?;
         if let Some(existing) = store.get_policy(&pol.namespace, &pol.name)?
             && existing.description == pol.description
-            && existing.policy_json == policy_json
+            && existing.policy_json == policy.as_json()
         {
             report.skipped_unchanged += 1;
             continue;
         }
-        let (_, epoch) = store.upsert_policy(
+        let (_, epoch) = store.upsert_policy_with_policy(
             actor,
-            UpsertPolicyInput {
-                namespace: pol.namespace,
-                name: pol.name,
-                description: pol.description,
-                policy_json,
-            },
+            pol.namespace,
+            pol.name,
+            pol.description,
+            PolicyInput::Validated(policy),
         )?;
         report.policies_applied += 1;
         report.epoch = epoch;
@@ -157,8 +156,12 @@ pub fn apply_manifest(
             && existing.enabled == input.enabled
         {
             // Compare the same validated, deduplicated references that the store persists.
-            let (attached_policies, permission_boundary) =
-                store.validate_and_normalize_role_refs(actor, &input)?;
+            let (attached_policies, permission_boundary) = store.validate_and_normalize_role_refs(
+                actor,
+                &input.namespace,
+                &input.attached_policies,
+                input.permission_boundary.as_deref(),
+            )?;
             if existing.attached_policies == attached_policies
                 && existing.permission_boundary == permission_boundary
             {

@@ -2,11 +2,14 @@
 
 use crate::authz::{
     bootstrap::PolicyDocInput,
-    types::{default_root_ns, default_session_secs, validate_policy_doc_and_lint},
+    types::{
+        PolicyValidationOutcome, ValidatedPolicyJson, default_root_ns, default_session_secs,
+        validate_policy_doc_and_lint,
+    },
 };
 use bytes::Bytes;
 use contracts::{
-    authz::{LintReport, PolicyKind, lint_policy},
+    authz::{LintReport, PolicyKind},
     serde_defaults::default_true,
     validation::MAX_CONFIG_BYTES,
 };
@@ -196,15 +199,17 @@ fn validation_error_response(report: LintReport) -> Result<Response<Full<Bytes>>
     Ok(resp)
 }
 
+pub(super) type PolicyHttpValidation =
+    std::result::Result<(ValidatedPolicyJson, Option<LintReport>), Response<Full<Bytes>>>;
+
 pub(super) fn validate_policy_or_lint_error(
-    json: &str,
+    json: String,
     kind: PolicyKind,
     validate: bool,
-) -> Result<std::result::Result<Option<LintReport>, Response<Full<Bytes>>>> {
-    match validate_policy_doc_and_lint(json, kind, validate) {
-        Ok(lint) => Ok(Ok(lint)),
-        Err(_) if validate => Ok(Err(validation_error_response(lint_policy(json, kind))?)),
-        Err(e) => Err(e),
+) -> Result<PolicyHttpValidation> {
+    match validate_policy_doc_and_lint(json, kind, validate)? {
+        PolicyValidationOutcome::Valid { policy, lint } => Ok(Ok((policy, lint))),
+        PolicyValidationOutcome::LintFailed(report) => Ok(Err(validation_error_response(report)?)),
     }
 }
 
