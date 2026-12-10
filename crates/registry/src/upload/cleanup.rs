@@ -169,14 +169,18 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             continue;
         }
         if let Some((intent, rev)) = storage::load_upload_kv::<Intent>(state, &entry)? {
-            let _guard = state.lock_upload(&intent.id);
+            let Some(_guard) = state.try_lock_upload(&intent.id) else {
+                continue;
+            };
             cleanup_intent(state, &entry, &intent, rev)?;
         }
     }
 
     for entry in storage::list_uploads_prefix(state, "gc/", limit)? {
         let id = entry.strip_prefix("gc/").ok_or_else(Error::unknown)?;
-        let _guard = state.lock_upload(id);
+        let Some(_guard) = state.try_lock_upload(id) else {
+            continue;
+        };
         if let Some((mut value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? {
             cleanup_parts(state, &mut value, 32)?;
         } else {
@@ -197,7 +201,9 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         if expiry > storage::now() {
             continue;
         }
-        let _guard = state.lock_upload(id);
+        let Some(_guard) = state.try_lock_upload(id) else {
+            continue;
+        };
         let Some((mut value, rev)) = storage::load_upload_kv::<Upload>(state, &key(id))? else {
             storage::clear_gc_marker(state, &entry)?;
             continue;
@@ -213,4 +219,84 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
     }
     state.flush_spool_lease()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_cleanup_skips_locked_upload_without_blocking_worker() {
+        let state = Arc::new(crate::server::test_state());
+        let id = "active-cleanup-upload";
+        let intent_key = format!("intent/{:020}/{id}/nonce", 0u64);
+        let intent = Intent {
+            key: format!("upload-data/{id}/00000000-nonce"),
+            bytes: 0,
+            id: id.into(),
+        };
+        storage::put_intent(&state, &intent_key, &intent, 0).unwrap();
+
+        let upload = Upload {
+            id: id.into(),
+            repo: "shared".into(),
+            owner: "writer".into(),
+            bytes: 0,
+            parts: 0,
+            phase: "active".into(),
+            expires: 0,
+            digest: None,
+            cleanup: 0,
+            sha256_state: None,
+        };
+        storage::create_upload_tx(&state, &key(id), &upload, state.config.max_uploads).unwrap();
+        let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(id))
+            .unwrap()
+            .unwrap();
+        let mut completed = upload.clone();
+        completed.phase = "complete".into();
+        completed.parts = 1;
+        storage::terminal_upload_tx(&state, &key(id), rev, &completed).unwrap();
+        // Reset parts to 0 so post-unlock cleanup can finish without external object rows.
+        let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(id))
+            .unwrap()
+            .unwrap();
+        completed.parts = 0;
+        storage::put_upload_kv_rev(&state, &key(id), rev, &completed, Some(0)).unwrap();
+
+        // Hold the upload lock on this thread: blocking `lock_upload` would self-deadlock
+        // immediately, simulating a background worker stalling behind foreground cleanup.
+        let guard = state.lock_upload(id);
+        cleanup(&state, 16).unwrap();
+        assert_eq!(
+            storage::list_uploads_prefix(&state, "intent/", 16).unwrap(),
+            vec![intent_key.clone()]
+        );
+        assert_eq!(
+            storage::list_uploads_prefix(&state, "gc/", 16).unwrap(),
+            vec![format!("gc/{id}")]
+        );
+        assert_eq!(
+            storage::list_uploads_prefix(&state, "expiry/", 16).unwrap(),
+            vec![format!("expiry/{:020}/{id}", 0u64)]
+        );
+
+        drop(guard);
+        cleanup(&state, 16).unwrap();
+        assert!(
+            storage::list_uploads_prefix(&state, "intent/", 16)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage::list_uploads_prefix(&state, "gc/", 16)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage::list_uploads_prefix(&state, "expiry/", 16)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
