@@ -386,6 +386,7 @@ pub struct ProjectedInodeRef<'a> {
     pub inode: u64,
     pub parent_inode: u64,
     pub name: &'a str,
+    /// Non-authoritative materialized path; parent/name links own namespace resolution.
     pub full_path: &'a str,
     pub kind: ProjectedInodeKind,
     pub size_bytes: u64,
@@ -453,6 +454,8 @@ pub fn encode_inode_ref(inode: &ProjectedInodeRef<'_>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decode the persisted inode payload. Namespace callers must resolve the path from parent/name
+/// links, since an ancestor may have moved since these bytes were written.
 pub fn decode_inode(bytes: &[u8]) -> Result<ProjectedInode> {
     let mut cursor = model::binary::ByteCursor::new(bytes);
     if cursor.read_slice(5)? != INODE_MAGIC {

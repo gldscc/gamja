@@ -6,7 +6,10 @@
 //! canonical [`BranchOverlayView::begin_mutation`] section and publishes before leaving it, so
 //! independent `ProjectionStore` handles of the same projection never act on stale decisions.
 
-use super::{MAX_MERGED_SCAN, decode_inode_id};
+use super::{
+    MAX_MERGED_SCAN, decode_inode_id,
+    read::{join_child_path, resolve_inode},
+};
 use crate::{
     branch::{BranchOverlayView, OverlayMutation},
     projection::keys,
@@ -123,7 +126,7 @@ pub(in crate::projection) fn create_entry_overlay(
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
-    let parent = load_dir_inode(&view, &record.projection_id, parent_inode)?;
+    let parent = load_dir_inode(&view, &record.projection_id, parent_inode, None)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     if view.get(&dkey)?.is_some() {
@@ -139,7 +142,7 @@ pub(in crate::projection) fn create_entry_overlay(
         .checked_add(1)
         .ok_or_else(|| Error::ResourceExhausted("projected inode space exhausted".into()))?;
 
-    let full_path = join_child_path(&parent.full_path, name);
+    let full_path = join_child_path(parent.full_path, name);
     let inode = ProjectedInode {
         inode: new_inode_id,
         parent_inode,
@@ -175,7 +178,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
-    load_dir_inode(&view, &record.projection_id, parent_inode)?;
+    load_dir_inode(&view, &record.projection_id, parent_inode, None)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     let child_raw = view.get(&dkey)?.ok_or(Error::NotFound)?;
@@ -222,24 +225,21 @@ pub(in crate::projection) fn rename_entry_overlay(
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
 
-    load_dir_inode(&view, &record.projection_id, src_parent)?;
-    let dst_parent_inode = load_dir_inode(&view, &record.projection_id, dst_parent)?;
+    load_dir_inode(&view, &record.projection_id, src_parent, None)?;
 
     let src_dkey = keys::proj_dentry_key(&record.projection_id, src_parent, src_name)?;
     let src_id = decode_inode_id(&view.get(&src_dkey)?.ok_or(Error::NotFound)?)?;
-    if src_parent == dst_parent && src_name == dst_name {
-        return Ok(());
-    }
-
     let src_ikey = keys::proj_inode_key(&record.projection_id, src_id);
     let mut src_inode = keys::decode_inode(&view.get(&src_ikey)?.ok_or(Error::NotFound)?)?;
 
-    if src_inode.kind == ProjectedInodeKind::Directory
-        && is_descendant_of(&view, &record.projection_id, dst_parent, src_id)?
-    {
-        return Err(Error::InvalidArgument(
-            "cannot move directory into its own descendant".into(),
-        ));
+    let dst_parent_inode = load_dir_inode(
+        &view,
+        &record.projection_id,
+        dst_parent,
+        (src_inode.kind == ProjectedInodeKind::Directory).then_some(src_id),
+    )?;
+    if src_parent == dst_parent && src_name == dst_name {
+        return Ok(());
     }
 
     let dst_dkey = keys::proj_dentry_key(&record.projection_id, dst_parent, dst_name)?;
@@ -272,7 +272,7 @@ pub(in crate::projection) fn rename_entry_overlay(
 
     src_inode.parent_inode = dst_parent;
     src_inode.name = dst_name.to_owned();
-    src_inode.full_path = join_child_path(&dst_parent_inode.full_path, dst_name);
+    src_inode.full_path = join_child_path(dst_parent_inode.full_path, dst_name);
     src_inode.mtime_secs = now_secs;
 
     let encoded_src = keys::encode_inode(&src_inode)?;
@@ -310,11 +310,12 @@ fn load_dir_inode(
     view: &BranchOverlayView,
     projection_id: &ProjectionId,
     inode_id: u64,
+    forbidden_ancestor: Option<u64>,
 ) -> Result<ProjectedInode> {
-    let raw = view
-        .get(&keys::proj_inode_key(projection_id, inode_id))?
-        .ok_or(Error::NotFound)?;
-    let inode = keys::decode_inode(&raw)?;
+    let snapshot = view.snapshot()?;
+    let inode = resolve_inode(projection_id, inode_id, forbidden_ancestor, |key| {
+        snapshot.get(key)
+    })?;
     if inode.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
@@ -567,41 +568,6 @@ fn report_retirement_result(projection_id: &ProjectionId, result: Result<()>) {
                 model::log::Field::display("error", &error),
             ],
         );
-    }
-}
-
-fn is_descendant_of(
-    view: &BranchOverlayView,
-    projection_id: &ProjectionId,
-    mut current: u64,
-    ancestor: u64,
-) -> Result<bool> {
-    for _ in 0..4096 {
-        if current == ancestor {
-            return Ok(true);
-        }
-        if current <= 1 {
-            return Ok(false);
-        }
-        let raw = view
-            .get(&keys::proj_inode_key(projection_id, current))?
-            .ok_or(Error::NotFound)?;
-        let inode = keys::decode_inode(&raw)?;
-        if inode.parent_inode == current {
-            return Ok(false);
-        }
-        current = inode.parent_inode;
-    }
-    Err(Error::Corruption(
-        "projected directory hierarchy cycle".into(),
-    ))
-}
-
-fn join_child_path(parent_path: &str, name: &str) -> String {
-    if parent_path == "/" {
-        format!("/{name}")
-    } else {
-        format!("{parent_path}/{name}")
     }
 }
 
