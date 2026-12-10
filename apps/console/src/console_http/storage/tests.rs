@@ -217,8 +217,7 @@ impl MockIdp {
                                 "/jwks" => (200, jwks),
                                 "/token" => {
                                     let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                                    let f: BTreeMap<_, _> =
-                                        url::form_urlencoded::parse(&bytes).into_owned().collect();
+                                    let f = model::encoding::parse_urlencoded_map(&bytes, 32);
                                     let (nonce, ch) = flow.lock().take().unwrap();
                                     assert_eq!(
                                         URL_SAFE_NO_PAD
