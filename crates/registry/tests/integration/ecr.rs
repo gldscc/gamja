@@ -40,7 +40,7 @@ struct CustomEcrHook {
 
 #[async_trait::async_trait]
 impl EcrHook for CustomEcrHook {
-    fn context(&self, _headers: &http::HeaderMap) -> Arc<dyn EcrRequestContext> {
+    fn context(&self, _headers: &http::HeaderMap, _account: &str) -> Arc<dyn EcrRequestContext> {
         Arc::new(CustomEcrContext {
             registry_id: self.registry_id.clone(),
             endpoint: self.endpoint.clone(),
@@ -51,6 +51,7 @@ impl EcrHook for CustomEcrHook {
         &self,
         _peer: IpAddr,
         _headers: &http::HeaderMap,
+        _body: &[u8],
         _registry_ids: Option<&[String]>,
     ) -> Result<Vec<AuthorizationData>, EcrError> {
         Ok(vec![AuthorizationData {

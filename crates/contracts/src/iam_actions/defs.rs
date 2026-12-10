@@ -253,6 +253,26 @@ pub mod lambda {
     pub const GET_POLICY: &str = "lambda:GetPolicy";
 }
 
+/// Canonical Amazon ECR IAM action identifiers (evaluated against canonical
+/// `arn:gamja:registry:<region>:<ns>:repository/<repo>` resources).
+pub mod ecr {
+    pub const ALL: &str = "ecr:*";
+    pub const GET_AUTHORIZATION_TOKEN: &str = "ecr:GetAuthorizationToken";
+    pub const CREATE_REPOSITORY: &str = "ecr:CreateRepository";
+    pub const DESCRIBE_REPOSITORIES: &str = "ecr:DescribeRepositories";
+    pub const DELETE_REPOSITORY: &str = "ecr:DeleteRepository";
+    pub const LIST_IMAGES: &str = "ecr:ListImages";
+    pub const DESCRIBE_IMAGES: &str = "ecr:DescribeImages";
+    pub const BATCH_GET_IMAGE: &str = "ecr:BatchGetImage";
+    pub const BATCH_DELETE_IMAGE: &str = "ecr:BatchDeleteImage";
+    pub const BATCH_CHECK_LAYER_AVAILABILITY: &str = "ecr:BatchCheckLayerAvailability";
+    pub const PUT_IMAGE: &str = "ecr:PutImage";
+    pub const GET_DOWNLOAD_URL_FOR_LAYER: &str = "ecr:GetDownloadUrlForLayer";
+    pub const INITIATE_LAYER_UPLOAD: &str = "ecr:InitiateLayerUpload";
+    pub const UPLOAD_LAYER_PART: &str = "ecr:UploadLayerPart";
+    pub const COMPLETE_LAYER_UPLOAD: &str = "ecr:CompleteLayerUpload";
+}
+
 /// Canonical IAM directory and identity management action identifiers.
 pub mod iam {
     pub const ALL: &str = "iam:*";

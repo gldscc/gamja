@@ -7,6 +7,7 @@
 //! `pool`/`volume`/`kv`/`filesystem`/`s3`/`nfs`/`webdav`/`dashboard` dependencies.
 
 pub mod config;
+mod ecr_auth;
 mod gateway;
 mod identity;
 
