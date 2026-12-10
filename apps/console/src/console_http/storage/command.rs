@@ -32,19 +32,14 @@ impl ConsoleHttpHandler {
         if q.version.is_empty() || q.version.len() > 128 {
             return Err(Error::InvalidArgument("source version required".into()));
         }
-        let source_action = match q.operation.as_str() {
-            "delete" => "delete",
-            "copy" => "get",
-            "move" if space == Space::Files => "delete",
-            "move" => "get",
+        let source_actions: &[&str] = match q.operation.as_str() {
+            "delete" => &["delete"],
+            "copy" => &["get"],
+            "move" => auth::user::FILE_MOVE_SOURCE_ACTIONS,
             _ => return Err(Error::InvalidArgument("unknown storage command".into())),
         };
-        self.storage_access(cookie, Some(csrf), space, &q.share, &q.path, source_action)
+        self.storage_access_actions(cookie, Some(csrf), space, &q.share, &q.path, source_actions)
             .await?;
-        if q.operation == "move" && space == Space::Objects {
-            self.storage_access(cookie, Some(csrf), space, &q.share, &q.path, "delete")
-                .await?;
-        }
         let files = self.storage_port(space)?;
         if files
             .shares()

@@ -1,6 +1,8 @@
 //! Session/RBAC boundary for file shares; transfer buffers and actual workers remain bounded.
 mod access;
 mod command;
+#[cfg(test)]
+mod tests;
 pub(super) mod transfer;
 mod uploads;
 use super::*;
@@ -244,11 +246,12 @@ fn encode_file_entries(
             let path = entry_rel_path(&q.path, &entry.name);
             let mut value = serde_json::to_value(entry).map_err(Error::backend)?;
             let delete = !read_only && access.allows_share("delete", &q.share, &path);
+            let can_move = !read_only && access.allows_file_move_source(&q.share, &path);
             value["can_replace"] =
                 (!read_only && entry.kind == "file" && access.allows_share("put", &q.share, &path))
                     .into();
             value["can_delete"] = delete.into();
-            value["can_move"] = delete.into();
+            value["can_move"] = can_move.into();
             value["can_copy"] = (!read_only && entry.kind == "file").into();
             Ok(value)
         })
