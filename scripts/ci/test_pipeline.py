@@ -419,6 +419,21 @@ class ReviewLabelTests(unittest.TestCase):
         created = self._mutate("await github.rest.issues.addLabels", "await github.rest.issues.createLabel")
         self.assertIn("must not create labels", self._errors(verdict=created))
 
+    def test_present_verdict_label_is_removed_then_readded(self) -> None:
+        remove_add = "await github.rest.issues.removeLabel({ owner, repo, issue_number, name: add });\n"
+        check = "if (current.some((l) => l.name === add)) {\n"
+        add = "await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [add] });\n"
+        for old, new in (
+            (remove_add, ""),  # no re-fire: a duplicate verdict emits no `labeled` event
+            (check, "if (current.some((l) => l.name === remove)) {\n"),  # wrong label checked
+            ("listLabelsOnIssue", "listLabelsForRepo"),  # stale/global label set
+            (remove_add, "try { " + remove_add.rstrip() + " } catch (err) {}\n"),  # 404-tolerant re-fire
+            (add, add + "            " + add),  # double add
+        ):
+            self.assertIn("re-fires `labeled`", self._errors(verdict=self._mutate(old, new)), new)
+        moved = self._mutate(remove_add, "").replace(add, add + "            " + remove_add, 1)
+        self.assertIn("re-fires `labeled`", self._errors(verdict=moved))  # remove after add
+
 
 class ExecutionTests(unittest.TestCase):
     def test_parse_junit_by_package_sums_per_package(self) -> None:

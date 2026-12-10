@@ -976,6 +976,19 @@ def validate_review_labels(ci_yml_text: str, verdict_yml_text: str) -> list[str]
         errors.append(f"{VERDICT_WORKFLOW} must not run shell steps (review text never reaches a shell)")
     if re.search(r"\$\{\{[^}]*\.body", v):
         errors.append(f"{VERDICT_WORKFLOW} must read the review body only from `context.payload`, never `${{{{ }}}}`")
+    refire = re.search(
+        r"const \{ data: current \} = await github\.rest\.issues\.listLabelsOnIssue\(\{\s*"
+        r"owner, repo, issue_number, per_page: 100,\s*\}\);\s*"
+        r"if \(current\.some\(\(l\) => l\.name === add\)\) \{\s*"
+        r"await github\.rest\.issues\.removeLabel\(\{ owner, repo, issue_number, name: add \}\);\s*\}\s*"
+        r"await github\.rest\.issues\.addLabels\(\{ owner, repo, issue_number, labels: \[add\] \}\);",
+        v,
+    )
+    if not refire or v.count("name: add }") != 1 or v.count("addLabels(") != 1:
+        errors.append(
+            f"{VERDICT_WORKFLOW} must remove an already-present verdict label (live label list, no 404 "
+            "tolerance) immediately before its single `addLabels`, so every verdict re-fires `labeled`"
+        )
     if "createLabel" in v:
         errors.append(f"{VERDICT_WORKFLOW} must not create labels (missing labels fail loudly)")
     return errors
