@@ -285,7 +285,54 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
 }
 
 #[test]
-fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result<()> {
+fn scrub_report_merge_saturates_counters_at_u64_max() {
+    let mut report = ScrubReport {
+        extents_checked: u64::MAX - 2,
+        shards_checked: u64::MAX - 3,
+        corruptions_detected: u64::MAX - 4,
+        corruptions_repaired: u64::MAX - 5,
+        ..ScrubReport::default()
+    };
+
+    report.merge(ScrubReport {
+        extents_checked: 3,
+        shards_checked: 3,
+        corruptions_detected: 2,
+        corruptions_repaired: 1,
+        ..ScrubReport::default()
+    });
+    assert_eq!(
+        report,
+        ScrubReport {
+            extents_checked: u64::MAX,
+            shards_checked: u64::MAX,
+            corruptions_detected: u64::MAX - 2,
+            corruptions_repaired: u64::MAX - 4,
+            ..ScrubReport::default()
+        }
+    );
+
+    report.merge(ScrubReport {
+        extents_checked: 1,
+        shards_checked: 1,
+        corruptions_detected: 3,
+        corruptions_repaired: 5,
+        ..ScrubReport::default()
+    });
+    let saturated = ScrubReport {
+        extents_checked: u64::MAX,
+        shards_checked: u64::MAX,
+        corruptions_detected: u64::MAX,
+        corruptions_repaired: u64::MAX,
+        ..ScrubReport::default()
+    };
+    assert_eq!(report, saturated);
+    report.merge(ScrubReport::default());
+    assert_eq!(report, saturated);
+}
+
+#[test]
+fn scrub_report_merge_preserves_output_order_and_public_json() -> Result<()> {
     let cases = [
         (
             ScrubFinding::ExtentCorruption {
@@ -358,15 +405,39 @@ fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result
         ),
     ];
 
-    for (finding, exp_type, exp_sev, exp_subj, exp_json) in cases {
-        assert_eq!(finding.event_type(), exp_type);
-        assert_eq!(finding.severity(), exp_sev);
-        assert_eq!(finding.subject(), exp_subj);
-        let value = finding.to_json_value()?;
+    let mut report = ScrubReport::default();
+    for (index, (finding, ..)) in cases.iter().enumerate() {
+        let event = CloudEvent::new(
+            format!("scrub-test-{index}"),
+            "gamja-pool/scrub",
+            finding.event_type(),
+            1,
+            finding.subject(),
+            finding.severity(),
+            finding.to_json_value()?,
+        );
+        report.merge(ScrubReport {
+            findings: vec![finding.clone()],
+            events: vec![event],
+            ..ScrubReport::default()
+        });
+    }
+    assert_eq!(report.findings.len(), cases.len());
+    assert_eq!(report.events.len(), cases.len());
+    for ((finding, event), (expected_finding, exp_type, exp_sev, exp_subj, exp_json)) in
+        report.findings.into_iter().zip(report.events).zip(cases)
+    {
+        assert_eq!(finding, expected_finding);
+        assert_eq!(event.event_type, exp_type);
+        assert_eq!(event.severity, exp_sev);
+        assert_eq!(event.subject, exp_subj);
         let expected: serde_json::Value = serde_json::from_str(exp_json).unwrap();
-        assert_eq!(value, expected);
-        let decoded: ScrubFinding = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded, finding);
+        assert_eq!(event.data, expected);
+        let decoded_event: CloudEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(decoded_event, event);
+        let decoded_finding: ScrubFinding = serde_json::from_value(decoded_event.data).unwrap();
+        assert_eq!(decoded_finding, finding);
     }
     Ok(())
 }
