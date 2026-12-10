@@ -107,6 +107,34 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertLessEqual(a["spread"], 0.15)
 
+    def test_lpt_balances_skewed_heavy_tail_and_real_work_only_spread(self) -> None:
+        # Skewed heavy-tail workload (one ~85s dominant unit + medium + tiny units, with a large
+        # constant setup term that must not mask unit imbalance): LPT places heavy units first and
+        # keeps work-only spread <= MAX_SPREAD across all 5 shards.
+        skewed_units = {
+            "heavy": (4 * 85.0, 0.0),
+            "med_a": (4 * 52.0, 0.0),
+            "med_b": (4 * 46.0, 0.0),
+            "med_c": (4 * 39.0, 0.0),
+            "med_d": (4 * 34.0, 0.0),
+            "med_e": (4 * 28.0, 0.0),
+            "med_f": (4 * 24.0, 0.0),
+        } | {f"tiny_{i:02d}": (4 * (2.0 + 0.5 * i), 0.0) for i in range(20)}
+        timings = _timings(skewed_units, job_setup_secs=400.0, archive_extract_secs=55.0)
+        plan = pipeline.plan_test_jobs(timings)
+        work_loads = [sum(pipeline.unit_cost(u, timings) for u in a) for a in plan["assignments"]]
+        self.assertLessEqual(plan["spread"], pipeline.MAX_SPREAD)
+        self.assertLessEqual(pipeline._spread(work_loads), pipeline.MAX_SPREAD)
+        # The dominant heavy unit must not share a shard with any medium unit.
+        heavy_shard = next(a for a in plan["assignments"] if "heavy" in a)
+        self.assertTrue(all(not u.startswith("med_") for u in heavy_shard), heavy_shard)
+
+        # Real manifest must also stay balanced on work-only unit sums (independent of setup).
+        real_timings = pipeline.load_timings()
+        real_plan = pipeline.plan_test_jobs(real_timings)
+        real_work = [sum(pipeline.unit_cost(u, real_timings) for u in a) for a in real_plan["assignments"]]
+        self.assertLessEqual(pipeline._spread(real_work), pipeline.MAX_SPREAD)
+
     def test_verify_partitions_rejects_missing_duplicate_and_wide_spread(self) -> None:
         timings = _timings({"a": (1.0, 0.0), "b": (1.0, 0.0)})
         plan = {
