@@ -54,7 +54,6 @@
         "GAMJA_CONSOLE_BIND": 8080,
         "GAMJA_METRICS_BIND": 9090
       },
-      "caddyUpstream": "gamja-console-user:8080",
       "ports": {
         "http": 8080,
         "metrics": 9090
@@ -76,7 +75,6 @@
         "GAMJA_CONSOLE_BIND": 8080,
         "GAMJA_METRICS_BIND": 9090
       },
-      "caddyUpstream": "gamja-console-admin:8080",
       "ports": {
         "http": 8080,
         "metrics": 9090
@@ -119,7 +117,6 @@
         "GAMJA_S3_BIND": 9000,
         "GAMJA_METRICS_BIND": 9090
       },
-      "caddyUpstream": "gamja-gw-s3:9000",
       "ports": {
         "http": 9000,
         "metrics": 9090
@@ -162,7 +159,6 @@
         "GAMJA_REGISTRY_BIND": 5000,
         "GAMJA_METRICS_BIND": 9090
       },
-      "caddyUpstream": "gamja-gw-registry:5000",
       "ports": {
         "http": 5000,
         "metrics": 9090
@@ -184,7 +180,6 @@
         "GAMJA_WEBDAV_BIND": 8081,
         "GAMJA_METRICS_BIND": 9090
       },
-      "caddyUpstream": "gamja-gw-webdav:8081",
       "ports": {
         "http": 8081,
         "metrics": 9090

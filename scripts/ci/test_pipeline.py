@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import argparse
@@ -24,7 +25,8 @@ CARGO_TOML = (pipeline.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
     t = {
         "job_setup_secs": 10.0,
-        "archive_extract_secs": 5.0,
+        "archive_secs_per_mib": 0.5,
+        "archive_mib": {},
         "runner_cpus": 4,
         "fixed_units": {pipeline.DEPLOY_UNIT: 10.0, pipeline.METRICS_UNIT: 8.0},
         "units": {k: {"fast": f, "durability": d} for k, (f, d) in units.items()},
@@ -55,11 +57,78 @@ class PlanTests(unittest.TestCase):
         self.assertLessEqual(plan["spread"], pipeline.MAX_SPREAD)
 
     def test_job_load_has_no_compile_term(self) -> None:
-        # Test jobs run from the shared archive: setup + extraction + measured execution only.
-        timings = _timings({"gamja": (4.0, 0.0), "p0": (80.0, 0.0)})
-        self.assertEqual(pipeline.job_load([pipeline.DEPLOY_UNIT], timings), 10 + 5 + 10)
-        self.assertEqual(pipeline.job_load(["gamja", "p0"], timings), 10 + 5 + 1 + 20)
-        self.assertEqual(pipeline.job_load([], timings), 15)
+        # Test jobs run from the shared archive: setup + own archive download/extract + execution.
+        timings = _timings({"gamja": (4.0, 0.0), "p0": (80.0, 0.0)}, archive_mib={"gamja": 20.0, "p0": 4.0})
+        self.assertEqual(pipeline.job_load([pipeline.DEPLOY_UNIT], timings), 10 + 10)
+        self.assertEqual(pipeline.job_load(["gamja", "p0"], timings), 10 + 0.5 * 24 + 1 + 20)
+        self.assertEqual(pipeline.job_load([], timings), 10)
+
+    def test_job_exec_mirrors_run_job_invocations(self) -> None:
+        # Whole packages share one invocation per profile (longest tests overlap, serial seconds
+        # add), each partition shard runs its own, deploy runs beside the tests on one CPU and
+        # the metrics tail runs alone afterwards.
+        timings = _timings({"a": (8.0, 0.0), "b": (4.0, 0.0), "big": (24.0, 0.0)})
+        timings["units"]["a"]["fast_max"] = 2.5
+        timings["units"]["b"]["fast_max"] = 2.0
+        self.assertEqual(pipeline.job_exec(["a", "b"], timings), 3.0)
+        self.assertEqual(pipeline.job_exec(["a", "b", "big:1/2"], timings), 3.0 + 3.0)
+        self.assertEqual(pipeline.job_exec(["a", "b", pipeline.DEPLOY_UNIT], timings), max(12.0 / 3, 10.0))
+        self.assertEqual(pipeline.job_exec(["a", pipeline.METRICS_UNIT], timings), 2.5 + 8.0)
+        self.assertEqual(pipeline.unit_cost("a", timings), 2.5)
+
+    def test_job_archive_counts_each_content_key_once(self) -> None:
+        # deploy and metrics share the staged CI_BINS_DIR include; every shard of a split
+        # package ships that package's binaries.
+        ci_bins = pipeline.INCLUDE_KEY_PREFIX + pipeline.CI_BINS_DIR.removeprefix("target/")
+        timings = _timings({"big": (1.0, 0.0)}, archive_mib={"big": 30.0, pipeline.METRICS_UNIT: 2.0, ci_bins: 50.0})
+        self.assertEqual(pipeline.archive_content_keys([pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]),
+                         [pipeline.METRICS_UNIT, ci_bins])
+        self.assertEqual(pipeline.job_archive_mib([pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT], timings), 52.0)
+        self.assertEqual(pipeline.job_archive_mib([pipeline.DEPLOY_UNIT], timings), 50.0)
+        self.assertEqual(pipeline.job_archive_mib(["big:1/2"], timings), 30.0)
+        self.assertEqual(pipeline.job_archive_mib(["unmeasured"], timings), 0.0)
+        self.assertEqual(pipeline.unit_weight("big:1/2", timings), 0.5 * 30 + pipeline.unit_cost("big:1/2", timings))
+
+    def test_plan_balances_archive_download_not_only_execution(self) -> None:
+        # Ten equal-execution packages, five of them with heavy archives: execution-only LPT
+        # can stack heavy archives on one job; the wall model must give each job one of them.
+        units = {f"p{i}": (4 * 20.0, 0.0) for i in range(10)}
+        heavy = {f"p{i}": 200.0 for i in range(5)}
+        timings = _timings(units, archive_mib=heavy | {f"p{i}": 10.0 for i in range(5, 10)},
+                           fixed_units={})
+        plan = pipeline.plan_test_jobs(timings)
+        for job in plan["assignments"]:
+            self.assertEqual(len([u for u in job if u in heavy]), 1, plan["assignments"])
+        self.assertLessEqual(plan["spread"], 0.01)
+        self.assertEqual(plan["loads_secs"][0], 10 + 0.5 * 210 + 40)
+
+    def test_shard_content_bytes_attributes_compressed_size_by_uncompressed_share(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp)
+            (target / "deps").mkdir()
+            (target / "deps" / "pool-1").write_bytes(b"x" * 300)
+            (target / "deps" / "ci_metrics-1").write_bytes(b"x" * 100)
+            (target / "debug").mkdir()
+            (target / "debug" / "pool-cli").write_bytes(b"x" * 100)
+            (target / "debug" / "gamja-agent").write_bytes(b"x" * 400)
+            binaries = {
+                "rust-binaries": {
+                    "pool::it": {"binary-name": "it", "package-id": "pool-id", "binary-path": str(target / "deps" / "pool-1")},
+                    f"{pipeline.METRICS_PACKAGE}::{pipeline.METRICS_BINARY}": {
+                        "binary-name": pipeline.METRICS_BINARY, "package-id": "bench-id",
+                        "binary-path": str(target / "deps" / "ci_metrics-1"),
+                    },
+                },
+                "rust-build-meta": {"non-test-binaries": {"pool-id": [{"name": "pool-cli", "kind": "bin", "path": "debug/pool-cli"}]}},
+            }
+            sizes = pipeline.content_key_sizes(binaries, target, pipeline.path_bytes)
+        self.assertEqual(sizes["pool"], 400)
+        self.assertEqual(sizes[pipeline.METRICS_UNIT], 100)
+        self.assertEqual(sizes[pipeline.INCLUDE_KEY_PREFIX + "debug/gamja-agent"], 400)
+        self.assertEqual(pipeline.shard_content_bytes(["pool", pipeline.METRICS_UNIT], 1000, sizes),
+                         {"pool": 800, pipeline.METRICS_UNIT: 200, pipeline.INCLUDE_KEY_PREFIX + "ci-bins": 0})
+        self.assertEqual(pipeline.shard_content_bytes([pipeline.DEPLOY_UNIT], 10, {}),
+                         {pipeline.INCLUDE_KEY_PREFIX + "ci-bins": 0})
 
     def test_unit_cost_divides_test_time_by_runner_cpus_bounded_by_longest_test(self) -> None:
         timings = _timings({"a": (8.0, 4.0)})
@@ -121,20 +190,15 @@ class PlanTests(unittest.TestCase):
             "med_e": (4 * 28.0, 0.0),
             "med_f": (4 * 24.0, 0.0),
         } | {f"tiny_{i:02d}": (4 * (2.0 + 0.5 * i), 0.0) for i in range(20)}
-        timings = _timings(skewed_units, job_setup_secs=400.0, archive_extract_secs=55.0)
+        timings = _timings(skewed_units, job_setup_secs=400.0)
         plan = pipeline.plan_test_jobs(timings)
-        work_loads = [sum(pipeline.unit_cost(u, timings) for u in a) for a in plan["assignments"]]
+        work_loads = [pipeline.job_exec(a, timings) for a in plan["assignments"]]
         self.assertLessEqual(plan["spread"], pipeline.MAX_SPREAD)
         self.assertLessEqual(pipeline._spread(work_loads), pipeline.MAX_SPREAD)
         # The dominant heavy unit must not share a shard with any medium unit.
         heavy_shard = next(a for a in plan["assignments"] if "heavy" in a)
         self.assertTrue(all(not u.startswith("med_") for u in heavy_shard), heavy_shard)
 
-        # Real manifest must also stay balanced on work-only unit sums (independent of setup).
-        real_timings = pipeline.load_timings()
-        real_plan = pipeline.plan_test_jobs(real_timings)
-        real_work = [sum(pipeline.unit_cost(u, real_timings) for u in a) for a in real_plan["assignments"]]
-        self.assertLessEqual(pipeline._spread(real_work), pipeline.MAX_SPREAD)
 
     def test_verify_partitions_rejects_missing_duplicate_and_wide_spread(self) -> None:
         timings = _timings({"a": (1.0, 0.0), "b": (1.0, 0.0)})
@@ -163,6 +227,130 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(pipeline.profile_expr("durability", ["pool"]), "default() & (package(=pool))")
         with self.assertRaises(ValueError):
             pipeline.package_filter_expr([])
+
+
+def _built_for(plan: dict) -> dict[str, str]:
+    """A synthetic build: a lib and an integration-test binary per planned package, plus the
+    metrics binary next to the bench package's own binaries."""
+    built: dict[str, str] = {}
+    for units in plan["assignments"]:
+        for unit in units:
+            pkg = pipeline.unit_package(unit)
+            if pkg is not None:
+                built[pkg] = pkg.replace("-", "_")
+                built[f"{pkg}::integration"] = "integration"
+    built[f"{pipeline.METRICS_PACKAGE}::{pipeline.METRICS_BINARY}"] = pipeline.METRICS_BINARY
+    return built
+
+
+def _archive_like_nextest(plan: dict, built: dict[str, str]) -> list[set[str]]:
+    """Evaluate each job's `archive_filterset` the way nextest does for package/binary
+    predicates, independently of `archive_owners`."""
+    out: list[set[str]] = []
+    for units in plan["assignments"]:
+        expr = pipeline.archive_filterset(units)
+        packages = set(re.findall(r"package\(=([^)]+)\)", expr))
+        metrics = f"(({pipeline.METRICS_TEST_FILTER}))" in expr
+        held: set[str] = set()
+        for binary_id, name in built.items():
+            pkg = binary_id.split("::", 1)[0]
+            is_metrics = pkg == pipeline.METRICS_PACKAGE and name == pipeline.METRICS_BINARY
+            if (pkg in packages and not is_metrics) or (metrics and is_metrics):
+                held.add(binary_id)
+        out.append(held)
+    return out
+
+
+class ShardArchiveTests(unittest.TestCase):
+    def test_real_plan_archive_partition_equals_the_test_job_plan(self) -> None:
+        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        for units in plan["assignments"]:
+            expr = pipeline.archive_filterset(units)
+            planned = {pipeline.unit_package(u) for u in units} - {None}
+            self.assertEqual(set(re.findall(r"package\(=([^)]+)\)", expr)), planned, units)
+            self.assertEqual(f"(({pipeline.METRICS_TEST_FILTER}))" in expr, pipeline.METRICS_UNIT in units, units)
+        owners = pipeline.archive_owners(plan)
+        for job, units in enumerate(plan["assignments"], start=1):
+            for unit in units:
+                if unit != pipeline.DEPLOY_UNIT:
+                    self.assertIn(job, owners[pipeline.unit_archive_key(unit)])
+
+    def test_real_plan_lands_every_test_binary_in_exactly_one_shard(self) -> None:
+        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        self.assertFalse(any(":" in u for a in plan["assignments"] for u in a), "real plan has no split packages")
+        built = _built_for(plan)
+        archived = _archive_like_nextest(plan, built)
+        self.assertEqual(pipeline.archive_partition_errors(plan, built, archived), [])
+        for binary_id in built:
+            self.assertEqual(sum(binary_id in ids for ids in archived), 1, binary_id)
+        self.assertEqual(set().union(*archived), set(built))
+
+    def test_split_package_lands_in_each_of_its_shard_jobs_once(self) -> None:
+        units = {"big": (4 * 240.0, 0.0)} | {f"p{i}": (4 * 30.0, 0.0) for i in range(12)}
+        plan = pipeline.plan_test_jobs(_timings(units))
+        built = _built_for(plan)
+        archived = _archive_like_nextest(plan, built)
+        self.assertEqual(pipeline.archive_partition_errors(plan, built, archived), [])
+        big_jobs = [j for j, a in enumerate(plan["assignments"], start=1) if any(u.startswith("big:") for u in a)]
+        self.assertEqual(len(big_jobs), 3)
+        self.assertEqual(pipeline.archive_owners(plan)["big"], big_jobs)
+        self.assertEqual([j for j, ids in enumerate(archived, start=1) if "big::integration" in ids], big_jobs)
+        for binary_id in built:
+            if not binary_id.startswith("big"):
+                self.assertEqual(sum(binary_id in ids for ids in archived), 1, binary_id)
+
+    def test_metrics_binary_goes_with_the_metrics_unit_not_its_package(self) -> None:
+        plan = {"assignments": [["bench"], [pipeline.METRICS_UNIT], ["a"], [pipeline.DEPLOY_UNIT], ["b"]]}
+        built = {"bench": "bench", "bench::smoke": "smoke", "bench::ci_metrics": "ci_metrics", "a": "a", "b": "b"}
+        archived = _archive_like_nextest(plan, built)
+        self.assertEqual(archived[0], {"bench", "bench::smoke"})
+        self.assertEqual(archived[1], {"bench::ci_metrics"})
+        self.assertEqual(archived[3], set())
+        self.assertEqual(pipeline.archive_filterset([pipeline.DEPLOY_UNIT]), "none()")
+        self.assertEqual(pipeline.archive_partition_errors(plan, built, archived), [])
+
+    def test_partition_proof_rejects_missing_duplicate_stray_and_unowned_binaries(self) -> None:
+        plan = {"assignments": [["a"], ["b"], [pipeline.METRICS_UNIT], [], [pipeline.DEPLOY_UNIT]]}
+        built = {"a": "a", "b": "b", "bench::ci_metrics": "ci_metrics", "orphan": "orphan"}
+        archived = [{"a"}, {"a", "ghost"}, set(), set(), set()]
+        joined = "\n".join(pipeline.archive_partition_errors(plan, built, archived))
+        self.assertIn("`a` (a) archived in jobs [1, 2], plan runs it in [1]", joined)
+        self.assertIn("`b` (b) archived in jobs [], plan runs it in [2]", joined)
+        self.assertIn("`bench::ci_metrics` (metrics) archived in jobs []", joined)
+        self.assertIn("`orphan` (orphan) is run by no test job", joined)
+        self.assertIn("test (2) archive holds `ghost`", joined)
+        self.assertIn("4 shard archives for 5", "\n".join(pipeline.archive_partition_errors(plan, built, archived[:4])))
+
+    def test_shard_extras_follow_the_units_that_read_them(self) -> None:
+        spec = pipeline.shard_archive_spec(["gamja", pipeline.DEPLOY_UNIT])
+        self.assertIn("ci-bins", spec["includes"])
+        self.assertIn("debug/gamja-controller", spec["includes"])
+        self.assertEqual(spec["runtime_files"], [])
+        self.assertEqual(pipeline.shard_archive_spec(["pool", "kv"]), {
+            "filterset": f"((package(=kv) | package(=pool)) - ({pipeline.METRICS_TEST_FILTER}))",
+            "includes": [],
+            "runtime_files": [],
+        })
+        self.assertEqual(pipeline.shard_archive_spec(["dashboard"])["runtime_files"], sorted(pipeline.UI_DIST_DIRS))
+        self.assertEqual(pipeline.shard_archive_spec(["gamja:1/2"])["includes"], pipeline.shard_archive_spec(["gamja"])["includes"])
+        cfg = pipeline.archive_tool_config(["ci-bins"])
+        self.assertIn('{ path = "ci-bins", relative-to = "target", on-missing = "error" }', cfg)
+        self.assertIn("archive.include = [\n]", pipeline.archive_tool_config([]))
+
+    def test_repo_nextest_config_must_not_set_archive_include(self) -> None:
+        toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
+        self.assertEqual(pipeline.validate_archive_config(toml), [])
+        bad = toml.replace("[profile.default]\n", '[profile.default]\narchive.include = [{ path = "ci-bins" }]\n', 1)
+        self.assertIn("must not set `archive.include`", "\n".join(pipeline.validate_archive_config(bad)))
+
+    def test_shard_plan_file_is_bound_to_its_job(self) -> None:
+        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "plan.json"
+            path.write_text(json.dumps({"job": 2, **plan}), encoding="utf-8")
+            self.assertEqual(pipeline.load_shard_plan(path, 2)["assignments"], plan["assignments"])
+            with self.assertRaises(SystemExit):
+                pipeline.load_shard_plan(path, 3)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -194,15 +382,29 @@ class WorkflowTests(unittest.TestCase):
         no_archive = CI_YML.replace("pipeline.py build-archive", "pipeline.py plan")
         self.assertTrue(any("build-archive" in e for e in pipeline.validate_workflow_ssot(no_archive)))
 
-    def test_archive_hand_off_is_single_and_carries_ui_dist(self) -> None:
-        moved = CI_YML.replace("          name: test-archive\n          path: ${{ github.workspace }}", "          name: other\n          path: x")
-        self.assertTrue(any("download artifacts exactly once" in e for e in pipeline.validate_workflow_ssot(moved)))
-        no_dist = CI_YML.replace("            crates/dashboard/ui/dist-admin\n          if-no-files-found: error", "          if-no-files-found: error")
-        self.assertTrue(any("dist-admin" in e for e in pipeline.validate_workflow_ssot(no_dist)))
+    def test_each_test_job_downloads_only_its_own_shard_overlay(self) -> None:
+        own = "          name: test-archive-${{ matrix.job }}\n          path: ${{ github.workspace }}"
+        self.assertIn(own, CI_YML)
+        for bad in ("          name: test-archive\n          path: ${{ github.workspace }}",
+                    "          name: test-archive-1\n          path: ${{ github.workspace }}",
+                    "          name: test-archive-${{ matrix.job }}\n          path: x"):
+            self.assertIn("download artifacts exactly once", self._errors(CI_YML.replace(own, bad)))
+        for job in range(1, pipeline.TEST_JOBS + 1):
+            self.assertIn(f"          name: test-archive-{job}\n          path: target/ci-shards/test-{job}\n", CI_YML)
+        missing = CI_YML.replace("          name: test-archive-3\n", "          name: other-3\n")
+        self.assertIn("upload exactly one `test-archive-3`", self._errors(missing))
+        swapped = CI_YML.replace("          path: target/ci-shards/test-4\n", "          path: target/ci-shards/test-5\n")
+        self.assertIn("`test-archive-4` upload must carry exactly `path: target/ci-shards/test-4`", self._errors(swapped))
+        shared = CI_YML.replace("          name: test-archive-5\n", "          name: test-archive\n")
+        self.assertIn("must not upload a shared test archive (test-archive)", self._errors(shared))
         recompressed = CI_YML.replace("          compression-level: 0\n", "          compression-level: 6\n", 1)
-        self.assertIn("compression-level: 0", self._errors(recompressed))
+        self.assertIn("`test-archive-1` upload must set `compression-level: 0`", self._errors(recompressed))
         omitted = CI_YML.replace("          compression-level: 0\n", "", 1)
         self.assertIn("compression-level: 0", self._errors(omitted))
+        plan_before_download = CI_YML.index("pipeline.py plan --job") > CI_YML.index("name: test-archive-${{ matrix.job }}")
+        self.assertTrue(plan_before_download, "the plan step reads the downloaded shard plan")
+        self.assertIn("--plan-file target/ci-archive/plan.json", CI_YML)
+        self.assertEqual(pipeline.PLAN_FILE, "target/ci-archive/plan.json")
 
     def test_archive_profile_enforces_line_tables_only(self) -> None:
         self.assertEqual(pipeline.validate_archive_profile(CARGO_TOML), [])
@@ -429,17 +631,32 @@ class ExecutionTests(unittest.TestCase):
                 pre + "2026-12-10T08:03:00.2Z - Wall **150.0s** (planned 1s incl. setup) | work CPU",
                 pre + "2026-12-10T08:03:00.3Z | phase | secs | CPU % | iowait % | exit |",
                 pre + "2026-12-10T08:03:00.4Z | nextest fast | 35.1 | 25.2 | 36.8 | 0 |",
+                f"test (2)\t{pipeline.DOWNLOAD_STEP}\t\ufeff2026-12-10T08:00:10.5Z Downloading single artifact",
+                f"test (2)\t{pipeline.DOWNLOAD_STEP}\t2026-12-10T08:00:22.0Z Artifact download completed",
                 "test (2)\tComplete job\t2026-12-10T08:03:10.0000000Z done",
             ]
         )
         jobs = pipeline.parse_job_log(log)
         self.assertEqual(jobs[2]["units"], ["a", "b:1/2"])
         self.assertEqual(jobs[2]["phases"], [{"phase": "nextest fast", "secs": 35.1}])
-        self.assertEqual(jobs[2]["overhead_secs"], 190.0 - 150.0)
+        self.assertEqual(jobs[2]["download_secs"], 11.5)
+        self.assertEqual(jobs[2]["overhead_secs"], 190.0 - 11.5 - 150.0)
+
+    def test_workflow_must_keep_the_measured_download_step(self) -> None:
+        self.assertEqual(pipeline.validate_workflow_ssot(CI_YML), [])
+        renamed = CI_YML.replace(f"- name: {pipeline.DOWNLOAD_STEP}", "- name: Fetch shard")
+        self.assertIn("measure reads its span", "\n".join(pipeline.validate_workflow_ssot(renamed)))
 
     def test_measure_takes_slowest_attempt_per_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
+            bdir = root / "build-report-3"
+            bdir.mkdir()
+            (bdir / "build-report.json").write_text(json.dumps({
+                "shard_archive_bytes": [16 * 2**20, 0, 0, 0, 0],
+                "shard_assignments": [["pool"], [], [], [], []],
+                "shard_content_bytes": [{"pool": 16 * 2**20}, {}, {}, {}, {}],
+            }), encoding="utf-8")
             rdir = root / pipeline.report_artifact_name(3, 1)
             rdir.mkdir()
             (rdir / "junit-fast-packages.xml").write_text(
@@ -456,19 +673,25 @@ class ExecutionTests(unittest.TestCase):
             }
             (rdir / "job-report.json").write_text(json.dumps(report), encoding="utf-8")
             log = "\n".join(
-                "test (1)\tRun\t2026-12-10T08:00:0%dZ %s" % (i, line)
-                for i, line in enumerate(
-                    ["### test (1): pool", "- Wall **5.0s**", "| nextest fast | 20.0 | 1 | 1 | 0 |",
-                     "| archive extract | 9.0 | 1 | 1 | 0 |"]
-                )
+                [f"test (1)\t{pipeline.DOWNLOAD_STEP}\t2026-12-10T07:59:5{i}Z fetch" for i in (0, 9)]
+                + ["test (1)\tRun\t2026-12-10T08:00:0%dZ %s" % (i, line)
+                   for i, line in enumerate(
+                       ["### test (1): pool", "- Wall **2.0s**", "| nextest fast | 20.0 | 1 | 1 | 0 |",
+                        "| archive extract | 9.0 | 1 | 1 | 0 |"]
+                   )]
             )
             out = pipeline.measure_timings(
-                _timings({"pool": (0.0, 0.0)}), [rdir / "job-report.json"], [log]
+                _timings({"pool": (0.0, 0.0)}), [rdir / "job-report.json"], [log], [bdir / "build-report.json"]
             )
             pool = out["units"]["pool"]
             self.assertEqual((pool["fast"], pool["fast_max"]), (16.0, 12.0))
             self.assertNotIn("compile", pool)
-            self.assertEqual(out["archive_extract_secs"], 9.0)
+            self.assertNotIn("archive_extract_secs", out)
+            self.assertEqual(out["archive_mib"], {"pool": 16.0})
+            # (9s download + 7s own extraction) over the 16 MiB shard.
+            self.assertEqual(out["archive_secs_per_mib"], 1.0)
+            # 13s log span - 9s download - 2s wall.
+            self.assertEqual(out["job_setup_secs"], 2.0)
             self.assertEqual(out["runner_cpus"], 4)
 
 
@@ -491,18 +714,20 @@ class ExecutionTests(unittest.TestCase):
             return 3 if name == fail_phase else 0
 
         units = ["pool", "big:1/2", pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]
-        plan = {"assignments": [units], "loads_secs": [1.0]}
+        plan = {"job": 1, "assignments": [units, ["big:2/2"], [], [], []], "loads_secs": [1.0] * 5}
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(pipeline, "load_timings", return_value={}), \
-                mock.patch.object(pipeline, "plan_test_jobs", return_value=plan), \
+                mock.patch.object(pipeline, "plan_test_jobs", side_effect=AssertionError("test jobs run the shipped plan")), \
                 mock.patch.object(pipeline, "runner_cpus", return_value=4), \
                 mock.patch.object(pipeline, "partition_errors", return_value=[]), \
                 mock.patch.object(pipeline, "listed_test_ids", return_value=set()), \
                 mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
                 mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": "", "RUSTC_WRAPPER": "sccache"}):
             report_out = pathlib.Path(tmp) / "report.json"
+            plan_file = pathlib.Path(tmp) / pipeline.PLAN_FILE
+            plan_file.parent.mkdir(parents=True)
+            plan_file.write_text(json.dumps(plan), encoding="utf-8")
             args = argparse.Namespace(
-                timings="unused", job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
+                job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
                 config_file="unused", report_out=str(report_out),
             )
             rc = pipeline.cmd_run_job(args)
@@ -535,29 +760,98 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("archive extract", report["failed"])
         self.assertEqual([c[0] for c in calls], ["archive extract"])
 
-    def test_build_archive_passes_zstd_tuning_flags(self) -> None:
+    def _build_archive(self, archived: list[set[str]] | None = None) -> tuple[int, list[tuple[str, list[str]]], dict, pathlib.Path, list[str]]:
+        """Run cmd_build_archive with every cargo phase faked against the real plan; return the
+        exit code, phase calls, report, and the staged overlay files (relative)."""
         calls: list[tuple[str, list[str]]] = []
+        lock = threading.Lock()
+        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        built = _built_for(plan)
+        shards = archived if archived is not None else _archive_like_nextest(plan, built)
 
         def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
-            calls.append((name, list(cmd)))
+            with lock:
+                calls.append((name, list(cmd)))
+            if "--archive-file" in cmd:
+                pathlib.Path(cmd[cmd.index("--archive-file") + 1]).write_bytes(b"z" * 1000)
+            if stdout_path:
+                deps = root / "target" / "debug" / "deps"
+                deps.mkdir(parents=True, exist_ok=True)
+                rust = {}
+                for binary_id, name in built.items():
+                    (deps / binary_id.replace("::", "-")).write_bytes(b"t" * 10)
+                    rust[binary_id] = {"binary-name": name, "package-id": binary_id.split("::")[0] + "-id",
+                                       "binary-path": str(deps / binary_id.replace("::", "-"))}
+                pathlib.Path(stdout_path).write_text(json.dumps({"rust-binaries": rust}), encoding="utf-8")
             return 0
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            debug_dir = root / "target" / "debug"
-            debug_dir.mkdir(parents=True)
-            for b in pipeline.STAGED_BINARIES:
-                (debug_dir / b).write_bytes(b"bin")
-            report_out = root / "build-report.json"
-            args = argparse.Namespace(workspace=str(root), config_file=".config/nextest.toml", report_out=str(report_out))
-            with mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
-                    mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": ""}):
-                rc = pipeline.cmd_build_archive(args)
-        self.assertEqual(rc, 0)
-        self.assertEqual([c[0] for c in calls], ["build bins", "build+archive tests"])
-        archive_cmd = calls[1][1]
-        for flag in pipeline.ARCHIVE_ZSTD_ARGS:
-            self.assertIn(flag, archive_cmd)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name).resolve()
+        debug_dir = root / "target" / "debug"
+        debug_dir.mkdir(parents=True)
+        for b in pipeline.STAGED_BINARIES:
+            (debug_dir / b).write_bytes(b"bin")
+        for rel in pipeline.UI_DIST_DIRS:
+            (root / rel).mkdir(parents=True)
+            (root / rel / "index.html").write_text("ui", encoding="utf-8")
+        report_out = root / "build-report.json"
+        args = argparse.Namespace(workspace=str(root), config_file=".config/nextest.toml",
+                                  report_out=str(report_out), timings=str(pipeline.TIMINGS_PATH))
+        archives = [str(root / pipeline.shard_stage_dir(j) / pipeline.ARCHIVE_FILE) for j in range(1, pipeline.TEST_JOBS + 1)]
+        with mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
+                mock.patch.object(pipeline, "built_binaries", return_value=built), \
+                mock.patch.object(pipeline, "archived_binaries", side_effect=lambda a: shards[archives.index(str(a))]), \
+                mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": ""}):
+            rc = pipeline.cmd_build_archive(args)
+        report = json.loads(report_out.read_text(encoding="utf-8"))
+        staged = sorted(str(p.relative_to(root)) for p in (root / pipeline.SHARD_STAGE_DIR).rglob("*") if p.is_file())
+        return rc, calls, report, root, staged
+
+    def test_build_archive_cuts_one_archive_per_job_from_the_shared_plan(self) -> None:
+        rc, calls, report, root, staged = self._build_archive()
+        self.assertEqual(rc, 0, report["failed"])
+        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        names = [c[0] for c in calls]
+        self.assertEqual(names[:2], ["build bins", "build tests"])
+        self.assertEqual(sorted(names[2:]), [f"archive test ({j})" for j in range(1, pipeline.TEST_JOBS + 1)])
+        self.assertEqual(names.count("build tests"), 1)
+        for name, cmd in calls[2:]:
+            job = int(name.split("(")[1].rstrip(")"))
+            spec = pipeline.shard_archive_spec(plan["assignments"][job - 1])
+            self.assertEqual(cmd[cmd.index("-E") + 1], spec["filterset"])
+            for flag in pipeline.ARCHIVE_ZSTD_ARGS:
+                self.assertIn(flag, cmd)
+            tool = cmd[cmd.index("--tool-config-file") + 1]
+            self.assertTrue(tool.startswith(f"{pipeline.ARCHIVE_TOOL}:"))
+            self.assertEqual(pathlib.Path(tool.split(":", 1)[1]).read_text(encoding="utf-8"),
+                             pipeline.archive_tool_config(spec["includes"]))
+            self.assertEqual(cmd[cmd.index("--archive-file") + 1],
+                             str(root / pipeline.shard_stage_dir(job) / pipeline.ARCHIVE_FILE))
+        for job in range(1, pipeline.TEST_JOBS + 1):
+            overlay = root / pipeline.shard_stage_dir(job)
+            shipped = json.loads((overlay / pipeline.PLAN_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(shipped, {"job": job, **plan})
+            self.assertEqual(pipeline.load_shard_plan(overlay / pipeline.PLAN_FILE, job)["assignments"], plan["assignments"])
+            wants_ui = "dashboard" in plan["assignments"][job - 1]
+            for rel in pipeline.UI_DIST_DIRS:
+                self.assertEqual((overlay / rel / "index.html").is_file(), wants_ui, (job, rel))
+        self.assertFalse(any(p.startswith(f"{pipeline.SHARD_STAGE_DIR}/test-{pipeline.TEST_JOBS + 1}") for p in staged))
+        self.assertEqual(report["archive_partition_errors"], [])
+        self.assertEqual(report["shard_archive_bytes"], [1000] * pipeline.TEST_JOBS)
+        self.assertEqual(report["shard_assignments"], plan["assignments"])
+        for units, content in zip(plan["assignments"], report["shard_content_bytes"]):
+            self.assertEqual(sorted(content), sorted(pipeline.archive_content_keys(units)))
+            self.assertLessEqual(abs(sum(content.values()) - 1000), len(content))
+
+    def test_build_archive_fails_when_a_binary_misses_its_shard(self) -> None:
+        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        shards = _archive_like_nextest(plan, _built_for(plan))
+        shards[1] = shards[1] | shards[0]
+        rc, _, report, _, _ = self._build_archive(archived=shards)
+        self.assertEqual(rc, 1)
+        self.assertIn("archive partition proof", report["failed"])
+        self.assertTrue(report["archive_partition_errors"])
 
     def test_rustc_guard_fails_any_compile_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

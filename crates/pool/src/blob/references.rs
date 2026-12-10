@@ -25,20 +25,29 @@ pub(crate) fn visit_checked(
     for kind in [keys::SHARED_MANIFEST, keys::MANIFEST] {
         tree.visit_prefix_value_headers(reader, &keys::kind_prefix(kind), |key, _, inline| {
             check()?;
-            if kind == keys::SHARED_MANIFEST && inline.is_none() {
-                return Err(Error::corruption("external native Blob reference record"));
-            }
-            if let Some(value) = inline {
-                if let Some((address, bytes)) = NativeBlob::payload_reference(key, value)? {
-                    emit(address, bytes)?;
-                }
-            } else if kind == keys::MANIFEST {
-                super::gc::decode_manifest_key(key)?;
+            if let Some((address, bytes)) = payload_reference_header(key, inline)? {
+                emit(address, bytes)?;
             }
             Ok(())
         })?;
     }
     Ok(())
+}
+
+pub(crate) fn payload_reference_header(
+    key: &[u8],
+    inline: Option<&[u8]>,
+) -> Result<Option<(Address, usize)>> {
+    if let Some(value) = inline {
+        return NativeBlob::payload_reference(key, value);
+    }
+    if key.starts_with(&keys::kind_prefix(keys::SHARED_MANIFEST)) {
+        return Err(Error::corruption("external native Blob reference record"));
+    }
+    if key.starts_with(&keys::kind_prefix(keys::MANIFEST)) {
+        super::gc::decode_manifest_key(key)?;
+    }
+    Ok(None)
 }
 
 impl NativeBlob {

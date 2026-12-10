@@ -1,6 +1,6 @@
 //! Phase 3 closed-segment reachability verification.
 
-use crate::gc::trace::max_pinned_generation;
+use crate::roots::PinBounds;
 use model::{Error, Result};
 use volume::{SegmentRef, Snapshot, tree::Tree};
 
@@ -64,7 +64,7 @@ impl ClosedSegmentScratch {
         self.live_flags.resize(self.candidates.len(), false);
         let mut remaining_unknown = self.candidates.len();
 
-        if let Some(max_branch_pin) = max_pinned_generation(snap_verify)? {
+        if let Some(max_branch_pin) = PinBounds::read(snap_verify)?.max_generation() {
             for (idx, seg) in self.candidates.iter().enumerate() {
                 if seg.generation <= max_branch_pin {
                     self.live_flags[idx] = true;

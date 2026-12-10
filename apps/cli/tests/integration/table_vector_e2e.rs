@@ -1,8 +1,8 @@
 //! Real Multi-Process Table + Hybrid Vector E2E Suite (Phase 9 Slice 9D).
 
 use super::msa_e2e::{
-    EdgePeerClient, ProcessGuard, boot_replicated_agents, http_get_raw, id_group, id_replica,
-    init_single_controller, issue_token_rpc, provision_e2e_sa, read_pki_bundle,
+    EdgePeerClient, ProcessGuard, boot_replicated_agents, cauth, http_get_raw, id_group,
+    id_replica, init_single_controller, issue_token_rpc, provision_e2e_sa, read_pki_bundle,
     reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
 };
 use contracts::{
@@ -221,9 +221,10 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let _a1 = spawn_agent(dir.path(), "agent-1", "rack-1", a[2], a[3], &co, &t1, &logs);
         let _a2 = spawn_agent(dir.path(), "agent-2", "rack-2", a[4], a[5], &co, &t2, &logs);
         wait_until(15, "2 agents", || (cc.cluster_snapshot().ok()?.agents.len() >= 2).then_some(()));
-        let (ak, sk) = provision_e2e_sa(dir.path(), "tbl", a[10], a[11], &format!("GAMJA_CONTROLLER={co}\nGAMJA_JOIN_TOKEN={tcon}\nGAMJA_PKI_DIR={}", dir.path().join("pki-con").display()), &logs, TABLE_SA_POLICY).await;
+        let http = EdgePeerClient::enroll(&cc, &co, "edge-data-1");
+        let (ak, sk) = provision_e2e_sa(&http, dir.path(), "tbl", a[10], a[11], &cauth(&co, &tcon, &dir.path().join("pki-con")), &logs, TABLE_SA_POLICY).await;
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &tgw, &logs);
-        let (http, gw) = (EdgePeerClient::enroll(&cc, &co, "edge-data-1"), a[8]);
+        let gw = a[8];
 
         // 1. DynamoDB CRUD, LSI, ConditionExpression, TransactWrite (abort+commit), TTL, CLI list/describe.
         let ct: Value = serde_json::from_str(r#"{"TableName":"orders_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"},{"AttributeName":"score","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"LocalSecondaryIndexes":[{"IndexName":"by_score","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"score","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}],"TimeToLiveSpecification":{"AttributeName":"ttl","Enabled":true}}"#).unwrap();
@@ -379,9 +380,10 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
         let (grp, rep_ids) = (id_group(91), [id_replica(21), id_replica(22), id_replica(23)]);
         let (_rcfg, [mut a1, _a2, _a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rep_ids, ag_addrs, ag_metrics, &logs);
         let tcon = issue_token_rpc(&cc, PeerRole::Console, "console-tbl-fo");
-        let (ak, sk) = provision_e2e_sa(dir.path(), "tbl-fo", a[10], a[11], &format!("GAMJA_CONTROLLER={co}\nGAMJA_JOIN_TOKEN={tcon}\nGAMJA_PKI_DIR={}", dir.path().join("pki-con").display()), &logs, TABLE_SA_POLICY).await;
+        let http = EdgePeerClient::enroll(&cc, &co, "edge-data-1");
+        let (ak, sk) = provision_e2e_sa(&http, dir.path(), "tbl-fo", a[10], a[11], &cauth(&co, &tcon, &dir.path().join("pki-con")), &logs, TABLE_SA_POLICY).await;
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &issue_token_rpc(&cc, PeerRole::GatewayTable, "gw-table-1"), &logs);
-        let (http, gw) = (EdgePeerClient::enroll(&cc, &co, "edge-data-1"), a[8]);
+        let gw = a[8];
 
         dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"failover_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":16,"DistanceMetric":"COSINE","Quantization":"RABITQ4","Nlist":2}]}"#).unwrap()).await;
         let (vecs, _) = build_vecs(0xFA11_0001, 16, 2, 20, 1);

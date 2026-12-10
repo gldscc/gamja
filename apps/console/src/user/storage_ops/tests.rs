@@ -313,7 +313,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         let gw = gw.clone();
         async move {
             let _ = gw
-                .serve(listener, async {
+                .serve(listener, None, async {
                     let _ = stop_rx.await;
                 })
                 .await;
