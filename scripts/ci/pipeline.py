@@ -2089,7 +2089,8 @@ def measure_timings(
     wall, so a package keeps the slowest attempt observed. Shards of one package in one attempt
     add up; attempts combine by maximum. Test jobs compile nothing, so only execution timings,
     the archive cost and the fixed units are measured: `archive_mib` keeps each content key's
-    largest attributed size (`shard_content_bytes`), `archive_secs_per_mib` is the total
+    largest attributed size (`shard_content_bytes`) across the observed reports and preserves
+    prior weights for unobserved keys, `archive_secs_per_mib` is the total
     download (DOWNLOAD_STEP span) plus extraction seconds over the total shard MiB of every job
     whose attempt's build report cut its archive, and `job_setup_secs` is the mean remaining
     span (setup and teardown, the same for every job).
@@ -2153,7 +2154,8 @@ def measure_timings(
         for k in list(unit):
             unit[k] = round(float(unit[k]), 1)
     if archive_mib:
-        out["archive_mib"] = {k: round(v, 1) for k, v in sorted(archive_mib.items())}
+        out["archive_mib"].update({k: round(v, 1) for k, v in archive_mib.items()})
+        out["archive_mib"] = dict(sorted(out["archive_mib"].items()))
     if archive_total_mib > 0:
         out["archive_secs_per_mib"] = round(archive_secs / archive_total_mib, 4)
     out["fixed_units"] = {

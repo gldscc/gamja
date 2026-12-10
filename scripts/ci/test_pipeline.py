@@ -796,6 +796,30 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(out["runner_cpus"], 4)
 
 
+    def test_measure_preserves_unobserved_archive_weights_for_scoped_build(self) -> None:
+        ci_bins = pipeline.INCLUDE_KEY_PREFIX + pipeline.CI_BINS_DIR.removeprefix("target/")
+        previous = {"pool": 32.0, "volume": 24.0, ci_bins: 50.0}
+        timings = _timings({"pool": (1.0, 0.0), "volume": (2.0, 0.0)}, archive_mib=previous)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bdir = root / "build-report-1"
+            bdir.mkdir()
+            build = bdir / "build-report.json"
+            build.write_text(json.dumps({
+                "shard_archive_bytes": [16 * 2**20, 0, 0, 0, 0],
+                "shard_assignments": [["pool"], [], [], [], []],
+                "shard_content_bytes": [{"pool": 16 * 2**20}, {}, {}, {}, {}],
+            }), encoding="utf-8")
+            rdir = root / pipeline.report_artifact_name(1, 1)
+            rdir.mkdir()
+            report = rdir / "job-report.json"
+            report.write_text(json.dumps({"job": 1, "units": ["pool"], "phases": []}), encoding="utf-8")
+
+            out = pipeline.measure_timings(timings, [report], [], [build])
+
+        self.assertEqual(out["archive_mib"], {"pool": 16.0, "volume": 24.0, ci_bins: 50.0})
+        self.assertEqual(timings["archive_mib"], {"pool": 32.0, "volume": 24.0, ci_bins: 50.0})
+
     def _run_job_with_fake_phases(self, fail_phase: str | None = None) -> tuple[int, list[tuple[str, list[str], dict]], list[tuple[str, str]], dict]:
         """Run cmd_run_job for a job holding a package, a shard, deploy and metrics with every
         phase faked; record each phase's command and env and every pair of overlapping phases."""
