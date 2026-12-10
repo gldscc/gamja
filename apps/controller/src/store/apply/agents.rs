@@ -1,10 +1,10 @@
-use super::{ApplyResult, ops::append_outbox_event_in_tx};
+use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PrimaryClaimOutcome, REPLICA_GROUPS_TABLE,
     ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
-    commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind},
+    commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind, RestoreGroupQuorumCmd},
     snapshot::SnapshotDelta,
 };
 use contracts::{
@@ -101,6 +101,77 @@ pub(super) fn apply_commit_failover_update(
         },
         delta,
     ))
+}
+
+pub(super) fn apply_restore_group_quorum(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: RestoreGroupQuorumCmd,
+) -> ApplyResult {
+    let Some(mut group) = load_replica_group(tx, cmd.group_id)? else {
+        return Err(ApplyRejection::not_found(format!(
+            "replica group {} not found for quorum restoration",
+            cmd.group_id
+        ))
+        .into());
+    };
+    if group.term != cmd.expected_term {
+        return Err(ApplyRejection::conflict(format!(
+            "quorum restore stale term for group {}: expected {}, persisted {}",
+            cmd.group_id, cmd.expected_term, group.term
+        ))
+        .into());
+    }
+    if group.leader_replica != cmd.expected_leader {
+        return Err(ApplyRejection::conflict(format!(
+            "quorum restore stale leader for group {}: expected {}, persisted {}",
+            cmd.group_id, cmd.expected_leader, group.leader_replica
+        ))
+        .into());
+    }
+    if !same_membership(&group.members, &cmd.expected_members) {
+        return Err(ApplyRejection::conflict(format!(
+            "quorum restore stale membership for group {}",
+            cmd.group_id
+        ))
+        .into());
+    }
+    if !group.sub_quorum_fail_closed {
+        return Err(ApplyRejection::conflict(format!(
+            "quorum restore rejected for group {}: group is not sub-quorum fail-closed",
+            cmd.group_id
+        ))
+        .into());
+    }
+
+    let mut delta = SnapshotDelta::default();
+    group.sub_quorum_fail_closed = false;
+    persist_replica_group(tx, &mut delta, group)?;
+    let restored_group = delta.topology.replica_groups.first().cloned();
+    let entry = record_failover_audit(tx, meta, &mut delta, restored_group.as_ref(), cmd.audit)?;
+    meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(entry),
+        },
+        delta,
+    ))
+}
+
+fn same_membership(lhs: &[ReplicaId], rhs: &[ReplicaId]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    if lhs == rhs {
+        return true;
+    }
+    let mut a = lhs.to_vec();
+    let mut b = rhs.to_vec();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
 }
 
 /// Reconcile Tier 1 replica group registration and prevent stale-term Primary hijack.
@@ -653,5 +724,170 @@ mod tests {
         // Dependent replica group must NOT contain the rejected agent 2.
         let grp = store.find_replica_group(gid).unwrap().unwrap();
         assert_eq!(grp.members, vec![ReplicaId([1; 16])]);
+    }
+
+    fn apply_cmd_outcome(store: &ControllerStore, cmd: &ControllerCommand) -> ApplyOutcome {
+        let batch = store.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        let outcomes = store.apply_committed_up_to(batch.last_order()).unwrap();
+        outcomes.into_iter().last().unwrap().1
+    }
+
+    fn restore_audit(gid: ReplicaGroupId) -> AuditInput {
+        AuditInput {
+            timestamp_ms: 5_000,
+            actor: "ctrl-1".into(),
+            actor_role: PeerRole::Controller,
+            action: "auto_failover_quorum_restored".into(),
+            target: gid.to_hex(),
+            confirmation_digest: None,
+            outcome: "ok".into(),
+            detail: "quorum restored".into(),
+        }
+    }
+
+    #[test]
+    fn restore_group_quorum_enforces_term_leader_membership_and_fail_closed_guards() {
+        let dir = tempdir().unwrap();
+        let gid = ReplicaGroupId([0x55; 16]);
+        let r1 = ReplicaId([1; 16]);
+        let r2 = ReplicaId([2; 16]);
+        let r3 = ReplicaId([3; 16]);
+        let r4 = ReplicaId([4; 16]);
+        let store = ControllerStore::open(dir.path(), gid, r1).unwrap();
+
+        // Missing group -> NotFound.
+        let missing = apply_cmd_outcome(
+            &store,
+            &ControllerCommand::RestoreGroupQuorum(Box::new(RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(3),
+                expected_leader: r1,
+                expected_members: vec![r1, r2, r3],
+                audit: restore_audit(gid),
+            })),
+        );
+        assert!(matches!(
+            missing,
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::NotFound,
+                ..
+            }
+        ));
+
+        let seeded = ReplicaGroupRecord {
+            group_id: gid,
+            leader_replica: r1,
+            term: AuthorityTerm(3),
+            members: vec![r1, r2, r3],
+            erasure: Some(contracts::replication::ErasureScheme::Rs {
+                data_shards: 2,
+                parity_shards: 1,
+            }),
+            last_promotion_ms: 1_234,
+            sub_quorum_fail_closed: true,
+        };
+        apply_cmd(
+            &store,
+            &ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(seeded.clone()),
+            },
+        );
+        let rev_before = store.raft_meta().revision;
+
+        // Term mismatch, leader mismatch, and membership mismatch must each reject with Conflict
+        // while leaving the group, revision, and audit log completely untouched.
+        let mismatched = [
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(2),
+                expected_leader: r1,
+                expected_members: vec![r1, r2, r3],
+                audit: restore_audit(gid),
+            },
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(3),
+                expected_leader: r2,
+                expected_members: vec![r1, r2, r3],
+                audit: restore_audit(gid),
+            },
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(3),
+                expected_leader: r1,
+                expected_members: vec![r1, r2],
+                audit: restore_audit(gid),
+            },
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(3),
+                expected_leader: r1,
+                expected_members: vec![r1, r2, r4],
+                audit: restore_audit(gid),
+            },
+        ];
+        for bad in mismatched {
+            let outcome = apply_cmd_outcome(
+                &store,
+                &ControllerCommand::RestoreGroupQuorum(Box::new(bad)),
+            );
+            assert!(matches!(
+                outcome,
+                ApplyOutcome::Rejected {
+                    kind: RejectedKind::Conflict,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(*store.find_replica_group(gid).unwrap().unwrap(), seeded);
+        assert_eq!(store.raft_meta().revision, rev_before);
+        assert!(store.list_audit(0, 10).unwrap().0.is_empty());
+
+        // Matching term, leader, and membership (even in permuted order) clears ONLY
+        // `sub_quorum_fail_closed`, preserves all other fields, and records the audit entry.
+        let ok = apply_cmd_outcome(
+            &store,
+            &ControllerCommand::RestoreGroupQuorum(Box::new(RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(3),
+                expected_leader: r1,
+                expected_members: vec![r3, r1, r2],
+                audit: restore_audit(gid),
+            })),
+        );
+        assert!(matches!(ok, ApplyOutcome::Ok { audit: Some(_), .. }));
+        let persisted = store.find_replica_group(gid).unwrap().unwrap();
+        assert!(!persisted.sub_quorum_fail_closed);
+        assert_eq!(persisted.term, seeded.term);
+        assert_eq!(persisted.leader_replica, seeded.leader_replica);
+        assert_eq!(persisted.members, seeded.members);
+        assert_eq!(persisted.erasure, seeded.erasure);
+        assert_eq!(persisted.last_promotion_ms, seeded.last_promotion_ms);
+
+        let (entries, _, _, _) = store.list_audit(0, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "auto_failover_quorum_restored");
+        assert_eq!(store.verify_full_audit_chain().unwrap(), 1);
+
+        // Re-applying once `sub_quorum_fail_closed` is already false rejects with Conflict
+        // and does not duplicate audit entries.
+        let duplicate = apply_cmd_outcome(
+            &store,
+            &ControllerCommand::RestoreGroupQuorum(Box::new(RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: AuthorityTerm(3),
+                expected_leader: r1,
+                expected_members: vec![r1, r2, r3],
+                audit: restore_audit(gid),
+            })),
+        );
+        assert!(matches!(
+            duplicate,
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::Conflict,
+                ..
+            }
+        ));
+        assert_eq!(store.list_audit(0, 10).unwrap().0.len(), 1);
     }
 }

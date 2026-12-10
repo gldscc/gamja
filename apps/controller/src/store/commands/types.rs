@@ -9,7 +9,7 @@ use contracts::{
         OidcExternalAuthConfig, OidcExternalAuthUpsertReq, SamlExternalAuthConfig,
         ScimExternalAuthConfig, WorkloadOidcIssuerConfig,
     },
-    replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
 use model::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,21 @@ use transport::control::GroupPromotionResult;
 
 const fn default_cluster_epoch() -> u64 {
     1
+}
+
+/// Boxed payload for [`super::ControllerCommand::RestoreGroupQuorum`].
+///
+/// Carries only the observed group identity and conditional CAS predicates
+/// (never a full `ReplicaGroupRecord`) so a stale quorum-restoration attempt
+/// cannot overwrite a concurrently promoted leader, term, or membership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreGroupQuorumCmd {
+    pub group_id: ReplicaGroupId,
+    pub expected_term: AuthorityTerm,
+    pub expected_leader: ReplicaId,
+    pub expected_members: Vec<ReplicaId>,
+    pub audit: AuditInput,
 }
 
 /// Boxed payload for [`super::ControllerCommand::AdvanceClusterEpoch`].

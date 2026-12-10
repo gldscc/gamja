@@ -7,7 +7,7 @@ pub use metadata::{CommandAuditMode, CommandMetadata};
 
 use super::types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, DeduplicatedCommand, RecordPromotionAuditCmd,
-    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 use crate::{
     audit::AuditInput,
@@ -210,6 +210,10 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
+    /// Conditionally clear `sub_quorum_fail_closed` on a Tier 1 replica group when its
+    /// persisted `(term, leader_replica, members)` still match the observed snapshot and it
+    /// is currently fail-closed; rejects with `Conflict` otherwise so the caller recomputes.
+    RestoreGroupQuorum(Box<RestoreGroupQuorumCmd>),
     /// Atomically create a table schema and its initial single-partition directory snapshot.
     CreateTable {
         schema: Box<TableSchema>,
