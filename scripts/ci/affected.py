@@ -15,11 +15,25 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+# Workspace-wide inputs: a change to any of them selects every workspace crate (local loops and
+# the CI lint scope alike), because each one can change how every crate compiles or lints.
 WORKSPACE_TRIGGER_FILES = frozenset({
     "Cargo.toml",
     "Cargo.lock",
     ".config/nextest.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/config",
+    ".cargo/config.toml",
+    "clippy.toml",
+    ".clippy.toml",
+    ".github/workflows/ci.yml",
+    "scripts/ci/affected.py",
 })
+# The feature-isolated console audit (#717) runs when `gamja-console` is in the affected closure
+# or the audit script itself changed (#976).
+CONSOLE_PACKAGE = "gamja-console"
+CONSOLE_AUDIT_SCRIPT = "scripts/ci/console_binary_audit.sh"
 MSA_BIN_PACKAGES = (
     "gamja-controller",
     "gamja-agent",
@@ -62,9 +76,11 @@ def detect_base_ref(explicit: str | None) -> str | None:
     return None
 
 
-def collect_changed_files(base_ref: str | None) -> list[str]:
+def collect_changed_files(base_ref: str | None, *, committed_only: bool = False) -> list[str]:
+    """Files changed since `base_ref`; `committed_only` ignores the working tree (CI checkouts
+    carry build outputs such as the restored UI dist that are not part of the change)."""
     changed: set[str] = set()
-    commands: list[list[str]] = [
+    commands: list[list[str]] = [] if committed_only else [
         ["git", "diff", "--cached", "--name-only"],
         ["git", "diff", "--name-only"],
         ["git", "ls-files", "--others", "--exclude-standard"],
@@ -72,7 +88,8 @@ def collect_changed_files(base_ref: str | None) -> list[str]:
     if base_ref:
         commands.insert(0, ["git", "diff", "--name-only", f"{base_ref}...HEAD"])
     for cmd in commands:
-        res = run_capture(cmd, check=False)
+        # The CI scope fails closed: an unreadable base diff must never shrink the lint scope.
+        res = run_capture(cmd, check=committed_only)
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 rel = line.strip().replace("\\", "/")
@@ -157,6 +174,24 @@ def compute_affected(
     return False, sorted(direct), sorted(affected), all_names
 
 
+def ci_scope(changed_files: list[str], metadata: dict) -> dict[str, object]:
+    """CI lint scope (#976): clippy over the changed crates plus their reverse-dependency closure
+    (the whole workspace when a workspace-wide input changed), and whether the console audit runs."""
+    workspace_fallback, _direct, affected, _all = compute_affected(changed_files, metadata, changed_only=False)
+    return {
+        "full": workspace_fallback,
+        "clippy": None if workspace_fallback else affected,
+        "console": workspace_fallback or CONSOLE_PACKAGE in affected or CONSOLE_AUDIT_SCRIPT in changed_files,
+    }
+
+
+def format_ci_scope(scope: dict[str, object]) -> list[str]:
+    """`$GITHUB_OUTPUT` lines: `clippy_scope` is `--workspace`, `-p` flags, or empty (no clippy)."""
+    crates = scope["clippy"]
+    clippy = "--workspace" if crates is None else " ".join(f"-p {name}" for name in crates)  # type: ignore[union-attr]
+    return [f"clippy_scope={clippy}", f"console={'true' if scope['console'] else 'false'}"]
+
+
 def run_passthrough(args: list[str], *, env: dict[str, str] | None = None) -> int:
     print(f"+ {' '.join(args)}", flush=True)
     return subprocess.run(args, cwd=ROOT, env=env).returncode
@@ -166,8 +201,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "mode",
-        choices=("build", "test", "lint", "list"),
-        help="Action to execute on affected workspace crates",
+        choices=("build", "test", "lint", "list", "ci-scope"),
+        help="Action to execute on affected workspace crates (`ci-scope`: CI lint scope as $GITHUB_OUTPUT lines)",
     )
     parser.add_argument(
         "--base",
@@ -184,11 +219,32 @@ def main() -> int:
         action="store_true",
         help="Output machine-readable JSON (list mode only)",
     )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="ci-scope only: select the whole workspace without diffing (main pushes)",
+    )
     args, extra_args = parser.parse_known_args()
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
     if args.mode == "list" and extra_args:
         parser.error(f"unrecognized arguments for list mode: {' '.join(extra_args)}")
+
+    if args.mode == "ci-scope":
+        if extra_args or args.changed_only or args.json:
+            parser.error("ci-scope takes only --base or --full")
+        if args.full:
+            scope: dict[str, object] = {"full": True, "clippy": None, "console": True}
+        else:
+            if not args.base:
+                parser.error("ci-scope needs --base <ref> (or --full)")
+            changed = collect_changed_files(detect_base_ref(args.base), committed_only=True)
+            scope = ci_scope(changed, load_workspace_metadata())
+            print(f"affected.py ci-scope: {len(changed)} changed files vs {args.base}", file=sys.stderr)
+        for line in format_ci_scope(scope):
+            print(line)
+            print(f"affected.py ci-scope: {line}", file=sys.stderr)
+        return 0
 
     base_ref = detect_base_ref(args.base)
     changed_files = collect_changed_files(base_ref)

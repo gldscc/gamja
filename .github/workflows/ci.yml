@@ -122,10 +122,15 @@ jobs:
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
+      # The containerized Compose smoke build's own sccache local-disk dir (#976). It shares this
+      # job's single sccache key but not the live host SCCACHE_DIR, so the host and container
+      # sccache servers never trim one LRU directory concurrently.
+      GAMJA_SMOKE_SCCACHE_DIR: /home/runner/.cache/sccache-smoke
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # HEAD^1 is the base for the Compose smoke path filter on pull_request merge refs.
+          # HEAD^1 is the base for the lint scope and Compose smoke path filter on pull_request
+          # merge refs.
           fetch-depth: 2
 
       - id: ui-cache
@@ -181,7 +186,9 @@ jobs:
         name: Restore sccache (main scope, read-only off main)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.SCCACHE_DIR }}
+          path: |
+            ${{ env.SCCACHE_DIR }}
+            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
           key: sccache-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml') }}
           restore-keys: |
             sccache-${{ github.job }}-${{ runner.os }}-
@@ -189,8 +196,23 @@ jobs:
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      # The Compose edge-data smoke compiles its own bookworm release binaries in a container (test
-      # jobs never compile Rust, #934), so it joins the lint fan-out when its paths change.
+      # Lint scope (#976): on pull requests clippy covers the changed workspace crates plus their
+      # reverse-dependency closure and the console audit runs only when `gamja-console` is in it;
+      # main pushes, other events and workspace-wide inputs (Cargo.lock, workspace Cargo.toml,
+      # rust-toolchain*, .cargo/config*, clippy.toml, this workflow) select the whole workspace.
+      - id: lint-scope
+        name: Lint scope (affected closure; full workspace on main pushes)
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            python3 scripts/ci/affected.py ci-scope --base HEAD^1 >>"$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci/affected.py ci-scope --full >>"$GITHUB_OUTPUT"
+          fi
+
+      # The Compose edge-data smoke compiles its own bookworm `ci-smoke` binaries in a container
+      # through sccache (test jobs never compile Rust, #934), so it joins the lint fan-out when its
+      # paths change.
       - id: compose-filter
         name: Compose smoke path filter (always on main pushes)
         run: |
@@ -209,23 +231,14 @@ jobs:
             echo "No edge-data smoke paths changed; skipping Compose smoke."
           fi
 
-      - id: smoke-cache
-        name: Restore bookworm smoke build (main scope, read-only off main)
-        if: steps.compose-filter.outputs.run == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/smoke-bookworm
-          key: smoke-bookworm-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'deploy/docker/*/Dockerfile') }}
-          restore-keys: |
-            smoke-bookworm-${{ runner.os }}-
-
       # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
       # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
       # using an isolated CARGO_HOME seeded before the fan-out so it never races with host cargo.
-      - name: Workspace clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
+      - name: Scoped clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
         env:
-          GAMJA_SMOKE_TARGET_DIR: ${{ github.workspace }}/target/smoke-bookworm
           GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
+          CLIPPY_SCOPE: ${{ steps.lint-scope.outputs.clippy_scope }}
+          RUN_CONSOLE: ${{ steps.lint-scope.outputs.console }}
           RUN_SMOKE: ${{ steps.compose-filter.outputs.run }}
         run: |
           set -euo pipefail
@@ -240,25 +253,22 @@ jobs:
             done
           fi
           cmds=(
-            --cmd 'clippy=cargo clippy --locked --workspace --all-targets -- -D warnings'
-            --cmd 'console=bash scripts/ci/console_binary_audit.sh'
             --cmd 'dag=bash scripts/ci/dag.sh'
             --cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow'
             --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
             --cmd 'audit=cargo audit'
             --cmd 'deny=cargo deny check advisories licenses bans sources'
           )
+          if [[ -n "${CLIPPY_SCOPE}" ]]; then
+            cmds+=(--cmd "clippy=cargo clippy --locked ${CLIPPY_SCOPE} --all-targets -- -D warnings")
+          fi
+          if [[ "${RUN_CONSOLE}" == true ]]; then
+            cmds+=(--cmd 'console=bash scripts/ci/console_binary_audit.sh')
+          fi
           if [[ "${RUN_SMOKE}" == true ]]; then
             cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')
           fi
           python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
-
-      - name: Save bookworm smoke build (main push only)
-        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.smoke-cache.outcome == 'success' && steps.smoke-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/smoke-bookworm
-          key: ${{ steps.smoke-cache.outputs.cache-primary-key }}
 
       - name: Show sccache statistics
         if: always()
@@ -272,7 +282,9 @@ jobs:
         if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.SCCACHE_DIR }}
+          path: |
+            ${{ env.SCCACHE_DIR }}
+            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   build:
