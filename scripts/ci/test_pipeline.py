@@ -17,6 +17,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import pipeline  # noqa: E402
 
 CI_YML = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+SMOKE_EDGE = (pipeline.REPO_ROOT / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
 
 
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
@@ -266,13 +267,43 @@ class WorkflowTests(unittest.TestCase):
     def test_lint_has_no_serial_compile_tail(self) -> None:
         # #976: the console audit and Compose smoke run inside the one lint fan-out.
         tail = CI_YML.replace(
-            "      - name: Restore cache ownership",
+            "      - name: Save bookworm smoke build (main push only)",
             "      - name: Console audit\n        run: bash scripts/ci/console_binary_audit.sh\n\n"
-            "      - name: Restore cache ownership",
+            "      - name: Save bookworm smoke build (main push only)",
         )
         self.assertIn("console_binary_audit.sh` exactly once, inside", self._errors(tail))
         serial = CI_YML.replace("            --cmd 'console=bash scripts/ci/console_binary_audit.sh'\n", "")
         self.assertIn("console=bash scripts/ci/console_binary_audit.sh", self._errors(serial))
+
+    def test_smoke_container_isolates_cargo_registry_from_host(self) -> None:
+        self.assertEqual(pipeline.validate_smoke_isolation(CI_YML, SMOKE_EDGE), [])
+        for bad_mount in (
+            '-v "${HOME}/.cargo/registry:/usr/local/cargo/registry"',
+            '-v "$HOME/.cargo/registry:/cargo-home"',
+            '-v ~/.cargo/registry:/cargo-home',
+            '--mount type=bind,src=${HOME}/.cargo/registry,dst=/cargo-home',
+        ):
+            mutated = SMOKE_EDGE.replace('-v "${CARGO_HOME_DIR}:/cargo-home"', bad_mount, 1)
+            self.assertNotEqual(mutated, SMOKE_EDGE)
+            errs = "\n".join(pipeline.validate_smoke_isolation(CI_YML, mutated))
+            self.assertIn("must not mount host $HOME/.cargo", errs, bad_mount)
+        legacy_target = SMOKE_EDGE.replace('-v "${CARGO_HOME_DIR}:/cargo-home"', '-v "${CARGO_HOME_DIR}:/usr/local/cargo/registry"', 1)
+        self.assertIn("/usr/local/cargo/registry", "\n".join(pipeline.validate_smoke_isolation(CI_YML, legacy_target)))
+        as_root = SMOKE_EDGE.replace('--user "$(id -u):$(id -g)" ', "", 1)
+        self.assertNotEqual(as_root, SMOKE_EDGE)
+        self.assertIn("must pass `--user`", "\n".join(pipeline.validate_smoke_isolation(CI_YML, as_root)))
+        no_env = SMOKE_EDGE.replace("-e CARGO_HOME=/cargo-home ", "", 1)
+        self.assertIn("isolated CARGO_HOME at /cargo-home", "\n".join(pipeline.validate_smoke_isolation(CI_YML, no_env)))
+        missing_ci_env = CI_YML.replace("          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home\n", "", 1)
+        self.assertIn("must set `GAMJA_SMOKE_CARGO_HOME`", "\n".join(pipeline.validate_smoke_isolation(missing_ci_env, SMOKE_EDGE)))
+        host_ci_env = CI_YML.replace("${{ runner.temp }}/smoke-cargo-home", "$HOME/.cargo/registry", 1)
+        self.assertIn("must not point inside `$HOME/.cargo`", "\n".join(pipeline.validate_smoke_isolation(host_ci_env, SMOKE_EDGE)))
+        chown_reg = CI_YML.replace(
+            "      - name: Save bookworm smoke build (main push only)",
+            '      - name: Fix perms\n        run: sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo/registry"\n\n'
+            "      - name: Save bookworm smoke build (main push only)",
+        )
+        self.assertIn("must not `chown` `$HOME/.cargo/registry`", "\n".join(pipeline.validate_smoke_isolation(chown_reg, SMOKE_EDGE)))
 
     def test_metrics_partition_rejects_dead_override_and_durability_overlap(self) -> None:
         errors = pipeline.validate_metrics_partition(

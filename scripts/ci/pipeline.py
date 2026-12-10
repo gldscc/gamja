@@ -817,6 +817,52 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     return errors
 
 
+def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str]:
+    """Ensure the containerized smoke build never mounts or writes into the live host Cargo registry."""
+    errors: list[str] = []
+    # Join backslash-continued lines in smoke_edge.sh so multi-line `docker run` commands are checked whole.
+    joined = re.sub(r"\\\n\s*", " ", smoke_edge_text)
+    docker_runs = [
+        line.strip()
+        for line in joined.splitlines()
+        if re.search(r"\bdocker\s+run\b", line) and not line.lstrip().startswith("#")
+    ]
+    cargo_runs = [cmd for cmd in docker_runs if "cargo build" in cmd]
+    if not cargo_runs:
+        errors.append("smoke_edge.sh must invoke `docker run ... cargo build` for the containerized smoke build")
+    for cmd in docker_runs:
+        if re.search(r"(?:-v|--volume|--mount)\s+[^\s]*(?:\$\{?HOME\}?|~)/\.cargo", cmd):
+            errors.append(
+                "smoke_edge.sh must not mount host $HOME/.cargo into the smoke container "
+                "(races with concurrent host cargo clippy / console audit)"
+            )
+        if re.search(r":/usr/local/cargo(?:/registry)?(?::|\s|\"|$)", cmd):
+            errors.append(
+                "smoke_edge.sh must mount an isolated CARGO_HOME at /cargo-home, not /usr/local/cargo/registry"
+            )
+    for cmd in cargo_runs:
+        if not re.search(r"--user\b", cmd):
+            errors.append("smoke_edge.sh `docker run ... cargo build` must pass `--user` (no root container writes)")
+        if "-e CARGO_HOME=/cargo-home" not in cmd or ":/cargo-home" not in cmd:
+            errors.append(
+                "smoke_edge.sh `docker run ... cargo build` must bind-mount an isolated CARGO_HOME at /cargo-home"
+            )
+
+    lint = job_blocks(ci_yml_text).get("lint", "")
+    fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if "pipeline.py parallel" in step]
+    if fanouts:
+        m = re.search(r"^\s+GAMJA_SMOKE_CARGO_HOME:\s*(.+?)\s*$", fanouts[0], re.MULTILINE)
+        if not m:
+            errors.append("ci.yml `lint` fan-out step must set `GAMJA_SMOKE_CARGO_HOME` to an isolated path")
+        elif re.search(r"(?:\$\{?HOME\}?|~)/\.cargo", m.group(1)):
+            errors.append("ci.yml `GAMJA_SMOKE_CARGO_HOME` must not point inside `$HOME/.cargo`")
+    if re.search(r"chown[^\n]*\.cargo/registry", ci_yml_text):
+        errors.append(
+            "ci.yml must not `chown` `$HOME/.cargo/registry` (the smoke container must never touch host Cargo registry)"
+        )
+    return errors
+
+
 def cmd_check_workflow(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo_root).resolve()
     packages = workspace_packages(repo_root)
@@ -832,7 +878,9 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
         )
     )
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    smoke_edge = (repo_root / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
     errors.extend(validate_workflow_ssot(ci_yml))
+    errors.extend(validate_smoke_isolation(ci_yml, smoke_edge))
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

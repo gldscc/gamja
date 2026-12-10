@@ -220,14 +220,25 @@ jobs:
             smoke-bookworm-${{ runner.os }}-
 
       # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
-      # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it.
+      # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
+      # using an isolated CARGO_HOME seeded before the fan-out so it never races with host cargo.
       - name: Workspace clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
         env:
           GAMJA_SMOKE_TARGET_DIR: ${{ github.workspace }}/target/smoke-bookworm
+          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
           RUN_SMOKE: ${{ steps.compose-filter.outputs.run }}
         run: |
           set -euo pipefail
           cargo fetch --locked
+          if [[ "${RUN_SMOKE}" == true ]]; then
+            rm -rf "${GAMJA_SMOKE_CARGO_HOME}"
+            mkdir -p "${GAMJA_SMOKE_CARGO_HOME}/registry" "${GAMJA_SMOKE_CARGO_HOME}/git"
+            for sub in registry/index registry/cache git/db; do
+              if [[ -d "${HOME}/.cargo/${sub}" ]]; then
+                cp -a "${HOME}/.cargo/${sub}" "${GAMJA_SMOKE_CARGO_HOME}/${sub}"
+              fi
+            done
+          fi
           cmds=(
             --cmd 'clippy=cargo clippy --locked --workspace --all-targets -- -D warnings'
             --cmd 'console=bash scripts/ci/console_binary_audit.sh'
@@ -241,10 +252,6 @@ jobs:
             cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')
           fi
           python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
-
-      - name: Restore cache ownership (containerized smoke build writes as root)
-        if: always() && steps.compose-filter.outputs.run == 'true'
-        run: sudo chown -R "$(id -u):$(id -g)" target/smoke-bookworm "$HOME/.cargo/registry" || true
 
       - name: Save bookworm smoke build (main push only)
         if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.smoke-cache.outcome == 'success' && steps.smoke-cache.outputs.cache-hit != 'true' }}
