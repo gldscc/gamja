@@ -161,23 +161,18 @@ pub(crate) struct Issued {
 }
 
 pub(crate) const CREDENTIAL_PREFIX: &str = "auth/v1/credential/";
-pub const STS_ACCESS_KEY_PREFIX: &str = "ASIA";
-pub const STS_ACCESS_KEY_LEN: usize = 20;
+pub const STS_ACCESS_KEY_PREFIX: &str = crate::access_key::AccessKeyKind::Sts.prefix();
+pub const STS_ACCESS_KEY_LEN: usize = crate::access_key::ACCESS_KEY_LEN;
 
 /// Returns `true` iff `access` is a valid AWS-standard `ASIA` + 16 uppercase hex char key (`20` chars).
 pub fn is_sts_access_key(access: &str) -> bool {
-    access.len() == STS_ACCESS_KEY_LEN
-        && access.starts_with(STS_ACCESS_KEY_PREFIX)
-        && access[4..]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+    crate::access_key::AccessKey::parse(crate::access_key::AccessKeyKind::Sts, access).is_some()
 }
 
 pub(crate) fn key(access: &str) -> Result<String> {
-    if !is_sts_access_key(access) {
-        return Err(Error::Unauthorized);
-    }
-    Ok(format!("{CREDENTIAL_PREFIX}{access}"))
+    let parsed = crate::access_key::AccessKey::parse(crate::access_key::AccessKeyKind::Sts, access)
+        .ok_or(Error::Unauthorized)?;
+    Ok(parsed.storage_key(CREDENTIAL_PREFIX))
 }
 
 pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
@@ -240,12 +235,7 @@ impl Authority {
         &self,
         issued: Issued,
     ) -> Result<TemporaryCredentials> {
-        let mut random = [0u8; 8];
-        getrandom::fill(&mut random).map_err(Error::backend)?;
-        let access = format!(
-            "{STS_ACCESS_KEY_PREFIX}{}",
-            model::hex::encode(&random).to_ascii_uppercase()
-        );
+        let access = crate::access_key::AccessKey::generate(crate::access_key::AccessKeyKind::Sts)?;
         let principal = issued.identity.principal(&issued.role_arn);
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
         let expires = issued.expires;

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! External OIDC/SAML identities, pure role-only IAM authorization, and one recovery-only local admin.
+mod access_key;
 mod authority;
 pub mod authz;
 pub mod cache;
