@@ -161,6 +161,10 @@ CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
 COMPILER_CACHE_MARKERS = ("target", "sccache")
 BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
 COMPILE_JOBS = ("lint", "build")
+# Lint scope (#976): `affected.py ci-scope` picks the clippy crate set and the console audit gate.
+LINT_SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
+LINT_SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
+LINT_CLIPPY_CMD = 'cmds+=(--cmd "clippy=cargo clippy --locked ${CLIPPY_SCOPE} --all-targets -- -D warnings")'
 FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=lld"', "CARGO_INCREMENTAL": '"0"'}
 FINGERPRINT_VAR_RE = re.compile(
     r"\b(RUSTFLAGS|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTUP_TOOLCHAIN"
@@ -770,19 +774,28 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     lint = blocks.get("lint", "")
     for needle in (
         "scripts/ci/pipeline.py parallel",
-        "cargo clippy --locked --workspace --all-targets -- -D warnings",
+        LINT_SCOPE_PR,
+        LINT_SCOPE_FULL,
+        LINT_CLIPPY_CMD,
         "bash scripts/ci/dag.sh",
         "python3 scripts/ci/pipeline.py check-workflow",
         "bash scripts/ci/sync_nextest_filters.sh --check",
         "cargo audit",
         "cargo deny check advisories licenses bans sources",
-        "--cmd 'console=bash scripts/ci/console_binary_audit.sh'",
+        "cmds+=(--cmd 'console=bash scripts/ci/console_binary_audit.sh')",
         "cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')",
     ):
         if needle not in lint:
             errors.append(f"ci.yml `lint` must run `{needle}`")
     if lint.count("cargo clippy") != 1:
-        errors.append("ci.yml `lint` must run exactly one workspace-wide clippy")
+        errors.append("ci.yml `lint` must run exactly one clippy, scoped by `affected.py ci-scope`")
+    # Compiled output is shared only through sccache (#976): a cached cargo target dir (the
+    # former bookworm smoke target) re-links everything it holds and goes stale on every change.
+    for line, step in workflow_steps(ci_yml_text):
+        if re.search(r"uses:\s*actions/cache(?:/restore|/save)?@", step) and re.search(
+            r"^\s+(?:path:\s*)?\S*\btarget/", step.split("with:", 1)[-1], re.MULTILINE
+        ):
+            errors.append(f"ci.yml line {line}: a cargo `target/` dir must not be cached; share compiler output via sccache")
     # No serial tail (#976): the console audit and Compose smoke run inside the one fan-out step.
     fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if "pipeline.py parallel" in step]
     for script in ("console_binary_audit.sh", "smoke_edge.sh"):
@@ -1268,7 +1281,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         for name, cmd in (
             ("run.sh --help", ["bash", "scripts/ci/run.sh", "--help"]),
             ("affected list", ["python3", "scripts/ci/affected.py", "list", "--json"]),
-            ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_metrics.py", "scripts/ci/test_pipeline.py"]),
+            ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_affected.py", "scripts/ci/test_metrics.py", "scripts/ci/test_pipeline.py"]),
             ("seccomp check", ["python3", "scripts/ci/seccomp_profile.py", "--check"]),
             ("deploy render", ["python3", "scripts/ci/deploy.py"]),
         ):
