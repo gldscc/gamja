@@ -7,6 +7,7 @@ mod scim_link;
 mod store;
 mod verify;
 
+use crate::access_key::{ACCESS_KEY_LEN, AccessKey, AccessKeyKind};
 use crate::identity::{Identity, IdentityProvider};
 use contracts::authz::{CompiledPolicy, PolicyKind, compile_policy, validate_namespace};
 use model::{Error, Result};
@@ -16,8 +17,8 @@ use zeroize::Zeroize;
 
 pub(crate) const STATIC_KEY_PREFIX: &str = "auth/v1/static/";
 pub(crate) const STATIC_KEY_COUNTER_KEY: &str = "auth/v1/static_counter";
-pub const STATIC_ACCESS_KEY_PREFIX: &str = "AKIA";
-pub const STATIC_ACCESS_KEY_LEN: usize = 20;
+pub const STATIC_ACCESS_KEY_PREFIX: &str = AccessKeyKind::Static.prefix();
+pub const STATIC_ACCESS_KEY_LEN: usize = ACCESS_KEY_LEN;
 pub const MAX_STATIC_KEY_NAME_BYTES: usize = 64;
 const MAX_STATIC_KEY_RAW_NAME_BYTES: usize = 128;
 pub const MAX_STATIC_KEY_DESCRIPTION_BYTES: usize = 512;
@@ -206,25 +207,17 @@ where
 
 /// Returns `true` iff `access` is a valid AWS-standard `AKIA` + 16 uppercase hex char key (`20` chars).
 pub fn is_static_access_key(access: &str) -> bool {
-    access.len() == STATIC_ACCESS_KEY_LEN
-        && access.starts_with(STATIC_ACCESS_KEY_PREFIX)
-        && access[4..]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+    AccessKey::parse(AccessKeyKind::Static, access).is_some()
 }
 
 pub(crate) fn static_storage_key(access_key: &str) -> Result<String> {
-    if !is_static_access_key(access_key) {
-        return Err(Error::InvalidArgument("invalid static access key".into()));
-    }
-    Ok(format!("{STATIC_KEY_PREFIX}{access_key}"))
+    let key = AccessKey::parse(AccessKeyKind::Static, access_key)
+        .ok_or_else(|| Error::InvalidArgument("invalid static access key".into()))?;
+    Ok(key.storage_key(STATIC_KEY_PREFIX))
 }
 
 pub(crate) fn generate_access_key() -> Result<String> {
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(Error::backend)?;
-    let hex = model::hex::encode(&random).to_ascii_uppercase();
-    Ok(format!("{STATIC_ACCESS_KEY_PREFIX}{hex}"))
+    AccessKey::generate(AccessKeyKind::Static)
 }
 
 pub(crate) fn generate_secret_salt() -> Result<[u8; 16]> {
