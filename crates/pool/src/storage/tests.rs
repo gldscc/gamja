@@ -23,6 +23,7 @@ pub(super) struct Fixture {
     pub(super) commit_unresolved: bool,
     pub(super) commit_error: Option<fn() -> Error>,
     pub(super) notification_failures: usize,
+    pub(super) fail_notification_op: Option<OperationId>,
     pub(super) outbox_override: Option<Vec<OperationDecision>>,
     pub(super) queued: Option<OperationDecision>,
     pub(super) acknowledgement_failures: usize,
@@ -266,6 +267,12 @@ impl BlobPort for Blob {
         });
         if s.notification_failures > 0 {
             s.notification_failures -= 1;
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "notification lost").into());
+        }
+        if s.fail_notification_op
+            .is_some_and(|op| decision_cursor(decision).is_ok_and(|(_, id)| id == op))
+        {
+            s.fail_notification_op = None;
             return Err(io::Error::new(io::ErrorKind::ConnectionReset, "notification lost").into());
         }
         if matches!(decision, OperationDecision::Aborted(_)) {

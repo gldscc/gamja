@@ -1,6 +1,6 @@
 use super::{Finalization, ReconcileBatch, Storage, validation::decision_cursor};
 use contracts::{BlobPort, MAX_DECISION_BATCH, MetadataPort};
-use model::{Error, ExponentialBackoff, OperationDecision, Result};
+use model::{Error, ExponentialBackoff, OperationCursor, OperationDecision, Result};
 use parking_lot::Mutex;
 use std::{sync::atomic::Ordering, time::Instant};
 
@@ -88,15 +88,16 @@ impl PublicationRetry {
                 continue;
             }
             drained = true;
-            match role.reconcile_outbox(MAX_DECISION_BATCH) {
-                Ok(batch) => {
-                    attempt.applied = attempt.applied.saturating_add(batch.applied);
+            let (batch, error) = role.reconcile_outbox_partial(MAX_DECISION_BATCH);
+            attempt.applied = attempt.applied.saturating_add(batch.applied);
+            match error {
+                None => {
                     if batch.scanned == MAX_DECISION_BATCH {
                         role.arm_deferred();
                         attempt.pending = true;
                     }
                 }
-                Err(error) => {
+                Some(error) => {
                     role.arm_deferred();
                     attempt.pending = true;
                     attempt.error.get_or_insert(error);
@@ -126,8 +127,39 @@ impl PublicationRetry {
 
 impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     /// Deliver only the bounded pending notification queue; retained history is never scanned.
-    /// Successfully delivered entries are acknowledged individually. Failure leaves remaining work.
+    /// Successfully delivered entries are acknowledged individually. Failure leaves remaining work
+    /// and returns `Err` (fail-closed for open-time recovery).
     pub fn reconcile_outbox(&self, limit: usize) -> Result<ReconcileBatch> {
+        match self.reconcile_outbox_partial(limit) {
+            (batch, None) => Ok(batch),
+            (_, Some(error)) => Err(error),
+        }
+    }
+
+    /// Single canonical outbox batch drainer that preserves partial applied progress when a later
+    /// entry in the same batch fails delivery or acknowledgement.
+    fn reconcile_outbox_partial(&self, limit: usize) -> (ReconcileBatch, Option<Error>) {
+        let mut batch = ReconcileBatch {
+            next_cursor: None,
+            scanned: 0,
+            applied: 0,
+        };
+        let decisions = match self.scan_valid_outbox(limit) {
+            Ok(decisions) => decisions,
+            Err(error) => return (batch, Some(error)),
+        };
+        batch.scanned = decisions.len();
+        for (decision, cursor) in decisions {
+            if let Err(error) = self.finalize_decision(&decision) {
+                return (batch, Some(error));
+            }
+            batch.applied += 1;
+            batch.next_cursor = Some(cursor);
+        }
+        (batch, None)
+    }
+
+    fn scan_valid_outbox(&self, limit: usize) -> Result<Vec<(OperationDecision, OperationCursor)>> {
         if limit == 0 || limit > MAX_DECISION_BATCH {
             return Err(Error::InvalidArgument(
                 "outbox batch must contain 1..=128 entries".into(),
@@ -139,9 +171,10 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
                 "metadata exceeded outbox batch limit".into(),
             ));
         }
+        let mut validated = Vec::with_capacity(decisions.len());
         let mut previous = None;
-        for decision in &decisions {
-            let cursor = decision_cursor(decision)?;
+        for decision in decisions {
+            let cursor = decision_cursor(&decision)?;
             if matches!(decision, OperationDecision::Pending(_))
                 || previous.is_some_and(|prev| cursor <= prev)
             {
@@ -150,19 +183,9 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
                 ));
             }
             previous = Some(cursor);
+            validated.push((decision, cursor));
         }
-        let mut batch = ReconcileBatch {
-            next_cursor: None,
-            scanned: decisions.len(),
-            applied: 0,
-        };
-        for decision in decisions {
-            let cursor = decision_cursor(&decision)?;
-            self.finalize_decision(&decision)?;
-            batch.applied += 1;
-            batch.next_cursor = Some(cursor);
-        }
-        Ok(batch)
+        Ok(validated)
     }
 
     /// Acknowledge only after the blob port fully applied the decision (an abort has released

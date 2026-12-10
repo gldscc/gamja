@@ -2,7 +2,7 @@
 use super::super::tests::{req, setup};
 use super::{Finalization, PublicationRetry, PublicationRetryProgress};
 use contracts::MAX_DECISION_BATCH;
-use model::{ExponentialBackoff, OperationDecision};
+use model::{ExponentialBackoff, OperationDecision, OperationId};
 use std::time::{Duration, Instant};
 
 const BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(100, 400);
@@ -141,4 +141,62 @@ fn each_tick_drains_one_bounded_batch_and_rearms_remaining_work() {
     // An unarmed role is never scanned.
     assert!(idle_fixture.lock().unwrap().events.is_empty());
     assert_eq!(retry.progress().applied, total as u64);
+}
+
+#[test]
+fn mixed_success_and_failure_batch_preserves_partial_progress_and_open_stays_fail_closed() {
+    let (st, s) = setup();
+    s.lock().unwrap().outbox_override = Some(vec![
+        OperationDecision::Aborted(req(1)),
+        OperationDecision::Aborted(req(2)),
+        OperationDecision::Aborted(req(3)),
+    ]);
+    // Entry 1 succeeds and is durably acknowledged; entry 2 fails delivery.
+    s.lock().unwrap().fail_notification_op = Some(OperationId(2));
+    st.arm_deferred();
+
+    let retry = PublicationRetry::new(BACKOFF);
+    let t0 = Instant::now();
+    let first = retry.tick(&[&st], t0).expect("armed role must be drained");
+    assert_eq!(first.applied, 1);
+    assert!(first.pending && first.error.is_some());
+    let progress = retry.progress();
+    assert_eq!(
+        (progress.attempts, progress.applied, progress.failures),
+        (1, 1, 1)
+    );
+    assert!(progress.pending);
+    assert_eq!(progress.retry_at, Some(t0 + 100 * MS));
+    assert_eq!(s.lock().unwrap().outbox_override.as_ref().unwrap().len(), 2);
+
+    // Next attempt after backoff clears entries 2 and 3; cumulative applied equals all 3.
+    let second = retry.tick(&[&st], t0 + 100 * MS).expect("backoff elapsed");
+    assert_eq!(second.applied, 2);
+    assert!(!second.pending && second.error.is_none());
+    assert!(
+        s.lock()
+            .unwrap()
+            .outbox_override
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    let progress = retry.progress();
+    assert_eq!(
+        (progress.attempts, progress.applied, progress.failures),
+        (2, 3, 1)
+    );
+    assert!(!progress.pending && progress.retry_at.is_none());
+
+    // Open-time reconcile_outbox remains fail-closed on a mixed success/failure batch.
+    {
+        let mut g = s.lock().unwrap();
+        g.outbox_override = Some(vec![
+            OperationDecision::Aborted(req(10)),
+            OperationDecision::Aborted(req(11)),
+        ]);
+        g.fail_notification_op = Some(OperationId(11));
+    }
+    assert!(st.reconcile_outbox(MAX_DECISION_BATCH).is_err());
+    assert_eq!(s.lock().unwrap().outbox_override.as_ref().unwrap().len(), 1);
 }
