@@ -134,24 +134,32 @@ pub(super) async fn validated(
         };
         Ok(Request::from_parts(parts, checked.boxed_unsync()))
     } else {
-        let bytes = streaming::http::collect_limited_body(body, 64 * 1024)
-            .await
-            .map_err(|_| Error::InvalidArgument("DAV control body exceeds64KiB".into()))?;
-        if bytes
-            .windows(9)
-            .any(|v| v.eq_ignore_ascii_case(b"<!DOCTYPE"))
-            || bytes
-                .windows(8)
-                .any(|v| v.eq_ignore_ascii_case(b"<!ENTITY"))
-        {
-            return Err(Error::InvalidArgument(
-                "XML document declarations are forbidden".into(),
-            ));
-        }
+        let bytes = control(body).await?;
         let _ = scope.complete_body();
         Ok(Request::from_parts(
             parts,
             Full::new(bytes).map_err(|e| match e {}).boxed_unsync(),
         ))
     }
+}
+
+/// The common control-body boundary for both mounted DAV and the virtual root.
+pub(super) const CONTROL_BODY_LIMIT: usize = 64 * 1024;
+
+pub(super) async fn control(body: Incoming) -> Result<Bytes> {
+    let bytes = streaming::http::collect_limited_body(body, CONTROL_BODY_LIMIT)
+        .await
+        .map_err(|_| Error::InvalidArgument("DAV control body exceeds64KiB".into()))?;
+    if bytes
+        .windows(9)
+        .any(|v| v.eq_ignore_ascii_case(b"<!DOCTYPE"))
+        || bytes
+            .windows(8)
+            .any(|v| v.eq_ignore_ascii_case(b"<!ENTITY"))
+    {
+        return Err(Error::InvalidArgument(
+            "XML document declarations are forbidden".into(),
+        ));
+    }
+    Ok(bytes)
 }

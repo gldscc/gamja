@@ -1,13 +1,19 @@
 //! WebDAV head validation, source authorization, and `/dav` root `OPTIONS`/`PROPFIND` responses.
 
 use super::{MethodDescriptor, RootOperation, root_allow};
-use crate::{Context, FileKind, State, request::path, response};
+use crate::{
+    Context, FileKind, State,
+    request::{body, path},
+    response,
+};
 use auth::user::storage::Node;
 use bytes::Bytes;
 use dav_server::DavMethod;
+use http::StatusCode;
 use hyper::{Request, body::Incoming};
 use model::Result;
 use std::sync::Arc;
+use xmltree::{Element, ParserConfig, XMLNode};
 
 pub(super) enum HeadValidation {
     Admit(&'static MethodDescriptor),
@@ -28,15 +34,10 @@ pub(super) fn validate_request_head<B>(request: &Request<B>) -> HeadValidation {
             .and_then(|v| v.to_str().ok())
             .is_none_or(|v| !matches!(v, "0" | "1"))
     {
-        let mut r = response(
-            403,
+        return HeadValidation::Reject(xml_response(
+            StatusCode::FORBIDDEN,
             r#"<?xml version="1.0"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>"#,
-        );
-        r.headers_mut().insert(
-            "content-type",
-            http::HeaderValue::from_static("application/xml; charset=utf-8"),
-        );
-        return HeadValidation::Reject(r);
+        ));
     }
     HeadValidation::Admit(method)
 }
@@ -129,51 +130,267 @@ pub(super) async fn root(
             Ok(r)
         }
         Some(RootOperation::PropFind) => {
-            if request
-                .headers()
-                .get("depth")
-                .is_some_and(|v| v != "0" && v != "1")
-            {
-                return Ok(response(403, "infinite depth is disabled"));
-            }
-            let depth = request.headers().get("depth").is_none_or(|v| v != "0");
-            let shares = if depth {
+            // Head admission already enforces finite Depth (0 or 1) for both
+            // resource kinds. Only the catalog decides which shares are visible.
+            let include_shares = request.headers().get("depth").is_some_and(|v| v == "1");
+            let bytes = body::control(request.into_body()).await?;
+            let selection = match PropertySelection::parse(&bytes) {
+                Ok(selection) => selection,
+                Err(status) => return Ok(response(status.as_u16(), Bytes::new())),
+            };
+            let shares = if include_shares {
                 state.files.shares()?
             } else {
                 Vec::new()
             };
-            let mut xml = String::from(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
-            );
-            for (id, name) in std::iter::once((String::new(), "Shares".into())).chain(
+            let collections = std::iter::once((String::new(), "Shares".into())).chain(
                 shares
                     .into_iter()
                     .filter(|s| auth.permissions.allows(&s.id, "", "share"))
                     .map(|s| (s.id, s.name)),
-            ) {
-                xml.push_str(&format!(
-                    "<D:response><D:href>/dav{}/</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-                    path::url(&id).trim_end_matches('/'),
-                    model::encoding::xml_escape(&name)
-                ));
-            }
-            xml.push_str("</D:multistatus>");
-            let mut r = response(207, xml);
-            r.headers_mut().insert(
-                "content-type",
-                http::HeaderValue::from_static("application/xml; charset=utf-8"),
             );
-            Ok(r)
+            Ok(selection.multistatus(collections))
         }
         None => Ok(response(405, "mount an individual share under /dav/SHARE/")),
     }
+}
+
+const DAV_NAMESPACE: &str = "DAV:";
+
+#[derive(Clone, Copy)]
+enum RootProperty {
+    DisplayName,
+    ResourceType,
+}
+
+// A virtual root and its catalog entries are collections, not mounted file
+// metadata. Do not invent timestamps, etags, lock state or dead properties.
+const ROOT_PROPERTIES: &[RootProperty] = &[RootProperty::DisplayName, RootProperty::ResourceType];
+
+impl RootProperty {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DisplayName => "displayname",
+            Self::ResourceType => "resourcetype",
+        }
+    }
+
+    fn write(self, xml: &mut String, display_name: &str, values: bool) {
+        let name = self.name();
+        if values {
+            xml.push_str(&format!("<D:{name}>"));
+            match self {
+                Self::DisplayName => xml.push_str(&model::encoding::xml_escape(display_name)),
+                Self::ResourceType => xml.push_str("<D:collection/>"),
+            }
+            xml.push_str(&format!("</D:{name}>"));
+        } else {
+            xml.push_str(&format!("<D:{name}/>"));
+        }
+    }
+}
+
+struct PropertyName {
+    local: String,
+    prefix: Option<String>,
+    namespace: Option<String>,
+}
+
+impl From<Element> for PropertyName {
+    fn from(element: Element) -> Self {
+        Self {
+            local: element.name,
+            prefix: element.prefix,
+            namespace: element.namespace,
+        }
+    }
+}
+
+impl PropertyName {
+    fn write_empty(&self, xml: &mut String) {
+        // Names and prefixes have already been validated by the XML parser.
+        // Re-declare only this property's namespace, never echo request content.
+        xml.push('<');
+        if let Some(prefix) = &self.prefix {
+            xml.push_str(prefix);
+            xml.push(':');
+        }
+        xml.push_str(&self.local);
+        if let Some(namespace) = &self.namespace
+            && self.prefix.as_deref() != Some("xml")
+        {
+            xml.push_str(" xmlns");
+            if let Some(prefix) = &self.prefix {
+                xml.push(':');
+                xml.push_str(prefix);
+            }
+            xml.push_str("=\"");
+            xml.push_str(&model::encoding::xml_escape_attr(namespace));
+            xml.push('"');
+        }
+        xml.push_str("/>");
+    }
+}
+
+struct PropertySelection {
+    values: bool,
+    found: Vec<RootProperty>,
+    missing: Vec<PropertyName>,
+}
+
+impl PropertySelection {
+    fn all(values: bool) -> Self {
+        Self {
+            values,
+            found: ROOT_PROPERTIES.to_vec(),
+            missing: Vec::new(),
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> std::result::Result<Self, StatusCode> {
+        if bytes.is_empty() {
+            return Ok(Self::all(true));
+        }
+        let config = ParserConfig::new().ignore_comments(false);
+        check_xml_depth(bytes, &config)?;
+        let root = Element::parse_all_with_config(bytes, config)
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .into_iter()
+            .find_map(element)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        if root.name != "propfind" || root.namespace.as_deref() != Some(DAV_NAMESPACE) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        // The pinned mounted dispatcher selects the first recognized child
+        // by local name after validating the root QName.
+        let selector = root
+            .children
+            .into_iter()
+            .filter_map(element)
+            .find(|child| matches!(child.name.as_str(), "allprop" | "propname" | "prop"))
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        match selector.name.as_str() {
+            "allprop" => Ok(Self::all(true)),
+            "propname" => Ok(Self::all(false)),
+            _ => {
+                let mut selection = Self {
+                    values: true,
+                    found: Vec::new(),
+                    missing: Vec::new(),
+                };
+                for prop in selector.children.into_iter().filter_map(element) {
+                    let supported = ROOT_PROPERTIES.iter().copied().find(|p| {
+                        prop.namespace.as_deref() == Some(DAV_NAMESPACE) && prop.name == p.name()
+                    });
+                    if let Some(property) = supported {
+                        selection.found.push(property);
+                    } else {
+                        selection.missing.push(prop.into());
+                    }
+                }
+                Ok(selection)
+            }
+        }
+    }
+
+    fn multistatus(
+        self,
+        collections: impl Iterator<Item = (String, String)>,
+    ) -> auth::webdav::Reply {
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
+        );
+        for (id, name) in collections {
+            xml.push_str(&format!(
+                "<D:response><D:href>/dav{}/</D:href>",
+                path::url(&id).trim_end_matches('/')
+            ));
+            if !self.found.is_empty() {
+                propstat(&mut xml, StatusCode::OK, |xml| {
+                    for p in &self.found {
+                        p.write(xml, &name, self.values);
+                    }
+                });
+            }
+            if !self.missing.is_empty() {
+                propstat(&mut xml, StatusCode::NOT_FOUND, |xml| {
+                    for p in &self.missing {
+                        p.write_empty(xml);
+                    }
+                });
+            }
+            xml.push_str("</D:response>");
+        }
+        xml.push_str("</D:multistatus>");
+        xml_response(StatusCode::MULTI_STATUS, xml)
+    }
+}
+
+fn element(node: XMLNode) -> Option<Element> {
+    match node {
+        XMLNode::Element(element) => Some(element),
+        _ => None,
+    }
+}
+
+fn propstat(xml: &mut String, status: StatusCode, write_props: impl FnOnce(&mut String)) {
+    xml.push_str("<D:propstat><D:prop>");
+    write_props(xml);
+    xml.push_str(&format!(
+        "</D:prop><D:status>HTTP/1.1 {status}</D:status></D:propstat>"
+    ));
+}
+
+fn xml_response(status: StatusCode, xml: impl Into<Bytes>) -> auth::webdav::Reply {
+    let mut r = response(status.as_u16(), xml);
+    r.headers_mut().insert(
+        "content-type",
+        http::HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    r
+}
+
+// Match the pinned mounted parser's nesting bound before xmltree recurses.
+// xmltree re-exports the streaming reader configuration, but not its event
+// enum. Obtain the two tag discriminants from a known document, avoiding a
+// separate lexical XML scanner or another dependency just to classify events.
+fn check_xml_depth(bytes: &[u8], config: &ParserConfig) -> std::result::Result<(), StatusCode> {
+    const MAX_XML_DEPTH: usize = 64;
+    let mut sample = config
+        .clone()
+        .create_reader(b"<tag/>".as_slice())
+        .into_iter();
+    let (Some(Ok(start)), Some(Ok(end))) = (sample.nth(1), sample.next()) else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let start = std::mem::discriminant(&start);
+    let end = std::mem::discriminant(&end);
+    if start == end {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let mut depth = 0usize;
+    for event in config.clone().create_reader(bytes) {
+        let tag = std::mem::discriminant(&event.map_err(|_| StatusCode::BAD_REQUEST)?);
+        if tag == start {
+            depth += 1;
+            if depth > MAX_XML_DEPTH {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        } else if tag == end {
+            depth = depth.checked_sub(1).ok_or(StatusCode::BAD_REQUEST)?;
+        }
+    }
+    if depth != 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use model::Error;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use tokio::sync::Semaphore;
 
     struct StaticPermissions {
@@ -325,11 +542,21 @@ mod tests {
         fn list(
             &self,
             _: &str,
-            _: &str,
+            path: &str,
             _: Option<&str>,
             _: usize,
         ) -> Result<auth::user::storage::Directory> {
-            Err(Error::NotFound)
+            if path != "directory" {
+                return Err(Error::NotFound);
+            }
+            Ok(auth::user::storage::Directory {
+                version: "v1".into(),
+                entries: vec![Node {
+                    name: "child".into(),
+                    ..node("directory")
+                }],
+                next_cursor: None,
+            })
         }
         fn stat(&self, _: &str, path: &str) -> Result<Node> {
             match path {
@@ -629,6 +856,305 @@ mod tests {
                 let descriptor = MethodDescriptor::lookup(&method).unwrap();
                 assert!(super::super::mounted_methods().contains(descriptor.dav));
             }
+        }
+    }
+
+    type QName = (&'static str, &'static str);
+    type PropertyGroups = BTreeMap<u16, BTreeSet<(String, String)>>;
+
+    // Pin the capability difference independently of ROOT_PROPERTIES and the
+    // dependency implementation. All mounted resources in this fixture are
+    // read-only directories without dead properties or quota information.
+    // Columns: QName, virtual root, mounted allprop, mounted propname/named.
+    const CAPABILITIES: &[(QName, bool, bool, bool)] = &[
+        (("DAV:", "displayname"), true, false, false),
+        (("DAV:", "resourcetype"), true, true, true),
+        (("DAV:", "getcontenttype"), false, true, true),
+        (("DAV:", "getetag"), false, true, true),
+        (("DAV:", "getlastmodified"), false, true, true),
+        (("DAV:", "lockdiscovery"), false, true, true),
+        (("DAV:", "supportedlock"), false, true, true),
+        (("DAV:", "supported-privilege-set"), false, false, true),
+        (
+            ("http://apache.org/dav/props/", "executable"),
+            false,
+            false,
+            true,
+        ),
+    ];
+
+    #[derive(Clone, Copy)]
+    enum ExpectedSelection<'a> {
+        All,
+        Names,
+        Named(&'a [QName]),
+        Error(u16),
+    }
+
+    fn expected_groups(expected: ExpectedSelection<'_>, virtual_root: bool) -> PropertyGroups {
+        let mut groups = PropertyGroups::new();
+        let mut add = |status, (namespace, local): QName| {
+            groups
+                .entry(status)
+                .or_default()
+                .insert((namespace.into(), local.into()));
+        };
+        match expected {
+            ExpectedSelection::All | ExpectedSelection::Names => {
+                for &(name, root, all, named) in CAPABILITIES {
+                    let supported = if virtual_root {
+                        root
+                    } else if matches!(expected, ExpectedSelection::All) {
+                        all
+                    } else {
+                        named
+                    };
+                    if supported {
+                        add(200, name);
+                    }
+                }
+            }
+            ExpectedSelection::Named(names) => {
+                for &name in names {
+                    let supported = CAPABILITIES.iter().any(|&(qname, root, _, named)| {
+                        name == qname && if virtual_root { root } else { named }
+                    });
+                    add(if supported { 200 } else { 404 }, name);
+                }
+            }
+            ExpectedSelection::Error(_) => {}
+        }
+        groups
+    }
+
+    fn named_body(names: &[QName]) -> String {
+        let mut body = String::from(r#"<D:propfind xmlns:D="DAV:"><D:prop>"#);
+        for &(namespace, local) in names {
+            if namespace.is_empty() {
+                body.push_str(&format!("<{local}/>"));
+            } else {
+                body.push_str(&format!(r#"<P:{local} xmlns:P="{namespace}"/>"#));
+            }
+        }
+        body.push_str("</D:prop></D:propfind>");
+        body
+    }
+
+    fn response_groups(resource: &Element) -> PropertyGroups {
+        let mut groups = PropertyGroups::new();
+        for stat in resource.children.iter().filter_map(XMLNode::as_element) {
+            if stat.name != "propstat" {
+                continue;
+            }
+            let status = stat.get_child("status").unwrap().get_text().unwrap();
+            let code = status.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let names = stat
+                .get_child("prop")
+                .unwrap()
+                .children
+                .iter()
+                .filter_map(XMLNode::as_element)
+                .map(|p| (p.namespace.clone().unwrap_or_default(), p.name.clone()))
+                .collect();
+            assert!(groups.insert(code, names).is_none(), "duplicate propstat");
+        }
+        groups
+    }
+
+    fn parity_storage() -> StubStorage {
+        let share = |id: &str, name: &str| auth::user::storage::Share {
+            id: id.into(),
+            name: name.into(),
+            host: "localhost".into(),
+            port: 2049,
+            read_only: true,
+            export_path: format!("/{id}"),
+        };
+        StubStorage {
+            shares: Ok(vec![
+                share("docs", "Docs & Notes"),
+                share("hidden", "Hidden"),
+            ]),
+        }
+    }
+
+    async fn parity_reply(path: &str, depth: Option<&str>, body: &str) -> (u16, Bytes) {
+        use http_body_util::BodyExt;
+        let mut request = format!(
+            "PROPFIND {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(depth) = depth {
+            request.push_str(&format!("Depth: {depth}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        let allowed = [
+            ("docs", "", "share"),
+            ("docs", "directory/", "list"),
+            ("docs", "directory", "get"),
+            ("docs", "directory/child/", "list"),
+            ("docs", "directory/child", "get"),
+        ];
+        match run_handle(parity_storage(), &request, &allowed).await {
+            Ok(reply) => (
+                reply.status().as_u16(),
+                reply.into_body().collect().await.unwrap().to_bytes(),
+            ),
+            // This is the same external status authority used by the gateway
+            // for body-boundary failures before the DAV dispatcher runs.
+            Err(error) => (error.http_status(), Bytes::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_root_propfind_selection_parity() {
+        use ExpectedSelection::*;
+        let allprop = r#"<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
+        let propname = r#"<propfind xmlns="DAV:"><propname/></propfind>"#;
+        let common = [("DAV:", "resourcetype")];
+        let unknown = [
+            ("DAV:", "unknown"),
+            ("urn:test", "displayname"),
+            ("", "unknown"),
+        ];
+        let mut mixed: Vec<QName> = CAPABILITIES.iter().map(|&(name, ..)| name).collect();
+        mixed.extend(unknown);
+        let at_limit = format!(
+            "{allprop}{}",
+            " ".repeat(body::CONTROL_BODY_LIMIT - allprop.len())
+        );
+        let oversized = format!("{at_limit} ");
+        let nested_body = |depth: usize| {
+            format!(
+                r#"<D:propfind xmlns:D="DAV:"><D:prop>{}{}</D:prop></D:propfind>"#,
+                "<D:unknown>".repeat(depth - 2),
+                "</D:unknown>".repeat(depth - 2),
+            )
+        };
+        let nested_unknown = [("DAV:", "unknown")];
+        let cases = [
+            ("empty", String::new(), All),
+            ("allprop", allprop.into(), All),
+            ("propname", propname.into(), Names),
+            ("named common", named_body(&common), Named(&common)),
+            ("named unknown", named_body(&unknown), Named(&unknown)),
+            ("named mixed", named_body(&mixed), Named(&mixed)),
+            ("named empty", named_body(&[]), Named(&[])),
+            ("at control body limit", at_limit, All),
+            ("oversized", oversized, Error(400)),
+            (
+                "at XML nesting limit",
+                nested_body(64),
+                Named(&nested_unknown),
+            ),
+            ("above XML nesting limit", nested_body(65), Error(400)),
+            (
+                "malformed",
+                r#"<D:propfind xmlns:D="DAV:"><D:prop>"#.into(),
+                Error(400),
+            ),
+            (
+                "wrong XML root",
+                r#"<propfind xmlns="urn:test"><allprop/></propfind>"#.into(),
+                Error(400),
+            ),
+            (
+                "missing selection",
+                r#"<propfind xmlns="DAV:"/>"#.into(),
+                Error(400),
+            ),
+            (
+                "doctype",
+                format!("<!DOCTYPE propfind>{allprop}"),
+                Error(400),
+            ),
+        ];
+        for depth in ["0", "1"] {
+            for (label, body, expected) in &cases {
+                let mut kind_groups = Vec::new();
+                let mut statuses = Vec::new();
+                for (path, virtual_root, hrefs) in [
+                    ("/dav", true, ["/dav/", "/dav/docs/"]),
+                    (
+                        "/dav/docs/directory/",
+                        false,
+                        ["/dav/docs/directory/", "/dav/docs/directory/child/"],
+                    ),
+                ] {
+                    let (status, bytes) = parity_reply(path, Some(depth), body).await;
+                    statuses.push(status);
+                    let context = format!("{label}, Depth {depth}, {path}");
+                    if let Error(expected_status) = expected {
+                        assert_eq!(status, *expected_status, "{context}");
+                        continue;
+                    }
+                    assert_eq!(status, 207, "{context}");
+                    let multistatus = Element::parse(bytes.as_ref()).unwrap();
+                    assert_eq!(multistatus.name, "multistatus", "{context}");
+                    assert_eq!(multistatus.namespace.as_deref(), Some("DAV:"), "{context}");
+                    let resources: Vec<_> = multistatus
+                        .children
+                        .iter()
+                        .filter_map(XMLNode::as_element)
+                        .collect();
+                    let count = if depth == "0" { 1 } else { 2 };
+                    assert_eq!(resources.len(), count, "{context}");
+                    let expected_groups = expected_groups(*expected, virtual_root);
+                    for (resource, href) in resources.into_iter().zip(hrefs) {
+                        assert_eq!(resource.name, "response", "{context}");
+                        assert_eq!(
+                            resource.get_child("href").unwrap().get_text().unwrap(),
+                            href,
+                            "{context}"
+                        );
+                        let groups = response_groups(resource);
+                        assert_eq!(groups, expected_groups, "{context}, {href}");
+                        if virtual_root {
+                            let dav_props = resource
+                                .children
+                                .iter()
+                                .filter_map(XMLNode::as_element)
+                                .filter_map(|stat| stat.get_child("prop"))
+                                .flat_map(|prop| {
+                                    prop.children.iter().filter_map(XMLNode::as_element)
+                                });
+                            for prop in dav_props {
+                                if matches!(expected, Names) {
+                                    assert!(
+                                        prop.children.is_empty(),
+                                        "{context}: propname must not return values"
+                                    );
+                                } else if prop.namespace.as_deref() == Some("DAV:")
+                                    && prop.name == "displayname"
+                                {
+                                    let displayname = if href == "/dav/" {
+                                        "Shares"
+                                    } else {
+                                        "Docs & Notes"
+                                    };
+                                    assert_eq!(prop.get_text().unwrap(), displayname, "{context}");
+                                } else if prop.namespace.as_deref() == Some("DAV:")
+                                    && prop.name == "resourcetype"
+                                {
+                                    assert!(prop.get_child("collection").is_some(), "{context}");
+                                }
+                            }
+                        }
+                    }
+                    kind_groups.push(expected_groups.keys().copied().collect::<Vec<_>>());
+                }
+                assert_eq!(statuses[0], statuses[1], "{label}, Depth {depth}");
+                if !matches!(expected, Error(_)) {
+                    assert_eq!(kind_groups[0], kind_groups[1], "{label}, Depth {depth}");
+                }
+            }
+        }
+        for depth in [None, Some("infinity"), Some("2")] {
+            let root = parity_reply("/dav", depth, allprop).await;
+            let mounted = parity_reply("/dav/docs/directory/", depth, allprop).await;
+            assert_eq!(root.0, 403);
+            assert_eq!(mounted, root);
         }
     }
 
