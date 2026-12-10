@@ -5,9 +5,12 @@ use super::{
 use crate::{
     ca::CaRootRecord,
     config::{
-        ControllerConfig, ControllerPeerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+        ControllerConfig, ControllerPeerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_STATE_CAPACITY_BYTES,
+    },
+    election_timing::{
+        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS, own_split_vote_retry,
     },
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
@@ -870,5 +873,174 @@ fn post_stage_no_quorum_encodes_as_503_outcome_unknown() {
     assert_eq!(resp.status, 503);
     let decoded = transport::http_json::decode_domain_error(resp.status, &resp.body);
     assert_eq!(decoded.kind(), model::ErrorKind::OutcomeUnknown);
+    eng.shutdown();
+}
+
+/// Vote-round transport: either every peer rejects with a higher term, or every RequestVote
+/// parks on a gate (a dead leader / unreachable peer) until the test releases it.
+struct VoteRoundTransport {
+    superseding_term: Option<u64>,
+    gate: Mutex<(usize, bool)>,
+    gate_cv: Condvar,
+}
+
+impl VoteRoundTransport {
+    fn new(superseding_term: Option<u64>) -> Self {
+        Self {
+            superseding_term,
+            gate: Mutex::new((0, false)),
+            gate_cv: Condvar::new(),
+        }
+    }
+
+    fn wait_entered(&self, peers: usize) {
+        let mut gate = self.gate.lock();
+        while gate.0 < peers {
+            assert!(
+                !self
+                    .gate_cv
+                    .wait_for(&mut gate, Duration::from_secs(5))
+                    .timed_out()
+            );
+        }
+    }
+
+    fn release(&self) {
+        self.gate.lock().1 = true;
+        self.gate_cv.notify_all();
+    }
+}
+
+impl PeerRpcTransport for VoteRoundTransport {
+    fn request_vote(
+        &self,
+        _peer: &ControllerPeerConfig,
+        _req: &VoteRequest,
+        _timeout: Duration,
+    ) -> Result<VoteReply> {
+        if let Some(term) = self.superseding_term {
+            return Ok(VoteReply {
+                term: AuthorityTerm(term),
+                granted: false,
+            });
+        }
+        let mut gate = self.gate.lock();
+        gate.0 += 1;
+        self.gate_cv.notify_all();
+        while !gate.1 {
+            if self
+                .gate_cv
+                .wait_for(&mut gate, Duration::from_secs(5))
+                .timed_out()
+            {
+                break;
+            }
+        }
+        Err(Error::ResourceExhausted("peer unreachable".into()))
+    }
+
+    fn heartbeat(
+        &self,
+        _peer: &ControllerPeerConfig,
+        hb: &ConsensusHeartbeat,
+        _timeout: Duration,
+    ) -> Result<ConsensusHeartbeatReply> {
+        Ok(ConsensusHeartbeatReply {
+            term: hb.term,
+            durable_order: hb.leader_commit,
+            durable_term: hb.leader_commit_term,
+        })
+    }
+
+    fn replicate_batch(
+        &self,
+        _peer: &ControllerPeerConfig,
+        batch: &ReplicatedBatch,
+        _timeout: Duration,
+    ) -> Result<ReplicateReply> {
+        Ok(ReplicateReply::Accepted {
+            term: batch.term,
+            durable_order: batch.last_order(),
+        })
+    }
+}
+
+fn vote_round_engine(
+    dir: &Path,
+    gid: ReplicaGroupId,
+    transport: Arc<VoteRoundTransport>,
+) -> Arc<ConsensusEngine> {
+    let rid = ReplicaId([1; 16]);
+    let store = Arc::new(ControllerStore::open(dir, gid, rid).unwrap());
+    ConsensusEngine::with_test_transport(
+        test_config(dir, gid, rid, vec![peer_cfg(2), peer_cfg(3)]),
+        store,
+        transport,
+    )
+    .unwrap()
+}
+
+/// Leaderless step-down without a granted vote: role, term, no leader, no vote, and the
+/// next round armed within the rank-ordered retry instead of a full election timeout.
+fn assert_leaderless_retry_armed(eng: &ConsensusEngine, term: u64) {
+    let retry = own_split_vote_retry(eng.config());
+    assert!(retry < Duration::from_millis(DEFAULT_ELECTION_TIMEOUT_MIN_MS));
+    let st = eng.state.lock();
+    assert_eq!(
+        (st.role, st.current_term, st.leader_id),
+        (ConsensusRole::Follower, term, None)
+    );
+    assert_eq!(eng.store().raft_meta().voted_for, None);
+    assert!(st.election_deadline <= Instant::now() + retry);
+}
+
+#[test]
+fn superseded_vote_round_arms_rank_ordered_retry() {
+    let dir = tempdir().unwrap();
+    let transport = Arc::new(VoteRoundTransport::new(Some(4)));
+    let eng = vote_round_engine(dir.path(), ReplicaGroupId([14; 16]), transport);
+    let term = eng.store().raft_meta().current_term;
+    assert!(term < 3);
+
+    eng.run_election(&eng.shutdown_signal);
+
+    assert_leaderless_retry_armed(&eng, 4);
+    eng.shutdown();
+}
+
+#[test]
+fn candidate_stepped_down_by_rejected_vote_request_arms_rank_ordered_retry() {
+    let dir = tempdir().unwrap();
+    let gid = ReplicaGroupId([15; 16]);
+    let transport = Arc::new(VoteRoundTransport::new(None));
+    let eng = vote_round_engine(dir.path(), gid, Arc::clone(&transport));
+    // Commit one entry at term 1 so a RequestVote with an empty log is rejected.
+    force_leader_for_test(&eng, 1);
+    eng.propose(ControllerCommand::Noop).unwrap();
+    {
+        let mut st = eng.state.lock();
+        st.role = ConsensusRole::Follower;
+        st.leader_id = None;
+        st.leader_addr = None;
+    }
+
+    let candidate = Arc::clone(&eng);
+    let round = std::thread::spawn(move || candidate.run_election(&candidate.shutdown_signal));
+    transport.wait_entered(2);
+    assert_eq!(eng.role(), ConsensusRole::Candidate);
+    let reply = eng
+        .handle_vote(VoteRequest {
+            group: gid,
+            term: AuthorityTerm(5),
+            candidate: ReplicaId([3; 16]),
+            last_order: 0,
+            last_term: AuthorityTerm::ZERO,
+        })
+        .unwrap();
+    assert_eq!((reply.term, reply.granted), (AuthorityTerm(5), false));
+    transport.release();
+    round.join().unwrap();
+
+    assert_leaderless_retry_armed(&eng, 5);
     eng.shutdown();
 }

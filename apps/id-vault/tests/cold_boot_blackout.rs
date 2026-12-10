@@ -10,9 +10,12 @@ use gamja_agent::AgentNode;
 use gamja_controller::{
     ControllerNode,
     config::{
-        ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-        DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
-        DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES, init_cluster,
+        ControllerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+        DEFAULT_STATE_CAPACITY_BYTES, init_cluster,
+    },
+    election_timing::{
+        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS,
     },
 };
 use gamja_id::{

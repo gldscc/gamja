@@ -20,8 +20,8 @@ ports:
 
 consensus:
   heartbeatIntervalMs: 300
-  electionTimeoutMinMs: 1200
-  electionTimeoutMaxMs: 2400
+  electionTimeoutMinMs: 900
+  electionTimeoutMaxMs: 1500
 
 storage:
   size: 1Gi
