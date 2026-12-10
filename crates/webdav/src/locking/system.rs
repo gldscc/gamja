@@ -65,29 +65,6 @@ fn new_lock_token() -> Result<(String, String)> {
     Ok((id, token))
 }
 
-fn prune_batch(
-    tables: &contracts::table::PlatformTableClient,
-    tid: contracts::table::TableId,
-    scope_key: &str,
-    expired: Vec<(String, model::ChunkId)>,
-) -> Result<()> {
-    let prune_actions: Vec<TransactWriteAction> = expired
-        .into_iter()
-        .map(|(sk, rev)| TransactWriteAction::Delete {
-            table_id: tid,
-            key: path_key(scope_key, &sk),
-            condition: Some(rev_condition(rev)),
-        })
-        .collect();
-    match tables.tables().transact_write(&TransactWriteReq {
-        client_request_token: None,
-        items: prune_actions,
-    }) {
-        Ok(_) | Err(Error::Conflict(_)) => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 fn check_lock_conflicts(
     active: &[(String, Record, model::ChunkId)],
     path: &str,
@@ -168,7 +145,7 @@ impl DavLockSystem for Locks {
                         let chain =
                             query_path_chain(&state.tables, tid, &scope_key, &ancestors, deep)?;
                         if !chain.expired.is_empty() {
-                            prune_batch(&state.tables, tid, &scope_key, chain.expired)?;
+                            prune_expired(&state.tables, tid, &scope_key, &chain.expired)?;
                             continue;
                         }
                         if let Some(conflict) =
@@ -176,11 +153,11 @@ impl DavLockSystem for Locks {
                         {
                             return Ok(Err(conflict));
                         }
-                        let scope_slice = query_scope_locks(&state.tables, &scope_key)?;
+                        let scope_slice = query_scope_locks(&state.tables, tid, &scope_key)?;
                         if !scope_slice.expired.is_empty()
                             && scope_slice.active.len() >= MAX_LOCKS as usize
                         {
-                            prune_batch(&state.tables, tid, &scope_key, scope_slice.expired)?;
+                            prune_expired(&state.tables, tid, &scope_key, &scope_slice.expired)?;
                             continue;
                         }
                         if scope_slice.active.len() >= MAX_LOCKS as usize {
@@ -400,28 +377,24 @@ impl DavLockSystem for Locks {
             let state = locks.scope.state().clone();
             let scope_key = locks.scope_key.to_string();
             let path_for_query = path.clone();
-            let (rows, expired) = locks
+            let rows = locks
                 .scope
                 .state()
                 .work(move || {
                     let tid = table_id(&state.tables)?;
                     let ancestors = ancestor_paths(&path_for_query)?;
                     let slice = query_path_chain(&state.tables, tid, &scope_key, &ancestors, deep)?;
-                    let rows: Vec<Record> = slice.active.into_iter().map(|(_, r, _)| r).collect();
-                    let expired: Vec<String> = slice.expired.into_iter().map(|(k, _)| k).collect();
-                    Ok((rows, expired))
+                    if !slice.expired.is_empty() {
+                        let _ = prune_expired(&state.tables, tid, &scope_key, &slice.expired);
+                    }
+                    Ok(slice
+                        .active
+                        .into_iter()
+                        .map(|(_, r, _)| r)
+                        .collect::<Vec<_>>())
                 })
                 .await
                 .map_err(|_| sentinel.clone())?;
-            if !expired.is_empty() {
-                let state = locks.scope.state().clone();
-                let scope_key = locks.scope_key.to_string();
-                let _ = locks
-                    .scope
-                    .state()
-                    .work(move || prune_expired(&state.tables, &scope_key, &expired))
-                    .await;
-            }
             let applicable = rows
                 .into_iter()
                 .filter(|r| covers(&r.path, &path, r.deep) || covers(&path, &r.path, deep))
@@ -452,7 +425,7 @@ impl DavLockSystem for Locks {
             let state = locks.scope.state().clone();
             let scope_key = locks.scope_key.to_string();
             let path_for_query = path.clone();
-            let Ok((rows, expired)) = locks
+            let Ok(rows) = locks
                 .scope
                 .state()
                 .work(move || {
@@ -460,23 +433,19 @@ impl DavLockSystem for Locks {
                     let ancestors = ancestor_paths(&path_for_query)?;
                     let slice =
                         query_path_chain(&state.tables, tid, &scope_key, &ancestors, false)?;
-                    let rows: Vec<Record> = slice.active.into_iter().map(|(_, r, _)| r).collect();
-                    let expired: Vec<String> = slice.expired.into_iter().map(|(k, _)| k).collect();
-                    Ok((rows, expired))
+                    if !slice.expired.is_empty() {
+                        let _ = prune_expired(&state.tables, tid, &scope_key, &slice.expired);
+                    }
+                    Ok(slice
+                        .active
+                        .into_iter()
+                        .map(|(_, r, _)| r)
+                        .collect::<Vec<_>>())
                 })
                 .await
             else {
                 return Vec::new();
             };
-            if !expired.is_empty() {
-                let state = locks.scope.state().clone();
-                let scope_key = locks.scope_key.to_string();
-                let _ = locks
-                    .scope
-                    .state()
-                    .work(move || prune_expired(&state.tables, &scope_key, &expired))
-                    .await;
-            }
             rows.into_iter()
                 .filter(|r| covers(&r.path, &path, r.deep))
                 .take(32)
