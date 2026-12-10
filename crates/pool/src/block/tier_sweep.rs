@@ -9,6 +9,8 @@ use std::{
 use volume::{Snapshot, Transaction, budget::MemoryLease};
 
 const PENDING: usize = 64;
+/// Release-intent domain for cold frames whose descriptor the sweep deleted.
+const COLD_RECLAIM_DOMAIN: &[u8] = b"pool-block-cold-reclaim";
 
 #[derive(Clone, Copy)]
 pub struct ColdConfig {
@@ -65,6 +67,9 @@ pub(in crate::block) struct Sweep {
     pub(in crate::block) stats: ColdStats,
     after: Vec<u8>,
     pending: VecDeque<Candidate>,
+    /// Durable release intents may be pending: set on open (crash replay) and after every
+    /// reclamation commit, cleared only once the idempotent drain succeeds.
+    replay: bool,
     _memory: MemoryLease,
 }
 
@@ -78,12 +83,16 @@ impl Sweep {
             stats: ColdStats::default(),
             after: Scope::shard_prefix(owner.shard).to_vec(),
             pending: VecDeque::with_capacity(PENDING),
+            replay: true,
             _memory: memory,
         })
     }
 
     /// One bounded frame or cursor step. Busy foreground writers keep priority.
     pub(super) fn step(&mut self, owner: &NativeBlockShard, heat: &Heat) -> Result<()> {
+        if self.replay {
+            self.replay_release_intents(owner)?;
+        }
         if let Some(candidate) = self
             .pending
             .pop_front_if(|candidate| candidate.observed.elapsed() >= self.config.min_age)
@@ -140,20 +149,36 @@ impl Sweep {
             drop(view);
             if unreferenced {
                 let key = scope.sector(FRAME_FLAG | start);
+                // The descriptor is the only durable record of this extent reference, so its
+                // deletion and the release intent commit atomically; the extent is released
+                // only by the idempotent intent drain, never directly.
+                let intent = if pinned {
+                    None
+                } else {
+                    contracts::slab::release_intent::build_release_intent_entry(
+                        COLD_RECLAIM_DOMAIN,
+                        &key,
+                        std::slice::from_ref(&ptr),
+                    )?
+                };
                 let reclaimed = owner.store.transaction(|tx| {
                     if tx.get(&key)?.as_deref() == Some(row.value())
                         && !references(&mut *tx, &scope, start, count)?
                     {
                         tx.delete(&key)?;
+                        if let Some((intent_key, intent_value)) = &intent {
+                            tx.put(intent_key, intent_value)?;
+                        }
                         return Ok(true);
                     }
                     Ok(false)
                 })?;
                 if reclaimed {
-                    if !pinned {
-                        let _ = owner.slab.release(&ptr);
-                    }
                     self.stats.frames_reclaimed += 1;
+                    if intent.is_some() {
+                        self.replay = true;
+                        return self.replay_release_intents(owner);
+                    }
                 }
             }
             return Ok(());
@@ -197,6 +222,13 @@ impl Sweep {
                 observed: Instant::now(),
             });
         }
+        Ok(())
+    }
+
+    /// Drain durable release intents; `replay` stays set on failure so the next step retries.
+    fn replay_release_intents(&mut self, owner: &NativeBlockShard) -> Result<()> {
+        let _ = owner.drain_pending_release_intents()?;
+        self.replay = false;
         Ok(())
     }
 
