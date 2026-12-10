@@ -76,13 +76,14 @@ impl SlabFabric {
     }
 
     /// Retire an empty or superseded slab in `StripeDir`, `CasIndex`, and `MetaWal`.
-    /// Returns `Ok(None)` if `slab_id` is currently active or already removed.
+    /// Returns `Ok(None)` (retry on a later pass) if `slab_id` is currently active, is the target
+    /// of an in-flight stripe or delta publication (slab write pin), or is already removed.
     pub fn retire_slab_for_gc(&self, slab_id: SlabId) -> Result<Option<Arc<SlabLoc>>> {
-        if slab_id == self.active_slab_id() {
+        self.checkpoint_wal_if_needed()?;
+        if !self.close_slab_for_retire(slab_id) {
             return Ok(None);
         }
         let loc = if let Some(wal) = &self.wal {
-            self.checkpoint_wal_if_needed()?;
             let Some(loc) = wal.apply_retire_slab(&self.directory, &self.cas, slab_id)? else {
                 return Ok(None);
             };
@@ -99,6 +100,15 @@ impl SlabFabric {
         self.slab_plans.lock().remove(&slab_id);
         self.retired_slabs.write().insert(slab_id);
         Ok(Some(loc))
+    }
+
+    /// Shared slab write-pin gate for retirement: under `packer` (so the active slab cannot
+    /// rotate and a packed stripe cannot pin concurrently) refuse the active slab, then close
+    /// `slab_id` through [`super::cas::CasIndex::try_close_unpinned_slab`] unless an in-flight
+    /// stripe pins it. Never waits while holding `packer`.
+    fn close_slab_for_retire(&self, slab_id: SlabId) -> bool {
+        let packer = self.packer.lock();
+        slab_id != packer.active_slab_id() && self.cas.try_close_unpinned_slab(slab_id)
     }
 
     /// Atomically persist repaired shard locations, offsets, and digests into `StripeDir` and `MetaWal`.

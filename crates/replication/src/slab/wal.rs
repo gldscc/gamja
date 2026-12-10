@@ -421,6 +421,8 @@ impl MetaWal {
     }
 
     /// Atomically persist explicit slab retirement triggered by GC or self-healing under `wal.state`.
+    /// The caller (`SlabFabric::retire_slab_for_gc`) has already closed `retired_slab` through the
+    /// shared slab write-pin gate, so no in-flight stripe can still publish into it.
     pub(super) fn apply_retire_slab(
         &self,
         directory: &StripeDir,
