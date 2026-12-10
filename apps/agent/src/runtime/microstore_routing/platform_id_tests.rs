@@ -23,14 +23,14 @@ use tempfile::TempDir;
 const SHARDS: usize = 4;
 
 /// One agent "process": a 4-shard microstore over `dir`, reopened from disk on every `open`.
-struct Node {
+pub(super) struct Node {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
     slab: Arc<dyn SlabPort>,
 }
 
 impl Node {
-    fn open(dir: &Path) -> Result<Self> {
+    pub(super) fn open(dir: &Path) -> Result<Self> {
         let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
             dir.join("slabs.img"),
             volume::block_container::MIN_CONTAINER_CAPACITY,
@@ -63,7 +63,7 @@ impl Node {
         })
     }
 
-    fn tables(&self, ids: Arc<dyn TableIdAuthorityPort>) -> MicroStoreTableRouter {
+    pub(super) fn tables(&self, ids: Arc<dyn TableIdAuthorityPort>) -> MicroStoreTableRouter {
         MicroStoreTableRouter::new(
             Arc::clone(&self.router),
             TableRuntimeConfig::default(),
@@ -84,14 +84,14 @@ impl Drop for Node {
 /// `TableIdCatalog::reserve` rules. `fail_after_bind` simulates a crash after the reservation
 /// committed but before the agent installed the table.
 #[derive(Default)]
-struct StubController {
-    bindings: Mutex<BTreeMap<String, PlatformTableIdRecord>>,
+pub(super) struct StubController {
+    pub(super) bindings: Mutex<BTreeMap<String, PlatformTableIdRecord>>,
     watermark: Mutex<u64>,
     fail_after_bind: Mutex<bool>,
 }
 
 impl StubController {
-    fn holder(&self, id: TableId) -> Option<String> {
+    pub(super) fn holder(&self, id: TableId) -> Option<String> {
         let bindings = self.bindings.lock();
         bindings
             .values()
@@ -156,7 +156,7 @@ impl TableIdAuthorityPort for StubController {
     }
 }
 
-fn spec(name: &str, service: PlatformService) -> EnsurePlatformTableSpec {
+pub(super) fn spec(name: &str, service: PlatformService) -> EnsurePlatformTableSpec {
     EnsurePlatformTableSpec {
         name: name.into(),
         service,
@@ -173,7 +173,10 @@ fn spec(name: &str, service: PlatformService) -> EnsurePlatformTableSpec {
     }
 }
 
-fn ensure(tables: &MicroStoreTableRouter, names: &[&str]) -> Result<Vec<(TableId, bool)>> {
+pub(super) fn ensure(
+    tables: &MicroStoreTableRouter,
+    names: &[&str],
+) -> Result<Vec<(TableId, bool)>> {
     let req = EnsurePlatformTablesRequest {
         tables: names
             .iter()
@@ -207,7 +210,7 @@ fn direct_mode_ids_are_stable_disjoint_and_never_reused_across_restart() -> Resu
     let (platform, user_ids) = {
         let node = Node::open(dir.path())?;
         let tables = node.tables(Arc::new(contracts::table::EmbeddedTableIdCatalog));
-        let platform = ensure(&tables, &["_gamja.sqs.queues", "_gamja.sqs.messages"])?;
+        let platform = ensure(&tables, &["_gamja.sqs.attrs", "_gamja.sqs.messages"])?;
         assert!(platform.iter().all(|(_, created)| *created));
         let a = TableDdlPort::create_table(&tables, &user_spec("orders"))?.id;
         let b = TableDdlPort::create_table(&tables, &user_spec("carts"))?.id;
@@ -218,7 +221,7 @@ fn direct_mode_ids_are_stable_disjoint_and_never_reused_across_restart() -> Resu
 
     let node = Node::open(dir.path())?;
     let tables = node.tables(Arc::new(contracts::table::EmbeddedTableIdCatalog));
-    let again = ensure(&tables, &["_gamja.sqs.queues", "_gamja.sqs.messages"])?;
+    let again = ensure(&tables, &["_gamja.sqs.attrs", "_gamja.sqs.messages"])?;
     let ids = |v: &[(TableId, bool)]| v.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     assert_eq!(ids(&again), ids(&platform));
     assert!(again.iter().all(|(_, created)| !*created));
@@ -250,7 +253,7 @@ fn cluster_mode_adopts_existing_ids_survives_restart_and_fails_closed_on_conflic
     let legacy = {
         let node = Node::open(dir.path())?;
         let tables = node.tables(Arc::new(contracts::table::EmbeddedTableIdCatalog));
-        ensure(&tables, &["_gamja.sqs.queues"])?[0].0
+        ensure(&tables, &["_gamja.sqs.attrs"])?[0].0
     };
 
     let ctrl = Arc::new(StubController::default());
@@ -258,10 +261,10 @@ fn cluster_mode_adopts_existing_ids_survives_restart_and_fails_closed_on_conflic
         let node = Node::open(dir.path())?;
         let tables = node.tables(Arc::clone(&ctrl) as Arc<dyn TableIdAuthorityPort>);
         assert_eq!(
-            ensure(&tables, &["_gamja.sqs.queues"])?,
+            ensure(&tables, &["_gamja.sqs.attrs"])?,
             vec![(legacy, false)]
         );
-        assert_eq!(ctrl.holder(legacy).as_deref(), Some("_gamja.sqs.queues"));
+        assert_eq!(ctrl.holder(legacy).as_deref(), Some("_gamja.sqs.attrs"));
         assert!(TableDdlPort::create_table(&tables, &user_spec("orders")).is_err());
 
         *ctrl.fail_after_bind.lock() = true;
@@ -280,16 +283,16 @@ fn cluster_mode_adopts_existing_ids_survives_restart_and_fails_closed_on_conflic
 
     // Another agent bound `_gamja.sqs.queues` to a different id: adoption must fail closed.
     let rebound = PlatformTableIdRecord::from_spec(
-        &spec("_gamja.sqs.queues", PlatformService::Sqs),
+        &spec("_gamja.sqs.attrs", PlatformService::Sqs),
         TableId(reserved.get() + 100),
     )?;
     ctrl.bindings
         .lock()
         .insert(rebound.name().to_owned(), rebound);
     let before = super::table_id_conflicts_total();
-    let err = ensure(&tables, &["_gamja.sqs.queues"]).unwrap_err();
+    let err = ensure(&tables, &["_gamja.sqs.attrs"]).unwrap_err();
     assert!(is_table_id_conflict(&err), "{err:?}");
     assert!(super::table_id_conflicts_total() > before);
-    assert_eq!(tables.get_table_schema(legacy)?.name, "_gamja.sqs.queues");
+    assert_eq!(tables.get_table_schema(legacy)?.name, "_gamja.sqs.attrs");
     Ok(())
 }

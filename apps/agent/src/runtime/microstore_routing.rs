@@ -11,6 +11,8 @@ mod table_ops;
 #[cfg(test)]
 mod pinning_tests;
 #[cfg(test)]
+mod platform_adoption_tests;
+#[cfg(test)]
 mod platform_id_tests;
 #[cfg(test)]
 mod tests;

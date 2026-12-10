@@ -24,7 +24,7 @@ use transport::{
 };
 
 #[derive(Default)]
-struct SyncTracker(Mutex<Vec<TableId>>);
+pub(super) struct SyncTracker(Mutex<Vec<TableId>>);
 
 impl TablePort for SyncTracker {
     fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
@@ -133,7 +133,7 @@ impl TableSplitPort for SyncTracker {
     }
 }
 
-fn spawn_agent(
+pub(super) fn spawn_agent(
     admin: &ControllerClient,
     seeds: &[String],
     name: &str,
@@ -267,7 +267,7 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
     node.shutdown()
 }
 
-fn user_spec(name: &str) -> TableSpec {
+pub(super) fn user_spec(name: &str) -> TableSpec {
     TableSpec {
         name: name.into(),
         ownership: TableOwnership::User,
@@ -278,7 +278,7 @@ fn user_spec(name: &str) -> TableSpec {
     }
 }
 
-fn sqs_spec(name: &str, pk: &str) -> EnsurePlatformTableSpec {
+pub(super) fn sqs_spec(name: &str, pk: &str) -> EnsurePlatformTableSpec {
     let mut spec = idp_spec(name, None);
     spec.service = PlatformService::Sqs;
     spec.key_schema.partition_key.name = pk.into();
