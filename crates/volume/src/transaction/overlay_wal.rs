@@ -213,9 +213,12 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Limits, Store,
+        Limits, Store, StoreRuntimeProfile,
+        device::{DeviceQueueRegistry, FaultAction, FaultInjection, Group},
         test_support::{create_store, open_store},
-        transaction::delta_overlay::DEFAULT_KV_COMMIT_TIMEOUT,
+        transaction::delta_overlay::{
+            DEFAULT_KV_COMMIT_TIMEOUT, default_flush_threshold_bytes, entry_charge,
+        },
     };
     use std::fs;
 
@@ -472,12 +475,118 @@ mod tests {
     }
 
     #[test]
+    fn store_open_with_profile_retains_below_budget_and_spills_at_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name = "wal-profile-budget.img";
+        let path = dir.path().join(name);
+        let wide_limits = Limits::default();
+        let low_limits = Limits::for_memory_budget(3 << 20)?;
+        let store = create_store(dir.path(), name, 32 << 20, wide_limits.clone());
+        let keys = [b"row0", b"row1", b"row2", b"row3"];
+        let mut value = vec![0; 48 * 1024];
+        let charge = keys.len() * entry_charge(keys[0].len(), Some(&value));
+        assert!(default_flush_threshold_bytes(&low_limits) < charge);
+        assert!(charge < store.overlay_flush_threshold_bytes());
+        assert!(charge < store.overlay_soft_watermark_bytes());
+
+        for (i, key) in keys.iter().enumerate() {
+            value.fill(i as u8);
+            store.put_kv(*key, &value)?;
+        }
+        let wal_bytes = store
+            .block_container()
+            .ring_wal(RingLane::OverlayWal)
+            .used_bytes();
+        assert!(wal_bytes > 0);
+        assert_eq!(store.overlay_pending_bytes(), charge);
+        let original_generation = store.generation()?;
+        drop(store);
+
+        // Retain the WAL at one byte below budget, spill at the exact budget,
+        // then reopen again after the checkpoint.
+        for (limits, threshold, retain) in [
+            (low_limits, charge + 1, true),
+            (wide_limits.clone(), charge, false),
+            (wide_limits, charge, false),
+        ] {
+            let mut profile = StoreRuntimeProfile::from_limits(&limits);
+            profile.per_shard_memtable_budget = threshold;
+            let reopened = DeviceQueueRegistry::new().scope(|| {
+                Store::open_with_profile(std::slice::from_ref(&path), limits, &profile)
+            })?;
+            let ring = reopened.block_container().ring_wal(RingLane::OverlayWal);
+            assert_eq!(reopened.overlay_flush_threshold_bytes(), threshold);
+            assert_eq!(
+                reopened.overlay_pending_bytes(),
+                if retain { charge } else { 0 }
+            );
+            assert_eq!(ring.used_bytes(), if retain { wal_bytes } else { 0 });
+            assert_eq!(reopened.generation()? == original_generation, retain);
+            for (i, key) in keys.iter().enumerate() {
+                value.fill(i as u8);
+                assert_eq!(reopened.get(*key)?.as_deref(), Some(value.as_slice()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn store_open_with_profile_failed_spill_leaves_wal_for_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name = "wal-profile-retry.img";
+        let path = [dir.path().join(name)];
+        let limits = Limits::default();
+        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+        let (key, value) = (b"row", b"value");
+        store.put_kv(key, value)?;
+        let wal_bytes = store
+            .block_container()
+            .ring_wal(RingLane::OverlayWal)
+            .used_bytes();
+        assert!(wal_bytes > 0);
+        drop(store);
+
+        let mut profile = StoreRuntimeProfile::from_limits(&limits);
+        profile.per_shard_memtable_budget = entry_charge(key.len(), Some(value));
+        let queues = DeviceQueueRegistry::new();
+        let mut group = queues.scope(|| Group::open(&path))?;
+        group.inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        }))?;
+        let result = Store::new_with_profile(group, limits.clone(), &profile);
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.to_string() == "injected device I/O failure")
+        );
+
+        let group = queues.scope(|| Group::open(&path))?;
+        assert_eq!(
+            group
+                .block_container()
+                .ring_wal(RingLane::OverlayWal)
+                .used_bytes(),
+            wal_bytes
+        );
+        assert!(group.root().is_none());
+        let reopened = Store::new_with_profile(group, limits, &profile)?;
+        assert_eq!(reopened.get(key)?.as_deref(), Some(value.as_slice()));
+        assert_eq!(reopened.overlay_pending_ops(), 0);
+        assert_eq!(
+            reopened
+                .block_container()
+                .ring_wal(RingLane::OverlayWal)
+                .used_bytes(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn store_open_bounds_recovery_memory_and_spills_to_group_under_tight_limits() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let wide_limits = Limits::default();
         let tight_limits = Limits::for_memory_budget(Limits::min_memory_bytes() + 512 * 1024)?;
-        let tight_threshold =
-            crate::transaction::delta_overlay::default_flush_threshold_bytes(&tight_limits);
+        let tight_threshold = default_flush_threshold_bytes(&tight_limits);
         let initial_keys = (tight_threshold / (16 * 1024)) + 4;
         let expected_frames = initial_keys + 2;
         let store = create_store(

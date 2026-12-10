@@ -10,6 +10,7 @@ use model::{LockDomain, OrderedMutex};
 
 use crate::{
     Address, Error, Result,
+    block_container::RingLane,
     budget::{Budget, BudgetTelemetry, Class, Limits, Stats},
     device::{AlignedPair, Group},
 };
@@ -133,7 +134,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn new(mut group: Group, limits: Limits) -> Result<Self> {
+    pub fn new(group: Group, limits: Limits) -> Result<Self> {
+        let ring_capacity = group
+            .block_container()
+            .ring_wal(RingLane::OverlayWal)
+            .data_capacity();
+        let threshold = delta_overlay::default_flush_threshold_bytes(&limits)
+            .min((ring_capacity as usize / 2).max(64 * 1024));
+        Self::new_with_overlay_threshold(group, limits, threshold)
+    }
+
+    pub(super) fn new_with_overlay_threshold(
+        mut group: Group,
+        limits: Limits,
+        overlay_threshold_bytes: usize,
+    ) -> Result<Self> {
         if group.is_fenced() {
             return Err(fenced());
         }
@@ -150,6 +165,7 @@ impl Store {
             budget.limits(),
             &budget,
             lock_domain,
+            overlay_threshold_bytes,
         )?;
         let published = group.snapshot_reader()?;
         let reserve_exhausted = group.is_kv_reserve_exhausted()?;

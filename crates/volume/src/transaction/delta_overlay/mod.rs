@@ -28,7 +28,6 @@ use model::{LockDomain, OrderedMutex};
 use super::{Inner, LOCK_LEVEL_DELTA_OVERLAY, lock_error, overlay_wal::OverlayWal};
 use crate::{
     Error, Limits, Result,
-    block_container::RingLane,
     budget::{Budget, Class},
     device::Group,
     tree,
@@ -196,11 +195,9 @@ impl DeltaOverlayManager {
         limits: &Limits,
         budget: &Budget,
         lock_domain: LockDomain,
+        threshold: usize,
     ) -> Result<Self> {
         let container = Arc::clone(group.block_container());
-        let ring_cap = container.ring_wal(RingLane::OverlayWal).data_capacity();
-        let threshold =
-            default_flush_threshold_bytes(limits).min((ring_cap as usize / 2).max(64 * 1024));
         let bg_flush = Arc::new(bg_flush::BgFlusher::new());
 
         let mut recovered = OverlayMap::new();
