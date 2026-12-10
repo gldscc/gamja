@@ -5,12 +5,13 @@
 //! rewrites (`crates/pool/src/gc/rewrite.rs`).
 
 mod codec;
+mod pending_delete;
 mod store;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use store::PendingShardDeleteKey;
+pub(crate) use pending_delete::PendingShardDeleteKey;
 pub use store::ReplState;
 
 use contracts::{
@@ -22,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 pub const META_KEY: &[u8] = b"\x80repl/meta/v1";
 pub const PENDING_SHARD_DELETE_PREFIX: &[u8] = contracts::storage::PENDING_SHARD_DELETE_KEY_PREFIX;
+pub const PENDING_SHARD_DELETE_COUNT_KEY: &[u8] =
+    contracts::storage::PENDING_SHARD_DELETE_COUNT_KEY;
 /// Exclusive upper bound for [`PENDING_SHARD_DELETE_PREFIX`] (`b'/' + 1 == b'0'`).
 pub(super) const PENDING_SHARD_DELETE_PREFIX_END: &[u8] = b"\x80repl/pending-shard-delete/v10";
 

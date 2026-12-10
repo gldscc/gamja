@@ -126,6 +126,11 @@ pub struct OrphanShardGc {
 impl OrphanShardGc {
     pub fn new(state: Arc<ReplState>, config: OrphanShardGcConfig) -> Result<Self> {
         config.validate()?;
+        match state.reconcile_pending_shard_delete_count() {
+            Ok(_) => {}
+            Err(Error::Conflict(_) | Error::OutcomeUnknown(_) | Error::Unauthorized) => {}
+            Err(err) => return Err(err),
+        }
         Ok(Self {
             state,
             config,

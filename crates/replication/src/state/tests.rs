@@ -377,3 +377,214 @@ fn dropped_weak_durability_port_fails_closed_without_noop_fallback() -> Result<(
     assert_eq!(state.count_pending_shard_deletes()?, 0);
     Ok(())
 }
+
+fn full_scan_pending_delete_count(store: &volume::Store) -> Result<u64> {
+    let snap = store.snapshot()?;
+    let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
+    let mut count = 0u64;
+    while let Some(row) = export.next_row()? {
+        if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
+            break;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn make_pending_entry(slab_id: u64, shard_index: u8, replica: u8) -> PendingShardDelete {
+    PendingShardDelete {
+        slab_id: SlabId(slab_id),
+        shard_index,
+        target_replica: rep_id(replica),
+        enqueued_at_ms: 1_000,
+        grace_until_ms: 61_000,
+        reason: OrphanReason::StripeRetired,
+    }
+}
+
+#[test]
+fn pending_delete_count_matches_full_scan_across_enqueue_duplicate_remove_and_reopen() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let image_path = dir.path().join("pending-delete-count.img");
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "pending-delete-count.img",
+        32 << 20,
+        volume::Limits::default(),
+    )?;
+    let state = ReplState::new(Arc::clone(&store));
+    assert_eq!(state.count_pending_shard_deletes()?, 0);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 0);
+
+    let e1 = make_pending_entry(10, 0, 1);
+    let e2 = make_pending_entry(10, 1, 2);
+    let e3 = make_pending_entry(11, 0, 3);
+    // Batch contains 3 distinct keys plus 1 in-batch duplicate of e1.
+    state.enqueue_shard_deletes(&[(e1, 1_024), (e2, 2_048), (e1, 4_096), (e3, 8_192)])?;
+    assert_eq!(state.count_pending_shard_deletes()?, 3);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 3);
+
+    // Repeated enqueue of an already-persisted key must merge without incrementing the counter.
+    let e1_extended = PendingShardDelete {
+        grace_until_ms: 120_000,
+        ..e1
+    };
+    state.enqueue_shard_deletes(&[(e1_extended, 16_384)])?;
+    assert_eq!(state.count_pending_shard_deletes()?, 3);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 3);
+
+    // Removing a missing key must return false and leave the counter unchanged.
+    assert!(!state.remove_pending_shard_delete(SlabId(99), 0, rep_id(9))?);
+    assert_eq!(state.count_pending_shard_deletes()?, 3);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 3);
+
+    // Removing an existing key decrements once; removing it again is a no-op.
+    assert!(state.remove_pending_shard_delete(e2.slab_id, e2.shard_index, e2.target_replica)?);
+    assert_eq!(state.count_pending_shard_deletes()?, 2);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 2);
+    assert!(!state.remove_pending_shard_delete(e2.slab_id, e2.shard_index, e2.target_replica)?);
+    assert_eq!(state.count_pending_shard_deletes()?, 2);
+
+    // Crash/restart reopen: durable counter must match full scan immediately with zero scans.
+    drop(state);
+    drop(store);
+    let reopened = Arc::new(volume::Store::open(
+        &[image_path],
+        volume::Limits::default(),
+    )?);
+    let reopened_state = ReplState::new(Arc::clone(&reopened));
+    reopened_state.reset_queue_scan_count();
+    assert_eq!(reopened_state.count_pending_shard_deletes()?, 2);
+    assert_eq!(reopened_state.queue_scan_count(), 0);
+    assert_eq!(full_scan_pending_delete_count(&reopened)?, 2);
+
+    // Further mutations after reopen keep counter exact down to zero residual entries.
+    let e4 = make_pending_entry(12, 2, 4);
+    reopened_state.enqueue_shard_deletes(&[(e4, 512), (e3, 16_384)])?;
+    assert_eq!(reopened_state.count_pending_shard_deletes()?, 3);
+    assert_eq!(full_scan_pending_delete_count(&reopened)?, 3);
+    for entry in [e1, e3, e4] {
+        assert!(reopened_state.remove_pending_shard_delete(
+            entry.slab_id,
+            entry.shard_index,
+            entry.target_replica
+        )?);
+    }
+    assert_eq!(reopened_state.count_pending_shard_deletes()?, 0);
+    assert_eq!(full_scan_pending_delete_count(&reopened)?, 0);
+    Ok(())
+}
+
+#[test]
+fn pending_delete_status_reads_counter_in_o1_without_scanning_queue() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "status-no-scan.img",
+        32 << 20,
+        volume::Limits::default(),
+    )?;
+    let state = Arc::new(ReplState::new(Arc::clone(&store)));
+    let entries: Vec<_> = (1..=128u64)
+        .map(|i| (make_pending_entry(i, (i % 4) as u8, 1), 4_096))
+        .collect();
+    state.enqueue_shard_deletes(&entries)?;
+
+    let gc = crate::OrphanShardGc::new(Arc::clone(&state), crate::OrphanShardGcConfig::default())?;
+    state.reset_queue_scan_count();
+    for _ in 0..8 {
+        assert_eq!(state.count_pending_shard_deletes()?, 128);
+        assert_eq!(gc.stats()?.pending_deletes, 128);
+        assert_eq!(gc.stats_snapshot().pending_deletes, 128);
+    }
+    assert_eq!(
+        state.queue_scan_count(),
+        0,
+        "status reads must not iterate the pending shard delete queue"
+    );
+
+    // Corrupting the counter key must fail closed rather than falling back to a prefix scan.
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(PENDING_SHARD_DELETE_COUNT_KEY, b"bad")],
+        crate::WRITE_WAIT,
+    )?;
+    assert!(matches!(
+        state.count_pending_shard_deletes(),
+        Err(Error::Corruption(_))
+    ));
+    assert_eq!(state.queue_scan_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn pending_delete_count_reconciles_legacy_rows_without_counter_key_on_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "legacy-reconcile.img",
+        32 << 20,
+        volume::Limits::default(),
+    )?;
+    let state = Arc::new(ReplState::new(Arc::clone(&store)));
+    let entries: Vec<_> = (1..=5u64)
+        .map(|i| (make_pending_entry(i, 0, 1), 2_048))
+        .collect();
+    state.enqueue_shard_deletes(&entries)?;
+    // Simulate a pre-upgrade store where queue rows exist but the counter key is absent.
+    store.commit_kv_ops(
+        &[volume::KvOp::Delete(PENDING_SHARD_DELETE_COUNT_KEY)],
+        crate::WRITE_WAIT,
+    )?;
+
+    let gc = crate::OrphanShardGc::new(Arc::clone(&state), crate::OrphanShardGcConfig::default())?;
+    state.reset_queue_scan_count();
+    assert_eq!(gc.stats()?.pending_deletes, 5);
+    assert_eq!(gc.stats_snapshot().pending_deletes, 5);
+    assert_eq!(state.queue_scan_count(), 0);
+
+    assert!(state.remove_pending_shard_delete(SlabId(1), 0, rep_id(1))?);
+    assert_eq!(state.count_pending_shard_deletes()?, 4);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 4);
+    Ok(())
+}
+
+#[test]
+fn concurrent_remove_of_same_pending_delete_decrements_counter_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "concurrent-remove.img",
+        32 << 20,
+        volume::Limits::default(),
+    )?;
+    let state_a = ReplState::new(Arc::clone(&store));
+    let state_b = ReplState::new(Arc::clone(&store));
+    let e1 = make_pending_entry(50, 0, 1);
+    let e2 = make_pending_entry(51, 0, 1);
+    state_a.enqueue_shard_deletes(&[(e1, 1_024), (e2, 1_024)])?;
+
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let state_a_ref = &state_a;
+    let state_b_ref = &state_b;
+    let (r1, r2) = std::thread::scope(|scope| {
+        let b1 = Arc::clone(&start);
+        let h1 = scope.spawn(move || {
+            b1.wait();
+            state_a_ref.remove_pending_shard_delete(e1.slab_id, e1.shard_index, e1.target_replica)
+        });
+        let b2 = Arc::clone(&start);
+        let h2 = scope.spawn(move || {
+            b2.wait();
+            state_b_ref.remove_pending_shard_delete(e1.slab_id, e1.shard_index, e1.target_replica)
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    assert_ne!(
+        r1?, r2?,
+        "exactly one concurrent remover must observe true and decrement the counter"
+    );
+    assert_eq!(state_a.count_pending_shard_deletes()?, 1);
+    assert_eq!(full_scan_pending_delete_count(&store)?, 1);
+    Ok(())
+}

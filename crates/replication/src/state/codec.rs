@@ -170,3 +170,16 @@ pub(super) fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDe
     record.entry.validate()?;
     Ok(record)
 }
+
+pub(super) fn encode_pending_delete_count(count: u64) -> [u8; 8] {
+    count.to_le_bytes()
+}
+
+pub(super) fn decode_pending_delete_count(raw: &[u8]) -> Result<u64> {
+    if raw.len() != 8 {
+        return Err(Error::Corruption(
+            "corrupt pending shard delete count: invalid binary length".into(),
+        ));
+    }
+    Ok(u64::from_le_bytes(read_bytes::<8>(raw)?))
+}
