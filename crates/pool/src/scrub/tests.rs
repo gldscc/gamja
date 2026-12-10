@@ -353,22 +353,58 @@ fn local_extent_cursor_restarts_at_changed_root_and_finishes_at_exact_limit() ->
     store.transaction(|tx| tx.put(b"first", &payload))?;
     let root_before = store.snapshot()?.root();
 
-    let tick = scrubber.scrub_extents()?;
-    assert_eq!(tick.extents_checked, 1);
-    assert!(tick.findings.is_empty());
+    // Hold the old-root tick in its physical read while the next root is
+    // committed and a competing tick starts. No timing assumptions or sleeps.
+    let (old_tick, new_tick, expected_pages) = std::thread::scope(|scope| -> Result<_> {
+        use tokio::sync::mpsc::channel;
 
-    store.transaction(|tx| tx.put(b"second", &payload))?;
-    let mut expected_pages = 0;
-    {
-        let snap = store.snapshot()?;
-        assert_ne!(snap.root(), root_before);
-        volume::tree::Tree::new(snap.root()).visit_pages(&snap, |_| {
-            expected_pages += 1;
-            Ok(())
-        })?;
+        let (entered_tx, mut entered_rx) = channel(1);
+        let (resume_tx, mut resume_rx) = channel(1);
+        let scrubber = &scrubber;
+        let old = scope.spawn(move || {
+            let mut first_read = true;
+            scrubber.scrub_extents_with(|snap, address, output| {
+                if std::mem::take(&mut first_read) {
+                    assert_eq!(snap.root(), root_before);
+                    assert!(scrubber.local_pages.try_lock().is_none());
+                    entered_tx.blocking_send(()).unwrap();
+                    resume_rx.blocking_recv().unwrap();
+                }
+                snap.read_bytes(address, output)
+            })
+        });
+        entered_rx.blocking_recv().unwrap();
+
+        store.transaction(|tx| tx.put(b"second", &payload))?;
+        let mut expected_pages = 0;
+        let root_after = {
+            let snap = store.snapshot()?;
+            assert_ne!(snap.root(), root_before);
+            volume::tree::Tree::new(snap.root()).visit_pages(&snap, |_| {
+                expected_pages += 1;
+                Ok(())
+            })?;
+            snap.root()
+        };
+        let (queued_tx, mut queued_rx) = channel(1);
+        let new = scope.spawn(move || {
+            assert!(scrubber.local_pages.try_lock().is_none());
+            queued_tx.blocking_send(()).unwrap();
+            scrubber.scrub_extents_with(|snap, address, output| {
+                assert_eq!(snap.root(), root_after);
+                snap.read_bytes(address, output)
+            })
+        });
+        queued_rx.blocking_recv().unwrap();
+        resume_tx.blocking_send(()).unwrap();
+        Ok((old.join().unwrap()?, new.join().unwrap()?, expected_pages))
+    })?;
+    for tick in [old_tick, new_tick] {
+        assert_eq!(tick.extents_checked, 1);
+        assert!(tick.findings.is_empty());
     }
     assert!(expected_pages >= 3);
-    for i in 1..=expected_pages {
+    for i in 2..=expected_pages {
         let tick = scrubber.scrub_extents()?;
         assert_eq!(tick.extents_checked, 1);
         if i == expected_pages {

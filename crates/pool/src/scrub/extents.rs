@@ -14,13 +14,19 @@ use volume::{
 
 impl BitRotScrubber {
     pub(super) fn scrub_extents_inner(&self) -> Result<ScrubReport> {
+        self.scrub_extents_with(|snap, address, output| snap.read_bytes(address, output))
+    }
+
+    pub(super) fn scrub_extents_with(
+        &self,
+        mut read_bytes: impl FnMut(&Snapshot, Address, &mut [u8]) -> Result<()>,
+    ) -> Result<ScrubReport> {
+        // Serialize local ticks before checking admission or opening the snapshot so
+        // a queued tick cannot use stale health or replace a newer root checkpoint.
+        let mut continuation = self.local_pages.lock();
         if self.store.is_fenced() || self.store.is_draining() {
             return Ok(ScrubReport::default());
         }
-
-        // Serialize local ticks before opening the snapshot so an older root
-        // cannot replace a continuation already advanced against a newer root.
-        let mut continuation = self.local_pages.lock();
         let snap = match self.store.snapshot() {
             Ok(snap) => snap,
             Err(error) => {
@@ -30,7 +36,7 @@ impl BitRotScrubber {
             }
         };
         self.scrub_snapshot(&snap, &mut continuation, |address, output| {
-            snap.read_bytes(address, output)
+            read_bytes(&snap, address, output)
         })
     }
 
