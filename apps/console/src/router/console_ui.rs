@@ -2,7 +2,7 @@
 //! Direct Console UI & 2-step Admin Op handlers enforcing `ConsoleAdminOp::requirement()` via `Authorizer`.
 
 use super::{
-    RouterState,
+    AdminRouterState,
     codec::{
         bytes_response, parse_as_of_header, parse_json, parse_query, read_json_body,
         reject_as_of_for_unsupported_endpoint,
@@ -34,13 +34,14 @@ pub(super) fn is_console_ui_api_route(path: &str) -> bool {
     )
 }
 
-impl RouterState {
+impl AdminRouterState {
     pub(super) async fn handle_console_ui_api(
         &self,
         req: Request<Incoming>,
     ) -> ApiResult<Response<BoxBody>> {
         let session = authorize_http_caller(
             &self.authority,
+            &self.cfg.security_sync,
             req.method(),
             req.headers(),
             &self.cfg.public_origin,
@@ -50,8 +51,14 @@ impl RouterState {
         let query = req.uri().query().unwrap_or("").to_owned();
         let as_of_hdr = parse_as_of_header(req.headers())?;
         reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)?;
-        self.enforce_route_requirement(&session, req.method(), &path, &query)
-            .await?;
+        crate::router::enforce_route_requirement(
+            &self.authority,
+            &session,
+            req.method(),
+            &path,
+            &query,
+        )
+        .await?;
 
         let json_ct = HeaderValue::from_static("application/json; charset=utf-8");
         match (req.method(), path.as_str()) {

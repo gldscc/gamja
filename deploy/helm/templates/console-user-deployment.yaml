@@ -1,0 +1,3 @@
+{{- if and .Values.daemon.enabled .Values.console.enabled }}
+{{ include "gamja.consoleDeployment" (list . "console-user" .Values.images.consoleUser false) }}
+{{- end }}

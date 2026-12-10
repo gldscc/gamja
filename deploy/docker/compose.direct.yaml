@@ -24,7 +24,16 @@ services:
     volumes:
       - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
 
-  gamja-console:
+  gamja-console-user:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+
+  gamja-console-admin:
     environment:
       GAMJA_CONTROLLER: ""
       GAMJA_JOIN_TOKEN: ""

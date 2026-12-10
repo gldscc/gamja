@@ -5,7 +5,8 @@ Pool claim: {{ include "gamja.claim" . }} ({{ .Values.storage.volumeMode }})
 Zone 2 Storage Agent:
   kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "gamja.fullname" . }}-agent-0 --timeout=120s
 Zone 1 Stateless Workloads:
-  - Console:   {{ include "gamja.fullname" . }}-console ({{ ternary "enabled" "disabled" .Values.console.enabled }})
+  - User Console:  {{ include "gamja.fullname" . }}-console-user ({{ ternary "enabled" "disabled" .Values.console.enabled }})
+  - Admin Console: {{ include "gamja.fullname" . }}-console-admin ({{ ternary "enabled" "disabled" .Values.console.enabled }})
   - Autopilot: {{ include "gamja.fullname" . }}-autopilot ({{ ternary "enabled" "disabled" .Values.autopilot.enabled }})
   - S3 GW:     {{ include "gamja.fullname" . }}-gw-s3 ({{ ternary "enabled" "disabled" .Values.s3.enabled }})
   - NFS GW:   {{ include "gamja.fullname" . }}-gw-nfs ({{ ternary "enabled" "disabled" .Values.nfs.enabled }})
@@ -16,7 +17,7 @@ Zone 1 Stateless Workloads:
   - Function GW: {{ include "gamja.fullname" . }}-gw-function ({{ ternary "enabled" "disabled" .Values.function.enabled }})
   - RDB GW:   {{ include "gamja.fullname" . }}-gw-rdb ({{ ternary "enabled" "disabled" .Values.rdb.enabled }})
 For an OnDelete agent upgrade, cordon/drain via `gamja node drain` before deleting the agent Pod.
-Stateless gateways and console support zero-downtime rolling updates without touching gamja-agent.
+Stateless gateways and consoles support zero-downtime rolling updates without touching gamja-agent.
 {{- end }}
 {{- if .Values.formatJob.enabled }}
 Check the explicit initialization Job:

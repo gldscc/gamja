@@ -548,7 +548,7 @@ const USAGE_HEADER: &str =
 
 const USAGE_FOOTER: &str = "Note: `gamja native serve` and `gamja native check-config` have been hard-cut removed;
 deploy standalone MSA binaries (`gamja-controller`, `gamja-agent`, `gamja-gw-*`,
-`gamja-console`, `gamja-autopilot`, `gamja-csi`) and validate configs with each binary's `check-config`.";
+`gamja-console-user`, `gamja-console-admin`, `gamja-autopilot`, `gamja-csi`) and validate configs with each binary's `check-config`.";
 
 static RENDERED_USAGE: LazyLock<String> = LazyLock::new(render_usage);
 

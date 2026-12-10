@@ -270,8 +270,11 @@ services:
     stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
     restart: unless-stopped
 
-  # Point all stateless gateways and console to the 3-node controller ensemble.
-  gamja-console:
+  # Point all stateless gateways and both consoles to the 3-node controller ensemble.
+  gamja-console-user:
+    environment:
+      <<: *ha-seeds
+  gamja-console-admin:
     environment:
       <<: *ha-seeds
   gamja-gw-s3:

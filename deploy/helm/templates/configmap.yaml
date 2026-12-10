@@ -101,6 +101,7 @@ data:
     {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
 
+    {{- /* Shared by console-user and console-admin; GAMJA_NODE_ID (the Pod name) sets each node id. */}}
     {{- include "gamja.bootstrapToml" (list . (printf "%s-console" $fullname)) | nindent 4 }}
   {{- end }}
 

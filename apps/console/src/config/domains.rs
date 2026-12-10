@@ -118,7 +118,7 @@ pub(super) fn validate_upload_limits(
 
 pub(super) fn validate_autopilot_settings(autopilot_url: Option<&str>) -> Result<()> {
     if let Some(url) = autopilot_url {
-        crate::autopilot_proxy::validate_autopilot_url(url)?;
+        super::autopilot_target::parse_autopilot_url(url)?;
     }
     Ok(())
 }

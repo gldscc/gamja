@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-auth = { path = "../../crates/auth" }
+auth = { path = "../../crates/auth", features = ["scim-admin"] }
 contracts = { path = "../../crates/contracts", features = ["files"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["authority"] }
 model = { path = "../../crates/model" }

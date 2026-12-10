@@ -114,7 +114,8 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
         "gamja-agent-1": "gamja-agent",
         "gamja-agent-2": "gamja-agent",
         "gamja-agent-3": "gamja-agent",
-        "gamja-console": "gamja-console",
+        "gamja-console-user": "gamja-console-user",
+        "gamja-console-admin": "gamja-console-admin",
         "gamja-autopilot": "gamja-autopilot",
         "gamja-gw-s3": "gamja-gw-s3",
         "gamja-gw-nfs": "gamja-gw-nfs",
@@ -528,8 +529,8 @@ def check_docker(bin_dir: Path):
 
     compose = compose_command()
     profiles = [
-        ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-proxy"}),
-        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console", "gamja-autopilot", "gamja-gw-s3", "gamja-proxy"}),
+        ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-proxy"}),
+        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-autopilot", "gamja-gw-s3", "gamja-proxy"}),
         ("init", ["-f", "compose.yaml", "--profile", "init"], set(), {"init-storage", "init-controller"}),
         ("nfs", ["-f", "compose.yaml", "--profile", "nfs"], {"gamja-gw-nfs"}, {"gamja-gw-nfs"}),
         ("registry", ["-f", "compose.yaml", "--profile", "registry"], set(), {"gamja-gw-registry"}),
@@ -540,7 +541,7 @@ def check_docker(bin_dir: Path):
         ("rdb", ["-f", "compose.yaml", "--profile", "rdb"], set(), {"gamja-gw-rdb"}),
         ("id-vault", ["-f", "compose.yaml", "--profile", "id-vault"], set(), {"gamja-id"}),
         ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "id-vault"],
-         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "gamja-proxy"}),
+         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "gamja-proxy"}),
         ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "id-vault"],
          {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "init-ha-controllers"}),
     ]
@@ -600,9 +601,11 @@ def check_docker(bin_dir: Path):
         check_compose_seccomp(label, services)
 
         if label == "autopilot":
-            console_env = (services["gamja-console"].get("environment") or {})
+            console_env = (services["gamja-console-admin"].get("environment") or {})
             if console_env.get("GAMJA_AUTOPILOT_URL") != "https://gamja-autopilot:8082":
-                raise SystemExit(f"Compose autopilot: gamja-console must proxy to https://gamja-autopilot:8082, got {console_env.get('GAMJA_AUTOPILOT_URL')}")
+                raise SystemExit(f"Compose autopilot: gamja-console-admin must proxy to https://gamja-autopilot:8082, got {console_env.get('GAMJA_AUTOPILOT_URL')}")
+            if "GAMJA_AUTOPILOT_URL" in (services["gamja-console-user"].get("environment") or {}):
+                raise SystemExit("Compose autopilot: gamja-console-user must have no autopilot proxy")
 
         print(f"Compose {label}: 2-Zone/4-Port topology & real MSA binary check-config verified ({len(services)} services)")
 
@@ -650,8 +653,14 @@ def check_helm_autopilot(bin_dir: Path):
         raise SystemExit("Helm autopilot Deployment must run non-root 10001 /usr/local/bin/gamja-autopilot")
     console_env = {
         e["name"]: e.get("value")
-        for e in enabled_by_id[("Deployment", "test-gamja-console")]["spec"]["template"]["spec"]["containers"][0]["env"]
+        for e in enabled_by_id[("Deployment", "test-gamja-console-admin")]["spec"]["template"]["spec"]["containers"][0]["env"]
     }
+    user_env = {
+        e["name"]
+        for e in enabled_by_id[("Deployment", "test-gamja-console-user")]["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    if "GAMJA_AUTOPILOT_URL" in user_env:
+        raise SystemExit("Helm console-user Deployment must never proxy to gamja-autopilot")
     if console_env.get("GAMJA_AUTOPILOT_URL") != "https://test-gamja-autopilot:8082":
         raise SystemExit(f"Helm console Deployment missing HTTPS GAMJA_AUTOPILOT_URL proxy target: {console_env}")
     if "GAMJA_AI_API_KEY" in console_env:
@@ -672,11 +681,12 @@ def check_helm_autopilot(bin_dir: Path):
         if no_boot.returncode == 0:
             raise SystemExit("gamja-autopilot check-config must fail closed without [bootstrap] cluster config")
 
-    # Verify NetworkPolicy: ONLY gamja-autopilot gets 443/11434 LLM egress; gamja-console has 0 external egress.
-    console_np = enabled_by_id[("NetworkPolicy", "test-gamja-console-egress")]["spec"]
-    console_egress_json = json.dumps(console_np["egress"])
-    if "443" in console_egress_json or "11434" in console_egress_json or "ipBlock" in console_egress_json:
-        raise SystemExit(f"Helm console NetworkPolicy must stay strictly internal with 0 external egress: {console_egress_json}")
+    # Verify NetworkPolicy: ONLY gamja-autopilot gets 443/11434 LLM egress; gamja-console-{user,admin} have 0 external egress.
+    for comp in ("console-user", "console-admin"):
+        console_np = enabled_by_id[("NetworkPolicy", f"test-gamja-{comp}-egress")]["spec"]
+        console_egress_json = json.dumps(console_np["egress"])
+        if "443" in console_egress_json or "11434" in console_egress_json or "ipBlock" in console_egress_json:
+            raise SystemExit(f"Helm {comp} NetworkPolicy must stay strictly internal with 0 external egress: {console_egress_json}")
     ap_np = enabled_by_id[("NetworkPolicy", "test-gamja-autopilot")]["spec"]
     egress_ports = {p["port"] for rule in ap_np["egress"] for p in rule.get("ports", [])}
     if not {443, 11434}.issubset(egress_ports):

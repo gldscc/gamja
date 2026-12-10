@@ -12,8 +12,10 @@
 //! `QueryReq`s (`gsi_kind` for users/groups and base PK `SCIM_TOKEN` for tokens).
 
 use super::types::{ScimGroupMember, ScimGroupRecord, ScimTokenRecord, ScimUserRecord};
+#[cfg(any(feature = "scim-admin", test))]
+use contracts::table::DeleteItemReq;
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
+    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar,
     MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId,
     TableKey, platform_specs::idp_directory_spec,
 };
@@ -148,6 +150,7 @@ struct IdpGroupRow {
 }
 
 impl IdpGroupRow {
+    #[cfg(any(feature = "scim-admin", test))]
     fn from_scim(group: &ScimGroupRecord, existing: Option<Self>) -> Self {
         let updated_at_ms = group.updated_at.saturating_mul(1_000);
         match existing {
@@ -249,6 +252,7 @@ impl IdpDirectoryStore {
         Ok(out)
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn create_user(&self, user: &ScimUserRecord, max_users: u64) -> Result<()> {
         let current = self.list_users(max_users.saturating_add(1) as usize)?;
         if current.len() as u64 >= max_users {
@@ -270,6 +274,7 @@ impl IdpDirectoryStore {
         self.put_user_row(&row, expected_rev.map(rev_condition))
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn delete_user(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
         let tid = self.table_id()?;
         let pk = format!("USER#{SCIM_TENANT}#{id}");
@@ -308,6 +313,7 @@ impl IdpDirectoryStore {
         self.put_item(tid, item, condition)
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn get_group(&self, id: &str) -> Result<Option<(ScimGroupRecord, Option<Vec<u8>>)>> {
         let Some((row, rev)) = self.get_group_row(id)? else {
             return Ok(None);
@@ -315,6 +321,7 @@ impl IdpDirectoryStore {
         Ok(Some((row.into_scim(), rev)))
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     fn get_group_row(&self, id: &str) -> Result<Option<(IdpGroupRow, Option<Vec<u8>>)>> {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
@@ -340,6 +347,7 @@ impl IdpDirectoryStore {
         Ok(out)
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn create_group(&self, group: &ScimGroupRecord, max_groups: u64) -> Result<()> {
         let current = self.list_groups(max_groups.saturating_add(1) as usize)?;
         if current.len() as u64 >= max_groups {
@@ -351,6 +359,7 @@ impl IdpDirectoryStore {
         self.put_group_row(&group.id, &row, Some(absent_condition()))
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn update_group(
         &self,
         group: &ScimGroupRecord,
@@ -361,12 +370,14 @@ impl IdpDirectoryStore {
         self.put_group_row(&group.id, &row, expected_rev.map(rev_condition))
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn delete_group(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
         let tid = self.table_id()?;
         let pk = format!("GROUP#{SCIM_TENANT}#{id}");
         self.delete_item(tid, &pk, SK_META, expected_rev.map(rev_condition))
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     fn put_group_row(
         &self,
         key_id: &str,
@@ -511,6 +522,7 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     fn delete_item(
         &self,
         table_id: TableId,

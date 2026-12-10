@@ -1,15 +1,17 @@
 //! Shared HTTP authentication, Origin/cookie/CSRF checks, and Role-First `Authorizer` gate.
 
 use super::error_mapper::{ApiResult, UserApiError};
+#[cfg(feature = "user")]
+use auth::sts::SigningCredential;
 use auth::{
     Authority,
     authz::{
         ActorAuthority, AuthzRequest, MAX_CAPABILITIES_BATCH, UpsertNamespaceInput, UpsertRoleInput,
     },
     http::front_door::{CsrfOriginGuard, ParsedAuthorization},
-    sts::SigningCredential,
 };
 use contracts::authz::Principal;
+use gateway_kit::security::SecuritySyncTracker;
 use http::{HeaderMap, Method};
 pub(crate) use model::crypto::ct_eq;
 #[cfg(test)]
@@ -27,6 +29,8 @@ pub struct ConsoleHttpAuth {
     pub cookie: String,
     pub csrf_token: String,
     pub signing_access_key: Option<String>,
+    /// STS session credential for user-scoped SigV4 re-signing (User Portal only).
+    #[cfg(feature = "user")]
     pub signing_credential: Option<SigningCredential>,
     pub authz_principal: Option<Principal>,
 }
@@ -90,14 +94,28 @@ pub async fn ensure_root_admin_role(authority: &Authority) -> Result<()> {
     .map_err(|_| Error::ResourceExhausted("authz seed task failed".into()))?
 }
 
+/// Deny (`Unauthorized`) while the canonical security sync never ran or is staler than the
+/// tracker bound, matching the gateway `SecuritySyncTracker::is_stale_configured` deny.
+pub(crate) fn ensure_security_fresh(security_sync: &SecuritySyncTracker) -> Result<()> {
+    if security_sync.is_stale_configured(model::time::now_ms()) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
 /// Authenticate a console HTTP request via either STS Bearer `RoleSession` (`Authorization: Bearer`)
 /// or signed `gamja_session` cookie + Origin/CSRF validation.
+///
+/// Fails closed with `Unauthorized` while `security_sync` reports the quarantine/revocation/authz
+/// state as never synced or stale, matching the gateway `is_stale_configured` deny.
 pub async fn authorize_http_caller(
     authority: &Authority,
+    security_sync: &SecuritySyncTracker,
     method: &Method,
     headers: &HeaderMap,
     public_origin: &str,
 ) -> Result<ConsoleHttpAuth> {
+    ensure_security_fresh(security_sync)?;
     if let Some(ParsedAuthorization::Bearer(bearer)) = ParsedAuthorization::from_headers(headers)? {
         let access_key = bearer.expose_secret();
         let sess = authority
@@ -129,6 +147,7 @@ pub async fn authorize_http_caller(
             cookie: String::new(),
             csrf_token: String::new(),
             signing_access_key: Some(access_key.to_owned()),
+            #[cfg(feature = "user")]
             signing_credential: Some(sess.credential.clone()),
             authz_principal: Some(principal_obj),
         });
@@ -144,6 +163,7 @@ pub async fn authorize_http_caller(
         cookie,
         csrf_token: session.csrf_token,
         signing_access_key: None,
+        #[cfg(feature = "user")]
         signing_credential: None,
         authz_principal: None,
     })

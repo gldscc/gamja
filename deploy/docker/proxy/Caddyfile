@@ -125,9 +125,18 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 		handle @table_target {
 			import edge_data
 		}
+		# User Portal -> gamja-console-user; every other console/auth route -> gamja-console-admin.
+		@console_user path /console/user /console/user/* /console/api/user /console/api/user/*
+		handle @console_user {
+			reverse_proxy gamja-console-user:8080 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {http.request.hostport}
+			}
+		}
 		@console path /console /console/* /auth/*
 		handle @console {
-			reverse_proxy gamja-console:8080 {
+			reverse_proxy gamja-console-admin:8080 {
 				header_up Host {http.request.hostport}
 				header_up X-Forwarded-Proto https
 				header_up X-Forwarded-Host {http.request.hostport}

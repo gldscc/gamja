@@ -3,8 +3,8 @@
 //!
 //! Monolithic all-in-one server mode (`gamja native serve` / `gamja native block serve` /
 //! `gamja native check-config`) has been hard-cut removed in Gamja MSA. Run standalone
-//! `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`,
-//! `gamja-autopilot`, and `gamja-csi` binaries instead.
+//! `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`,
+//! `gamja-console-user`, `gamja-console-admin`, `gamja-autopilot`, and `gamja-csi` binaries instead.
 //!
 //! This binary provides:
 //! - Remote cluster & agent administration (`status`, `nodes`, `join-token`, `audit`, `node`,
@@ -44,7 +44,7 @@ use std::{
     str::FromStr,
 };
 
-pub(crate) const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`, `gamja-autopilot`, and `gamja-csi` binaries instead";
+pub(crate) const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console-user`, `gamja-console-admin`, `gamja-autopilot`, and `gamja-csi` binaries instead";
 
 pub fn cli_main() -> ExitCode {
     match run_args(&env::args_os().skip(1).collect::<Vec<_>>()) {

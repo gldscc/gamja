@@ -18,7 +18,7 @@ use std::cmp::Reverse;
 impl UserOpsService {
     pub async fn list_volumes(&self, auth: &UserHttpAuth) -> ApiResult<UserVolumesResponse> {
         let storage_volumes = self.block_volumes.list_volumes()?;
-        let meta_map = self.user_state.load_volume_meta()?;
+        let meta_map = self.catalogs.owners.load_volume_meta()?;
         let mut candidates: Vec<ResolvedVolume> = storage_volumes
             .into_iter()
             .filter(|info| info.status != BlockVolumeStatus::Retired)
@@ -54,7 +54,7 @@ impl UserOpsService {
             return Err(UserApiError::Forbidden("volume snapshot access denied"));
         }
         let scope = BranchScope::Volume(vol.info.volume_id.clone());
-        let branches = self.branches.list_branches(Some(&scope))?;
+        let branches = self.catalogs.branches.list_branches(Some(&scope))?;
         let mut snapshots: Vec<VolumeSnapshot> = branches
             .into_iter()
             .filter(|b| b.status != BranchStatus::Deleted)
@@ -96,7 +96,8 @@ impl UserOpsService {
             branch_name: Some(branch_name),
             as_of_ms: None,
         })?;
-        self.user_state
+        self.catalogs
+            .owners
             .save_branch_owner(&cloned.branch_id, &auth.principal)?;
         Ok(VolumeSnapshot {
             snap_id: cloned.branch_id,
@@ -148,7 +149,7 @@ impl UserOpsService {
         if info.status == BlockVolumeStatus::Retired {
             return Ok(None);
         }
-        let meta = self.user_state.find_volume_meta(&info.volume_id)?;
+        let meta = self.catalogs.owners.find_volume_meta(&info.volume_id)?;
         Ok(Some(ResolvedVolume::from_storage(info, meta)))
     }
 }
@@ -511,10 +512,10 @@ mod tests {
         let mut svc = crate::user_ops::tests::test_user_ops(Some(test_tables()))
             .await
             .with_branch_backend(Some(backend.clone()));
-        svc.branches = BranchCatalogService::with_backend(backend.clone());
+        svc.catalogs.branches = BranchCatalogService::with_backend(backend.clone());
 
         // Seeding ownership metadata alone MUST NOT fabricate a fake volume when storage has none.
-        svc.user_state.save_volume_meta(
+        svc.catalogs.owners.save_volume_meta(
             vol_id,
             &VolumeOwnerMeta {
                 owner: Some("alice".into()),

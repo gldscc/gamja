@@ -1,12 +1,10 @@
 //! User Table item write paths (`put`, `update`, `delete`) with branch routing.
 
 use super::{
-    super::{
-        DeleteUserTableItemRequest, PutUserTableItemRequest, UpdateUserTableItemRequest,
-        resolve_table,
-    },
+    super::{DeleteUserTableItemRequest, PutUserTableItemRequest, UpdateUserTableItemRequest},
     resolve_table_branch_context, send_branch_table_rpc,
 };
+use crate::table_view::resolve_table;
 use crate::user_table_codec::{client_for_key, item_to_json, json_to_item, json_to_table_key};
 use contracts::table::{
     BranchTableRpcReq, BranchTableRpcResp, DeleteItemReq, PutItemReq, ReturnValues, TableKey,

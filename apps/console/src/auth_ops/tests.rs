@@ -1,7 +1,42 @@
 use super::{
-    backend::{AuthConfigFuture, AuthSecretCache},
+    admin::build_config_from_authority,
+    backend::{AuthConfigBackend, AuthConfigFuture, AuthSecretCache},
+    sync::ExternalAuthSync,
     *,
 };
+use auth::Authority;
+use contracts::{
+    SecretString,
+    ops::{
+        ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthRuntimeConfig,
+        ExternalAuthUpsertReq, OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig,
+        ScimExternalAuthConfig, ScimRotateTokenResp,
+    },
+};
+use model::{Error, Result};
+use std::{sync::Arc, time::Duration};
+use transport::ControllerClient;
+use zeroize::Zeroizing;
+
+fn test_service(
+    authority: Arc<auth::Authority>,
+    backend: Arc<dyn AuthConfigBackend>,
+    public_origin: String,
+    allow_insecure_loopback: bool,
+) -> ConsoleAuthService {
+    let sync = ExternalAuthSync::with_backend(authority, backend, allow_insecure_loopback);
+    ConsoleAuthService::new(Arc::new(sync), public_origin)
+}
+
+fn test_service_ctrl(
+    authority: Arc<auth::Authority>,
+    controller: Option<ControllerClient>,
+    public_origin: String,
+    allow_insecure_loopback: bool,
+) -> ConsoleAuthService {
+    let sync = ExternalAuthSync::new(authority, controller, allow_insecure_loopback);
+    ConsoleAuthService::new(Arc::new(sync), public_origin)
+}
 use crate::shared::{error_mapper::ConsoleErrorMapper, tests::test_tables};
 use contracts::events::mask_secret;
 use http::StatusCode;
@@ -148,7 +183,7 @@ async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate
     let auth = Authority::new(test_tables(), cfg).await?;
     let origin = "https://console.example.test".to_owned();
     let initial = build_config_from_authority(&auth.active_external_auth(), &origin);
-    let svc = ConsoleAuthService::with_backend(
+    let svc = test_service(
         auth.clone(),
         Arc::new(InMemoryAuthConfigBackend::new(initial)),
         origin,
@@ -188,7 +223,7 @@ async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate
 async fn external_auth_without_controller_fails_closed_with_503() -> Result<()> {
     let cfg = auth::Config::new("https://console.example.test")?;
     let auth = Authority::new(test_tables(), cfg).await?;
-    let svc = ConsoleAuthService::new(auth, None, "https://console.example.test".into(), false);
+    let svc = test_service_ctrl(auth, None, "https://console.example.test".into(), false);
     let is_503 =
         |e: Error| ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE;
     assert!(is_503(svc.get_config().await.unwrap_err()));
@@ -253,7 +288,7 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
 
     // Console #1 saves OIDC (with client_secret), SAML, SCIM, Workload OIDC (into _gamja.idp.oidc), and rotates SCIM token.
     let auth1 = Authority::new(tables.clone(), auth::Config::new(&origin)?).await?;
-    let svc1 = ConsoleAuthService::with_backend(auth1, backend.clone(), origin.clone(), false);
+    let svc1 = test_service(auth1, backend.clone(), origin.clone(), false);
     let req = ExternalAuthUpsertReq {
         oidc: contracts::ops::OidcExternalAuthUpsertReq {
             enabled: true,
@@ -289,10 +324,9 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
             && auth2.active_external_auth().saml.is_none()
             && !auth2.active_external_auth().scim.enabled
     );
-    let svc2 =
-        ConsoleAuthService::with_backend(auth2.clone(), backend.clone(), origin.clone(), false);
-    assert!(svc2.sync_from_backend().await?);
-    assert!(!svc2.sync_from_backend().await?);
+    let svc2 = test_service(auth2.clone(), backend.clone(), origin.clone(), false);
+    assert!(svc2.sync.sync_from_backend().await?);
+    assert!(!svc2.sync.sync_from_backend().await?);
 
     let restored = auth2.active_external_auth();
     assert_eq!(
@@ -398,13 +432,8 @@ async fn periodic_sync_loop_tracks_changes_preserves_state_on_outage_and_shuts_d
         fail_runtime: AtomicBool::new(false),
     });
     let auth = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
-    let svc = Arc::new(ConsoleAuthService::with_backend(
-        auth.clone(),
-        backend.clone(),
-        origin,
-        false,
-    ));
-    let sync_handle = svc.spawn_sync_loop(Duration::from_millis(20));
+    let svc = Arc::new(test_service(auth.clone(), backend.clone(), origin, false));
+    let sync_handle = svc.sync.spawn_sync_loop(Duration::from_millis(20));
 
     // Remote replica enables SCIM and rotates token.
     backend.inner.set_runtime(ExternalAuthRuntimeConfig {
@@ -499,7 +528,7 @@ async fn saml_metadata_url_fetch_fails_closed_without_mutating_state() -> Result
     cfg.network.allow_insecure_loopback = true;
     let auth = Authority::new(test_tables(), cfg).await?;
     let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
-    let svc = ConsoleAuthService::with_backend(auth.clone(), backend.clone(), origin, true);
+    let svc = test_service(auth.clone(), backend.clone(), origin, true);
 
     let req = ExternalAuthUpsertReq {
         saml: contracts::ops::SamlExternalAuthUpsertReq {
@@ -521,8 +550,7 @@ async fn saml_metadata_url_fetch_fails_closed_without_mutating_state() -> Result
     // Also test SSRF/disallowed URL when allow_insecure_loopback is false.
     let strict_origin = "https://console.example.test".to_owned();
     let strict_auth = Authority::new(test_tables(), auth::Config::new(&strict_origin)?).await?;
-    let strict_svc =
-        ConsoleAuthService::with_backend(strict_auth, backend.clone(), strict_origin, false);
+    let strict_svc = test_service(strict_auth, backend.clone(), strict_origin, false);
     let bad_url_req = ExternalAuthUpsertReq {
         saml: contracts::ops::SamlExternalAuthUpsertReq {
             enabled: true,
@@ -704,7 +732,7 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
     // Controller starts with no persisted external-auth revision.
     let controller_state = Arc::new(parking_lot::Mutex::new(ExternalAuthRuntimeConfig::default()));
     let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone())?;
-    let svc1 = ConsoleAuthService::new(
+    let svc1 = test_service_ctrl(
         auth1.clone(),
         Some(ctrl_client.clone()),
         origin.clone(),
@@ -712,7 +740,7 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
     );
 
     // Initial startup sync sees uninitialized Controller state and leaves static credentials active.
-    assert!(!svc1.sync_from_backend().await?);
+    assert!(!svc1.sync.sync_from_backend().await?);
 
     // First admin save with blank secret fields must persist both active static credentials.
     let first_req = ExternalAuthUpsertReq {
@@ -752,9 +780,9 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
     }
 
     // Subsequent sync tick (including forced reload with cleared last_synced) must keep both secrets.
-    assert!(!svc1.sync_from_backend().await?);
-    *svc1.last_synced.lock() = None;
-    assert!(svc1.sync_from_backend().await?);
+    assert!(!svc1.sync.sync_from_backend().await?);
+    *svc1.sync.last_synced.lock() = None;
+    assert!(svc1.sync.sync_from_backend().await?);
     let after_sync = auth1.active_external_auth();
     assert_eq!(
         after_sync
@@ -783,13 +811,13 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
             .static_bearer_token
             .is_none()
     );
-    let svc2 = ConsoleAuthService::new(
+    let svc2 = test_service_ctrl(
         auth2.clone(),
         Some(ctrl_client.clone()),
         origin.clone(),
         false,
     );
-    assert!(svc2.sync_from_backend().await?);
+    assert!(svc2.sync.sync_from_backend().await?);
     let restored = auth2.active_external_auth();
     assert_eq!(
         restored
@@ -865,13 +893,13 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
     // Both Console replicas start with the same static OIDC secret and SCIM bearer token.
     let auth_a = Authority::new(test_tables(), build_static_cfg()?).await?;
     let auth_b = Authority::new(test_tables(), build_static_cfg()?).await?;
-    let console_a = ConsoleAuthService::new(
+    let console_a = test_service_ctrl(
         auth_a.clone(),
         Some(ctrl_client.clone()),
         origin.clone(),
         false,
     );
-    let console_b = ConsoleAuthService::new(
+    let console_b = test_service_ctrl(
         auth_b.clone(),
         Some(ctrl_client.clone()),
         origin.clone(),
@@ -903,6 +931,7 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
     // Console B has NOT synced yet and still holds stale static credentials in its local cache.
     assert_eq!(
         console_b
+            .sync
             .secrets
             .oidc_secret()
             .as_deref()
@@ -911,6 +940,7 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
     );
     assert_eq!(
         console_b
+            .sync
             .secrets
             .scim_token()
             .as_deref()
@@ -962,6 +992,7 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
     );
     assert_eq!(
         console_b
+            .sync
             .secrets
             .oidc_secret()
             .as_deref()
@@ -970,6 +1001,7 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
     );
     assert_eq!(
         console_b
+            .sync
             .secrets
             .scim_token()
             .as_deref()
@@ -1051,7 +1083,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
         inner: InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()),
         inject_after_upsert: parking_lot::Mutex::new(Some(concurrent_snapshot.clone())),
     });
-    let svc = ConsoleAuthService::with_backend(auth.clone(), backend.clone(), origin, false);
+    let svc = test_service(auth.clone(), backend.clone(), origin, false);
 
     // Console A saves a config that keeps SCIM enabled and uses idp-a/client-a, while
     // another Console commits `concurrent_snapshot` (disabling SCIM and updating OIDC +
@@ -1099,17 +1131,21 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
         Some("concurrent-oidc-secret-9999")
     );
     assert_eq!(
-        svc.secrets.oidc_secret().as_deref().map(String::as_str),
+        svc.sync
+            .secrets
+            .oidc_secret()
+            .as_deref()
+            .map(String::as_str),
         Some("concurrent-oidc-secret-9999")
     );
     assert_eq!(
-        svc.secrets.scim_token().as_deref().map(String::as_str),
+        svc.sync.secrets.scim_token().as_deref().map(String::as_str),
         Some("concurrent-scim-token-9999")
     );
 
     // `last_synced` matches `concurrent_snapshot`, so a follow-up sync is a clean no-op
     // while Authority is already converged to the disabled-SCIM authoritative snapshot.
-    assert!(!svc.sync_from_backend().await?);
+    assert!(!svc.sync.sync_from_backend().await?);
     assert!(!auth.active_external_auth().scim.enabled);
 
     // A subsequent Controller update (re-enabling SCIM) is still picked up on the next sync.
@@ -1117,7 +1153,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     later_snapshot.config.scim.enabled = true;
     later_snapshot.config.updated_at_ms = 1_000_001;
     backend.inner.set_runtime(later_snapshot);
-    assert!(svc.sync_from_backend().await?);
+    assert!(svc.sync.sync_from_backend().await?);
     assert!(auth.active_external_auth().scim.enabled);
     Ok(())
 }

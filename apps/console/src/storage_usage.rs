@@ -1,5 +1,6 @@
 //! Bounded per-storage logical usage aggregator across buckets, file shares, and OCI registry.
 
+use crate::shared::now_ms;
 use crate::{
     registry_view::RemoteRegistryView,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage, collect_share_usage},
@@ -8,7 +9,6 @@ use contracts::usage::{
     MAX_USAGE_SPACES, StorageUsageProvider, StorageUsageReport, StorageUsageSummary, UsageScope,
     sort_spaces,
 };
-use dashboard::provider::now_ms;
 use model::Result;
 use std::sync::Arc;
 

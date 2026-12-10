@@ -6,11 +6,9 @@ pub mod telemetry_bands;
 mod telemetry_cache;
 #[cfg(test)]
 mod tests;
-pub mod usage;
 pub mod views;
 
 pub(crate) use telemetry_cache::TelemetryPeerReloader;
-pub use usage::ConsoleUsageProvider;
 pub use views::{AgentCardView, ClusterView};
 
 use contracts::{

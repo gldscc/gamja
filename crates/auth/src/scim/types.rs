@@ -183,6 +183,7 @@ pub struct ScimEnrichment {
     pub roles: Vec<String>,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
 pub(super) struct ScimEmailInput {
     pub(super) value: String,
@@ -190,11 +191,13 @@ pub(super) struct ScimEmailInput {
     pub(super) primary: bool,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
 pub(super) struct ScimRoleInput {
     pub(super) value: String,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
 pub(super) struct ScimUserInput {
     #[serde(rename = "userName")]
@@ -213,6 +216,7 @@ pub(super) struct ScimUserInput {
     pub(super) groups: Vec<ScimGroupMember>,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
 pub(super) struct ScimGroupInput {
     #[serde(rename = "displayName")]
@@ -223,6 +227,7 @@ pub(super) struct ScimGroupInput {
     pub(super) members: Vec<ScimGroupMember>,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
 pub(super) struct ScimPatchRequest {
     #[serde(default)]
@@ -231,6 +236,7 @@ pub(super) struct ScimPatchRequest {
     pub(super) operations: Vec<ScimPatchOp>,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
 pub(super) struct ScimPatchOp {
     pub(super) op: String,
@@ -240,6 +246,7 @@ pub(super) struct ScimPatchOp {
     pub(super) value: serde_json::Value,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 fn default_active() -> bool {
     true
 }

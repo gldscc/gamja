@@ -3,13 +3,15 @@
 
 pub(crate) mod auth_gate;
 pub(crate) mod error_mapper;
+pub(crate) mod hooks_client;
 pub(crate) mod http;
+pub(crate) mod owner_state;
 pub(crate) mod proxy_transport;
+pub(crate) mod resource_catalogs;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use contracts::validation::validate_segment_id;
 use model::Error;
 pub(crate) use model::time::{now_ms, now_secs};
 

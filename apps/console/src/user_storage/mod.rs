@@ -2,14 +2,22 @@
 //! for `gamja-console` over `PooledObjectClient`, `PooledFilesClient`, and `PooledCatalogClient`
 //! (zero local `pool`, `volume`, `kv`, or `filesystem` dependencies).
 
+// Shared: bucket/share adapters behind the read-only usage aggregation (`storage_usage`) the
+// Admin Console cluster view and the User Portal usage page both call.
 pub mod catalog;
-pub mod listing;
-pub mod registry;
 pub mod remote_buckets;
 mod share_usage;
 mod shares;
+
+// User Portal browsing, upload, and registry-grant ports (`gamja-console-user` only).
+#[cfg(feature = "user")]
+pub mod listing;
+#[cfg(feature = "user")]
+pub mod registry;
 #[cfg(test)]
+#[cfg(feature = "user")]
 mod tests;
+#[cfg(feature = "user")]
 pub mod uploads;
 
 pub use catalog::{Catalog, Entry, Page};

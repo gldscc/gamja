@@ -23,7 +23,7 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 - **NFSv4.0 & WebDAV**: `gamja-gw-nfs` (`:2049` TCP, CIDR allowlisted) and `gamja-gw-webdav` (`/dav/*`, persistent locks) share a unified `crates/filesystem` inode namespace and zero-copy S3/OCI unified projections.
 - **Kubernetes Block CSI**: `gamja-csi` pairs with the Linux `drivers/block` (`blk-mq` + kTLS) driver for direct `:7000` striped block I/O, Redfish BMC fencing, and `O(1)` COW volume cloning.
 - **Pure Role-Only Multi-Tenant IAM, STS & OIDC**: `crates/auth` enforces pure Role-Only AWS-compatible IAM (`auth::authz` namespaces, policies, trust policies, variable-templated Role policies with `aws:PrincipalTag/*`, permission boundaries), OIDC, SAML 2.0, SCIM 2.0, AWS IRSA-compatible `AssumeRoleWithWebIdentity`, managed `GJSA...` service accounts, declarative `gamja authz {apply,explain}`, and fail-closed ransomware quarantine (`gamja shield`).
-- **Web Console & Optional AI Ops**: `gamja-console` (`:8080`) embeds a React 19 + shadcn/ui operations console under strict CSP, with optional proxying to the isolated 2-plane `gamja-autopilot` (`:8082`) daemon.
+- **Web Console & Optional AI Ops**: `gamja-console-user` and `gamja-console-admin` (`:8080` each) embed the React 19 + shadcn/ui User Portal and Admin Console under strict CSP, with optional proxying to the isolated 2-plane `gamja-autopilot` (`:8082`) daemon.
 
 ## Quick Start
 
@@ -73,7 +73,7 @@ Gamja splits into a **2-Zone / 4-Port** microservice architecture: Zone 1 (`gamj
 | `apps/gw-registry` | `gamja-gw-registry` | OCI Distribution v1.1.1 container registry gateway (`:5000`, `:9090`) |
 | `apps/gw-nfs` | `gamja-gw-nfs` | Stateful-lease NFSv4.0 TCP gateway (`:2049`, `:9090`) |
 | `apps/gw-webdav` | `gamja-gw-webdav` | WebDAV (`/dav/*`) gateway sharing NFS filesystems (`:8081`, `:9090`) |
-| `apps/console` | `gamja-console` | React 19 + shadcn/ui Admin & User web console (`:8080`, `:9090`) |
+| `apps/console` | `gamja-console-user`, `gamja-console-admin` | Feature-isolated React 19 + shadcn/ui User Portal and Admin Console binaries (`:8080`, `:9090` each) |
 | `apps/autopilot` | `gamja-autopilot` | Optional 2-plane Decision AI & LLM Admin Pilot daemon (`:8082`, `:9090`) |
 | `apps/csi` | `gamja-csi` | Kubernetes Raw Block CSI Controller & Node (`drivers/block` kernel driver, `:9090`) |
 | `apps/cli` | `gamja` | Operator CLI (`status`, `branch`, `mount`, `rag`, `shield`, `table`, `storage`, `diag`) |

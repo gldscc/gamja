@@ -537,7 +537,7 @@ pub(crate) async fn provision_e2e_sa(
     logs: &Path,
     policy_json: &str,
 ) -> (String, String) {
-    let mut conp = spawn_console(dir, tag, a_bind, a_met, auth, logs);
+    let mut conp = spawn_console("gamja-console-admin", dir, tag, a_bind, a_met, auth, logs);
     let http = HttpClient::new(Default::default()).unwrap();
     let con_o = format!("http://{a_bind}");
     let (ck, csrf) = login_admin(&http, &con_o).await;
@@ -1025,7 +1025,9 @@ fn spawn_nfs(a: SocketAddr, m: SocketAddr, auth: &str, logs: &Path) -> ProcessGu
         logs,
     )
 }
+/// Spawn one feature-isolated console binary (`gamja-console-user` or `gamja-console-admin`).
 fn spawn_console(
+    bin: &str,
     _dir: &Path,
     tag: &str,
     a: SocketAddr,
@@ -1034,7 +1036,7 @@ fn spawn_console(
     logs: &Path,
 ) -> ProcessGuard {
     spawn_svc(
-        "gamja-console",
+        bin,
         &format!("con-{tag}"),
         &["serve"],
         &format!(
@@ -1057,7 +1059,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         fs::create_dir_all(&logs).unwrap();
-        let a = reserve_loopback_addrs(14);
+        let a = reserve_loopback_addrs(16);
         let (ctrl, co, pki) = init_single_controller(dir.path(), a[0], a[1], "msa-e2e-1", 1, &logs);
         let issue = |role: &str, nid: &str| -> String {
             let line = format!("join-token issue {role} --node-id {nid} --max-uses 1 --controller {co} --pki-dir {}", pki.display());
@@ -1068,6 +1070,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
             issue("agent", "agent-1"), issue("gateway-s3", "gw-s3-1"), issue("gateway-nfs", "gw-nfs-1"),
             issue("gateway-registry", "gw-reg-1"), issue("gateway-webdav", "gw-dav-1"), issue("console", "console-1"),
         );
+        let t_con_user = issue("console", "console-user-1");
 
         let img = dir.path().join("agent1.img");
         run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
@@ -1086,7 +1089,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let idp = MockIdp::start();
         let (reg_o, reg_c) = (format!("http://{}", a[8]), dir.path().join("reg.toml"));
         let con_o = format!("http://{}", a[12]);
-        let conp = spawn_console(dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
+        let conp = spawn_console("gamja-console-admin", dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
         let http = HttpClient::new(Default::default()).unwrap();
         let (cc, ccs) = login_admin(&http, &con_o).await;
         for (path, body) in [
@@ -1139,7 +1142,19 @@ fn msa_auto_join_token_mtls_bootstrap() {
         verify_audit_chain(&aud.entries, Some([0; 32])).unwrap();
         assert!(aud.entries.iter().any(|e| e.action == "gc_trigger" && e.target == "agent-1"));
 
-        for mut p in [conp, davp, regp, nfsp, s3p, agent, ctrl] { p.terminate_and_wait(); }
+        // #717/#718: the User Portal binary serves its own surface and 404s every admin route;
+        // the Admin Console binary 404s every User Portal route.
+        let usr_o = format!("http://{}", a[14]);
+        let usrp = spawn_console("gamja-console-user", dir.path(), "user-1", a[14], a[15], &cauth(&co, &t_con_user, &dir.path().join("pki-con-user")), &logs);
+        let (uc, _) = login_admin(&http, &usr_o).await;
+        let get = |o: &str, path: &str, cookie: &str| http.send(HttpRequest::get(format!("{o}{path}")).header("cookie", cookie).unwrap());
+        assert_eq!(get(&usr_o, "/console/api/user/endpoints", &uc).await.unwrap().status, 200);
+        for path in ["/console/api/cluster/snapshot", "/console/api/admin/audit", "/auth/v1/authz/roles"] {
+            assert_eq!(get(&usr_o, path, &uc).await.unwrap().status, 404, "gamja-console-user must 404 {path}");
+        }
+        assert_eq!(get(&con_o, "/console/api/user/endpoints", &cc).await.unwrap().status, 404, "gamja-console-admin must 404 the User Portal");
+
+        for mut p in [usrp, conp, davp, regp, nfsp, s3p, agent, ctrl] { p.terminate_and_wait(); }
     });
 }
 
@@ -1199,7 +1214,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let da_con = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], con_tls.display());
         let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da_s3, &logs);
         let nfsp = spawn_nfs(a[4], a[5], &da_nfs, &logs);
-        let mut conp = spawn_console(dir.path(), "v1", a[6], a[7], &da_con, &logs);
+        let mut conp = spawn_console("gamja-console-admin", dir.path(), "v1", a[6], a[7], &da_con, &logs);
         let http = HttpClient::new(HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() }).unwrap();
         let con_o = format!("http://{}", a[6]);
 
@@ -1229,7 +1244,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         conp.terminate_and_wait();
         assert_eq!(ns.renew(), 0);
         ns.write(&fh, lid, 14, b"after");
-        let con_v2 = spawn_console(dir.path(), "v2", a[6], a[7], &da_con, &logs);
+        let con_v2 = spawn_console("gamja-console-admin", dir.path(), "v2", a[6], a[7], &da_con, &logs);
 
         assert!(ns.renew() == 0 && ns.read(&fh, lid, 0, 19) == b"before-during-after");
         assert!(agent.child.try_wait().unwrap().is_none() && agent.child.id() == pid0 && ag_cli.status().unwrap().pool_id == pool0);
@@ -1331,7 +1346,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let (grp, rids) = (id_group(61), [id_replica(11), id_replica(12), id_replica(13)]);
         let (rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
         let mut s3p = spawn_s3(dir.path(), "t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
-        let mut conp = spawn_console(dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
+        let mut conp = spawn_console("gamja-console-admin", dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
         let (http, con_o) = (HttpClient::new(Default::default()).unwrap(), format!("http://{}", a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
@@ -1428,7 +1443,7 @@ fn msa_sf25_sf27_three_node_slab_failover_rpo0_degrades_to_rs11() {
         let (grp, rids) = (id_group(62), [id_replica(21), id_replica(22), id_replica(23)]);
         let (_rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
         let mut s3p = spawn_s3(dir.path(), "sf25", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-sf25"), &dir.path().join("pki-s3")), &logs);
-        let mut conp = spawn_console(dir.path(), "sf25", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-sf25"), &dir.path().join("pki-con")), &logs);
+        let mut conp = spawn_console("gamja-console-admin", dir.path(), "sf25", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-sf25"), &dir.path().join("pki-con")), &logs);
         let (http, con_o) = (HttpClient::new(Default::default()).unwrap(), format!("http://{}", a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;

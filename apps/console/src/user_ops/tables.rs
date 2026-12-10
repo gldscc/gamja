@@ -25,13 +25,13 @@ impl UserOpsService {
         T: Send + 'static,
         F: FnOnce(&AgentPool, Option<&ControllerClient>) -> Result<T> + Send + 'static,
     {
-        let pool = self.ops.provider().agent_pool().clone();
-        let ctrl = self.ops.provider().controller_client().cloned();
+        let pool = self.pool.clone();
+        let ctrl = self.controller.clone();
         ProxyTransport::run_blocking(label, move || task(&pool, ctrl.as_ref())).await
     }
 
     pub async fn list_tables(&self, auth: &UserHttpAuth) -> ApiResult<UserTablesResponse> {
-        let has_controller = self.ops.provider().controller_client().is_some();
+        let has_controller = self.controller.is_some();
         let mut tables = self
             .run_table_blocking("list tables failed", |pool, ctrl| {
                 Ok(list_all_tables(pool, ctrl))
@@ -66,7 +66,7 @@ impl UserOpsService {
     ) -> ApiResult<Value> {
         self.authorize_table(auth, &req.name, "create").await?;
         let table_name = req.name.clone();
-        let ctrl = self.ops.provider().controller_client().cloned();
+        let ctrl = self.controller.clone();
         let view = tokio::task::spawn_blocking(move || create_user_table(ctrl.as_ref(), req))
             .await
             .map_err(|_| Error::ResourceExhausted("create table failed".into()))??;
@@ -95,7 +95,7 @@ impl UserOpsService {
 
     pub async fn delete_table(&self, auth: &UserHttpAuth, table_name: &str) -> ApiResult<Value> {
         self.authorize_table(auth, table_name, "delete").await?;
-        let ctrl = self.ops.provider().controller_client().cloned();
+        let ctrl = self.controller.clone();
         let name = table_name.to_owned();
         tokio::task::spawn_blocking(move || delete_user_table(ctrl.as_ref(), &name))
             .await
@@ -113,7 +113,10 @@ impl UserOpsService {
         self.authorize_table(auth, table_name, "query").await?;
         let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
         if let Some(ts) = req.as_of_ms {
-            let _ = self.branches.resolve_as_of(AsOfPoint::TimestampMs(ts))?;
+            let _ = self
+                .catalogs
+                .branches
+                .resolve_as_of(AsOfPoint::TimestampMs(ts))?;
         }
         let name = table_name.to_owned();
         Ok(self
@@ -174,14 +177,14 @@ impl UserOpsService {
 
     #[cfg(test)]
     pub(crate) fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.user_state.load_table_owners()
+        self.catalogs.owners.load_table_owners()
     }
 
     pub(crate) fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
-        self.user_state.save_table_owner(table, owner)
+        self.catalogs.owners.save_table_owner(table, owner)
     }
 
     pub(crate) fn remove_table_owner(&self, table: &str) -> Result<()> {
-        self.user_state.remove_table_owner(table)
+        self.catalogs.owners.remove_table_owner(table)
     }
 }

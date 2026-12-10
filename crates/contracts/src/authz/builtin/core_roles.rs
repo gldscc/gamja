@@ -212,6 +212,12 @@ pub(super) const CONSOLE_POLICY_JSON: &str = r#"{
       "Resource": "arn:gamja:platform-table:::service/registry/*"
     },
     {
+      "Sid": "ConsoleShieldQuarantineReadOnly",
+      "Effect": "Allow",
+      "Action": "peer:PlatformTableRead",
+      "Resource": "arn:gamja:platform-table:::service/shield/_gamja.shield.quarantine"
+    },
+    {
       "Sid": "ConsoleInspectPlatformTable",
       "Effect": "Allow",
       "Action": "gamja:InspectPlatformTable",

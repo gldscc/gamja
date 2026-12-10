@@ -46,7 +46,7 @@ spec:
           protocol: TCP
     {{- end }}
 ---
-# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav / edge-data.
+# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console-user / console-admin / gw-s3 / gw-registry / gw-webdav / edge-data.
 # gw-table / gw-sqs / gw-function / gw-rdb Data API / id-vault are cluster-mTLS only (#646) and reachable from edge-data.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -62,7 +62,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [console, gw-s3, gw-registry, gw-webdav, edge-data]
+        values: [console-user, console-admin, gw-s3, gw-registry, gw-webdav, edge-data]
   policyTypes: [Ingress]
   ingress:
     {{- if $hasHttp }}
@@ -170,26 +170,34 @@ spec:
     {{- end }}
 {{- end }}
 {{- if .Values.console.enabled }}
+{{- range $component := list "console-user" "console-admin" }}
 ---
 # Console strictly internal egress: 0 external internet/LLM egress (DNS + internal Gamja pods only).
+# console-user additionally has no path to gamja-autopilot; only console-admin proxies to it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $fullname }}-console-egress
+  name: {{ $fullname }}-{{ $component }}-egress
   labels:
-    {{- include "gamja.componentLabels" (list . "console") | nindent 4 }}
+    {{- include "gamja.componentLabels" (list $ $component) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "gamja.componentSelector" (list . "console") | nindent 6 }}
+      {{- include "gamja.componentSelector" (list $ $component) | nindent 6 }}
   policyTypes: [Egress]
   egress:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/instance: {{ $.Release.Name }}
               app.kubernetes.io/part-of: gamja
-        {{- with .Values.networkPolicy.internalPeers }}
+            {{- if eq $component "console-user" }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: NotIn
+                values: [autopilot]
+            {{- end }}
+        {{- with $.Values.networkPolicy.internalPeers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     - to:
@@ -199,7 +207,7 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
-    {{- with .Values.idVault.externalEgressCIDRs }}
+    {{- with $.Values.idVault.externalEgressCIDRs }}
     - to:
         {{- range . }}
         - ipBlock: {cidr: {{ . | quote }}}
@@ -209,6 +217,7 @@ spec:
         - {port: 587, protocol: TCP}
         - {port: 465, protocol: TCP}
     {{- end }}
+{{- end }}
 {{- end }}
 {{- if .Values.autopilot.enabled }}
 ---
@@ -230,6 +239,10 @@ spec:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/part-of: gamja
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: NotIn
+                values: [console-user]
         {{- with .Values.networkPolicy.internalPeers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

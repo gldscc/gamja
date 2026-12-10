@@ -27,7 +27,7 @@ docker compose --env-file .env up -d gamja-controller
 docker compose --env-file .env exec gamja-controller \\
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki agent gamja-agent-1 900 1
 docker compose --env-file .env exec gamja-controller \\
-  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki console gamja-console-1 900 1
+  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki console gamja-console-admin-1 900 1
 docker compose --env-file .env exec gamja-controller \\
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki gateway-s3 gamja-gw-s3-1 900 1
 
@@ -61,7 +61,7 @@ helm upgrade gamja ./deploy/helm -n storage --reset-values \\
     code: `# Validate each binary config before starting
 gamja-controller check-config controller.json
 gamja-agent check-config agent.toml
-gamja-console check-config console.toml
+gamja-console-admin check-config console.toml
 gamja-gw-s3 check-config gw-s3.toml
 
 # Initialize once, then run isolated per-service processes
@@ -69,7 +69,7 @@ gamja storage create-image /var/lib/gamja/pool.img 1073741824
 gamja-controller init controller.json
 gamja-controller serve controller.json &
 gamja-agent serve agent.toml &
-gamja-console serve console.toml &
+gamja-console-admin serve console.toml &
 gamja-gw-s3 serve gw-s3.toml &
 
 # Verify readiness on internal :9090

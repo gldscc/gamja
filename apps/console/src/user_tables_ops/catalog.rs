@@ -6,13 +6,9 @@ use crate::{
     table_view::{TableOverviewView, collect_table_observability, models::build_table_view},
     user_table_codec::build_spec_from_req,
 };
-use contracts::table::{
-    PartitionDirectoryPort, PartitionDirectorySnapshot, TableName, TableSchema,
-};
-use model::{Error, Result};
-use transport::{
-    AgentPool, ControllerClient, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
-};
+use contracts::table::TableName;
+use model::Error;
+use transport::{AgentPool, ControllerClient, CreateTableRequest, DeleteTableRequest};
 
 pub fn list_all_tables(
     pool: &AgentPool,
@@ -48,28 +44,4 @@ pub fn delete_user_table(controller: Option<&ControllerClient>, table_name: &str
     })?;
     let _ = ctrl.delete_table(&DeleteTableRequest::by_name(table_name))?;
     Ok(())
-}
-
-pub fn resolve_table(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    table_name: &str,
-) -> Result<(TableSchema, Option<PartitionDirectorySnapshot>)> {
-    if contracts::table::is_platform_table_name(table_name) {
-        return Err(Error::Unauthorized);
-    }
-    let parsed = TableName::parse(table_name)?;
-    let (schema, dir) = if let Some(ctrl) = controller {
-        let reply = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
-        (reply.schema, Some(reply.directory))
-    } else {
-        let client = pool.table_client()?;
-        let schema = client.get_table_schema_by_name(&parsed)?;
-        let dir = client.get_directory(schema.id).ok();
-        (schema, dir)
-    };
-    if schema.is_platform_managed() {
-        return Err(Error::Unauthorized);
-    }
-    Ok((schema, dir))
 }
