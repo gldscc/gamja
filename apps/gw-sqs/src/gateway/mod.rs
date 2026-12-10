@@ -1,5 +1,6 @@
 //! Live stateless `gamja-gw-sqs` runtime (`:8085` HTTP/1.1 + `:9090` probes).
 
+pub(crate) mod authz;
 mod response;
 pub mod router;
 

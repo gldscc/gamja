@@ -169,14 +169,13 @@ pub fn decode_query_request(
     path: &str,
     query: &str,
     body: &[u8],
-    namespace: &str,
 ) -> SqsResult<(String, SqsRpcRequest)> {
     let params = parse_form_params(query, body);
     let action = req_param(&params, "Action")?;
 
     let req = match action.as_str() {
         "CreateQueue" => SqsRpcRequest::CreateQueue(CreateQueueReq {
-            namespace: namespace.to_owned(),
+            namespace: String::new(),
             queue_name: req_param(&params, "QueueName")?,
             attributes: indexed_pairs(&params, "Attribute", "Name", "Value"),
             tags: indexed_pairs(&params, "Tag", "Key", "Value"),
@@ -185,7 +184,7 @@ pub fn decode_query_request(
             queue_url: infer_queue_url(&params, path)?,
         }),
         "GetQueueUrl" => SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
-            namespace: namespace.to_owned(),
+            namespace: String::new(),
             queue_name: req_param(&params, "QueueName")?,
             queue_owner_aws_account_id: params.get("QueueOwnerAWSAccountId").cloned(),
         }),
@@ -198,7 +197,7 @@ pub fn decode_query_request(
             attributes: indexed_pairs(&params, "Attribute", "Name", "Value"),
         }),
         "ListQueues" => SqsRpcRequest::ListQueues(ListQueuesReq {
-            namespace: namespace.to_owned(),
+            namespace: String::new(),
             queue_name_prefix: params.get("QueueNamePrefix").cloned(),
             next_token: params.get("NextToken").cloned(),
             max_results: opt_u32(&params, "MaxResults")?,

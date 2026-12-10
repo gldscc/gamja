@@ -9,18 +9,44 @@ use auth::sigv4::{SigV4Error, SigV4ErrorKind};
 use contracts::sqs::SqsError;
 use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
-    sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput},
+    sigv4::{
+        GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
+        VerifiedSigV4Session,
+    },
 };
 use http::HeaderMap;
 use std::{net::IpAddr, sync::Arc};
 
 const ALLOWED_SERVICES: &[&str] = &["sqs"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthIdentity {
-    pub access_key: String,
-    pub principal: String,
-    pub namespace: String,
+/// Authenticated SQS caller: a verified SigV4 session or an unsigned (anonymous) request whose
+/// only possible grant is a queue resource policy naming `Principal::anonymous()`.
+pub enum SqsCaller {
+    Anonymous,
+    Session(Box<VerifiedSigV4Session>),
+}
+
+impl std::fmt::Debug for SqsCaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::Session(session) => f
+                .debug_struct("Session")
+                .field("principal", &session.principal_name())
+                .field("namespace", &session.namespace())
+                .finish(),
+        }
+    }
+}
+
+impl SqsCaller {
+    /// Authenticated IAM namespace; `None` for anonymous callers, which own no namespace.
+    pub fn namespace(&self) -> Option<&str> {
+        match self {
+            Self::Anonymous => None,
+            Self::Session(session) => Some(session.namespace()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,13 +99,35 @@ impl SigV4Verifier {
         self.inner.resolve_edge_transport(peer, principal, headers)
     }
 
-    pub async fn verify_and_authorize(
+    /// Verify SigV4 signature, session token, staleness and quarantine. Authorization runs
+    /// separately in [`Self::authorize`] so the resource ARN is built from the caller namespace.
+    pub async fn authenticate(
         &self,
         request: SigV4Request<'_>,
-        action: &str,
         is_write: bool,
+    ) -> Result<SqsCaller, SqsError> {
+        if !request.headers.contains_key(http::header::AUTHORIZATION) {
+            return Ok(SqsCaller::Anonymous);
+        }
+        let verified = self
+            .inner
+            .verify_session_at(
+                request,
+                QuarantineMode::WriteOrConfiguredReads { is_write },
+                model::time::now_secs(),
+            )
+            .await
+            .map_err(map_gateway_error)?;
+        Ok(SqsCaller::Session(Box::new(verified)))
+    }
+
+    /// Authorize `action` on `ctx.resource_arn` for an authenticated `caller`.
+    pub async fn authorize(
+        &self,
+        caller: &SqsCaller,
+        action: &str,
         ctx: SqsAuthContext,
-    ) -> Result<AuthIdentity, SqsError> {
+    ) -> Result<(), SqsError> {
         let authz_input = SigV4AuthzInput {
             passed_to_service: None,
             source_arn: None,
@@ -87,51 +135,20 @@ impl SigV4Verifier {
             action: action.to_owned(),
             resource_arn: ctx.resource_arn,
             resource_policy_json: ctx.resource_policy_json,
-            resource_policy_namespace: ctx.resource_policy_namespace.clone(),
+            resource_policy_namespace: ctx.resource_policy_namespace,
             transport: FrontDoorTransport {
                 source_ip: ctx.source_ip,
                 secure_transport: ctx.secure_transport,
             },
             deny_message: "caller policy denies requested SQS operation",
         };
-
-        if !request.headers.contains_key(http::header::AUTHORIZATION) {
-            let anon_ns = ctx
-                .resource_policy_namespace
-                .unwrap_or_else(|| "root".to_owned());
-            self.inner
-                .authorize_anonymous(authz_input)
-                .await
-                .map_err(map_gateway_error)?;
-            return Ok(AuthIdentity {
-                access_key: String::new(),
-                principal: "anonymous".to_owned(),
-                namespace: anon_ns,
-            });
+        match caller {
+            SqsCaller::Anonymous => self.inner.authorize_anonymous(authz_input).await,
+            SqsCaller::Session(verified) => {
+                self.inner.authorize_session(verified, authz_input).await
+            }
         }
-
-        let now_secs = model::time::now_secs();
-        let verified = self
-            .inner
-            .verify_session_at(
-                request,
-                QuarantineMode::WriteOrConfiguredReads { is_write },
-                now_secs,
-            )
-            .await
-            .map_err(map_gateway_error)?;
-
-        let namespace = verified.namespace().to_owned();
-        self.inner
-            .authorize_session(&verified, authz_input)
-            .await
-            .map_err(map_gateway_error)?;
-
-        Ok(AuthIdentity {
-            access_key: verified.access_key,
-            principal: verified.session.credential.principal,
-            namespace,
-        })
+        .map_err(map_gateway_error)
     }
 }
 
