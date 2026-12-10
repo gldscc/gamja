@@ -8,9 +8,10 @@
 //! {ca.crt, tls.crt, tls.key} -> current/<name>           stable path aliases for readers
 //! ```
 //!
-//! A triplet is written and synced into a fresh generation directory first; the `current`
-//! symlink is then replaced with one `rename(2)`, so a crash at any point leaves either the
-//! previous or the new triplet committed — never a CA/cert/key set mixed across generations.
+//! A triplet is written and synced into a fresh generation directory first and the root aliases
+//! are linked through `current`; the `current` symlink is then replaced with one `rename(2)`, so
+//! a crash at any point leaves either the previous or the new triplet committed for both
+//! `load_committed_pki` and root-path readers — never a CA/cert/key set mixed across generations.
 //! Loading resolves `current` once, reads the triplet from that single generation, and verifies
 //! that the certificate and private key form a usable mTLS identity. An absent, uncommitted, or
 //! unusable generation is reported as "no persisted PKI" so bootstrap re-enrolls instead of
@@ -64,8 +65,8 @@ pub(super) enum PersistStep {
     CertWritten,
     KeyWritten,
     GenerationSynced,
-    Switched,
     AliasesLinked,
+    Switched,
 }
 
 /// Persist `ca.crt`, `tls.crt`, and `tls.key` (`0600` on Unix) into `pki_dir` as one complete,
@@ -107,8 +108,9 @@ pub(super) fn persist_generation(
     at(PersistStep::KeyWritten)?;
     sync_dir(&gen_dir)?;
     at(PersistStep::GenerationSynced)?;
-    replace_symlink(pki_dir, CURRENT, CURRENT_NEXT, Path::new(&gen_name))?;
-    at(PersistStep::Switched)?;
+    // Root aliases resolve through `current`, so they are linked (replacing any pre-generational
+    // flat files) before the commit point: the single `current` rename then switches the
+    // generation for `load_committed_pki` and root-path readers at once.
     for alias in ALIASES {
         let target = Path::new(CURRENT).join(alias);
         if std::fs::read_link(pki_dir.join(alias)).ok().as_deref() != Some(target.as_path()) {
@@ -116,6 +118,8 @@ pub(super) fn persist_generation(
         }
     }
     at(PersistStep::AliasesLinked)?;
+    replace_symlink(pki_dir, CURRENT, CURRENT_NEXT, Path::new(&gen_name))?;
+    at(PersistStep::Switched)?;
     sweep_uncommitted(pki_dir, Some(next))
 }
 

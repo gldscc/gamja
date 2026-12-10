@@ -7,8 +7,8 @@ const STEPS: [PersistStep; 6] = [
     PersistStep::CertWritten,
     PersistStep::KeyWritten,
     PersistStep::GenerationSynced,
-    PersistStep::Switched,
     PersistStep::AliasesLinked,
+    PersistStep::Switched,
 ];
 
 struct Triplet {
@@ -73,6 +73,29 @@ fn assert_selected(dir: &Path, t: &Triplet) -> Result<()> {
     Ok(())
 }
 
+/// Triplet readable through the root `ca.crt`/`tls.crt`/`tls.key` paths, all-or-nothing: either
+/// every root path resolves or none does, so root readers never observe a partial set.
+fn root_view(dir: &Path) -> Result<Option<Triplet>> {
+    let read = |name: &str| match model::fs::read_bounded(&dir.join(name), MAX_PEM_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    match (read(CA_FILE)?, read(CERT_FILE)?, read(KEY_FILE)?) {
+        (Some(ca), Some(cert), Some(key)) => Ok(Some(Triplet { ca, cert, key })),
+        (None, None, None) => Ok(None),
+        _ => panic!("root PKI paths expose a partial triplet"),
+    }
+}
+
+/// Root paths expose exactly `want` (or nothing), and agree with the committed generation.
+fn assert_root_view(dir: &Path, want: Option<&Triplet>, step: PersistStep) -> Result<()> {
+    let view = root_view(dir)?;
+    let got = view.as_ref().map(|t| (&t.ca, &t.cert, &t.key));
+    assert_eq!(got, want.map(|t| (&t.ca, &t.cert, &t.key)), "{step:?}");
+    Ok(())
+}
+
 /// After a completed commit exactly one generation, no staging links, and aliases that resolve
 /// to the committed triplet.
 fn assert_clean(dir: &Path, t: &Triplet) -> Result<()> {
@@ -115,11 +138,13 @@ fn crash_at_each_boundary_during_first_enrollment_selects_nothing_or_new() -> Re
     for step in STEPS {
         let dir = tempfile::tempdir()?;
         crash_at(dir.path(), &a, step)?;
-        if matches!(step, PersistStep::Switched | PersistStep::AliasesLinked) {
+        if step == PersistStep::Switched {
             assert_selected(dir.path(), &a)?;
+            assert_root_view(dir.path(), Some(&a), step)?;
         } else {
             assert!(load_committed_pki(dir.path())?.is_none(), "{step:?}");
             assert!(committed_ca_path(dir.path())?.is_none(), "{step:?}");
+            assert_root_view(dir.path(), None, step)?;
         }
         write(dir.path(), &a)?;
         assert_clean(dir.path(), &a)?;
@@ -134,8 +159,13 @@ fn crash_at_each_boundary_during_renewal_selects_one_complete_generation() -> Re
         let dir = tempfile::tempdir()?;
         write(dir.path(), &a)?;
         crash_at(dir.path(), &b, step)?;
-        let switched = matches!(step, PersistStep::Switched | PersistStep::AliasesLinked);
-        assert_selected(dir.path(), if switched { &b } else { &a })?;
+        let committed = if step == PersistStep::Switched {
+            &b
+        } else {
+            &a
+        };
+        assert_selected(dir.path(), committed)?;
+        assert_root_view(dir.path(), Some(committed), step)?;
         // Restart retries the renewal: residue from the interrupted commit is swept.
         write(dir.path(), &b)?;
         assert_clean(dir.path(), &b)?;
@@ -172,5 +202,38 @@ fn flat_three_file_layout_and_foreign_pointer_are_not_committed() -> Result<()> 
     assert!(load_committed_pki(dir.path())?.is_none());
     write(dir.path(), &b)?;
     assert_clean(dir.path(), &b)?;
+    Ok(())
+}
+
+#[test]
+fn crash_at_each_boundary_during_flat_layout_upgrade_keeps_root_paths_consistent() -> Result<()> {
+    let (a, b) = generations()?;
+    for step in STEPS {
+        let dir = tempfile::tempdir()?;
+        for (name, bytes) in [(CA_FILE, &a.ca), (CERT_FILE, &a.cert), (KEY_FILE, &a.key)] {
+            model::fs::atomic_write(&dir.path().join(name), bytes, Some(0o600))?;
+        }
+        crash_at(dir.path(), &b, step)?;
+        match step {
+            // Commit point reached: both views expose the new generation.
+            PersistStep::Switched => {
+                assert_selected(dir.path(), &b)?;
+                assert_root_view(dir.path(), Some(&b), step)?;
+            }
+            // Flat files replaced by aliases through the not-yet-committed `current`.
+            PersistStep::AliasesLinked => {
+                assert!(load_committed_pki(dir.path())?.is_none());
+                assert_root_view(dir.path(), None, step)?;
+            }
+            // Nothing touched at the root yet: the untouched flat triplet stays intact.
+            _ => {
+                assert!(load_committed_pki(dir.path())?.is_none());
+                assert_root_view(dir.path(), Some(&a), step)?;
+            }
+        }
+        // Restart re-enrolls and commits the upgrade.
+        write(dir.path(), &b)?;
+        assert_clean(dir.path(), &b)?;
+    }
     Ok(())
 }
