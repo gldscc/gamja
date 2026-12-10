@@ -1,6 +1,6 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
-use crate::{AuthNetworkConfig, Config, OidcConfig, SamlConfig, SamlCore, oidc};
+use crate::{AuthNetworkConfig, AuthSessionLimits, Config, OidcConfig, SamlConfig, SamlCore, oidc};
 use contracts::{ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -9,14 +9,6 @@ use zeroize::Zeroizing;
 
 const MAX_SAML_CERT_BYTES: usize = 32 * 1024;
 const MAX_BOOTSTRAP_PASSWORD_BYTES: usize = 4096;
-
-const fn default_session_ttl_secs() -> u64 {
-    3600
-}
-
-const fn default_credential_ttl_secs() -> u64 {
-    3600
-}
 
 /// Minimal OIDC token-verification settings for resource-server gateways (`gw-registry`, `gw-webdav`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -201,9 +193,9 @@ pub struct AuthFileSettings {
     pub bootstrap_admin_password: Option<contracts::SecretString>,
     #[serde(default)]
     pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
-    #[serde(default = "default_session_ttl_secs")]
+    #[serde(default = "AuthSessionLimits::default_session_ttl_secs")]
     pub session_ttl_seconds: u64,
-    #[serde(default = "default_credential_ttl_secs")]
+    #[serde(default = "AuthSessionLimits::default_credential_max_ttl_secs")]
     pub credential_max_ttl_seconds: u64,
 }
 
@@ -217,8 +209,8 @@ impl Default for AuthFileSettings {
             bootstrap_admin_password_file: None,
             bootstrap_admin_password: None,
             workload_oidc_issuers: Vec::new(),
-            session_ttl_seconds: default_session_ttl_secs(),
-            credential_max_ttl_seconds: default_credential_ttl_secs(),
+            session_ttl_seconds: AuthSessionLimits::DEFAULT_SESSION_TTL_SECS,
+            credential_max_ttl_seconds: AuthSessionLimits::DEFAULT_CREDENTIAL_MAX_TTL_SECS,
         }
     }
 }
