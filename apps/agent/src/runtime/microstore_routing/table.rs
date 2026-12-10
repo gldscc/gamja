@@ -12,7 +12,7 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use contracts::{slab::SlabPort, table::*};
 use gateway_kit::ShutdownSignal;
-use model::{Error, Result, binary::Magic, cache::ShardedCache, io::Class};
+use model::{Error, Result, binary::Magic, cache::ShardedCache};
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, MicroStoreShard};
 use std::{collections::HashMap, sync::Arc};
@@ -36,6 +36,8 @@ pub struct MicroStoreTableRouter {
     pub(super) auto_rag_tokio: Arc<ArcSwapOption<tokio::runtime::Handle>>,
     pub(super) auto_rag_wake: ShutdownSignal,
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
+    /// The only source of table ids this router installs (#889).
+    pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
 }
 
 impl MicroStoreTableRouter {
@@ -58,6 +60,7 @@ impl MicroStoreTableRouter {
             auto_rag_tokio: Arc::new(ArcSwapOption::empty()),
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
+            table_ids: Arc::new(EmbeddedTableIdCatalog),
         }
     }
 
@@ -150,16 +153,21 @@ impl MicroStoreTableRouter {
         self.resolve_shard_engine(&shard)
     }
 
-    /// Create `schema` deterministically on the healthy shard owning `schema.id`.
-    /// Creates a user table from an id-less `spec`. In direct mode this agent's table catalog is
-    /// the id authority (#889): the id comes from [`TableIdCatalog`] over every table it holds.
+    /// Replaces the embedded (direct-mode) id catalog with the cluster's controller catalog.
+    #[must_use]
+    pub fn with_table_id_authority(mut self, table_ids: Arc<dyn TableIdAuthorityPort>) -> Self {
+        self.table_ids = table_ids;
+        self
+    }
+
+    /// Creates a user table from an id-less `spec`; the id comes from the router's
+    /// [`TableIdAuthorityPort`] (#889). Enrolled agents fail closed: user DDL goes to the controller.
     pub fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         spec.validate()?;
         let _ddl = self.ddl_lock.lock();
-        let max_assigned = self.list_tables()?.last().map_or(0, |s| s.id.get());
         let mut schema = spec
             .clone()
-            .into_schema(TableIdCatalog::next_user_id(0, max_assigned)?);
+            .into_schema(self.table_ids.user_table_id(self)?);
         if schema.incarnation == 0 {
             schema.incarnation = allocate_table_incarnation();
         }
@@ -239,7 +247,7 @@ impl MicroStoreTableRouter {
         self.lookup_schema_by_name_inner(name)
     }
 
-    fn lookup_schema_by_name_inner(&self, name: &TableName) -> Result<TableSchema> {
+    pub(super) fn lookup_schema_by_name_inner(&self, name: &TableName) -> Result<TableSchema> {
         if let Some(cached_id) = self.name_index.get(name.as_str()) {
             match self
                 .engine_for_table(cached_id)
@@ -484,58 +492,6 @@ impl TableSplitPort for MicroStoreTableRouter {
             }
             Err(err) => Err(err),
         }
-    }
-}
-
-impl PlatformTableEnsurePort for MicroStoreTableRouter {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        req.validate()?;
-        self.router.primary_shard().runtime().require_healthy()?;
-
-        let _ddl = self.ddl_lock.lock();
-        model::io::with_class(Class::Control, || {
-            // Agent-local platform ids stay below the catalog's user range (#889).
-            let mut next_id =
-                TableIdCatalog::next_local_platform_id(self.list_tables()?.iter().map(|s| s.id))?;
-            let mut ensured = Vec::with_capacity(req.tables.len());
-
-            for spec in &req.tables {
-                let table_name = TableName::parse(&spec.name)?;
-                match self.lookup_schema_by_name_inner(&table_name) {
-                    Ok(existing) => {
-                        let eng = self.engine_for_table(existing.id)?;
-                        let migrated = eng.ensure_platform_table_migrated(&existing, spec)?;
-                        ensured.push(EnsuredPlatformTable {
-                            table_id: migrated.id,
-                            name: migrated.name,
-                            service: spec.service,
-                            created: false,
-                        });
-                    }
-                    Err(Error::NotFound) => {
-                        let table_id = next_id;
-                        next_id = TableIdCatalog::next_local_platform_id([table_id])?;
-                        let schema = spec.to_table_schema(table_id, model::time::now_ms())?;
-                        let shard = self.router.pin_key_healthy(&table_id.0.to_be_bytes())?;
-                        let eng = self.resolve_shard_engine(&shard)?;
-                        eng.create_table(&schema)?;
-                        self.name_index.insert(schema.name.clone(), schema.id);
-                        ensured.push(EnsuredPlatformTable {
-                            table_id: schema.id,
-                            name: schema.name,
-                            service: spec.service,
-                            created: true,
-                        });
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            Ok(EnsurePlatformTablesReply { tables: ensured })
-        })
     }
 }
 

@@ -14,6 +14,8 @@ mod meta_guards;
 mod parity_guards;
 #[path = "architecture/ssot_guards.rs"]
 mod ssot_guards;
+#[path = "architecture/table_id_guards.rs"]
+mod table_id_guards;
 
 use serde_json::Value;
 use std::{

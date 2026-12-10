@@ -11,6 +11,7 @@ mod dto;
 mod dto_gsi;
 mod dto_hybrid;
 pub mod expr;
+mod id_authority;
 mod id_catalog;
 pub mod item;
 pub mod json_codec;
@@ -83,6 +84,9 @@ pub use expr::{
     KeyCondition, MAX_EXPR_ATTR_NAMES, MAX_EXPR_ATTR_VALUES, MAX_EXPR_BYTES, MAX_EXPR_DEPTH,
     MAX_QUERY_LIMIT, MAX_SCAN_SEGMENTS, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
     ScanReq, ScanResp, UpdateExpr, UpdateItemReq, UpdateItemResp,
+};
+pub use id_authority::{
+    EmbeddedTableIdCatalog, LocalTableIds, TableIdAuthorityPort, UnreachableTableIdAuthority,
 };
 pub use id_catalog::{
     MAX_PLATFORM_TABLE_IDS, PlatformTableIdRecord, PlatformTableIdRecordV1, TableIdCatalog,
