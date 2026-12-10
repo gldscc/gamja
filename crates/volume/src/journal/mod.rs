@@ -338,7 +338,10 @@ impl Shard {
         u128::from_be_bytes(first16) >> 1
     }
 
-    fn stage_checkpoint_cursor(
+    /// Stage only the durable checkpoint cursor update without charging transaction write budget
+    /// for its committed-guard check. Callers that advance the cut must also retire covered
+    /// batch-head overrides in the same transaction.
+    fn stage_checkpoint_cursor_only(
         &self,
         tx: &mut Transaction<'_>,
         start: Cursor,
@@ -349,13 +352,29 @@ impl Shard {
                 "checkpoint transaction belongs to another store",
             ));
         }
-        let saved = tx.get(&self.identity.checkpoint_key())?;
+        let key = self.identity.checkpoint_key();
+        if tx.has_pending_prefix(&key) {
+            return Err(Error::corruption(
+                "durable checkpoint and shard cut disagree",
+            ));
+        }
+        let saved = tx.get_committed(&key)?;
         if self.identity.read_cursor(saved.as_deref())? != start {
             return Err(Error::corruption(
                 "durable checkpoint and shard cut disagree",
             ));
         }
-        self.identity.put_cursor(tx, cursor)?;
+        self.identity.put_cursor(tx, cursor)
+    }
+
+    #[cfg(test)]
+    fn stage_checkpoint_cursor(
+        &self,
+        tx: &mut Transaction<'_>,
+        start: Cursor,
+        cursor: Cursor,
+    ) -> Result<()> {
+        self.stage_checkpoint_cursor_only(tx, start, cursor)?;
         self.retire_checkpointed_heads(tx, cursor.sequence)
     }
 

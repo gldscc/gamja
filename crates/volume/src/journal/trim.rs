@@ -13,18 +13,40 @@
 
 use super::{
     Shard,
-    format::{Cursor, Removal},
+    format::{BATCH_HEAD_KEY_BYTES, Cursor, Removal},
     offsets, proof,
 };
-use crate::{Error, Result, Transaction, tree::ScanPage};
-use std::time::Duration;
+use crate::{Error, Limits, Result, Transaction, budget::WriteCost, tree::ScanPage};
+use std::{collections::VecDeque, time::Duration};
 
 const TRIM_WRITER_WAIT: Duration = Duration::from_secs(5);
 /// Overrides scanned per page; live overrides above the checkpoint are bounded by the proof ring.
 const HEAD_SCAN_PAGE: usize = 16;
 
-/// Obsolete override keys in one scan page, and the cursor to continue after, if any.
-type HeadPage = (Vec<Vec<u8>>, Option<Vec<u8>>);
+/// Durable batch-head override on one shard, keyed by the sequence whose checkpoint retires it.
+pub(in crate::journal) struct PendingHead {
+    pub(in crate::journal) retire_at: u64,
+    pub(in crate::journal) key: [u8; BATCH_HEAD_KEY_BYTES],
+}
+
+/// Obsolete overrides in one scan page, and the cursor to continue after, if any.
+type HeadPage = (Vec<PendingHead>, Option<Vec<u8>>);
+
+/// Exact `Transaction` write cost of deleting `count` batch-head override keys.
+pub(in crate::journal) const fn head_delete_cost(count: usize) -> WriteCost {
+    WriteCost {
+        operations: count,
+        bytes: count.saturating_mul(BATCH_HEAD_KEY_BYTES),
+    }
+}
+
+/// Maximum batch-head override deletions that fit inside one `Store` write transaction.
+fn max_head_deletes_per_tx(limits: &Limits) -> usize {
+    limits
+        .max_write_operations
+        .min(limits.max_write_bytes / BATCH_HEAD_KEY_BYTES)
+        .min(HEAD_SCAN_PAGE)
+}
 
 impl Shard {
     /// Remove every publication after sequence `keep`, rewinding the shard's committed cursor.
@@ -168,32 +190,59 @@ impl Shard {
             .map_or(declared, |members| usize::from(members).min(declared)))
     }
 
+    /// Collect every batch-head override on this shard whose surviving members are all at or
+    /// below `through`, ordered by `retire_at` ascending, without charging `tx` write budget.
+    pub(in crate::journal) fn pending_heads_through(
+        &self,
+        tx: &Transaction<'_>,
+        through: u64,
+    ) -> Result<VecDeque<PendingHead>> {
+        if through == 0 || !tx.may_contain_prefix(&self.identity.batch_head_prefix()) {
+            return Ok(VecDeque::new());
+        }
+        let mut heads = Vec::new();
+        let mut after = self.identity.batch_head_key(0).to_vec();
+        loop {
+            let (obsolete, next) = {
+                let page = tx.scan_unbudgeted(Some(&after), HEAD_SCAN_PAGE)?;
+                self.obsolete_heads(&page, through)?
+            };
+            heads.extend(obsolete);
+            let Some(next) = next else {
+                break;
+            };
+            after = next;
+        }
+        heads.sort_unstable_by_key(|head| (head.retire_at, head.key));
+        Ok(heads.into())
+    }
+
     /// Stage, in the checkpoint transaction advancing the cut to `through`, the deletion of every
     /// override whose surviving members are all at or below `through`.
+    #[cfg(test)]
     pub(super) fn retire_checkpointed_heads(
         &self,
         tx: &mut Transaction<'_>,
         through: u64,
     ) -> Result<()> {
-        let mut after = self.identity.batch_head_key(0).to_vec();
-        loop {
-            let (obsolete, next) = {
-                let page = tx.scan(Some(&after), HEAD_SCAN_PAGE)?;
-                self.obsolete_heads(&page, through)?
-            };
-            for key in &obsolete {
-                tx.delete(key)?;
-            }
-            let Some(next) = next else {
-                return Ok(());
-            };
-            after = next;
+        for head in self.pending_heads_through(tx, through)? {
+            tx.delete(&head.key)?;
         }
+        Ok(())
     }
 
-    /// Delete overrides already covered by the durable checkpoint `through` at recovery, one
-    /// bounded page per transaction, so residue from earlier stores cannot accumulate.
+    /// Delete overrides already covered by the durable checkpoint `through` at recovery, bounded
+    /// per transaction by `store.limits()`, so residue from earlier stores cannot accumulate.
     pub(super) fn retire_residual_heads(&self, through: u64) -> Result<()> {
+        if through == 0
+            || !self
+                .store
+                .snapshot()?
+                .may_contain_prefix(&self.identity.batch_head_prefix())
+        {
+            return Ok(());
+        }
+        let max_per_tx = max_head_deletes_per_tx(self.store.limits());
         let mut after = self.identity.batch_head_key(0).to_vec();
         loop {
             let (obsolete, next) = {
@@ -201,9 +250,14 @@ impl Shard {
                 self.obsolete_heads(&page, through)?
             };
             if !obsolete.is_empty() {
-                self.store.transaction_wait(TRIM_WRITER_WAIT, |tx| {
-                    obsolete.iter().try_for_each(|key| tx.delete(key))
-                })?;
+                if max_per_tx == 0 {
+                    head_delete_cost(1).check(self.store.limits().write_limit())?;
+                }
+                for chunk in obsolete.chunks(max_per_tx) {
+                    self.store.transaction_wait(TRIM_WRITER_WAIT, |tx| {
+                        chunk.iter().try_for_each(|head| tx.delete(&head.key))
+                    })?;
+                }
             }
             let Some(next) = next else {
                 return Ok(());
@@ -228,10 +282,49 @@ impl Shard {
                 .identity
                 .decode_batch_head(Some(value))?
                 .ok_or_else(|| Error::corruption("empty shard batch head"))?;
-            if start.saturating_add(u64::from(members) - 1) <= through {
-                obsolete.push(key.clone());
+            let retire_at = start.saturating_add(u64::from(members) - 1);
+            if retire_at <= through {
+                let fixed_key: [u8; BATCH_HEAD_KEY_BYTES] = key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::corruption("invalid shard batch head key length"))?;
+                obsolete.push(PendingHead {
+                    retire_at,
+                    key: fixed_key,
+                });
             }
         }
         Ok((obsolete, page.next_cursor.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_head_deletes_per_tx_bounds_by_ops_bytes_and_page() {
+        assert_eq!(max_head_deletes_per_tx(&Limits::default()), HEAD_SCAN_PAGE);
+        assert_eq!(
+            max_head_deletes_per_tx(&Limits {
+                max_write_operations: 3,
+                ..Limits::default()
+            }),
+            3
+        );
+        assert_eq!(
+            max_head_deletes_per_tx(&Limits {
+                max_write_bytes: 2 * BATCH_HEAD_KEY_BYTES + 6,
+                ..Limits::default()
+            }),
+            2
+        );
+        assert_eq!(
+            max_head_deletes_per_tx(&Limits {
+                max_write_bytes: BATCH_HEAD_KEY_BYTES - 1,
+                ..Limits::default()
+            }),
+            0
+        );
     }
 }
