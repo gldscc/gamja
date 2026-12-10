@@ -6,7 +6,7 @@ use contracts::{
     puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
-use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
+use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use objects::{
     BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
     encode_branch_object_key,
@@ -329,15 +329,15 @@ impl ObjectService for BranchObjectRouter {
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        if let Some((sel, inner_src)) = Self::split_key(source)? {
-            let inner_dst = Self::split_key(destination)?.map_or(destination, |(_, d)| d);
-            return self.backend.resolve(dataset)?.rename_object_branch(
-                dataset,
-                inner_src,
-                inner_dst,
-                Some(&sel),
-            );
+        match (Self::split_key(source)?, Self::split_key(destination)?) {
+            (None, None) => self.inner.rename_object(dataset, source, destination),
+            (Some((src_sel, inner_src)), Some((dst_sel, inner_dst))) if src_sel == dst_sel => self
+                .backend
+                .resolve(dataset)?
+                .rename_object_branch(dataset, inner_src, inner_dst, Some(&src_sel)),
+            _ => Err(Error::InvalidArgument(
+                "rename source and destination must use the same branch selector".into(),
+            )),
         }
-        self.inner.rename_object(dataset, source, destination)
     }
 }
