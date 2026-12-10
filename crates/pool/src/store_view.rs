@@ -97,185 +97,77 @@ impl StoreTelemetryView for Store {
     }
 }
 
-impl ReadSnapshotPort for Pool {
-    fn snapshot(&self) -> Result<Snapshot> {
-        self.store.snapshot()
-    }
+// Forward the complete public read capabilities together, always using explicit trait dispatch.
+// This keeps probe and admission semantics in the underlying Store implementation.
+macro_rules! forward_read_views {
+    ($ty:ty, |$this:ident| $target:expr) => {
+        impl ReadSnapshotPort for $ty {
+            fn snapshot(&$this) -> Result<Snapshot> {
+                ReadSnapshotPort::snapshot($target)
+            }
 
-    fn generation(&self) -> Result<u64> {
-        self.store.generation()
-    }
+            fn generation(&$this) -> Result<u64> {
+                ReadSnapshotPort::generation($target)
+            }
 
-    fn store_id(&self) -> [u8; 16] {
-        self.store.id()
-    }
+            fn store_id(&$this) -> [u8; 16] {
+                ReadSnapshotPort::store_id($target)
+            }
+        }
+
+        impl StoreTelemetryView for $ty {
+            fn store_id(&$this) -> [u8; 16] {
+                StoreTelemetryView::store_id($target)
+            }
+
+            fn is_fenced(&$this) -> bool {
+                StoreTelemetryView::is_fenced($target)
+            }
+
+            fn is_draining(&$this) -> bool {
+                StoreTelemetryView::is_draining($target)
+            }
+
+            fn stats(&$this) -> Result<Stats> {
+                StoreTelemetryView::stats($target)
+            }
+
+            fn probe_stats(&$this) -> Result<Stats> {
+                StoreTelemetryView::probe_stats($target)
+            }
+
+            fn nonblocking_probe_stats(&$this) -> Result<Stats> {
+                StoreTelemetryView::nonblocking_probe_stats($target)
+            }
+
+            fn telemetry(&$this) -> Counters {
+                StoreTelemetryView::telemetry($target)
+            }
+
+            fn memory_telemetry(&$this) -> MemoryTelemetry {
+                StoreTelemetryView::memory_telemetry($target)
+            }
+
+            fn activity(&$this) -> Activity {
+                StoreTelemetryView::activity($target)
+            }
+
+            fn reusable_free_segments(&$this) -> u64 {
+                StoreTelemetryView::reusable_free_segments($target)
+            }
+
+            fn reserve_memory(&$this, bytes: usize) -> Result<MemoryLease> {
+                StoreTelemetryView::reserve_memory($target, bytes)
+            }
+        }
+    };
 }
 
-impl StoreTelemetryView for Pool {
-    fn store_id(&self) -> [u8; 16] {
-        self.store.id()
-    }
-
-    fn is_fenced(&self) -> bool {
-        self.store.is_fenced()
-    }
-
-    fn is_draining(&self) -> bool {
-        self.store.is_draining()
-    }
-
-    fn stats(&self) -> Result<Stats> {
-        self.store.stats()
-    }
-
-    fn probe_stats(&self) -> Result<Stats> {
-        self.store.probe_stats()
-    }
-
-    fn nonblocking_probe_stats(&self) -> Result<Stats> {
-        self.store.nonblocking_probe_stats()
-    }
-
-    fn telemetry(&self) -> Counters {
-        self.store.telemetry()
-    }
-
-    fn memory_telemetry(&self) -> MemoryTelemetry {
-        self.store.memory_telemetry()
-    }
-
-    fn activity(&self) -> Activity {
-        self.store.activity()
-    }
-
-    fn reusable_free_segments(&self) -> u64 {
-        self.store.reusable_free_segments()
-    }
-
-    fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease> {
-        self.store.reserve_memory(bytes)
-    }
-}
-
-impl ReadSnapshotPort for Runtime {
-    fn snapshot(&self) -> Result<Snapshot> {
-        self.pool().snapshot()
-    }
-
-    fn generation(&self) -> Result<u64> {
-        self.pool().generation()
-    }
-
-    fn store_id(&self) -> [u8; 16] {
-        self.pool().id()
-    }
-}
-
-impl StoreTelemetryView for Runtime {
-    fn store_id(&self) -> [u8; 16] {
-        self.pool().id()
-    }
-
-    fn is_fenced(&self) -> bool {
-        self.pool().is_fenced()
-    }
-
-    fn is_draining(&self) -> bool {
-        self.pool().is_draining()
-    }
-
-    fn stats(&self) -> Result<Stats> {
-        self.pool().stats()
-    }
-
-    fn probe_stats(&self) -> Result<Stats> {
-        self.pool().probe_stats()
-    }
-
-    fn nonblocking_probe_stats(&self) -> Result<Stats> {
-        self.pool().nonblocking_probe_stats()
-    }
-
-    fn telemetry(&self) -> Counters {
-        self.pool().telemetry()
-    }
-
-    fn memory_telemetry(&self) -> MemoryTelemetry {
-        self.pool().memory_telemetry()
-    }
-
-    fn activity(&self) -> Activity {
-        self.pool().activity()
-    }
-
-    fn reusable_free_segments(&self) -> u64 {
-        self.pool().reusable_free_segments()
-    }
-
-    fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease> {
-        self.pool().reserve_memory(bytes)
-    }
-}
-
-impl ReadSnapshotPort for Owner {
-    fn snapshot(&self) -> Result<Snapshot> {
-        self.pool().snapshot()
-    }
-
-    fn generation(&self) -> Result<u64> {
-        self.pool().generation()
-    }
-
-    fn store_id(&self) -> [u8; 16] {
-        self.pool().id()
-    }
-}
-
-impl StoreTelemetryView for Owner {
-    fn store_id(&self) -> [u8; 16] {
-        self.pool().id()
-    }
-
-    fn is_fenced(&self) -> bool {
-        self.pool().is_fenced()
-    }
-
-    fn is_draining(&self) -> bool {
-        self.pool().is_draining()
-    }
-
-    fn stats(&self) -> Result<Stats> {
-        self.pool().stats()
-    }
-
-    fn probe_stats(&self) -> Result<Stats> {
-        self.pool().probe_stats()
-    }
-
-    fn nonblocking_probe_stats(&self) -> Result<Stats> {
-        self.pool().nonblocking_probe_stats()
-    }
-
-    fn telemetry(&self) -> Counters {
-        self.pool().telemetry()
-    }
-
-    fn memory_telemetry(&self) -> MemoryTelemetry {
-        self.pool().memory_telemetry()
-    }
-
-    fn activity(&self) -> Activity {
-        self.pool().activity()
-    }
-
-    fn reusable_free_segments(&self) -> u64 {
-        self.pool().reusable_free_segments()
-    }
-
-    fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease> {
-        self.pool().reserve_memory(bytes)
-    }
-}
+forward_read_views!(Pool, |self| self.store.as_ref());
+forward_read_views!(Runtime, |self| self.pool());
+forward_read_views!(Owner, |self| self.runtime().as_ref());
+// Like the erased views, this reports backing-store health, not the shard routing fence.
+forward_read_views!(MicroStoreShard, |self| self.runtime().as_ref());
 
 impl MicroStoreShard {
     /// Encode and commit a pure-KV batch through this shard's replicated [`contracts::storage::KvDurabilityPort`].
@@ -299,66 +191,6 @@ impl MicroStoreShard {
     }
 }
 
-impl ReadSnapshotPort for MicroStoreShard {
-    fn snapshot(&self) -> Result<Snapshot> {
-        self.store.snapshot()
-    }
-
-    fn generation(&self) -> Result<u64> {
-        self.store.generation()
-    }
-
-    fn store_id(&self) -> [u8; 16] {
-        self.store.id()
-    }
-}
-
-impl StoreTelemetryView for MicroStoreShard {
-    fn store_id(&self) -> [u8; 16] {
-        self.store.id()
-    }
-
-    fn is_fenced(&self) -> bool {
-        self.store.is_fenced()
-    }
-
-    fn is_draining(&self) -> bool {
-        self.store.is_draining()
-    }
-
-    fn stats(&self) -> Result<Stats> {
-        self.store.stats()
-    }
-
-    fn probe_stats(&self) -> Result<Stats> {
-        self.store.probe_stats()
-    }
-
-    fn nonblocking_probe_stats(&self) -> Result<Stats> {
-        self.store.nonblocking_probe_stats()
-    }
-
-    fn telemetry(&self) -> Counters {
-        self.store.telemetry()
-    }
-
-    fn memory_telemetry(&self) -> MemoryTelemetry {
-        self.store.memory_telemetry()
-    }
-
-    fn activity(&self) -> Activity {
-        self.store.activity()
-    }
-
-    fn reusable_free_segments(&self) -> u64 {
-        self.store.reusable_free_segments()
-    }
-
-    fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease> {
-        self.store.reserve_memory(bytes)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +198,139 @@ mod tests {
     use model::{DatasetId, Error, ObjectCondition};
     use std::sync::Arc;
     use volume::Limits;
+
+    #[test]
+    fn direct_and_erased_read_views_share_backing_store_capabilities() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let router = MicroStoreRouter::open(
+            crate::MicroStoreConfig::default(),
+            vec![crate::DiskSpec {
+                disk_id: "read-views".into(),
+                control_path: dir.path().join("shards"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+        )?;
+        let shards = router.shards();
+        assert_eq!(shards.len(), 4);
+        let mut identities = std::collections::BTreeSet::new();
+        for shard in shards.iter() {
+            let store = shard.store.as_ref();
+            let snapshot = shard.read_snapshot();
+            let telemetry = shard.telemetry_view();
+            let snapshots: [&dyn ReadSnapshotPort; 6] = [
+                store,
+                shard.pool(),
+                shard.runtime().as_ref(),
+                shard.owner.as_ref(),
+                shard.as_ref(),
+                snapshot.as_ref(),
+            ];
+            let views: [&dyn StoreTelemetryView; 6] = [
+                store,
+                shard.pool(),
+                shard.runtime().as_ref(),
+                shard.owner.as_ref(),
+                shard.as_ref(),
+                telemetry.as_ref(),
+            ];
+            let id = store.id();
+            let generation = store.generation()?;
+            assert!(identities.insert(id));
+            assert_eq!(shard.store_id(), id);
+            let direct_snapshot = shard.snapshot()?;
+            for view in snapshots {
+                assert_eq!(view.store_id(), id);
+                assert_eq!(view.generation()?, generation);
+                let snap = view.snapshot()?;
+                assert_eq!(snap.id(), direct_snapshot.id());
+                assert_eq!(snap.generation(), direct_snapshot.generation());
+                assert_eq!(snap.root(), direct_snapshot.root());
+            }
+            drop(direct_snapshot);
+
+            let expected = store.probe_stats()?;
+            assert_probe_eq(&shard.stats()?, &store.stats()?);
+            assert_probe_eq(&shard.probe_stats()?, &expected);
+            assert_probe_eq(&shard.nonblocking_probe_stats()?, &expected);
+            for view in views {
+                assert_eq!(view.store_id(), id);
+                assert_eq!(view.is_fenced(), store.is_fenced());
+                assert_eq!(view.is_draining(), shard.is_draining());
+                assert_probe_eq(&view.stats()?, &store.stats()?);
+                assert_probe_eq(&view.probe_stats()?, &expected);
+                assert_probe_eq(&view.nonblocking_probe_stats()?, &expected);
+                assert_eq!(
+                    view.reusable_free_segments(),
+                    shard.reusable_free_segments()
+                );
+                for bytes in [0, 1024] {
+                    let lease = view.reserve_memory(bytes)?;
+                    assert_eq!(lease.bytes(), bytes);
+                    assert!(store.owns_memory_lease(&lease));
+                }
+                assert!(matches!(
+                    view.reserve_memory(usize::MAX),
+                    Err(Error::ResourceExhausted(_))
+                ));
+            }
+            assert_cached_probes_while_writer_holds_group(shard, &views, &expected)?;
+            let lease = shard.reserve_memory(1024)?;
+            assert!(store.owns_memory_lease(&lease));
+            assert_eq!(lease.bytes(), 1024);
+            assert!(matches!(
+                shard.reserve_memory(usize::MAX),
+                Err(Error::ResourceExhausted(_))
+            ));
+
+            // A routing fence is distinct from the backing Store health reported by the ports.
+            assert!(shard.fence("test routing fence"));
+            assert!(shard.is_fenced());
+            assert!(!StoreTelemetryView::is_fenced(shard.as_ref()));
+            assert!(!telemetry.is_fenced());
+        }
+        Ok(())
+    }
+
+    fn assert_cached_probes_while_writer_holds_group(
+        shard: &MicroStoreShard,
+        views: &[&dyn StoreTelemetryView],
+        expected: &Stats,
+    ) -> Result<()> {
+        // Hold a physical writer without modifying data. Each nonblocking probe must
+        // complete from the cached sample before the writer releases the group lock.
+        let held = shard.store.begin_write()?;
+        std::thread::scope(|scope| {
+            let (done, completed) = std::sync::mpsc::channel();
+            scope.spawn(move || -> Result<()> {
+                assert_probe_eq(&shard.nonblocking_probe_stats()?, expected);
+                for view in views {
+                    assert_probe_eq(&view.nonblocking_probe_stats()?, expected);
+                }
+                done.send(()).map_err(Error::backend)
+            });
+            // A watchdog, not a latency budget: release the writer even if a regression
+            // incorrectly attempts a blocking probe, so the test cannot deadlock.
+            let result = completed.recv_timeout(std::time::Duration::from_secs(10));
+            drop(held);
+            result.map_err(Error::backend)
+        })
+    }
+
+    fn assert_probe_eq(actual: &Stats, expected: &Stats) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.generation, expected.generation);
+        assert_eq!(actual.app_root, expected.app_root);
+        assert_eq!(actual.fenced, expected.fenced);
+        assert_eq!(actual.devices.len(), expected.devices.len());
+        for (actual, expected) in actual.devices.iter().zip(&expected.devices) {
+            assert_eq!(actual.uuid, expected.uuid);
+            assert_eq!(actual.capacity, expected.capacity);
+            assert_eq!(actual.observed_capacity, expected.observed_capacity);
+            assert_eq!(actual.probe_error, expected.probe_error);
+        }
+    }
 
     #[test]
     fn read_views_and_object_service_sentinel_rejector_work_end_to_end() -> Result<()> {
