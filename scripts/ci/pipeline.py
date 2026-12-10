@@ -5,10 +5,12 @@ Subcommands:
   check-workflow   Verify crate-group coverage, the LPT plan (spread, partitions) and the ci.yml
                    job topology (expanded PR job count <= 12, required names, no archive hops).
   plan             Print the LPT plan for the six `test (N)` jobs, or one job with --job.
-  run-job          Build and run one `test (N)` job: its crate units under both the fast and the
-                   durability profiles, plus the deploy+metrics unit when the plan assigns it.
+  run-job          Build and run one `test (N)` job: its crate units (whole packages or nextest
+                   partition shards) under both the fast and the durability profiles, plus the
+                   deploy and metrics units when the plan assigns them.
   parallel         Run independent commands concurrently and fail if any of them fails.
-  update-timings   Merge measured per-package nextest timings from run-job reports into the manifest.
+  measure          Rewrite the manifest from CI run-job reports, JUnit and raw job logs, taking the
+                   per-unit maximum over every attempt given.
   seed-timings     Add a locally measured seed for workspace packages missing from the manifest.
 """
 from __future__ import annotations
@@ -112,21 +114,38 @@ PR_JOBS: dict[str, str | None] = {
 }
 REQUIRED_GATES = ("fmt", "web", "lint", "test-and-deploy")
 
-# The deploy+metrics unit: MSA binary build, deploy render, Helm and script smoke, Compose
-# smoke, CI metrics collect/compare. `gamja` integration tests spawn every MSA binary from
-# `target/debug`, so both units share one `cargo build --workspace --bins` in the same job.
-DEPLOY_UNIT = "deploy-metrics"
-MSA_UNITS = frozenset({"gamja", DEPLOY_UNIT})
+# Fixed (non-package) units. `deploy`: deploy render, Helm and script smoke, Compose smoke.
+# `metrics`: CI metrics hotpath, ci_metrics tests, collect/compare and the sticky comment.
+# Both consume every MSA binary, and `gamja` integration tests spawn them from `target/debug`,
+# so each job holding one of MSA_UNITS pays one `cargo build --workspace --bins`. The planner
+# keeps MSA units in distinct jobs: each is a long serial tail behind that build, and running
+# the three tails in parallel beats co-locating them on one critical-path job.
+DEPLOY_UNIT = "deploy"
+METRICS_UNIT = "metrics"
+FIXED_UNITS = (DEPLOY_UNIT, METRICS_UNIT)
+MSA_UNITS = frozenset({"gamja", DEPLOY_UNIT, METRICS_UNIT})
 
-# Tests owned by the deploy+metrics unit instead of the bench package's fast run.
+# A package unit whose modeled cost exceeds this is split into nextest `count:k/N` partition
+# shards placed on distinct jobs (smallest N that brings each shard under the threshold).
+# Every shard compiles the whole package and lists all N partitions before running its own,
+# proving in-job that the shards are pairwise disjoint and their union is the unsharded list.
+SPLIT_THRESHOLD_SECS = 90.0
+
+# run-job report artifact. Producer (ci.yml upload) and consumer (`measure --reports`) share
+# this name so every attempt keeps its own JUnit, timing and CPU report.
+REPORT_ARTIFACT = "test-report"
+REPORT_ARTIFACT_YML = REPORT_ARTIFACT + "-${{ github.run_attempt }}-${{ matrix.job }}"
+
+# Tests owned by the metrics unit instead of the bench package's fast run.
 # Partition invariant (checked by `verify_partitions` and `sync_nextest_filters.sh --check`):
-#   fast runs use `-E "default() - (<METRICS_TEST_FILTER>)"`, the deploy+metrics unit runs
+#   fast runs use `-E "default() - (<METRICS_TEST_FILTER>)"`, the metrics unit runs
 #   `-E "default() & (<METRICS_TEST_FILTER>)"` under profile.fast, and durability runs
-#   profile.durability (`all() - profile.fast`), each over a disjoint package set whose
-#   union is the workspace. Hence the union of all six jobs equals the unsharded run.
+#   profile.durability (`all() - profile.fast`), each over a disjoint package set (or the
+#   disjoint `count:k/N` shards of one package) whose union is the workspace. Hence the
+#   union of all six jobs equals the unsharded run.
 METRICS_TEST_FILTER = "package(bench) & binary(ci_metrics)"
 
-# Binaries staged by the deploy+metrics unit for deploy.py and metrics.py.
+# Binaries staged by the MSA units for deploy.py and metrics.py.
 STAGED_BINARIES: tuple[str, ...] = (
     "gamja",
     "gamja-controller",
@@ -146,6 +165,18 @@ STAGED_BINARIES: tuple[str, ...] = (
     "gamja-csi",
     "gamja-ci-metrics",
 )
+
+
+def report_artifact_name(attempt: int | str, job: int | str) -> str:
+    return f"{REPORT_ARTIFACT}-{attempt}-{job}"
+
+
+def runner_cpus() -> int:
+    """CPUs this process may run on (cgroup/affinity aware), used for nextest and Cargo jobs."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:  # macOS
+        return max(1, os.cpu_count() or 1)
 
 
 def fast_filter_expr() -> str:
@@ -197,17 +228,60 @@ def load_timings(path: pathlib.Path = TIMINGS_PATH) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+PROFILES = ("fast", "durability")
+
+
+def unit_package(unit: str) -> str | None:
+    """The package a unit tests (`pool`, or `contracts` for shard `contracts:1/2`)."""
+    return None if unit in FIXED_UNITS else unit.split(":", 1)[0]
+
+
+def unit_partition(unit: str) -> str | None:
+    """The nextest `--partition` of a shard unit (`contracts:1/2` -> `count:1/2`)."""
+    return f"count:{unit.split(':', 1)[1]}" if ":" in unit else None
+
+
+def _shard_cost(pkg: str, shards: int, timings: dict[str, Any]) -> float:
+    """Compile of the whole package plus its test wall: serial seconds over the runner CPUs,
+    bounded below by the longest single test of each profile."""
+    u = timings["units"][pkg]
+    cpus = float(timings["runner_cpus"])
+    return float(u["compile"]) + sum(
+        max(float(u[p]) / shards / cpus, float(u.get(f"{p}_max", 0.0))) for p in PROFILES
+    )
+
+
+def split_count(pkg: str, timings: dict[str, Any]) -> int:
+    """Smallest shard count that brings each shard under SPLIT_THRESHOLD_SECS, stopping where
+    another shard no longer helps (one test dominates) or at one shard per job."""
+    best = _shard_cost(pkg, 1, timings)
+    for n in range(2, TEST_JOBS + 1):
+        if best <= SPLIT_THRESHOLD_SECS:
+            return n - 1
+        cost = _shard_cost(pkg, n, timings)
+        if cost >= best - 1e-9:
+            return n - 1
+        best = cost
+    return TEST_JOBS
+
+
+def plan_units(timings: dict[str, Any]) -> list[str]:
+    units: list[str] = list(timings.get("fixed_units", {}))
+    for pkg in timings["units"]:
+        n = split_count(pkg, timings)
+        units.extend([pkg] if n == 1 else [f"{pkg}:{k}/{n}" for k in range(1, n + 1)])
+    return sorted(units)
+
+
 def unit_cost(name: str, timings: dict[str, Any]) -> float:
     """Wall seconds a unit adds to its job, including its own test-target compile."""
     fixed = timings.get("fixed_units", {})
     if name in fixed:
         return float(fixed[name])
-    u = timings["units"][name]
-    return (
-        float(u["compile"])
-        + float(u["fast"]) / float(timings["test_threads"])
-        + float(u["durability"]) / float(timings["durability_threads"])
-    )
+    pkg = unit_package(name)
+    assert pkg is not None
+    shards = int(name.rsplit("/", 1)[1]) if ":" in name else 1
+    return _shard_cost(pkg, shards, timings)
 
 
 def job_load(units: list[str], timings: dict[str, Any]) -> float:
@@ -226,6 +300,18 @@ def job_load(units: list[str], timings: dict[str, Any]) -> float:
     return load
 
 
+def _exclusive_group(unit: str) -> str | None:
+    """Units of one group never share a job: the MSA units, and the shards of one package."""
+    if unit in MSA_UNITS:
+        return "msa"
+    return f"shards:{unit_package(unit)}" if ":" in unit else None
+
+
+def _fits(job: list[str], unit: str) -> bool:
+    group = _exclusive_group(unit)
+    return group is None or all(_exclusive_group(u) != group for u in job)
+
+
 def _spread(loads: list[float]) -> float:
     return (max(loads) - min(loads)) / max(loads) if loads and max(loads) > 0 else 0.0
 
@@ -233,19 +319,24 @@ def _spread(loads: list[float]) -> float:
 def plan_test_jobs(timings: dict[str, Any], jobs: int = TEST_JOBS) -> dict[str, Any]:
     """Pack units into `jobs` by longest-processing-time, then refine with single moves/swaps.
 
-    The MSA units are co-located (they share one binary build). Every other unit is placed
-    largest-first on the job whose resulting load is smallest; a deterministic local search
-    then moves or swaps single units out of the heaviest / into the lightest job while the
-    max-min spread shrinks.
+    Each MSA unit seeds its own job (they pay the binary build per job and run their tails in
+    parallel). Every other unit is placed largest-first on the job whose resulting load is
+    smallest, never next to a sibling shard; a deterministic local search then moves or swaps
+    single units out of the heaviest / into the lightest job while the max-min spread shrinks.
     """
-    if jobs < 1:
-        raise ValueError("jobs must be >= 1")
-    units = sorted(set(timings["units"]) | set(timings.get("fixed_units", {})))
+    units = plan_units(timings)
+    msa = sorted(u for u in units if u in MSA_UNITS)
+    if jobs < max(1, len(msa)):
+        raise ValueError(f"jobs must be >= {max(1, len(msa))}")
     assignments: list[list[str]] = [[] for _ in range(jobs)]
-    assignments[0].extend(u for u in units if u in MSA_UNITS)
+    for i, unit in enumerate(msa):
+        assignments[i].append(unit)
     rest = sorted((u for u in units if u not in MSA_UNITS), key=lambda u: (-unit_cost(u, timings), u))
     for unit in rest:
-        best = min(range(jobs), key=lambda j: (job_load(assignments[j] + [unit], timings), j))
+        best = min(
+            (j for j in range(jobs) if _fits(assignments[j], unit)),
+            key=lambda j: (job_load(assignments[j] + [unit], timings), j),
+        )
         assignments[best].append(unit)
 
     def spread_abs(a: list[list[str]]) -> float:
@@ -266,16 +357,19 @@ def plan_test_jobs(timings: dict[str, Any], jobs: int = TEST_JOBS) -> dict[str, 
                     continue
                 cand = [list(x) for x in assignments]
                 cand[i].remove(u)
-                cand[j].append(u)
-                val = spread_abs(cand)
-                if val < best_val:
-                    best_cand, best_val = cand, val
+                if _fits(cand[j], u):
+                    cand[j].append(u)
+                    val = spread_abs(cand)
+                    if val < best_val:
+                        best_cand, best_val = cand, val
                 for v in sorted(assignments[j]):
                     if v in MSA_UNITS:
                         continue
                     cand = [list(x) for x in assignments]
                     cand[i].remove(u)
                     cand[j].remove(v)
+                    if not (_fits(cand[i], v) and _fits(cand[j], u)):
+                        continue
                     cand[i].append(v)
                     cand[j].append(u)
                     val = spread_abs(cand)
@@ -304,8 +398,11 @@ def verify_partitions(
     """Prove that the six jobs together run exactly the unsharded workspace test set.
 
     Every job runs `cargo nextest run -p <its packages>` under profile.fast (minus the metrics
-    filter) and profile.durability, so the union equals `--workspace` iff the package sets are a
-    partition of the workspace; the metrics complement runs exactly once in the deploy+metrics unit.
+    filter) and profile.durability, and each shard runs `-p <pkg> --partition count:k/N` under
+    the same profiles. The union equals `--workspace` iff every package is covered by exactly
+    one whole unit or by exactly the shards 1..N of one N (nextest assigns every listed test to
+    exactly one `count:k/N`; run-job re-proves that on the built list), and the metrics
+    complement runs exactly once in the metrics unit.
     """
     errors: list[str] = []
     missing_timing = sorted(packages - set(timings["units"]))
@@ -320,16 +417,30 @@ def verify_partitions(
     if len(plan["assignments"]) != TEST_JOBS:
         errors.append(f"plan has {len(plan['assignments'])} test jobs, expected {TEST_JOBS}")
     owner: dict[str, int] = {}
+    covers: dict[str, list[str]] = {}
     for idx, units in enumerate(plan["assignments"], start=1):
         for u in units:
             if u in owner:
                 errors.append(f"unit `{u}` packed into both test ({owner[u]}) and test ({idx})")
             owner[u] = idx
-    uncovered = sorted((packages | {DEPLOY_UNIT}) - set(owner))
+            pkg = unit_package(u)
+            if pkg is not None:
+                covers.setdefault(pkg, []).append(u)
+        groups = [g for g in (_exclusive_group(u) for u in units) if g is not None]
+        for g in sorted({g for g in groups if groups.count(g) > 1}):
+            errors.append(f"test ({idx}) holds more than one `{g}` unit")
+    for pkg in sorted(packages):
+        got = sorted(covers.get(pkg, []))
+        if got == [pkg]:
+            continue
+        n = int(got[0].rsplit("/", 1)[1]) if got and ":" in got[0] else 0
+        if not got:
+            errors.append(f"package `{pkg}` not packed into any test job")
+        elif n < 2 or got != sorted(f"{pkg}:{k}/{n}" for k in range(1, n + 1)):
+            errors.append(f"package `{pkg}` is not covered exactly once (units {got})")
+    uncovered = sorted(set(FIXED_UNITS) - set(owner))
     if uncovered:
-        errors.append(f"units not packed into any test job: {', '.join(uncovered)}")
-    if len({owner.get(u) for u in MSA_UNITS}) != 1:
-        errors.append(f"MSA units {sorted(MSA_UNITS)} must share one test job")
+        errors.append(f"fixed units not packed into any test job: {', '.join(uncovered)}")
     if plan["spread"] > max_spread:
         errors.append(
             f"LPT spread {plan['spread']:.1%} exceeds {max_spread:.0%} (loads {plan['loads_secs']})"
@@ -350,7 +461,7 @@ def validate_metrics_partition(nextest_toml_text: str, durability_filter_text: s
     if METRICS_TEST_FILTER in nextest_toml_text:
         errors.append(
             f".config/nextest.toml must not keep a dead override for `{METRICS_TEST_FILTER}` "
-            "(owned exclusively by the deploy+metrics unit)"
+            "(owned exclusively by the metrics unit)"
         )
     return errors
 
@@ -477,14 +588,22 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     if lint.count("cargo clippy") != 1:
         errors.append("ci.yml `lint` must run exactly one workspace-wide clippy")
 
+    report_uploads = 0
     for idx, line in enumerate(ci_yml_text.splitlines()):
         if re.match(r"^\s*uses:\s*actions/upload-artifact@", line):
             tail = "\n".join(ci_yml_text.splitlines()[idx + 1 : idx + 10])
             name = re.search(r"^\s+name:\s*(.+?)\s*$", tail, re.MULTILINE)
-            if name and ("run_attempt" in name.group(1) or "-attempt-" in name.group(1)):
-                errors.append(f"ci.yml line {idx + 1}: attempt-scoped artifact name `{name.group(1)}`")
+            if name and name.group(1).startswith(REPORT_ARTIFACT):
+                report_uploads += 1
+                if name.group(1) != REPORT_ARTIFACT_YML:
+                    errors.append(
+                        f"ci.yml line {idx + 1}: run-job report artifact must be named "
+                        f"`{REPORT_ARTIFACT_YML}` (one per attempt, read by `measure`), got `{name.group(1)}`"
+                    )
             if not re.search(r"^\s+overwrite:\s*true\s*$", tail, re.MULTILINE):
                 errors.append(f"ci.yml line {idx + 1}: upload-artifact must set `overwrite: true`")
+    if report_uploads != 1 or REPORT_ARTIFACT_YML not in test:
+        errors.append(f"ci.yml `test` must upload exactly one `{REPORT_ARTIFACT_YML}` artifact")
     return errors
 
 
@@ -527,6 +646,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     out = {
         "units": " ".join(units),
         "has_deploy": str(DEPLOY_UNIT in units).lower(),
+        "has_metrics": str(METRICS_UNIT in units).lower(),
         "load_secs": str(plan["loads_secs"][args.job - 1]),
     }
     gh_out = os.environ.get("GITHUB_OUTPUT")
@@ -642,79 +762,150 @@ def parse_junit_by_package(junit_path: pathlib.Path) -> dict[str, float]:
     return sums
 
 
-def count_listed_tests(list_json_path: pathlib.Path) -> int:
+def listed_test_ids(list_json_path: pathlib.Path) -> set[str]:
+    """Test IDs (`<binary-id> <test name>`) that match the filters in a `nextest list` JSON."""
     if not list_json_path.is_file():
-        return 0
+        return set()
     data = json.loads(list_json_path.read_text(encoding="utf-8") or "{}")
-    n = 0
-    for suite in data.get("rust-suites", {}).values():
-        for case in suite.get("testcases", {}).values():
-            if case.get("filter-match", {}).get("status") == "matches":
-                n += 1
-    return n
+    return {
+        f"{binary_id} {name}"
+        for binary_id, suite in data.get("rust-suites", {}).items()
+        for name, case in suite.get("testcases", {}).items()
+        if case.get("filter-match", {}).get("status") == "matches"
+    }
+
+
+def count_listed_tests(list_json_path: pathlib.Path) -> int:
+    return len(listed_test_ids(list_json_path))
+
+
+def partition_errors(full: set[str], shards: list[set[str]]) -> list[str]:
+    """Exactly-once proof for `count:k/N`: shards pairwise disjoint and their union is `full`."""
+    errors: list[str] = []
+    seen: dict[str, int] = {}
+    for k, ids in enumerate(shards, start=1):
+        for t in sorted(ids):
+            if t in seen:
+                errors.append(f"`{t}` listed in partitions {seen[t]} and {k}")
+            seen[t] = k
+    missing = sorted(full - set(seen))
+    extra = sorted(set(seen) - full)
+    if missing:
+        errors.append(f"{len(missing)} tests in no partition, e.g. `{missing[0]}`")
+    if extra:
+        errors.append(f"{len(extra)} partitioned tests not in the unpartitioned list, e.g. `{extra[0]}`")
+    return errors
+
+
+def _unit_tag(unit: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", unit)
 
 
 def cmd_run_job(args: argparse.Namespace) -> int:
     timings = load_timings(pathlib.Path(args.timings))
     plan = plan_test_jobs(timings)
     units = plan["assignments"][args.job - 1]
-    packages = sorted(u for u in units if u in timings["units"])
-    has_deploy = DEPLOY_UNIT in units
+    packages = sorted(u for u in units if unit_package(u) is not None and unit_partition(u) is None)
+    shards = sorted(u for u in units if unit_partition(u) is not None)
     workspace = pathlib.Path(args.workspace).resolve()
     temp = pathlib.Path(args.temp_dir).resolve()
     temp.mkdir(parents=True, exist_ok=True)
     bin_dir = temp / "msa-bins"
     cfg = args.config_file
+    cpus = runner_cpus()
     runner = JobRunner()
-    print(f"test ({args.job}): units={units} planned_load={plan['loads_secs'][args.job - 1]}s")
+    print(
+        f"test ({args.job}): units={units} planned_load={plan['loads_secs'][args.job - 1]}s "
+        f"runner_cpus={cpus}"
+    )
 
+    # Size Cargo and nextest to the runner instead of inherited defaults.
+    base_env = {**os.environ, "CARGO_BUILD_JOBS": str(cpus)}
     cpu_start, wall_start = read_proc_stat(), time.monotonic()
     failed: list[str] = []
 
     if MSA_UNITS & set(units):
-        if runner.phase("msa-bins", ["cargo", "build", "--locked", "--workspace", "--bins"]) != 0:
+        if runner.phase("msa-bins", ["cargo", "build", "--locked", "--workspace", "--bins"], env=base_env) != 0:
             failed.append("msa-bins")
         else:
             bin_dir.mkdir(parents=True, exist_ok=True)
             for b in STAGED_BINARIES:
                 shutil.copy2(workspace / "target" / "debug" / b, bin_dir / b)
 
-    pkg_args = [x for p in packages for x in ("-p", p)]
-    base_env = dict(os.environ)
+    # One nextest invocation for the whole packages, one per partition shard.
+    invocations: list[tuple[str, list[str], str | None]] = []
+    if packages:
+        invocations.append(("packages", [x for p in packages for x in ("-p", p)], None))
+    for shard in shards:
+        invocations.append((shard, ["-p", str(unit_package(shard))], unit_partition(shard)))
+
+    def nextest_list(profile: str, label: str, pkg_args: list[str], partition: str | None, out: pathlib.Path) -> int:
+        expr = ["-E", fast_filter_expr()] if profile == "fast" else []
+        part = ["--partition", partition] if partition else []
+        return runner.phase(
+            label,
+            ["cargo", "nextest", "list", "--locked", "--config-file", cfg, "--profile", profile,
+             "--message-format", "json", *expr, *part, *pkg_args],
+            env=base_env,
+            stdout_path=str(out),
+        )
 
     def tests_chain() -> int:
-        listing = {}
-        for profile in ("fast", "durability"):
-            out = temp / f"nextest-list-{profile}.json"
-            expr = ["-E", fast_filter_expr()] if profile == "fast" else []
-            rc = runner.phase(
-                f"build+list {profile}",
-                ["cargo", "nextest", "list", "--locked", "--config-file", cfg, "--profile", profile,
-                 "--message-format", "json", *expr, *pkg_args],
-                stdout_path=str(out),
-            )
-            if rc != 0:
-                return rc
-            listing[profile] = count_listed_tests(out)
-        rc_all = 0
-        for profile, sync in (("fast", "1"), ("durability", "0")):
-            tmpdir = temp / f"gamja-{profile}"
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            tmpdir.mkdir(parents=True)
-            expr = ["-E", fast_filter_expr()] if profile == "fast" else []
-            rc = runner.phase(
-                f"nextest {profile}",
-                ["cargo", "nextest", "run", "--locked", "--config-file", cfg, "--profile", profile,
-                 "--no-fail-fast", "--no-tests=warn", *expr, *pkg_args],
-                env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
-            )
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            # Keep a copy: the metrics unit reruns profile.fast and would overwrite its JUnit.
-            junit = workspace / "target" / "nextest" / profile / "junit.xml"
-            if junit.is_file():
-                shutil.copy2(junit, temp / f"junit-{profile}.xml")
-            rc_all = rc_all or rc
+        listing: dict[str, int] = {}
+        proofs: dict[str, dict[str, Any]] = {}
+        for name, pkg_args, partition in invocations:
+            tag = _unit_tag(name)
+            for profile in PROFILES:
+                out = temp / f"nextest-list-{profile}-{tag}.json"
+                if nextest_list(profile, f"build+list {profile} {name}", pkg_args, partition, out) != 0:
+                    return 1
+                listing[f"{profile} {name}"] = count_listed_tests(out)
+                if partition is None:
+                    continue
+                # Exactly-once proof on the built list: every `count:k/N` of this package.
+                n = int(partition.rsplit("/", 1)[1])
+                full_out = temp / f"proof-{profile}-{tag}-all.json"
+                if nextest_list(profile, f"proof {profile} {name}", pkg_args, None, full_out) != 0:
+                    return 1
+                parts: list[set[str]] = []
+                for k in range(1, n + 1):
+                    k_out = temp / f"proof-{profile}-{tag}-{k}.json"
+                    if nextest_list(profile, f"proof {profile} {name} {k}/{n}", pkg_args, f"count:{k}/{n}", k_out) != 0:
+                        return 1
+                    parts.append(listed_test_ids(k_out))
+                full = listed_test_ids(full_out)
+                errs = partition_errors(full, parts)
+                if listed_test_ids(out) != parts[int(partition.split(":")[1].split("/")[0]) - 1]:
+                    errs.append("own shard list differs from its proof list")
+                proofs[f"{profile} {name}"] = {"tests": len(full), "per_partition": [len(x) for x in parts], "errors": errs}
+                if errs:
+                    for e in errs:
+                        print(f"[{name}] PARTITION PROOF FAILED ({profile}): {e}", file=sys.stderr)
+                    return 1
         report["listed_tests"] = listing
+        report["partition_proofs"] = proofs
+        rc_all = 0
+        for name, pkg_args, partition in invocations:
+            tag = _unit_tag(name)
+            for profile, sync in (("fast", "1"), ("durability", "0")):
+                tmpdir = temp / f"gamja-{profile}"
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                tmpdir.mkdir(parents=True)
+                expr = ["-E", fast_filter_expr()] if profile == "fast" else []
+                part = ["--partition", partition] if partition else []
+                rc = runner.phase(
+                    f"nextest {profile} {name}",
+                    ["cargo", "nextest", "run", "--locked", "--config-file", cfg, "--profile", profile,
+                     "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=warn", *expr, *part, *pkg_args],
+                    env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
+                )
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                # Keep a copy per invocation: the next run of this profile overwrites the JUnit.
+                junit = workspace / "target" / "nextest" / profile / "junit.xml"
+                if junit.is_file():
+                    shutil.copy2(junit, temp / f"junit-{profile}-{tag}.xml")
+                    junit.unlink()
+                rc_all = rc_all or rc
         return rc_all
 
     def deploy_chain() -> int:
@@ -732,39 +923,53 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         return 0
 
     def compose_chain() -> int:
-        return runner.phase("deploy: compose smoke", ["bash", "scripts/ci/smoke_edge.sh"])
+        return runner.phase("deploy: compose smoke", ["bash", "scripts/ci/smoke_edge.sh"], env=base_env)
 
-    report: dict[str, Any] = {"job": args.job, "units": units, "packages": packages}
+    report: dict[str, Any] = {"job": args.job, "units": units, "packages": packages, "shards": shards, "runner_cpus": cpus}
     tasks: list[tuple[str, Callable[[], int]]] = []
     if not failed:
-        tasks.append(("tests", tests_chain))
-        if has_deploy:
+        if invocations:
+            tasks.append(("tests", tests_chain))
+        if DEPLOY_UNIT in units:
             tasks.append(("deploy", deploy_chain))
             if args.compose_smoke:
                 tasks.append(("compose", compose_chain))
     results = run_parallel(tasks)
     failed.extend(name for name, rc in results.items() if rc != 0)
 
-    if has_deploy and "msa-bins" not in failed:
+    # The metrics tail runs alone: ci_metrics asserts wall-clock bounds.
+    if METRICS_UNIT in units and "msa-bins" not in failed:
         hotpath = temp / "hotpath-metrics.json"
-        rc = runner.phase("metrics: hotpath", [str(bin_dir / "gamja-ci-metrics"), "--json-out", str(hotpath)])
+        rc = runner.phase("metrics: hotpath", [str(bin_dir / "gamja-ci-metrics"), "--json-out", str(hotpath)], env=base_env)
         if rc == 0:
             rc = runner.phase(
                 "metrics: ci_metrics tests",
                 ["cargo", "nextest", "run", "--locked", "--config-file", cfg, "--profile", "fast",
-                 "--no-fail-fast", "-p", "bench", "-E", metrics_filter_expr()],
+                 "--test-threads", str(cpus), "--no-fail-fast", "-p", "bench", "-E", metrics_filter_expr()],
+                env=base_env,
             )
+            junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
+            if junit.is_file():
+                shutil.copy2(junit, temp / "junit-metrics.xml")
         if rc == 0:
             rc = runner.phase(
                 "metrics: collect",
                 ["python3", "scripts/ci/metrics.py", "collect", "--hotpath", str(hotpath), "--bin-dir", str(bin_dir),
                  "--cargo-lock", "Cargo.lock", "--commit", os.environ.get("GITHUB_SHA", "local"),
                  "--out", str(temp / "metrics-current.json")],
+                env=base_env,
             )
         if rc != 0:
             failed.append("metrics")
 
     work_cpu, work_iowait = cpu_delta(cpu_start, read_proc_stat())
+    tests_by_package: dict[str, dict[str, float]] = {}
+    for profile in PROFILES:
+        sums: dict[str, float] = {}
+        for path in sorted(temp.glob(f"junit-{profile}-*.xml")):
+            for pkg, secs in parse_junit_by_package(path).items():
+                sums[pkg] = round(sums.get(pkg, 0.0) + secs, 3)
+        tests_by_package[profile] = sums
     report.update(
         {
             "wall_secs": round(time.monotonic() - wall_start, 1),
@@ -772,9 +977,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
             "work_cpu_pct": work_cpu,
             "work_iowait_pct": work_iowait,
             "phases": runner.phases,
-            "tests_by_package": {
-                p: parse_junit_by_package(temp / f"junit-{p}.xml") for p in ("fast", "durability")
-            },
+            "tests_by_package": tests_by_package,
             "failed": failed,
         }
     )
@@ -843,24 +1046,66 @@ def write_timings(timings: dict[str, Any], path: pathlib.Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def cmd_update_timings(args: argparse.Namespace) -> int:
-    path = pathlib.Path(args.timings)
-    timings = load_timings(path)
-    measured: dict[str, dict[str, float]] = {}
-    for report_path in sorted(glob.glob(args.reports, recursive=True)):
-        report = json.loads(pathlib.Path(report_path).read_text(encoding="utf-8"))
-        for profile, sums in report.get("tests_by_package", {}).items():
-            for pkg, secs in sums.items():
-                measured.setdefault(pkg, {})[profile] = round(measured.get(pkg, {}).get(profile, 0.0) + secs, 1)
-        for pkg in report.get("packages", []):
-            for profile in ("fast", "durability"):
-                measured.setdefault(pkg, {}).setdefault(profile, 0.0)
-    for pkg, vals in measured.items():
-        if pkg in timings["units"]:
-            timings["units"][pkg].update(vals)
-    write_timings(timings, path)
-    print(f"updated {len(measured)} packages from {args.reports}")
-    return 0
+_LOG_LINE = re.compile(r"^(test \((\d+)\))\t[^\t]*\t(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z ?(.*)$")
+_SUMMARY_HEAD = re.compile(r"^### test \((\d+)\): (.*)$")
+_SUMMARY_WALL = re.compile(r"^- Wall \*\*([\d.]+)s\*\*")
+_SUMMARY_ROW = re.compile(r"^\| (.+?) \| ([\d.]+) \| [^|]* \| [^|]* \| -?\d+ \|$")
+
+
+def parse_job_log(text: str) -> dict[int, dict[str, Any]]:
+    """Per `test (N)` job of a raw `gh run view --log` dump: its step-summary units, wall,
+    phases, and the setup/teardown overhead (job span from log timestamps minus work wall)."""
+    jobs: dict[int, dict[str, Any]] = {}
+    span: dict[int, list[float]] = {}
+    for raw in text.splitlines():
+        m = _LOG_LINE.match(raw.lstrip("\ufeff"))
+        if not m:
+            continue
+        job = int(m.group(2))
+        ts = time.mktime(time.strptime(m.group(3), "%Y-%m-%dT%H:%M:%S"))
+        span.setdefault(job, [ts, ts])
+        span[job] = [min(span[job][0], ts), max(span[job][1], ts)]
+        content = m.group(4)
+        head = _SUMMARY_HEAD.match(content)
+        if head and int(head.group(1)) == job:
+            jobs[job] = {"units": head.group(2).split(), "wall_secs": None, "phases": []}
+            continue
+        block = jobs.get(job)
+        if block is None:
+            continue
+        wall = _SUMMARY_WALL.match(content)
+        if wall and block["wall_secs"] is None:
+            block["wall_secs"] = float(wall.group(1))
+        row = _SUMMARY_ROW.match(content)
+        if row and row.group(1) != "phase":
+            block["phases"].append({"phase": row.group(1), "secs": float(row.group(2))})
+    for job, block in jobs.items():
+        if block["wall_secs"] is not None and job in span:
+            block["overhead_secs"] = round(span[job][1] - span[job][0] - block["wall_secs"], 1)
+    return jobs
+
+
+def _phase_sum(phases: list[dict[str, Any]], *prefixes: str) -> float:
+    return sum(float(p["secs"]) for p in phases if any(p["phase"].startswith(x) for x in prefixes))
+
+
+def parse_junit_stats(junit_path: pathlib.Path) -> dict[str, tuple[float, float]]:
+    """Per package: (serial sum, longest single test) in seconds."""
+    stats: dict[str, tuple[float, float]] = {}
+    if not junit_path.is_file():
+        return stats
+    for tc in ET.parse(junit_path).getroot().iter("testcase"):
+        pkg = tc.attrib.get("classname", "").split("::")[0]
+        try:
+            dur = float(tc.attrib.get("time", "0"))
+        except ValueError:
+            dur = 0.0
+        total, longest = stats.get(pkg, (0.0, 0.0))
+        stats[pkg] = (total + dur, max(longest, dur))
+    return stats
+
+
+_REPORT_DIR = re.compile(rf"^{REPORT_ARTIFACT}-(?:(\d+)-)?(\d+)$")
 
 
 def package_loc(manifest_dir: pathlib.Path) -> int:
@@ -873,23 +1118,126 @@ def package_loc(manifest_dir: pathlib.Path) -> int:
     return n
 
 
+def package_compile_base(timings: dict[str, Any], repo_root: pathlib.Path = REPO_ROOT) -> dict[str, float]:
+    """LOC-apportioned compile seconds per package (`compile_secs_per_kloc`)."""
+    meta = json.loads(
+        subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=repo_root, text=True)
+    )
+    return {
+        pkg["name"]: package_loc(pathlib.Path(pkg["manifest_path"]).parent) / 1000.0 * float(timings["compile_secs_per_kloc"])
+        for pkg in meta["packages"]
+    }
+
+
+def measure_timings(
+    timings: dict[str, Any],
+    reports: list[pathlib.Path],
+    logs: list[str],
+    compile_base: dict[str, float],
+) -> dict[str, Any]:
+    """Rewrite the manifest from run-job reports (with their JUnit next to them) and raw logs.
+
+    Reports come from `test-report-<attempt>-<job>` artifact directories. A raw log of any
+    attempt of the same plan contributes its per-job phase walls: each report's JUnit sums are
+    scaled by max(phase wall over every source with the same job and units) / its own phase
+    wall, so a package keeps the slowest attempt observed. Compile is the LOC split of the
+    slowest measured `build+list` wall beyond `job_deps_secs`. Shards of one package in one
+    attempt add up; attempts combine by maximum.
+    """
+    out = json.loads(json.dumps(timings))
+    deps = float(out["job_deps_secs"])
+    log_jobs = [parse_job_log(text) for text in logs]
+    per_attempt: dict[str, dict[str, dict[str, float]]] = {}
+    compile_max: dict[str, float] = {}
+    msa_bins: list[float] = []
+    fixed: dict[str, list[float]] = {u: [] for u in FIXED_UNITS}
+    overhead: list[float] = []
+    cpus: list[int] = []
+    for blocks in log_jobs:
+        overhead.extend(b["overhead_secs"] for b in blocks.values() if "overhead_secs" in b)
+    for path in reports:
+        m = _REPORT_DIR.match(path.parent.name)
+        attempt = (m.group(1) or "0") if m else path.parent.name
+        report = json.loads(path.read_text(encoding="utf-8"))
+        job, units = int(report["job"]), list(report["units"])
+        if report.get("runner_cpus"):
+            cpus.append(int(report["runner_cpus"]))
+        sources = [report["phases"]] + [
+            b["phases"] for blocks in log_jobs for j, b in blocks.items() if j == job and b["units"] == units
+        ]
+        if _phase_sum(report["phases"], "msa-bins"):
+            msa_bins.append(max(_phase_sum(src, "msa-bins") for src in sources) - deps)
+        for unit, prefix in ((DEPLOY_UNIT, "deploy: "), (METRICS_UNIT, "metrics: ")):
+            if _phase_sum(report["phases"], prefix):
+                fixed[unit].append(max(_phase_sum(src, prefix) for src in sources))
+        pkgs = sorted({unit_package(u) or u for u in units} & set(compile_base))
+        base = sum(compile_base[p] for p in pkgs)
+        built = max(_phase_sum(src, "build+list", "proof") for src in sources)
+        factor = max(built - deps, 0.0) / base if base > 0 else 0.0
+        for p in pkgs:
+            compile_max[p] = max(compile_max.get(p, 0.0), compile_base[p] * factor)
+        acc = per_attempt.setdefault(attempt, {})
+        for p in pkgs:
+            acc.setdefault(p, {k: 0.0 for k in ("fast", "fast_max", "durability", "durability_max")})
+        for profile in PROFILES:
+            own = _phase_sum(report["phases"], f"nextest {profile}")
+            scale = max(_phase_sum(src, f"nextest {profile}") for src in sources) / own if own > 0 else 1.0
+            files = [path.parent / f"junit-{profile}.xml", *sorted(path.parent.glob(f"junit-{profile}-*.xml"))]
+            for junit in files:
+                for p, (total, longest) in parse_junit_stats(junit).items():
+                    if p in acc:
+                        acc[p][profile] += total * scale
+                        acc[p][f"{profile}_max"] = max(acc[p][f"{profile}_max"], longest * scale)
+    measured: dict[str, dict[str, float]] = {}
+    for vals in per_attempt.values():
+        for p, v in vals.items():
+            best = measured.setdefault(p, dict(v))
+            for k, val in v.items():
+                best[k] = max(best[k], val)
+    for p, v in measured.items():
+        out["units"].setdefault(p, {"compile": 0.0}).update(v)
+    for p, unit in out["units"].items():
+        if p in compile_max:
+            unit["compile"] = compile_max[p]
+        for k in list(unit):
+            unit[k] = round(float(unit[k]), 1)
+    if msa_bins:
+        out["msa_bins_secs"] = round(max(msa_bins), 1)
+    out["fixed_units"] = {
+        u: round(max(v), 1) if v else float(out.get("fixed_units", {}).get(u, 0.0)) for u, v in fixed.items()
+    }
+    if overhead:
+        out["job_setup_secs"] = round(max(overhead), 1)
+    if cpus:
+        out["runner_cpus"] = max(cpus)
+    return out
+
+
+def cmd_measure(args: argparse.Namespace) -> int:
+    path = pathlib.Path(args.timings)
+    timings = load_timings(path)
+    reports = sorted(pathlib.Path(p) for p in glob.glob(args.reports, recursive=True))
+    if not reports:
+        print(f"ERROR: no run-job reports match {args.reports}", file=sys.stderr)
+        return 1
+    logs = [pathlib.Path(p).read_text(encoding="utf-8", errors="replace") for p in args.log]
+    measured = measure_timings(timings, reports, logs, package_compile_base(timings))
+    if args.doc:
+        measured["_doc"] = args.doc
+    write_timings(measured, path)
+    print(f"measured {len(reports)} reports and {len(logs)} logs into {path}")
+    return 0
+
+
 def cmd_seed_timings(args: argparse.Namespace) -> int:
     path = pathlib.Path(args.timings)
     timings = load_timings(path)
-    meta = json.loads(
-        subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=REPO_ROOT, text=True)
-    )
     added = []
-    for pkg in meta["packages"]:
-        if pkg["name"] in timings["units"]:
+    for pkg, secs in package_compile_base(timings).items():
+        if pkg in timings["units"]:
             continue
-        loc = package_loc(pathlib.Path(pkg["manifest_path"]).parent)
-        timings["units"][pkg["name"]] = {
-            "compile": round(loc / 1000.0 * float(timings["compile_secs_per_kloc"]), 1),
-            "fast": 0.0,
-            "durability": 0.0,
-        }
-        added.append(pkg["name"])
+        timings["units"][pkg] = {"compile": round(secs, 1), "fast": 0.0, "durability": 0.0}
+        added.append(pkg)
     write_timings(timings, path)
     print(f"seeded: {', '.join(added) or 'nothing'}")
     return 0
@@ -923,10 +1271,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_par.add_argument("--cmd", action="append", required=True, help="label=shell command")
     p_par.set_defaults(func=cmd_parallel)
 
-    p_ut = sub.add_parser("update-timings", help="Merge measured run-job reports into the manifest")
-    p_ut.add_argument("--reports", required=True, help="glob of run-job report JSON files")
-    p_ut.add_argument("--timings", default=str(TIMINGS_PATH))
-    p_ut.set_defaults(func=cmd_update_timings)
+    p_me = sub.add_parser("measure", help="Rewrite the manifest from run-job reports, JUnit and raw logs")
+    p_me.add_argument(
+        "--reports", required=True,
+        help=f"glob of job-report.json inside downloaded `{REPORT_ARTIFACT}-<attempt>-<job>` directories",
+    )
+    p_me.add_argument("--log", action="append", default=[], help="raw `gh run view --log` dump of an attempt")
+    p_me.add_argument("--doc", default=None, help="replace the manifest `_doc` provenance note")
+    p_me.add_argument("--timings", default=str(TIMINGS_PATH))
+    p_me.set_defaults(func=cmd_measure)
 
     p_st = sub.add_parser("seed-timings", help="Seed manifest entries for new workspace packages")
     p_st.add_argument("--timings", default=str(TIMINGS_PATH))

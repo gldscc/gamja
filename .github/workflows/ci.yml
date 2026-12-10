@@ -320,7 +320,7 @@ jobs:
           restore-keys: |
             smoke-bookworm-${{ runner.os }}-
 
-      - name: Build and run test (${{ matrix.job }}) units (fast + durability, deploy + metrics)
+      - name: Build and run test (${{ matrix.job }}) units (fast + durability, deploy, metrics)
         env:
           GAMJA_SMOKE_TARGET_DIR: ${{ github.workspace }}/target/smoke-bookworm
         run: |
@@ -336,8 +336,8 @@ jobs:
             "${compose[@]}"
 
       - id: metrics-ready
-        name: Detect collected CI metrics (deploy unit)
-        if: ${{ !cancelled() && steps.plan.outputs.has_deploy == 'true' }}
+        name: Detect collected CI metrics (metrics unit)
+        if: ${{ !cancelled() && steps.plan.outputs.has_metrics == 'true' }}
         run: |
           if [[ -f "$RUNNER_TEMP/gamja-ci/metrics-current.json" ]]; then
             echo "ready=true" >>"$GITHUB_OUTPUT"
@@ -347,14 +347,17 @@ jobs:
         if: always() && steps.compose-filter.outputs.run == 'true'
         run: sudo chown -R "$(id -u):$(id -g)" target/smoke-bookworm "$HOME/.cargo/registry" || true
 
+      # One artifact per attempt and job (`pipeline.py REPORT_ARTIFACT_YML`): JUnit, per-phase
+      # wall/CPU/iowait and nextest lists that `pipeline.py measure` reads back per attempt.
       - name: Upload job report, JUnit and nextest lists
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: test-report-${{ matrix.job }}
+          name: test-report-${{ github.run_attempt }}-${{ matrix.job }}
           path: |
             ${{ runner.temp }}/gamja-ci/job-report.json
             ${{ runner.temp }}/gamja-ci/nextest-list-*.json
+            ${{ runner.temp }}/gamja-ci/proof-*.json
             ${{ runner.temp }}/gamja-ci/junit-*.xml
           if-no-files-found: ignore
           overwrite: true

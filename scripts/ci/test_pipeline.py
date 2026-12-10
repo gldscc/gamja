@@ -20,9 +20,8 @@ def _timings(units: dict[str, tuple[float, float, float]], **over: float) -> dic
         "job_deps_secs": 5.0,
         "compile_secs_per_kloc": 0.4,
         "msa_bins_secs": 50.0,
-        "test_threads": 4,
-        "durability_threads": 2,
-        "fixed_units": {pipeline.DEPLOY_UNIT: 10.0},
+        "runner_cpus": 4,
+        "fixed_units": {pipeline.DEPLOY_UNIT: 10.0, pipeline.METRICS_UNIT: 8.0},
         "units": {k: {"compile": c, "fast": f, "durability": d} for k, (c, f, d) in units.items()},
     }
     t.update(over)
@@ -50,19 +49,53 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(plan["assignments"]), pipeline.TEST_JOBS)
         self.assertLessEqual(plan["spread"], pipeline.MAX_SPREAD)
 
-    def test_msa_units_share_one_job_and_pay_the_binary_build_once(self) -> None:
+    def test_msa_units_take_distinct_jobs_and_each_pays_the_binary_build(self) -> None:
         units = {"gamja": (1.0, 0.0, 0.0)} | {f"p{i}": (20.0, 0.0, 0.0) for i in range(12)}
         timings = _timings(units)
         plan = pipeline.plan_test_jobs(timings)
         owners = {u: i for i, a in enumerate(plan["assignments"]) for u in a}
-        self.assertEqual(owners["gamja"], owners[pipeline.DEPLOY_UNIT])
-        self.assertEqual(
-            pipeline.job_load(["gamja", pipeline.DEPLOY_UNIT], timings), 10 + 5 + 1 + 10 + 50
-        )
+        self.assertEqual(len({owners[u] for u in pipeline.MSA_UNITS}), len(pipeline.MSA_UNITS))
+        self.assertEqual(pipeline.job_load([pipeline.DEPLOY_UNIT], timings), 10 + 5 + 10 + 50)
+        self.assertEqual(pipeline.job_load(["gamja", "p0"], timings), 10 + 5 + 1 + 20 + 50)
 
-    def test_unit_cost_divides_test_time_by_profile_parallelism(self) -> None:
+    def test_unit_cost_divides_test_time_by_runner_cpus_bounded_by_longest_test(self) -> None:
         timings = _timings({"a": (3.0, 8.0, 4.0)})
-        self.assertEqual(pipeline.unit_cost("a", timings), 3.0 + 2.0 + 2.0)
+        self.assertEqual(pipeline.unit_cost("a", timings), 3.0 + 2.0 + 1.0)
+        timings["units"]["a"]["durability_max"] = 3.5
+        self.assertEqual(pipeline.unit_cost("a", timings), 3.0 + 2.0 + 3.5)
+
+    def test_units_over_threshold_split_into_partition_shards_on_distinct_jobs(self) -> None:
+        units = {"big": (20.0, 4 * 150.0, 0.0)} | {f"p{i}": (30.0, 0.0, 0.0) for i in range(12)}
+        timings = _timings(units)
+        self.assertEqual(pipeline.split_count("big", timings), 3)
+        self.assertEqual(pipeline.unit_partition("big:2/3"), "count:2/3")
+        self.assertEqual(pipeline.unit_package("big:2/3"), "big")
+        self.assertEqual(pipeline.unit_cost("big:1/3", timings), 20.0 + 50.0)
+        plan = pipeline.plan_test_jobs(timings)
+        shard_jobs = [i for i, a in enumerate(plan["assignments"]) for u in a if u.startswith("big:")]
+        self.assertEqual(len(shard_jobs), 3)
+        self.assertEqual(len(set(shard_jobs)), 3)
+        packages = set(units)
+        plan["spread"] = 0.0
+        self.assertEqual(pipeline.verify_partitions(plan, packages, timings), [])
+
+    def test_split_stops_when_one_test_dominates(self) -> None:
+        timings = _timings({"slow": (10.0, 400.0, 0.0)})
+        timings["units"]["slow"]["fast_max"] = 100.0
+        self.assertEqual(pipeline.split_count("slow", timings), 1)
+
+    def test_verify_partitions_rejects_incomplete_shards(self) -> None:
+        timings = _timings({"a": (1.0, 0.0, 0.0)})
+        plan = {
+            "assignments": [["a:1/2", pipeline.DEPLOY_UNIT], [pipeline.METRICS_UNIT], [], [], [], []],
+            "loads_secs": [1, 1, 1, 1, 1, 1],
+            "spread": 0.0,
+        }
+        joined = "\n".join(pipeline.verify_partitions(plan, {"a"}, timings))
+        self.assertIn("not covered exactly once", joined)
+        plan["assignments"][0] = ["a:1/2", "a:2/2", pipeline.DEPLOY_UNIT]
+        joined = "\n".join(pipeline.verify_partitions(plan, {"a"}, timings))
+        self.assertIn("more than one `shards:a`", joined)
 
     def test_plan_is_deterministic_and_balances_heavy_units(self) -> None:
         units = {f"p{i}": (float(10 + i), float(i), 0.0) for i in range(30)}
@@ -75,7 +108,7 @@ class PlanTests(unittest.TestCase):
     def test_verify_partitions_rejects_missing_duplicate_and_wide_spread(self) -> None:
         timings = _timings({"a": (1.0, 0.0, 0.0), "b": (1.0, 0.0, 0.0)})
         plan = {
-            "assignments": [["a", pipeline.DEPLOY_UNIT], ["a"], [], [], [], []],
+            "assignments": [["a", pipeline.DEPLOY_UNIT], ["a"], [], [], [], []],  # no metrics unit
             "loads_secs": [100.0, 10.0, 1, 1, 1, 1],
             "spread": 0.9,
         }
@@ -84,6 +117,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn("not packed", joined)
         self.assertIn("seed-timings", joined)
         self.assertIn("exceeds", joined)
+        self.assertIn("fixed units not packed", joined)
 
     def test_fast_and_metrics_filters_are_exact_complements(self) -> None:
         self.assertEqual(pipeline.fast_filter_expr(), f"default() - ({pipeline.METRICS_TEST_FILTER})")
@@ -120,6 +154,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any("Lint (DAG + clippy)" in e for e in pipeline.validate_workflow_ssot(renamed)))
         unguarded = CI_YML.replace("EXPECTED_SHA", "EXPECTED")
         self.assertTrue(any("stale-head" in e for e in pipeline.validate_workflow_ssot(unguarded)))
+
+    def test_report_artifact_is_attempt_scoped_with_one_producer(self) -> None:
+        self.assertIn(f"name: {pipeline.REPORT_ARTIFACT_YML}\n", CI_YML)
+        self.assertEqual(pipeline.report_artifact_name(2, 5), "test-report-2-5")
+        unscoped = CI_YML.replace(pipeline.REPORT_ARTIFACT_YML, "test-report-${{ matrix.job }}")
+        self.assertTrue(any("one per attempt" in e for e in pipeline.validate_workflow_ssot(unscoped)))
 
     def test_metrics_partition_rejects_dead_override_and_durability_overlap(self) -> None:
         errors = pipeline.validate_metrics_partition(
@@ -170,19 +210,63 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(pipeline.main(["parallel", "--cmd", "a=true", "--cmd", "b=true"]), 0)
         self.assertEqual(pipeline.main(["parallel", "--cmd", "a=true", "--cmd", "b=exit 7"]), 1)
 
-    def test_update_timings_merges_measured_package_sums(self) -> None:
+    def test_partition_errors_prove_exactly_once(self) -> None:
+        full = {"b t1", "b t2", "b t3"}
+        self.assertEqual(pipeline.partition_errors(full, [{"b t1", "b t3"}, {"b t2"}]), [])
+        joined = "\n".join(pipeline.partition_errors(full, [{"b t1", "b t2"}, {"b t2", "b t9"}]))
+        for needle in ("partitions 1 and 2", "in no partition", "not in the unpartitioned list"):
+            self.assertIn(needle, joined)
+
+    def test_parse_job_log_reads_summary_and_overhead(self) -> None:
+        pre = "test (2)\tBuild and run\t"
+        log = "\n".join(
+            [
+                "test (2)\tSet up job\t2026-12-10T08:00:00.0000000Z Current runner version",
+                pre + "2026-12-10T08:02:00.1Z [deploy: ci unittests] ### test (lint): a b",
+                pre + "2026-12-10T08:03:00.1Z ### test (2): a b:1/2",
+                pre + "2026-12-10T08:03:00.2Z - Wall **150.0s** (planned 1s incl. setup) | work CPU",
+                pre + "2026-12-10T08:03:00.3Z | phase | secs | CPU % | iowait % | exit |",
+                pre + "2026-12-10T08:03:00.4Z | nextest fast | 35.1 | 25.2 | 36.8 | 0 |",
+                "test (2)\tComplete job\t2026-12-10T08:03:10.0000000Z done",
+            ]
+        )
+        jobs = pipeline.parse_job_log(log)
+        self.assertEqual(jobs[2]["units"], ["a", "b:1/2"])
+        self.assertEqual(jobs[2]["phases"], [{"phase": "nextest fast", "secs": 35.1}])
+        self.assertEqual(jobs[2]["overhead_secs"], 190.0 - 150.0)
+
+    def test_measure_takes_slowest_attempt_per_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tpath = pathlib.Path(tmp) / "timings.json"
-            pipeline.write_timings(_timings({"pool": (1.0, 9.0, 9.0), "model": (1.0, 9.0, 9.0)}), tpath)
-            rpath = pathlib.Path(tmp) / "r1.json"
-            rpath.write_text(
-                json.dumps({"packages": ["pool"], "tests_by_package": {"fast": {"pool": 2.5}, "durability": {}}}),
+            root = pathlib.Path(tmp)
+            rdir = root / pipeline.report_artifact_name(3, 1)
+            rdir.mkdir()
+            (rdir / "junit-fast-packages.xml").write_text(
+                '<testsuites><testsuite name="s">'
+                '<testcase classname="pool::integration" name="a" time="6"/>'
+                '<testcase classname="pool" name="b" time="2"/>'
+                "</testsuite></testsuites>",
                 encoding="utf-8",
             )
-            pipeline.main(["update-timings", "--reports", str(pathlib.Path(tmp) / "r*.json"), "--timings", str(tpath)])
-            units = pipeline.load_timings(tpath)["units"]
-            self.assertEqual(units["pool"], {"compile": 1.0, "fast": 2.5, "durability": 0.0})
-            self.assertEqual(units["model"], {"compile": 1.0, "fast": 9.0, "durability": 9.0})
+            report = {
+                "job": 1, "units": ["pool"], "packages": ["pool"], "runner_cpus": 4,
+                "phases": [{"phase": "build+list fast packages", "secs": 25.0},
+                           {"phase": "nextest fast packages", "secs": 10.0}],
+            }
+            (rdir / "job-report.json").write_text(json.dumps(report), encoding="utf-8")
+            log = "\n".join(
+                "test (1)\tRun\t2026-12-10T08:00:0%dZ %s" % (i, line)
+                for i, line in enumerate(
+                    ["### test (1): pool", "- Wall **5.0s**", "| nextest fast | 20.0 | 1 | 1 | 0 |",
+                     "| build+list fast | 15.0 | 1 | 1 | 0 |"]
+                )
+            )
+            out = pipeline.measure_timings(
+                _timings({"pool": (1.0, 0.0, 0.0)}), [rdir / "job-report.json"], [log], {"pool": 2.0}
+            )
+            pool = out["units"]["pool"]
+            self.assertEqual((pool["fast"], pool["fast_max"]), (16.0, 12.0))
+            self.assertEqual(pool["compile"], 20.0)
+            self.assertEqual(out["runner_cpus"], 4)
 
 
 if __name__ == "__main__":

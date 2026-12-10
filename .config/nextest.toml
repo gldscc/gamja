@@ -19,19 +19,22 @@ dir = "target/nextest"
 
 [test-groups.msa-e2e]
 # Each MSA E2E test spawns 8-14 real child OS binaries (controller, agent, gateways).
-# Combined with `threads-required = 2`, `max-threads = 4` allows up to 2 MSA E2E tests
-# concurrently on >= 4-vCPU runners without oversubscribing or blanket-serializing (`max-threads >= 2`).
+# `max-threads = 4` caps concurrent MSA E2E tests (process and FD count) on large hosts. Tests
+# take one thread slot each: on 4-vCPU CI runners the durability phase that runs them measured
+# 15-22% CPU (run 48504671960), so reserving two slots per test only serialized idle waits.
 max-threads = 4
 
 [test-groups.multi-node-durability]
 # Multi-node / SIGKILL crash-recovery integration tests perform real fsyncs and spawn
-# child processes/daemons. Combined with `threads-required = 2`, `max-threads = 4` bounds
-# disk I/O and FD pressure while allowing 2 concurrent tests on >= 4-vCPU runners.
+# child processes/daemons. `max-threads = 4` bounds disk I/O and FD pressure on large hosts.
+# Tests take one thread slot each: their durability phases measured 1-21% CPU on 4-vCPU CI
+# runners (run 48504671960), bounded by single long fsync/failover waits, not contention.
 max-threads = 4
 
 [test-groups.controller-scale-serial]
 # Serializes the controller 10k-scale suite (paired with threads-required = 2) so its leader
-# grace-window and heartbeat-storm tests never contend with each other for CPU on 4-vCPU CI runners.
+# grace-window and heartbeat-storm tests run exclusively and never contend with each other for
+# CPU on 4-vCPU CI runners (max-threads = 2 with threads-required = 2 admits one test at a time).
 max-threads = 2
 
 [test-groups.ci-metrics-serial]
@@ -68,7 +71,6 @@ archive.include = [
 [[profile.default.overrides]]
 filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/))"
 test-group = "msa-e2e"
-threads-required = 2
 
 [[profile.default.overrides]]
 filter = """
@@ -101,7 +103,6 @@ filter = """
 ))
 """
 test-group = "multi-node-durability"
-threads-required = 2
 
 [[profile.default.overrides]]
 filter = "package(gamja-controller) & binary(integration) & test(/^integration::scale_10k::/)"
