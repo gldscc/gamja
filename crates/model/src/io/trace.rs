@@ -112,7 +112,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         if let Some(threshold) = tail::threshold_us() {
             Mode::Tail(threshold)
-        } else if std::env::var_os("GAMJA_IO_REQUEST_TRACE").is_some_and(|value| value == "1") {
+        } else if std::env::var_os(crate::env::IO_REQUEST_TRACE).is_some_and(|value| value == "1") {
             Mode::Live
         } else {
             Mode::Off
@@ -122,7 +122,8 @@ fn mode() -> Mode {
 
 pub fn joint_cow_probe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("GAMJA_IO_JOINT_COW_PROBE").is_some_and(|v| v == "1"))
+    *ENABLED
+        .get_or_init(|| std::env::var_os(crate::env::IO_JOINT_COW_PROBE).is_some_and(|v| v == "1"))
 }
 
 /// Report only failed reads, without keys, endpoints, or raw backend messages.
@@ -154,9 +155,9 @@ fn read_failure_event(
     io_kind: Option<std::io::ErrorKind>,
 ) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    if *ENABLED
-        .get_or_init(|| std::env::var_os("GAMJA_IO_READ_FAILURE_PROBE").is_some_and(|v| v == "1"))
-    {
+    if *ENABLED.get_or_init(|| {
+        std::env::var_os(crate::env::IO_READ_FAILURE_PROBE).is_some_and(|v| v == "1")
+    }) {
         eprintln!(
             "io_read_failure pid={} stage={stage} expected_bytes={expected} accounted_bytes={accounted} category={category} io_kind={io_kind:?}",
             std::process::id()

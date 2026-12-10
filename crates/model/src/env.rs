@@ -43,6 +43,8 @@ pub const REGISTRY_PUBLIC_ORIGIN: &str = "GAMJA_REGISTRY_PUBLIC_ORIGIN";
 pub const WEBDAV_BIND: &str = "GAMJA_WEBDAV_BIND";
 pub const TABLE_BIND: &str = "GAMJA_TABLE_BIND";
 pub const SQS_BIND: &str = "GAMJA_SQS_BIND";
+pub const SQS_REGION: &str = "GAMJA_SQS_REGION";
+pub const SQS_ENDPOINT_BASE: &str = "GAMJA_SQS_ENDPOINT_BASE";
 pub const SQS_MAX_INFLIGHT_RESPONSE_BYTES: &str = "GAMJA_SQS_MAX_INFLIGHT_RESPONSE_BYTES";
 pub const FUNCTION_BIND: &str = "GAMJA_FUNCTION_BIND";
 pub const FUNCTION_REGION: &str = "GAMJA_FUNCTION_REGION";
@@ -56,6 +58,8 @@ pub const RDB_DATA_API_ADDR: &str = "GAMJA_RDB_DATA_API_ADDR";
 pub const RDB_DATA_API_BIND: &str = "GAMJA_RDB_DATA_API_BIND";
 pub const RDB_REGION: &str = "GAMJA_RDB_REGION";
 pub const RDB_CLUSTER: &str = "GAMJA_RDB_CLUSTER";
+pub const RDB_BOOTSTRAP_PASSWORD: &str = "GAMJA_RDB_BOOTSTRAP_PASSWORD";
+pub const RDB_IDLE_TX_TIMEOUT_MS: &str = "GAMJA_RDB_IDLE_TX_TIMEOUT_MS";
 pub const ID_VAULT_BIND: &str = "GAMJA_ID_VAULT_BIND";
 pub const ID_VAULT_URL: &str = "GAMJA_ID_VAULT_URL";
 pub const KMS_ENDPOINT: &str = "GAMJA_KMS_ENDPOINT";
@@ -66,6 +70,20 @@ pub const VAULT_TOKEN: &str = "GAMJA_VAULT_TOKEN";
 // Structured daemon logging
 pub const LOG_FORMAT: &str = "GAMJA_LOG_FORMAT";
 pub const LOG_LEVEL: &str = "GAMJA_LOG_LEVEL";
+
+// CLI & CSI runtime keys
+pub const CONTEXT: &str = "GAMJA_CONTEXT";
+pub const CONTEXTS_FILE: &str = "GAMJA_CONTEXTS_FILE";
+pub const CSI_NODE_NAME: &str = "GAMJA_CSI_NODE_NAME";
+
+// Diagnostic & test I/O keys
+pub const IO_REQUEST_TRACE: &str = "GAMJA_IO_REQUEST_TRACE";
+pub const IO_REQUEST_TAIL_US: &str = "GAMJA_IO_REQUEST_TAIL_US";
+pub const IO_JOINT_COW_PROBE: &str = "GAMJA_IO_JOINT_COW_PROBE";
+pub const IO_READ_FAILURE_PROBE: &str = "GAMJA_IO_READ_FAILURE_PROBE";
+pub const IO_JOURNAL_PHASE_PROBE: &str = "GAMJA_IO_JOURNAL_PHASE_PROBE";
+pub const IO_JOURNAL_SLOW_US: &str = "GAMJA_IO_JOURNAL_SLOW_US";
+pub const TEST_FAST_SYNC: &str = "GAMJA_TEST_FAST_SYNC";
 
 /// Parse a canonical boolean flag or environment value (`1|true|yes|on` / `0|false|no|off`,
 /// trimmed and ASCII case-insensitive).

@@ -53,7 +53,7 @@ spec:
       {{- end }}
       containers:
         - name: gw-nfs
-          image: {{ include "gamja.imageRef" .Values.images.gwNfs | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.gwNfs) | quote }}
           imagePullPolicy: {{ .Values.images.gwNfs.pullPolicy }}
           command: [/usr/local/bin/gamja-gw-nfs]
           args: [serve, /etc/gamja/gw-nfs.toml]

@@ -49,7 +49,7 @@ spec:
       {{- end }}
       containers:
         - name: gw-sqs
-          image: {{ include "gamja.imageRef" .Values.images.gwSqs | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.gwSqs) | quote }}
           imagePullPolicy: {{ .Values.images.gwSqs.pullPolicy }}
           command: [/usr/local/bin/gamja-gw-sqs]
           args: [serve, /etc/gamja/gw-sqs.toml]

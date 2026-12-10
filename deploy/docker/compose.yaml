@@ -104,11 +104,14 @@ services:
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_CERT_DNS: gamja-agent,gamja-agent-1
       GAMJA_CERT_IPS: ${GAMJA_AGENT_IP:-172.30.95.10}
-      GAMJA_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
       GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
       GAMJA_NFS_CREATE: "true"
       GAMJA_NFS_ROOT_UID: ${GAMJA_NFS_ROOT_UID:-1000}
       GAMJA_NFS_ROOT_GID: ${GAMJA_NFS_ROOT_GID:-1000}
+      GAMJA_SQS_REGION: ${GAMJA_SQS_REGION:-us-east-1}
+      GAMJA_SQS_ENDPOINT_BASE: ${GAMJA_SQS_ENDPOINT_BASE:-}
+      GAMJA_RDB_REGION: ${GAMJA_RDB_REGION:-us-east-1}
+      GAMJA_RDB_CLUSTER: ${GAMJA_RDB_CLUSTER:-default}
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
     volumes:
       - agent-data:/var/lib/gamja/data

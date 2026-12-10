@@ -28,7 +28,7 @@ spec:
       {{- end }}
       containers:
         - name: format
-          image: {{ include "gamja.imageRef" .Values.images.cli | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.cli) | quote }}
           imagePullPolicy: {{ .Values.images.cli.pullPolicy }}
           command: [/usr/local/bin/gamja]
           {{- if eq .Values.storage.volumeMode "Block" }}

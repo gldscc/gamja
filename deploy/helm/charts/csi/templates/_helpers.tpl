@@ -3,7 +3,7 @@
 app.kubernetes.io/name: gamja-block
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
-{{- define "gamja-block.image" -}}{{ printf "%s:%s" .Values.image.repository .Values.image.tag }}{{- end -}}
+{{- define "gamja-block.image" -}}{{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}{{- end -}}
 {{- define "gamja-block.validate" -}}
 {{- $id := "^[0-9a-fA-F]{32}$" -}}
 {{- if or (not (regexMatch $id .Values.controller.clusterId)) (eq .Values.controller.clusterId "00000000000000000000000000000000") }}{{ fail "controller needs a non-zero 32-hex clusterId" }}{{ end -}}

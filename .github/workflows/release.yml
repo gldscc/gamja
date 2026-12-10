@@ -28,6 +28,7 @@ jobs:
       version_tag: ${{ steps.resolve.outputs.version_tag }}
       is_latest: ${{ steps.resolve.outputs.is_latest }}
       owner: ${{ steps.resolve.outputs.owner }}
+      components: ${{ steps.resolve.outputs.components }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -63,13 +64,33 @@ jobs:
           fi
 
           owner="${REPO_OWNER,,}"
+          components_json="$(jq -c '
+            (.components // [])
+            | if length == 0 then error("deploy/components.json has no components") else . end
+            | map(
+                if (.id | type) != "string" or (.id | length) == 0
+                  or (.image | type) != "string" or (.image | length) == 0
+                  or (.dockerfile | type) != "string" or (.dockerfile | length) == 0
+                then error("invalid component entry in deploy/components.json")
+                else {id, image, dockerfile}
+                end
+              )
+          ' deploy/components.json)"
+          while IFS= read -r df; do
+            if [[ ! -f "${df}" ]]; then
+              echo "Missing Dockerfile referenced by deploy/components.json: ${df}" >&2
+              exit 1
+            fi
+          done < <(jq -r '.[].dockerfile' <<< "${components_json}")
+
           echo "semver=${semver}" >> "${GITHUB_OUTPUT}"
           echo "version_tag=v${semver}" >> "${GITHUB_OUTPUT}"
           echo "is_latest=${is_latest}" >> "${GITHUB_OUTPUT}"
           echo "owner=${owner}" >> "${GITHUB_OUTPUT}"
+          echo "components=${components_json}" >> "${GITHUB_OUTPUT}"
 
   build-images:
-    name: Build (${{ matrix.component }} / ${{ matrix.platform.arch }})
+    name: Build (${{ matrix.component.id }} / ${{ matrix.platform.arch }})
     needs: [prepare]
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
@@ -79,18 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component:
-          - controller
-          - agent
-          - console
-          - autopilot
-          - gw-s3
-          - gw-nfs
-          - gw-registry
-          - gw-webdav
-          - gw-table
-          - csi
-          - cli
+        component: ${{ fromJSON(needs.prepare.outputs.components) }}
         platform:
           - os: ubuntu-24.04
             arch: amd64
@@ -116,12 +126,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.component }} (${{ matrix.platform.docker_platform }})
+      - name: Build and push ${{ matrix.component.id }} (${{ matrix.platform.docker_platform }})
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: deploy/docker/${{ matrix.component }}/Dockerfile
+          file: ${{ matrix.component.dockerfile }}
           platforms: ${{ matrix.platform.docker_platform }}
           provenance: false
           sbom: true
@@ -130,7 +140,7 @@ jobs:
             org.opencontainers.image.licenses=MIT
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.semver }}
-          outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.owner }}/gamja-${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.owner }}/${{ matrix.component.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Record pushed image digest
         shell: bash
@@ -142,13 +152,13 @@ jobs:
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}/digests"
-          printf '%s\n' "${digest}" > "${RUNNER_TEMP}/digests/${{ matrix.component }}-${{ matrix.platform.arch }}.digest"
+          printf '%s\n' "${digest}" > "${RUNNER_TEMP}/digests/${{ matrix.component.id }}-${{ matrix.platform.arch }}.digest"
 
       - name: Upload digest artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: digest-${{ matrix.component }}-${{ matrix.platform.arch }}
-          path: ${{ runner.temp }}/digests/${{ matrix.component }}-${{ matrix.platform.arch }}.digest
+          name: digest-${{ matrix.component.id }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.component.id }}-${{ matrix.platform.arch }}.digest
           if-no-files-found: error
           retention-days: 1
 
@@ -185,29 +195,22 @@ jobs:
           SEMVER: ${{ needs.prepare.outputs.semver }}
           VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
           IS_LATEST: ${{ needs.prepare.outputs.is_latest }}
+          COMPONENTS_JSON: ${{ needs.prepare.outputs.components }}
         run: |
           set -euo pipefail
-          components=(
-            controller
-            agent
-            console
-            autopilot
-            gw-s3
-            gw-nfs
-            gw-registry
-            gw-webdav
-            gw-table
-            csi
-            cli
-          )
-          for comp in "${components[@]}"; do
+          count="$(jq 'length' <<< "${COMPONENTS_JSON}")"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "Empty component list from prepare job" >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r comp image_name; do
             amd64_digest="$(tr -d '[:space:]' < "${RUNNER_TEMP}/digests/${comp}-amd64.digest")"
             arm64_digest="$(tr -d '[:space:]' < "${RUNNER_TEMP}/digests/${comp}-arm64.digest")"
             if [[ ! "${amd64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ ! "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "Invalid digest for ${comp}: amd64='${amd64_digest}', arm64='${arm64_digest}'" >&2
               exit 1
             fi
-            image="ghcr.io/${OWNER}/gamja-${comp}"
+            image="ghcr.io/${OWNER}/${image_name}"
             tag_args=(-t "${image}:${SEMVER}" -t "${image}:${VERSION_TAG}")
             if [[ "${IS_LATEST}" == "true" ]]; then
               tag_args+=(-t "${image}:latest")
@@ -217,7 +220,7 @@ jobs:
               "${image}@${amd64_digest}" \
               "${image}@${arm64_digest}"
             docker buildx imagetools inspect "${image}:${VERSION_TAG}"
-          done
+          done < <(jq -r '.[] | [.id, .image] | @tsv' <<< "${COMPONENTS_JSON}")
 
   publish-charts:
     name: Publish OCI Helm Charts
@@ -256,14 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           chart_out="${RUNNER_TEMP}/charts"
-          mkdir -p "${chart_out}"
-
-          helm lint --strict deploy/controller
-          helm lint --strict deploy/helm
-          helm lint --strict deploy/helm/charts/csi
-
-          helm package deploy/controller --version "${SEMVER}" --app-version "${SEMVER}" -d "${chart_out}"
-          helm package deploy/helm --version "${SEMVER}" --app-version "${SEMVER}" -d "${chart_out}"
+          bash scripts/ci/package-helm.sh "${SEMVER}" "${chart_out}"
 
           helm push "${chart_out}/gamja-controller-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
           helm push "${chart_out}/gamja-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"

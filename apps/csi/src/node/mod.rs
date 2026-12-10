@@ -83,7 +83,7 @@ impl Node {
         let writer = pki::peer_writer_identity(&certificate).map_err(io::Error::other)?;
         let name = config
             .node_name
-            .or_else(|| std::env::var("GAMJA_CSI_NODE_NAME").ok())
+            .or_else(|| std::env::var(model::env::CSI_NODE_NAME).ok())
             .ok_or_else(|| io::Error::other("set CSI node_name or GAMJA_CSI_NODE_NAME"))?;
         let node_id = format!("{name}@{}", config::hex(writer));
         parse_node_id(&node_id).map_err(io::Error::other)?;

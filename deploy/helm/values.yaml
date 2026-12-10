@@ -1,60 +1,61 @@
 # Default images point to published GHCR multi-arch releases (override with local tags after `mise run build docker`).
+# Empty `tag` derives from `.Chart.AppVersion` automatically.
 images:
   agent:
     repository: ghcr.io/gldscc/gamja-agent
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   console:
     repository: ghcr.io/gldscc/gamja-console
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   autopilot:
     repository: ghcr.io/gldscc/gamja-autopilot
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwS3:
     repository: ghcr.io/gldscc/gamja-gw-s3
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwNfs:
     repository: ghcr.io/gldscc/gamja-gw-nfs
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwRegistry:
     repository: ghcr.io/gldscc/gamja-gw-registry
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwWebdav:
     repository: ghcr.io/gldscc/gamja-gw-webdav
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwTable:
     repository: ghcr.io/gldscc/gamja-gw-table
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwSqs:
     repository: ghcr.io/gldscc/gamja-gw-sqs
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwFunction:
     repository: ghcr.io/gldscc/gamja-gw-function
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   gwRdb:
     repository: ghcr.io/gldscc/gamja-gw-rdb
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   idVault:
     repository: ghcr.io/gldscc/gamja-id
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   edge:
     repository: ghcr.io/gldscc/gamja-edge
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
   cli:
     repository: ghcr.io/gldscc/gamja-cli
-    tag: "0.2.0"
+    tag: ""
     pullPolicy: IfNotPresent
 imagePullSecrets: []
 nameOverride: ""
@@ -455,6 +456,8 @@ sqs:
   port: 8085
   metricsPort: 9090
   region: us-east-1
+  # Optional public SQS QueueUrl base (e.g. https://sqs.example.com); empty uses default region URL.
+  endpointBase: ""
   maxConnections: 64
   maxActiveRequests: 64
   maxBlockingWorkers: 32

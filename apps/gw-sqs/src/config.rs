@@ -220,7 +220,7 @@ impl SqsGatewayConfig {
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BaseSpec::SQS)?;
-        env.set_str("GAMJA_SQS_REGION", &mut self.region);
+        env.set_str(gamja_env::SQS_REGION, &mut self.region);
         self.authz.apply_env(&env)?;
         env.apply_edge_origin_env(
             &[gamja_env::PUBLIC_ORIGIN],

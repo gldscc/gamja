@@ -34,7 +34,7 @@ def clean_gamja_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("GAMJA_")}
 
 
-def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="storage"):
+def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="storage", seccomp_chart=None):
     with tempfile.TemporaryDirectory(prefix="gamja-helm-") as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(values or {}))
@@ -52,7 +52,7 @@ def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="stora
             assert result.returncode, f"invalid values unexpectedly rendered: {values}"
             return result.stderr
         docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=result.stdout).stdout)
-        check_seccomp(docs, chart, values or {})
+        check_seccomp(docs, seccomp_chart or chart, values or {})
         return docs
 
 
@@ -470,6 +470,116 @@ def check_edge_data(docs, edge_hosts):
     assert function_cfg["table_endpoint"] == "https://test-gamja-gw-table:8000"
 
 
+def read_chart_app_version(chart: Path) -> str:
+    docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=(chart / "Chart.yaml").read_text()).stdout)
+    return docs[0]["appVersion"]
+
+
+def check_app_version_image_tags():
+    """#607: Default image tags derive from Chart.AppVersion, while explicit overrides still work."""
+    helm_app_ver = read_chart_app_version(HELM_CHART)
+    ctrl_app_ver = read_chart_app_version(CTRL_CHART)
+    csi_app_ver = read_chart_app_version(CSI_CHART)
+
+    # 1. deploy/helm default tags derive from Chart.AppVersion; explicit tag override wins.
+    docs = render({"sqs": {"enabled": True}, "rdb": {"enabled": True}, "idVault": {"enabled": True}})
+    by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+    agent_img = by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    sqs_img = by_id[("Deployment", "test-gamja-gw-sqs")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert agent_img == f"ghcr.io/gldscc/gamja-agent:{helm_app_ver}", agent_img
+    assert sqs_img == f"ghcr.io/gldscc/gamja-gw-sqs:{helm_app_ver}", sqs_img
+
+    override_docs = render({"images": {"agent": {"tag": "v9.9.9-override"}}})
+    override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in override_docs}
+    override_img = override_by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert override_img == "ghcr.io/gldscc/gamja-agent:v9.9.9-override", override_img
+
+    # 2. deploy/controller default tag derives from Chart.AppVersion; explicit tag override wins.
+    ctrl_base = {"networkPolicy": {"enabled": False}}
+    ctrl_docs = render(ctrl_base, chart=CTRL_CHART, namespace="gamja-control")
+    ctrl_by_id = {(d["kind"], d["metadata"]["name"]): d for d in ctrl_docs}
+    ctrl_img = ctrl_by_id[("StatefulSet", "test-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert ctrl_img == f"ghcr.io/gldscc/gamja-controller:{ctrl_app_ver}", ctrl_img
+
+    ctrl_override = render({**ctrl_base, "image": {"tag": "v9.9.9-ctrl"}}, chart=CTRL_CHART, namespace="gamja-control")
+    ctrl_override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in ctrl_override}
+    ctrl_override_img = ctrl_override_by_id[("StatefulSet", "test-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert ctrl_override_img == "ghcr.io/gldscc/gamja-controller:v9.9.9-ctrl", ctrl_override_img
+
+    # 3. charts/csi default tag derives from Chart.AppVersion; explicit tag override wins.
+    csi_base = {
+        "controller": {
+            "clusterId": "11" * 16,
+            "controllerSeeds": ["https://gamja-controller:7443"],
+        }
+    }
+    csi_docs = render(csi_base, chart=CSI_CHART)
+    csi_by_id = {(d["kind"], d["metadata"]["name"]): d for d in csi_docs}
+    csi_img = csi_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert csi_img == f"ghcr.io/gldscc/gamja-csi:{csi_app_ver}", csi_img
+
+    csi_override = render({**csi_base, "image": {"tag": "v9.9.9-csi"}}, chart=CSI_CHART)
+    csi_override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in csi_override}
+    csi_override_img = csi_override_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert csi_override_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi", csi_override_img
+
+    # 4. Packaged release chart propagates non-0.2.0 --app-version to vendored csi subchart pods,
+    #    while an explicit csi.image.tag override still wins.
+    release_ver = "9.8.7"
+    assert release_ver != helm_app_ver and release_ver != csi_app_ver
+    package_script = DEPLOY.parent / "scripts" / "ci" / "package-helm.sh"
+    with tempfile.TemporaryDirectory(prefix="gamja-pkg-") as pkg_dir:
+        run(["bash", str(package_script), release_ver, pkg_dir])
+        helm_tgz = Path(pkg_dir) / f"gamja-{release_ver}.tgz"
+        ctrl_tgz = Path(pkg_dir) / f"gamja-controller-{release_ver}.tgz"
+        assert helm_tgz.is_file() and ctrl_tgz.is_file(), list(Path(pkg_dir).iterdir())
+
+        pkg_values = {"csi": {"enabled": True, **csi_base}}
+        pkg_docs = render(pkg_values, chart=helm_tgz, seccomp_chart=HELM_CHART)
+        pkg_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_docs}
+        pkg_agent_img = pkg_by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        pkg_csi_ctrl_img = pkg_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        pkg_csi_node_img = pkg_by_id[("DaemonSet", "test-block-node")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert pkg_agent_img == f"ghcr.io/gldscc/gamja-agent:{release_ver}", pkg_agent_img
+        assert pkg_csi_ctrl_img == f"ghcr.io/gldscc/gamja-csi:{release_ver}", pkg_csi_ctrl_img
+        assert pkg_csi_node_img == f"ghcr.io/gldscc/gamja-csi:{release_ver}", pkg_csi_node_img
+
+        pkg_override_values = {"csi": {"enabled": True, **csi_base, "image": {"tag": "v9.9.9-csi-override"}}}
+        pkg_override_docs = render(pkg_override_values, chart=helm_tgz, seccomp_chart=HELM_CHART)
+        pkg_override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_override_docs}
+        pkg_override_ctrl_img = pkg_override_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        pkg_override_node_img = pkg_override_by_id[("DaemonSet", "test-block-node")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert pkg_override_ctrl_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi-override", pkg_override_ctrl_img
+        assert pkg_override_node_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi-override", pkg_override_node_img
+
+        pkg_ctrl_docs = render(ctrl_base, chart=ctrl_tgz, namespace="gamja-control", seccomp_chart=CTRL_CHART)
+        pkg_ctrl_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_ctrl_docs}
+        pkg_ctrl_img = pkg_ctrl_by_id[("StatefulSet", "test-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert pkg_ctrl_img == f"ghcr.io/gldscc/gamja-controller:{release_ver}", pkg_ctrl_img
+
+
+def check_agent_gateway_sqs_rdb_parity():
+    """#607: Helm injects identical SQS/RDB region, endpointBase, and cluster into agent and gateways."""
+    docs = render({
+        "sqs": {"enabled": True, "region": "ap-northeast-2", "endpointBase": "https://sqs.custom.invalid"},
+        "rdb": {"enabled": True, "region": "eu-west-1", "cluster": "analytics"},
+    })
+    by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+    agent_env = {
+        e["name"]: e.get("value")
+        for e in by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert agent_env["GAMJA_SQS_REGION"] == "ap-northeast-2", agent_env
+    assert agent_env["GAMJA_SQS_ENDPOINT_BASE"] == "https://sqs.custom.invalid", agent_env
+    assert agent_env["GAMJA_RDB_REGION"] == "eu-west-1", agent_env
+    assert agent_env["GAMJA_RDB_CLUSTER"] == "analytics", agent_env
+
+    cm = by_id[("ConfigMap", "test-gamja-config")]["data"]
+    assert 'region = "ap-northeast-2"' in cm["gw-sqs.toml"], cm["gw-sqs.toml"]
+    assert 'region = "eu-west-1"' in cm["gw-rdb.toml"], cm["gw-rdb.toml"]
+    assert 'cluster = "analytics"' in cm["gw-rdb.toml"], cm["gw-rdb.toml"]
+
+
 def main():
     bin_dir_raw = os.environ.get("GAMJA_BIN_DIR")
     if not bin_dir_raw:
@@ -826,6 +936,8 @@ def main():
 
     check_seccomp_provisioners()
     check_installer_script_rejects_fixed_tmp()
+    check_app_version_image_tags()
+    check_agent_gateway_sqs_rdb_parity()
     csi_rejections = check_csi_chart(bin_dir)
     total_rejections = ctrl_rejections + len(invalid) + 6 + csi_rejections
     print(

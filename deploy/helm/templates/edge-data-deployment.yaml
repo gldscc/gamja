@@ -48,7 +48,7 @@ spec:
       {{- end }}
       containers:
         - name: edge-data
-          image: {{ include "gamja.imageRef" .Values.images.edge | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.edge) | quote }}
           imagePullPolicy: {{ .Values.images.edge.pullPolicy }}
           command: [/usr/local/bin/gamja-edge]
           args: [serve, --role, data, /etc/gamja/edge-data.toml]

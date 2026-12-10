@@ -53,7 +53,7 @@ spec:
       {{- end }}
       containers:
         - name: agent
-          image: {{ include "gamja.imageRef" .Values.images.agent | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.agent) | quote }}
           imagePullPolicy: {{ .Values.images.agent.pullPolicy }}
           command: [/usr/local/bin/gamja-agent]
           args: [serve, /etc/gamja/agent.toml]
@@ -75,6 +75,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: GAMJA_SQS_REGION
+              value: {{ .Values.sqs.region | quote }}
+            {{- if .Values.sqs.endpointBase }}
+            - name: GAMJA_SQS_ENDPOINT_BASE
+              value: {{ .Values.sqs.endpointBase | quote }}
+            {{- end }}
+            - name: GAMJA_RDB_REGION
+              value: {{ .Values.rdb.region | quote }}
+            - name: GAMJA_RDB_CLUSTER
+              value: {{ .Values.rdb.cluster | quote }}
             {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
             {{- range .Values.agent.extraEnv }}
             - name: {{ .name }}

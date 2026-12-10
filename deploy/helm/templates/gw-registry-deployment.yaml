@@ -49,7 +49,7 @@ spec:
       {{- end }}
       containers:
         - name: gw-registry
-          image: {{ include "gamja.imageRef" .Values.images.gwRegistry | quote }}
+          image: {{ include "gamja.imageRef" (list $ .Values.images.gwRegistry) | quote }}
           imagePullPolicy: {{ .Values.images.gwRegistry.pullPolicy }}
           command: [/usr/local/bin/gamja-gw-registry]
           args: [serve, /etc/gamja/gw-registry.toml]

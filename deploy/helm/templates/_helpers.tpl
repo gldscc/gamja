@@ -47,7 +47,9 @@ app.kubernetes.io/component: {{ $comp }}
 {{- end -}}
 
 {{- define "gamja.imageRef" -}}
-{{- printf "%s:%s" .repository .tag -}}
+{{- $root := index . 0 -}}
+{{- $img := index . 1 -}}
+{{- printf "%s:%s" $img.repository (default $root.Chart.AppVersion $img.tag) -}}
 {{- end -}}
 
 {{- define "gamja.claim" -}}

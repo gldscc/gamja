@@ -113,51 +113,52 @@ ensure_console_web_dist() {
   npm --prefix crates/dashboard/web run build
 }
 
+msa_manifest_query() {
+  python3 - "${REPO_ROOT}/deploy/components.json" "$@" <<'PY'
+import json
+import sys
+
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+action = sys.argv[2]
+comps = manifest["components"]
+if action == "packages":
+    for c in comps:
+        print(c["package"])
+elif action == "ids":
+    for c in comps:
+        print(c["id"])
+elif action == "tag":
+    target = sys.argv[3]
+    for c in comps:
+        if c["id"] == target:
+            print(f"{c['envVar']}|{c['image']}:local")
+            sys.exit(0)
+    sys.exit(1)
+PY
+}
+
 build_msa_bins() {
   ensure_console_web_dist
-  cargo build --locked \
-    -p gamja-controller \
-    -p gamja-agent \
-    -p gamja-console \
-    -p gamja-autopilot \
-    -p gamja-gw-s3 \
-    -p gamja-gw-nfs \
-    -p gamja-gw-registry \
-    -p gamja-gw-webdav \
-    -p gamja-gw-table \
-    -p gamja-gw-sqs \
-    -p gamja-edge \
-    -p gamja-gw-function \
-    -p gamja-gw-rdb \
-    -p gamja-id \
-    -p gamja-csi \
-    -p gamja \
-    ${1+"$@"}
+  local pkg_args=() pkg
+  while IFS= read -r pkg; do
+    [[ -n "$pkg" ]] && pkg_args+=(-p "$pkg")
+  done < <(msa_manifest_query packages)
+  cargo build --locked "${pkg_args[@]}" ${1+"$@"}
 }
 
 docker_image_tag() {
-  case "$1" in
-    controller)  echo "${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}" ;;
-    agent)       echo "${GAMJA_AGENT_IMAGE:-gamja-agent:local}" ;;
-    console)     echo "${GAMJA_CONSOLE_IMAGE:-gamja-console:local}" ;;
-    autopilot)   echo "${GAMJA_AUTOPILOT_IMAGE:-gamja-autopilot:local}" ;;
-    gw-s3)       echo "${GAMJA_GW_S3_IMAGE:-gamja-gw-s3:local}" ;;
-    gw-nfs)      echo "${GAMJA_GW_NFS_IMAGE:-gamja-gw-nfs:local}" ;;
-    gw-registry) echo "${GAMJA_GW_REGISTRY_IMAGE:-gamja-gw-registry:local}" ;;
-    gw-webdav)   echo "${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}" ;;
-    gw-table)    echo "${GAMJA_GW_TABLE_IMAGE:-gamja-gw-table:local}" ;;
-    gw-sqs)      echo "${GAMJA_GW_SQS_IMAGE:-gamja-gw-sqs:local}" ;;
-    gw-function)   echo "${GAMJA_GW_FUNCTION_IMAGE:-gamja-gw-function:local}" ;;
-    gw-rdb)      echo "${GAMJA_GW_RDB_IMAGE:-gamja-gw-rdb:local}" ;;
-    id-vault)    echo "${GAMJA_ID_VAULT_IMAGE:-gamja-id:local}" ;;
-    csi)         echo "${GAMJA_CSI_IMAGE:-gamja-csi:local}" ;;
-    cli)         echo "${GAMJA_CLI_IMAGE:-gamja-cli:local}" ;;
-    *)           return 1 ;;
-  esac
+  local spec env_var default_tag
+  spec="$(msa_manifest_query tag "$1")" || return 1
+  env_var="${spec%%|*}"
+  default_tag="${spec#*|}"
+  echo "${!env_var:-$default_tag}"
 }
 
 build_docker() {
-  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table gw-sqs gw-function gw-rdb id-vault csi cli)
+  local components=() comp tag
+  while IFS= read -r comp; do
+    [[ -n "$comp" ]] && components+=("$comp")
+  done < <(msa_manifest_query ids)
   if [[ $# -gt 0 && "$1" != -* ]]; then
     if docker_image_tag "$1" >/dev/null 2>&1; then
       components=("$1")
@@ -167,7 +168,6 @@ build_docker() {
       exit 2
     fi
   fi
-  local comp tag
   for comp in "${components[@]}"; do
     tag="$(docker_image_tag "$comp")"
     docker build ${1+"$@"} -f "deploy/docker/${comp}/Dockerfile" -t "${tag}" .
@@ -348,27 +348,29 @@ dispatch_check() {
   esac
 }
 
-verb="${1-}"
-case "${verb}" in
-  ""|-h|--help|help)
-    usage
-    exit 0
-    ;;
-  build)
-    shift
-    dispatch_build ${1+"$@"}
-    ;;
-  test)
-    shift
-    dispatch_test ${1+"$@"}
-    ;;
-  check)
-    shift
-    dispatch_check ${1+"$@"}
-    ;;
-  *)
-    echo "error: unknown verb '${verb}' (expected: build, test, check)" >&2
-    usage >&2
-    exit 2
-    ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  verb="${1-}"
+  case "${verb}" in
+    ""|-h|--help|help)
+      usage
+      exit 0
+      ;;
+    build)
+      shift
+      dispatch_build ${1+"$@"}
+      ;;
+    test)
+      shift
+      dispatch_test ${1+"$@"}
+      ;;
+    check)
+      shift
+      dispatch_check ${1+"$@"}
+      ;;
+    *)
+      echo "error: unknown verb '${verb}' (expected: build, test, check)" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+fi
