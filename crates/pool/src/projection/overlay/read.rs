@@ -6,7 +6,7 @@ use crate::{branch::BranchOverlayView, projection::keys};
 use contracts::files::FilesError;
 use contracts::unified_view::{
     ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
-    ProjectionRef, validate_entry_name,
+    ProjectionRef,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -160,13 +160,12 @@ pub(in crate::projection) fn lookup_child(
     parent_inode: u64,
     name: &str,
 ) -> Result<ProjectedInode> {
-    validate_entry_name(name)?;
+    let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     let reader = ProjectionReader::open(store, &record.mode)?;
     let parent = reader.load_inode(&record.projection_id, parent_inode)?;
     if parent.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
-    let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     let child_bytes = reader.get(&dkey)?.ok_or(Error::NotFound)?;
     let child_inode = decode_inode_id(&child_bytes)?;
     reader.load_inode(&record.projection_id, child_inode)
@@ -234,7 +233,8 @@ fn collect_dentries_page(
         if batch.entries.is_empty() {
             return Ok((child_ids, true));
         }
-        for (_, value) in &batch.entries {
+        for (key, value) in &batch.entries {
+            keys::decode_dentry_name(key, prefix)?;
             child_ids.push(decode_inode_id(value)?);
         }
         if child_ids.len() >= limit || batch.next_after.is_none() {

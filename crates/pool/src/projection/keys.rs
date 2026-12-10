@@ -6,7 +6,8 @@ use contracts::{
     unified_view::{
         MAX_PROJECTION_ID_BYTES, MAX_PROJECTION_PATH_BYTES, MAX_PROJECTION_RBAC_ENTRIES,
         ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
-        ProjectionRbacScope, ProjectionRef, ProjectionSource, validate_export_path,
+        ProjectionRbacScope, ProjectionRef, ProjectionSource, validate_entry_name,
+        validate_export_path,
     },
 };
 use model::{
@@ -70,6 +71,7 @@ pub fn proj_dentry_prefix(id: &ProjectionId, parent_inode: u64) -> Vec<u8> {
 
 /// `\x82proj_inode/<projection_id>\0d<parent_inode_u64_be>\0<name>`
 pub fn proj_dentry_key(id: &ProjectionId, parent_inode: u64, name: &str) -> Result<Vec<u8>> {
+    validate_entry_name(name)?;
     let prefix = proj_dentry_prefix(id, parent_inode);
     let total = prefix
         .len()
@@ -127,11 +129,16 @@ pub fn is_inode_record_key(key: &[u8]) -> bool {
 }
 
 /// Decode `<name>` from a `\x82proj_inode/<id>\0d<parent_be>\0<name>` key.
+/// Persisted invalid names fail closed instead of being listed as unreachable entries.
 pub fn decode_dentry_name<'a>(key: &'a [u8], prefix: &[u8]) -> Result<&'a str> {
     let raw = key
         .strip_prefix(prefix)
         .ok_or_else(|| Error::Corruption("invalid projected dentry key prefix".into()))?;
-    std::str::from_utf8(raw).map_err(|_| Error::Corruption("non-UTF8 projected dentry name".into()))
+    let name = std::str::from_utf8(raw)
+        .map_err(|_| Error::Corruption("non-UTF8 projected dentry name".into()))?;
+    validate_entry_name(name)
+        .map_err(|_| Error::Corruption("invalid persisted projected dentry name".into()))?;
+    Ok(name)
 }
 
 fn write_str_list(w: &mut BinaryWriter, list: &[String], field: &'static str) -> Result<()> {
