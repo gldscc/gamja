@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    cas_pins::SlabWritePinGuard,
     format::{ErasureProfile, StripeHeader},
     packer::{PackedStripe, StripePacker},
     store::SlabFabric,
@@ -19,15 +20,24 @@ impl SlabFabric {
         &self,
         packed: PackedStripe,
         epoch: u64,
+        slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<StagedStripe> {
-        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
-        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+        let new_slab_id = self.mint_pinned_slab(slab_pins);
         let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
         let remapped = remap_packed_stripe(packed, new_slab_id, new_plan.profile)?;
         match write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport) {
             Ok(out) => Ok(out),
-            Err(failure) => self.degrade_write_failure(failure, epoch),
+            Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins),
         }
+    }
+
+    /// Mint a fresh local `SlabId`, write-pinned before any shard append or `MetaWal` publication
+    /// exposes it in CAS usage, so compaction cannot drain it at `0%` live before `insert_live`.
+    fn mint_pinned_slab(&self, slab_pins: &mut SlabWritePinGuard<'_>) -> SlabId {
+        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
+        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+        slab_pins.pin(new_slab_id);
+        new_slab_id
     }
 
     fn plan_degraded_targets(
@@ -59,6 +69,7 @@ impl SlabFabric {
         &self,
         failure: StripeWriteFailure,
         epoch: u64,
+        slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<StagedStripe> {
         if let model::Error::ResourceExhausted(ref msg) = failure.error {
             if msg.contains("slot capacity") {
@@ -71,8 +82,7 @@ impl SlabFabric {
                         packer.rotate_slab();
                     }
                 }
-                let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
-                let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+                let new_slab_id = self.mint_pinned_slab(slab_pins);
                 let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
                 let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
                 return write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport)
@@ -83,8 +93,7 @@ impl SlabFabric {
         if failure.failed_replicas.is_empty() {
             return Err(failure.error);
         }
-        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
-        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+        let new_slab_id = self.mint_pinned_slab(slab_pins);
         let (candidate_targets, candidate_map, new_plan) =
             self.plan_degraded_targets(new_slab_id, &failure.failed_replicas)?;
         let new_plan = Arc::new(new_plan);

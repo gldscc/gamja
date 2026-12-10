@@ -4,6 +4,7 @@
 
 use super::{
     cas::CasIndex,
+    cas_pins::SlabWritePinGuard,
     codec::{DeltaIndex, EncodedChunk, encode_chunk, is_all_zero},
     format::SLAB_STRIPE_ALIGN_BYTES,
     packer::{PackedStripe, StagedChunk},
@@ -141,11 +142,14 @@ impl SlabFabric {
 
         let max_slab_bytes = self.effective_max_slab_bytes();
         let epoch_at_probe = self.cas.epoch();
+        // Target-slab write pins are taken under `packer` as each stripe is packed and held
+        // through `MetaWal` publication, so compaction can never drain or retire them in between.
+        let mut slab_pins = self.cas.slab_write_pins();
         let staged = match self.stage_batch_misses(
             &unique_items,
             &miss_indices,
             max_slab_bytes,
-            &mut resolved,
+            (&mut resolved, &mut slab_pins),
             true,
         ) {
             Ok(staged) => staged,
@@ -172,7 +176,7 @@ impl SlabFabric {
                     &unique_items,
                     &miss_indices,
                     max_slab_bytes,
-                    &mut resolved,
+                    (&mut resolved, &mut slab_pins),
                     false,
                 ) {
                     Ok(restaged) => (restaged, None),
@@ -196,12 +200,13 @@ impl SlabFabric {
             &[],
             epoch_at_probe,
             max_slab_bytes,
-            &mut resolved,
-            &mut committed_ptrs,
+            (&mut resolved, &mut committed_ptrs),
+            &mut slab_pins,
         );
         // Release in-memory base pins BEFORE error-path rollback releases so a same-batch
         // CAS hit rollback can never wait on its own staged delta base pin.
         drop(base_pin_guard);
+        drop(slab_pins);
         if let Err(err) = commit_res {
             if !committed_hit_rollback.is_empty() {
                 let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
@@ -229,7 +234,7 @@ impl SlabFabric {
         unique_items: &[UniqueBatchChunk<'_>],
         mut misses: &[usize],
         max_slab_bytes: Option<u64>,
-        resolved: &mut [Option<ExtentPtr>],
+        (resolved, slab_pins): (&mut [Option<ExtentPtr>], &mut SlabWritePinGuard<'_>),
         allow_delta: bool,
     ) -> Result<StagedBatch> {
         let mut staged = StagedBatch {
@@ -264,7 +269,8 @@ impl SlabFabric {
             }
             self.enforce_slab_capacity(max_slab_bytes, total_payload)?;
             if ready != 0 {
-                self.pack_misses(unique_items, pending.drain(..ready), resolved, &mut staged)?;
+                let window = pending.drain(..ready);
+                self.pack_misses(unique_items, window, (resolved, slab_pins), &mut staged)?;
             }
             #[cfg(test)]
             {
@@ -275,7 +281,7 @@ impl SlabFabric {
             }
         }
         if !pending.is_empty() {
-            self.pack_misses(unique_items, pending, resolved, &mut staged)?;
+            self.pack_misses(unique_items, pending, (resolved, slab_pins), &mut staged)?;
         }
         Ok(staged)
     }
@@ -284,7 +290,7 @@ impl SlabFabric {
         &self,
         unique_items: &[UniqueBatchChunk<'_>],
         encoded: impl IntoIterator<Item = PreEncodedChunk>,
-        resolved: &mut [Option<ExtentPtr>],
+        (resolved, slab_pins): (&mut [Option<ExtentPtr>], &mut SlabWritePinGuard<'_>),
         staged: &mut StagedBatch,
     ) -> Result<()> {
         let mut packer = self.packer.lock();
@@ -323,6 +329,7 @@ impl SlabFabric {
                         };
                         let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
                         if let Some(packed) = packer.push_chunk(chunk, plan.profile)? {
+                            slab_pins.pin(packed.header.slab_id);
                             staged.stripes.push(packed);
                         }
                     }
@@ -330,7 +337,7 @@ impl SlabFabric {
             }
             // A rotation can leave a tail even after staging a full-stripe prefix.
             // Flush it privately before releasing the shared packer.
-            if let Some(packed) = self.take_packer_flush(&mut packer)? {
+            if let Some(packed) = self.take_packer_flush(&mut packer, slab_pins)? {
                 staged.stripes.push(packed);
             }
             Ok(())

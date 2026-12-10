@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    cas_pins::SlabWritePinGuard,
     codec::{DeltaDict, EncodedChunk, decode_chunk_bytes, encode_chunk},
     packer::{PackedStripe, StagedChunk, StripePacker},
     reader_repair::verify_plaintext,
@@ -32,9 +33,10 @@ impl SlabFabric {
                 && total > 0
                 && live.saturating_mul(100) / total < 50
             {
-                if let Some(packed) = self.take_packer_flush(&mut packer)? {
+                let mut slab_pins = self.cas.slab_write_pins();
+                if let Some(packed) = self.take_packer_flush(&mut packer, &mut slab_pins)? {
                     drop(packer);
-                    self.commit_packed_stripe(packed, self.cas.epoch(), None)?;
+                    self.commit_packed_stripe(packed, self.cas.epoch(), None, slab_pins)?;
                     let mut packer = self.packer.lock();
                     packer.rotate_slab();
                 } else {
@@ -73,6 +75,13 @@ impl SlabFabric {
         comp_packer: &mut StripePacker,
         report: &mut CompactReport,
     ) -> Result<()> {
+        // Never drain the packer's active slab: its stripes are write-pinned only as they are
+        // packed. Once rotated away a slab is never reactivated, and every stripe packed for it
+        // was pinned under `packer` before this check, so `begin_drain_slab` waits for all of
+        // them. `packer` is released before waiting (lock order `packer -> base_pins.state`).
+        if self.packer.lock().active_slab_id() == old_slab_id {
+            return Ok(());
+        }
         self.delta_index.invalidate_slab(old_slab_id);
         let live_extents = self.cas.begin_drain_slab(old_slab_id);
         let old_total = self
@@ -207,11 +216,13 @@ impl SlabFabric {
             }
         }
 
+        // Pins degraded fresh relocation slabs through the compaction `MetaWal` commit.
+        let mut slab_pins = self.cas.slab_write_pins();
         let new_stripes = self.flush_compaction_stripes(
             packed_stripes,
             &old_by_cid,
-            &mut relocations,
-            &mut relocated_bytes,
+            (&mut relocations, &mut relocated_bytes),
+            &mut slab_pins,
         )?;
 
         if let Some(wal) = &self.wal {
@@ -294,8 +305,8 @@ impl SlabFabric {
         &self,
         packed_stripes: Vec<PackedStripe>,
         old_by_cid: &HashMap<ContentId, ExtentPtr>,
-        relocations: &mut Vec<(ExtentPtr, ExtentPtr)>,
-        relocated_bytes: &mut u64,
+        (relocations, relocated_bytes): (&mut Vec<(ExtentPtr, ExtentPtr)>, &mut u64),
+        slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<Vec<Arc<StripeRecord>>> {
         if packed_stripes.is_empty() {
             return Ok(Vec::new());
@@ -319,7 +330,7 @@ impl SlabFabric {
             )?;
         }
         for failure in outcome.failures {
-            let (record, extents, _) = self.degrade_write_failure(failure, epoch)?;
+            let (record, extents, _) = self.degrade_write_failure(failure, epoch, slab_pins)?;
             self.collect_compaction_record(
                 record,
                 extents,
