@@ -64,9 +64,10 @@ impl PreparingPut for QuotaPreparingPut {
             next.saturating_sub(self.prev_size),
         )?;
         self.quota
-            .check_stream_bandwidth(&scopes, bytes.len() as u64)?;
+            .pace_stream_bandwidth(&scopes, bytes.len() as u64);
+        self.inner.feed(bytes)?;
         self.fed_bytes = next;
-        self.inner.feed(bytes)
+        Ok(())
     }
 
     fn publish<'a>(

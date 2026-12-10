@@ -3,12 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod ilm;
-#[cfg(test)]
-mod pacing_tests;
 mod quota;
 #[cfg(test)]
 mod tests;
-mod token_bucket;
 
 #[cfg(test)]
 use model::Result;
@@ -18,7 +15,6 @@ pub use ilm::{
     MS_PER_DAY, is_internal_system_key,
 };
 pub use quota::{
-    QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaReservation, QuotaRule, QuotaScope,
-    QuotaUsage,
+    AtomicTokenBucket, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaReservation, QuotaRule,
+    QuotaScope, QuotaUsage, RateLimitDecision,
 };
-pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};

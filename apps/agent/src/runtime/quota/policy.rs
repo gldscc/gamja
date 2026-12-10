@@ -8,6 +8,7 @@ use pool::{QuotaReservation, QuotaScope, RateLimitDecision};
 use std::{
     io::{self, Read},
     sync::atomic::Ordering,
+    time::Duration,
 };
 
 /// Parse a `TenantQuota.tenant_id` string into a [`QuotaScope`].
@@ -159,30 +160,33 @@ impl AgentQuotaRuntime {
         Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()))
     }
 
-    pub(super) fn check_stream_bandwidth(
-        &self,
-        scopes: &[QuotaScope],
-        chunk_bytes: u64,
-    ) -> Result<()> {
-        if scopes.is_empty() || chunk_bytes == 0 {
-            return Ok(());
+    /// Pace already-read or staged bytes in-place. A competing admission may consume
+    /// the budget observed before a read, so each grant is atomic and may cover only
+    /// part of the bytes. Never discard an unread suffix or convert a refill wait into
+    /// a permanent quota error. Sleeps never hold accounting locks.
+    pub(super) fn pace_stream_bandwidth(&self, scopes: &[QuotaScope], mut remaining: u64) {
+        while remaining > 0 && !scopes.is_empty() {
+            match self
+                .enforcer
+                .grant_stream_bandwidth(scopes, remaining, self.now_ms())
+            {
+                Ok(granted) => remaining -= granted,
+                Err(delay) => {
+                    // Batch fractional/small grants and periodically re-check changed rules.
+                    self.clock
+                        .wait(delay.clamp(Duration::from_millis(10), Duration::from_secs(1)));
+                }
+            }
         }
-        let ts = self.now_ms();
-        let (_, bw) = self
-            .enforcer
-            .check_rate_limits(scopes, 0, chunk_bytes, ts)?;
-        if !matches!(bw, RateLimitDecision::Allow) {
-            self.record_hard_rejection();
-            return Err(Error::ResourceExhausted(QUOTA_RATE_LIMIT_MSG.into()));
-        }
-        Ok(())
     }
 
-    pub(super) fn stream_read_cap(&self, scopes: &[QuotaScope], requested: usize) -> usize {
+    fn stream_read_cap(&self, scopes: &[QuotaScope], requested: usize) -> usize {
         self.enforcer
             .bandwidth_read_budget(scopes, self.now_ms())
             .map_or(requested, |budget| {
-                requested.min(usize::try_from(budget).unwrap_or(usize::MAX))
+                // Probe one byte when empty: EOF must never wait for refill, nor may an
+                // exhausted limiter return a false EOF for a nonempty input.
+                requested.min(usize::try_from(budget.max(1)).unwrap_or(usize::MAX))
             })
     }
 
@@ -254,13 +258,7 @@ impl Read for QuotaCountingReader<'_> {
                 QUOTA_HARD_LIMIT_MSG,
             ));
         }
-        if let Err(err) = self.quota.check_stream_bandwidth(self.scopes, n as u64) {
-            self.exceeded = Some(err);
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                QUOTA_RATE_LIMIT_MSG,
-            ));
-        }
+        self.quota.pace_stream_bandwidth(self.scopes, n as u64);
         self.read_bytes = next;
         Ok(n)
     }

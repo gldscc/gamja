@@ -337,22 +337,6 @@ impl AtomicTokenBucket {
         }
     }
 
-    /// Atomically refunds `units` back into the bucket (clamped to `burst`), used to roll back a
-    /// tentative debit when a multi-bucket or multi-scope admission is refused.
-    pub fn refund(&self, units: u64) {
-        if units == 0 {
-            return;
-        }
-        let add_milli = i128::from(units).saturating_mul(i128::from(MILLI_PER_TOKEN));
-        let max_i128 = i128::from(self.max_milli_tokens);
-        let _ = self
-            .milli_tokens
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = i128::from(cur).saturating_add(add_milli).min(max_i128) as i64;
-                Some(next)
-            });
-    }
-
     /// Refills using the configured [`Clock`] (or system time) and attempts to consume `units`.
     pub fn try_consume_now(&self, units: u64) -> RateLimitDecision {
         self.try_consume(units, self.current_ms())
@@ -582,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn try_consume_with_debt_paces_oversized_charges_and_refund_restores_balance() {
+    fn try_consume_with_debt_paces_oversized_charges() {
         let bucket = AtomicTokenBucket::new(1_000, 0).unwrap();
         // Oversized charge (> 1s burst) succeeds when full and records overshoot debt.
         assert_eq!(
@@ -617,20 +601,16 @@ mod tests {
             (0, 1_500)
         );
 
-        // Refunding an oversized debit restores full burst and clears debt cleanly.
-        bucket.refund(2_500);
+        // A non-debiting check leaves the debt unchanged until the next refill.
+        assert_eq!(
+            bucket.peek_with_debt(400, 2_500),
+            RateLimitDecision::Throttled {
+                retry_after_ms: 1_900
+            }
+        );
         assert_eq!(
             (bucket.available_tokens(), bucket.debt_tokens()),
-            (1_000, 0)
+            (0, 1_500)
         );
-
-        // Refunding a partial debit restores exact available tokens without exceeding burst.
-        assert_eq!(
-            bucket.try_consume_with_debt(400, 2_500),
-            RateLimitDecision::Allow
-        );
-        assert_eq!(bucket.available_tokens(), 600);
-        bucket.refund(400);
-        assert_eq!(bucket.available_tokens(), 1_000);
     }
 }

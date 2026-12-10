@@ -3,6 +3,7 @@
 //! bounded streaming read budgets.
 
 use super::*;
+use std::time::Duration;
 
 fn rate_rule(max_iops: Option<u64>, max_bandwidth_bps: Option<u64>) -> QuotaRule {
     QuotaRule {
@@ -84,7 +85,7 @@ fn refused_rate_limit_checks_leave_zero_partial_charges_across_buckets_and_scope
     );
 
     // Exhaust bandwidth on s_bw with 0 iops; then attempt (1 iop, 100 bytes) -> bandwidth
-    // throttles and must refund the tentative IOPS debit on s_bw.
+    // throttles and must leave IOPS intact on s_bw.
     assert_eq!(
         enforcer.check_rate_limit(&s_bw, 0, 500, 0)?,
         (RateLimitDecision::Allow, RateLimitDecision::Allow)
@@ -100,8 +101,8 @@ fn refused_rate_limit_checks_leave_zero_partial_charges_across_buckets_and_scope
         );
     }
 
-    // Multi-scope check: s_wide allows an oversized 2_500-byte charge (going into debt), then
-    // s_bw throttles (both IOPS and bandwidth depleted) -> s_wide must be completely refunded.
+    // Multi-scope check: s_wide allows an oversized 2_500-byte charge (going into debt), but
+    // s_bw throttles (both IOPS and bandwidth depleted) -> s_wide must not be charged.
     let (iops_dec, bw_dec) =
         enforcer.check_rate_limits(&[s_wide.clone(), s_bw.clone()], 1, 2_500, 0)?;
     assert!(matches!(iops_dec, RateLimitDecision::Throttled { .. }));
@@ -151,7 +152,7 @@ fn refused_rate_limit_checks_leave_zero_partial_charges_across_buckets_and_scope
 }
 
 #[test]
-fn bandwidth_read_budget_tracks_minimum_available_and_clamps_to_one() -> Result<()> {
+fn bandwidth_read_budget_tracks_minimum_available_and_grants_wait_when_empty() -> Result<()> {
     let enforcer = QuotaEnforcer::new();
     let s_unbounded = QuotaScope::bucket("unbounded");
     let s_fast = QuotaScope::bucket("fast");
@@ -170,20 +171,123 @@ fn bandwidth_read_budget_tracks_minimum_available_and_clamps_to_one() -> Result<
         Some(2_000)
     );
 
-    // Deplete s_slow completely -> budget clamps to 1 byte so readers observe EOF or clean throttle.
+    // Deplete s_slow completely -> no bytes can be granted until refill.
     assert_eq!(
         enforcer.check_rate_limit(&s_slow, 0, 2_000, 0)?,
         (RateLimitDecision::Allow, RateLimitDecision::Allow)
     );
     assert_eq!(
         enforcer.bandwidth_read_budget(&[s_fast.clone(), s_slow.clone()], 0),
-        Some(1)
+        Some(0)
+    );
+    assert_eq!(
+        enforcer.grant_stream_bandwidth(&[s_fast.clone(), s_slow.clone()], 10_000, 0),
+        Err(Duration::from_millis(1))
+    );
+    assert_eq!(
+        enforcer.bandwidth_read_budget(std::slice::from_ref(&s_fast), 0),
+        Some(8_000)
     );
 
     // Advance 250ms -> s_slow refills 500 bytes.
     assert_eq!(
-        enforcer.bandwidth_read_budget(&[s_fast, s_slow], 250),
+        enforcer.bandwidth_read_budget(&[s_fast.clone(), s_slow.clone()], 250),
         Some(500)
     );
+    assert_eq!(
+        enforcer.grant_stream_bandwidth(&[s_fast.clone(), s_slow.clone()], 10_000, 250),
+        Ok(500)
+    );
+    assert_eq!(
+        enforcer.bandwidth_read_budget(&[s_fast, s_slow], 250),
+        Some(0)
+    );
     Ok(())
+}
+
+#[test]
+fn refused_admission_is_isolated_from_overlapping_admission_and_refill() -> Result<()> {
+    use std::{sync::Barrier, thread, time::Instant};
+
+    let enforcer = QuotaEnforcer::new();
+    let wide = QuotaScope::bucket("a-wide");
+    let tight = QuotaScope::bucket("z-tight");
+    let unrelated = QuotaScope::bucket("unrelated");
+    enforcer.set_rule(wide.clone(), rate_rule(Some(2), Some(1_000)), 0)?;
+    enforcer.set_rule(tight.clone(), rate_rule(Some(1), Some(100)), 0)?;
+    enforcer.set_rule(unrelated.clone(), rate_rule(None, Some(100)), 0)?;
+    // Tight scope is in debt well beyond either concurrent timestamp.
+    assert_eq!(
+        enforcer.check_rate_limit(&tight, 1, 1_000, 0)?,
+        (RateLimitDecision::Allow, RateLimitDecision::Allow)
+    );
+
+    // With 600 bytes left in wide, the refused operation could otherwise tentatively
+    // consume all of them before the overlapping refill caps the balance at burst.
+    assert_eq!(
+        enforcer.check_rate_limit(&wide, 0, 400, 0)?,
+        (RateLimitDecision::Allow, RateLimitDecision::Allow)
+    );
+
+    // Pin the later scope. A reversed-order request must acquire the wide lock first
+    // (and retain it until the entire admission completes).
+    let map = enforcer.scopes.read();
+    let wide_entry = &map[&wide];
+    let tight_entry = &map[&tight];
+    let held = tight_entry.rate.lock();
+    let ready = Barrier::new(3);
+    thread::scope(|threads| -> Result<()> {
+        let refused =
+            threads.spawn(|| enforcer.check_rate_limits(&[tight.clone(), wide.clone()], 1, 600, 0));
+        let start = Instant::now();
+        while !wide_entry.rate.is_locked() {
+            if start.elapsed() > Duration::from_secs(5) {
+                drop(held);
+                panic!("multi-scope admission did not acquire its first scope");
+            }
+            thread::yield_now();
+        }
+
+        let other = threads.spawn(|| {
+            ready.wait();
+            enforcer.check_rate_limit(&wide, 1, 750, 500)
+        });
+        let observed = threads.spawn(|| {
+            ready.wait();
+            enforcer.bandwidth_read_budget(std::slice::from_ref(&wide), 500)
+        });
+        ready.wait();
+        // Unrelated scopes need not wait behind a blocked multi-scope check.
+        let disjoint = enforcer.grant_stream_bandwidth(&[unrelated], 100, 500);
+        drop(held);
+        assert_eq!(disjoint, Ok(100));
+
+        let (iops, bw) = refused.join().unwrap()?;
+        assert!(matches!(iops, RateLimitDecision::Throttled { .. }));
+        assert!(matches!(bw, RateLimitDecision::Throttled { .. }));
+        assert_eq!(
+            other.join().unwrap()?,
+            (RateLimitDecision::Allow, RateLimitDecision::Allow)
+        );
+        // The observation can serialize before or after the admitted debit, but must
+        // never see a tentative debit, nor can refill of the refused check create credit.
+        assert!(matches!(observed.join().unwrap(), Some(1_000 | 250)));
+        assert_eq!(
+            enforcer.bandwidth_read_budget(std::slice::from_ref(&wide), 500),
+            Some(250)
+        );
+        assert_eq!(
+            enforcer.check_rate_limit(&wide, 1, 250, 500)?,
+            (RateLimitDecision::Allow, RateLimitDecision::Allow)
+        );
+        assert_eq!(
+            enforcer.bandwidth_read_budget(std::slice::from_ref(&wide), 500),
+            Some(0)
+        );
+        assert!(matches!(
+            enforcer.check_rate_limit(&wide, 1, 0, 500)?.0,
+            RateLimitDecision::Throttled { .. }
+        ));
+        Ok(())
+    })
 }

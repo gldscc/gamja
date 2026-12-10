@@ -47,17 +47,37 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 pub(super) const QUOTA_HARD_LIMIT_MSG: &str = "tenant quota hard_bytes exceeded";
 pub(super) const QUOTA_RATE_LIMIT_MSG: &str = "tenant quota rate limit exceeded";
+
+/// Clock plus the blocking wait required by the synchronous Read/PreparingPut ports.
+trait PacingClock: Clock {
+    fn wait(&self, delay: Duration);
+}
+
+impl PacingClock for SystemClock {
+    #[allow(clippy::disallowed_methods)] // Synchronous upload ports require blocking backpressure.
+    fn wait(&self, delay: Duration) {
+        // PreparingPut::feed may also run in a multi-thread Tokio runtime. Hand the
+        // reactor thread back to Tokio before performing a synchronous wait.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| std::thread::sleep(delay))
+            }
+            _ => std::thread::sleep(delay),
+        }
+    }
+}
 
 /// Agent-local data-plane quota runtime backed by [`pool::QuotaEnforcer`] and [`MicroStoreRouter`].
 pub struct AgentQuotaRuntime {
     pub(super) enforcer: Arc<QuotaEnforcer>,
     pub(super) router: Arc<MicroStoreRouter>,
     pub(super) catalog: Arc<Catalog>,
-    pub(super) clock: Arc<dyn Clock>,
+    clock: Arc<dyn PacingClock>,
     pub(super) bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     pub(super) share_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     pub(super) cache_write: Mutex<()>,
@@ -75,10 +95,10 @@ impl AgentQuotaRuntime {
         Self::with_clock(router, catalog, Arc::new(SystemClock))
     }
 
-    pub fn with_clock(
+    fn with_clock(
         router: Arc<MicroStoreRouter>,
         catalog: Arc<Catalog>,
-        clock: Arc<dyn Clock>,
+        clock: Arc<dyn PacingClock>,
     ) -> Self {
         let mut initial_buckets = BTreeMap::new();
         if let Ok(entries) = catalog.containers(ContainerKind::Bucket) {

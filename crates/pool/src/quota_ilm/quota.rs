@@ -1,4 +1,5 @@
-use super::token_bucket::{RateLimitDecision, ScopeRateBuckets};
+#[path = "token_bucket.rs"]
+mod token_bucket;
 use crate::MicroStoreRouter;
 pub use contracts::ops::QuotaRule;
 use model::{Error, Result};
@@ -11,6 +12,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use token_bucket::ScopeRateBuckets;
+pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 
 /// Scope to which a [`QuotaRule`] applies.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -97,12 +100,12 @@ type ScopeLedger = Mutex<LedgerState>;
 struct ScopeEntry {
     rule: QuotaRule,
     ledger: Arc<ScopeLedger>,
-    rate: ScopeRateBuckets,
+    rate: Mutex<ScopeRateBuckets>,
 }
 
 /// Thread-safe per-tenant/bucket/volume quota tracker and atomic rate-limiter.
 pub struct QuotaEnforcer {
-    scopes: RwLock<BTreeMap<QuotaScope, Arc<ScopeEntry>>>,
+    scopes: RwLock<BTreeMap<QuotaScope, ScopeEntry>>,
     rule_count: AtomicUsize,
 }
 
@@ -154,7 +157,14 @@ impl QuotaEnforcer {
         let ledger = map
             .get(&scope)
             .map_or_else(Arc::default, |entry| Arc::clone(&entry.ledger));
-        map.insert(scope, Arc::new(ScopeEntry { rule, ledger, rate }));
+        map.insert(
+            scope,
+            ScopeEntry {
+                rule,
+                ledger,
+                rate: Mutex::new(rate),
+            },
+        );
         self.rule_count.store(map.len(), Ordering::Release);
         Ok(())
     }
@@ -176,34 +186,37 @@ impl QuotaEnforcer {
         for (_, rule) in rules {
             rule.validate()?;
         }
-        let mut prepared = Vec::with_capacity(rules.len());
+        let mut prepared = BTreeMap::new();
         for (scope, rule) in rules {
-            prepared.push((
+            prepared.insert(
                 scope.clone(),
-                *rule,
-                ScopeRateBuckets::from_rule(rule, now_ms)?,
-            ));
+                (*rule, ScopeRateBuckets::from_rule(rule, now_ms)?),
+            );
         }
 
         let mut map = self.scopes.write();
         let mut next = BTreeMap::new();
-        for (scope, rule, fresh_rate) in prepared {
-            let entry = if let Some(prev) = map.get(&scope) {
-                Arc::new(ScopeEntry {
-                    rule,
-                    ledger: Arc::clone(&prev.ledger),
-                    rate: ScopeRateBuckets::preserve_unchanged(
-                        &prev.rule, &prev.rate, &rule, fresh_rate,
+        for (scope, (rule, fresh_rate)) in prepared {
+            let (ledger, rate) = match map.remove(&scope) {
+                Some(prev) => (
+                    prev.ledger,
+                    ScopeRateBuckets::preserve_unchanged(
+                        &prev.rule,
+                        prev.rate.into_inner(),
+                        &rule,
+                        fresh_rate,
                     ),
-                })
-            } else {
-                Arc::new(ScopeEntry {
-                    rule,
-                    ledger: Arc::default(),
-                    rate: fresh_rate,
-                })
+                ),
+                None => (Arc::default(), fresh_rate),
             };
-            next.insert(scope, entry);
+            next.insert(
+                scope,
+                ScopeEntry {
+                    rule,
+                    ledger,
+                    rate: Mutex::new(rate),
+                },
+            );
         }
         self.rule_count.store(next.len(), Ordering::Release);
         *map = next;
@@ -378,67 +391,6 @@ impl QuotaEnforcer {
         true
     }
 
-    /// Atomically consume IOPS and bandwidth tokens for `scope` at `now_ms`, all-or-nothing.
-    ///
-    /// Refused checks leave zero partial charges on either bucket.
-    pub fn check_rate_limit(
-        &self,
-        scope: &QuotaScope,
-        iops: u64,
-        bytes: u64,
-        now_ms: u64,
-    ) -> Result<(RateLimitDecision, RateLimitDecision)> {
-        self.check_rate_limits(std::slice::from_ref(scope), iops, bytes, now_ms)
-    }
-
-    /// Atomically consume IOPS and bandwidth tokens across all deduplicated installed `scopes` at
-    /// `now_ms`, all-or-nothing.
-    ///
-    /// If any scope throttles on IOPS or bandwidth, every prior debit in this call is refunded so
-    /// rejected operations leave zero partial charges on any scope or bucket.
-    pub fn check_rate_limits(
-        &self,
-        scopes: &[QuotaScope],
-        iops: u64,
-        bytes: u64,
-        now_ms: u64,
-    ) -> Result<(RateLimitDecision, RateLimitDecision)> {
-        if scopes.is_empty() || (iops == 0 && bytes == 0) {
-            return Ok((RateLimitDecision::Allow, RateLimitDecision::Allow));
-        }
-        let entries: Vec<Arc<ScopeEntry>> = {
-            let map = self.scopes.read();
-            let mut out = Vec::with_capacity(scopes.len());
-            for scope in scopes {
-                if let Some(entry) = map.get(scope)
-                    && !out.iter().any(|seen| Arc::ptr_eq(seen, entry))
-                {
-                    out.push(Arc::clone(entry));
-                }
-            }
-            out
-        };
-        let refs: Vec<&ScopeRateBuckets> = entries.iter().map(|e| &e.rate).collect();
-        Ok(ScopeRateBuckets::consume_all_or_nothing(
-            &refs, iops, bytes, now_ms,
-        ))
-    }
-
-    /// Return the bounded per-read byte budget across all bandwidth-limited `scopes` at `now_ms`,
-    /// or `None` if no matched scope enforces a bandwidth limit.
-    pub fn bandwidth_read_budget(&self, scopes: &[QuotaScope], now_ms: u64) -> Option<u64> {
-        if scopes.is_empty() {
-            return None;
-        }
-        let map = self.scopes.read();
-        ScopeRateBuckets::min_bandwidth_read_budget(
-            scopes
-                .iter()
-                .filter_map(|scope| map.get(scope).map(|e| &e.rate)),
-            now_ms,
-        )
-    }
-
     /// Check both capacity quota and atomic token-bucket rate limits for a prospective write.
     pub fn admit_write(
         &self,
@@ -609,3 +561,7 @@ const fn apply_signed(current: u64, delta: i64) -> u64 {
         current.saturating_sub(delta.unsigned_abs())
     }
 }
+
+#[cfg(test)]
+#[path = "pacing_tests.rs"]
+mod pacing_tests;
