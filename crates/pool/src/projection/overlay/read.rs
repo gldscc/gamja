@@ -4,13 +4,13 @@
 use super::{MAX_MERGED_SCAN, decode_inode_id};
 use crate::projection::keys;
 use branch::view::OverlaySnapshot;
-use contracts::files::FilesError;
+use contracts::files::{FilesError, ROOT_INODE};
 use contracts::unified_view::{
     ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
-    ProjectionRef,
+    ProjectionRef, validate_entry_name,
 };
 use model::{Error, Result};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use volume::Store;
 
 const MAX_SCAN: usize = volume::tree::MAX_SCAN;
@@ -45,9 +45,7 @@ impl ProjectionReader {
     }
 
     fn load_inode(&self, projection_id: &ProjectionId, inode: u64) -> Result<ProjectedInode> {
-        let key = keys::proj_inode_key(projection_id, inode);
-        let raw = self.get(&key)?.ok_or(Error::NotFound)?;
-        keys::decode_inode(&raw)
+        resolve_inode(projection_id, inode, None, |key| self.get(key))
     }
 
     fn max_scan_batch(&self) -> usize {
@@ -133,6 +131,79 @@ impl ProjectionReader {
             }
         }
     }
+}
+
+/// Resolve the current path from the canonical parent/name links in one pinned namespace.
+/// The inode codec's persisted path is a materialized value, not a namespace authority:
+/// moving any ancestor changes the current path without rewriting descendant records.
+pub(super) fn resolve_inode(
+    projection_id: &ProjectionId,
+    inode_id: u64,
+    forbidden_ancestor: Option<u64>,
+    get: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<ProjectedInode> {
+    let load = |id| {
+        let key = keys::proj_inode_key(projection_id, id);
+        let inode = keys::decode_inode(&get(&key)?.ok_or(Error::NotFound)?)?;
+        if inode.inode != id {
+            return Err(Error::Corruption("projected inode id mismatch".into()));
+        }
+        Ok(inode)
+    };
+    let mut inode = load(inode_id)?;
+    let mut current = inode_id;
+    let mut parent = inode.parent_inode;
+    let mut name = inode.name.clone();
+    let mut kind = inode.kind;
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    loop {
+        if forbidden_ancestor == Some(current) {
+            return Err(Error::InvalidArgument(
+                "cannot move directory into its own descendant".into(),
+            ));
+        }
+        if current == ROOT_INODE {
+            if parent != ROOT_INODE || name != "/" || kind != ProjectedInodeKind::Directory {
+                return Err(Error::Corruption("invalid projected root inode".into()));
+            }
+            break;
+        }
+        if !seen.insert(current) {
+            return Err(Error::Corruption(
+                "projected directory hierarchy cycle".into(),
+            ));
+        }
+        validate_entry_name(&name)
+            .map_err(|_| Error::Corruption("invalid persisted projected inode name".into()))?;
+        names.push(name);
+        current = parent;
+        let ancestor = load(current).map_err(|err| match err {
+            Error::NotFound => Error::Corruption("missing projected parent inode".into()),
+            other => other,
+        })?;
+        if ancestor.kind != ProjectedInodeKind::Directory {
+            return Err(Error::Corruption(
+                "projected parent inode is not a directory".into(),
+            ));
+        }
+        parent = ancestor.parent_inode;
+        name = ancestor.name;
+        kind = ancestor.kind;
+    }
+    inode.full_path = names
+        .iter()
+        .rev()
+        .fold("/".to_owned(), |path, name| join_child_path(path, name));
+    Ok(inode)
+}
+
+pub(super) fn join_child_path(mut parent_path: String, name: &str) -> String {
+    if parent_path != "/" {
+        parent_path.push('/');
+    }
+    parent_path.push_str(name);
+    parent_path
 }
 
 /// Prove that `mode`'s read path opens (for `CowBranchOverlay`: the branch view resolves).
@@ -278,8 +349,8 @@ mod tests {
         files::ROOT_INODE,
         storage::{KvDurabilityPort, NoopKvDurabilityPort},
         unified_view::{
-            CreateProjectionReq, MountProjectionSpec, ProjectedSourceObject, ProjectionRbacScope,
-            ProjectionSource,
+            CreateProjectionReq, MountProjectionSpec, ProjectedSourceObject, ProjectionActor,
+            ProjectionPort, ProjectionRbacScope, ProjectionSource,
         },
     };
     use std::collections::HashSet;
@@ -437,6 +508,197 @@ mod tests {
             vec!["delta.txt", "gamma.txt"]
         );
         assert_eq!(store.activity().read_views, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cow_directory_moves_derive_descendant_paths_across_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("projection-directory-moves.img");
+        let limits = Limits::default();
+        let pid = ProjectionId::parse("directory-moves")?;
+        let actor = ProjectionActor::new("alice", &[]);
+        let (destination, moved, deep, base, overlay, added);
+        {
+            let pool = Pool::create_image(&image, 64 << 20, limits.clone())?;
+            let record = test_cow_projection(
+                &pool,
+                pid.as_str(),
+                "directory-moves-b1",
+                &[
+                    "old/moving/deep/base.txt",
+                    "old/moving-sibling/stays.txt",
+                    "destination/keep.txt",
+                ],
+            )?;
+            let proj = pool.projection_store();
+            let old = proj.lookup(&pid, ROOT_INODE, "old", "alice", &[])?.inode;
+            destination = proj
+                .lookup(&pid, ROOT_INODE, "destination", "alice", &[])?
+                .inode;
+            moved = proj.lookup(&pid, old, "moving", "alice", &[])?.inode;
+            deep = proj.lookup(&pid, moved, "deep", "alice", &[])?.inode;
+            base = proj.lookup(&pid, deep, "base.txt", "alice", &[])?.inode;
+            overlay = proj
+                .mkdir_overlay(&pid, deep, "overlay", 0o755, "alice", &[])?
+                .inode;
+            added = proj
+                .create_overlay_file(&pid, overlay, "added.txt", 0o644, "alice", &[])?
+                .inode;
+            assert_eq!(proj.write_overlay(&pid, added, 0, b"content", actor)?, 7);
+
+            let pinned = ProjectionReader::open(&pool.raw_store(), &record.mode)?;
+            proj.rename_overlay(&pid, old, "moving", old, "renamed", actor)?;
+            assert_eq!(
+                proj.getattr(&pid, base, "alice", &[])?.full_path,
+                "/old/renamed/deep/base.txt"
+            );
+            proj.rename_overlay(&pid, old, "renamed", destination, "moved", actor)?;
+            assert_eq!(
+                pinned.load_inode(&pid, added)?.full_path,
+                "/old/moving/deep/overlay/added.txt"
+            );
+            assert_eq!(
+                pinned.load_inode(&pid, base)?.full_path,
+                "/old/moving/deep/base.txt"
+            );
+            drop(pinned);
+
+            assert!(matches!(
+                proj.lookup(&pid, old, "renamed", "alice", &[]),
+                Err(Error::NotFound)
+            ));
+            assert_eq!(
+                proj.lookup(&pid, old, "moving-sibling", "alice", &[])?
+                    .full_path,
+                "/old/moving-sibling"
+            );
+            assert!(matches!(
+                proj.rename_overlay(&pid, destination, "moved", overlay, "cycle", actor),
+                Err(Error::InvalidArgument(_))
+            ));
+            // A same-entry rename remains a no-op, including for a moved directory.
+            proj.rename_overlay(&pid, destination, "moved", destination, "moved", actor)?;
+            assert_eq!(
+                proj.create_overlay_file(&pid, deep, "fresh.txt", 0o644, "alice", &[])?
+                    .full_path,
+                "/destination/moved/deep/fresh.txt"
+            );
+            assert_eq!(
+                proj.mkdir_overlay(&pid, overlay, "fresh-dir", 0o755, "alice", &[])?
+                    .full_path,
+                "/destination/moved/deep/overlay/fresh-dir"
+            );
+            assert_eq!(
+                proj.getattr(&pid, added, "alice", &[])?.full_path,
+                "/destination/moved/deep/overlay/added.txt"
+            );
+            let mut data = Vec::new();
+            assert_eq!(proj.read_range(&pid, added, 0, 7, actor, &mut data)?, 7);
+            assert_eq!(data, b"content");
+        }
+
+        {
+            let pool = Pool::open(std::slice::from_ref(&image), limits.clone())?;
+            let proj = pool.projection_store();
+            assert_eq!(proj.getattr(&pid, ROOT_INODE, "alice", &[])?.full_path, "/");
+            for (id, path) in [
+                (moved, "/destination/moved"),
+                (deep, "/destination/moved/deep"),
+                (base, "/destination/moved/deep/base.txt"),
+                (overlay, "/destination/moved/deep/overlay"),
+                (added, "/destination/moved/deep/overlay/added.txt"),
+            ] {
+                let inode = proj.getattr(&pid, id, "alice", &[])?;
+                assert_eq!(inode.full_path, path);
+                assert_eq!(
+                    proj.lookup(&pid, inode.parent_inode, &inode.name, "alice", &[])?,
+                    inode
+                );
+            }
+            assert_eq!(
+                proj.lookup(&pid, destination, "moved", "alice", &[])?.inode,
+                moved
+            );
+            let mut data = Vec::new();
+            assert_eq!(proj.read_range(&pid, added, 0, 7, actor, &mut data)?, 7);
+            assert_eq!(data, b"content");
+            let expected = [
+                "/destination/moved/deep/base.txt",
+                "/destination/moved/deep/fresh.txt",
+                "/destination/moved/deep/overlay",
+            ];
+            let entries = proj.readdir(&pid, deep, "alice", &[])?;
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| e.full_path.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let page = proj.readdir_page(&pid, deep, None, 2, "alice", &[])?;
+            assert!(!page.eof);
+            assert_eq!(page.entries, entries[..2]);
+            let tail = proj.readdir_page(&pid, deep, Some("fresh.txt"), 2, "alice", &[])?;
+            assert!(tail.eof);
+            assert_eq!(tail.entries, entries[2..]);
+            assert_eq!(
+                proj.create_overlay_file(&pid, overlay, "after-reopen.txt", 0o644, "alice", &[])?
+                    .full_path,
+                "/destination/moved/deep/overlay/after-reopen.txt"
+            );
+        }
+        let pool = Pool::open(std::slice::from_ref(&image), limits)?;
+        assert_eq!(
+            pool.projection_store()
+                .lookup(&pid, overlay, "after-reopen.txt", "alice", &[])?
+                .full_path,
+            "/destination/moved/deep/overlay/after-reopen.txt"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_resolution_fails_closed_on_corrupt_ancestry() -> Result<()> {
+        let pid = ProjectionId::parse("corrupt-ancestry")?;
+        let node = |inode, parent_inode, name: &str, kind| ProjectedInode {
+            inode,
+            parent_inode,
+            name: name.to_owned(),
+            full_path: "/untrusted-persisted-path".into(),
+            kind,
+            size_bytes: 0,
+            mode: 0o755,
+            mtime_secs: 0,
+            spans: Vec::new(),
+        };
+        let root = node(ROOT_INODE, ROOT_INODE, "/", ProjectedInodeKind::Directory);
+        let leaf = node(3, 2, "leaf", ProjectedInodeKind::File);
+        for parent in [
+            None,
+            Some(node(2, 2, "parent", ProjectedInodeKind::Directory)),
+            Some(node(2, 3, "parent", ProjectedInodeKind::Directory)),
+            Some(node(2, ROOT_INODE, "parent", ProjectedInodeKind::File)),
+            Some(node(4, ROOT_INODE, "parent", ProjectedInodeKind::Directory)),
+            Some(node(2, ROOT_INODE, "..", ProjectedInodeKind::Directory)),
+        ] {
+            let get = |key: &[u8]| {
+                if key == keys::proj_inode_key(&pid, ROOT_INODE) {
+                    return keys::encode_inode(&root).map(Some);
+                }
+                if key == keys::proj_inode_key(&pid, 2) {
+                    return parent.as_ref().map(keys::encode_inode).transpose();
+                }
+                if key == keys::proj_inode_key(&pid, 3) {
+                    return keys::encode_inode(&leaf).map(Some);
+                }
+                Ok(None)
+            };
+            assert!(matches!(
+                resolve_inode(&pid, 3, None, get),
+                Err(Error::Corruption(_))
+            ));
+        }
         Ok(())
     }
 
