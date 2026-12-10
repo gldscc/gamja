@@ -1,5 +1,5 @@
 use super::{Action, QuorumMode, Runtime};
-use crate::approval::{Footprint, Resource};
+use crate::approval::{Footprint, Resource, table_kv};
 use bytes::Bytes;
 use model::{Error, Result};
 use std::sync::{Arc, atomic::Ordering};
@@ -153,14 +153,14 @@ impl Runtime {
         encoded_ops: Bytes,
     ) -> Result<bool> {
         self.require_writable()?;
-        let ops = crate::approval::table_kv::decode_tkv1(&self.bound.pool.store, &encoded_ops)?;
-        if ops.is_empty() {
+        let store = &self.bound.pool.store;
+        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
+            return table_kv::apply_tkv1_bytes(store, &encoded_ops);
+        }
+        let batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
+        if batch.is_empty() {
             return Ok(true);
         }
-        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
-            return crate::approval::table_kv::apply_ops_to_store(&self.bound.pool.store, &ops);
-        }
-        drop(ops);
         let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let footprint = Footprint::Single([volume::journal::approval::Access {
             resource: Resource::TableKv(table_id),
@@ -168,10 +168,10 @@ impl Runtime {
             end: 1,
             write: true,
         }]);
-        let pending = self.admit(footprint, None, encoded_ops.len())?;
+        let pending = self.admit(footprint, None, batch.payload_len())?;
         pending
             .submit(
-                Action::TableKvBatch(table_id, encoded_ops, Arc::clone(&applied)),
+                Action::TableKvBatch(table_id, batch, Arc::clone(&applied)),
                 0,
             )?
             .blocking_wait()?;

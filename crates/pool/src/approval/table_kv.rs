@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use contracts::{
-    storage::is_authoritative_kv_key,
-    table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits, decode_tkv1_with},
+    storage::{Tkv1Decoder, is_authoritative_kv_key},
+    table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits},
 };
 use model::{Error, Result};
 use std::{
@@ -61,28 +61,54 @@ pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
     }
 }
 
-pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<TableKvOp<'a>>> {
-    decode_tkv1_with(
-        bytes,
-        &tkv1_limits_for_store(store),
-        is_allowed_tkv1_kv_key,
-        |op| op,
-    )
+pub(crate) struct ValidatedTableKvBatch {
+    payload: Bytes,
+    op_count: usize,
+}
+
+impl ValidatedTableKvBatch {
+    pub(crate) fn new(store: &Store, payload: Bytes) -> Result<Self> {
+        let decoder = tkv1_decoder(store, &payload)?;
+        let op_count = decoder.operation_count();
+        decoder.visit(is_allowed_tkv1_kv_key, |_| {})?;
+        Ok(Self { payload, op_count })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.op_count == 0
+    }
+
+    pub(crate) fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+}
+
+fn tkv1_decoder<'a>(store: &Store, bytes: &'a [u8]) -> Result<Tkv1Decoder<'a>> {
+    Tkv1Decoder::new(bytes, tkv1_limits_for_store(store))
 }
 
 pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<bool> {
-    let ops = decode_tkv1(store, bytes)?;
-    apply_ops_to_store(store, &ops)
+    let decoder = tkv1_decoder(store, bytes)?;
+    if decoder.operation_count() == 0 {
+        decoder.visit(is_allowed_tkv1_kv_key, |_| {})?;
+        return Ok(true);
+    }
+    let reservation = ApplyReservation::new(store, decoder.operation_count())?;
+    apply_ops_to_store(store, decoder, &reservation)
 }
 
-fn project_tkv1_bytes(store: &Store, bytes: &[u8], op_count: usize) -> Result<bool> {
-    let ops = decode_tkv1(store, bytes)?;
-    if ops.len() != op_count {
+fn project_tkv1_decoder<'a>(
+    store: &Store,
+    bytes: &'a [u8],
+    op_count: usize,
+) -> Result<Tkv1Decoder<'a>> {
+    let decoder = tkv1_decoder(store, bytes)?;
+    if decoder.operation_count() != op_count {
         return Err(Error::Corruption(
             "TKV1 payload operation count disagrees with decision header".into(),
         ));
     }
-    apply_ops_to_store(store, &ops)
+    Ok(decoder)
 }
 
 fn apply_cow_kv_ops_to_store(
@@ -125,30 +151,51 @@ fn apply_cow_kv_ops_to_store(
     res
 }
 
-pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result<bool> {
-    if ops.is_empty() {
-        return Ok(true);
+struct ApplyReservation {
+    count: usize,
+    _memory: MemoryLease,
+}
+
+impl ApplyReservation {
+    fn new(store: &Store, count: usize) -> Result<Self> {
+        // Either vector may receive every operation. The codec caps the declared count.
+        let bytes = count * (size_of::<KvOp<'_>>() + size_of::<KvGuard<'_>>());
+        let memory = store.reserve_memory(bytes)?;
+        Ok(Self {
+            count,
+            _memory: memory,
+        })
+    }
+}
+
+fn apply_ops_to_store(
+    store: &Store,
+    decoder: Tkv1Decoder<'_>,
+    reservation: &ApplyReservation,
+) -> Result<bool> {
+    let count = decoder.operation_count();
+    if count != reservation.count {
+        return Err(Error::Corruption(
+            "TKV1 apply reservation disagrees with payload operation count".into(),
+        ));
     }
     let mut needs_cow = false;
-    let mut guards = Vec::new();
-    let mut kv_ops = Vec::with_capacity(ops.len());
-    for op in ops {
-        match op {
-            TableKvOp::Put(k, v) => {
-                needs_cow |= is_cow_gen_key(k);
-                kv_ops.push(KvOp::Put(k, v));
-            }
-            TableKvOp::Delete(k) => {
-                needs_cow |= is_cow_gen_key(k);
-                kv_ops.push(KvOp::Delete(k));
-            }
-            TableKvOp::AssertAbsent(k) => {
-                guards.push(KvGuard::Absent(k));
-            }
-            TableKvOp::AssertEq(k, v) => {
-                guards.push(KvGuard::Equal(k, v));
-            }
+    let mut guards = Vec::with_capacity(count);
+    let mut kv_ops = Vec::with_capacity(count);
+    decoder.visit(is_allowed_tkv1_kv_key, |op| match op {
+        TableKvOp::Put(k, v) => {
+            needs_cow |= is_cow_gen_key(k);
+            kv_ops.push(KvOp::Put(k, v));
         }
+        TableKvOp::Delete(k) => {
+            needs_cow |= is_cow_gen_key(k);
+            kv_ops.push(KvOp::Delete(k));
+        }
+        TableKvOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
+        TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
+    })?;
+    if count == 0 {
+        return Ok(true);
     }
     if !needs_cow {
         if guards.is_empty() {
@@ -179,6 +226,7 @@ impl TableKvPreparedStage {
 pub(crate) struct TableKvPreparedContext {
     payload: Bytes,
     applied: Arc<AtomicBool>,
+    reservation: ApplyReservation,
 }
 
 impl TableKvPreparedContext {
@@ -204,7 +252,8 @@ impl TableKvPreparedContext {
                 "TKV1 approval payload length outside bound".into(),
             ));
         }
-        let applied = project_tkv1_bytes(store, &self.payload, op_count)?;
+        let decoder = project_tkv1_decoder(store, &self.payload, op_count)?;
+        let applied = apply_ops_to_store(store, decoder, &self.reservation)?;
         self.applied.store(applied, Ordering::Release);
         Ok(())
     }
@@ -213,19 +262,15 @@ impl TableKvPreparedContext {
 pub(crate) fn prepare_batch(
     store: &Store,
     table_id: u64,
-    encoded_ops: Bytes,
+    batch: ValidatedTableKvBatch,
     applied: Arc<AtomicBool>,
 ) -> Result<(TableKvPreparedStage, TableKvPreparedContext)> {
-    let mut op_count_usize = 0usize;
-    let _ = decode_tkv1_with(
-        &encoded_ops,
-        &tkv1_limits_for_store(store),
-        is_allowed_tkv1_kv_key,
-        |_| {
-            op_count_usize += 1;
-        },
-    )?;
-    let op_count = u32::try_from(op_count_usize)
+    let ValidatedTableKvBatch {
+        payload: encoded_ops,
+        op_count,
+    } = batch;
+    let reservation = ApplyReservation::new(store, op_count)?;
+    let op_count = u32::try_from(op_count)
         .map_err(|_| Error::InvalidArgument("TKV1 operation count exceeds u32".into()))?;
     let payload_len = u32::try_from(encoded_ops.len())
         .map_err(|_| Error::InvalidArgument("TKV1 payload length exceeds u32".into()))?;
@@ -248,6 +293,7 @@ pub(crate) fn prepare_batch(
         TableKvPreparedContext {
             payload: ctx_payload,
             applied,
+            reservation,
         },
     ))
 }
@@ -287,7 +333,9 @@ pub(crate) fn project(
     let _memory = store.reserve_memory(payload_len + 256)?;
     let mut raw = vec![0u8; payload_len];
     payload.read(&mut raw)?;
-    project_tkv1_bytes(store, &raw, op_count).map(drop)
+    let decoder = project_tkv1_decoder(store, &raw, op_count)?;
+    let reservation = ApplyReservation::new(store, decoder.operation_count())?;
+    apply_ops_to_store(store, decoder, &reservation).map(drop)
 }
 
 pub(crate) fn checkpoint<'store>(
@@ -334,6 +382,104 @@ mod tests {
 
     fn encode_batch(ops: &[TableKvOp<'_>]) -> Bytes {
         Bytes::from(contracts::table::encode_tkv1_ops(ops.iter().copied(), 64).unwrap())
+    }
+
+    #[test]
+    fn tkv1_descriptor_backpressure_preserves_validation_and_store_state() -> Result<()> {
+        use volume::device::Group;
+
+        let dir = tempfile::tempdir()?;
+        let limits = Limits {
+            max_write_operations: 2,
+            cache_bytes: 0,
+            ..Limits::default()
+        };
+        let store = Store::new(
+            Group::create_image(dir.path().join("budget.img"), 64 << 20)?,
+            limits,
+        )?;
+        store.approve_backings(&store.stable_backing_ids()?.unwrap())?;
+        let key = b"\x82tbl/budget";
+        let batch = encode_batch(&[TableKvOp::AssertAbsent(key), TableKvOp::Put(key, b"value")]);
+        let empty = encode_batch(&[]);
+        let mut trailing = batch.to_vec();
+        trailing.push(0);
+        let wal_bytes = store.overlay_wal_used_bytes()?;
+
+        // Pin the budget as concurrent decode/apply work would, including any escrow.
+        let active = ApplyReservation::new(&store, 2)?;
+        let mut pressure = Vec::new();
+        let mut step = store.limits().memory_bytes;
+        while step > 0 {
+            match store.reserve_memory(step) {
+                Ok(lease) => pressure.push(lease),
+                Err(Error::ResourceExhausted(_)) => step /= 2,
+                Err(err) => return Err(err),
+            }
+        }
+
+        assert!(apply_tkv1_bytes(&store, &empty)?);
+        assert!(matches!(
+            ValidatedTableKvBatch::new(&store, Bytes::from(trailing.clone())),
+            Err(Error::Corruption(_))
+        ));
+        let validated = ValidatedTableKvBatch::new(&store, batch.clone())?;
+        assert!(matches!(
+            prepare_batch(&store, 1, validated, Arc::new(AtomicBool::new(false))),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            apply_tkv1_bytes(&store, &batch),
+            Err(Error::ResourceExhausted(_))
+        ));
+        drop((pressure, active));
+        assert!(store.get(key)?.is_none());
+        assert_eq!(store.overlay_wal_used_bytes()?, wal_bytes);
+        assert!(matches!(
+            apply_tkv1_bytes(&store, &trailing),
+            Err(Error::Corruption(_))
+        ));
+        assert!(store.get(key)?.is_none());
+        assert_eq!(store.overlay_wal_used_bytes()?, wal_bytes);
+        assert!(apply_tkv1_bytes(&store, &batch)?);
+        assert!(!apply_tkv1_bytes(&store, &batch)?);
+        assert_eq!(store.get(key)?.as_deref(), Some(b"value".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn tkv1_declared_count_is_bounded_before_collecting_descriptors() -> Result<()> {
+        let hard_cap = Tkv1Limits::default().max_ops;
+        let limits = Tkv1Limits {
+            max_ops: hard_cap + 1,
+            ..Tkv1Limits::default()
+        };
+        let op = TableKvOp::Delete(b"\x82tbl/boundary");
+        let at_cap = encode_batch(&vec![op; hard_cap]);
+        let decoder = Tkv1Decoder::new(&at_cap, limits)?;
+        assert_eq!(decoder.operation_count(), hard_cap);
+        let mut visited = 0;
+        decoder.visit(is_allowed_tkv1_kv_key, |_| visited += 1)?;
+        assert_eq!(visited, hard_cap);
+
+        let over_cap = encode_batch(&vec![op; hard_cap + 1]);
+        assert!(matches!(
+            Tkv1Decoder::new(&over_cap, limits),
+            Err(Error::InvalidArgument(_))
+        ));
+        let tight_limits = Tkv1Limits {
+            max_ops: hard_cap - 1,
+            ..limits
+        };
+        assert!(matches!(
+            Tkv1Decoder::new(&at_cap, tight_limits),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            Tkv1Decoder::new(&at_cap[..TKV1_MAGIC.len() + size_of::<u32>()], limits),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -389,7 +535,7 @@ mod tests {
             let (mut stage, context) = prepare_batch(
                 &store,
                 1,
-                encode_batch(&[TableKvOp::Put(key, b"value")]),
+                ValidatedTableKvBatch::new(&store, encode_batch(&[TableKvOp::Put(key, b"value")]))?,
                 Arc::clone(&applied),
             )?;
             let (_, encoded, body) = stage.batch_parts();
@@ -466,7 +612,7 @@ mod tests {
         // 1. Standalone: empty no-op + pure KV commit_kv_ops + drop without flush + WAL replay.
         {
             let rt_sa = Runtime::open(std::slice::from_ref(&img_sa), limits.clone())?;
-            apply_ops_to_store(&rt_sa.pool().raw_store(), &[])?;
+            assert!(rt_sa.commit_table_kv_batch_conditional(1, encode_batch(&[]))?);
             rt_sa.commit_table_kv_batch(
                 1,
                 encode_batch(&[TableKvOp::Put(k1, b"v1"), TableKvOp::Put(k2, b"v2")]),
