@@ -6,7 +6,7 @@ use contracts::table::{
     TableKey, TransactWriteAction, TransactWriteReq, platform_specs::webdav_locks_spec,
 };
 use dav_server::{davpath::DavPath, ls::DavLock};
-use model::ChunkId;
+use model::{ChunkId, exec::global_fanout_pool};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,6 +18,8 @@ pub(super) const MAX_LOCKS: u64 = 256;
 pub(super) const MAX_PRUNE_PER_SCAN: usize = 15;
 pub(super) const MAX_CAS_RETRIES: usize = 16;
 pub(super) const MAX_PATH_DEPTH: usize = 90;
+// Bound outstanding prefix result buffers independently of path depth.
+pub(super) const MAX_PREFIX_FANOUT: usize = 8;
 pub(super) const LOCK_SK_PREFIX: &str = "l/";
 pub(super) const FENCE_SK_PREFIX: &str = "f/";
 
@@ -241,6 +243,7 @@ pub(super) fn load_fences(
     Ok(out)
 }
 
+#[derive(Default)]
 pub(super) struct LockSlice {
     pub(super) active: Vec<(String, Record, ChunkId)>,
     pub(super) expired: Vec<(String, ChunkId)>,
@@ -251,9 +254,9 @@ fn query_lock_prefix(
     tid: TableId,
     scope_key: &str,
     prefix: &str,
-    out: &mut LockSlice,
     cutoff: u64,
-) -> Result<()> {
+) -> Result<LockSlice> {
+    let mut out = LockSlice::default();
     let mut cursor = None;
     loop {
         let resp = tables.tables().query(&QueryReq {
@@ -297,7 +300,42 @@ fn query_lock_prefix(
         }
         cursor = resp.last_evaluated_key;
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Read disjoint prefixes in bounded parallel batches, using one expiry cutoff.
+/// Merge in prefix order so conflict selection and the global prune budget do not
+/// depend on which backend request finishes first.
+fn query_lock_prefixes(
+    tables: &PlatformTableClient,
+    tid: TableId,
+    scope_key: &str,
+    prefixes: Vec<String>,
+) -> Result<LockSlice> {
+    let mut out = LockSlice::default();
+    let cutoff = now();
+    let mut prefixes = prefixes.into_iter();
+    loop {
+        let batch: Vec<_> = prefixes.by_ref().take(MAX_PREFIX_FANOUT).collect();
+        if batch.is_empty() {
+            return Ok(out);
+        }
+        let tables = tables.clone();
+        let scope_key = scope_key.to_owned();
+        let results = global_fanout_pool().map(batch, move |prefix| {
+            query_lock_prefix(&tables, tid, &scope_key, &prefix, cutoff)
+        })?;
+        for result in results {
+            let slice = result?;
+            if out.active.len() + slice.active.len() > MAX_LOCKS as usize {
+                return Err(Error::Corruption("DAV lock count exceeds bounds".into()));
+            }
+            out.active.extend(slice.active);
+            let remaining = MAX_PRUNE_PER_SCAN - out.expired.len();
+            out.expired
+                .extend(slice.expired.into_iter().take(remaining));
+        }
+    }
 }
 
 /// Query locks along the ancestor chain `["" ..= path]` and optionally all strict descendants.
@@ -308,25 +346,15 @@ pub(super) fn query_path_chain(
     ancestors: &[String],
     include_descendants: bool,
 ) -> Result<LockSlice> {
-    let mut slice = LockSlice {
-        active: Vec::new(),
-        expired: Vec::new(),
-    };
-    let cutoff = now();
     let target = ancestors.last().map(String::as_str).unwrap_or("");
     if include_descendants && target.is_empty() {
-        query_lock_prefix(tables, tid, scope_key, LOCK_SK_PREFIX, &mut slice, cutoff)?;
-        return Ok(slice);
+        return query_scope_locks(tables, tid, scope_key);
     }
-    for anc in ancestors {
-        let pfx = format!("{LOCK_SK_PREFIX}{anc}\0");
-        query_lock_prefix(tables, tid, scope_key, &pfx, &mut slice, cutoff)?;
-    }
+    let mut prefixes: Vec<_> = ancestors.iter().map(|path| lock_sk(path, "")).collect();
     if include_descendants {
-        let desc_pfx = format!("{LOCK_SK_PREFIX}{target}/");
-        query_lock_prefix(tables, tid, scope_key, &desc_pfx, &mut slice, cutoff)?;
+        prefixes.push(format!("{LOCK_SK_PREFIX}{target}/"));
     }
-    Ok(slice)
+    query_lock_prefixes(tables, tid, scope_key, prefixes)
 }
 
 /// Query locks on `path` and all strict descendants of `path`.
@@ -336,20 +364,15 @@ pub(super) fn query_subtree(
     scope_key: &str,
     path: &str,
 ) -> Result<LockSlice> {
-    let mut slice = LockSlice {
-        active: Vec::new(),
-        expired: Vec::new(),
-    };
-    let cutoff = now();
     if path.is_empty() {
-        query_lock_prefix(tables, tid, scope_key, LOCK_SK_PREFIX, &mut slice, cutoff)?;
-    } else {
-        let exact = format!("{LOCK_SK_PREFIX}{path}\0");
-        query_lock_prefix(tables, tid, scope_key, &exact, &mut slice, cutoff)?;
-        let desc = format!("{LOCK_SK_PREFIX}{path}/");
-        query_lock_prefix(tables, tid, scope_key, &desc, &mut slice, cutoff)?;
+        return query_scope_locks(tables, tid, scope_key);
     }
-    Ok(slice)
+    query_lock_prefixes(
+        tables,
+        tid,
+        scope_key,
+        vec![lock_sk(path, ""), format!("{LOCK_SK_PREFIX}{path}/")],
+    )
 }
 
 /// Query all lock rows in `scope_key` (excluding per-path fences).
@@ -358,12 +381,7 @@ pub(super) fn query_scope_locks(
     tid: TableId,
     scope_key: &str,
 ) -> Result<LockSlice> {
-    let mut slice = LockSlice {
-        active: Vec::new(),
-        expired: Vec::new(),
-    };
-    query_lock_prefix(tables, tid, scope_key, LOCK_SK_PREFIX, &mut slice, now())?;
-    Ok(slice)
+    query_lock_prefixes(tables, tid, scope_key, vec![LOCK_SK_PREFIX.to_owned()])
 }
 
 fn item_rev(item: &Item) -> Option<ChunkId> {

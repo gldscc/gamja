@@ -55,7 +55,69 @@ struct Records {
     get_item_calls: std::sync::atomic::AtomicUsize,
     transact_write_calls: std::sync::atomic::AtomicUsize,
     before_prune_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    query_probe: parking_lot::Mutex<Option<Arc<QueryProbe>>>,
 }
+
+// Observe actual synchronous TablePort calls, not elapsed time. The first call
+// waits for a second to enter; the deadline is only a deadlock guard for a
+// regression to serial fanout, not a performance threshold.
+#[derive(Default)]
+struct QueryProbe {
+    overlap: bool,
+    page_size: Option<usize>,
+    fail_prefix: Option<String>,
+    state: parking_lot::Mutex<QueryProbeState>,
+    entered: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+struct QueryProbeState {
+    prefixes: Vec<String>,
+    continuations: usize,
+    in_flight: usize,
+    peak: usize,
+}
+
+impl QueryProbe {
+    fn query(&self, inner: &MemTable, req: &QueryReq) -> Result<QueryResp> {
+        assert!(req.consistent_read);
+        assert!(req.scan_index_forward);
+        let Some(AttributeValue::S(prefix)) = req.key_condition.expr_attr_values.get(":p") else {
+            panic!("expected a lock prefix query");
+        };
+        let mut state = self.state.lock();
+        state.prefixes.push(prefix.clone());
+        state.continuations += usize::from(req.exclusive_start_key.is_some());
+        state.in_flight += 1;
+        state.peak = state.peak.max(state.in_flight);
+        self.entered.notify_all();
+        while self.overlap && state.prefixes.len() < 2 {
+            if self
+                .entered
+                .wait_for(&mut state, Duration::from_secs(5))
+                .timed_out()
+                && state.prefixes.len() < 2
+            {
+                state.in_flight -= 1;
+                return Err(Error::backend_message("prefix queries did not overlap"));
+            }
+        }
+        drop(state);
+
+        let result = if self.fail_prefix.as_ref() == Some(prefix) {
+            Err(Error::backend_message("injected prefix read failure"))
+        } else {
+            let mut req = req.clone();
+            if let Some(size) = self.page_size {
+                req.limit = size;
+            }
+            inner.query(&req)
+        };
+        self.state.lock().in_flight -= 1;
+        result
+    }
+}
+
 struct OneShotBarrier {
     remaining: std::sync::atomic::AtomicUsize,
     barrier: std::sync::Barrier,
@@ -80,6 +142,12 @@ impl OneShotBarrier {
 impl Records {
     fn client(self: &Arc<Self>) -> PlatformTableClient {
         PlatformTableClient::from_unified(Arc::clone(self))
+    }
+
+    fn probe(&self, probe: QueryProbe) -> Arc<QueryProbe> {
+        let probe = Arc::new(probe);
+        *self.query_probe.lock() = Some(probe.clone());
+        probe
     }
 
     fn release(&self) {
@@ -183,6 +251,12 @@ impl TablePort for Records {
         self.inner.delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        let probe = self.query_probe.lock().clone();
+        if let Some(probe) = probe
+            && req.index_name.is_none()
+        {
+            return probe.query(&self.inner, req);
+        }
         self.inner.query(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
@@ -767,5 +841,278 @@ async fn expired_lock_pruning_reuses_observed_revisions_without_point_reads() {
     assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 1);
     assert_eq!(r.lock_count_in(Some(bl.scope_key())), 5);
 
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn nested_discovery_and_checks_overlap_consistent_prefix_reads() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fanout");
+    let path = DavPath::new("/a/b/c/d/e/f").unwrap();
+    let mut expected: Vec<_> = [
+        "",
+        "a",
+        "a/b",
+        "a/b/c",
+        "a/b/c/d",
+        "a/b/c/d/e",
+        "a/b/c/d/e/f",
+    ]
+    .into_iter()
+    .map(|p| format!("l/{p}\0"))
+    .collect();
+    expected.sort_unstable();
+    for discover in [true, false] {
+        let probe = r.probe(QueryProbe {
+            overlap: true,
+            ..Default::default()
+        });
+        if discover {
+            assert!(l.discover(&path).await.is_empty());
+        } else {
+            l.check(&path, Some("owner"), false, false, &[])
+                .await
+                .unwrap();
+        }
+        let state = probe.state.lock();
+        let mut prefixes = state.prefixes.clone();
+        prefixes.sort_unstable();
+        assert_eq!(
+            prefixes, expected,
+            "seven exact-prefix queries, no scope scan"
+        );
+        assert!(
+            (2..=store::MAX_PREFIX_FANOUT).contains(&state.peak),
+            "seven serial round trips must become overlapping reads"
+        );
+        assert_eq!(state.in_flight, 0);
+    }
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 0);
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_prefix_results_preserve_applicability_pagination_and_prune_budget() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fanout-mixed");
+    let other = bound(&g, "owner", "fanout-other");
+    let future = now() + 600;
+    let past = now().saturating_sub(10);
+    let root = seed(&r, &l, 1, "", future);
+    let shallow = seed(&r, &l, 2, "a", future);
+    let ancestor = seed(&r, &l, 3, "a/b", future);
+    let target = seed(&r, &l, 4, "a/b/c", future);
+    let descendant = seed(&r, &l, 5, "a/b/c/d", future);
+    let sibling = seed(&r, &l, 6, "a/b/c2", past);
+    let other_root = seed(&r, &other, 7, "", future);
+    for (locks, tok) in [(&l, &root), (&l, &ancestor), (&other, &other_root)] {
+        let mut rec = r.load_rec(locks, tok).unwrap();
+        rec.deep = true;
+        r.save_rec(locks, tok, &rec);
+    }
+    // More expired rows than one prune transaction, spread across prefixes.
+    let expired: Vec<_> = (0..MAX_PRUNE_PER_SCAN + 5)
+        .map(|i| {
+            seed(
+                &r,
+                &l,
+                10 + i,
+                if i < MAX_PRUNE_PER_SCAN - 2 { "" } else { "a" },
+                past,
+            )
+        })
+        .collect();
+
+    let probe = r.probe(QueryProbe {
+        overlap: true,
+        page_size: Some(2),
+        ..Default::default()
+    });
+    let path = DavPath::new("/a/b/c").unwrap();
+    let tokens: Vec<_> = l
+        .discover(&path)
+        .await
+        .into_iter()
+        .map(|lock| lock.token)
+        .collect();
+    assert_eq!(tokens, vec![root, ancestor, target]);
+    {
+        let state = probe.state.lock();
+        assert!(state.continuations > 0, "must exhaust each cursor");
+        assert_eq!(state.prefixes.len() - state.continuations, 4);
+        assert!((2..=store::MAX_PREFIX_FANOUT).contains(&state.peak));
+    }
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 1);
+    for (i, token) in expired.iter().enumerate() {
+        assert_eq!(
+            r.load_rec(&l, token).is_none(),
+            i < MAX_PRUNE_PER_SCAN,
+            "one global prune budget in ancestor/key order"
+        );
+    }
+    assert!(r.load_rec(&l, &shallow).is_some());
+    assert!(r.load_rec(&l, &sibling).is_some());
+    assert!(r.load_rec(&l, &descendant).is_some());
+    assert!(r.load_rec(&other, &other_root).is_some());
+
+    let probe = r.probe(QueryProbe {
+        overlap: true,
+        page_size: Some(2),
+        ..Default::default()
+    });
+    l.check(&path, Some("owner"), false, false, &tokens)
+        .await
+        .unwrap();
+    {
+        let state = probe.state.lock();
+        assert!(state.continuations > 0);
+        assert_eq!(state.prefixes.len() - state.continuations, 4);
+        assert!((2..=store::MAX_PREFIX_FANOUT).contains(&state.peak));
+    }
+    assert!(expired.iter().all(|token| r.load_rec(&l, token).is_none()));
+    let conflict = l
+        .check(&path, Some("owner"), false, true, &tokens)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.token, descendant);
+    assert!(
+        r.load_rec(&l, &sibling).is_some(),
+        "strict descendant boundary"
+    );
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_prefix_prune_is_atomic_when_an_observed_revision_changes() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fanout-prune-race");
+    let past = now().saturating_sub(10);
+    let future = now() + 600;
+    let root = seed(&r, &l, 1, "", past);
+    let parent = seed(&r, &l, 2, "a", past);
+    let target = seed(&r, &l, 3, "a/b", past);
+    let mut renewed = r.load_rec(&l, &parent).unwrap();
+    renewed.deep = true;
+    r.save_rec(&l, &parent, &renewed);
+    renewed.expires = future;
+    let (r_hook, l_hook, parent_hook) = (r.clone(), l.clone(), parent.clone());
+    *r.before_prune_delete.lock().unwrap() = Some(Box::new(move || {
+        r_hook.save_rec(&l_hook, &parent_hook, &renewed);
+    }));
+
+    let path = DavPath::new("/a/b").unwrap();
+    assert!(l.discover(&path).await.is_empty());
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 1);
+    // A stale revision anywhere in the combined transaction must prevent all
+    // deletes, including the root row that precedes the renewed parent.
+    assert!(r.load_rec(&l, &root).is_some());
+    assert_eq!(r.load_rec(&l, &parent).unwrap().expires, future);
+    assert!(r.load_rec(&l, &target).is_some());
+
+    let locks = l.discover(&path).await;
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].token, parent);
+    assert!(r.load_rec(&l, &root).is_none());
+    assert!(r.load_rec(&l, &target).is_none());
+    assert_eq!(r.get_item_calls.load(Ordering::Acquire), 0);
+    l.unlock(&DavPath::new("/a").unwrap(), &parent)
+        .await
+        .unwrap();
+    assert_eq!(r.lock_count_in(Some(l.scope_key())), 0);
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_prefix_failure_never_returns_or_prunes_partial_results() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fanout-error");
+    let active = seed(&r, &l, 1, "a/b/c", now() + 600);
+    let expired = seed(&r, &l, 2, "", now().saturating_sub(10));
+    let probe = r.probe(QueryProbe {
+        overlap: true,
+        fail_prefix: Some(store::lock_sk("a/b", "")),
+        ..Default::default()
+    });
+    let tables = r.client();
+    let tid = store::table_id(&tables).unwrap();
+    let ancestors = store::ancestor_paths("a/b/c").unwrap();
+    let expected_error = Error::backend_message("injected prefix read failure");
+    let err = store::query_path_chain(&tables, tid, l.scope_key(), &ancestors, false)
+        .err()
+        .expect("one failed prefix must fail the complete read");
+    assert_eq!(err.to_string(), expected_error.to_string());
+
+    let path = DavPath::new("/a/b/c").unwrap();
+    assert!(l.discover(&path).await.is_empty());
+    let rejected = l
+        .check(
+            &path,
+            Some("owner"),
+            false,
+            false,
+            std::slice::from_ref(&active),
+        )
+        .await
+        .unwrap_err();
+    assert!(rejected.token.is_empty(), "read failure must fail closed");
+    assert_eq!(probe.state.lock().in_flight, 0);
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 0);
+    assert!(r.load_rec(&l, &expired).is_some());
+    assert!(r.load_rec(&l, &active).is_some());
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_prefix_depth_root_and_aggregate_count_boundaries() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fanout-bounds");
+    let tables = r.client();
+    let tid = store::table_id(&tables).unwrap();
+    let path = vec!["a"; store::MAX_PATH_DEPTH - 1].join("/");
+    let ancestors = store::ancestor_paths(&path).unwrap();
+    assert_eq!(ancestors.len(), store::MAX_PATH_DEPTH);
+    let probe = r.probe(QueryProbe {
+        overlap: true,
+        ..Default::default()
+    });
+    let slice = store::query_path_chain(&tables, tid, l.scope_key(), &ancestors, true).unwrap();
+    assert!(slice.active.is_empty());
+    assert!(slice.expired.is_empty());
+    {
+        let state = probe.state.lock();
+        assert_eq!(state.prefixes.len(), store::MAX_PATH_DEPTH + 1);
+        assert!((2..=store::MAX_PREFIX_FANOUT).contains(&state.peak));
+        assert!(state.prefixes.contains(&format!("l/{path}/")));
+    }
+    let probe = r.probe(QueryProbe::default());
+    let overdepth = DavPath::new(&format!("/{path}/a")).unwrap();
+    assert!(l.discover(&overdepth).await.is_empty());
+    assert!(l.check(&overdepth, None, false, false, &[]).await.is_err());
+    assert!(probe.state.lock().prefixes.is_empty());
+
+    let root = store::ancestor_paths("").unwrap();
+    for (deep, expected_prefix) in [(false, "l/\0"), (true, "l/")] {
+        let probe = r.probe(QueryProbe::default());
+        store::query_path_chain(&tables, tid, l.scope_key(), &root, deep).unwrap();
+        assert_eq!(probe.state.lock().prefixes, vec![expected_prefix]);
+    }
+
+    let future = now() + 600;
+    for i in 0..MAX_LOCKS as usize {
+        seed(&r, &l, i + 1, if i % 2 == 0 { "" } else { "a" }, future);
+    }
+    let ancestors = store::ancestor_paths("a").unwrap();
+    let slice = store::query_path_chain(&tables, tid, l.scope_key(), &ancestors, false).unwrap();
+    assert_eq!(slice.active.len(), MAX_LOCKS as usize);
+    seed(&r, &l, MAX_LOCKS as usize + 1, "a", future);
+    assert!(matches!(
+        store::query_path_chain(&tables, tid, l.scope_key(), &ancestors, false),
+        Err(Error::Corruption(_))
+    ));
     g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
