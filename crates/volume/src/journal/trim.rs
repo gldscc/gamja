@@ -93,7 +93,8 @@ impl Shard {
         let first_void = self
             .record(keep + 1, checkpointed.sequence)?
             .ok_or_else(|| Error::corruption("journal trim target is missing"))?;
-        // A surviving head the checkpoint already covers is never consulted by recovery again.
+        // An override is only kept while a survivor is above the checkpoint; recovery resolves
+        // the uncheckpointed remainder of the batch through it even when the head is covered.
         let head = (first_void.batch_start() <= keep).then(|| {
             let start = first_void.batch_start();
             let live = keep > checkpointed.sequence;
