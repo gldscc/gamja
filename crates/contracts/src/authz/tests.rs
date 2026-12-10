@@ -1164,7 +1164,8 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "function",
         "_gamja.function.functions"
     ));
-    assert!(check_peer(
+    // #961: id-vault is the only STS session writer; gw-function mints through its peer RPC.
+    assert!(!check_peer(
         "gateway-function",
         "peer:PlatformTableWrite",
         "auth",
@@ -2241,10 +2242,9 @@ fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
 fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_user_tables() {
     const SESSIONS: &str = "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions";
     const TABLE_OP: &str = "arn:gamja:rpc:::/v1/table/op";
-    // Exactly three tracked exceptions; `assert_eq!` below also fails once a listed role loses the
+    // Exactly two tracked exceptions; `assert_eq!` below also fails once a listed role loses the
     // grant, so an exception cannot outlive its fix.
     const PENDING_SESSION_WRITERS: &[&str] = &[
-        "gateway-function", // sigee-hub/gamja#961: execution-role STS minting moves to gamja-id.
         "gateway-registry", // sigee-hub/gamja#978: data-path web-identity role sessions move to gamja-id.
         "gateway-webdav",   // sigee-hub/gamja#962: auth HTTP front door moves off gw-webdav.
     ];

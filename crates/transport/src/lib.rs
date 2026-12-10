@@ -8,6 +8,7 @@ pub mod control;
 pub mod ext_rpc;
 pub mod http_client;
 pub mod http_server;
+pub mod id_vault_rpc;
 pub mod metrics;
 pub mod replication;
 pub(crate) mod rpc;

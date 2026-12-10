@@ -1,6 +1,6 @@
 use super::support::{
-    MockBridge, TEST_SECRET, TEST_TOKEN, TestAssumer, authority, credentials, request, runtime,
-    sandbox_worker, value,
+    IdVaultSessions, MockBridge, TEST_SECRET, TEST_TOKEN, TestAssumer, authority, credentials,
+    request, runtime, sandbox_worker, value,
 };
 use auth::sigv4::{SigV4Request, SigV4Verifier};
 use bytes::Bytes;
@@ -10,10 +10,7 @@ use function::{
         FunctionRuntime, InternalCallRequest, InternalPlatformBridge, InternalService,
         RuntimePolicyConfig,
     },
-    runtime::{
-        AuthorityRoleAssumer, HttpInternalPlatformBridge, InternalGatewayEndpoint,
-        V8FunctionRuntime,
-    },
+    runtime::{HttpInternalPlatformBridge, InternalGatewayEndpoint, V8FunctionRuntime},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde_json::json;
@@ -78,7 +75,7 @@ async fn internal_bridge_passes_role_target_and_fetch_like_response() {
     let runtime = V8FunctionRuntime::new(
         "us-east-1".into(),
         RuntimePolicyConfig::default(),
-        Arc::new(AuthorityRoleAssumer::new(authority().await)),
+        Arc::new(IdVaultSessions(authority().await)),
         bridge.clone(),
         sandbox_worker(),
     )

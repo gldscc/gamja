@@ -13,7 +13,7 @@ mod services;
 mod v8_runtime;
 mod worker;
 
-pub use credentials::{AuthorityRoleAssumer, ExecutionCredentialCache, RoleAssumer};
+pub use credentials::{EXECUTION_SESSION_SECONDS, ExecutionCredentialCache, RoleAssumer};
 pub use internal_bridge::{
     HttpInternalPlatformBridge, InternalGatewayEndpoint, InternalGatewayTransport,
     parse_internal_endpoint,

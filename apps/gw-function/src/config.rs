@@ -34,6 +34,9 @@ pub struct FunctionGatewayConfig {
     pub runtime: RuntimeSettings,
     pub egress: EgressSettings,
     pub internal_gateways: InternalGateways,
+    /// id-vault (`gamja-id`) `https://host:port` origin that mints and revokes execution-role
+    /// STS sessions over cluster mTLS. Unset leaves execution roles unavailable (retriable).
+    pub id_vault_url: Option<String>,
     pub auth: auth::OriginAuthFileSettings,
     pub authz: gateway_kit::AuthzSettings,
     pub bootstrap: Option<BootstrapSettings>,
@@ -123,6 +126,7 @@ impl Default for FunctionGatewayConfig {
             runtime: RuntimeSettings::default(),
             egress: EgressSettings::default(),
             internal_gateways: InternalGateways::default(),
+            id_vault_url: None,
             auth: Default::default(),
             authz: Default::default(),
             bootstrap: None,
@@ -224,6 +228,7 @@ impl FunctionGatewayConfig {
             env::FUNCTION_TABLE_ENDPOINT,
             &mut self.internal_gateways.table_endpoint,
         );
+        env.set_opt_str(env::ID_VAULT_URL, &mut self.id_vault_url);
         self.authz.apply_env(&env)?;
         env.apply_edge_origin_env(
             &[env::PUBLIC_ORIGIN],
@@ -304,13 +309,46 @@ impl FunctionGatewayConfig {
             parse_internal_endpoint(url)
                 .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))?;
         }
+        if let Some(url) = &self.id_vault_url {
+            validate_id_vault_url(url)?;
+        }
         Ok(())
     }
+}
+
+/// The id-vault STS peer RPC authorizes callers by their verified cluster-mTLS peer role, so the
+/// endpoint must be a bare `https://` origin.
+fn validate_id_vault_url(url: &str) -> Result<()> {
+    let parsed = transport::http_client::parse_http_url(url)?;
+    if !url.starts_with("https://") || parsed.path_and_query != "/" {
+        return Err(Error::InvalidArgument(
+            "id_vault_url must be an https:// origin".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::FunctionGatewayConfig;
+
+    #[test]
+    fn id_vault_url_must_be_an_https_origin() {
+        let mut config = FunctionGatewayConfig::default();
+        for valid in ["https://gamja-id:8084", "https://gamja-id:8084/"] {
+            config.id_vault_url = Some(valid.into());
+            assert!(config.validate().is_ok(), "{valid} rejected");
+        }
+        for invalid in [
+            "http://gamja-id:8084",
+            "https://gamja-id:8084/v1",
+            "gamja-id:8084",
+            "",
+        ] {
+            config.id_vault_url = Some(invalid.into());
+            assert!(config.validate().is_err(), "{invalid} accepted");
+        }
+    }
 
     #[test]
     fn container_memory_covers_workers_gateway_and_cache() {

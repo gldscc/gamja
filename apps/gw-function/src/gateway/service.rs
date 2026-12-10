@@ -1,12 +1,11 @@
 use async_trait::async_trait;
-use auth::Authority;
 use contracts::ObjectService;
 use function::{
     FunctionError, FunctionResult, FunctionService,
     ports::{AsyncInvocationQueue, InternalCallResponse},
     runtime::{
-        AuthorityRoleAssumer, HttpInternalPlatformBridge, InternalGatewayEndpoint,
-        InternalGatewayTransport, SandboxWorkerSpec, V8FunctionRuntime,
+        HttpInternalPlatformBridge, InternalGatewayEndpoint, InternalGatewayTransport, RoleAssumer,
+        SandboxWorkerSpec, V8FunctionRuntime,
     },
     store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
@@ -24,7 +23,7 @@ pub fn build_service(
     config: &FunctionGatewayConfig,
     metadata: PlatformFunctionMetadataStore,
     objects: Arc<dyn ObjectService>,
-    authority: Arc<Authority>,
+    assumer: Arc<dyn RoleAssumer>,
     worker: SandboxWorkerSpec,
     async_queue: Arc<dyn AsyncInvocationQueue>,
     cluster_tls: Option<ClusterTlsSlot>,
@@ -74,7 +73,7 @@ pub fn build_service(
     let runtime = V8FunctionRuntime::with_egress_policy(
         config.region.clone(),
         policy.clone(),
-        Arc::new(AuthorityRoleAssumer::new(authority)),
+        assumer,
         Arc::new(bridge),
         worker,
         config.egress.policy(),

@@ -806,6 +806,15 @@ def main():
         },
     })
     function_egress = one(production, "NetworkPolicy", suffix="-gw-function-egress")["spec"]["egress"]
+    id_vault_egress = [
+        rule["ports"]
+        for rule in function_egress
+        for peer in rule.get("to", [])
+        if peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component") == "id-vault"
+    ]
+    assert id_vault_egress == [[{"port": 8084, "protocol": "TCP"}]], id_vault_egress
+    function_toml = tomllib.loads(config_map(production)["gw-function.toml"])
+    assert function_toml["id_vault_url"] == "https://test-gamja-id-vault:8084", function_toml.get("id_vault_url")
     ipv6_blocks = [
         peer["ipBlock"]
         for rule in function_egress

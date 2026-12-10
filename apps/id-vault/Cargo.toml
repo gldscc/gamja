@@ -11,7 +11,6 @@ contracts = { path = "../../crates/contracts", features = ["object", "table", "c
 gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4", "http-mtls"] }
 id-vault = { path = "../../crates/id-vault" }
 model = { path = "../../crates/model" }
-pki = { path = "../../crates/pki" }
 streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }
 bytes.workspace = true
@@ -27,6 +26,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+pki = { path = "../../crates/pki" }
 base64.workspace = true
 gamja-agent = { path = "../agent" }
 gamja-controller = { path = "../controller" }

@@ -161,6 +161,18 @@ fn rpc_resource(path: &str) -> String {
     format!("arn:gamja:rpc:::{path}")
 }
 
+/// Enforce `PEER_POLICIES` `peer:RpcInvoke` on `arn:gamja:rpc:::{path}` for a verified peer.
+pub(crate) fn authorize_peer_rpc_invoke(peer: &PeerPrincipal, path: &str) -> Result<()> {
+    let principal = peer_role_principal(peer.role, &peer.node_id)?;
+    require_peer_action(
+        &principal,
+        peer.role,
+        peer_actions::RPC_INVOKE,
+        &rpc_resource(path),
+        None,
+    )
+}
+
 /// Enforce route authorization and header scope extraction BEFORE reading any request body.
 #[cfg(test)]
 pub(crate) fn authorize_route(

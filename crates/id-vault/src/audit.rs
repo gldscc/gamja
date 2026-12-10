@@ -9,13 +9,15 @@ use contracts::{
     audit::{AuditHashBuilder, GENESIS_HASH, HashChain},
     table::AttributeValue,
 };
-use model::{Error, Result, hex::encode as hex_encode, time::now_ms};
+use model::{
+    Error, Result,
+    hex::{decode_array_lower, encode as hex_encode},
+    time::now_ms,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 const PK_AUDIT_LOG: &str = "AUDIT_LOG";
-const PK_AUDIT_HEAD: &str = "AUDIT_HEAD";
-const SK_HEAD: &str = "HEAD";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -39,79 +41,86 @@ pub struct AuditInput<'a> {
     pub outcome: &'a str,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct AuditHead {
-    seq: u64,
-    head_hash: [u8; 32],
-}
-
-#[derive(Default)]
-struct ChainState {
-    loaded: bool,
-    chain: HashChain,
-}
+/// Upper bound on conditional appends lost to concurrent replicas within one [`AuditLog::record`].
+/// Each lost race re-reads the durable log tail, so a stale in-memory head never repeats.
+const MAX_APPEND_RACES: usize = 8;
 
 /// Fail-closed `BLAKE3` hash-chained audit writer and verifier.
+///
+/// Each writer discovers the durable log tail on its first append. A conditional insert
+/// fences competing writers at the next sequence. A conflict invalidates the cached head.
 pub struct AuditLog {
     store: VaultStore,
-    state: Mutex<ChainState>,
+    head: Mutex<Option<HashChain>>,
 }
 
 impl AuditLog {
     pub fn new(store: VaultStore) -> Self {
         Self {
             store,
-            state: Mutex::new(ChainState::default()),
+            head: Mutex::new(None),
         }
     }
 
     /// Commit a `BLAKE3`-linked audit record into `_gamja.vault.kms_audit`.
     ///
-    /// Fails closed if the conditional `PutItem` or head update fails.
     pub fn record(&self, input: AuditInput<'_>) -> Result<AuditEvent> {
-        let mut guard = self.state.lock();
-        if !guard.loaded {
-            if let Some(head) = self.store.get_json::<AuditHead>(
-                self.store.ids.vault_kms_audit,
-                PK_AUDIT_HEAD,
-                SK_HEAD,
-            )? {
-                guard.chain = HashChain::from_head(head.seq, head.head_hash);
-            }
-            guard.loaded = true;
-        }
-        let (next_seq, prev_hash) = guard.chain.checked_next()?;
-        let ts_ms = now_ms();
-        let entry_hash = compute_entry_hash(&prev_hash, next_seq, ts_ms, &input);
-        let event = AuditEvent {
-            seq: next_seq,
-            timestamp_ms: ts_ms,
-            tenant: input.tenant.to_owned(),
-            actor: input.actor.to_owned(),
-            action: input.action.to_owned(),
-            target: input.target.to_owned(),
-            outcome: input.outcome.to_owned(),
-            prev_hash_hex: hex_encode(&prev_hash),
-            entry_hash_hex: hex_encode(&entry_hash),
-        };
-        let sk = format!("{next_seq:020}");
-        let tbl = self.store.ids.vault_kms_audit;
-        self.store
-            .put_json_if_absent(tbl, PK_AUDIT_LOG, &sk, &event, |item| {
-                item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
-            })?;
-        self.store.put_json(
-            tbl,
-            PK_AUDIT_HEAD,
-            SK_HEAD,
-            &AuditHead {
+        let mut head = self.head.lock();
+        for _ in 0..MAX_APPEND_RACES {
+            let chain = match *head {
+                Some(chain) => chain,
+                None => *head.insert(self.load_tail()?),
+            };
+            let (next_seq, prev_hash) = chain.checked_next()?;
+            let ts_ms = now_ms();
+            let entry_hash = compute_entry_hash(&prev_hash, next_seq, ts_ms, &input);
+            let event = AuditEvent {
                 seq: next_seq,
-                head_hash: entry_hash,
-            },
-            |_| {},
-        )?;
-        guard.chain.commit(next_seq, entry_hash);
-        Ok(event)
+                timestamp_ms: ts_ms,
+                tenant: input.tenant.to_owned(),
+                actor: input.actor.to_owned(),
+                action: input.action.to_owned(),
+                target: input.target.to_owned(),
+                outcome: input.outcome.to_owned(),
+                prev_hash_hex: hex_encode(&prev_hash),
+                entry_hash_hex: hex_encode(&entry_hash),
+            };
+            let sk = format!("{next_seq:020}");
+            let tbl = self.store.ids.vault_kms_audit;
+            let appended = self
+                .store
+                .put_json_if_absent(tbl, PK_AUDIT_LOG, &sk, &event, |item| {
+                    item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
+                });
+            match appended {
+                Ok(()) => {
+                    *head = Some(HashChain::from_head(next_seq, entry_hash));
+                    return Ok(event);
+                }
+                Err(Error::Conflict(_)) => *head = None,
+                Err(error) => {
+                    *head = None;
+                    return Err(error);
+                }
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "audit chain append lost to concurrent replicas".into(),
+        ))
+    }
+
+    /// Read the durable chain head: the newest `AUDIT_LOG` entry (zero-padded `seq` sort key).
+    fn load_tail(&self) -> Result<HashChain> {
+        let items =
+            self.store
+                .query_pk(self.store.ids.vault_kms_audit, PK_AUDIT_LOG, None, false, 1)?;
+        let Some(item) = items.first() else {
+            return Ok(HashChain::new());
+        };
+        let tail: AuditEvent = crate::tables::decode_payload(item)?;
+        let entry_hash = decode_array_lower::<32>(&tail.entry_hash_hex, "audit entry hash")
+            .map_err(|_| Error::corruption("audit log tail entry_hash is not a 32-byte hash"))?;
+        Ok(HashChain::from_head(tail.seq, entry_hash))
     }
 
     pub fn list(&self, after_seq: u64, limit: usize) -> Result<Vec<AuditEvent>> {
@@ -169,7 +178,7 @@ impl AuditLog {
     }
 }
 
-fn compute_entry_hash(
+pub(crate) fn compute_entry_hash(
     prev_hash: &[u8; 32],
     seq: u64,
     timestamp_ms: u64,

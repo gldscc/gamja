@@ -16,6 +16,7 @@ pub mod secrets;
 mod secrets_ops;
 pub mod shamir;
 pub mod sts;
+mod sts_peer;
 mod sts_xml;
 pub mod tables;
 
@@ -237,8 +238,12 @@ mod tests_cluster;
 #[cfg(test)]
 mod tests_http_budget;
 #[cfg(test)]
+mod tests_peer_rpc;
+#[cfg(test)]
 mod tests_security;
 #[cfg(test)]
 mod tests_security_round2;
+#[cfg(test)]
+mod tests_sts_replicas;
 #[cfg(test)]
 mod tests_verify_email;

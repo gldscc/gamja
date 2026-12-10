@@ -1355,5 +1355,21 @@ mod tests {
                 .unwrap()
                 .is_allow()
         );
+
+        // 5. Revocation is scoped to the minting service principal and idempotent.
+        let access = assumed.credentials.access_key_id.as_str();
+        let err = auth
+            .revoke_service_sts_credential("ec2.amazonaws.com", access)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Unauthorized), "got {err:?}");
+        assert!(auth.signing_session(access).await.unwrap().is_some());
+        auth.revoke_service_sts_credential("lambda.amazonaws.com", access)
+            .await
+            .unwrap();
+        assert!(auth.signing_session(access).await.unwrap().is_none());
+        auth.revoke_service_sts_credential("lambda.amazonaws.com", access)
+            .await
+            .unwrap();
     }
 }

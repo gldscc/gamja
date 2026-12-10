@@ -222,6 +222,23 @@ pub(crate) async fn open_test_vault_with_proxy(
     trusted_proxy_ips: Vec<std::net::IpAddr>,
     password_guard_cfg: Option<crate::idp::password_guard::PasswordGuardConfig>,
 ) -> Result<TestVaultHandle> {
+    open_test_vault_tuned(unseal, trusted_proxy_ips, password_guard_cfg, |_| {}).await
+}
+
+/// [`open_test_vault`] with a caller-tuned credential-authority configuration.
+pub(crate) async fn open_test_vault_with_auth(
+    unseal: Arc<dyn UnsealProvider>,
+    tune_auth: impl FnOnce(&mut AuthConfig),
+) -> Result<TestVaultHandle> {
+    open_test_vault_tuned(unseal, Vec::new(), None, tune_auth).await
+}
+
+async fn open_test_vault_tuned(
+    unseal: Arc<dyn UnsealProvider>,
+    trusted_proxy_ips: Vec<std::net::IpAddr>,
+    password_guard_cfg: Option<crate::idp::password_guard::PasswordGuardConfig>,
+    tune_auth: impl FnOnce(&mut AuthConfig),
+) -> Result<TestVaultHandle> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
@@ -241,6 +258,7 @@ pub(crate) async fn open_test_vault_with_proxy(
     let mut auth_cfg = AuthConfig::new("https://id.gamja.test")?;
     auth_cfg.authz.security_max_staleness_secs = 3600;
     auth_cfg.network.trusted_proxy_ips = trusted_proxy_ips;
+    tune_auth(&mut auth_cfg);
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     let vstore = VaultStore::new(table_port, ids);
     let mail = Arc::new(InMemoryMailSender::default());

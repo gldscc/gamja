@@ -2,6 +2,7 @@
 
 pub mod assume;
 mod cache;
+mod service_rpc;
 mod token;
 pub(crate) mod trust;
 pub mod user;

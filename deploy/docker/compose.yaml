@@ -620,6 +620,8 @@ services:
       GAMJA_FUNCTION_S3_ENDPOINT: ${GAMJA_FUNCTION_S3_ENDPOINT:-http://gamja-gw-s3:9000}
       GAMJA_FUNCTION_SQS_ENDPOINT: ${GAMJA_FUNCTION_SQS_ENDPOINT:-https://gamja-gw-sqs:8085}
       GAMJA_FUNCTION_TABLE_ENDPOINT: ${GAMJA_FUNCTION_TABLE_ENDPOINT:-https://gamja-gw-table:8000}
+      # Execution-role STS sessions come only from gamja-id over cluster mTLS (#961).
+      GAMJA_ID_VAULT_URL: ${GAMJA_FUNCTION_ID_VAULT_URL:-https://gamja-id:8084}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_FUNCTION_JOIN_TOKEN:-}
       GAMJA_CERT_DNS: gamja-gw-function

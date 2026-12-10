@@ -2,10 +2,12 @@
 
 mod async_worker;
 mod handler;
+mod id_vault;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{FunctionGatewayApp, serve_http};
+pub use id_vault::IdVaultRoleAssumer;
 pub use service::build_service;
 
 use crate::config::FunctionGatewayConfig;
@@ -107,7 +109,10 @@ impl FunctionGatewayNode {
             &config,
             metadata,
             objects,
-            Arc::clone(&authority),
+            Arc::new(IdVaultRoleAssumer::new(
+                config.id_vault_url.as_deref(),
+                tls.clone(),
+            )?),
             SandboxWorkerSpec {
                 program: std::env::current_exe()?,
                 args: vec!["_sandbox-worker".into()],

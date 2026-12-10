@@ -6,7 +6,7 @@
 //! `:9090` probe server during the whole `Bootstrapping` phase.
 
 use crate::config::IdVaultAppConfig;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use contracts::{agent::NodeState, table::TablePort};
 use gateway_kit::{
     DEFAULT_SECURITY_SYNC_INTERVAL, GatewayDrainSpec, drain_async_gateway,
@@ -16,16 +16,15 @@ use gateway_kit::{
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::body::Incoming;
+use hyper::body::Body;
 use id_vault::{
     IdVaultConfig, IdVaultService,
     crypto::{ShamirUnsealProvider, StaticAutoUnseal, UnsealProvider},
-    http::handle_hyper_request,
+    http::{handle_http_body, listener_peer_roles, serve_peer_rpc_unavailable},
     tables::{VaultStore, ensure_vault_tables},
 };
 use model::Result;
 use parking_lot::{Mutex, RwLock};
-use pki::PeerRole;
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -414,11 +413,6 @@ fn log_converge_retry(stage: &str, err: &model::Error, backoff: Duration) {
     );
 }
 
-/// Cluster peers allowed on `:8084`: `gamja-edge-data` (public ingress), `gw-rdb` (Data API
-/// `secretArn` lookups), and `gw-s3` (SSE-KMS).
-const ALLOWED_PEER_ROLES: [PeerRole; 3] =
-    [PeerRole::Edge, PeerRole::GatewayRdb, PeerRole::GatewayS3];
-
 async fn serve_http(
     listener: TcpListener,
     tls_rx: oneshot::Receiver<Option<ClusterTlsSlot>>,
@@ -440,7 +434,7 @@ async fn serve_http(
         listener,
         tls,
         HttpServerConfig::api(max_conns, Duration::from_secs(15), drain_timeout)
-            .with_allowed_roles(ALLOWED_PEER_ROLES),
+            .with_allowed_roles(listener_peer_roles()),
         stop,
         move |req, peer| {
             let slot = Arc::clone(&slot);
@@ -454,12 +448,16 @@ async fn serve_http(
     .await
 }
 
-async fn route_node_request(
+async fn route_node_request<B>(
     slot: Arc<RuntimeSlot>,
     ready_gate: Arc<AtomicBool>,
-    req: Request<Incoming>,
+    req: Request<B>,
     remote_ip: std::net::IpAddr,
-) -> Response<Full<Bytes>> {
+) -> Response<Full<Bytes>>
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+{
     let path = req.uri().path();
     let phase = slot.current_phase();
     if req.method() == http::Method::GET && path == "/livez" {
@@ -480,15 +478,19 @@ async fn route_node_request(
             serde_json::json!({ "ready": is_ready, "phase": phase.as_str() }),
         );
     }
+    let principal = gateway_kit::http::verified_peer(req.extensions()).cloned();
     let svc = slot.service.read().clone();
     match svc {
-        Some(s) => {
-            let principal = gateway_kit::http::verified_peer(req.extensions()).cloned();
-            handle_hyper_request(s, req, Some(remote_ip), principal.as_ref()).await
-        }
-        None => json_status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": "id-vault is bootstrapping", "phase": phase.as_str() }),
+        Some(s) => handle_http_body(s, req, Some(remote_ip), principal.as_ref()).await,
+        // mTLS is accepted before the service is installed: peer RPC callers get the typed
+        // retriable envelope, front-door callers the bootstrap status.
+        None => serve_peer_rpc_unavailable(req.method(), path, principal.as_ref()).unwrap_or_else(
+            || {
+                json_status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({ "error": "id-vault is bootstrapping", "phase": phase.as_str() }),
+                )
+            },
         ),
     }
 }
@@ -501,3 +503,7 @@ fn json_status(code: StatusCode, payload: serde_json::Value) -> Response<Full<By
         .body(Full::new(Bytes::from(body)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
+
+#[cfg(test)]
+#[path = "node_tests.rs"]
+mod tests;

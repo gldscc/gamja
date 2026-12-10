@@ -105,12 +105,7 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(Error::backend)?;
-        let mut item = BTreeMap::new();
-        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
-        item.insert("payload".to_owned(), AttributeValue::S(json));
-        extra(&mut item);
+        let item = encode_json_item(pk, sk, value, extra)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -130,12 +125,7 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(Error::backend)?;
-        let mut item = BTreeMap::new();
-        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
-        item.insert("payload".to_owned(), AttributeValue::S(json));
-        extra(&mut item);
+        let item = encode_json_item(pk, sk, value, extra)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -160,12 +150,7 @@ impl VaultStore {
         condition: ConditionExpr,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(Error::backend)?;
-        let mut item = BTreeMap::new();
-        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
-        item.insert("payload".to_owned(), AttributeValue::S(json));
-        extra(&mut item);
+        let item = encode_json_item(pk, sk, value, extra)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -364,6 +349,22 @@ impl VaultStore {
         }
         Ok(all)
     }
+}
+
+/// Encode a `(pk, sk, payload)` platform table [`Item`] with optional extra attributes.
+fn encode_json_item<T: Serialize>(
+    pk: &str,
+    sk: &str,
+    value: &T,
+    extra: impl FnOnce(&mut Item),
+) -> Result<Item> {
+    let json = serde_json::to_string(value).map_err(Error::backend)?;
+    let mut item = BTreeMap::new();
+    item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
+    item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
+    item.insert("payload".to_owned(), AttributeValue::S(json));
+    extra(&mut item);
+    Ok(item)
 }
 
 /// Extract and deserialize the JSON `payload` string attribute from a table [`Item`].

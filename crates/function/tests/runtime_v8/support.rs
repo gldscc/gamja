@@ -13,7 +13,7 @@ use function::{
         InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InvocationOutcome,
         InvocationRequest, RuntimePolicyConfig,
     },
-    runtime::{RoleAssumer, SandboxWorkerSpec, V8FunctionRuntime},
+    runtime::{EXECUTION_SESSION_SECONDS, RoleAssumer, SandboxWorkerSpec, V8FunctionRuntime},
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use parking_lot::Mutex;
@@ -25,6 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use transport::id_vault_rpc::{
+    AssumeRoleAsServiceRequest, LAMBDA_SERVICE_PRINCIPAL, ServiceStsCredentials,
+};
 
 pub const GOOD_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
 pub const DENIED_ROLE: &str = "arn:gamja:iam::root:role/ec2-exec";
@@ -55,6 +58,41 @@ impl RoleAssumer for TestAssumer {
             assumed_role_id: "runtime-test".into(),
             assumed_role_arn: GOOD_ROLE.into(),
         })
+    }
+}
+
+/// In-process stand-in for the id-vault STS peer RPC: it serves `gw-function`'s execution-role
+/// sessions through the same wire DTO conversions and `Authority` service-session calls as
+/// `gamja-id`, so the runtime never holds an `Authority` write path of its own.
+pub struct IdVaultSessions(pub Arc<Authority>);
+
+#[async_trait]
+impl RoleAssumer for IdVaultSessions {
+    async fn assume_execution_role(
+        &self,
+        role_arn: &str,
+        session_name: &str,
+    ) -> FunctionResult<AssumedRoleCredentials> {
+        let request = AssumeRoleAsServiceRequest {
+            role_arn: role_arn.into(),
+            role_session_name: session_name.into(),
+            duration_seconds: EXECUTION_SESSION_SECONDS,
+            policy: None,
+            tags: Vec::new(),
+        };
+        let minted: ServiceStsCredentials = self
+            .0
+            .assume_role_as_service(LAMBDA_SERVICE_PRINCIPAL, (&request).into())
+            .await?
+            .into();
+        Ok(minted.into())
+    }
+
+    async fn revoke_credentials(&self, access_key_id: &str) {
+        self.0
+            .revoke_service_sts_credential(LAMBDA_SERVICE_PRINCIPAL, access_key_id)
+            .await
+            .unwrap();
     }
 }
 
