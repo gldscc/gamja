@@ -239,13 +239,13 @@ fn discover_shard_datasets(
 
     // 3. Registered filesystems (`crate::filesystem::CATALOGUE`).
     let cat_prefix = crate::filesystem::CATALOGUE;
-    for entry in crate::scan::scan_prefix_paged(snap, cat_prefix) {
-        let (key, _) = entry?;
+    crate::scan::scan_prefix_paged(snap, cat_prefix).visit(|key, _| {
         if key.len() == cat_prefix.len() + 8 {
             let dataset = DatasetId(read_u64_be(&key[cat_prefix.len()..])?);
             record_dataset_pin(dataset, shard_id, current, discovered, budget)?;
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -277,8 +277,7 @@ fn discover_shard_keys(
 
     // 3. Projections (`\x82proj/<projection_id>`).
     let proj_prefix = crate::projection::keys::PROJ_PREFIX;
-    for entry in crate::scan::scan_prefix_paged(snap, proj_prefix) {
-        let (key, _) = entry?;
+    crate::scan::scan_prefix_paged(snap, proj_prefix).visit(|key, _| {
         if let Some(suffix) = key.strip_prefix(proj_prefix)
             && !suffix.is_empty()
         {
@@ -290,7 +289,8 @@ fn discover_shard_keys(
                 budget,
             )?;
         }
-    }
+        Ok(())
+    })?;
 
     // 4. RDB root database families (`\x83rdb/{r,i,q}<root_db_id_be4>...`).
     for prefix in RDB_PREFIXES {
