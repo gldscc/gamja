@@ -4,7 +4,8 @@
 Subcommands:
   check-workflow   Verify crate-group coverage, the LPT plan (spread, partitions) and the ci.yml
                    job topology (expanded PR job count <= 12, required names, one shared test
-                   archive, no Rust compilation in any `test (N)` job).
+                   archive, no Rust compilation in any `test (N)` job) and the review-label set
+                   shared by the CI reset and review-verdict-label.yml (#1037).
   plan             Print the LPT plan for the five `test (N)` jobs, or one job with --job.
   build-archive    Compile every workspace test binary and MSA binary ONCE (the `build` job) into
                    the nextest archive that every `test (N)` job downloads.
