@@ -139,6 +139,12 @@ SPLIT_THRESHOLD_SECS = 90.0
 # paths are workspace-relative so one download into the workspace restores them in place.
 ARCHIVE_ARTIFACT = "test-archive"
 ARCHIVE_FILE = "target/ci-archive/gamja-tests.tar.zst"
+# Single-compression archive tuning (#976): cargo-nextest compresses the archive once with zstd;
+# ci.yml uploads it with `compression-level: 0` (guarded by `validate_workflow_ssot`). Level 6 +
+# `--zstd-long` (128 MiB window, within zstd's default decode limit) deduplicates repeated crates
+# and staged binaries across the tar stream.
+ARCHIVE_ZSTD_LEVEL = 6
+ARCHIVE_ZSTD_ARGS: tuple[str, ...] = ("--zstd-level", str(ARCHIVE_ZSTD_LEVEL), "--zstd-long")
 CI_BINS_DIR = "target/ci-bins"  # plain `cargo build --bins` copies, archived via archive.include
 UI_DIST_DIRS = ("crates/dashboard/ui/dist-user", "crates/dashboard/ui/dist-admin")
 
@@ -814,6 +820,44 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         for path in (ARCHIVE_FILE, *UI_DIST_DIRS):
             if path not in tail:
                 errors.append(f"ci.yml `{ARCHIVE_ARTIFACT}` upload must carry `{path}`")
+        if archive[0][1].get("compression-level") != "0":
+            errors.append(
+                f"ci.yml `{ARCHIVE_ARTIFACT}` upload must set `compression-level: 0` "
+                "(the .tar.zst nextest archive is already compressed)"
+            )
+    return errors
+
+
+def _toml_section(toml_text: str, header: str) -> str:
+    """Return the body of a `[header]` table up to the next `[...]` header."""
+    pattern = re.compile(rf"^\[{re.escape(header)}\]\s*$", re.MULTILINE)
+    m = pattern.search(toml_text)
+    if not m:
+        return ""
+    rest = toml_text[m.end() :]
+    nxt = re.search(r"^\[", rest, re.MULTILINE)
+    return rest[: nxt.start()] if nxt else rest
+
+
+def validate_archive_profile(cargo_toml_text: str) -> list[str]:
+    """Keep panic file:line backtraces while bounding test-archive debuginfo (#976)."""
+    errors: list[str] = []
+    dev = _toml_section(cargo_toml_text, "profile.dev")
+    if not re.search(r'^\s*debug\s*=\s*"line-tables-only"\s*(#.*)?$', dev, re.MULTILINE):
+        errors.append(
+            'Cargo.toml `[profile.dev]` must set `debug = "line-tables-only"` '
+            "(keep backtrace file:line, never 0 or full)"
+        )
+    dev_deps = _toml_section(cargo_toml_text, 'profile.dev.package."*"')
+    if not re.search(r"^\s*debug\s*=\s*(false|0)\s*(#.*)?$", dev_deps, re.MULTILINE):
+        errors.append('Cargo.toml `[profile.dev.package."*"]` must set `debug = false`')
+    test_sec = _toml_section(cargo_toml_text, "profile.test")
+    m = re.search(r"^\s*debug\s*=\s*(.+?)\s*(#.*)?$", test_sec, re.MULTILINE)
+    if m and m.group(1).strip() != '"line-tables-only"':
+        errors.append(
+            f'Cargo.toml `[profile.test]` must inherit or set `debug = "line-tables-only"`, '
+            f"got `{m.group(1).strip()}`"
+        )
     return errors
 
 
@@ -879,8 +923,10 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     )
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     smoke_edge = (repo_root / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
+    cargo_toml = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
     errors.extend(validate_workflow_ssot(ci_yml))
     errors.extend(validate_smoke_isolation(ci_yml, smoke_edge))
+    errors.extend(validate_archive_profile(cargo_toml))
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -1087,7 +1133,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         rc = runner.phase(
             "build+archive tests",
             ["cargo", "nextest", "archive", "--locked", "--workspace", "--config-file", args.config_file,
-             "--archive-file", str(archive)],
+             "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
             env=env,
             cwd=str(workspace),
         )

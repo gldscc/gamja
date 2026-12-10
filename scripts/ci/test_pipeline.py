@@ -18,6 +18,7 @@ import pipeline  # noqa: E402
 
 CI_YML = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 SMOKE_EDGE = (pipeline.REPO_ROOT / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
+CARGO_TOML = (pipeline.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
 
 
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
@@ -198,6 +199,21 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any("download artifacts exactly once" in e for e in pipeline.validate_workflow_ssot(moved)))
         no_dist = CI_YML.replace("            crates/dashboard/ui/dist-admin\n          if-no-files-found: error", "          if-no-files-found: error")
         self.assertTrue(any("dist-admin" in e for e in pipeline.validate_workflow_ssot(no_dist)))
+        recompressed = CI_YML.replace("          compression-level: 0\n", "          compression-level: 6\n", 1)
+        self.assertIn("compression-level: 0", self._errors(recompressed))
+        omitted = CI_YML.replace("          compression-level: 0\n", "", 1)
+        self.assertIn("compression-level: 0", self._errors(omitted))
+
+    def test_archive_profile_enforces_line_tables_only(self) -> None:
+        self.assertEqual(pipeline.validate_archive_profile(CARGO_TOML), [])
+        zero_dbg = CARGO_TOML.replace('debug = "line-tables-only"', "debug = 0", 1)
+        self.assertIn('debug = "line-tables-only"', "\n".join(pipeline.validate_archive_profile(zero_dbg)))
+        full_dbg = CARGO_TOML.replace('debug = "line-tables-only"', "debug = true", 1)
+        self.assertIn('debug = "line-tables-only"', "\n".join(pipeline.validate_archive_profile(full_dbg)))
+        deps_dbg = CARGO_TOML.replace("debug = false", "debug = true", 1)
+        self.assertIn("debug = false", "\n".join(pipeline.validate_archive_profile(deps_dbg)))
+        test_override = CARGO_TOML + '\n[profile.test]\ndebug = 2\n'
+        self.assertIn("[profile.test]", "\n".join(pipeline.validate_archive_profile(test_override)))
 
     def test_rejects_retries_and_reusable_nesting(self) -> None:
         bad = CI_YML.replace("cargo fmt --all --check", "cargo fmt --all --check --retries 2")
@@ -504,6 +520,30 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("archive extract", report["failed"])
         self.assertEqual([c[0] for c in calls], ["archive extract"])
+
+    def test_build_archive_passes_zstd_tuning_flags(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
+            calls.append((name, list(cmd)))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            debug_dir = root / "target" / "debug"
+            debug_dir.mkdir(parents=True)
+            for b in pipeline.STAGED_BINARIES:
+                (debug_dir / b).write_bytes(b"bin")
+            report_out = root / "build-report.json"
+            args = argparse.Namespace(workspace=str(root), config_file=".config/nextest.toml", report_out=str(report_out))
+            with mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
+                    mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": ""}):
+                rc = pipeline.cmd_build_archive(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c[0] for c in calls], ["build bins", "build+archive tests"])
+        archive_cmd = calls[1][1]
+        for flag in pipeline.ARCHIVE_ZSTD_ARGS:
+            self.assertIn(flag, archive_cmd)
 
     def test_rustc_guard_fails_any_compile_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
