@@ -75,6 +75,22 @@ impl KmsSettings {
         }
         Ok(())
     }
+
+    /// Enforce the canonical cluster peer endpoint policy at config validation time:
+    /// `https://` is allowed for any valid host, while plaintext `http://` is restricted
+    /// strictly to loopback IP literals regardless of `GAMJA_ALLOW_INSECURE_LOOPBACK`.
+    pub fn validate(&self) -> Result<()> {
+        let Some(raw_ep) = self
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        gateway_kit::http::parse_and_validate_cluster_endpoint(raw_ep, None)?;
+        Ok(())
+    }
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-s3`.
@@ -290,6 +306,7 @@ impl S3GatewayConfig {
     pub fn validate(&self) -> Result<()> {
         self.authz.validate()?;
         self.access.validate()?;
+        self.kms.validate()?;
         self.limits.validate(BaseSpec::S3.invalid_limits_err)?;
         self.runtime.validate(64, BaseSpec::S3.invalid_limits_err)?;
         self.base.validate(&BaseSpec::S3)
@@ -357,5 +374,69 @@ mod tests {
         let serialized = toml::to_string(&cfg).unwrap();
         let reparsed: S3GatewayConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.limits, custom);
+    }
+
+    #[test]
+    fn kms_config_validation_rejects_non_loopback_http_even_with_allow_insecure_loopback() {
+        for bad_endpoint in [
+            "http://kms.example:8080",
+            "http://10.0.0.1:8080",
+            "http://169.254.169.254:80",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://localhost:8080",
+            "http://127.0.0.1.evil.test:8080",
+            "http://2130706433:8080",
+            "http://127.0.0.1@kms.example:8080",
+            "ftp://127.0.0.1:8080",
+        ] {
+            let err = S3GatewayConfig::from_env_with(|key| match key {
+                "GAMJA_KMS_ENDPOINT" => Some(bad_endpoint.to_owned()),
+                "GAMJA_ALLOW_INSECURE_LOOPBACK" => Some("true".to_owned()),
+                _ => None,
+            })
+            .expect_err(&format!(
+                "non-loopback/invalid KMS endpoint must be rejected: {bad_endpoint}"
+            ));
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "expected InvalidArgument for {bad_endpoint}, got {err:?}"
+            );
+        }
+
+        // GAMJA_ID_VAULT_URL fallback into KMS endpoint is subject to the exact same boundary.
+        let vault_err = S3GatewayConfig::from_env_with(|key| match key {
+            "GAMJA_ID_VAULT_URL" => Some("http://kms.example:8084".to_owned()),
+            "GAMJA_ALLOW_INSECURE_LOOPBACK" => Some("true".to_owned()),
+            _ => None,
+        })
+        .expect_err("non-loopback HTTP ID_VAULT_URL must be rejected");
+        assert!(matches!(vault_err, Error::InvalidArgument(_)));
+
+        // Legacy `allow_insecure_http` toggle under `[kms]` is permanently removed (deny_unknown_fields).
+        assert!(
+            toml::from_str::<S3GatewayConfig>(
+                "[kms]\nendpoint = \"http://kms.example:8080\"\nallow_insecure_http = true\n"
+            )
+            .is_err()
+        );
+
+        // Loopback IP HTTP and any HTTPS endpoint pass static config validation.
+        for ok_endpoint in [
+            "http://127.0.0.1:8084",
+            "http://127.0.0.2:8084",
+            "http://[::1]:8084",
+            "https://kms.example:8084",
+            "https://gamja-id:8084",
+        ] {
+            let cfg = S3GatewayConfig::from_env_with(|key| match key {
+                "GAMJA_KMS_ENDPOINT" => Some(ok_endpoint.to_owned()),
+                "GAMJA_ALLOW_INSECURE_LOOPBACK" => Some("true".to_owned()),
+                _ => None,
+            })
+            .unwrap_or_else(|e| panic!("endpoint {ok_endpoint} should validate: {e:?}"));
+            assert_eq!(cfg.kms.endpoint.as_deref(), Some(ok_endpoint));
+        }
     }
 }

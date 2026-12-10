@@ -150,12 +150,81 @@ async fn client_rejects_peer_from_foreign_cluster_ca() {
 #[test]
 fn endpoint_policy_fails_closed() {
     let uri = |s: &str| s.parse::<Uri>().unwrap();
-    assert!(check_endpoint(true, &uri("https://gamja-gw-table:8000/")).is_ok());
-    assert!(check_endpoint(true, &uri("http://gamja-gw-table:8000/")).is_err());
-    assert!(check_endpoint(true, &uri("http://127.0.0.1:8000/")).is_err());
-    assert!(check_endpoint(false, &uri("https://gamja-gw-table:8000/")).is_err());
-    assert!(check_endpoint(false, &uri("http://gamja-gw-table:8000/")).is_err());
-    assert!(check_endpoint(false, &uri("http://10.0.0.1:8000/")).is_err());
-    assert!(check_endpoint(false, &uri("http://127.0.0.1:8000/")).is_ok());
-    assert!(check_endpoint(false, &uri("http://[::1]:8000/")).is_ok());
+    // Runtime mTLS (`Some(true)`): HTTPS only.
+    assert!(validate_cluster_endpoint(&uri("https://gamja-gw-table:8000/"), Some(true)).is_ok());
+    assert!(validate_cluster_endpoint(&uri("http://gamja-gw-table:8000/"), Some(true)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://127.0.0.1:8000/"), Some(true)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://[::1]:8000/"), Some(true)).is_err());
+
+    // Runtime plaintext (`Some(false)`): loopback IP literals only.
+    assert!(validate_cluster_endpoint(&uri("https://gamja-gw-table:8000/"), Some(false)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://gamja-gw-table:8000/"), Some(false)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://localhost:8000/"), Some(false)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://10.0.0.1:8000/"), Some(false)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://0.0.0.0:8000/"), Some(false)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://[::]:8000/"), Some(false)).is_err());
+    assert!(
+        validate_cluster_endpoint(&uri("http://[::ffff:127.0.0.1]:8000/"), Some(false)).is_err()
+    );
+    assert!(validate_cluster_endpoint(&uri("http://user@127.0.0.1:8000/"), Some(false)).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://127.0.0.1:8000/"), Some(false)).is_ok());
+    assert!(validate_cluster_endpoint(&uri("http://127.0.0.2:8000/"), Some(false)).is_ok());
+    assert!(validate_cluster_endpoint(&uri("http://[::1]:8000/"), Some(false)).is_ok());
+
+    // Static config validation (`None`): HTTPS or loopback IP HTTP only.
+    assert!(validate_cluster_endpoint(&uri("https://kms.example:8080/"), None).is_ok());
+    assert!(validate_cluster_endpoint(&uri("http://127.0.0.1:8080/"), None).is_ok());
+    assert!(validate_cluster_endpoint(&uri("http://[::1]:8080/"), None).is_ok());
+    assert!(validate_cluster_endpoint(&uri("http://kms.example:8080/"), None).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://localhost:8080/"), None).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://10.0.0.1:8080/"), None).is_err());
+    assert!(validate_cluster_endpoint(&uri("http://[::ffff:127.0.0.1]:8080/"), None).is_err());
+    assert!(validate_cluster_endpoint(&uri("ftp://127.0.0.1:8080/"), None).is_err());
+
+    // Raw URL parsing + validation rejects userinfo, fragments, and non-loopback HTTP.
+    assert!(parse_and_validate_cluster_endpoint("http://127.0.0.1:8080", None).is_ok());
+    assert!(parse_and_validate_cluster_endpoint("https://kms.example:8080", None).is_ok());
+    assert!(parse_and_validate_cluster_endpoint("http://kms.example:8080", None).is_err());
+    assert!(
+        parse_and_validate_cluster_endpoint("http://127.0.0.1@kms.example:8080", None).is_err()
+    );
+    assert!(parse_and_validate_cluster_endpoint("http://127.0.0.1:8080#frag", None).is_err());
+}
+
+#[tokio::test]
+async fn connector_and_client_reject_remote_plaintext_without_connecting() {
+    use tower::Service;
+
+    let client = ClusterHttpClient::new(None, ClusterHttpClientConfig::default());
+    let mut connector = ClusterConnector {
+        tls: None,
+        connect_timeout: Duration::from_secs(1),
+    };
+    for bad in [
+        "http://kms.example:8080/",
+        "http://10.0.0.1:8080/",
+        "http://localhost:8080/",
+        "http://[::ffff:127.0.0.1]:8080/",
+    ] {
+        let req = transport::http_client::HttpRequest::new(http::Method::POST, bad);
+        let err = client
+            .send_signed(req)
+            .await
+            .expect_err("non-loopback HTTP must fail closed before dialing");
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument for {bad}, got {err:?}"
+        );
+
+        let uri: Uri = bad.parse().unwrap();
+        let conn_err = connector
+            .call(uri)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("ClusterConnector must reject {bad} at connection time"));
+        assert!(
+            conn_err.to_string().contains("loopback-only"),
+            "unexpected connector error for {bad}: {conn_err}"
+        );
+    }
 }
