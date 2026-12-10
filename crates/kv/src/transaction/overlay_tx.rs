@@ -366,11 +366,12 @@ impl<'db> OverlayWriter<'db> {
             entries.push(entry);
         }
 
+        // Release the snapshot page lease and any unused lookahead before admitting the merged page.
+        let cursor_has_more = snap_cursor.into_has_more();
+        let lookahead_has_more = snap_next.take().is_some();
         let has_more = entries.len() == limit
-            && (staged_next.is_some() || snap_next.is_some() || snap_cursor.has_more());
-        let lease = self
-            .snapshot_ref()?
-            .reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
+            && (staged_next.is_some() || lookahead_has_more || cursor_has_more);
+        let lease = snap.reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
         Ok(ScanBatch::Overlay(Arc::new(OverlayScan {
             entries,
             has_more,
@@ -576,14 +577,18 @@ impl<'a> SnapshotCursor<'a> {
                 let (key, value) = &page.entries[self.index];
                 self.index += 1;
                 if !self.staged.contains_key(key.as_slice()) {
-                    return Ok(Some((key.clone(), value.clone())));
+                    let entry = (key.clone(), value.clone());
+                    if self.index >= page.entries.len() {
+                        self.page = None;
+                    }
+                    return Ok(Some(entry));
                 }
             }
             self.page = None;
         }
     }
 
-    fn has_more(&self) -> bool {
+    fn into_has_more(self) -> bool {
         if let Some(page) = self.page.as_ref()
             && page.entries[self.index..]
                 .iter()

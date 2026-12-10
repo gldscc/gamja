@@ -1221,4 +1221,127 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn staged_wal_exact_full_page_releases_snapshot_lease_before_merge_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("staged-exact-full-page.img");
+        let page = RANGE_PREFETCH_BATCH as u64;
+        // 64 rows * 8 KiB = 512 KiB per page: one page (+ cursor working set ~200 KiB) fits in
+        // 800 KiB, while retaining the snapshot page alongside the merged page (1024 KiB+) does not.
+        let payload = vec![0xABu8; 8 * 1024];
+        let big_neighbor = vec![0xCDu8; 40 * 1024];
+
+        {
+            let db = open_db(&img);
+            let tx = db.begin_native_write().unwrap();
+            {
+                let mut items = tx.open_table(BIG_ITEMS).unwrap();
+                items.insert(0, big_neighbor.as_slice()).unwrap();
+                for i in 1..=page {
+                    items.insert(i, payload.as_slice()).unwrap();
+                }
+                items.insert(page + 1, big_neighbor.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let limits = Limits {
+            cache_bytes: 0,
+            ..Limits::for_memory_budget(4 << 20).unwrap()
+        };
+        let store =
+            Arc::new(Store::new(Group::open(std::slice::from_ref(&img)).unwrap(), limits).unwrap());
+        let db = Database::raw(store.clone(), b"range-test").unwrap();
+
+        let wr = db.begin_write().unwrap();
+        wr.with_raw_kv(|raw| raw.put(b"staged:outside-prefix", b"x"))
+            .unwrap();
+        let tbl = wr.open_table(BIG_ITEMS).unwrap();
+
+        let stats = store.budget_stats();
+        assert_eq!(stats.cache_bytes, 0);
+        let available = store.limits().memory_bytes - stats.used_bytes;
+        let _held = store.reserve_memory(available - (800 << 10)).unwrap();
+        let two_pages = 2 * RANGE_PREFETCH_BATCH * payload.len();
+        assert!(
+            matches!(
+                store.reserve_memory(two_pages),
+                Err(Error::ResourceExhausted(_))
+            ),
+            "tight budget must not admit two full pages simultaneously"
+        );
+
+        let expected_fwd: Vec<u64> = (1..=page).collect();
+        let expected_rev: Vec<u64> = (1..=page).rev().collect();
+
+        let ov_before = volume::tree::overflow_value_reads();
+        let mat_before = native_value_materializations();
+        let fwd: Vec<u64> = tbl
+            .range(1..=page)
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                assert_eq!(v.value().len(), payload.len());
+                k.value()
+            })
+            .collect();
+        assert_eq!(fwd, expected_fwd);
+        assert_eq!(
+            volume::tree::overflow_value_reads() - ov_before,
+            RANGE_PREFETCH_BATCH
+        );
+        assert_eq!(
+            native_value_materializations() - mat_before,
+            RANGE_PREFETCH_BATCH
+        );
+
+        let ov_before = volume::tree::overflow_value_reads();
+        let mat_before = native_value_materializations();
+        let rev: Vec<u64> = tbl
+            .range(1..=page)
+            .unwrap()
+            .rev()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                assert_eq!(v.value().len(), payload.len());
+                k.value()
+            })
+            .collect();
+        assert_eq!(rev, expected_rev);
+        assert_eq!(
+            volume::tree::overflow_value_reads() - ov_before,
+            RANGE_PREFETCH_BATCH
+        );
+        assert_eq!(
+            native_value_materializations() - mat_before,
+            RANGE_PREFETCH_BATCH
+        );
+
+        // Also cover unconsumed snapshot page + unused lookahead when a staged in-range row fills
+        // part of the 64-entry page under the same tight budget.
+        drop(tbl);
+        {
+            let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
+            tbl.insert(0, payload.as_slice()).unwrap();
+
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
+            let fwd_with_staged: Vec<u64> = tbl
+                .range(0..=page)
+                .unwrap()
+                .take(RANGE_PREFETCH_BATCH)
+                .map(|r| r.unwrap().0.value())
+                .collect();
+            assert_eq!(fwd_with_staged, (0..page).collect::<Vec<_>>());
+            assert_eq!(
+                volume::tree::overflow_value_reads() - ov_before,
+                RANGE_PREFETCH_BATCH
+            );
+            assert_eq!(
+                native_value_materializations() - mat_before,
+                RANGE_PREFETCH_BATCH
+            );
+        }
+    }
 }
