@@ -43,6 +43,8 @@ mod base_pin_tests;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
+mod placement_invariants_tests;
+#[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
 mod slab_write_pin_tests;

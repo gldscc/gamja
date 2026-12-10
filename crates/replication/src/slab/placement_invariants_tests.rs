@@ -1,0 +1,487 @@
+//! Cross-path placement invariant tests for issue #1075:
+//! normal initial placement, degraded write-remap, and replacement/healing
+//! must enforce identical required-attribute, tier, capacity, and failure-domain
+//! invariants via `crates/placement`, including across topology updates and
+//! restart/failover (`K >= 4`) with zero residual staged shard data.
+
+use super::{
+    BlockTransport, ErasureProfile, SLAB_STRIPE_ALIGN_BYTES, ShardTransport, SlabConfig,
+    SlabDescribePayload, SlabFabric, plan_placement_with_policy,
+};
+use crate::placement_policy::placement_policy_from_record;
+use contracts::{
+    controller::PlacementPolicyRecord,
+    replication::{ErasurePolicy, ErasureScheme, ReplicaId},
+    slab::{SlabId, SlabPort},
+};
+use model::{Error, Result};
+use parking_lot::Mutex;
+use placement::{MediaClass, PlacementPolicy, TierRole, replication::ReplicaTarget};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tempfile::TempDir;
+use volume::block_container::{BlockContainer, BlockContainerFormat, RingLane};
+
+fn make_target(id: u8, zone: &str, rack: &str, media: MediaClass, role: TierRole) -> ReplicaTarget {
+    let mut rep = [0u8; 16];
+    rep[15] = id;
+    ReplicaTarget {
+        replica: ReplicaId(rep),
+        pool: format!("{:032x}", u128::from(id)),
+        node: format!("node-{id:02}"),
+        zone: Some(zone.into()),
+        rack: Some(rack.into()),
+        backing_devices: vec![format!("disk-{id:02}")],
+        capacity_bytes: 16 << 20,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: media,
+        tier_role: role,
+        labels: Default::default(),
+        primary_affinity: 100 - id,
+        draining: false,
+        unhealthy: false,
+    }
+}
+
+fn structured_data(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (x >> 56) as u8
+        })
+        .collect()
+}
+
+struct DiskCluster {
+    transport: Arc<BlockTransport>,
+    paths: Vec<(ReplicaId, PathBuf)>,
+    primary_ring: Arc<volume::block_container::RingWal>,
+}
+
+fn open_disk_cluster(dir: &Path, targets: &[ReplicaTarget]) -> Result<DiskCluster> {
+    let transport = Arc::new(BlockTransport::new());
+    let mut paths = Vec::with_capacity(targets.len());
+    let mut primary_ring = None;
+    for (idx, target) in targets.iter().enumerate() {
+        let img = dir.join(format!("{}.img", target.node));
+        let container = BlockContainer::format_file(
+            &img,
+            16 << 20,
+            BlockContainerFormat {
+                pool_id: target.replica.0,
+                replica_id: target.replica.0,
+                disk_id: target.node.clone(),
+                slab_slot_bytes: None,
+            },
+        )?;
+        if idx == 0 {
+            primary_ring = Some(Arc::clone(container.ring_wal(RingLane::MetaWal)));
+        }
+        transport.register_disk(
+            target.replica,
+            Arc::clone(container.slab_region()),
+            target.node.clone(),
+        );
+        paths.push((target.replica, img));
+    }
+    Ok(DiskCluster {
+        transport,
+        paths,
+        primary_ring: primary_ring.expect("at least one target"),
+    })
+}
+
+fn reopen_disk_cluster(
+    paths: &[(ReplicaId, PathBuf)],
+    primary_idx: usize,
+) -> Result<(Arc<BlockTransport>, Arc<volume::block_container::RingWal>)> {
+    let transport = Arc::new(BlockTransport::new());
+    let mut primary_ring = None;
+    for (idx, (rep, img)) in paths.iter().enumerate() {
+        let container = BlockContainer::open(img)?;
+        if idx == primary_idx {
+            primary_ring = Some(Arc::clone(container.ring_wal(RingLane::MetaWal)));
+        }
+        transport.register_disk(
+            *rep,
+            Arc::clone(container.slab_region()),
+            format!("reopened-{idx}"),
+        );
+    }
+    Ok((transport, primary_ring.expect("valid primary_idx")))
+}
+
+/// Transport wrapper that injects transient write failure on specified replicas.
+struct FaultyWriteTransport {
+    inner: Arc<BlockTransport>,
+    fail_writes: Mutex<BTreeSet<ReplicaId>>,
+}
+
+impl ShardTransport for FaultyWriteTransport {
+    fn append_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        if self.fail_writes.lock().contains(&replica) {
+            return Err(Error::Io(std::io::Error::other(
+                "injected shard write failure",
+            )));
+        }
+        self.inner.append_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
+
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        self.inner
+            .read_range(replica, slab_id, shard_index, offset, len)
+    }
+
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .repair_range(replica, slab_id, shard_index, offset, data)
+    }
+
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        self.inner.delete_shard(replica, slab_id, shard_index)
+    }
+
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        self.inner.describe_slab(replica, slab_id)
+    }
+
+    fn is_healthy(&self, replica: ReplicaId) -> bool {
+        !self.fail_writes.lock().contains(&replica) && self.inner.is_healthy(replica)
+    }
+}
+
+#[test]
+fn cross_path_policy_invariants_across_normal_degraded_and_replacement() -> Result<()> {
+    let dir = TempDir::new()?;
+    // 8 nodes: 4 in zone-a (nodes 1..=4, 2 racks), 4 in zone-b (nodes 5..=8, 2 racks).
+    let targets: Vec<ReplicaTarget> = (1..=8u8)
+        .map(|i| {
+            let zone = if i <= 4 { "zone-a" } else { "zone-b" };
+            let rack = format!("rack-{zone}-{}", i % 2);
+            make_target(i, zone, &rack, MediaClass::Nvme, TierRole::Hot)
+        })
+        .collect();
+    let cluster = open_disk_cluster(dir.path(), &targets)?;
+    let faulty = Arc::new(FaultyWriteTransport {
+        inner: Arc::clone(&cluster.transport),
+        fail_writes: Mutex::new(BTreeSet::new()),
+    });
+
+    let policy = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "zone-a-rs21".into(),
+        erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_2_1),
+        failure_domain: Some("rack".into()),
+        required_zone: Some("zone-a".into()),
+        preferred_media_class: Some("nvme".into()),
+        ..PlacementPolicyRecord::default()
+    })?;
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.primary_hint = Some(targets[0].replica);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    cfg.placement_policy.store(Arc::new(policy.clone()));
+
+    let fabric = SlabFabric::new(cfg, Arc::clone(&faulty) as Arc<dyn ShardTransport>)?;
+
+    // 1. Normal initial placement stays strictly in zone-a with RS(2,1).
+    let d1 = structured_data(11, 96 * 1024);
+    let p1 = fabric.put(&d1)?;
+    fabric.seal_active_slab()?;
+    let stripes1 = fabric.directory().slab_stripes(p1.slab_id);
+    assert_eq!(stripes1.len(), 1);
+    assert_eq!(stripes1[0].header.profile, ErasureProfile::RS_2_1);
+    for shard in &stripes1[0].location.shards {
+        let t = targets
+            .iter()
+            .find(|t| t.replica.0 == shard.replica)
+            .unwrap();
+        assert_eq!(t.zone.as_deref(), Some("zone-a"));
+    }
+
+    // 2. Degraded write-remap: fail one zone-a shard target mid-write.
+    // Must remap to the remaining 3 zone-a targets (never zone-b!) and keep RS(2,1).
+    let doomed_rep = ReplicaId(stripes1[0].location.shards[2].replica);
+    faulty.fail_writes.lock().insert(doomed_rep);
+    let d2 = structured_data(22, 96 * 1024);
+    let p2 = fabric.put(&d2)?;
+    fabric.seal_active_slab()?;
+    let stripes2 = fabric.directory().slab_stripes(p2.slab_id);
+    assert_eq!(stripes2.len(), 1);
+    assert_eq!(stripes2[0].header.profile, ErasureProfile::RS_2_1);
+    for shard in &stripes2[0].location.shards {
+        let rep = ReplicaId(shard.replica);
+        assert_ne!(rep, doomed_rep);
+        let t = targets.iter().find(|t| t.replica == rep).unwrap();
+        assert_eq!(t.zone.as_deref(), Some("zone-a"));
+    }
+
+    // 3. Replacement planning on topology_snapshot: with 4 zone-a nodes (1 unhealthy),
+    // replacing a missing shard from stripes1 (which used doomed_rep) picks the 4th zone-a spare.
+    let snap = fabric.topology_snapshot()?;
+    let exclude = BTreeSet::from([doomed_rep]);
+    let planned = snap.plan_replacement(
+        &stripes1[0].location,
+        SLAB_STRIPE_ALIGN_BYTES as u64,
+        2,
+        &[2],
+        &policy,
+        &exclude,
+    )?;
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0].target.zone.as_deref(), Some("zone-a"));
+    assert_ne!(planned[0].target.replica, doomed_rep);
+
+    // 4. Fail a 2nd zone-a node: only 2 healthy nodes remain in zone-a for RS(2,1).
+    // Even though 4 healthy nodes exist in zone-b, degraded write-remap MUST fail closed!
+    let second_doomed = ReplicaId(stripes2[0].location.shards[1].replica);
+    faulty.fail_writes.lock().insert(second_doomed);
+    let shards_before = cluster.transport.list_local_shards()?.len();
+    let d3 = structured_data(33, 96 * 1024);
+    let err = fabric.put(&d3).unwrap_err();
+    assert!(matches!(err, Error::ResourceExhausted(_)));
+    // Failed degraded remap must not have published a new stripe or leaked into zone-b.
+    let shards_after = cluster.transport.list_local_shards()?;
+    for shard in &shards_after {
+        let t = targets.iter().find(|t| t.replica == shard.replica).unwrap();
+        assert_eq!(t.zone.as_deref(), Some("zone-a"));
+    }
+    assert!(shards_after.len() >= shards_before);
+    Ok(())
+}
+
+#[test]
+fn insufficient_eligible_capacity_fails_closed_across_all_three_paths() -> Result<()> {
+    let dir = TempDir::new()?;
+    // K = 4 nodes; 3 of 4 have insufficient free bytes (< SLAB_STRIPE_ALIGN_BYTES).
+    let mut targets: Vec<ReplicaTarget> = (1..=4u8)
+        .map(|i| {
+            let mut t = make_target(
+                i,
+                "zone-a",
+                &format!("rack-{i}"),
+                MediaClass::Nvme,
+                TierRole::Hot,
+            );
+            if i >= 2 {
+                t.unavailable_bytes = t.capacity_bytes - (SLAB_STRIPE_ALIGN_BYTES as u64 - 1);
+            }
+            t
+        })
+        .collect();
+    let policy = PlacementPolicy {
+        required_zone: Some("zone-a".into()),
+        ..PlacementPolicy::default()
+    };
+
+    // Path 1: Normal placement fails closed (fault_tolerance=1, only 1 eligible node).
+    assert!(matches!(
+        plan_placement_with_policy(
+            SlabId(1),
+            &targets,
+            None,
+            Some(targets[0].replica),
+            1,
+            &policy
+        ),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // Path 2: SlabFabric normal + degraded write-remap fail closed with zero staged shards.
+    let cluster = open_disk_cluster(dir.path(), &targets)?;
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.primary_hint = Some(targets[0].replica);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    cfg.placement_policy.store(Arc::new(policy.clone()));
+    let fabric = SlabFabric::new(
+        cfg,
+        Arc::clone(&cluster.transport) as Arc<dyn ShardTransport>,
+    )?;
+    assert!(matches!(
+        fabric.put(&structured_data(44, 64 * 1024)),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(
+        cluster.transport.list_local_shards()?.is_empty(),
+        "failed capacity-exhausted write must leave zero staged shards"
+    );
+    assert!(matches!(
+        fabric.plan_degraded_targets(SlabId(2), &[targets[1].replica]),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // Path 3: Replacement fails closed when only spare lacks capacity.
+    targets[1].unavailable_bytes = 0;
+    targets[2].unavailable_bytes = 0;
+    // Now nodes 1,2,3 have capacity, node 4 does not.
+    let plan = plan_placement_with_policy(
+        SlabId(3),
+        &targets,
+        None,
+        Some(targets[0].replica),
+        1,
+        &policy,
+    )?;
+    assert_eq!(plan.profile, ErasureProfile::RS_2_1);
+    let map = placement::ClusterMap::build(1, targets.clone(), Default::default())?;
+    let exclude = BTreeSet::from([ReplicaId(plan.location.shards[2].replica)]);
+    assert!(matches!(
+        map.plan_replacement(
+            &plan.location,
+            SLAB_STRIPE_ALIGN_BYTES as u64,
+            1,
+            &[2],
+            &policy,
+            &exclude,
+        ),
+        Err(Error::ResourceExhausted(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn topology_change_and_restart_failover_preserve_policy_and_zero_residual_shards_k4() -> Result<()>
+{
+    let dir = TempDir::new()?;
+    // K = 4 nodes in zone-a + 2 decoy nodes in zone-b (6 total).
+    let mut targets: Vec<ReplicaTarget> = (1..=6u8)
+        .map(|i| {
+            let zone = if i <= 4 { "zone-a" } else { "zone-b" };
+            let rack = format!("rack-{zone}-{}", i % 2);
+            make_target(i, zone, &rack, MediaClass::Nvme, TierRole::Hot)
+        })
+        .collect();
+    let cluster = open_disk_cluster(dir.path(), &targets)?;
+    let policy = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "k4-zone-a".into(),
+        erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_2_1),
+        failure_domain: Some("rack".into()),
+        required_zone: Some("zone-a".into()),
+        preferred_media_class: Some("nvme".into()),
+        ..PlacementPolicyRecord::default()
+    })?;
+
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.primary_hint = Some(targets[0].replica);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    cfg.meta_ring = Some(Arc::clone(&cluster.primary_ring));
+    cfg.placement_policy.store(Arc::new(policy.clone()));
+
+    let fabric = SlabFabric::new(
+        cfg,
+        Arc::clone(&cluster.transport) as Arc<dyn ShardTransport>,
+    )?;
+    let payload_a = structured_data(101, 96 * 1024);
+    let ptr_a = fabric.put(&payload_a)?;
+    fabric.seal_active_slab()?;
+
+    // Topology update: mark node-04 unhealthy; remaining 3 zone-a nodes still satisfy RS(2,1).
+    targets[3].unhealthy = true;
+    fabric.update_targets(targets.clone(), None)?;
+    let payload_b = structured_data(202, 96 * 1024);
+    let ptr_b = fabric.put(&payload_b)?;
+    fabric.seal_active_slab()?;
+    for slab_id in [ptr_a.slab_id, ptr_b.slab_id] {
+        for stripe in fabric.directory().slab_stripes(slab_id) {
+            for shard in &stripe.location.shards {
+                let t = targets
+                    .iter()
+                    .find(|t| t.replica.0 == shard.replica)
+                    .unwrap();
+                assert_eq!(t.zone.as_deref(), Some("zone-a"));
+            }
+        }
+    }
+
+    // Drop fabric and simulate restart + primary failover to node-02 (index 1).
+    drop(fabric);
+    drop(cluster.primary_ring);
+    drop(cluster.transport);
+
+    let (reopened_transport, primary_ring) = reopen_disk_cluster(&cluster.paths, 0)?;
+    let mut cfg2 = SlabConfig::new(targets.clone());
+    cfg2.primary_hint = Some(targets[1].replica);
+    cfg2.fault_tolerance = 1;
+    cfg2.cache_budget_bytes = 0;
+    cfg2.meta_ring = Some(primary_ring);
+    cfg2.placement_policy.store(Arc::new(policy.clone()));
+
+    let restarted = SlabFabric::new(
+        cfg2,
+        Arc::clone(&reopened_transport) as Arc<dyn ShardTransport>,
+    )?;
+    assert_eq!(restarted.get(&ptr_a)?.as_ref(), payload_a.as_slice());
+    assert_eq!(restarted.get(&ptr_b)?.as_ref(), payload_b.as_slice());
+
+    // Mark a 2nd zone-a node unhealthy (leaving only 2 in zone-a) -> post-restart write
+    // must fail closed without staging any residual shards.
+    targets[2].unhealthy = true;
+    restarted.update_targets(targets.clone(), None)?;
+    let shards_before_fail = reopened_transport.list_local_shards()?;
+    assert!(matches!(
+        restarted.put(&structured_data(303, 96 * 1024)),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let shards_after_fail = reopened_transport.list_local_shards()?;
+    assert_eq!(
+        shards_after_fail, shards_before_fail,
+        "failed post-restart write must leave zero residual staged shards"
+    );
+
+    // Release all live extents and retire both slabs -> assert zero residual physical shards.
+    restarted.release(&ptr_a)?;
+    restarted.release(&ptr_b)?;
+    for slab_id in [ptr_a.slab_id, ptr_b.slab_id] {
+        if let Some(loc) = restarted.retire_slab_for_gc(slab_id)? {
+            for shard in &loc.shards {
+                reopened_transport.delete_shard(ReplicaId(shard.replica), slab_id, shard.index)?;
+            }
+            restarted.prune_retired_slab(slab_id);
+        }
+    }
+    assert_eq!(restarted.cas_index().total_bytes(), 0);
+    assert!(
+        reopened_transport.list_local_shards()?.is_empty(),
+        "expected zero residual physical shards after slab retirement"
+    );
+    Ok(())
+}

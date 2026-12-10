@@ -521,7 +521,9 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     cfg.cache_budget_bytes = 0;
     cfg.fault_tolerance = 1;
     cfg.placement_policy.store(Arc::new(PlacementPolicy {
-        preferred_labels: BTreeMap::from([("erasure_policy".into(), "rs_4_2".into())]),
+        erasure_policy: contracts::replication::ErasurePolicy::Manual(
+            contracts::replication::ErasureScheme::RS_4_2,
+        ),
         ..PlacementPolicy::default()
     }));
     let fabric = Arc::new(SlabFabric::new(

@@ -305,3 +305,163 @@ fn tier_labels_affinity_and_overrides_enforced() -> Result<()> {
     assert_eq!(reps(&c2), vec![rep(13), rep(11), rep(10)]);
     Ok(())
 }
+
+#[test]
+fn typed_zone_failure_domain_media_and_capacity_agree_across_paths() -> Result<()> {
+    use crate::hierarchy::PrimarySeededRequest;
+    use contracts::slab::{ShardLoc, SlabId, SlabLoc};
+
+    // 8 nodes: 4 in zone-a (2 racks, mixed NVMe/HDD + Hot/Cold), 4 in zone-b (NVMe/Hot).
+    // Deliberately leave `labels` empty so `required_zone` must match typed `target.zone`.
+    let mut targets = Vec::new();
+    for i in 0..8u32 {
+        let in_a = i < 4;
+        let zone = if in_a { "zone-a" } else { "zone-b" };
+        let rack = format!("rack-{zone}-{}", i % 2);
+        let mut t = mk_target(i, format!("node-{i}"), zone, &rack, format!("dev-{i}"));
+        if in_a && i == 3 {
+            t.media_class = MediaClass::Hdd;
+            t.tier_role = TierRole::Cold;
+        }
+        targets.push(t);
+    }
+
+    let map = ClusterMap::build(1, targets.clone(), BTreeMap::new())?;
+    let policy = PlacementPolicy {
+        required_zone: Some("zone-a".into()),
+        failure_domain: Some(FailureDomain::Rack),
+        preferred_media_class: Some(MediaClass::Nvme),
+        target_tier: TierRole::Hot,
+        strict_tier: true,
+        ..PlacementPolicy::default()
+    };
+
+    // Only nodes 0, 1, 2 are zone-a + Hot (node 3 is Cold; nodes 4..7 are zone-b).
+    let counts = map.eligible_node_counts(4096, &policy)?;
+    assert_eq!(
+        (
+            counts.total_nodes,
+            counts.healthy_nodes,
+            counts.eligible_nodes
+        ),
+        (8, 8, 3)
+    );
+
+    let seeded = map.select_primary_seeded_indices(PrimarySeededRequest {
+        key: ChunkId::from_bytes(b"seeded-zone-a"),
+        count: 3,
+        required_bytes: 4096,
+        policy: &policy,
+        primary_hint: Some(targets[0].replica),
+        primary_stripe_seed: 1,
+    })?;
+    assert_eq!(seeded.len(), 3);
+    for &idx in &seeded {
+        assert_eq!(map.targets()[idx].zone.as_deref(), Some("zone-a"));
+        assert_eq!(map.targets()[idx].tier_role, TierRole::Hot);
+    }
+
+    // Asking for 4 members fails closed even though zone-b has 4 healthy Hot nodes.
+    assert!(matches!(
+        map.select_primary_seeded_indices(PrimarySeededRequest {
+            key: ChunkId::from_bytes(b"seeded-zone-a-4"),
+            count: 4,
+            required_bytes: 4096,
+            policy: &policy,
+            primary_hint: Some(targets[0].replica),
+            primary_stripe_seed: 1,
+        }),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // Replacement with relaxed tier picks the 4th zone-a node (index 3), never zone-b.
+    let relaxed = PlacementPolicy {
+        strict_tier: false,
+        ..policy.clone()
+    };
+    let slab_loc = SlabLoc {
+        slab_id: SlabId(7),
+        primary_node: targets[0].node.clone(),
+        primary_replica: targets[0].replica.0,
+        shards: seeded
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| ShardLoc {
+                index: i as u8,
+                replica: targets[idx].replica.0,
+                node: targets[idx].node.clone(),
+            })
+            .collect(),
+    };
+    let exclude = BTreeSet::from([ReplicaId(slab_loc.shards[2].replica)]);
+    let replaced = map.plan_replacement(&slab_loc, 4096, 2, &[2], &relaxed, &exclude)?;
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].target.replica, targets[3].replica);
+    assert_eq!(replaced[0].target.zone.as_deref(), Some("zone-a"));
+
+    // Strict-tier replacement fails closed (node 3 is Cold, zone-b is out of zone).
+    assert!(matches!(
+        map.plan_replacement(&slab_loc, 4096, 2, &[2], &policy, &exclude),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // Insufficient eligible capacity fails closed across initial, seeded, and replacement.
+    let mut full_targets = targets.clone();
+    for t in &mut full_targets {
+        if t.zone.as_deref() == Some("zone-a") {
+            t.unavailable_bytes = t.capacity_bytes - 1024;
+        }
+    }
+    let full_map = ClusterMap::build(2, full_targets, BTreeMap::new())?;
+    assert_eq!(
+        full_map
+            .eligible_node_counts(4096, &relaxed)?
+            .eligible_nodes,
+        0
+    );
+    assert!(matches!(
+        full_map.select_target_indices(
+            ChunkId::from_bytes(b"cap-check"),
+            3,
+            4096,
+            &relaxed,
+            &BTreeSet::new(),
+        ),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        full_map.select_primary_seeded_indices(PrimarySeededRequest {
+            key: ChunkId::from_bytes(b"cap-check"),
+            count: 3,
+            required_bytes: 4096,
+            policy: &relaxed,
+            primary_hint: Some(targets[0].replica),
+            primary_stripe_seed: 1,
+        }),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        full_map.plan_replacement(&slab_loc, 4096, 3, &[2], &relaxed, &exclude),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // FailureDomain::Zone spreads across zones when required_zone is unset.
+    let zone_spread = PlacementPolicy {
+        failure_domain: Some(FailureDomain::Zone),
+        ..PlacementPolicy::default()
+    };
+    let spread = map.select_primary_seeded_indices(PrimarySeededRequest {
+        key: ChunkId::from_bytes(b"zone-spread"),
+        count: 2,
+        required_bytes: 4096,
+        policy: &zone_spread,
+        primary_hint: Some(targets[0].replica),
+        primary_stripe_seed: 1,
+    })?;
+    let zones: BTreeSet<_> = spread
+        .iter()
+        .map(|&idx| map.targets()[idx].zone.as_deref())
+        .collect();
+    assert_eq!(zones.len(), 2);
+    Ok(())
+}

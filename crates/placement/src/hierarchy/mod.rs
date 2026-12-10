@@ -16,7 +16,7 @@ pub use tree::HierarchicalTree;
 use crate::policy::{PlacementPolicy, SelectionState};
 use crate::replication::{ReplicaTarget, validate_targets};
 use contracts::replication::{MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId};
-use filter::validate_override_member;
+use filter::{record_leaf, validate_override_member};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,6 +107,34 @@ impl ClusterMap {
         })
     }
 
+    /// Whether this map's targets match `targets` exactly (order-insensitive),
+    /// including health, draining, capacity, zone/rack, tier, and labels.
+    pub fn matches_targets(&self, targets: &[ReplicaTarget]) -> bool {
+        if self.state.targets == targets {
+            return true;
+        }
+        if self.state.targets.len() != targets.len() {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        targets.iter().all(|target| {
+            seen.insert(target.replica) && self.target_by_replica(target.replica) == Some(target)
+        })
+    }
+
+    /// Count total, healthy, and policy/capacity-eligible distinct nodes in this map.
+    pub fn eligible_node_counts(
+        &self,
+        required_bytes: u64,
+        policy: &PlacementPolicy,
+    ) -> Result<EligibleNodeCounts> {
+        policy.validate()?;
+        Ok(self
+            .state
+            .tree
+            .eligible_node_counts(&self.state.targets, required_bytes, policy))
+    }
+
     /// Look up a target by `ReplicaId` in `O(log N)`.
     pub fn target_by_replica(&self, replica: ReplicaId) -> Option<&ReplicaTarget> {
         self.state
@@ -140,6 +168,7 @@ impl ClusterMap {
                 required_bytes,
                 targets: &self.state.targets,
                 policy,
+                enforce_primary_affinity: true,
             },
             &mut state,
             out,
@@ -213,12 +242,53 @@ impl ClusterMap {
         Ok(Some(indices))
     }
 
-    /// Select disjoint target indices seeded with existing surviving shards/nodes.
-    pub fn select_remaining_target_indices(
+    /// Select a primary target (honoring `primary_hint` and multi-disk striping) followed by
+    /// `count - 1` disjoint members under the canonical [`PlacementPolicy`] and capacity floor.
+    pub fn select_primary_seeded_indices(
         &self,
-        req: ReplacementRequest<'_>,
+        req: PrimarySeededRequest<'_>,
     ) -> Result<Vec<usize>> {
-        self.select_replacement_indices(req)
+        let PrimarySeededRequest {
+            key,
+            count,
+            required_bytes,
+            policy,
+            primary_hint,
+            primary_stripe_seed,
+        } = req;
+        policy.validate()?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let primary_leaf_idx = self.state.tree.select_primary_leaf(
+            &self.state.targets,
+            required_bytes,
+            policy,
+            primary_hint,
+            primary_stripe_seed,
+        )?;
+        let primary_leaf = &self.state.tree.leaves[primary_leaf_idx];
+        let mut out = Vec::with_capacity(count);
+        out.push(primary_leaf.target_idx as usize);
+        if count > 1 {
+            let mut state = SelectionState::new();
+            let devices = &self.state.tree.leaf_devices[primary_leaf.dev_start as usize
+                ..primary_leaf.dev_start as usize + usize::from(primary_leaf.dev_len)];
+            record_leaf(&mut state, primary_leaf_idx as u32, primary_leaf, devices);
+            self.state.tree.select_disjoint_indices_into(
+                lookup::DisjointSelectRequest {
+                    key,
+                    count: count - 1,
+                    required_bytes,
+                    targets: &self.state.targets,
+                    policy,
+                    enforce_primary_affinity: false,
+                },
+                &mut state,
+                &mut out,
+            )?;
+        }
+        Ok(out)
     }
 
     pub(crate) fn select_replacement_indices(
@@ -233,6 +303,7 @@ impl ClusterMap {
             exclude_replicas,
             surviving_nodes,
             surviving_replicas,
+            enforce_primary_affinity,
         } = req;
         policy.validate()?;
         let mut state = SelectionState::new();
@@ -267,6 +338,7 @@ impl ClusterMap {
                 required_bytes,
                 targets: &self.state.targets,
                 policy,
+                enforce_primary_affinity,
             },
             &mut state,
             &mut out,
@@ -275,13 +347,32 @@ impl ClusterMap {
     }
 }
 
-/// Seeded disjoint placement request excluding surviving nodes/replicas/devices.
-pub struct ReplacementRequest<'a> {
+/// Eligible node counts under a validated [`PlacementPolicy`] and capacity floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EligibleNodeCounts {
+    pub total_nodes: usize,
+    pub healthy_nodes: usize,
+    pub eligible_nodes: usize,
+}
+
+/// Primary-seeded disjoint placement request honoring Shard-0 affinity and multi-disk striping.
+pub struct PrimarySeededRequest<'a> {
     pub key: ChunkId,
     pub count: usize,
     pub required_bytes: u64,
     pub policy: &'a PlacementPolicy,
-    pub exclude_replicas: &'a BTreeSet<ReplicaId>,
-    pub surviving_nodes: &'a [&'a str],
-    pub surviving_replicas: &'a [ReplicaId],
+    pub primary_hint: Option<ReplicaId>,
+    pub primary_stripe_seed: u64,
+}
+
+/// Seeded disjoint placement request excluding surviving nodes/replicas/devices.
+pub(crate) struct ReplacementRequest<'a> {
+    pub(crate) key: ChunkId,
+    pub(crate) count: usize,
+    pub(crate) required_bytes: u64,
+    pub(crate) policy: &'a PlacementPolicy,
+    pub(crate) exclude_replicas: &'a BTreeSet<ReplicaId>,
+    pub(crate) surviving_nodes: &'a [&'a str],
+    pub(crate) surviving_replicas: &'a [ReplicaId],
+    pub(crate) enforce_primary_affinity: bool,
 }

@@ -2,7 +2,7 @@ use super::MAX_TREE_RETRIES;
 use super::filter::{ProbeCtx, record_leaf};
 use super::tree::HierarchicalTree;
 use crate::policy::{
-    PlacementPolicy, SelectionState, build_tier_passes, compute_label_bloom,
+    FailureDomain, PlacementPolicy, SelectionState, build_tier_passes, compute_label_bloom,
     count_preferred_matches, tier_bit, tier_priority_rank,
 };
 use crate::rank::{hash64_bytes, pick_child, seed_from_chunk, splitmix64};
@@ -21,6 +21,7 @@ pub(super) struct DisjointSelectRequest<'a> {
     pub(super) required_bytes: u64,
     pub(super) targets: &'a [ReplicaTarget],
     pub(super) policy: &'a PlacementPolicy,
+    pub(super) enforce_primary_affinity: bool,
 }
 
 struct TreePassRequest<'a> {
@@ -46,6 +47,7 @@ impl HierarchicalTree {
             required_bytes,
             targets,
             policy,
+            enforce_primary_affinity,
         } = req;
         if count == 0 {
             return Ok(());
@@ -55,15 +57,30 @@ impl HierarchicalTree {
         } else {
             compute_label_bloom(&policy.required_labels)
         };
-        let (tier_passes, tier_len) = build_tier_passes(policy, self.root_meta.tier_mask);
+        let req_zone_idx = match policy.required_zone.as_deref() {
+            Some(zone) => match self.zone_name_to_idx.get(zone) {
+                Some(&idx) => Some(idx),
+                None => {
+                    return Err(Error::ResourceExhausted(format!(
+                        "insufficient eligible failure domains to place {count} replication members (placed 0)"
+                    ).into()));
+                }
+            },
+            None => None,
+        };
+        let root_meta = match req_zone_idx {
+            Some(z_idx) => &self.zones[z_idx].meta,
+            None => &self.root_meta,
+        };
+        let (tier_passes, tier_len) = build_tier_passes(policy, root_meta.tier_mask);
+        let root_min_aff = if enforce_primary_affinity {
+            policy.primary_affinity_min
+        } else {
+            0
+        };
 
         if tier_len == 0
-            || !self.root_meta.allows(
-                self.root_meta.tier_mask,
-                req_bloom,
-                required_bytes,
-                policy.primary_affinity_min,
-            )
+            || !root_meta.allows(root_meta.tier_mask, req_bloom, required_bytes, root_min_aff)
         {
             return Err(Error::ResourceExhausted(format!(
                 "insufficient eligible failure domains to place {count} replication members (placed 0)"
@@ -74,33 +91,59 @@ impl HierarchicalTree {
         let has_preferred = !policy.preferred_labels.is_empty();
 
         for slot in 0..count {
-            let min_aff = if slot == 0 {
+            let min_aff = if slot == 0 && enforce_primary_affinity {
                 policy.primary_affinity_min
             } else {
                 0
             };
             let slot_seed =
                 splitmix64(base_seed ^ (slot as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let (max_z, max_r) = if slot == 0 && state.zones.is_empty() && state.racks.is_empty() {
-                (usize::MAX, usize::MAX)
-            } else {
-                (
-                    state.zones.min_load(self.total_zones),
-                    state.racks.min_load(self.total_racks),
-                )
+            let (max_z, max_r) = match policy.failure_domain {
+                Some(FailureDomain::Node | FailureDomain::Device) => (usize::MAX, usize::MAX),
+                Some(FailureDomain::Zone | FailureDomain::Rack) | None => {
+                    if slot == 0 && state.zones.is_empty() && state.racks.is_empty() {
+                        (usize::MAX, usize::MAX)
+                    } else {
+                        let mz = if req_zone_idx.is_some() {
+                            usize::MAX
+                        } else {
+                            state.zones.min_load(self.total_zones)
+                        };
+                        let total_racks = match req_zone_idx {
+                            Some(z_idx) => self.zones[z_idx].children.len(),
+                            None => self.total_racks,
+                        };
+                        (mz, state.racks.min_load(total_racks))
+                    }
+                }
             };
 
             let ctx = ProbeCtx {
                 req_bytes: required_bytes,
                 req_bloom,
+                req_zone_idx,
                 min_aff,
                 targets,
                 policy,
             };
+            let relax_zone = policy.failure_domain == Some(FailureDomain::Zone)
+                && max_z != usize::MAX
+                && max_r != usize::MAX;
             let mut picked = None;
             for (mz, mr, pref, salt) in [
                 (max_z, max_r, has_preferred, 1u64),
-                (usize::MAX, usize::MAX, false, (MAX_TREE_RETRIES as u64) + 1),
+                (
+                    if relax_zone { max_z } else { usize::MAX },
+                    usize::MAX,
+                    relax_zone && has_preferred,
+                    (MAX_TREE_RETRIES as u64) + 1,
+                ),
+                (
+                    usize::MAX,
+                    usize::MAX,
+                    false,
+                    (MAX_TREE_RETRIES as u64) * 2 + 1,
+                ),
             ] {
                 picked = self.try_tree_passes(
                     TreePassRequest {
@@ -193,13 +236,16 @@ impl HierarchicalTree {
         max_r: usize,
         state: &SelectionState,
     ) -> Option<usize> {
-        let z_idx = pick_child(
-            &self.ring_entries,
-            &self.zone_ring,
-            self.zones.len(),
-            0,
-            seed,
-        )?;
+        let z_idx = match ctx.req_zone_idx {
+            Some(idx) => idx,
+            None => pick_child(
+                &self.ring_entries,
+                &self.zone_ring,
+                self.zones.len(),
+                0,
+                seed,
+            )?,
+        };
         let zone = &self.zones[z_idx];
         if !zone
             .meta
@@ -325,11 +371,27 @@ impl HierarchicalTree {
                 continue;
             }
             let target = &ctx.targets[leaf.target_idx as usize];
+            let (domain_primary, domain_secondary) = match ctx.policy.failure_domain {
+                Some(FailureDomain::Zone) => (
+                    state.zones.load(leaf.zone_id),
+                    state.racks.load(leaf.rack_id),
+                ),
+                Some(FailureDomain::Rack) | None => (
+                    state.racks.load(leaf.rack_id),
+                    state.zones.load(leaf.zone_id),
+                ),
+                Some(FailureDomain::Node | FailureDomain::Device) => (0, 0),
+            };
             let key = (
-                tier_priority_rank(leaf.media_class, leaf.tier_role, ctx.policy.target_tier),
+                tier_priority_rank(
+                    leaf.media_class,
+                    leaf.tier_role,
+                    ctx.policy.target_tier,
+                    ctx.policy.preferred_media_class,
+                ),
                 Reverse(count_preferred_matches(target, ctx.policy)),
-                state.racks.load(leaf.rack_id),
-                state.zones.load(leaf.zone_id),
+                domain_primary,
+                domain_secondary,
                 Reverse(hash64_bytes(slot_seed, &leaf.replica.0)),
                 leaf.replica,
             );
@@ -371,6 +433,10 @@ mod tests {
         let ctx = ProbeCtx {
             req_bytes: 1024,
             req_bloom: 0,
+            req_zone_idx: policy
+                .required_zone
+                .as_deref()
+                .and_then(|z| tree.zone_name_to_idx.get(z).copied()),
             min_aff: 0,
             targets: map.targets(),
             policy,

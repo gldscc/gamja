@@ -7,7 +7,7 @@ use super::{
     format::{ErasureProfile, StripeHeader},
     packer::{PackedStripe, StripePacker},
     store::{PlacementGeneration, SlabFabric},
-    topology::{PlacementPlan, plan_placement},
+    topology::{PlacementPlan, plan_placement_with_policy},
     writer::{StagedStripe, StripeWriteFailure, write_packed_stripe_inner},
 };
 use contracts::{replication::ReplicaId, slab::SlabId};
@@ -51,14 +51,20 @@ impl SlabFabric {
         slab_id: SlabId,
         failed_replicas: &[ReplicaId],
     ) -> Result<DegradedPlacement> {
-        let (generation, mut candidate_targets, primary_hint, fault_tolerance) = {
+        let (generation, mut candidate_targets, primary_hint, fault_tolerance, policy, map_meta) = {
             let admission = self.admitted_placement()?;
             let cfg = self.config.read();
+            let map_meta = cfg
+                .cluster_map
+                .as_ref()
+                .map(|m| (m.epoch(), m.overrides().clone()));
             (
                 admission.generation.clone(),
                 cfg.targets.clone(),
                 cfg.primary_hint,
                 cfg.fault_tolerance,
+                cfg.placement_policy.load_full(),
+                map_meta,
             )
         };
         for target in &mut candidate_targets {
@@ -66,18 +72,20 @@ impl SlabFabric {
                 target.unhealthy = true;
             }
         }
-        let candidate_map = resolve_cluster_map(&candidate_targets, None)?;
-        let plan = plan_placement(
+        let (epoch, overrides) = map_meta.unwrap_or((1, Default::default()));
+        let candidate_map = ClusterMap::build(epoch, candidate_targets.clone(), overrides)?;
+        let plan = plan_placement_with_policy(
             slab_id,
             &candidate_targets,
-            candidate_map.as_ref(),
+            Some(&candidate_map),
             primary_hint,
             fault_tolerance,
+            &policy,
         )?;
         Ok(DegradedPlacement {
             generation,
             targets: candidate_targets,
-            cluster_map: candidate_map,
+            cluster_map: Some(candidate_map),
             plan: Arc::new(plan),
         })
     }
@@ -199,15 +207,19 @@ pub(super) fn resolve_cluster_map(
     existing: Option<placement::ClusterMap>,
 ) -> Result<Option<placement::ClusterMap>> {
     match existing {
-        Some(map) if map.covers_membership(targets) => Ok(Some(map)),
+        Some(map) if map.matches_targets(targets) => Ok(Some(map)),
+        Some(map) if map.covers_membership(targets) => Ok(Some(placement::ClusterMap::build(
+            map.epoch(),
+            targets.to_vec(),
+            map.overrides().clone(),
+        )?)),
         Some(_) => Err(model::Error::InvalidArgument(
             "ClusterMap membership disagrees with SlabFabric targets".into(),
         )),
-        None if targets.len() > 1 => Ok(Some(placement::ClusterMap::build(
+        None => Ok(Some(placement::ClusterMap::build(
             1,
             targets.to_vec(),
             Default::default(),
         )?)),
-        None => Ok(None),
     }
 }

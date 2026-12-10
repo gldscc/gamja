@@ -72,6 +72,7 @@ impl ClusterMap {
             exclude_replicas,
             surviving_nodes: &surviving_nodes,
             surviving_replicas: &surviving_replicas,
+            enforce_primary_affinity: missing.contains(&0),
         })?;
 
         let targets = self.targets();

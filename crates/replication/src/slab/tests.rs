@@ -1394,16 +1394,14 @@ fn sf90_placement_policy_and_local_shard_scan_and_repair_range() -> Result<()> {
         .collect();
     let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
     // Put zone-a + manual rs_2_1 -> selects 3 nodes inside zone-a (even though 6 nodes exist).
-    let mut policy = placement::PlacementPolicy::default();
-    policy
-        .required_labels
-        .insert("zone".into(), "zone-a".into());
-    policy
-        .preferred_labels
-        .insert("erasure_policy".into(), "rs_2_1".into());
-    policy
-        .preferred_labels
-        .insert("failure_domain".into(), "rack".into());
+    let policy = placement::PlacementPolicy {
+        required_zone: Some("zone-a".into()),
+        erasure_policy: contracts::replication::ErasurePolicy::Manual(
+            contracts::replication::ErasureScheme::RS_2_1,
+        ),
+        failure_domain: Some(placement::FailureDomain::Rack),
+        ..placement::PlacementPolicy::default()
+    };
 
     let mut cfg = SlabConfig::new(targets.clone());
     cfg.fault_tolerance = 1;
