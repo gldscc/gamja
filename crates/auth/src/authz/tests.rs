@@ -1642,7 +1642,12 @@ async fn http_authz_simulation_respects_canonical_action_and_resource_scope() ->
                 .body(Full::new(Bytes::from(body.to_string())))
                 .unwrap();
             let response = auth
-                .handle_buffered_http_request(request, std::net::Ipv4Addr::LOCALHOST.into())
+                .handle_buffered_http_request(
+                    request,
+                    crate::http::front_door::FrontDoorTransport::direct_plaintext(
+                        std::net::Ipv4Addr::LOCALHOST.into(),
+                    ),
+                )
                 .await;
             assert_eq!(
                 response.status().as_u16(),

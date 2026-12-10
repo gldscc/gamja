@@ -1624,7 +1624,7 @@ pub async fn start_mock_oidc_idp(
 }
 
 pub struct Session {
-    pub client: transport::http_client::HttpClient,
+    pub client: EdgeHttpClient,
     pub origin: String,
     pub cookie: String,
     pub csrf: String,
@@ -1634,15 +1634,10 @@ pub struct Session {
 }
 impl Session {
     /// Fresh unauthenticated `PeerRole::Edge` client (the console listener only admits edge).
-    pub fn anon() -> transport::http_client::HttpClient {
+    pub fn anon() -> EdgeHttpClient {
         edge_client()
     }
-    fn from_info(
-        client: transport::http_client::HttpClient,
-        origin: &str,
-        cookie: String,
-        info: Value,
-    ) -> Self {
+    fn from_info(client: EdgeHttpClient, origin: &str, cookie: String, info: Value) -> Self {
         let (csrf, principal) = (
             info["csrf_token"].as_str().unwrap().into(),
             info["principal"].as_str().unwrap_or("admin").into(),
@@ -1879,9 +1874,30 @@ pub fn cluster_leaf(role: PeerRole, node_id: &str) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// HTTP/1.1 `PeerRole::Edge` mTLS client for the console listener (`https://` origins).
-pub fn edge_client() -> transport::http_client::HttpClient {
+/// Declares HTTPS client ingress (`x-forwarded-proto: https`) on every request unless the
+/// caller overrides it, matching the `gamja-edge` forwarding hop pinned by #989.
+#[derive(Clone)]
+pub struct EdgeHttpClient(transport::http_client::HttpClient);
+
+impl EdgeHttpClient {
+    pub async fn send(
+        &self,
+        mut req: transport::http_client::HttpRequest,
+    ) -> std::result::Result<
+        transport::http_client::HttpResponse,
+        transport::http_client::HttpClientError,
+    > {
+        if !req.headers.contains_key("x-forwarded-proto") {
+            req = req.header("x-forwarded-proto", "https").unwrap();
+        }
+        self.0.send(req).await
+    }
+}
+
+/// HTTP/1.1 `PeerRole::Edge` mTLS client for the console listener (`https://` origins).
+pub fn edge_client() -> EdgeHttpClient {
     let (cert, key) = cluster_leaf(PeerRole::Edge, "edge-test");
-    cluster_peer_http_client(&cert, &key, &cluster_ca_pem())
+    EdgeHttpClient(cluster_peer_http_client(&cert, &key, &cluster_ca_pem()))
 }
 
 /// `PeerRole::Edge` cluster TLS slot for raw HTTP/2 connections to the console listener.
