@@ -1227,6 +1227,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("staged-exact-full-page.img");
         let page = RANGE_PREFETCH_BATCH as u64;
+        let upper = 2 * (page + 1);
         // 64 rows * 8 KiB = 512 KiB per page: one page (+ cursor working set ~200 KiB) fits in
         // 800 KiB, while retaining the snapshot page alongside the merged page (1024 KiB+) does not.
         let payload = vec![0xABu8; 8 * 1024];
@@ -1239,9 +1240,9 @@ mod tests {
                 let mut items = tx.open_table(BIG_ITEMS).unwrap();
                 items.insert(0, big_neighbor.as_slice()).unwrap();
                 for i in 1..=page {
-                    items.insert(i, payload.as_slice()).unwrap();
+                    items.insert(2 * i, payload.as_slice()).unwrap();
                 }
-                items.insert(page + 1, big_neighbor.as_slice()).unwrap();
+                items.insert(upper, big_neighbor.as_slice()).unwrap();
             }
             tx.commit().unwrap();
         }
@@ -1272,13 +1273,15 @@ mod tests {
             "tight budget must not admit two full pages simultaneously"
         );
 
-        let expected_fwd: Vec<u64> = (1..=page).collect();
-        let expected_rev: Vec<u64> = (1..=page).rev().collect();
+        let expected_fwd: Vec<u64> = (1..=page).map(|i| 2 * i).collect();
+        let expected_rev: Vec<u64> = expected_fwd.iter().rev().copied().collect();
 
+        // Exclude both neighboring keys so neither direction uses an inclusive point lookup:
+        // all 64 committed rows must enter the same native merge page.
         let ov_before = volume::tree::overflow_value_reads();
         let mat_before = native_value_materializations();
         let fwd: Vec<u64> = tbl
-            .range(1..=page)
+            .range((Bound::Excluded(0), Bound::Excluded(upper)))
             .unwrap()
             .map(|r| {
                 let (k, v) = r.unwrap();
@@ -1299,7 +1302,7 @@ mod tests {
         let ov_before = volume::tree::overflow_value_reads();
         let mat_before = native_value_materializations();
         let rev: Vec<u64> = tbl
-            .range(1..=page)
+            .range((Bound::Excluded(0), Bound::Excluded(upper)))
             .unwrap()
             .rev()
             .map(|r| {
@@ -1318,22 +1321,33 @@ mod tests {
             RANGE_PREFETCH_BATCH
         );
 
-        // Also cover unconsumed snapshot page + unused lookahead when a staged in-range row fills
-        // part of the 64-entry page under the same tight budget.
+        // The first staged insertion occupies one merged slot. The second staged insertion fills
+        // the last merged slot while the penultimate committed row is retained as lookahead and the
+        // final committed row remains in the snapshot page. Both must be released before admission.
         drop(tbl);
         {
             let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
-            tbl.insert(0, payload.as_slice()).unwrap();
+            tbl.insert(3, payload.as_slice()).unwrap();
+            let last_staged = 2 * page - 3;
+            tbl.insert(last_staged, payload.as_slice()).unwrap();
+
+            let mut expected_staged = expected_fwd[..RANGE_PREFETCH_BATCH - 2].to_vec();
+            expected_staged.insert(1, 3);
+            expected_staged.push(last_staged);
 
             let ov_before = volume::tree::overflow_value_reads();
             let mat_before = native_value_materializations();
             let fwd_with_staged: Vec<u64> = tbl
-                .range(0..=page)
+                .range((Bound::Excluded(0), Bound::Excluded(upper)))
                 .unwrap()
                 .take(RANGE_PREFETCH_BATCH)
-                .map(|r| r.unwrap().0.value())
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    assert_eq!(v.value().len(), payload.len());
+                    k.value()
+                })
                 .collect();
-            assert_eq!(fwd_with_staged, (0..page).collect::<Vec<_>>());
+            assert_eq!(fwd_with_staged, expected_staged);
             assert_eq!(
                 volume::tree::overflow_value_reads() - ov_before,
                 RANGE_PREFETCH_BATCH
