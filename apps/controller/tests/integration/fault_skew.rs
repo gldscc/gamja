@@ -341,7 +341,7 @@ fn asymmetric_quorum_partition_forces_leader_step_down_failover_and_clean_rejoin
         Err(ProposeError::NotLeader(_) | ProposeError::NoQuorum(_))
     ));
     assert!(matches!(
-        old_cons.require_readable_quorum(),
+        old_cons.require_read(gamja_controller::consensus::ReadConsistency::Lease),
         Err(ProposeError::NoQuorum(_))
     ));
     assert!(matches!(
@@ -386,6 +386,14 @@ fn asymmetric_quorum_partition_forces_leader_step_down_failover_and_clean_rejoin
         })
         .unwrap()
         .into_result()?;
+
+    assert!(
+        matches!(
+            old_cons.require_read(gamja_controller::consensus::ReadConsistency::Linearizable),
+            Err(ProposeError::NoQuorum(_) | ProposeError::NotLeader(_))
+        ),
+        "partitioned controller cannot serve a linearizable read after the majority commits"
+    );
 
     // Heal all directed links and wait deterministically via revision watch for `ldr` to catch up.
     let mut rev_rx = nodes[ldr]

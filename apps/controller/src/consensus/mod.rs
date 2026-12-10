@@ -3,15 +3,21 @@
 
 mod dispatcher;
 mod election;
+mod exec;
 #[cfg(test)]
 mod outbox_fence_tests;
 mod peers;
 mod propose;
+mod read;
+#[cfg(test)]
+mod read_tests;
 mod rpc;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub(crate) use exec::{CONTROLLER_API_BLOCKING_WORKERS, ConsensusExecError};
+pub use read::{ReadConsistency, ReadLeader};
 pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
@@ -26,11 +32,13 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaId},
 };
 use dispatcher::PeerRpcDispatcher;
+use exec::{ConsensusExecutor, DEFAULT_MAX_LINEARIZABLE_READS};
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::Result;
 use parking_lot::{Mutex, MutexGuard};
 use peers::{PeerRpcTransport, TlsPeerTransport};
 use pki::now_ms;
+use read::PendingReads;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -56,6 +64,9 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
+    heartbeat_round: Mutex<()>,
+    pending_reads: PendingReads,
+    pub(in crate::consensus) executor: ConsensusExecutor,
     pub(in crate::consensus) ephemeral: Arc<dyn EphemeralControlPlane>,
     pub(in crate::consensus) revision_tx: watch::Sender<u64>,
     pub(in crate::consensus) shutdown_signal: ShutdownSignal,
@@ -95,7 +106,14 @@ impl ConsensusEngine {
         }));
         let transport: Arc<dyn PeerRpcTransport> =
             Arc::new(TlsPeerTransport::new(Arc::clone(&tls)));
-        Self::build(config, store, ephemeral, tls, transport)
+        Self::build(
+            config,
+            store,
+            ephemeral,
+            tls,
+            transport,
+            DEFAULT_MAX_LINEARIZABLE_READS,
+        )
     }
 
     #[cfg(test)]
@@ -103,6 +121,21 @@ impl ConsensusEngine {
         config: ControllerConfig,
         store: Arc<ControllerStore>,
         transport: Arc<dyn PeerRpcTransport>,
+    ) -> Result<Arc<Self>> {
+        Self::with_test_transport_and_read_limit(
+            config,
+            store,
+            transport,
+            DEFAULT_MAX_LINEARIZABLE_READS,
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::consensus) fn with_test_transport_and_read_limit(
+        config: ControllerConfig,
+        store: Arc<ControllerStore>,
+        transport: Arc<dyn PeerRpcTransport>,
+        max_linearizable_reads: usize,
     ) -> Result<Arc<Self>> {
         let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
         let ephemeral: Arc<dyn EphemeralControlPlane> = Arc::new(EphemeralRuntime::new(
@@ -115,7 +148,14 @@ impl ConsensusEngine {
             cert_pem: Vec::new(),
             key_pem: Zeroizing::new(Vec::new()),
         }));
-        Self::build(config, store, ephemeral, tls, transport)
+        Self::build(
+            config,
+            store,
+            ephemeral,
+            tls,
+            transport,
+            max_linearizable_reads,
+        )
     }
 
     fn build(
@@ -124,6 +164,7 @@ impl ConsensusEngine {
         ephemeral: Arc<dyn EphemeralControlPlane>,
         tls: Arc<ArcSwap<ControllerTlsMaterial>>,
         transport: Arc<dyn PeerRpcTransport>,
+        max_linearizable_reads: usize,
     ) -> Result<Arc<Self>> {
         let peer_pool = {
             let mat = tls.load();
@@ -166,6 +207,7 @@ impl ConsensusEngine {
             ephemeral.on_become_leader(now_ms());
         }
         let dispatcher = PeerRpcDispatcher::new(&peers, Arc::clone(&store), transport);
+        let executor = ConsensusExecutor::new(config.node_id.clone(), max_linearizable_reads);
 
         let engine = Arc::new(Self {
             config,
@@ -188,6 +230,9 @@ impl ConsensusEngine {
             }),
             propose_lock: Mutex::new(()),
             propose_queue: Mutex::new(ProposeQueue::default()),
+            heartbeat_round: Mutex::new(()),
+            pending_reads: PendingReads::default(),
+            executor,
             ephemeral,
             revision_tx,
             shutdown_signal: ShutdownSignal::new(),
@@ -224,8 +269,25 @@ impl ConsensusEngine {
         Ok(())
     }
 
+    /// Execute an inbound Raft consensus progress RPC (`vote`, `heartbeat`, `replicate`)
+    /// on the reserved consensus worker lane, isolated from Tokio's `spawn_blocking` pool.
+    pub(crate) async fn run_consensus_progress<T, F>(
+        &self,
+        worker_label: &'static str,
+        task: F,
+    ) -> std::result::Result<T, ConsensusExecError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.executor
+            .run_consensus_progress(worker_label, task)
+            .await
+    }
+
     pub fn shutdown(&self) {
         self.shutdown_signal.notify_shutdown();
+        self.executor.shutdown();
         self.dispatcher.stop_accepting();
         if let Some(worker) = self.worker.lock().take() {
             let _ = worker.shutdown();

@@ -86,13 +86,21 @@ pub(super) async fn handle_watch_delta(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    if let Err(err) = state.consensus.require_readable_quorum() {
+    // Watch-delta converges by revision; a lease-window-old topology is acceptable.
+    if let Err(err) = state
+        .consensus
+        .require_read(crate::consensus::ReadConsistency::Lease)
+    {
         return propose_error_response(err);
     }
     if req.snapshot_cursor.is_none() {
         wait_for_revision(&state.consensus, req.since_revision, req.wait_timeout_ms).await;
     }
-    let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
+    // Recheck the bounded lease after long polling before serving topology deltas.
+    let (_, leader_id, leader_addr) = match state
+        .consensus
+        .require_read(crate::consensus::ReadConsistency::Lease)
+    {
         Ok(v) => v,
         Err(err) => return propose_error_response(err),
     };
@@ -116,7 +124,7 @@ pub(super) async fn handle_watch_delta(
             revision,
             epoch,
             leader_id,
-            leader_addr: leader_addr.clone(),
+            leader_addr: leader_addr.to_string(),
             delta,
             full_snapshot,
             next_snapshot_cursor: None,
@@ -146,7 +154,7 @@ pub(super) async fn handle_watch_delta(
                     revision: full_rev,
                     epoch: full_epoch,
                     leader_id,
-                    leader_addr,
+                    leader_addr: leader_addr.to_string(),
                     delta: full_delta,
                     full_snapshot: full_snap,
                     next_snapshot_cursor: None,
@@ -166,7 +174,10 @@ pub(super) async fn handle_watch_delta(
 }
 
 pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpResponse {
-    let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
+    let (_, leader_id, leader_addr) = match state
+        .consensus
+        .require_read(crate::consensus::ReadConsistency::Linearizable)
+    {
         Ok(v) => v,
         Err(err) => return propose_error_response(err),
     };

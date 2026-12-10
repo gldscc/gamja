@@ -79,7 +79,8 @@ pub(crate) fn handle_tree_position(
     peer: &PeerPrincipal,
     req: TreePositionRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    // Tree-position routing tolerates one lease window of topology staleness.
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Lease) {
         return propose_error_response(err);
     }
     let target_node = req.node_id.unwrap_or_else(|| peer.node_id.clone());

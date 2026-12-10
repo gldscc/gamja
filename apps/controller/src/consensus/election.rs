@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const HEARTBEAT_ROUND_TIMEOUT: Duration = Duration::from_millis(350);
+
 impl ConsensusEngine {
     // -----------------------------------------------------------------------
     // Background Election & Heartbeat State Machine
@@ -246,6 +248,7 @@ impl ConsensusEngine {
     }
 
     pub(super) fn send_leader_heartbeats(&self, term: AuthorityTerm) {
+        let _round = self.heartbeat_round.lock();
         let (leader_commit, leader_commit_term) = match self.store.commit_cursor() {
             Ok(cursor) => cursor,
             Err(err) => {
@@ -257,11 +260,27 @@ impl ConsensusEngine {
                 return;
             }
         };
+        self.confirm_heartbeat_round(
+            term,
+            (leader_commit, leader_commit_term),
+            Instant::now() + HEARTBEAT_ROUND_TIMEOUT,
+            false,
+        );
+    }
+
+    /// Caller holds the heartbeat-round lock so periodic heartbeats cannot replace
+    /// ReadIndex's dispatch in the coalescing per-peer mailboxes.
+    pub(super) fn confirm_heartbeat_round(
+        &self,
+        term: AuthorityTerm,
+        (leader_commit, leader_commit_term): (u64, AuthorityTerm),
+        deadline: Instant,
+        stop_at_quorum: bool,
+    ) -> bool {
         let (my_last_order, _) = self.store.last_log_cursor();
         let hb = Arc::new(self.heartbeat(term, leader_commit, leader_commit_term));
         let total_peers = self.peers.len();
         let quorum = self.config.quorum();
-        let deadline = Instant::now() + Duration::from_millis(350);
         let probe = self.ephemeral.begin_peer_probe();
         let rx = self.dispatcher.dispatch_heartbeat(hb, deadline);
 
@@ -286,7 +305,10 @@ impl ConsensusEngine {
                                 ],
                             );
                         }
-                        return;
+                        return false;
+                    }
+                    if reply.term != term {
+                        continue;
                     }
                     acks += 1;
                     self.ephemeral.record_peer_reachable(
@@ -302,6 +324,9 @@ impl ConsensusEngine {
                     ) {
                         repair_peers.push((peer, from_order));
                     }
+                    if stop_at_quorum && acks >= quorum {
+                        break;
+                    }
                 }
                 Ok((peer, Err(_))) => {
                     self.ephemeral
@@ -311,12 +336,17 @@ impl ConsensusEngine {
             }
         }
 
-        if acks >= quorum {
+        let confirmed = {
             let mut st = self.state.lock();
-            if st.role == ConsensusRole::Leader && st.current_term == term.0 {
+            let confirmed = acks >= quorum
+                && st.role == ConsensusRole::Leader
+                && st.current_term == term.0
+                && self.store.raft_meta().current_term == term.0;
+            if confirmed {
                 st.last_quorum_ack = Instant::now();
             }
-        }
+            confirmed
+        };
 
         // Repair followers on their bounded per-peer worker without spawning threads.
         let envelope = LeaderEnvelope {
@@ -333,6 +363,7 @@ impl ConsensusEngine {
                 },
             );
         }
+        confirmed
     }
 
     /// Push the leader's commit point to followers promptly (best-effort, coalesced per peer).

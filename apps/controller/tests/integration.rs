@@ -14,6 +14,7 @@ mod integration {
     mod pki_quorum;
     mod platform_id_authority;
     mod platform_tables;
+    mod read_index_isolation;
     mod scale_10k;
     mod table_split;
 }

@@ -8,7 +8,7 @@ mod shield;
 
 use crate::{
     api::{error_json, error_response, propose_error_response, require_roles},
-    consensus::ConsensusEngine,
+    consensus::{ConsensusEngine, ReadConsistency},
 };
 use contracts::controller::PeerRole;
 use pki::PeerPrincipal;
@@ -94,14 +94,23 @@ pub(crate) async fn handle_request(
     }
 }
 
-fn require_readable(
-    consensus: &ConsensusEngine,
+async fn require_readable(
+    consensus: &Arc<ConsensusEngine>,
     req: &ControllerHttpRequest,
     roles: &[PeerRole],
 ) -> Result<(), ControllerHttpResponse> {
     require_roles(req.peer.as_ref(), roles)?;
+    require_read(consensus, ReadConsistency::Linearizable).await
+}
+
+/// Gate ops reads through the canonical [`ConsensusEngine`] admission and read-index path.
+async fn require_read(
+    consensus: &Arc<ConsensusEngine>,
+    consistency: ReadConsistency,
+) -> Result<(), ControllerHttpResponse> {
     consensus
-        .require_readable_quorum()
+        .require_read_async(consistency)
+        .await
         .map(|_| ())
         .map_err(propose_error_response)
 }

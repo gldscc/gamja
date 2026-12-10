@@ -119,7 +119,7 @@ impl ControllerNode {
         let mut server_cfg = ServerConfig::mtls(config.bind);
         server_cfg.prebound_listener = prebound_listener;
         server_cfg.max_connections = 128;
-        server_cfg.max_workers = 8;
+        server_cfg.max_workers = consensus::CONTROLLER_API_BLOCKING_WORKERS;
         server_cfg.request_timeout = Duration::from_secs(20);
 
         let services = MultiplexServices::default()

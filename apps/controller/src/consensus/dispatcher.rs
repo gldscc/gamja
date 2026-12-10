@@ -11,7 +11,10 @@ use crate::{
     config::ControllerPeerConfig, election_timing::VOTE_RPC_TIMEOUT, store::ControllerStore,
 };
 use contracts::{
-    controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
+    controller::{
+        ConsensusHeartbeat, ConsensusHeartbeatReply, ReadIndexReply, ReadIndexRequest, VoteReply,
+        VoteRequest,
+    },
     replication::{ReplicaId, ReplicatedBatch},
 };
 use model::Result;
@@ -238,6 +241,26 @@ impl PeerRpcDispatcher {
             })
             .collect();
         Self { peers: channels }
+    }
+
+    /// Use the configured peer's cached transport without occupying its Raft mailbox.
+    pub(super) fn request_read_index(
+        &self,
+        leader: ReplicaId,
+        req: &ReadIndexRequest,
+        timeout: Duration,
+    ) -> Result<ReadIndexReply> {
+        let channel = self
+            .peers
+            .iter()
+            .find(|ch| ch.peer.replica_id == leader)
+            .ok_or_else(|| {
+                model::Error::resource_exhausted("ReadIndex leader is not a configured peer")
+            })?;
+        channel
+            .shared
+            .transport
+            .read_index(&channel.peer, req, timeout)
     }
 
     pub(super) fn dispatch_vote(

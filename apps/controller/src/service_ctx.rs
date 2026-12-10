@@ -4,6 +4,7 @@
 
 use crate::{
     audit::AuditInput,
+    consensus::ReadConsistency,
     planes::DurableControlPlane,
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
@@ -45,8 +46,8 @@ impl<'a> ControllerServiceCtx<'a> {
         Ok(())
     }
 
-    pub(crate) fn require_readable_quorum(&self) -> Result<()> {
-        self.durable.require_readable_quorum()?;
+    pub(crate) fn require_read(&self, consistency: ReadConsistency) -> Result<()> {
+        self.durable.require_read(consistency)?;
         Ok(())
     }
 

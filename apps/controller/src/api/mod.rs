@@ -19,9 +19,9 @@ mod response;
 
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};
 pub(crate) use response::{
-    dispatch_binary_with_roles, dispatch_optional_with_roles, dispatch_with_roles,
-    dispatch_with_roles_request_id, error_json, error_response, ok_binary, ok_json, ok_json_arcs,
-    parse_binary_body, propose_error_response, require_roles, run_blocking,
+    dispatch_binary_with_roles, dispatch_consensus_with_roles, dispatch_optional_with_roles,
+    dispatch_with_roles, dispatch_with_roles_request_id, error_json, error_response, ok_binary,
+    ok_json, ok_json_arcs, parse_binary_body, propose_error_response, require_roles, run_blocking,
 };
 
 use crate::{
@@ -41,8 +41,8 @@ use contracts::{
     controller::{
         AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DrainNodeRequest, EnrollK8sRequest,
         EnrollRequest, ForceRecoverRequest, JoinTokenSpec, MAX_FULL_RESYNC_RECORDS, NodeDescriptor,
-        PeerRole, PlacementPolicyRecord, RenewRequest, RevokeJoinTokenRequest, VoteRequest,
-        binary_codec,
+        PeerRole, PlacementPolicyRecord, ReadIndexRequest, RenewRequest, RevokeJoinTokenRequest,
+        VoteRequest, binary_codec,
     },
     replication::{QuorumReplica, ReplicaId, ReplicatedBatch},
 };
@@ -107,6 +107,7 @@ async fn handle_request(
     match req.path.as_str() {
         "/v1/ctrl/consensus/vote"
         | "/v1/ctrl/consensus/heartbeat"
+        | "/v1/ctrl/consensus/read-index"
         | "/v1/ctrl/consensus/replicate" => handle_consensus_route(state, req).await,
 
         "/v1/ctrl/enroll"
@@ -172,11 +173,13 @@ async fn handle_consensus_route(
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
         "/v1/ctrl/consensus/vote" => {
-            dispatch_with_roles(
+            let consensus = Arc::clone(&state.consensus);
+            dispatch_consensus_with_roles(
+                &state.consensus,
                 req,
                 &[PeerRole::Controller],
                 "consensus vote worker failed",
-                move |_, body: VoteRequest| match state.consensus.handle_vote(body) {
+                move |_, body: VoteRequest| match consensus.handle_vote(body) {
                     Ok(reply) => ok_json(&reply),
                     Err(err) => error_response(err),
                 },
@@ -184,23 +187,40 @@ async fn handle_consensus_route(
             .await
         }
         "/v1/ctrl/consensus/heartbeat" => {
-            dispatch_with_roles(
+            let consensus = Arc::clone(&state.consensus);
+            dispatch_consensus_with_roles(
+                &state.consensus,
                 req,
                 &[PeerRole::Controller],
                 "consensus heartbeat worker failed",
-                move |_, body: ConsensusHeartbeat| match state.consensus.handle_heartbeat(body) {
+                move |_, body: ConsensusHeartbeat| match consensus.handle_heartbeat(body) {
                     Ok(reply) => ok_json(&reply),
                     Err(err) => error_response(err),
                 },
             )
             .await
         }
+        "/v1/ctrl/consensus/read-index" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), &[PeerRole::Controller]) {
+                return resp;
+            }
+            let body: ReadIndexRequest = match transport::http_json::parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(err) => return error_response(err),
+            };
+            match state.consensus.handle_read_index_async(body).await {
+                Ok(reply) => ok_json(&reply),
+                Err(err) => propose_error_response(err),
+            }
+        }
         "/v1/ctrl/consensus/replicate" => {
-            dispatch_with_roles(
+            let consensus = Arc::clone(&state.consensus);
+            dispatch_consensus_with_roles(
+                &state.consensus,
                 req,
                 &[PeerRole::Controller],
                 "consensus replicate worker failed",
-                move |_, body: ReplicatedBatch| match state.consensus.replicate_batch(&body) {
+                move |_, body: ReplicatedBatch| match consensus.replicate_batch(&body) {
                     Ok(reply) => ok_json(&reply),
                     Err(err) => error_response(err),
                 },

@@ -83,6 +83,35 @@ pub struct ConsensusHeartbeatReply {
     pub durable_term: AuthorityTerm,
 }
 
+/// Ask the known leader to confirm a fresh Raft ReadIndex on behalf of a follower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadIndexRequest {
+    pub group: ReplicaGroupId,
+    /// Remaining caller budget in milliseconds; capped by the receiver's local read budget.
+    pub timeout_ms: u64,
+}
+
+impl ReadIndexRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.group.validate()?;
+        if self.timeout_ms == 0 {
+            return Err(Error::InvalidArgument(
+                "ReadIndex deadline exhausted".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A commit index recorded before a successful same-term heartbeat quorum round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadIndexReply {
+    pub term: AuthorityTerm,
+    pub read_index: u64,
+}
+
 /// Structured redirect / fail-closed payload returned by non-leader or quorum-less controllers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

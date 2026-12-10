@@ -1,4 +1,4 @@
-use crate::consensus::ProposeError;
+use crate::consensus::{ConsensusEngine, ConsensusExecError, ProposeError};
 use contracts::controller::PeerRole;
 use model::Error;
 use pki::PeerPrincipal;
@@ -72,6 +72,35 @@ where
         Err(resp) => return resp,
     };
     run_blocking(worker_label, move || handler(peer, body)).await
+}
+
+pub(crate) async fn dispatch_consensus_with_roles<Req, F>(
+    consensus: &ConsensusEngine,
+    req: ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+        Ok(p) => p.clone(),
+        Err(resp) => return resp,
+    };
+    let body: Req = match http_json::parse_json_body(&req.body) {
+        Ok(v) => v,
+        Err(err) => return error_response(err),
+    };
+    match consensus
+        .run_consensus_progress(worker_label, move || handler(peer, body))
+        .await
+    {
+        Ok(resp) => resp,
+        Err(ConsensusExecError::Unavailable(msg)) => error_json(503, msg),
+        Err(ConsensusExecError::WorkerFailed(label)) => outcome_unknown_response(label),
+    }
 }
 
 pub(crate) async fn dispatch_with_roles<Req, F>(

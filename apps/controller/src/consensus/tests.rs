@@ -15,7 +15,10 @@ use crate::{
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
 use contracts::{
-    controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
+    controller::{
+        ConsensusHeartbeat, ConsensusHeartbeatReply, ReadIndexReply, ReadIndexRequest, VoteReply,
+        VoteRequest,
+    },
     replication::{
         AuthorityTerm, QuorumReplica, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
     },
@@ -136,7 +139,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
     assert_eq!(eng.store().raft_meta().current_term, 5);
 }
 
-fn test_config(
+pub(super) fn test_config(
     state_dir: &Path,
     gid: ReplicaGroupId,
     rid: ReplicaId,
@@ -164,7 +167,7 @@ fn test_config(
     }
 }
 
-fn peer_cfg(id: u8) -> ControllerPeerConfig {
+pub(super) fn peer_cfg(id: u8) -> ControllerPeerConfig {
     ControllerPeerConfig {
         replica_id: ReplicaId([id; 16]),
         node_id: format!("ctrl-{id}"),
@@ -172,7 +175,7 @@ fn peer_cfg(id: u8) -> ControllerPeerConfig {
     }
 }
 
-fn force_leader_for_test(eng: &ConsensusEngine, term: u64) {
+pub(super) fn force_leader_for_test(eng: &ConsensusEngine, term: u64) {
     eng.store()
         .persist_term_and_vote(term, Some(eng.config().replica_id))
         .unwrap();
@@ -245,6 +248,17 @@ impl PeerRpcTransport for ScriptedPeerTransport {
         } else {
             Err(Error::ResourceExhausted("peer unreachable".into()))
         }
+    }
+
+    fn read_index(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReadIndexRequest,
+        _: Duration,
+    ) -> Result<ReadIndexReply> {
+        Err(Error::resource_exhausted(
+            "ReadIndex not routed in this test",
+        ))
     }
 
     fn replicate_batch(
@@ -425,6 +439,17 @@ impl PeerRpcTransport for BlockingPeerTransport {
             durable_order: hb.leader_commit,
             durable_term: hb.leader_commit_term,
         })
+    }
+
+    fn read_index(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReadIndexRequest,
+        _: Duration,
+    ) -> Result<ReadIndexReply> {
+        Err(Error::resource_exhausted(
+            "ReadIndex not routed in this test",
+        ))
     }
 
     fn replicate_batch(
@@ -721,6 +746,17 @@ impl PeerRpcTransport for StoreBackedTransport {
         ))
     }
 
+    fn read_index(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReadIndexRequest,
+        _: Duration,
+    ) -> Result<ReadIndexReply> {
+        Err(Error::resource_exhausted(
+            "ReadIndex not routed in this test",
+        ))
+    }
+
     fn replicate_batch(
         &self,
         _peer: &ControllerPeerConfig,
@@ -950,6 +986,17 @@ impl PeerRpcTransport for VoteRoundTransport {
             durable_order: hb.leader_commit,
             durable_term: hb.leader_commit_term,
         })
+    }
+
+    fn read_index(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReadIndexRequest,
+        _: Duration,
+    ) -> Result<ReadIndexReply> {
+        Err(Error::resource_exhausted(
+            "ReadIndex not routed in this test",
+        ))
     }
 
     fn replicate_batch(
