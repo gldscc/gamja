@@ -150,6 +150,7 @@ impl AgentAdminService {
         };
         Ok(AgentTelemetry {
             status,
+            io_counter_epoch: self.io_counter_epoch,
             io,
             devices,
             table: None,

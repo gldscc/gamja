@@ -452,16 +452,25 @@ fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() 
     assert!(s.validate().is_err());
 
     // PerformanceWindow derives rates from contracts::agent::IoTelemetryCounters without volume.
+    let source = dashboard::provider::TelemetrySource::new(
+        "pool-1",
+        "agent-1",
+        contracts::replication::ReplicaId([1; 16]),
+        contracts::agent::IoCounterEpoch([1; 16]),
+    );
     let initial = contracts::agent::IoTelemetryCounters::default();
-    let mut window = dashboard::provider::PerformanceWindow::new(initial);
-    let idle = window.sample(initial);
+    let mut window = dashboard::provider::PerformanceWindow::new();
+    let baseline = window.sample(source.clone(), 10, initial);
+    assert!(baseline.read_iops.is_none());
+    assert!(baseline.p99_ms.is_none());
+    let idle = window.sample(source.clone(), 11, initial);
     assert_eq!(idle.read_iops, Some(0.0));
     assert!(idle.p99_ms.is_none());
     let mut next = initial;
     next.reads = 10;
     next.read_bytes = 40_960;
     next.latency[15] = 10;
-    let active = window.sample(next);
+    let active = window.sample(source, 12, next);
     assert!(active.read_iops.unwrap_or(0.0) > 0.0);
     assert!(active.p99_ms.is_some());
     Ok(())

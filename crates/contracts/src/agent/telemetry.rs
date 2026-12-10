@@ -118,6 +118,22 @@ pub struct ElasticMemoryStats {
     pub memory_denials_total: u64,
 }
 
+/// Identity of one lifetime of an agent's cumulative I/O counters.
+///
+/// Generated once when the agent runtime is initialized; never derived from a
+/// stable replica identity, wall clock, or sampled uptime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IoCounterEpoch(pub [u8; 16]);
+
+impl IoCounterEpoch {
+    /// Allocate a fresh 128-bit epoch using the OS random source.
+    pub fn random() -> model::Result<Self> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(model::Error::backend)?;
+        Ok(Self(bytes))
+    }
+}
+
 /// Constant-space store I/O counters and power-of-two nanosecond latency histogram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +229,8 @@ pub struct AgentStatus {
 #[serde(deny_unknown_fields)]
 pub struct AgentTelemetry {
     pub status: AgentStatus,
+    /// Required epoch of the cumulative counters in io.
+    pub io_counter_epoch: IoCounterEpoch,
     pub io: IoTelemetryCounters,
     #[serde(default)]
     pub devices: Vec<DeviceTelemetry>,

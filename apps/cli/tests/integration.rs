@@ -416,6 +416,7 @@ fn slim_cli_storage_bootstrap_and_live_agent_admin_mtls_commands_work() {
         }
         fn telemetry(&self) -> model::Result<AgentTelemetry> {
             Ok(AgentTelemetry {
+                io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
                 status: sample_status(),
                 io: IoTelemetryCounters::default(),
                 devices: Vec::new(),

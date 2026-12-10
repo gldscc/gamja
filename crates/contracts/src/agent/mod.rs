@@ -17,6 +17,6 @@ pub use commands::{
 };
 pub use port::AgentAdmin;
 pub use telemetry::{
-    AgentStatus, AgentTelemetry, DeviceTelemetry, DiskGcStats, ElasticMemoryStats,
+    AgentStatus, AgentTelemetry, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, IoCounterEpoch,
     IoTelemetryCounters, MaintenanceKind, NodeState, StoreActivity,
 };

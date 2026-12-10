@@ -10,9 +10,9 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::{
         AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
-        DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest,
-        PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
-        StepDownRequest,
+        DeviceOpRequest, IoCounterEpoch, NodeState, NodeStateRequest, OnlineGcReport,
+        OnlineGcRequest, PromoteTermReply, PromoteTermRequest, SealSegmentReport,
+        SealSegmentRequest, StepDownReply, StepDownRequest,
     },
     replication::{ReconcileReport, ReplicaId, ReplicationStatus},
 };
@@ -47,6 +47,7 @@ pub struct AgentAdminService {
     pub(in crate::runtime) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(in crate::runtime) join_candidates: Vec<PathBuf>,
     pub(in crate::runtime) started: Instant,
+    pub(in crate::runtime) io_counter_epoch: IoCounterEpoch,
     pub(in crate::runtime) node_state: ArcSwap<NodeState>,
     pub(in crate::runtime) node_state_lock: Mutex<()>,
     pub(in crate::runtime) rpc_addr: ArcSwap<String>,

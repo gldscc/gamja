@@ -1,6 +1,6 @@
 //! Fast, bounded snapshots only. Providers must never scan chunk indexes or object manifests.
 mod performance;
-pub use performance::Window as PerformanceWindow;
+pub use performance::{TelemetrySource, Window as PerformanceWindow};
 
 use crate::model::Snapshot;
 use ::model::Result;

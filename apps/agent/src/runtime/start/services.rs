@@ -20,7 +20,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     ObjectService,
-    agent::NodeState,
+    agent::{IoCounterEpoch, NodeState},
     containers::{Directory, UploadActivity},
     files::FilesPort,
     replication::{ReplicaGroupId, ReplicaId},
@@ -477,6 +477,7 @@ pub(super) fn init_replication_and_shield(
         maintenance: storage.maintenance.clone(),
         join_candidates: config.datasets.join_candidates.clone(),
         started: Instant::now(),
+        io_counter_epoch: IoCounterEpoch::random()?,
         node_state: ArcSwap::from_pointee(NodeState::Active),
         node_state_lock: Mutex::new(()),
         rpc_addr: ArcSwap::from_pointee(config.network.rpc_bind.to_string()),
