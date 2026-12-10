@@ -2,7 +2,10 @@
 
 use super::{
     condition::ConditionKey,
-    policy::{CompiledActionPattern, CompiledPolicy, PolicyKind},
+    policy::{
+        CompiledActionPattern, CompiledPolicy, PolicyKind, arc_allocation_bytes,
+        vec_allocation_bytes,
+    },
     principal::Principal,
 };
 use model::{Error, Result, time::format_rfc3339_utc};
@@ -10,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    mem::size_of,
     net::IpAddr,
     sync::Arc,
 };
@@ -406,6 +410,20 @@ impl ActionIndex {
         idx
     }
 
+    fn heap_bytes(&self) -> usize {
+        let index_map_bytes = |map: &BTreeMap<String, Vec<usize>>| {
+            map.iter()
+                .fold(btree_allocation_bytes(map), |bytes, (key, indices)| {
+                    bytes
+                        .saturating_add(key.capacity())
+                        .saturating_add(indices.capacity().saturating_mul(size_of::<usize>()))
+                })
+        };
+        index_map_bytes(&self.exact)
+            .saturating_add(index_map_bytes(&self.service_wildcards))
+            .saturating_add(self.fallback.capacity().saturating_mul(size_of::<usize>()))
+    }
+
     pub(super) fn candidates(&self, action_lower: &str) -> Vec<usize> {
         let mut indices = BTreeSet::new();
         if let Some(exact) = self.exact.get(action_lower) {
@@ -425,6 +443,27 @@ impl ActionIndex {
 pub(super) struct IndexedDoc {
     pub(super) doc: AuthzDoc,
     pub(super) index: ActionIndex,
+}
+
+impl IndexedDoc {
+    fn heap_bytes(&self) -> usize {
+        // Charge the entire policy for every retained reference, even when
+        // another effective set or the compiled-policy cache also owns it.
+        self.doc
+            .policy
+            .estimated_retained_bytes()
+            .saturating_add(self.doc.doc_id.capacity())
+            .saturating_add(self.doc.authoring_namespace.capacity())
+            .saturating_add(self.index.heap_bytes())
+    }
+}
+
+fn btree_allocation_bytes<K, V>(map: &BTreeMap<K, V>) -> usize {
+    // Estimate standard B-tree nodes conservatively: 11 key/value slots,
+    // 12 child pointers and room for metadata, with at least five entries
+    // per non-root node. Round up to include a possibly sparse root.
+    let node_bytes = 11 * size_of::<(K, V)>() + 16 * size_of::<usize>();
+    map.len().div_ceil(5).saturating_mul(node_bytes)
 }
 
 /// Input bundle used to construct a validated [`EffectiveSet`].
@@ -500,6 +539,40 @@ impl EffectiveSet {
             total_docs,
             total_statements,
         })
+    }
+
+    /// Conservative retained allocation size when held by an `Arc`.
+    /// Policies are charged in full independently of other cache entries.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        let boundary_bytes = self.namespace_boundaries.iter().fold(
+            btree_allocation_bytes(&self.namespace_boundaries),
+            |bytes, (namespace, indexed)| {
+                bytes
+                    .saturating_add(namespace.capacity())
+                    .saturating_add(indexed.heap_bytes())
+            },
+        );
+        arc_allocation_bytes::<Self>()
+            .saturating_add(vec_allocation_bytes(
+                &self.identity_docs,
+                IndexedDoc::heap_bytes,
+            ))
+            .saturating_add(boundary_bytes)
+            .saturating_add(
+                self.permission_boundary
+                    .as_ref()
+                    .map_or(0, IndexedDoc::heap_bytes),
+            )
+            .saturating_add(
+                self.session_policy
+                    .as_ref()
+                    .map_or(0, IndexedDoc::heap_bytes),
+            )
+            .saturating_add(
+                self.resource_policy
+                    .as_ref()
+                    .map_or(0, IndexedDoc::heap_bytes),
+            )
     }
 
     pub fn total_docs(&self) -> usize {

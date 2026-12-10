@@ -2,12 +2,13 @@
 
 use super::{
     arn::{AWS_ROOT_ACCOUNT_ALIAS, Arn, match_arn},
-    condition::CompiledCondition,
+    condition::{CompiledCondition, CompiledConditionValue, ConditionKey},
     principal::{AuthMethod, Principal, PrincipalKind},
-    vars::VarTemplate,
+    vars::{TemplatePart, VarRef, VarTemplate},
 };
 use model::pattern::glob_match;
 use serde::{Deserialize, Serialize};
+use std::mem::size_of;
 
 /// Canonical IAM policy version supported by Gamja Authz.
 pub const POLICY_VERSION: &str = "2012-10-17";
@@ -291,4 +292,129 @@ pub struct CompiledPolicy {
     pub id: Option<String>,
     pub kind: PolicyKind,
     pub statements: Vec<CompiledStatement>,
+}
+
+impl CompiledPolicy {
+    /// Conservative retained allocation size when held by an `Arc`, including
+    /// unused collection capacity. Excludes allocator-specific bookkeeping.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        arc_allocation_bytes::<Self>()
+            .saturating_add(self.version.capacity())
+            .saturating_add(self.id.as_ref().map_or(0, String::capacity))
+            .saturating_add(vec_allocation_bytes(
+                &self.statements,
+                CompiledStatement::heap_bytes,
+            ))
+    }
+}
+
+impl CompiledStatement {
+    fn heap_bytes(&self) -> usize {
+        self.sid
+            .as_ref()
+            .map_or(0, String::capacity)
+            .saturating_add(vec_allocation_bytes(&self.actions, |action| match action {
+                CompiledActionPattern::Any => 0,
+                CompiledActionPattern::ServiceWildcard(s)
+                | CompiledActionPattern::Exact(s)
+                | CompiledActionPattern::Glob(s) => s.capacity(),
+            }))
+            .saturating_add(vec_allocation_bytes(&self.resources, template_heap_bytes))
+            .saturating_add(self.principal.as_ref().map_or(0, principal_heap_bytes))
+            .saturating_add(vec_allocation_bytes(&self.conditions, condition_heap_bytes))
+    }
+}
+
+pub(super) const fn arc_allocation_bytes<T>() -> usize {
+    // Arc's strong/weak reference counts and the inline value.
+    size_of::<T>() + 2 * size_of::<usize>()
+}
+
+pub(super) fn vec_allocation_bytes<T>(values: &Vec<T>, heap_bytes: impl Fn(&T) -> usize) -> usize {
+    values.iter().fold(
+        values.capacity().saturating_mul(size_of::<T>()),
+        |bytes, value| bytes.saturating_add(heap_bytes(value)),
+    )
+}
+
+fn template_heap_bytes(template: &VarTemplate) -> usize {
+    template.raw.capacity().saturating_add(vec_allocation_bytes(
+        &template.parts,
+        |part| match part {
+            TemplatePart::Literal(s) => s.capacity(),
+            TemplatePart::Var(VarRef::PrincipalTag(s) | VarRef::GamjaClaim(s)) => s.capacity(),
+            TemplatePart::Star
+            | TemplatePart::AnyChar
+            | TemplatePart::Var(
+                VarRef::AwsUserId
+                | VarRef::StsRoleSessionName
+                | VarRef::GamjaSub
+                | VarRef::GamjaIssuer
+                | VarRef::GamjaAud
+                | VarRef::GamjaNamespace
+                | VarRef::GamjaTargetRoleName,
+            ) => 0,
+        },
+    ))
+}
+
+fn principal_heap_bytes(principal: &PrincipalMatcher) -> usize {
+    match principal {
+        PrincipalMatcher::AnyAuthenticated => 0,
+        PrincipalMatcher::Explicit {
+            gamja_or_aws,
+            federated,
+            service,
+            ..
+        } => vec_allocation_bytes(gamja_or_aws, String::capacity)
+            .saturating_add(vec_allocation_bytes(federated, String::capacity))
+            .saturating_add(vec_allocation_bytes(service, String::capacity)),
+    }
+}
+
+fn condition_heap_bytes(condition: &CompiledCondition) -> usize {
+    let key_bytes = match &condition.key {
+        ConditionKey::AwsPrincipalTag(s)
+        | ConditionKey::AwsRequestTag(s)
+        | ConditionKey::AwsResourceTag(s)
+        | ConditionKey::GamjaClaim(s)
+        | ConditionKey::S3ExistingObjectTag(s)
+        | ConditionKey::OidcIssuerSub(s)
+        | ConditionKey::OidcIssuerAud(s) => s.capacity(),
+        ConditionKey::AwsSourceIp
+        | ConditionKey::AwsSourceArn
+        | ConditionKey::AwsSourceAccount
+        | ConditionKey::AwsSecureTransport
+        | ConditionKey::AwsCurrentTime
+        | ConditionKey::AwsEpochTime
+        | ConditionKey::AwsPrincipalArn
+        | ConditionKey::AwsTagKeys
+        | ConditionKey::AwsUserId
+        | ConditionKey::GamjaNamespace
+        | ConditionKey::GamjaIssuer
+        | ConditionKey::GamjaSub
+        | ConditionKey::GamjaAud
+        | ConditionKey::GamjaTargetRoleName
+        | ConditionKey::GamjaAuthMethod
+        | ConditionKey::GamjaAllowConsoleAdmin
+        | ConditionKey::GamjaEmailVerified
+        | ConditionKey::S3Prefix
+        | ConditionKey::S3Delimiter
+        | ConditionKey::S3MaxKeys
+        | ConditionKey::DynamoDbLeadingKeys
+        | ConditionKey::StsExternalId
+        | ConditionKey::StsRoleSessionName
+        | ConditionKey::StsSourceIdentity
+        | ConditionKey::IamPassedToService => 0,
+    };
+    key_bytes.saturating_add(vec_allocation_bytes(
+        &condition.values,
+        |value| match value {
+            CompiledConditionValue::Template(template) => template_heap_bytes(template),
+            CompiledConditionValue::Number(_)
+            | CompiledConditionValue::DateEpochSecs(_)
+            | CompiledConditionValue::Bool(_)
+            | CompiledConditionValue::Cidr(_) => 0,
+        },
+    ))
 }
