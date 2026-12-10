@@ -8,7 +8,7 @@ const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 #[derive(Clone, Copy)]
 enum XmlEscapeMode {
-    /// General XML 5-character escaping (`&`, `<`, `>`, `"`, `'`).
+    /// General XML escaping with replacement of XML 1.0 forbidden characters.
     General,
     /// Exclusive XML Canonicalization (C14N) text node escaping (`&`, `<`, `>`, `\r`).
     C14nText,
@@ -22,25 +22,29 @@ fn write_xml_with<E>(
     mut write: impl FnMut(&str) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let mut start = 0;
-    for (index, ch) in value.bytes().enumerate() {
+    for (index, ch) in value.char_indices() {
         let escaped = match (mode, ch) {
-            (_, b'&') => Some("&amp;"),
-            (_, b'<') => Some("&lt;"),
-            (XmlEscapeMode::General | XmlEscapeMode::C14nText, b'>') => Some("&gt;"),
-            (XmlEscapeMode::General | XmlEscapeMode::C14nAttr, b'"') => Some("&quot;"),
-            (XmlEscapeMode::General, b'\'') => Some("&apos;"),
-            (XmlEscapeMode::C14nAttr, b'\t') => Some("&#x9;"),
-            (XmlEscapeMode::C14nAttr, b'\n') => Some("&#xA;"),
-            (XmlEscapeMode::C14nText | XmlEscapeMode::C14nAttr, b'\r') => Some("&#xD;"),
+            (_, '&') => Some("&amp;"),
+            (_, '<') => Some("&lt;"),
+            (XmlEscapeMode::General | XmlEscapeMode::C14nText, '>') => Some("&gt;"),
+            (XmlEscapeMode::General | XmlEscapeMode::C14nAttr, '"') => Some("&quot;"),
+            (XmlEscapeMode::General, '\'') => Some("&apos;"),
+            (XmlEscapeMode::C14nAttr, '\t') => Some("&#x9;"),
+            (XmlEscapeMode::C14nAttr, '\n') => Some("&#xA;"),
+            (XmlEscapeMode::C14nText | XmlEscapeMode::C14nAttr, '\r') => Some("&#xD;"),
+            // XML 1.0's Char production excludes these Unicode scalar values.
+            (
+                XmlEscapeMode::General,
+                '\0'..='\x08' | '\x0B'..='\x0C' | '\x0E'..='\x1F' | '\u{FFFE}' | '\u{FFFF}',
+            ) => Some("\u{FFFD}"),
             _ => None,
         };
-        // Each escaped byte is ASCII, so these slice bounds are UTF-8 character boundaries.
         if let Some(replacement) = escaped {
             if start < index {
                 write(&value[start..index])?;
             }
             write(replacement)?;
-            start = index + 1;
+            start = index + ch.len_utf8();
         }
     }
     write(&value[start..])
@@ -53,14 +57,14 @@ fn push_xml_with(value: &str, out: &mut String, mode: XmlEscapeMode) {
     });
 }
 
-/// Write general XML text/attribute content with five-character escaping.
+/// Write escaped XML text/attribute content, replacing XML 1.0 forbidden characters with U+FFFD.
 pub fn write_xml_escaped(out: &mut impl io::Write, value: &str) -> io::Result<()> {
     write_xml_with(value, XmlEscapeMode::General, |part| {
         out.write_all(part.as_bytes())
     })
 }
 
-/// Escape general XML text/attribute content (`&`, `<`, `>`, `"`, `'`).
+/// Escape XML text/attribute content, replacing XML 1.0 forbidden characters with U+FFFD.
 pub fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     push_xml_with(value, &mut out, XmlEscapeMode::General);
@@ -68,11 +72,15 @@ pub fn xml_escape(value: &str) -> String {
 }
 
 /// Append Exclusive XML C14N text-escaped content (`&`, `<`, `>`, `\r`) to `out`.
+///
+/// The input must contain only characters permitted by XML 1.0.
 pub fn push_xml_text_escaped(value: &str, out: &mut String) {
     push_xml_with(value, out, XmlEscapeMode::C14nText);
 }
 
 /// Escape Exclusive XML C14N text content (`&`, `<`, `>`, `\r`).
+///
+/// The input must contain only characters permitted by XML 1.0.
 pub fn xml_escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     push_xml_text_escaped(value, &mut out);
@@ -80,11 +88,15 @@ pub fn xml_escape_text(value: &str) -> String {
 }
 
 /// Append Exclusive XML C14N attribute-escaped content (`&`, `<`, `"`, `\t`, `\n`, `\r`) to `out`.
+///
+/// The input must contain only characters permitted by XML 1.0.
 pub fn push_xml_attr_escaped(value: &str, out: &mut String) {
     push_xml_with(value, out, XmlEscapeMode::C14nAttr);
 }
 
 /// Escape Exclusive XML C14N attribute content (`&`, `<`, `"`, `\t`, `\n`, `\r`).
+///
+/// The input must contain only characters permitted by XML 1.0.
 pub fn xml_escape_attr(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     push_xml_attr_escaped(value, &mut out);
@@ -306,13 +318,46 @@ mod tests {
 
     #[test]
     fn xml_escape_variants_preserve_protocol_rules() {
-        let sample = "a&b<c>d\"e'f\t\n\r";
-        assert_eq!(xml_escape(sample), "a&amp;b&lt;c&gt;d&quot;e&apos;f\t\n\r");
-        assert_eq!(xml_escape_text(sample), "a&amp;b&lt;c&gt;d\"e'f\t\n&#xD;");
+        let sample = "a&b<c>d\"e'f\t\n\r é한🦀\u{7F}\u{FFFD}\u{10000}\u{10FFFF}";
+        let general =
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f\t\n\r é한🦀\u{7F}\u{FFFD}\u{10000}\u{10FFFF}";
+        assert_eq!(xml_escape(sample), general);
+        let mut streamed = Vec::new();
+        write_xml_escaped(&mut streamed, sample).unwrap();
+        assert_eq!(streamed, general.as_bytes());
+
+        assert_eq!(
+            xml_escape_text(sample),
+            "a&amp;b&lt;c&gt;d\"e'f\t\n&#xD; é한🦀\u{7F}\u{FFFD}\u{10000}\u{10FFFF}"
+        );
         assert_eq!(
             xml_escape_attr(sample),
-            "a&amp;b&lt;c>d&quot;e'f&#x9;&#xA;&#xD;"
+            "a&amp;b&lt;c>d&quot;e'f&#x9;&#xA;&#xD; é한🦀\u{7F}\u{FFFD}\u{10000}\u{10FFFF}"
         );
+    }
+
+    #[test]
+    fn general_xml_escape_replaces_forbidden_characters() {
+        for (input, expected) in [
+            ("\0", "\u{FFFD}"),
+            (
+                "\x01é\x08\t\n\x0B\x0C\r\x0E\x1F &한\u{FFFE}\u{FFFF}🦀",
+                "\u{FFFD}é\u{FFFD}\t\n\u{FFFD}\u{FFFD}\r\u{FFFD}\u{FFFD} &amp;한\u{FFFD}\u{FFFD}🦀",
+            ),
+        ] {
+            assert_eq!(xml_escape(input), expected);
+            let mut streamed = Vec::new();
+            write_xml_escaped(&mut streamed, input).unwrap();
+            assert_eq!(streamed, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn streaming_xml_escape_propagates_replacement_write_failure() {
+        let mut output = [0; 2];
+        let error = write_xml_escaped(&mut output.as_mut_slice(), "é\0tail").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(&output, "é".as_bytes());
     }
 
     #[test]
