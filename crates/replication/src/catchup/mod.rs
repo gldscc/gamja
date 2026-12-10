@@ -13,7 +13,10 @@
 mod backfill;
 mod codec;
 mod combiner;
+#[cfg(test)]
+mod hardening_tests;
 mod log;
+mod matching;
 mod retention;
 
 pub use backfill::FetchSlice;
@@ -220,6 +223,16 @@ impl CatchupLog {
     #[cfg(test)]
     pub(crate) fn inject_next_dir_sync_failures(&self, count: usize) {
         self.inner.lock().pending_deletes.faults.fail_next_dir_syncs = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_tail_truncation_failure(&self, after_set_len: bool) {
+        let faults = &mut self.inner.lock().pending_deletes.faults;
+        if after_set_len {
+            faults.fail_next_tail_syncs = 1;
+        } else {
+            faults.fail_next_tail_cuts = 1;
+        }
     }
 
     #[cfg(test)]

@@ -5,11 +5,11 @@ use super::{
     log::{Inner, read_verified_frame_from_file, sync_dir},
 };
 use contracts::replication::ReplicatedBatch;
-use model::{Error, Result, binary::frame};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{
     fs::{self, File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -22,9 +22,14 @@ pub(super) struct RetentionFaults {
     pub(super) fail_next_dir_syncs: usize,
     pub(super) unlink_attempts: usize,
     pub(super) dir_sync_attempts: usize,
+    /// Fail the next tail `set_len` calls (the file keeps its full length).
+    pub(super) fail_next_tail_cuts: usize,
+    /// Fail the next tail `sync_all` calls after a successful `set_len`.
+    pub(super) fail_next_tail_syncs: usize,
 }
 
-/// Tracks catch-up segment deletions whose removal is not yet durably known on disk.
+/// Tracks catch-up filesystem mutations (segment unlinks and tail cuts) that are visible but
+/// not yet durably known on disk.
 #[derive(Default)]
 pub(super) struct PendingDeletions {
     /// Bytes of already-unlinked segments awaiting a durable `sync_dir(dir)`.
@@ -33,6 +38,8 @@ pub(super) struct PendingDeletions {
     pub(super) unlinked_count: usize,
     /// True whenever an unlink has occurred since the last durable `sync_dir(dir)`.
     pub(super) needs_dir_sync: bool,
+    /// Tail segment shortened by a truncation whose `sync_all` has not yet succeeded.
+    pub(super) tail_sync: Option<PathBuf>,
     /// Highest `max_evictable_order` authorized by a retention pass that left pending work.
     pub(super) retry_evictable_order: u64,
     #[cfg(test)]
@@ -267,7 +274,145 @@ pub(super) fn read_batch_at(log: &CatchupLog, order: u64) -> Result<Option<Repli
     )?))
 }
 
+/// Validated, side-effect-free plan for cutting the uncommitted catch-up suffix.
+struct TruncationPlan {
+    /// Whole newest segments whose every order is `>= from_order`, unlinked newest first.
+    drop_segments: usize,
+    /// Cut inside the surviving tail segment: `(frames kept, new file length)`.
+    tail_cut: Option<(usize, u64)>,
+}
+
+/// Preflight every truncation rule against the live index without touching it or the disk.
+fn plan_truncation(inner: &Inner, from_order: u64) -> Result<TruncationPlan> {
+    let split_pos = inner
+        .segments
+        .partition_point(|seg| seg.last_order < from_order);
+    let mut drop_segments = inner.segments.len() - split_pos;
+    let mut tail_cut = None;
+    if let Some(seg) = inner.segments.get(split_pos)
+        && seg.first_order < from_order
+    {
+        let keep = seg.frames.partition_point(|f| f.last_order < from_order);
+        let cut = seg.frames.get(keep).ok_or_else(|| {
+            Error::Corruption("catchup segment bounds disagree with its frame index".into())
+        })?;
+        // `keep == 0` implies `cut.first_order == seg.first_order < from_order`, so every
+        // accepted cut keeps at least one frame and lands exactly on a frame boundary.
+        if cut.first_order < from_order {
+            return Err(Error::Conflict(
+                "cannot truncate inside a multi-entry catchup frame".into(),
+            ));
+        }
+        drop_segments -= 1;
+        tail_cut = Some((keep, cut.offset));
+    }
+    Ok(TruncationPlan {
+        drop_segments,
+        tail_cut,
+    })
+}
+
+/// Make every visible-but-unsynced truncation mutation durable: first the directory (unlinked
+/// suffix segments), then the shortened tail file. Each step clears its pending state only on
+/// success, so a failure keeps it pending for the next truncation replay.
+fn flush_pending_durability(dir: &Path, inner: &mut Inner, syncs: &AtomicU64) -> Result<()> {
+    if inner.pending_deletes.needs_dir_sync {
+        check_dir_sync_fault(&mut inner.pending_deletes)?;
+        sync_dir(dir)?;
+        inner.pending_deletes.clear_dir_sync();
+    }
+    if let Some(path) = inner.pending_deletes.tail_sync.clone() {
+        check_tail_fault(&mut inner.pending_deletes, TailFault::Sync)?;
+        match OpenOptions::new().write(true).open(&path) {
+            Ok(file) => {
+                file.sync_all()?;
+                syncs.fetch_add(1, Ordering::Relaxed);
+            }
+            // A later truncation unlinked the segment and the directory sync above made that
+            // durable, so no shortened tail remains to sync.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::Io(err)),
+        }
+        inner.pending_deletes.tail_sync = None;
+    }
+    Ok(())
+}
+
+/// Shorten the tail segment file, publishing the index cut exactly when the file shrinks.
+///
+/// A failed `set_len` leaves file and index untouched. Once `set_len` succeeds the cut frames
+/// are gone from the visible file, so the index is cut and the tail is recorded as pending
+/// durability before `sync_all`; a failed sync then reports the error with index and visible
+/// file agreeing, and the replayed truncation flushes the pending sync before anything else.
+fn cut_tail_segment(
+    dir: &Path,
+    inner: &mut Inner,
+    keep: usize,
+    new_len: u64,
+    syncs: &AtomicU64,
+) -> Result<()> {
+    let tail = inner
+        .segments
+        .back()
+        .ok_or_else(|| Error::Corruption("missing tail catchup segment".into()))?;
+    let file = OpenOptions::new().read(true).write(true).open(&tail.path)?;
+    check_tail_fault(&mut inner.pending_deletes, TailFault::Cut)?;
+    file.set_len(new_len)?;
+
+    let tail = inner
+        .segments
+        .back_mut()
+        .ok_or_else(|| Error::Corruption("missing tail catchup segment".into()))?;
+    let removed_bytes = tail.file_len.saturating_sub(new_len);
+    tail.frames.truncate(keep);
+    tail.file_len = new_len;
+    tail.last_order = tail.frames.last().map_or(0, |f| f.last_order);
+    inner.retained_bytes = inner.retained_bytes.saturating_sub(removed_bytes);
+    inner.last_order = tail.last_order;
+    inner.pending_deletes.tail_sync = Some(tail.path.clone());
+    drop(file);
+
+    flush_pending_durability(dir, inner, syncs)
+}
+
+#[derive(Clone, Copy)]
+enum TailFault {
+    Cut,
+    Sync,
+}
+
+fn check_tail_fault(pending: &mut PendingDeletions, fault: TailFault) -> Result<()> {
+    #[cfg(test)]
+    {
+        let budget = match fault {
+            TailFault::Cut => &mut pending.faults.fail_next_tail_cuts,
+            TailFault::Sync => &mut pending.faults.fail_next_tail_syncs,
+        };
+        if *budget > 0 {
+            *budget -= 1;
+            return Err(Error::Io(std::io::Error::other(
+                "injected catchup tail truncation failure",
+            )));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (pending, fault);
+    Ok(())
+}
+
 /// Durably truncate all uncommitted frames with `order >= from_order` (`from_order > committed_order`).
+///
+/// Ordering is crash- and failure-atomic per step:
+/// 1. Every rule is preflighted by [`plan_truncation`]; a rejected cut changes nothing.
+/// 2. Whole suffix segments are unlinked newest first; each leaves the index only after its
+///    file is unlinked, so a failed unlink never hides data that still exists.
+/// 3. The directory is synced before the tail is shortened, so a crash can never resurrect a
+///    newer segment above a shortened tail and open an order gap on reopen.
+/// 4. The tail cut is published by [`cut_tail_segment`] exactly when the file shrinks.
+///
+/// Every step is idempotent, and any directory or tail sync left pending by an earlier failure
+/// is flushed by [`flush_pending_durability`] before anything else (including the no-op early
+/// return), so a replayed truncation is either durable or returns the error.
 pub(super) fn truncate_segments_from(
     dir: &Path,
     inner: &mut Inner,
@@ -280,74 +425,32 @@ pub(super) fn truncate_segments_from(
             "cannot truncate committed Raft log entries".into(),
         ));
     }
+    flush_pending_durability(dir, inner, syncs)?;
     if inner.last_order < from_order {
         return Ok(());
     }
-
-    // Validate before mutating or unlinking any tail segment so a split-frame
-    // rejection leaves disk and in-memory state untouched.
-    let split_pos = inner
-        .segments
-        .partition_point(|seg| seg.last_order < from_order);
-    if let Some(seg) = inner.segments.get(split_pos)
-        && seg.first_order < from_order
-    {
-        let keep = seg.frames.partition_point(|f| f.last_order < from_order);
-        if let Some(split_frame) = seg.frames.get(keep)
-            && split_frame.first_order < from_order
-        {
-            return Err(Error::Conflict(
-                "cannot truncate inside a multi-entry catchup frame".into(),
-            ));
-        }
-    }
+    let plan = plan_truncation(inner, from_order)?;
 
     inner.active_file = None;
-    while let Some(path) = inner
-        .segments
-        .back()
-        .filter(|seg| seg.first_order >= from_order)
-        .map(|seg| seg.path.clone())
-    {
+    for _ in 0..plan.drop_segments {
+        let Some(path) = inner.segments.back().map(|seg| seg.path.clone()) else {
+            break;
+        };
         unlink_segment_file(&path, &mut inner.pending_deletes)?;
         if let Some(seg) = inner.segments.pop_back() {
             inner.retained_bytes = inner.retained_bytes.saturating_sub(seg.file_len);
             inner.pending_deletes.record_unlinked(seg.file_len);
-            inner.earliest_retained_order = inner.segments.front().map_or(0, |s| s.first_order);
-            inner.last_order = inner.segments.back().map_or(0, |s| s.last_order);
         }
+        inner.earliest_retained_order = inner.segments.front().map_or(0, |s| s.first_order);
+        inner.last_order = inner.segments.back().map_or(0, |s| s.last_order);
     }
 
-    if let Some(tail) = inner.segments.back()
-        && tail.last_order >= from_order
-    {
-        let keep = tail.frames.partition_point(|f| f.last_order < from_order);
-        if keep == 0 {
-            let path = tail.path.clone();
-            unlink_segment_file(&path, &mut inner.pending_deletes)?;
-            if let Some(seg) = inner.segments.pop_back() {
-                inner.retained_bytes = inner.retained_bytes.saturating_sub(seg.file_len);
-                inner.pending_deletes.record_unlinked(seg.file_len);
-            }
-        } else {
-            let new_len = tail.frames[keep].offset;
-            let file = OpenOptions::new().read(true).write(true).open(&tail.path)?;
-            frame::truncate(&file, new_len)?;
-            syncs.fetch_add(1, Ordering::Relaxed);
-            let tail = inner
-                .segments
-                .back_mut()
-                .ok_or_else(|| Error::Corruption("missing tail catchup segment".into()))?;
-            let removed_bytes = tail.file_len.saturating_sub(new_len);
-            tail.frames.truncate(keep);
-            tail.file_len = new_len;
-            tail.last_order = tail.frames.last().map_or(0, |f| f.last_order);
-            inner.retained_bytes = inner.retained_bytes.saturating_sub(removed_bytes);
-        }
+    flush_pending_durability(dir, inner, syncs)?;
+
+    if let Some((keep, new_len)) = plan.tail_cut {
+        cut_tail_segment(dir, inner, keep, new_len, syncs)?;
     }
 
-    inner.earliest_retained_order = inner.segments.front().map_or(0, |s| s.first_order);
-    inner.last_order = inner.segments.back().map_or(0, |s| s.last_order);
     inner.pending_deletes.retry_evictable_order = inner
         .pending_deletes
         .retry_evictable_order
@@ -356,12 +459,6 @@ pub(super) fn truncate_segments_from(
         for seg in &mut inner.segments {
             seg.eviction_pending = false;
         }
-    }
-
-    if inner.pending_deletes.needs_dir_sync {
-        check_dir_sync_fault(&mut inner.pending_deletes)?;
-        sync_dir(dir)?;
-        inner.pending_deletes.clear_dir_sync();
     }
     Ok(())
 }

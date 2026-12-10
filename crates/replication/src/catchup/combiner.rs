@@ -7,10 +7,8 @@
 
 use super::{
     CatchupLog,
-    log::{
-        FrameCheck, OwnedEncodedFrame, SegmentAppendTarget, append_single_frame,
-        classify_against_inner, commit_frames_to_segments,
-    },
+    log::{OwnedEncodedFrame, SegmentAppendTarget, append_single_frame, commit_frames_to_segments},
+    matching::{FrameCheck, KnownFrame, classify_frame, durable_frame_at},
 };
 use model::{ChunkId, Error, Result};
 use parking_lot::{Condvar, Mutex};
@@ -238,30 +236,6 @@ struct AcceptedRange {
     write_idx: usize,
 }
 
-fn find_in_epoch_duplicate(
-    accepted: &[AcceptedRange],
-    first_order: u64,
-    last_order: u64,
-    digest: ChunkId,
-) -> std::result::Result<usize, Error> {
-    if let Some(entry) = accepted.iter().find(|e| e.first_order == first_order) {
-        if entry.last_order == last_order && entry.digest == digest {
-            return Ok(entry.write_idx);
-        }
-        return Err(Error::Corruption(
-            "catchup log append conflicts with existing batch digest".into(),
-        ));
-    }
-    if let Some(covering) = accepted
-        .iter()
-        .find(|e| e.first_order <= first_order && last_order <= e.last_order)
-    {
-        return Ok(covering.write_idx);
-    }
-    let fallback_idx = accepted.last().map_or(0, |e| e.write_idx);
-    Ok(fallback_idx)
-}
-
 struct BatchPlan {
     immediate: Vec<(Arc<OpSlot>, Result<()>)>,
     to_write: Vec<WriteItem>,
@@ -286,37 +260,41 @@ fn prepare_batch_plan(
         let lo = item.frame.last_order;
         let digest = item.frame.digest;
 
-        if projected_last != 0 && lo <= projected_last {
-            if inner.last_order != 0 && lo <= inner.last_order {
-                let res = match classify_against_inner(&inner, fo, lo, digest) {
-                    Ok(FrameCheck::Duplicate) => Ok(()),
-                    Ok(FrameCheck::Append) => {
-                        Err(Error::Corruption("unexpected inner classification".into()))
-                    }
-                    Err(err) => Err(err),
-                };
-                immediate.push((item.slot, res));
+        // One canonical exact-retry rule: durable orders are matched against the archive
+        // index, pending orders against frames already accepted into this epoch.
+        let durable_last = inner.last_order;
+        let check = classify_frame(projected_last, fo, lo, digest, |first| {
+            if first <= durable_last {
+                durable_frame_at(&inner, first).map(|known| KnownFrame {
+                    last_order: known.last_order,
+                    digest: known.digest,
+                    source: None,
+                })
             } else {
-                match find_in_epoch_duplicate(&accepted, fo, lo, digest) {
-                    Ok(write_idx) => to_write[write_idx].slots.push(item.slot),
-                    Err(err) => immediate.push((item.slot, Err(err))),
-                }
+                accepted
+                    .iter()
+                    .find(|e| e.first_order == first)
+                    .map(|e| KnownFrame {
+                        last_order: e.last_order,
+                        digest: e.digest,
+                        source: Some(e.write_idx),
+                    })
             }
-            continue;
-        }
-
-        if projected_last != 0 && fo != projected_last + 1 {
-            immediate.push((
-                item.slot,
-                Err(Error::Conflict(
-                    format!(
-                        "catchup log gap: expected order {}, got {fo}",
-                        projected_last + 1
-                    )
-                    .into(),
-                )),
-            ));
-            continue;
+        });
+        match check {
+            Ok(FrameCheck::Append) => {}
+            Ok(FrameCheck::Duplicate(None)) => {
+                immediate.push((item.slot, Ok(())));
+                continue;
+            }
+            Ok(FrameCheck::Duplicate(Some(write_idx))) => {
+                to_write[write_idx].slots.push(item.slot);
+                continue;
+            }
+            Err(err) => {
+                immediate.push((item.slot, Err(err)));
+                continue;
+            }
         }
 
         let write_idx = to_write.len();
@@ -566,6 +544,102 @@ mod tests {
         assert!(matches!(s1_dup.try_take().unwrap(), Err(Error::Io(_))));
         assert!(matches!(s2.try_take().unwrap(), Err(Error::Io(_))));
         assert_eq!(log.last_order(), 0);
+        Ok(())
+    }
+
+    fn pending(seq: u64, frame: OwnedEncodedFrame) -> (PendingAppend, Arc<OpSlot>) {
+        let slot = Arc::new(OpSlot::new());
+        let op = PendingAppend {
+            seq,
+            frame,
+            max_evictable_order: u64::MAX,
+            slot: Arc::clone(&slot),
+        };
+        (op, slot)
+    }
+
+    fn range_frame(log: &CatchupLog, first: u64, last: u64, fill: u8) -> Result<OwnedEncodedFrame> {
+        let mut batch = dummy_batch(grp_id(7), 1, first, u64::from(first > 1), Bytes::new());
+        let template = batch.entries[0].clone();
+        batch.entries = (first..=last)
+            .map(|order| {
+                let payload = Bytes::from(vec![fill; 512]);
+                contracts::replication::ReplicatedEntry {
+                    order,
+                    origin_sequence: order,
+                    payload_hash: model::ChunkId::from_bytes(&payload),
+                    payload,
+                    ..template.clone()
+                }
+            })
+            .collect();
+        batch.leader_commit = last;
+        log.encode_frame(&batch)
+    }
+
+    fn outcome_kind(slot: &OpSlot) -> &'static str {
+        match slot.try_take() {
+            Some(Ok(())) => "ok",
+            Some(Err(Error::Corruption(_))) => "corruption",
+            Some(Err(Error::Conflict(_))) => "conflict",
+            Some(Err(_)) => "other",
+            None => "unset",
+        }
+    }
+
+    /// Classify each probe against a pending epoch and, separately, a direct append after
+    /// the same covering frames are durable: both paths must agree on every outcome.
+    #[test]
+    fn coalesced_and_durable_paths_share_one_exact_match_rule() -> Result<()> {
+        // (first, last, fill): exact retry, covered sub-range, straddling range, digest change.
+        let probes: [(u64, u64, u8); 5] = [(2, 4, 2), (3, 3, 2), (3, 5, 2), (2, 4, 9), (4, 5, 2)];
+        let expected = ["ok", "conflict", "conflict", "corruption", "conflict"];
+
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let log = CatchupLog::open(dir.path().join("c1"), store.clone(), MIN_CATCHUP_BYTES)?;
+        let (op1, s1) = pending(0, range_frame(&log, 1, 1, 1)?);
+        let (op_cover, s_cover) = pending(1, range_frame(&log, 2, 4, 2)?);
+        let (op_next, s_next) = pending(2, range_frame(&log, 5, 5, 5)?);
+        let mut batch = vec![op1, op_cover, op_next];
+        let mut probe_slots = Vec::new();
+        for (i, (first, last, fill)) in probes.iter().enumerate() {
+            let (op, slot) = pending(10 + i as u64, range_frame(&log, *first, *last, *fill)?);
+            batch.push(op);
+            probe_slots.push(slot);
+        }
+        execute_coalesced_batch(&log, batch, false);
+        for slot in [&s1, &s_cover, &s_next] {
+            assert_eq!(outcome_kind(slot), "ok");
+        }
+        let coalesced: Vec<_> = probe_slots.iter().map(|s| outcome_kind(s)).collect();
+        assert_eq!(coalesced, expected);
+        assert_eq!(log.last_order(), 5);
+        assert_eq!(log.get_batch(3)?.map(|b| b.first_order()), Some(2));
+
+        let durable = CatchupLog::open(dir.path().join("c2"), store, MIN_CATCHUP_BYTES)?;
+        for (first, last, fill) in [(1, 1, 1), (2, 4, 2), (5, 5, 5)] {
+            durable.combiner.submit(
+                &durable,
+                range_frame(&durable, first, last, fill)?,
+                u64::MAX,
+            )?;
+        }
+        let direct: Vec<_> = probes
+            .iter()
+            .map(|(first, last, fill)| {
+                let res = range_frame(&durable, *first, *last, *fill)
+                    .and_then(|f| durable.combiner.submit(&durable, f, u64::MAX));
+                match res {
+                    Ok(()) => "ok",
+                    Err(Error::Corruption(_)) => "corruption",
+                    Err(Error::Conflict(_)) => "conflict",
+                    Err(_) => "other",
+                }
+            })
+            .collect();
+        assert_eq!(direct, expected);
+        assert_eq!(durable.last_order(), 5);
         Ok(())
     }
 }
