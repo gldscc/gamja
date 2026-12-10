@@ -1317,3 +1317,211 @@ async fn http_authz_routes_crud_lint_pagination_actions_explain_and_capabilities
     srv.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn http_namespace_boundary_put_honors_dry_run_preview() -> Result<()> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = l.local_addr()?;
+    drop(l);
+    let base = format!("http://{addr}");
+    let mut cfg = crate::Config::new(&base)?;
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("Strong-Admin-Pass-9876!".into()));
+    let auth = Authority::new(mem_tables(), cfg).await?;
+    let srv = auth.clone().serve(addr).await?;
+    let cli = HttpClient::new(Default::default())?;
+
+    let login = cli
+        .send(
+            HttpRequest::post(format!("{base}/auth/local/login"))
+                .header("origin", &base)?
+                .json(&json!({"username":"admin","password":"Strong-Admin-Pass-9876!"}))?,
+        )
+        .await?;
+    assert_eq!(login.status, 200);
+    let cookie = login.headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let sess: Value = login.json()?;
+    let csrf = sess["csrf_token"].as_str().unwrap().to_owned();
+
+    // Create namespace without a boundary.
+    let ns_put = cli
+        .send(
+            HttpRequest::put(format!("{base}/auth/v1/authz/namespaces/finance"))
+                .header("origin", &base)?
+                .header("cookie", &cookie)?
+                .header("x-csrf-token", &csrf)?
+                .json(&json!({"display_name":"Finance"}))?,
+        )
+        .await?;
+    assert_eq!(ns_put.status, 200);
+
+    let epoch_before = auth.authz_store().epoch()?;
+    assert_eq!(
+        auth.authz_store()
+            .get_namespace("finance")?
+            .unwrap()
+            .boundary_policy_json,
+        None
+    );
+
+    let boundary_v1 = json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::ledger/*"}]
+    });
+
+    // 1. Dry-run + validate preview returns lint diagnostics without writing or bumping epoch.
+    let dry_valid = cli
+        .send(
+            HttpRequest::put(format!(
+                "{base}/auth/v1/authz/namespaces/finance/boundary?dry_run=true&validate=true"
+            ))
+            .header("origin", &base)?
+            .header("cookie", &cookie)?
+            .header("x-csrf-token", &csrf)?
+            .json(&json!({ "policy_json": boundary_v1 }))?,
+        )
+        .await?;
+    assert_eq!(dry_valid.status, 200);
+    let dry_body: Value = dry_valid.json()?;
+    assert_eq!(dry_body["dry_run"], json!(true));
+    assert_eq!(dry_body["namespace"], json!("finance"));
+    assert_eq!(dry_body["lint"]["valid"], json!(true));
+    assert_eq!(auth.authz_store().epoch()?, epoch_before);
+    assert_eq!(
+        auth.authz_store()
+            .get_namespace("finance")?
+            .unwrap()
+            .boundary_policy_json,
+        None
+    );
+
+    // 2. Dry-run without validate still skips persistence and returns lint: null.
+    let dry_plain = cli
+        .send(
+            HttpRequest::put(format!(
+                "{base}/auth/v1/authz/namespaces/finance/boundary?dry_run=true"
+            ))
+            .header("origin", &base)?
+            .header("cookie", &cookie)?
+            .header("x-csrf-token", &csrf)?
+            .json(&json!({ "policy_json": boundary_v1 }))?,
+        )
+        .await?;
+    assert_eq!(dry_plain.status, 200);
+    let dry_plain_body: Value = dry_plain.json()?;
+    assert_eq!(dry_plain_body["dry_run"], json!(true));
+    assert_eq!(dry_plain_body["lint"], Value::Null);
+    assert_eq!(auth.authz_store().epoch()?, epoch_before);
+    assert_eq!(
+        auth.authz_store()
+            .get_namespace("finance")?
+            .unwrap()
+            .boundary_policy_json,
+        None
+    );
+
+    // 3. Dry-run + validate rejects invalid policy with 400 and lint diagnostics, leaving state intact.
+    let dry_invalid = cli
+        .send(
+            HttpRequest::put(format!(
+                "{base}/auth/v1/authz/namespaces/finance/boundary?dry_run=true&validate=true"
+            ))
+            .header("origin", &base)?
+            .header("cookie", &cookie)?
+            .header("x-csrf-token", &csrf)?
+            .json(&json!({
+                "policy_json": {
+                    "Version": "2012-10-17",
+                    "Statement": [{"Effect":"Allow","Action":"unknownsvc:DoThing","Resource":"*"}]
+                }
+            }))?,
+        )
+        .await?;
+    assert_eq!(dry_invalid.status, 400);
+    let bad_body: Value = dry_invalid.json()?;
+    assert_eq!(bad_body["lint"]["valid"], json!(false));
+    assert_eq!(auth.authz_store().epoch()?, epoch_before);
+
+    // 4. Normal committed PUT persists the boundary and advances the epoch.
+    let commit = cli
+        .send(
+            HttpRequest::put(format!(
+                "{base}/auth/v1/authz/namespaces/finance/boundary?validate=true"
+            ))
+            .header("origin", &base)?
+            .header("cookie", &cookie)?
+            .header("x-csrf-token", &csrf)?
+            .json(&json!({ "policy_json": boundary_v1 }))?,
+        )
+        .await?;
+    assert_eq!(commit.status, 200);
+    let commit_body: Value = commit.json()?;
+    assert_eq!(commit_body["lint"]["valid"], json!(true));
+    let epoch_after_commit = auth.authz_store().epoch()?;
+    assert_eq!(epoch_after_commit, epoch_before + 1);
+    let stored_v1 = auth
+        .authz_store()
+        .get_namespace("finance")?
+        .unwrap()
+        .boundary_policy_json
+        .expect("committed boundary must be stored");
+
+    // 5. Dry-run update over an existing boundary leaves stored boundary and epoch unchanged.
+    let boundary_v2 = json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::ledger"}]
+    });
+    let dry_overwrite = cli
+        .send(
+            HttpRequest::put(format!(
+                "{base}/auth/v1/authz/namespaces/finance/boundary?dry_run=1&validate=true"
+            ))
+            .header("origin", &base)?
+            .header("cookie", &cookie)?
+            .header("x-csrf-token", &csrf)?
+            .json(&json!({ "policy_json": boundary_v2 }))?,
+        )
+        .await?;
+    assert_eq!(dry_overwrite.status, 200);
+    assert_eq!(auth.authz_store().epoch()?, epoch_after_commit);
+    assert_eq!(
+        auth.authz_store()
+            .get_namespace("finance")?
+            .unwrap()
+            .boundary_policy_json
+            .as_deref(),
+        Some(stored_v1.as_str())
+    );
+
+    // 6. Unsupported dry_run on DELETE is explicitly rejected without mutating state.
+    let dry_delete = cli
+        .send(
+            HttpRequest::delete(format!(
+                "{base}/auth/v1/authz/namespaces/finance/boundary?dry_run=true"
+            ))
+            .header("origin", &base)?
+            .header("cookie", &cookie)?
+            .header("x-csrf-token", &csrf)?,
+        )
+        .await?;
+    assert_eq!(dry_delete.status, 400);
+    assert_eq!(auth.authz_store().epoch()?, epoch_after_commit);
+    assert_eq!(
+        auth.authz_store()
+            .get_namespace("finance")?
+            .unwrap()
+            .boundary_policy_json
+            .as_deref(),
+        Some(stored_v1.as_str())
+    );
+
+    srv.shutdown().await?;
+    Ok(())
+}

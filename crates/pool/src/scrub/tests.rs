@@ -285,7 +285,110 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
 }
 
 #[test]
-fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result<()> {
+fn scrub_report_merge_saturates_counters_at_u64_max() {
+    let mut report = ScrubReport {
+        extents_checked: u64::MAX - 2,
+        shards_checked: u64::MAX - 3,
+        corruptions_detected: u64::MAX - 4,
+        corruptions_repaired: u64::MAX - 5,
+        ..ScrubReport::default()
+    };
+
+    report.merge(ScrubReport {
+        extents_checked: 3,
+        shards_checked: 3,
+        corruptions_detected: 2,
+        corruptions_repaired: 1,
+        ..ScrubReport::default()
+    });
+    assert_eq!(
+        report,
+        ScrubReport {
+            extents_checked: u64::MAX,
+            shards_checked: u64::MAX,
+            corruptions_detected: u64::MAX - 2,
+            corruptions_repaired: u64::MAX - 4,
+            ..ScrubReport::default()
+        }
+    );
+
+    report.merge(ScrubReport {
+        extents_checked: 1,
+        shards_checked: 1,
+        corruptions_detected: 3,
+        corruptions_repaired: 5,
+        ..ScrubReport::default()
+    });
+    let saturated = ScrubReport {
+        extents_checked: u64::MAX,
+        shards_checked: u64::MAX,
+        corruptions_detected: u64::MAX,
+        corruptions_repaired: u64::MAX,
+        ..ScrubReport::default()
+    };
+    assert_eq!(report, saturated);
+    report.merge(ScrubReport::default());
+    assert_eq!(report, saturated);
+}
+
+#[test]
+fn local_extent_cursor_restarts_at_changed_root_and_finishes_at_exact_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("scrub-root.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let store = pool.raw_store();
+    let scrubber = BitRotScrubber::with_config(
+        Arc::clone(&store),
+        ScrubConfig {
+            max_extents_per_tick: 1,
+            verify_payload_read: false,
+            ..ScrubConfig::default()
+        },
+    )?;
+    let payload = [42; volume::PAGE_BYTES];
+    store.transaction(|tx| tx.put(b"first", &payload))?;
+    let root_before = store.snapshot()?.root();
+
+    let tick = scrubber.scrub_extents()?;
+    assert_eq!(tick.extents_checked, 1);
+    assert!(tick.findings.is_empty());
+
+    store.transaction(|tx| tx.put(b"second", &payload))?;
+    let mut expected_pages = 0;
+    {
+        let snap = store.snapshot()?;
+        assert_ne!(snap.root(), root_before);
+        volume::tree::Tree::new(snap.root()).visit_pages(&snap, |_| {
+            expected_pages += 1;
+            Ok(())
+        })?;
+    }
+    assert!(expected_pages >= 3);
+    for i in 1..=expected_pages {
+        let tick = scrubber.scrub_extents()?;
+        assert_eq!(tick.extents_checked, 1);
+        if i == expected_pages {
+            assert!(matches!(
+                tick.findings.as_slice(),
+                [ScrubFinding::PassCompleted(
+                    ScrubPassSummary::Extents { .. }
+                )]
+            ));
+        } else {
+            assert!(tick.findings.is_empty());
+        }
+    }
+    let next_pass = scrubber.scrub_extents()?;
+    assert_eq!(next_pass.extents_checked, 1);
+    assert!(next_pass.findings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scrub_report_merge_preserves_output_order_and_public_json() -> Result<()> {
     let cases = [
         (
             ScrubFinding::ExtentCorruption {
@@ -358,15 +461,39 @@ fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result
         ),
     ];
 
-    for (finding, exp_type, exp_sev, exp_subj, exp_json) in cases {
-        assert_eq!(finding.event_type(), exp_type);
-        assert_eq!(finding.severity(), exp_sev);
-        assert_eq!(finding.subject(), exp_subj);
-        let value = finding.to_json_value()?;
+    let mut report = ScrubReport::default();
+    for (index, (finding, ..)) in cases.iter().enumerate() {
+        let event = CloudEvent::new(
+            format!("scrub-test-{index}"),
+            "gamja-pool/scrub",
+            finding.event_type(),
+            1,
+            finding.subject(),
+            finding.severity(),
+            finding.to_json_value()?,
+        );
+        report.merge(ScrubReport {
+            findings: vec![finding.clone()],
+            events: vec![event],
+            ..ScrubReport::default()
+        });
+    }
+    assert_eq!(report.findings.len(), cases.len());
+    assert_eq!(report.events.len(), cases.len());
+    for ((finding, event), (expected_finding, exp_type, exp_sev, exp_subj, exp_json)) in
+        report.findings.into_iter().zip(report.events).zip(cases)
+    {
+        assert_eq!(finding, expected_finding);
+        assert_eq!(event.event_type, exp_type);
+        assert_eq!(event.severity, exp_sev);
+        assert_eq!(event.subject, exp_subj);
         let expected: serde_json::Value = serde_json::from_str(exp_json).unwrap();
-        assert_eq!(value, expected);
-        let decoded: ScrubFinding = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded, finding);
+        assert_eq!(event.data, expected);
+        let decoded_event: CloudEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(decoded_event, event);
+        let decoded_finding: ScrubFinding = serde_json::from_value(decoded_event.data).unwrap();
+        assert_eq!(decoded_finding, finding);
     }
     Ok(())
 }
@@ -472,6 +599,7 @@ struct InstrumentedSlabTransport {
     signal_peer: Option<Arc<OneShotSignal>>,
     wait_once: AtomicBool,
     gate_enabled: AtomicBool,
+    panic_read: Mutex<Option<(SlabId, u8, u64)>>,
 }
 
 impl InstrumentedSlabTransport {
@@ -493,6 +621,7 @@ impl InstrumentedSlabTransport {
             signal_peer: signal_replica.and(signal),
             wait_once: AtomicBool::new(true),
             gate_enabled: AtomicBool::new(false),
+            panic_read: Mutex::new(None),
         }
     }
 }
@@ -525,6 +654,13 @@ impl ShardTransport for InstrumentedSlabTransport {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
+        let mut panic_read = self.panic_read.lock();
+        if *panic_read == Some((slab_id, shard_index, offset)) {
+            *panic_read = None;
+            drop(panic_read);
+            panic!("simulated scrub shard worker failure");
+        }
+        drop(panic_read);
         if self.gate_enabled.load(Ordering::Acquire) {
             if io::current() != io::Class::Background {
                 self.stats.non_background_io.fetch_add(1, Ordering::Relaxed);
@@ -674,6 +810,121 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     assert_eq!(
         fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
         payload.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = create_image(
+        dir.path(),
+        "scrub-pages.img",
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let pool = Pool::open(&[img], volume::Limits::default())?;
+    let local = open_embedded_block_transport(dir.path(), "pages", 6)?;
+    let tx = Arc::new(InstrumentedSlabTransport::new(
+        Arc::clone(&local),
+        Arc::new(ParallelProbeStats::new(1)),
+        None,
+        None,
+        None,
+        None,
+    ));
+    let (_, fabric) = build_slab_fabric(&dir.path().join("fabric"), 6, "rs_4_2", Some(tx.clone()))?;
+
+    for seed in 1..=4 {
+        fabric.put(&pattern_bytes(60 * 1024, seed))?;
+    }
+    let slab = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab);
+    assert_eq!(stripes.len(), 4);
+    fabric.put(&pattern_bytes(60 * 1024, 5))?;
+    assert_eq!(
+        fabric
+            .directory()
+            .slab_stripes(fabric.active_slab_id())
+            .len(),
+        1
+    );
+
+    for &index in &[0, 2, 3] {
+        let victim = &stripes[index].location.shards[0];
+        let offset = stripes[index].shard_disk_offsets[0].unwrap();
+        flip_shard_bit(
+            local.as_ref(),
+            ReplicaId(victim.replica),
+            slab,
+            victim.index,
+            offset,
+        )?;
+    }
+
+    let scrubber = BitRotScrubber::with_config(
+        pool.raw_store(),
+        ScrubConfig {
+            max_stripes_per_tick: 2,
+            ..ScrubConfig::default()
+        },
+    )?;
+    let first = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(first.shards_checked, 12);
+    assert_eq!(
+        (first.corruptions_detected, first.corruptions_repaired),
+        (1, 1)
+    );
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].event_type, "scrub.corruption_repaired");
+
+    let failed_stripe = &stripes[3];
+    *tx.panic_read.lock() = Some((
+        slab,
+        failed_stripe.location.shards[0].index,
+        failed_stripe.shard_disk_offsets[0].unwrap(),
+    ));
+    assert!(matches!(
+        scrubber.scrub_tier2_stripes(&fabric),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(tx.panic_read.lock().is_none());
+
+    let retry = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(retry.shards_checked, 6);
+    assert_eq!(
+        (retry.corruptions_detected, retry.corruptions_repaired),
+        (1, 1)
+    );
+    assert_eq!(retry.findings.len(), 2);
+    assert_eq!(
+        retry.findings.last(),
+        Some(&ScrubFinding::PassCompleted(
+            ScrubPassSummary::Tier2Stripes {
+                shards_checked: 24,
+                corruptions_detected: 3,
+                corruptions_repaired: 3,
+            }
+        ))
+    );
+    assert_eq!(retry.events[1].event_type, "scrub.pass_completed");
+
+    let next_first = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(next_first.shards_checked, 12);
+    assert!(next_first.events.is_empty());
+    let next_last = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(next_last.shards_checked, 12);
+    assert_eq!(next_last.events.len(), 1);
+    assert_eq!(next_last.events[0].event_type, "scrub.pass_completed");
+    assert_eq!(
+        next_last.findings,
+        [ScrubFinding::PassCompleted(
+            ScrubPassSummary::Tier2Stripes {
+                shards_checked: 24,
+                corruptions_detected: 0,
+                corruptions_repaired: 0,
+            }
+        )]
     );
     Ok(())
 }

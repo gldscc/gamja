@@ -31,6 +31,8 @@ use std::{
 };
 use volume::Limits;
 
+mod publish_order;
+
 fn prepare_span(
     pool: &Pool,
     dataset: DatasetId,
@@ -903,8 +905,7 @@ fn projected_posix_outcomes_reach_files_port_as_typed_errors() -> Result<()> {
 }
 
 #[test]
-fn cow_mount_on_inactive_branch_rolls_back_and_rollback_failure_reports_outcome_unknown()
--> Result<()> {
+fn cow_mount_on_inactive_branch_fails_closed_before_staging() -> Result<()> {
     use contracts::branch::{BranchScope, CreateBranchReq, MergeBranchReq, MergeStrategy};
 
     let dir = tempfile::tempdir()?;
@@ -952,12 +953,6 @@ fn cow_mount_on_inactive_branch_rolls_back_and_rollback_failure_reports_outcome_
             .is_empty()
     );
 
-    // When rollback itself fails (e.g., missing catalog record), report Error::OutcomeUnknown fail-closed.
-    let rollback_err = proj.rollback_projection(&pid, Error::Conflict("primary failure".into()));
-    assert!(
-        matches!(rollback_err, Error::OutcomeUnknown(ref msg) if msg.contains("rollback-test")),
-        "expected OutcomeUnknown on rollback failure, got {rollback_err:?}"
-    );
     Ok(())
 }
 

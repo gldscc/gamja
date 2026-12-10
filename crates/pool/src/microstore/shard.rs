@@ -3,6 +3,7 @@
 //! on [`MicroStoreShard`] (sealing raw `volume::Store` field access).
 
 use super::MicroStoreShard;
+use crate::store_view::{ReadSnapshotPort, StoreTelemetryView};
 use contracts::{
     block::{BlockVolumeInfo, BlockVolumeRestoreResp, VolumeId},
     branch::{AsOfPoint, BranchId},
@@ -25,7 +26,7 @@ use volume::{
 impl MicroStoreShard {
     /// Return the underlying [`Store`] identity (`pool_id`).
     pub fn store_id(&self) -> [u8; 16] {
-        self.store.id()
+        ReadSnapshotPort::store_id(self)
     }
 
     /// Return the backing [`Store`] limits.
@@ -35,7 +36,7 @@ impl MicroStoreShard {
 
     /// Return `true` if this shard's backing store is currently draining.
     pub fn is_draining(&self) -> bool {
-        self.store.is_draining()
+        StoreTelemetryView::is_draining(self)
     }
 
     /// Drain in-flight store operations up to `timeout`, returning the settled generation.
@@ -45,7 +46,7 @@ impl MicroStoreShard {
 
     /// Return read-only store snapshot for consistent local inspection.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        self.store.snapshot()
+        ReadSnapshotPort::snapshot(self)
     }
 
     /// Borrow the shard's embedded [`BlockContainer`].
@@ -55,37 +56,37 @@ impl MicroStoreShard {
 
     /// Return blocking storage device statistics.
     pub fn stats(&self) -> Result<Stats> {
-        self.store.stats()
+        StoreTelemetryView::stats(self)
     }
 
     /// Return storage device statistics probed via health probe path.
     pub fn probe_stats(&self) -> Result<Stats> {
-        self.store.probe_stats()
+        StoreTelemetryView::probe_stats(self)
     }
 
     /// Return non-blocking cached storage device statistics.
     pub fn nonblocking_probe_stats(&self) -> Result<Stats> {
-        self.store.nonblocking_probe_stats()
+        StoreTelemetryView::nonblocking_probe_stats(self)
     }
 
     /// Return store memory telemetry.
     pub fn memory_telemetry(&self) -> MemoryTelemetry {
-        self.store.memory_telemetry()
+        StoreTelemetryView::memory_telemetry(self)
     }
 
     /// Return store activity counters.
     pub fn activity(&self) -> Activity {
-        self.store.activity()
+        StoreTelemetryView::activity(self)
     }
 
     /// Return store I/O telemetry counters.
     pub fn telemetry(&self) -> Counters {
-        self.store.telemetry()
+        StoreTelemetryView::telemetry(self)
     }
 
     /// Return reusable free segment count.
     pub fn reusable_free_segments(&self) -> u64 {
-        self.store.reusable_free_segments()
+        StoreTelemetryView::reusable_free_segments(self)
     }
 
     /// Online grow of an image-backed member device.
@@ -194,7 +195,7 @@ impl MicroStoreShard {
 
     /// Reserve bounded memory against this shard's backing store budget.
     pub fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease> {
-        self.store.reserve_memory(bytes)
+        StoreTelemetryView::reserve_memory(self, bytes)
     }
 
     /// Open a background bit-rot scrubber bound to this shard's backing store.

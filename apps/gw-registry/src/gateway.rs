@@ -4,7 +4,7 @@
 use crate::{config::RegistryGatewayConfig, identity::IdentityAuthorizer};
 use contracts::ObjectService;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_async, capture_error, drain_async_gateway,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, capture_error, drain_async_gateway,
     open_gateway_authority, remaining_drain, start_gateway_metrics,
 };
 use model::Result;
@@ -54,7 +54,7 @@ impl RegistryGatewayNode {
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let objects: Arc<dyn ObjectService> =
@@ -99,7 +99,7 @@ impl RegistryGatewayNode {
         let gw_clone = gateway.clone();
         let task = tokio::spawn(async move {
             let res = gw_clone
-                .serve(listener, async move {
+                .serve(listener, tls, async move {
                     if !*stopping.borrow() {
                         let _ = stopping.changed().await;
                     }

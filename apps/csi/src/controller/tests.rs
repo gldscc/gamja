@@ -2445,3 +2445,83 @@ fn ambiguous_deleted_write_reclaims_capacity_and_tracks_tombstone()
     );
     Ok(())
 }
+
+#[test]
+fn sealed_owner_witness_rejects_truncation_bit_flip_and_trailing_bytes_in_csi_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cluster = [0x42u8; 16];
+    let a = open_owner(&dir, "pool-1", 1, 512 << 20)?;
+    let b = open_owner(&dir, "pool-2", 2, 512 << 20)?;
+    let r1 = mk_route(&a, 1, 9601);
+    let r2 = mk_route(&b, 1, 9602);
+    let mut r1_reloc = r1.clone();
+    r1_reloc.epoch = 2;
+
+    let id = format!("{:032x}", 0x1080u64);
+    let vol = mk_vol(
+        &id,
+        "vol-sealed-witness",
+        MIN_VOLUME,
+        [r1_reloc.clone(), r2.clone()],
+        1,
+        Attachment::Detached,
+    );
+    let owner = placement::PublishedOwner::new(
+        config::identity(&r2.pool)?,
+        1,
+        config::identity(&r1_reloc.pool)?,
+    )?;
+
+    let mock_tables = MockCsiPlatformTable::new();
+    let store = PlatformTableCsiStore::open(mock_tables.client(), &cluster)?;
+    store.publish_relocation(&vol, 0, owner)?;
+    let verified = store
+        .find_verified(&id)?
+        .expect("verified volume must exist");
+    assert_eq!(verified.id, id);
+    assert_eq!(verified.routes[0].epoch, 2);
+
+    let route_bytes = serde_json::to_vec(&r1_reloc)?;
+    let valid_witness = owner.encode(&route_bytes)?;
+    assert!(valid_witness.starts_with(model::binary::Magic::PlacementOwnerWitness.as_bytes()));
+
+    // 1. Truncated witness fails closed with Corruption.
+    mock_tables.overwrite_witness(
+        &cluster,
+        &id,
+        0,
+        valid_witness[..valid_witness.len() - 1].to_vec(),
+    );
+    assert!(matches!(
+        store.find_verified(&id),
+        Err(Error::Corruption(_))
+    ));
+
+    // 2. Single-bit flip in the sealed witness payload fails closed with Corruption.
+    let mut flipped = valid_witness.clone();
+    flipped[valid_witness.len() / 2] ^= 0x01;
+    mock_tables.overwrite_witness(&cluster, &id, 0, flipped);
+    assert!(matches!(
+        store.find_verified(&id),
+        Err(Error::Corruption(_))
+    ));
+
+    // 3. Trailing garbage bytes fail closed with Corruption.
+    let mut trailing = valid_witness.clone();
+    trailing.push(0xAA);
+    mock_tables.overwrite_witness(&cluster, &id, 0, trailing);
+    assert!(matches!(
+        store.find_verified(&id),
+        Err(Error::Corruption(_))
+    ));
+
+    // 4. Restoring the intact sealed witness passes verification again.
+    mock_tables.overwrite_witness(&cluster, &id, 0, valid_witness);
+    let restored = store
+        .find_verified(&id)?
+        .expect("restored witness must verify");
+    assert_eq!(restored.id, vol.id);
+    assert_eq!(restored.routes[0].epoch, 2);
+    Ok(())
+}

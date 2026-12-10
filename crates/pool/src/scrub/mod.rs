@@ -8,10 +8,7 @@ mod tier2;
 #[cfg(test)]
 mod tests;
 
-use contracts::{
-    events::{CloudEvent, EventSeverity},
-    slab::SlabId,
-};
+use contracts::events::{CloudEvent, EventSeverity};
 use model::{Error, Result, io};
 use parking_lot::Mutex;
 use replication::SlabFabric;
@@ -171,11 +168,20 @@ pub struct ScrubReport {
     pub events: Vec<CloudEvent>,
 }
 
-#[derive(Default)]
-struct ScrubCursors {
-    extent_offset: usize,
-    locator_after: Option<Vec<u8>>,
-    slab_after: Option<SlabId>,
+impl ScrubReport {
+    /// Saturating-add counters and append findings and events in their original order.
+    pub fn merge(&mut self, other: Self) {
+        self.extents_checked = self.extents_checked.saturating_add(other.extents_checked);
+        self.shards_checked = self.shards_checked.saturating_add(other.shards_checked);
+        self.corruptions_detected = self
+            .corruptions_detected
+            .saturating_add(other.corruptions_detected);
+        self.corruptions_repaired = self
+            .corruptions_repaired
+            .saturating_add(other.corruptions_repaired);
+        self.findings.extend(other.findings);
+        self.events.extend(other.events);
+    }
 }
 
 /// Bounded `P2` idle bit-rot scrubber over a shard's `volume::Store`,
@@ -184,7 +190,8 @@ pub struct BitRotScrubber {
     store: Arc<volume::Store>,
     config: ScrubConfig,
     dynamic_iops_limit: Arc<AtomicU32>,
-    cursors: Mutex<ScrubCursors>,
+    local_pages: Mutex<Option<volume::tree::PageCursor>>,
+    tier2_progress: Mutex<tier2::Tier2Progress>,
     event_seq: AtomicU64,
 }
 
@@ -201,7 +208,8 @@ impl BitRotScrubber {
             store,
             config,
             dynamic_iops_limit: Arc::new(AtomicU32::new(0)),
-            cursors: Mutex::new(ScrubCursors::default()),
+            local_pages: Mutex::new(None),
+            tier2_progress: Mutex::new(tier2::Tier2Progress::default()),
             event_seq: AtomicU64::new(1),
         })
     }
@@ -249,19 +257,7 @@ impl BitRotScrubber {
     pub fn scrub_once(&self, fabric: Option<&SlabFabric>) -> Result<ScrubReport> {
         let mut combined = self.scrub_extents()?;
         if let Some(fabric) = fabric {
-            let tier2 = self.scrub_tier2_stripes(fabric)?;
-            combined.extents_checked = combined
-                .extents_checked
-                .saturating_add(tier2.extents_checked);
-            combined.shards_checked = combined.shards_checked.saturating_add(tier2.shards_checked);
-            combined.corruptions_detected = combined
-                .corruptions_detected
-                .saturating_add(tier2.corruptions_detected);
-            combined.corruptions_repaired = combined
-                .corruptions_repaired
-                .saturating_add(tier2.corruptions_repaired);
-            combined.findings.extend(tier2.findings);
-            combined.events.extend(tier2.events);
+            combined.merge(self.scrub_tier2_stripes(fabric)?);
         }
         Ok(combined)
     }

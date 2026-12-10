@@ -17,53 +17,14 @@ pub(crate) fn live_set(
     policy: TracePolicy<'_>,
     stats: &mut Stats,
 ) -> Result<()> {
-    // 1. Trace all authoritative live receipts (Objects, Files, Protocol state, Branches, WORM).
+    // 1. Trace all authoritative live receipts (Objects, Files, Protocol state, Branches, WORM),
+    //    including committed base stages retained by branch/WORM pins in one shared stage scan.
     crate::roots::visit_live_receipts(source, &mut |root| {
         (policy.check)()?;
         mark_root_receipt(source, marks, root, stats)
     })?;
 
-    // 2b. Retain committed slab-backed base stages created at or before active branch/WORM pins.
-    let branch_pin = crate::branch::max_active_pin_generation(source)?;
-    let worm_pin = crate::backup::max_worm_pin_generation(source)?;
-    let max_pin_gen = match (branch_pin, worm_pin) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    if let Some(pin_gen) = max_pin_gen {
-        let stage_prefix = native::kind_prefix(native::STAGE);
-        if source.may_contain_prefix(&stage_prefix) {
-            let mut pinned_scan = source.try_clone()?.export(Some(&stage_prefix))?;
-            while let Some(row) = pinned_scan.next_row()? {
-                (policy.check)()?;
-                if !row.key().starts_with(&stage_prefix) {
-                    break;
-                }
-                let (dataset, id) = native::decode_stage(row.key())?;
-                let stage = native::Stage::decode(row.value())?;
-                if stage.kind != native::StageKind::Committed
-                    || stage.logical == 0
-                    || native::retired(source, dataset, id)?.is_some()
-                {
-                    continue;
-                }
-                let body = stage.manifest_id(id);
-                let first_key = native::manifest_prefix(dataset, body);
-                let mut mscan = source.try_clone()?.export(Some(&first_key))?;
-                if let Some(mrow) = mscan.next_row()?
-                    && mrow.key().starts_with(&first_key)
-                    && let Ok(block) = native::Block::decode(mrow.value())
-                    && block.store_generation != 0
-                    && block.store_generation <= pin_gen
-                {
-                    mark_operation(source, marks, dataset, id, &stage, stats)?;
-                }
-            }
-        }
-    }
-
-    // 3. Retain in-flight Pending & Prepared blob stages.
+    // 2. Retain in-flight Pending & Prepared blob stages.
     let stage_prefix = native::kind_prefix(native::STAGE);
     let mut stages = source.try_clone()?.export(Some(&stage_prefix))?;
     while let Some(row) = stages.next_row()? {
@@ -85,7 +46,7 @@ pub(crate) fn live_set(
     }
     drop(stages);
 
-    // 4. Trace checkpointed block sector journal pins if present.
+    // 3. Trace checkpointed block sector journal pins if present.
     if policy.has_block_references {
         let prefix = crate::block::approval::ROOT_PREFIX;
         let mut sectors = source.try_clone()?.export(Some(prefix))?;
@@ -102,13 +63,13 @@ pub(crate) fn live_set(
         }
     }
 
-    // 5. Trace checkpointed block pins inside active `\x82br/` overlays.
+    // 4. Trace checkpointed block pins inside active `\x82br/` overlays.
     crate::branch::visit_branch_block_references(source, &mut |address| {
         (policy.check)()?;
         mark_block_pin(source, marks, address)
     })?;
 
-    // 6. Trace registered external `ExtentRootVisitor` domains (Table, RDB, SQS, etc.)
+    // 5. Trace registered external `ExtentRootVisitor` domains (Table, RDB, SQS, etc.)
     //    so GC and reverse-scrubbing validate 100% of live `SlabPort` `ExtentPtr` roots.
     let store_id = Some(source.id());
     for visitor in policy.extent_visitors {

@@ -287,12 +287,53 @@ pub(super) fn encode_pin(w: &mut BinaryWriter, cid: ContentId, count: u64) {
     }
 }
 
+impl StripeRecord {
+    /// Check parallel shard metadata before exposing it in physical shard order.
+    pub fn validated_shards(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = (&ShardLoc, Option<u64>, ChunkId)> + Clone> {
+        self.header.validate()?;
+        let total = self.header.profile.total_shards();
+        if self.location.slab_id != self.header.slab_id || self.location.primary_node.is_empty() {
+            return Err(Error::Corruption(
+                "StripeRecord location disagrees with header or lacks primary".into(),
+            ));
+        }
+        if self.location.shards.len() != total
+            || self.shard_disk_offsets.len() != total
+            || self.shard_digests.len() != total
+        {
+            return Err(Error::Corruption(
+                "StripeRecord shard counts disagree with profile".into(),
+            ));
+        }
+        if self
+            .location
+            .shards
+            .iter()
+            .enumerate()
+            .any(|(slot, shard)| slot != usize::from(shard.index))
+        {
+            return Err(Error::Corruption(
+                "StripeRecord shard index disagrees with slot".into(),
+            ));
+        }
+        Ok(self
+            .location
+            .shards
+            .iter()
+            .zip(self.shard_disk_offsets.iter().copied())
+            .zip(self.shard_digests.iter().copied())
+            .map(|((loc, offset), digest)| (loc, offset, digest)))
+    }
+}
+
 pub(super) fn encode_stripe_record(
     w: &mut BinaryWriter,
     rec: &StripeRecord,
     include_location: bool,
 ) -> Result<()> {
-    rec.header.validate()?;
+    let shards = rec.validated_shards()?;
     w.write_u8(if include_location {
         STRIPE_REC_FULL
     } else {
@@ -314,23 +355,19 @@ pub(super) fn encode_stripe_record(
     let shard_count = u8::try_from(rec.location.shards.len())
         .map_err(|_| Error::InvalidArgument("shard count exceeds u8".into()))?;
     w.write_u8(shard_count);
-    for (idx, shard) in rec.location.shards.iter().enumerate() {
+    for (shard, offset, digest) in shards {
         if include_location {
             w.write_u8(shard.index);
             w.write_bytes(&shard.replica);
             w.write_str_u16(&shard.node, 256, "shard_node", Endian::Big)?;
         }
-        match rec.shard_disk_offsets.get(idx).copied().flatten() {
+        match offset {
             Some(off) => {
                 w.write_u8(1);
                 w.write_u64_be(off);
             }
             None => w.write_u8(0),
         }
-        let digest = rec
-            .shard_digests
-            .get(idx)
-            .ok_or_else(|| Error::Corruption("missing shard digest".into()))?;
         w.write_bytes(&digest.0);
     }
     Ok(())
@@ -359,7 +396,6 @@ fn decode_stripe_record(
         shard_bytes: r.read_u32_be()?,
         profile: ErasureProfile::decode_fields(r)?,
     };
-    header.validate()?;
 
     let existing_loc = if !include_location {
         Some(Arc::clone(locations.get(&header.slab_id).ok_or_else(
@@ -406,26 +442,24 @@ fn decode_stripe_record(
 
     let location = match existing_loc {
         Some(loc) => loc,
-        None => {
-            if primary_node.is_empty() || shards.is_empty() {
-                return Err(Error::Corruption("StripeRecord SlabLoc empty".into()));
-            }
-            let arc = Arc::new(SlabLoc {
-                slab_id: header.slab_id,
-                primary_node,
-                primary_replica,
-                shards,
-            });
-            locations.insert(header.slab_id, Arc::clone(&arc));
-            arc
-        }
+        None => Arc::new(SlabLoc {
+            slab_id: header.slab_id,
+            primary_node,
+            primary_replica,
+            shards,
+        }),
     };
-    Ok(StripeRecord {
+    let record = StripeRecord {
         header,
         location,
         shard_disk_offsets,
         shard_digests,
-    })
+    };
+    let _ = record.validated_shards()?;
+    if include_location {
+        locations.insert(header.slab_id, Arc::clone(&record.location));
+    }
+    Ok(record)
 }
 
 fn read_ptr(r: &mut BinaryReader<'_>, label: &'static str) -> Result<ExtentPtr> {
@@ -508,3 +542,6 @@ fn decode_frame_bytes(
     }
     decode_wal_ops(&signed[WAL_HEADER_BYTES..], locations)
 }
+
+#[cfg(test)]
+mod tests;

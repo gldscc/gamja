@@ -1,3 +1,7 @@
+mod pages;
+
+pub use pages::{PageCursor, PageVisit};
+
 use super::{
     MAX_SCAN, RowCandidate, ScanPage, Tree,
     node::{self, Child, Entry, Key, Node, Value},
@@ -558,56 +562,6 @@ impl Tree {
             entries,
             next_cursor,
         })
-    }
-    pub fn visit_pages<R: PageRead + ?Sized>(
-        &self,
-        reader: &R,
-        mut visitor: impl FnMut(Address) -> Result<()>,
-    ) -> Result<()> {
-        let Some(root) = self.root else { return Ok(()) };
-        let root = path::load(reader, root, Bounds::default(), None, std::iter::empty(), 0)?;
-        let mut frames = vec![root];
-        while let Some((frame, node)) = frames.last_mut() {
-            // The child index advances before descent, so zero marks the first visit.
-            if frame.index == 0 {
-                visitor(frame.address)?;
-                match node {
-                    Node::Leaf(entries) => {
-                        for entry in entries {
-                            entry.key.visit(reader, &mut visitor)?;
-                            entry.value.visit(reader, &mut visitor)?;
-                        }
-                    }
-                    Node::Branch { children, .. } => {
-                        for child in children {
-                            child.min.visit(reader, &mut visitor)?;
-                        }
-                    }
-                }
-            }
-            let Node::Branch { level, children } = node else {
-                frames.pop();
-                continue;
-            };
-            let Some(child) = children.get(frame.index) else {
-                frames.pop();
-                continue;
-            };
-            let address = child.address;
-            let bounds = frame.bounds.child(children, frame.index);
-            let expected = Some(*level - 1);
-            frame.index += 1;
-            let child = path::load(
-                reader,
-                address,
-                bounds,
-                expected,
-                frames.iter().map(|(frame, _)| frame.address),
-                frames.len(),
-            )?;
-            frames.push(child);
-        }
-        Ok(())
     }
 }
 

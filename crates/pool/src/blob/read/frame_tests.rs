@@ -248,7 +248,7 @@ fn frame_receipt_or_terminal_mismatch_and_canceled_sink_withhold_final_chunk_and
         .transaction(|tx| {
             tx.put(&key, &stage.encode())?;
             tx.put(
-                &keys::manifest(
+                &keys::manifest_key(
                     receipt.dataset_id,
                     receipt.operation_id,
                     receipt.logical_bytes,

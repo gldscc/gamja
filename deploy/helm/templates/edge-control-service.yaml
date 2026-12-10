@@ -1,0 +1,23 @@
+{{- if include "gamja.edgeControlEnabled" . }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-edge-control
+  labels:
+    {{- include "gamja.componentLabels" (list . "edge-control") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.componentSelector" (list . "edge-control") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ int .Values.edgeControl.port }}
+      targetPort: http
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+    - name: metrics
+      port: {{ int .Values.edgeControl.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

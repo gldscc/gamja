@@ -17,7 +17,39 @@ macro_rules! stubs {
     };
 }
 
+// Pause one backend response after its snapshot has been taken.
+#[derive(Default)]
+struct PauseOnce(parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+
+impl PauseOnce {
+    fn arm(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.0.lock() = Some(rx);
+        tx
+    }
+
+    fn checkpoint(&self) {
+        let pause = self.0.lock().take();
+        if let Some(rx) = pause {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("backend response released");
+        }
+    }
+}
+
+fn wait_for(mut ready: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "callers failed to rendezvous"
+        );
+        std::thread::yield_now();
+    }
+}
+
 struct CountingCatalog {
+    pause: PauseOnce,
     shares: RwLock<Vec<Container>>,
     conflicts: RwLock<Vec<u64>>,
     calls: AtomicUsize,
@@ -26,6 +58,7 @@ struct CountingCatalog {
 impl CountingCatalog {
     fn new(s: Vec<Container>) -> Self {
         Self {
+            pause: PauseOnce::default(),
             shares: RwLock::new(s),
             conflicts: RwLock::new(vec![]),
             calls: 0.into(),
@@ -40,11 +73,13 @@ impl CountingCatalog {
 impl CatalogDirectory for CountingCatalog {
     fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
         self.calls.fetch_add(1, Ordering::AcqRel);
-        Ok(if kind == ContainerKind::Share {
+        let shares = if kind == ContainerKind::Share {
             self.shares.read().clone()
         } else {
             vec![]
-        })
+        };
+        self.pause.checkpoint();
+        Ok(shares)
     }
 
     fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
@@ -64,6 +99,8 @@ impl CatalogDirectory for CountingCatalog {
 }
 
 struct CountingFiles {
+    pause: PauseOnce,
+    fail: AtomicBool,
     dataset: u64,
     root: u64,
     exports: AtomicUsize,
@@ -76,6 +113,8 @@ impl CountingFiles {
         Arc::new(Self {
             dataset,
             root,
+            pause: PauseOnce::default(),
+            fail: false.into(),
             exports: 0.into(),
             mkdirs: 0.into(),
             uploads: 0.into(),
@@ -105,6 +144,10 @@ fn dir_attrs(inode: u64) -> FileAttributes {
 impl FilesMetaPort for CountingFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.exports.fetch_add(1, Ordering::AcqRel);
+        self.pause.checkpoint();
+        if self.fail.swap(false, Ordering::AcqRel) {
+            return Err(FilesError::io("transient"));
+        }
         Ok(FilesExportInfo {
             export_id: [1; 16],
             root: self.root,
@@ -347,4 +390,99 @@ fn policy_enforces_read_only_max_file_bytes_and_conditional_overwrite() {
     let cond_move =
         bounded.move_conditional("docs", "ok.txt", "1:1:1", "dst.txt", Some("2:1:1"), &cancel);
     assert!(matches!(cond_move, Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn share_cold_readers_join_their_generation_even_with_zero_ttl() {
+    let cat = CountingCatalog::new(vec![share("old", 1, 0)]);
+    let cache = ContainerListCache::new(ContainerKind::Share, Duration::ZERO);
+    let release = cat.pause.arm();
+    std::thread::scope(|scope| {
+        let read = || cache.get_or_load(&cat).unwrap();
+        let leader = scope.spawn(read);
+        // Wait until the old snapshot is held by the paused backend.
+        wait_for(|| cat.pause.0.lock().is_none());
+        let follower = scope.spawn(read);
+        wait_for(|| cache.callers() == 2);
+        cache.invalidate();
+        *cat.shares.write() = vec![share("new", 2, 0)];
+        cache.set_ttl(SHARE_CACHE_TTL);
+        assert_eq!(read().0[0].dataset, 2);
+        release.send(()).unwrap();
+        for handle in [leader, follower] {
+            let (items, hit) = handle.join().unwrap();
+            assert_eq!((items[0].dataset, hit), (1, false));
+        }
+        let (items, hit) = read();
+        assert_eq!((items[0].dataset, hit, cat.calls()), (2, true, 2));
+    });
+}
+
+#[test]
+fn export_readers_join_per_dataset_and_removal_detaches_old_generation() {
+    let cache = ExportInfoCache::new();
+    let old = CountingFiles::new(1, 10);
+    let old_port: Arc<dyn FilesPort> = old.clone();
+    let new: Arc<dyn FilesPort> = CountingFiles::new(1, 20);
+    let other: Arc<dyn FilesPort> = CountingFiles::new(2, 30);
+    let key = DatasetId(1);
+    let release = old.pause.arm();
+    std::thread::scope(|scope| {
+        let read = || cache.get_or_load(key, &old_port).unwrap().root;
+        let leader = scope.spawn(read);
+        wait_for(|| old.pause.0.lock().is_none());
+        let follower = scope.spawn(read);
+        wait_for(|| cache.callers(key) == 2);
+        assert_eq!(cache.get_or_load(DatasetId(2), &other).unwrap().root, 30);
+        cache.remove(key);
+        assert_eq!(cache.get_or_load(key, &new).unwrap().root, 20);
+        release.send(()).unwrap();
+        for handle in [leader, follower] {
+            assert_eq!(handle.join().unwrap(), 10);
+        }
+        assert_eq!(read(), 20);
+        assert_eq!(old.exports.load(Ordering::Acquire), 1);
+    });
+}
+
+#[test]
+fn transient_export_failure_reaches_all_waiters_and_next_lookup_retries() {
+    let cache = ExportInfoCache::new();
+    let files = CountingFiles::new(1, 10);
+    let port: Arc<dyn FilesPort> = files.clone();
+    let key = DatasetId(1);
+    files.fail.store(true, Ordering::Release);
+    let release = files.pause.arm();
+    std::thread::scope(|scope| {
+        let read = || cache.get_or_load(key, &port);
+        let leader = scope.spawn(read);
+        wait_for(|| files.pause.0.lock().is_none());
+        let follower = scope.spawn(read);
+        wait_for(|| cache.callers(key) == 2);
+        release.send(()).unwrap();
+        for handle in [leader, follower] {
+            assert!(handle.join().unwrap().is_err());
+        }
+        assert_eq!(read().unwrap().root, 10);
+        assert_eq!(files.exports.load(Ordering::Acquire), 2);
+    });
+}
+
+#[test]
+fn removed_export_stays_cold_after_detached_response() {
+    let cache = ExportInfoCache::new();
+    let key = DatasetId(1);
+    let files = CountingFiles::new(1, 10);
+    let port: Arc<dyn FilesPort> = files.clone();
+    let release = files.pause.arm();
+    std::thread::scope(|scope| {
+        let read = || cache.get_or_load(key, &port).unwrap();
+        let pending = scope.spawn(read);
+        wait_for(|| files.pause.0.lock().is_none());
+        cache.remove(key);
+        release.send(()).unwrap();
+        pending.join().unwrap();
+        read();
+        assert_eq!(files.exports.load(Ordering::Acquire), 2);
+    });
 }

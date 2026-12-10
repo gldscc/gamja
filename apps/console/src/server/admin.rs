@@ -230,6 +230,7 @@ impl ConsoleAdminNode {
             shield,
             cfg: core.router_cfg.clone(),
             drain_timeout: core.drain_timeout,
+            tls: core.tls.clone(),
         })
         .await?;
         let quiesce: Vec<QuiesceStep> = vec![Box::new(move |deadline| {
