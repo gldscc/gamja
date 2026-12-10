@@ -262,6 +262,7 @@ impl ConsensusEngine {
         let total_peers = self.peers.len();
         let quorum = self.config.quorum();
         let deadline = Instant::now() + Duration::from_millis(350);
+        let probe = self.ephemeral.begin_peer_probe();
         let rx = self.dispatcher.dispatch_heartbeat(hb, deadline);
 
         let mut acks = 1usize;
@@ -288,8 +289,11 @@ impl ConsensusEngine {
                         return;
                     }
                     acks += 1;
-                    self.ephemeral
-                        .record_peer_reachable(peer.replica_id, reply.durable_order);
+                    self.ephemeral.record_peer_reachable(
+                        peer.replica_id,
+                        probe,
+                        reply.durable_order,
+                    );
                     if let Some(from_order) = repair_from(
                         &self.store,
                         my_last_order,
@@ -300,7 +304,8 @@ impl ConsensusEngine {
                     }
                 }
                 Ok((peer, Err(_))) => {
-                    self.ephemeral.record_peer_unreachable(peer.replica_id);
+                    self.ephemeral
+                        .record_peer_unreachable(peer.replica_id, probe);
                 }
                 Err(_) => break,
             }

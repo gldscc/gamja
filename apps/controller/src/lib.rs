@@ -28,7 +28,7 @@ mod tree;
 
 pub use planes::{
     DurableControlPlane, EphemeralControlPlane, EphemeralRuntime, PeerHealth, PeerHealthTable,
-    SelfReplicaView,
+    PeerProbeEpoch, SelfReplicaView,
 };
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster, validate_ensemble};

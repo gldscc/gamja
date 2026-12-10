@@ -330,6 +330,7 @@ impl ConsensusEngine {
         let quorum = self.config.quorum();
         let total_peers = self.peers.len();
         let deadline = Instant::now() + Duration::from_millis(1_200);
+        let probe = self.ephemeral.begin_peer_probe();
         let rx = self
             .dispatcher
             .dispatch_replicate(Arc::clone(batch), deadline);
@@ -346,7 +347,8 @@ impl ConsensusEngine {
                 Ok((peer_id, PeerReplicateResult::Accepted { durable_order })) => {
                     received += 1;
                     acks += 1;
-                    self.ephemeral.record_peer_reachable(peer_id, durable_order);
+                    self.ephemeral
+                        .record_peer_reachable(peer_id, probe, durable_order);
                     if acks >= quorum {
                         self.state.lock().last_quorum_ack = Instant::now();
                         return Ok(());
@@ -361,7 +363,7 @@ impl ConsensusEngine {
                 }
                 Ok((peer_id, PeerReplicateResult::Unavailable)) => {
                     received += 1;
-                    self.ephemeral.record_peer_unreachable(peer_id);
+                    self.ephemeral.record_peer_unreachable(peer_id, probe);
                 }
                 Err(_) => break,
             }
