@@ -40,7 +40,7 @@ use contracts::{
 use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
 use placement::replication::{
-    AgentTargetOptions, ReplicaTarget, claim_unique_target_pool, plan_quorum_group,
+    AgentTargetOptions, ReplicaTarget, assign_unique_target_pools, plan_quorum_group,
     replica_target_from_agent,
 };
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
@@ -103,7 +103,7 @@ fn allocate_replica_group_inner(
         .filter(|a| a.role != ReplicaRole::Follower)
         .cloned()
         .collect();
-    let all_targets = build_replica_targets(&agents);
+    let all_targets = build_replica_targets(&agents)?;
     let healthy_nodes: BTreeSet<&str> = all_targets
         .iter()
         .filter(|t| !t.draining && !t.unhealthy)
@@ -506,11 +506,10 @@ fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
-    let mut seen_pools = BTreeSet::new();
+fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Result<Vec<ReplicaTarget>> {
     let mut out = Vec::with_capacity(agents.len());
     for agent in agents {
-        let mut target = match replica_target_from_agent(agent, AgentTargetOptions::default()) {
+        let target = match replica_target_from_agent(agent, AgentTargetOptions::default()) {
             Ok(target) => target,
             Err(err) => {
                 model::log::warn(
@@ -525,12 +524,10 @@ fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
                 continue;
             }
         };
-        if !claim_unique_target_pool(&mut target, &mut seen_pools) {
-            continue;
-        }
         out.push(target);
     }
-    out
+    assign_unique_target_pools(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -670,7 +667,7 @@ mod tests {
             invalid_media,
             invalid_tier,
         ];
-        let targets = build_replica_targets(&agents);
+        let targets = build_replica_targets(&agents)?;
         assert_eq!(targets.len(), 4, "invalid metadata records must be skipped");
 
         assert_eq!(
@@ -708,6 +705,43 @@ mod tests {
         );
         assert!(targets[3].draining);
         assert!(!targets[3].unhealthy);
+
+        let mut invalid = (*mk_agent(5, NodeState::Active, Some("tape"), None)).clone();
+        invalid.pool_id = valid.pool_id.clone();
+        let invalid = Arc::new(invalid);
+        for agents in [
+            [Arc::clone(&valid), Arc::clone(&invalid)],
+            [Arc::clone(&invalid), Arc::clone(&valid)],
+        ] {
+            assert_eq!(
+                build_replica_targets(&agents)?,
+                vec![replica_target_from_agent(
+                    &valid,
+                    AgentTargetOptions::default()
+                )?],
+            );
+        }
+        let mut occupying = (*mk_agent(7, NodeState::Active, Some("nvme"), None)).clone();
+        occupying.pool_id = invalid.replica_id.to_hex();
+        let occupying = Arc::new(occupying);
+        let expected = vec![
+            replica_target_from_agent(&valid, AgentTargetOptions::default())?,
+            replica_target_from_agent(&occupying, AgentTargetOptions::default())?,
+        ];
+        for agents in [
+            [
+                Arc::clone(&invalid),
+                Arc::clone(&valid),
+                Arc::clone(&occupying),
+            ],
+            [
+                Arc::clone(&valid),
+                Arc::clone(&occupying),
+                Arc::clone(&invalid),
+            ],
+        ] {
+            assert_eq!(build_replica_targets(&agents)?, expected);
+        }
         Ok(())
     }
 }

@@ -1,8 +1,10 @@
 //! Canonical `AgentRecord` -> `ReplicaTarget` translation shared by controller and agent.
 
-use super::{MediaClass, ReplicaTarget, TierRole, default_primary_affinity};
+use super::{
+    MAX_REPLICATION_TARGETS, MediaClass, ReplicaTarget, TierRole, default_primary_affinity,
+};
 use contracts::{agent::NodeState, controller::AgentRecord};
-use model::Result;
+use model::{Error, Result};
 use std::collections::BTreeSet;
 
 /// Canonical conservative capacity placeholder (`100 GiB`) used when an
@@ -120,20 +122,36 @@ pub fn replica_target_from_agent(
     Ok(target)
 }
 
-/// Disambiguate `target.pool` against already-claimed pool identifiers in a
-/// target inventory.
-///
-/// Returns `true` if the target was assigned a unique pool identifier and
-/// recorded in `seen_pools`, or `false` if both its pool ID and fallback
-/// replica hex ID were already claimed (duplicate replica entry).
-pub fn claim_unique_target_pool(
-    target: &mut ReplicaTarget,
-    seen_pools: &mut BTreeSet<String>,
-) -> bool {
-    if seen_pools.contains(&target.pool) {
-        target.pool = target.replica.to_hex();
+/// Assign unique pool IDs in inventory order, falling back to the replica ID
+/// when records share a pool. Callers must put canonical targets before any
+/// topology-only placeholders so placeholders cannot change live assignments.
+/// A duplicate replica or exhausted pool fallback invalidates the inventory;
+/// no target may be silently omitted to resolve either conflict.
+pub fn assign_unique_target_pools(targets: &mut [ReplicaTarget]) -> Result<()> {
+    if targets.len() > MAX_REPLICATION_TARGETS {
+        return Err(Error::InvalidArgument(
+            "replication target inventory exceeds maximum size".into(),
+        ));
     }
-    seen_pools.insert(target.pool.clone())
+    let mut seen_pools = BTreeSet::new();
+    let mut seen_replicas = BTreeSet::new();
+    for target in targets {
+        target.validate()?;
+        if !seen_replicas.insert(target.replica) {
+            return Err(Error::InvalidArgument(
+                "duplicate replica in replication target inventory".into(),
+            ));
+        }
+        if !seen_pools.insert(target.pool.clone()) {
+            target.pool = target.replica.to_hex();
+            if !seen_pools.insert(target.pool.clone()) {
+                return Err(Error::InvalidArgument(
+                    format!("pool ID and replica fallback collide for {}", target.pool).into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,24 +312,26 @@ mod tests {
     }
 
     #[test]
-    fn claim_unique_target_pool_disambiguates_shared_pool_and_skips_duplicate_replica() -> Result<()>
-    {
+    fn assign_unique_target_pools_disambiguates_shared_pool_and_rejects_collisions() -> Result<()> {
         let a1 = sample_agent(1);
         let mut a2 = sample_agent(2);
         a2.pool_id = a1.pool_id.clone();
 
-        let mut t1 = replica_target_from_agent(&a1, AgentTargetOptions::default())?;
-        let mut t2 = replica_target_from_agent(&a2, AgentTargetOptions::default())?;
-        let mut t2_dup = replica_target_from_agent(&a2, AgentTargetOptions::default())?;
+        let t1 = replica_target_from_agent(&a1, AgentTargetOptions::default())?;
+        let t2 = replica_target_from_agent(&a2, AgentTargetOptions::default())?;
+        let mut targets = [t1.clone(), t2.clone()];
+        assign_unique_target_pools(&mut targets)?;
+        assert_eq!(targets[0].pool, a1.pool_id);
+        assert_eq!(targets[1].pool, a2.replica_id.to_hex());
 
-        let mut seen = BTreeSet::new();
-        assert!(claim_unique_target_pool(&mut t1, &mut seen));
-        assert_eq!(t1.pool, a1.pool_id);
+        let mut duplicate = [t1.clone(), t2.clone(), t2.clone()];
+        assert!(assign_unique_target_pools(&mut duplicate).is_err());
 
-        assert!(claim_unique_target_pool(&mut t2, &mut seen));
-        assert_eq!(t2.pool, a2.replica_id.to_hex());
-
-        assert!(!claim_unique_target_pool(&mut t2_dup, &mut seen));
+        let mut a3 = sample_agent(3);
+        a3.pool_id = a2.replica_id.to_hex();
+        let t3 = replica_target_from_agent(&a3, AgentTargetOptions::default())?;
+        let mut exhausted = [t1, t3, t2];
+        assert!(assign_unique_target_pools(&mut exhausted).is_err());
         Ok(())
     }
 }
