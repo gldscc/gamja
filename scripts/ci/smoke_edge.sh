@@ -40,6 +40,8 @@ CARGO_HOME_DIR="${GAMJA_SMOKE_CARGO_HOME:-${WORK}/cargo-home}"
 PROJECT="gamja-smoke"
 HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
 ADMIN_HTTPS_PORT="${GAMJA_SMOKE_ADMIN_HTTPS_PORT:-8445}"
+PGWIRE_PORT="${GAMJA_SMOKE_PGWIRE_PORT:-15432}"
+KVSTORE_PORT="${GAMJA_SMOKE_KVSTORE_PORT:-16379}"
 # component dir : cargo package : binary : image (matching compose.yaml's `*_IMAGE` defaults).
 COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:gamja-controller:local
   agent:gamja-agent:gamja-agent:gamja-agent:local
@@ -192,6 +194,8 @@ write_env() {
   chmod 0444 "${WORK}/secrets/admin-password"
   set_env GAMJA_BOOTSTRAP_PASSWORD_FILE "${WORK}/secrets/admin-password"
   set_env GAMJA_HTTPS_PORT "${HTTPS_PORT}"
+  set_env GAMJA_EDGE_PGWIRE_PORT "${PGWIRE_PORT}"
+  set_env GAMJA_EDGE_KVSTORE_TCP_PORT "${KVSTORE_PORT}"
   set_env GAMJA_PUBLIC_HOST "${PUBLIC_HOST}"
   set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
@@ -281,6 +285,30 @@ assert_public_tls_hostname() {
   curl -sS --noproxy '*' --cacert "${WORK}/control-ca.crt" "${RESOLVE[@]}" \
     --max-time 20 -o /dev/null "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/console/" \
     || fail "control TLS certificate does not verify for admin host ${ADMIN_HOST}"
+}
+
+# The RDB profile must answer a pgwire startup over the public TLS listener and the
+# private, enrolled mTLS upstream. No database password or query is needed for the
+# first PostgreSQL authentication/error frame.
+assert_pgwire_tls_route() {
+  python3 - "${PGWIRE_PORT}" "${PUBLIC_HOST}" "${WORK}/data-ca.crt" <<'PYTHON'
+import socket
+import ssl
+import struct
+import sys
+
+port, host, ca = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+context = ssl.create_default_context(cafile=ca)
+with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+    raw.sendall(struct.pack("!II", 8, 80877103))  # PostgreSQL SSLRequest
+    if raw.recv(1) != b"S":
+        raise SystemExit("data edge pgwire listener did not negotiate TLS")
+    with context.wrap_socket(raw, server_hostname=host) as tls:
+        params = b"user\0postgres\0database\0postgres\0\0"
+        tls.sendall(struct.pack("!II", 8 + len(params), 196608) + params)
+        if tls.recv(1) not in (b"R", b"E"):
+            raise SystemExit("pgwire startup did not reach the private mTLS RDB gateway")
+PYTHON
 }
 
 # route NAME CODE_RE BODY_RE curl-args...: the status must match CODE_RE and, when BODY_RE is
@@ -425,12 +453,13 @@ main() {
   start_stack
   export_edge_bundles
   assert_public_tls_hostname
+  assert_pgwire_tls_route
   assert_routes
   assert_admin_login_and_mutation
   assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected
-  log "PASS: API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected"
+  log "PASS: verified public TLS hostname, pgwire TLS, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected"
 }
 
 main "$@"

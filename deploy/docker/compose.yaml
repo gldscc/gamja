@@ -679,6 +679,7 @@ services:
     environment:
       GAMJA_NODE_ID: ${GAMJA_GW_RDB_NODE_ID:-gamja-gw-rdb-1}
       GAMJA_RDB_BIND: 0.0.0.0:5432
+      GAMJA_RDB_TLS_MODE: edge_mtls
       GAMJA_RDB_DATA_API_BIND: 0.0.0.0:8086
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_RDB_REGION: ${GAMJA_RDB_REGION:-us-east-1}

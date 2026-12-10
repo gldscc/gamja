@@ -508,7 +508,9 @@
     "rdb": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["pgTlsMode"],
       "properties": {
+        "pgTlsMode": { "type": "string", "enum": ["edge_mtls"] },
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },

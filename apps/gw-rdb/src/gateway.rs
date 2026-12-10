@@ -9,7 +9,6 @@ use crate::{
         serve_data_api,
     },
     pgwire::{PgWireLimits, PgWireServer, serve_pgwire},
-    tls::load_pg_tls,
 };
 use contracts::rdb::RdbPort;
 use gateway_kit::{
@@ -52,8 +51,6 @@ impl RdbGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:5432` + `:8086` + `:9090`.
     pub async fn start(config: RdbGatewayConfig) -> Result<Self> {
         config.validate()?;
-        let pg_tls = load_pg_tls(&config.pg_tls)?;
-
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
         let (bootstrap_handle, data_tls) =
@@ -97,9 +94,9 @@ impl RdbGatewayNode {
             iam_verifier,
             config.cluster.clone(),
             config.pg_tls.mode,
-            pg_tls,
+            data_tls.clone(),
             PgWireLimits::new(req_timeout),
-        );
+        )?;
         let secret_resolver: Option<Arc<dyn SecretResolver>> = config
             .id_vault_url
             .as_deref()

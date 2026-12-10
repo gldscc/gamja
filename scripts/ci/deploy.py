@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deploy_edge import (  # noqa: E402
@@ -928,6 +929,11 @@ def check_helm(bin_dir: Path):
     check_helm_id_vault(bin_dir)
     check_helm_function(bin_dir)
     check_helm_edge_data(render_helm_docs, bin_dir)
+    rdb_docs = render_helm_docs("--set", "rdb.enabled=true")
+    rdb_config = next(d["data"]["gw-rdb.toml"] for d in rdb_docs
+                      if d["kind"] == "ConfigMap" and "gw-rdb.toml" in d.get("data", {}))
+    if tomllib.loads(rdb_config).get("pg_tls") != {"mode": "edge_mtls"}:
+        raise SystemExit("Helm gamja-gw-rdb pgwire must use only enrolled Edge mTLS")
 
 
 def main():

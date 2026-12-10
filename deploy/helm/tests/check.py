@@ -660,6 +660,7 @@ def check_agent_gateway_sqs_rdb_parity():
     assert 'region = "ap-northeast-2"' in cm["gw-sqs.toml"], cm["gw-sqs.toml"]
     assert 'region = "eu-west-1"' in cm["gw-rdb.toml"], cm["gw-rdb.toml"]
     assert 'cluster = "analytics"' in cm["gw-rdb.toml"], cm["gw-rdb.toml"]
+    assert tomllib.loads(cm["gw-rdb.toml"])["pg_tls"] == {"mode": "edge_mtls"}, cm["gw-rdb.toml"]
 
 
 def main():
@@ -978,6 +979,7 @@ def main():
         {"s3": {"drainTimeoutSeconds": 10}},  # < requestTimeoutSeconds + 2
         {"s3": {"maxSpoolBytes": 1024}},  # < maxObjectBytes
         {"nfs": {"enabled": True}},  # missing allowedPeers
+        {"rdb": {"enabled": True, "pgTlsMode": "direct"}},  # no plaintext pgwire in Helm
         {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
         {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
         {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},

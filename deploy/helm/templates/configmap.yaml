@@ -353,6 +353,9 @@ data:
     request_timeout_seconds = {{ int64 .Values.rdb.requestTimeoutSeconds }}
     drain_timeout_seconds = {{ int64 .Values.rdb.drainTimeoutSeconds }}
 
+    [pg_tls]
+    mode = {{ .Values.rdb.pgTlsMode | quote }}
+
     [auth]
     public_origin = {{ .Values.auth.publicOrigin | quote }}
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}

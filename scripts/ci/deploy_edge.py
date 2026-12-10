@@ -100,6 +100,7 @@ def check_edge_services(label: str, services: dict, published_ports=None,
     if rdb is not None:
         rdb_env = rdb.get("environment") or {}
         if (rdb_env.get("GAMJA_RDB_BIND") != "0.0.0.0:5432"
+                or rdb_env.get("GAMJA_RDB_TLS_MODE") != "edge_mtls"
                 or rdb_env.get("GAMJA_CERT_DNS") != "gamja-gw-rdb"
                 or "gamja-internal" not in (rdb.get("networks") or {})
                 or rdb.get("ports")):

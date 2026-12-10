@@ -14,7 +14,7 @@ use common::{
     send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
-use gamja_gw_rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig};
+use gamja_gw_rdb::{PgTlsMode, RdbGatewayConfig};
 use pki::now_secs;
 use serde_json::json;
 
@@ -959,56 +959,32 @@ fn config_env_overrides_and_validation_rules() {
     });
     assert!(bad_ports.is_err());
 
-    // Reject half-configured TLS (cert without key).
-    let bad_tls = RdbGatewayConfig::from_env_with(|k| match k {
-        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
-        _ => None,
-    });
-    assert!(bad_tls.is_err());
-
-    // Default direct TLS mode accepts cert + key without a client CA.
-    let direct_tls = RdbGatewayConfig::from_env_with(|k| match k {
-        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
-        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
-        _ => None,
-    })
-    .unwrap();
-    assert_eq!(direct_tls.pg_tls.mode, PgTlsMode::Direct);
-    assert!(direct_tls.pg_tls.ca_file.is_none());
-
-    // Direct TLS mode fails closed if ca_file is set without edge_mtls mode.
-    let direct_with_ca = RdbGatewayConfig::from_env_with(|k| match k {
-        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
-        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
-        "GAMJA_RDB_TLS_CA" => Some("/etc/gamja/ca.crt".into()),
-        _ => None,
-    });
-    assert!(direct_with_ca.is_err());
-
-    // Explicit edge_mtls mode fails closed without ca_file.
-    let edge_missing_ca = RdbGatewayConfig::from_env_with(|k| match k {
-        "GAMJA_RDB_TLS_MODE" => Some("edge_mtls".into()),
-        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
-        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
-        _ => None,
-    });
-    assert!(edge_missing_ca.is_err());
-
-    // Explicit edge_mtls mode succeeds with cert + key + ca.
+    // Enrolled Edge mTLS is the default and accepts no separate PEM configuration.
+    assert_eq!(cfg.pg_tls.mode, PgTlsMode::EdgeMtls);
     let edge_mtls = RdbGatewayConfig::from_env_with(|k| match k {
-        "GAMJA_RDB_TLS_MODE" => Some("edge_mtls".into()),
-        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
-        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
-        "GAMJA_RDB_TLS_CA" => Some("/etc/gamja/ca.crt".into()),
+        model::env::RDB_TLS_MODE => Some("edge_mtls".into()),
         _ => None,
     })
     .unwrap();
     assert_eq!(edge_mtls.pg_tls.mode, PgTlsMode::EdgeMtls);
-    assert!(edge_mtls.pg_tls.ca_file.is_some());
+    for field in ["cert_file", "key_file", "ca_file"] {
+        let raw = format!("[pg_tls]\nmode = \"edge_mtls\"\n{field} = \"/etc/gamja/old.pem\"\n");
+        assert!(toml::from_str::<RdbGatewayConfig>(&raw).is_err());
+    }
+
+    // The only non-mTLS mode is an explicit loopback-only test mode.
+    assert!(
+        RdbGatewayConfig::from_env_with(|k| match k {
+            model::env::RDB_TLS_MODE => Some("direct".into()),
+            model::env::RDB_BIND => Some("0.0.0.0:5432".into()),
+            _ => None,
+        })
+        .is_err()
+    );
 
     // Reject unknown GAMJA_RDB_TLS_MODE values.
     let bad_mode = RdbGatewayConfig::from_env_with(|k| match k {
-        "GAMJA_RDB_TLS_MODE" => Some("bogus".into()),
+        model::env::RDB_TLS_MODE => Some("bogus".into()),
         _ => None,
     });
     assert!(bad_mode.is_err());
@@ -1219,60 +1195,9 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 }
 
 #[tokio::test]
-async fn pg_tls_direct_and_edge_mtls_gateway_startup_paths() {
+async fn pg_tls_gateway_uses_bootstrapped_identity_and_admits_only_edge() {
     let stack = LiveRdbStack::start().await;
-
-    // 1. Default direct TLS mode starts with cert + key (no client CA) and accepts direct clients.
-    let direct_gw = stack
-        .try_start_replica_gw_with_pg_tls(PgTlsSettings {
-            mode: PgTlsMode::Direct,
-            cert_file: Some(stack.pg_cert_path().to_path_buf()),
-            key_file: Some(stack.pg_key_path().to_path_buf()),
-            ca_file: None,
-        })
-        .await
-        .expect("direct TLS gateway startup must succeed without client CA");
-    let direct_addr = direct_gw.pg_addr();
-    let direct_tok = stack.superuser_iam_token(direct_addr.port());
-    let mut direct_client = PgTestClient::connect_direct_tls(
-        direct_addr,
-        &stack.ca_pem,
-        "postgres",
-        "postgres",
-        Some(&direct_tok),
-    )
-    .await
-    .expect("direct TLS client without client cert must authenticate");
-    let resp = direct_client.simple_query("SELECT 1").await;
-    assert!(resp.error_message.is_none(), "{resp:?}");
-    assert_eq!(resp.rows, vec![vec![Some("1".to_string())]]);
-    drop(direct_client);
-    direct_gw.shutdown().await.unwrap();
-
-    // 2. Explicit Edge mTLS mode fails closed at startup when client CA is missing.
-    let missing_ca = stack
-        .try_start_replica_gw_with_pg_tls(PgTlsSettings {
-            mode: PgTlsMode::EdgeMtls,
-            cert_file: Some(stack.pg_cert_path().to_path_buf()),
-            key_file: Some(stack.pg_key_path().to_path_buf()),
-            ca_file: None,
-        })
-        .await;
-    assert!(
-        missing_ca.is_err(),
-        "edge_mtls gateway startup must fail closed without client CA"
-    );
-
-    // 3. Explicit Edge mTLS mode accepts PeerRole::Edge and rejects missing or wrong-role certs.
-    let edge_gw = stack
-        .try_start_replica_gw_with_pg_tls(PgTlsSettings {
-            mode: PgTlsMode::EdgeMtls,
-            cert_file: Some(stack.pg_cert_path().to_path_buf()),
-            key_file: Some(stack.pg_key_path().to_path_buf()),
-            ca_file: Some(stack.pg_ca_path().to_path_buf()),
-        })
-        .await
-        .expect("edge_mtls gateway startup with CA must succeed");
+    let edge_gw = stack.start_replica_gw().await;
     let edge_addr = edge_gw.pg_addr();
     let edge_tok = stack.superuser_iam_token(edge_addr.port());
     let mut edge_client = PgTestClient::connect_tls(

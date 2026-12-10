@@ -559,6 +559,8 @@ rdb:
   enabled: false
   replicaCount: 1
   port: 5432
+  # The pgwire gateway consumes the same enrolled cluster identity as its HTTP listener.
+  pgTlsMode: edge_mtls
   dataApiPort: 8086
   metricsPort: 9090
   region: us-east-1
