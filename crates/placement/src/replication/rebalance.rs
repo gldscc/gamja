@@ -5,7 +5,10 @@ use crate::hierarchy::ClusterMap;
 use contracts::replication::ReplicaId;
 use contracts::slab::SlabLoc;
 use model::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 impl ClusterMap {
     /// Select replacement targets for `missing_indices` in an existing [`SlabLoc`].
@@ -84,12 +87,13 @@ impl ClusterMap {
 }
 
 /// Deterministically select replacement targets for `missing_indices` in an existing [`SlabLoc`].
-pub fn plan_shard_replacement(
+/// Owned inventories are moved into the map; borrowed inventories are copied once.
+pub fn plan_shard_replacement<'a>(
     slab_loc: &SlabLoc,
     shard_bytes: u64,
     epoch: u64,
     missing_indices: &[u8],
-    targets: &[ReplicaTarget],
+    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
     exclude_replicas: &BTreeSet<ReplicaId>,
 ) -> Result<Vec<PlannedShard>> {
     plan_shard_replacement_with_policy(
@@ -104,16 +108,17 @@ pub fn plan_shard_replacement(
 }
 
 /// Deterministically select replacement targets under an explicit [`PlacementPolicy`].
-pub fn plan_shard_replacement_with_policy(
+/// Owned inventories are moved into the map; borrowed inventories are copied once.
+pub fn plan_shard_replacement_with_policy<'a>(
     slab_loc: &SlabLoc,
     shard_bytes: u64,
     epoch: u64,
     missing_indices: &[u8],
-    targets: &[ReplicaTarget],
+    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
     exclude_replicas: &BTreeSet<ReplicaId>,
     policy: &PlacementPolicy,
 ) -> Result<Vec<PlannedShard>> {
-    let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
+    let cluster = ClusterMap::build(1, targets.into().into_owned(), BTreeMap::new())?;
     cluster.plan_replacement(
         slab_loc,
         shard_bytes,
