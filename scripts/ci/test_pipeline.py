@@ -202,11 +202,15 @@ class WorkflowTests(unittest.TestCase):
         return "\n".join(pipeline.validate_workflow_ssot(text))
 
     def test_pr_event_cannot_save_a_compiler_cache(self) -> None:
-        # (a) #976: only a `main` push writes compiler caches.
+        # (a) #976: only a `main` push writes compiler caches (sccache and bookworm smoke target).
         guard = f"&& {pipeline.CACHE_WRITE_GUARD} && steps.sccache-cache"
         self.assertEqual(CI_YML.count(guard), 2)
         ungated = CI_YML.replace(guard, "&& steps.sccache-cache", 1)
         self.assertIn("actions/cache/save must be gated", self._errors(ungated))
+        smoke_guard = f"&& {pipeline.CACHE_WRITE_GUARD} && steps.smoke-cache"
+        self.assertEqual(CI_YML.count(smoke_guard), 1)
+        ungated_smoke = CI_YML.replace(smoke_guard, "&& steps.smoke-cache", 1)
+        self.assertIn("actions/cache/save must be gated", self._errors(ungated_smoke))
         combined = CI_YML.replace(
             "        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
             "        with:\n          path: ${{ env.SCCACHE_DIR }}",
@@ -216,6 +220,15 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(combined, CI_YML)
         self.assertIn("not a combined actions/cache step", self._errors(combined))
+        combined_smoke = CI_YML.replace(
+            "        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: target/smoke-bookworm",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: target/smoke-bookworm",
+            1,
+        )
+        self.assertNotEqual(combined_smoke, CI_YML)
+        self.assertIn("not a combined actions/cache step", self._errors(combined_smoke))
         gha = CI_YML.replace("      RUSTC_WRAPPER: sccache\n", '      RUSTC_WRAPPER: sccache\n      SCCACHE_GHA_ENABLED: "true"\n', 1)
         self.assertIn("SCCACHE_GHA_ENABLED", self._errors(gha))
         widened = CI_YML.replace(pipeline.CACHE_WRITE_EXPR, "${{ true }}")
