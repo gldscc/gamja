@@ -1,4 +1,5 @@
 use super::*;
+use crate::ClusterMap;
 use contracts::slab::{ShardLoc, SlabId, SlabLoc};
 
 fn b16(n: u8) -> [u8; 16] {
@@ -131,6 +132,21 @@ fn shard_replacement_and_json_entrypoints() -> Result<()> {
         ],
     };
     let repl = plan_shard_replacement(&slab_loc, 4096, 1, &[2], &targets, &BTreeSet::new())?;
+    let map = ClusterMap::build(1, targets.clone(), BTreeMap::new())?;
+    let policy = PlacementPolicy::default();
+    let excluded = BTreeSet::new();
+    assert_eq!(
+        plan_shard_replacement_with_policy(
+            &slab_loc,
+            4096,
+            1,
+            &[2],
+            targets.clone(),
+            &excluded,
+            &policy,
+        )?,
+        map.plan_replacement(&slab_loc, 4096, 1, &[2], &policy, &excluded)?
+    );
     assert_eq!(repl.len(), 1);
     assert_eq!(
         (
@@ -143,7 +159,7 @@ fn shard_replacement_and_json_entrypoints() -> Result<()> {
 
     targets.pop();
     assert!(matches!(
-        plan_shard_replacement(&slab_loc, 4096, 1, &[2], &targets, &BTreeSet::new()),
+        plan_shard_replacement(&slab_loc, 4096, 1, &[2], targets, &BTreeSet::new()),
         Err(Error::ResourceExhausted(_))
     ));
 
@@ -235,4 +251,162 @@ fn local_replica_target_sets_canonical_defaults_and_validates_boundaries() {
         ReplicaTarget::local(ReplicaId([0u8; 16]), &pool_id, capacity_bytes).validate(),
         Err(Error::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn cluster_map_snapshot_clones_share_allocations_at_inventory_bounds() -> Result<()> {
+    // Safe, deterministic allocation-identity proof rather than a wall-clock budget.
+    // A clone contains only one Arc handle, and every allocation exposed through the
+    // snapshot (including all nested target metadata and override lists) stays shared.
+    assert_eq!(size_of::<ClusterMap>(), size_of::<std::sync::Arc<()>>());
+    for count in [1, 10_000, MAX_REPLICATION_TARGETS] {
+        let mut targets = Vec::with_capacity(count);
+        let mut overrides = BTreeMap::new();
+        for i in 1..=count {
+            let id = (i as u128).to_be_bytes();
+            let mut t = ReplicaTarget::local(ReplicaId(id), &id, 1 << 30);
+            t.node = format!("node-{i}");
+            t.zone = Some(format!("zone-{}", i % 4));
+            t.rack = Some(format!("rack-{}", i % 16));
+            t.backing_devices = vec![format!("dev-{i}")];
+            t.labels.insert("tier".into(), "fast".into());
+            overrides.insert(ReplicaGroupId(id), vec![t.replica]);
+            targets.push(t);
+        }
+        let inventory = targets.as_ptr();
+        let override_members = overrides[&group(1)].as_ptr();
+        let map = ClusterMap::build(7, targets, overrides)?;
+        assert_eq!(map.targets().as_ptr(), inventory);
+        assert_eq!(map.overrides()[&group(1)].as_ptr(), override_members);
+
+        let policy = PlacementPolicy::default();
+        let unassigned_group = ReplicaGroupId([255; 16]);
+        let automatic = map.plan_quorum(unassigned_group, 1, 1, &policy)?;
+        let explicit = map.plan_quorum(group(1), 1, 1, &policy)?;
+        let snapshots: [ClusterMap; 16] = std::array::from_fn(|_| map.clone());
+        for snapshot in &snapshots {
+            assert_eq!(snapshot.epoch(), 7);
+            assert!(std::ptr::eq(snapshot.targets(), map.targets()));
+            assert!(std::ptr::eq(snapshot.overrides(), map.overrides()));
+            assert!(std::ptr::eq(snapshot.tree(), map.tree()));
+        }
+        // Releasing the original revision must not invalidate any cached snapshot.
+        drop(map);
+        let snapshot = &snapshots[0];
+        assert_eq!(
+            snapshot.plan_quorum(unassigned_group, 1, 1, &policy)?,
+            automatic
+        );
+        assert_eq!(snapshot.plan_quorum(group(1), 1, 1, &policy)?, explicit);
+        assert_eq!(explicit.members[0].replica, replica(1));
+
+        // A published replacement has a distinct epoch and allocation; readers of an
+        // older snapshot retain its exact target state and override behavior.
+        let mut changed = snapshot.targets()[0].clone();
+        changed.unhealthy = true;
+        let replacement = ClusterMap::build(
+            8,
+            vec![changed],
+            BTreeMap::from([(group(1), vec![replica(1)])]),
+        )?;
+        assert_eq!(replacement.epoch(), 8);
+        assert!(!std::ptr::eq(replacement.targets(), snapshot.targets()));
+        assert!(matches!(
+            replacement.plan_quorum(group(1), 1, 1, &policy),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(snapshot.plan_quorum(group(1), 1, 1, &policy)?, explicit);
+    }
+    Ok(())
+}
+
+#[test]
+fn owned_and_json_assignment_plans_match_cached_map() -> Result<()> {
+    let mut targets = vec![
+        target(1, "node-a", Some("rack-a"), &["dev-a"]),
+        target(2, "node-b", Some("rack-b"), &["dev-b"]),
+        target(3, "node-c", Some("rack-c"), &["dev-c"]),
+        target(4, "node-d", Some("rack-d"), &["dev-d"]),
+    ];
+    for t in &mut targets {
+        t.labels.insert("tier".into(), "fast".into());
+    }
+    let policy = PlacementPolicy {
+        required_labels: BTreeMap::from([("tier".into(), "fast".into())]),
+        ..PlacementPolicy::default()
+    };
+    let map = ClusterMap::build(1, targets.clone(), BTreeMap::new())?;
+    let mut quorum = QuorumPlanRequest {
+        group: group(8),
+        replica_count: 3,
+        required_bytes: 1024,
+        targets: targets.clone(),
+        policy: policy.clone(),
+    };
+    let expected = map.plan_quorum(
+        quorum.group,
+        quorum.replica_count,
+        quorum.required_bytes,
+        &policy,
+    )?;
+    assert_eq!(
+        plan_quorum_group_with_policy(
+            quorum.group,
+            quorum.replica_count,
+            quorum.required_bytes,
+            targets.clone(),
+            &policy,
+        )?,
+        expected
+    );
+    assert_eq!(
+        plan_quorum_bytes(&serde_json::to_vec(&quorum).unwrap())?,
+        expected
+    );
+
+    let mut stripe = StripePlanRequest {
+        segment: segment(9),
+        scheme: ErasureScheme::RS_2_1,
+        segment_bytes: 2048,
+        targets,
+        exclude_replicas: BTreeSet::from([replica(4)]),
+        policy,
+    };
+    let shard_bytes = stripe.scheme.shard_bytes_for(stripe.segment_bytes)?;
+    let expected = map.plan_stripe(
+        stripe.segment,
+        stripe.scheme,
+        shard_bytes,
+        &stripe.policy,
+        &stripe.exclude_replicas,
+    )?;
+    assert_eq!(
+        plan_stripe_with_policy(
+            stripe.segment,
+            stripe.scheme,
+            shard_bytes,
+            stripe.targets.clone(),
+            &stripe.exclude_replicas,
+            &stripe.policy,
+        )?,
+        expected
+    );
+    assert_eq!(
+        plan_stripe_bytes(&serde_json::to_vec(&stripe).unwrap())?,
+        expected
+    );
+
+    // Insufficient eligible capacity and invalid inventory still fail closed after
+    // transferring ownership of the parsed target vector.
+    stripe.exclude_replicas.insert(replica(3));
+    assert!(matches!(
+        plan_stripe_bytes(&serde_json::to_vec(&stripe).unwrap()),
+        Err(Error::ResourceExhausted(_))
+    ));
+    quorum.targets.clear();
+    assert!(matches!(
+        plan_quorum_bytes(&serde_json::to_vec(&quorum).unwrap()),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
 }

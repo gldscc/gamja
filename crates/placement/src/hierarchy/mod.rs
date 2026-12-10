@@ -26,13 +26,18 @@ use std::{
 /// Maximum top-down tree retries per member before deterministic untouched-subtree fallback.
 pub const MAX_TREE_RETRIES: usize = 16;
 
-/// Immutable, epoch-stamped cluster topology snapshot with a cached `Arc<HierarchicalTree>`.
+/// Immutable, epoch-stamped cluster topology snapshot. Cloning shares the entire revision.
 #[derive(Clone, Debug)]
 pub struct ClusterMap {
+    state: Arc<ClusterMapState>,
+}
+
+#[derive(Debug)]
+struct ClusterMapState {
     epoch: u64,
     targets: Vec<ReplicaTarget>,
     overrides: BTreeMap<ReplicaGroupId, Vec<ReplicaId>>,
-    tree: Arc<HierarchicalTree>,
+    tree: HierarchicalTree,
 }
 
 impl ClusterMap {
@@ -60,35 +65,37 @@ impl ClusterMap {
                 }
             }
         }
-        let tree = Arc::new(HierarchicalTree::build(&targets));
+        let tree = HierarchicalTree::build(&targets);
         Ok(Self {
-            epoch,
-            targets,
-            overrides,
-            tree,
+            state: Arc::new(ClusterMapState {
+                epoch,
+                targets,
+                overrides,
+                tree,
+            }),
         })
     }
 
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.state.epoch
     }
 
     pub fn targets(&self) -> &[ReplicaTarget] {
-        &self.targets
+        &self.state.targets
     }
 
     pub fn overrides(&self) -> &BTreeMap<ReplicaGroupId, Vec<ReplicaId>> {
-        &self.overrides
+        &self.state.overrides
     }
 
-    pub fn tree(&self) -> &Arc<HierarchicalTree> {
-        &self.tree
+    pub fn tree(&self) -> &HierarchicalTree {
+        &self.state.tree
     }
 
     /// Whether this map was built over exactly the replica membership of `targets`
     /// (same replica set bound to the same nodes, order-insensitive).
     pub fn covers_membership(&self, targets: &[ReplicaTarget]) -> bool {
-        if self.targets.len() != targets.len() {
+        if self.state.targets.len() != targets.len() {
             return false;
         }
         let mut seen = BTreeSet::new();
@@ -102,9 +109,10 @@ impl ClusterMap {
 
     /// Look up a target by `ReplicaId` in `O(log N)`.
     pub fn target_by_replica(&self, replica: ReplicaId) -> Option<&ReplicaTarget> {
-        self.tree
+        self.state
+            .tree
             .target_index(replica)
-            .map(|idx| &self.targets[idx])
+            .map(|idx| &self.state.targets[idx])
     }
 
     /// Select disjoint target indices into a caller-provided buffer (zero heap allocation).
@@ -121,16 +129,16 @@ impl ClusterMap {
         out.clear();
         let mut state = SelectionState::new();
         for &rep in exclude_replicas {
-            if let Some(l_idx) = self.tree.leaf_index(rep) {
+            if let Some(l_idx) = self.state.tree.leaf_index(rep) {
                 state.excluded.insert(l_idx as u32);
             }
         }
-        self.tree.select_disjoint_indices_into(
+        self.state.tree.select_disjoint_indices_into(
             lookup::DisjointSelectRequest {
                 key,
                 count,
                 required_bytes,
-                targets: &self.targets,
+                targets: &self.state.targets,
                 policy,
             },
             &mut state,
@@ -166,7 +174,7 @@ impl ClusterMap {
         required_bytes: u64,
         policy: &PlacementPolicy,
     ) -> Result<Option<Vec<usize>>> {
-        let Some(override_replicas) = self.overrides.get(&group) else {
+        let Some(override_replicas) = self.state.overrides.get(&group) else {
             return Ok(None);
         };
         if override_replicas.len() != replica_count {
@@ -180,12 +188,12 @@ impl ClusterMap {
         let mut has_primary_min = policy.primary_affinity_min == 0;
 
         for &rep in override_replicas {
-            let Some(idx) = self.tree.target_index(rep) else {
+            let Some(idx) = self.state.tree.target_index(rep) else {
                 return Err(Error::ResourceExhausted(
                     format!("ClusterMap override replica {rep} is absent from targets").into(),
                 ));
             };
-            let target = &self.targets[idx];
+            let target = &self.state.targets[idx];
             validate_override_member(
                 target,
                 rep,
@@ -229,20 +237,20 @@ impl ClusterMap {
         policy.validate()?;
         let mut state = SelectionState::new();
         for &rep in exclude_replicas {
-            if let Some(l_idx) = self.tree.leaf_index(rep) {
+            if let Some(l_idx) = self.state.tree.leaf_index(rep) {
                 state.excluded.insert(l_idx as u32);
             }
         }
         for &node in surviving_nodes {
-            if let Some(&node_id) = self.tree.node_to_id.get(node) {
+            if let Some(&node_id) = self.state.tree.node_to_id.get(node) {
                 state.nodes.insert(node_id);
             }
         }
         for &rep in surviving_replicas {
-            if let Some(l_idx) = self.tree.leaf_index(rep) {
+            if let Some(l_idx) = self.state.tree.leaf_index(rep) {
                 state.excluded.insert(l_idx as u32);
-                let leaf = &self.tree.leaves[l_idx];
-                for &dev_id in &self.tree.leaf_devices
+                let leaf = &self.state.tree.leaves[l_idx];
+                for &dev_id in &self.state.tree.leaf_devices
                     [leaf.dev_start as usize..leaf.dev_start as usize + usize::from(leaf.dev_len)]
                 {
                     state.devices.insert(dev_id);
@@ -252,12 +260,12 @@ impl ClusterMap {
             }
         }
         let mut out = Vec::with_capacity(count);
-        self.tree.select_disjoint_indices_into(
+        self.state.tree.select_disjoint_indices_into(
             lookup::DisjointSelectRequest {
                 key,
                 count,
                 required_bytes,
-                targets: &self.targets,
+                targets: &self.state.targets,
                 policy,
             },
             &mut state,

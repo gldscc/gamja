@@ -11,6 +11,7 @@ use contracts::replication::{
 };
 use model::{Error, Result};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -103,11 +104,12 @@ impl ClusterMap {
 }
 
 /// Deterministically plan a Tier 1 Quorum group (`r >= 1`, `q = r / 2 + 1`) using default policy.
-pub fn plan_quorum_group(
+/// Owned inventories are moved into the map; borrowed inventories are copied once.
+pub fn plan_quorum_group<'a>(
     group: ReplicaGroupId,
     replica_count: usize,
     required_bytes: u64,
-    targets: &[ReplicaTarget],
+    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
 ) -> Result<QuorumPlan> {
     plan_quorum_group_with_policy(
         group,
@@ -119,23 +121,25 @@ pub fn plan_quorum_group(
 }
 
 /// Deterministically plan a Tier 1 Quorum group under an explicit [`PlacementPolicy`].
-pub(crate) fn plan_quorum_group_with_policy(
+/// Owned inventories are moved into the map; borrowed inventories are copied once.
+pub(crate) fn plan_quorum_group_with_policy<'a>(
     group: ReplicaGroupId,
     replica_count: usize,
     required_bytes: u64,
-    targets: &[ReplicaTarget],
+    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
     policy: &PlacementPolicy,
 ) -> Result<QuorumPlan> {
-    let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
+    let cluster = ClusterMap::build(1, targets.into().into_owned(), BTreeMap::new())?;
     cluster.plan_quorum(group, replica_count, required_bytes, policy)
 }
 
 /// Deterministically plan a Tier 2 erasure stripe (`RS(k, m)` or `LRC(k, l, r)`) using default policy.
-pub fn plan_erasure_stripe(
+/// Owned inventories are moved into the map; borrowed inventories are copied once.
+pub fn plan_erasure_stripe<'a>(
     segment: SegmentId,
     scheme: ErasureScheme,
     shard_bytes: u64,
-    targets: &[ReplicaTarget],
+    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
     exclude_replicas: &BTreeSet<ReplicaId>,
 ) -> Result<StripePlan> {
     plan_stripe_with_policy(
@@ -149,15 +153,16 @@ pub fn plan_erasure_stripe(
 }
 
 /// Deterministically plan a Tier 2 erasure stripe under an explicit [`PlacementPolicy`].
-pub fn plan_stripe_with_policy(
+/// Owned inventories are moved into the map; borrowed inventories are copied once.
+pub fn plan_stripe_with_policy<'a>(
     segment: SegmentId,
     scheme: ErasureScheme,
     shard_bytes: u64,
-    targets: &[ReplicaTarget],
+    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
     exclude_replicas: &BTreeSet<ReplicaId>,
     policy: &PlacementPolicy,
 ) -> Result<StripePlan> {
-    let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
+    let cluster = ClusterMap::build(1, targets.into().into_owned(), BTreeMap::new())?;
     cluster.plan_stripe(segment, scheme, shard_bytes, policy, exclude_replicas)
 }
 
@@ -173,7 +178,7 @@ pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
         request.group,
         request.replica_count,
         request.required_bytes,
-        &request.targets,
+        request.targets,
         &request.policy,
     )
 }
@@ -211,7 +216,7 @@ pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
         request.segment,
         request.scheme,
         shard_bytes,
-        &request.targets,
+        request.targets,
         &request.exclude_replicas,
         &request.policy,
     )
