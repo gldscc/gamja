@@ -102,6 +102,8 @@ pub struct Service {
     pub endpoint: Option<String>,
     pub detail: String,
 }
+pub(crate) const MAX_JOB_DETAIL_BYTES: usize = 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     #[serde(default)]
@@ -171,10 +173,9 @@ impl Snapshot {
                     || s.detail.len() > 1024
                     || s.endpoint.as_ref().is_some_and(|e| e.len() > 2048)
             })
-            || self
-                .jobs
-                .iter()
-                .any(|j| j.name.len() > 128 || j.state.len() > 64 || j.detail.len() > 1024)
+            || self.jobs.iter().any(|j| {
+                j.name.len() > 128 || j.state.len() > 64 || j.detail.len() > MAX_JOB_DETAIL_BYTES
+            })
             || self
                 .notices
                 .iter()
