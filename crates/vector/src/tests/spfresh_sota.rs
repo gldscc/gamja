@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Barrier},
-    time::Instant,
 };
 
 use crate::{
@@ -367,8 +366,9 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
         })
         .collect();
 
+    // Sequential callers never overlap, so every query takes the 0-wait bypass slot: the exact
+    // counters prove no caller ever entered the batch-window wait.
     let seq = MicroBatchFusion::new(MicroBatchConfig::default()).unwrap();
-    let t0 = Instant::now();
     for q in 0..nq {
         let (h, _, _) = seq
             .search(&dir, &qs[q * dim..(q + 1) * dim], params, None, |id| {
@@ -382,11 +382,11 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
         (
             st_seq.total_queries,
             st_seq.bypassed_count,
-            st_seq.fused_batches
+            st_seq.fused_batches,
+            st_seq.fused_queries
         ),
-        (nq as u64, nq as u64, 0)
+        (nq as u64, nq as u64, 0, 0)
     );
-    assert!(t0.elapsed().as_micros() < (nq as u128) * 1400);
 
     let reqs: Vec<_> = (0..nq)
         .map(|q| BatchQuery::new(&qs[q * dim..(q + 1) * dim], params))
@@ -401,6 +401,11 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
         assert_eq!(h, expected[q]);
     }
 
+    // Fusion only happens for queries that are queued while the execution slot is busy. A start
+    // barrier does not guarantee that overlap: on a loaded runner each released thread can finish
+    // its bypass search before the next one is scheduled. Pin the overlap instead: whichever query
+    // holds the slot blocks inside its list loader until all `nq` queries are registered, so the
+    // remaining `nq - 1` queue behind it and drain as exactly one fused GEMM batch.
     let conc = Arc::new(MicroBatchFusion::new(MicroBatchConfig::default()).unwrap());
     let bar = Arc::new(Barrier::new(nq));
     let handles: Vec<_> = (0..nq)
@@ -417,6 +422,9 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
                 b.wait();
                 let (h, _, _) = f
                     .search(&d, &qv, params, None, |id| {
+                        while f.stats().total_queries < nq as u64 {
+                            std::thread::yield_now();
+                        }
                         Ok(Arc::clone(m.get(&id).ok_or(Error::NotFound)?))
                     })
                     .unwrap();
@@ -426,7 +434,15 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
         .collect();
     handles.into_iter().for_each(|h| h.join().unwrap());
     let cs = conc.stats();
-    assert!(cs.total_queries == nq as u64 && cs.fused_batches > 0 && cs.fused_queries >= 2);
+    assert_eq!(
+        (
+            cs.total_queries,
+            cs.bypassed_count,
+            cs.fused_batches,
+            cs.fused_queries
+        ),
+        (nq as u64, 1, 1, nq as u64 - 1)
+    );
 
     // Parallel nprobe matches serial bit-exact across all metrics & filtered/unfiltered.
     let (vp, qp) = gen_dataset(64, 20, 440, 6, true, 0xA4_B17E);
@@ -484,6 +500,51 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
             }
         }
     }
+}
+
+/// Regression for #935: `nq` threads that never overlap (the schedule a starved CI runner produces
+/// after a start barrier) must all take the 0-wait bypass and never fuse. Fusion therefore cannot
+/// be asserted from thread count alone; it needs a pinned overlap (see the 16-thread test above).
+#[test]
+fn microbatch_non_overlapping_threads_bypass_and_never_fuse() {
+    let (dim, nq) = (32, 16);
+    let (vecs, qs) = gen_dataset(dim, 4, 64, nq, true, 0x935);
+    let (dir, st) = build_rq4(&vecs, dim, DistanceMetric::L2, RawEncoding::Float32, 64);
+    let map: Arc<HashMap<PostingListId, Arc<PostingList>>> = Arc::new(
+        dir.entries
+            .iter()
+            .map(|e| (e.list_id, Arc::new(st.get(e.list_id).unwrap().clone())))
+            .collect(),
+    );
+    let dir = Arc::new(dir);
+    let params = SearchParams {
+        k: 5,
+        nprobe: 2,
+        oversample: 2,
+    };
+    let fusion = Arc::new(MicroBatchFusion::new(MicroBatchConfig::default()).unwrap());
+    for q in 0..nq {
+        let (f, d, m) = (Arc::clone(&fusion), Arc::clone(&dir), Arc::clone(&map));
+        let qv = qs[q * dim..(q + 1) * dim].to_vec();
+        std::thread::spawn(move || {
+            f.search(&d, &qv, params, None, |id| {
+                Ok(Arc::clone(m.get(&id).ok_or(Error::NotFound)?))
+            })
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    }
+    let st = fusion.stats();
+    assert_eq!(
+        (
+            st.total_queries,
+            st.bypassed_count,
+            st.fused_batches,
+            st.fused_queries
+        ),
+        (nq as u64, nq as u64, 0, 0)
+    );
 }
 
 #[test]
