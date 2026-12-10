@@ -273,6 +273,7 @@ pub struct QueryReq {
     pub expr_attr_names: BTreeMap<String, String>,
     pub consistent_read: bool,
     pub scan_index_forward: bool,
+    /// Maximum items evaluated before applying the filter.
     pub limit: usize,
     pub exclusive_start_key: Option<TableKey>,
 }
@@ -374,6 +375,7 @@ pub struct ScanReq {
     pub consistent_read: bool,
     pub segment: u32,
     pub total_segments: u32,
+    /// Maximum items evaluated before applying the filter.
     pub limit: usize,
     pub exclusive_start_key: Option<TableKey>,
 }
@@ -412,6 +414,7 @@ impl ScanReq {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScanResp {
     pub items: Vec<Item>,
+    /// Exclusive resume key. A full evaluation budget yields a key even at a partition boundary.
     pub last_evaluated_key: Option<TableKey>,
     pub scanned_count: usize,
 }
