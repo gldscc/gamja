@@ -1,4 +1,5 @@
 mod identity;
+mod key_limits;
 mod real_pool;
 
 use super::{SYSTEM_DATASET, ScopedObjects};
@@ -453,7 +454,7 @@ fn scoped_native_writes_reject_invalid_dataset_key_mismatched_plan_guard_and_esc
         Err(Error::NotFound)
     ));
 
-    let too_long = "x".repeat(4096);
+    let too_long = "x".repeat(MAX_OBJECT_KEY_BYTES);
     for bad_key in ["", too_long.as_str()] {
         assert!(matches!(
             Arc::clone(&system).prepare_put(SYSTEM_DATASET, bad_key, 8),

@@ -87,7 +87,12 @@ impl ScopedObjects {
         Ok(value)
     }
     fn key(&self, key: &str) -> Result<String> {
-        if key.is_empty() || key.len() + self.prefix.len() > 4096 {
+        if !is_valid_object_key_len(key.len())
+            || !key
+                .len()
+                .checked_add(self.prefix.len())
+                .is_some_and(is_valid_object_key_len)
+        {
             return Err(Error::InvalidArgument("invalid protocol object key".into()));
         }
         Ok(format!("{}{key}", self.prefix))
@@ -244,7 +249,11 @@ impl ObjectService for ScopedObjects {
     }
     fn list_objects(&self, d: DatasetId, p: &str, a: Option<&str>, n: usize) -> Result<ObjectPage> {
         self.dataset(d)?;
-        if p.len() + self.prefix.len() > 4096 {
+        if !p
+            .len()
+            .checked_add(self.prefix.len())
+            .is_some_and(is_valid_object_key_len)
+        {
             return Err(Error::InvalidArgument("invalid protocol prefix".into()));
         }
         let prefix = format!("{}{p}", self.prefix);
