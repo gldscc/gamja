@@ -25,8 +25,8 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::authz::{
-    AuthMethod, AuthenticatedPrincipalSpec, PolicyKind, Principal, PrincipalKind, compile_policy,
-    format_assumed_role_user_arn,
+    AuthMethod, AuthenticatedPrincipalSpec, PolicyKind, Principal, PrincipalKind,
+    canonical_role_key, compile_policy, format_assumed_role_user_arn,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -34,6 +34,95 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
+const MAX_EXTERNAL_ID_LEN: usize = 1224;
+
+/// Common validated and normalized inputs shared across STS `AssumeRole`
+/// (service and signed-caller) and `AssumeRoleWithWebIdentity` entry points.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ValidatedAssumeRoleInput<'a> {
+    pub(super) role_arn: &'a str,
+    pub(super) role_session_name: &'a str,
+    duration_seconds: Option<u64>,
+    pub(super) policy_json: Option<&'a str>,
+    pub(super) external_id: Option<&'a str>,
+    pub(super) tags: &'a [(String, String)],
+    pub(super) transitive_tag_keys: &'a [String],
+    pub(super) source_identity: Option<&'a str>,
+}
+
+fn validate_session_fields(role_session_name: &str, policy_json: Option<&str>) -> Result<()> {
+    validate_session_name(role_session_name)?;
+    if let Some(policy_json) = policy_json {
+        compile_policy(policy_json, PolicyKind::Session)?;
+    }
+    Ok(())
+}
+
+impl<'a> ValidatedAssumeRoleInput<'a> {
+    pub(super) fn from_assume_role(params: assume::AssumeRoleRequest<'a>) -> Result<Self> {
+        if canonical_role_key(params.role_arn).is_err() {
+            return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
+        }
+        validate_session_fields(params.role_session_name, params.policy_json)?;
+        if let Some(ext) = params.external_id
+            && (ext.is_empty()
+                || ext.len() > MAX_EXTERNAL_ID_LEN
+                || ext.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidArgument("invalid STS ExternalId".into()));
+        }
+        Ok(Self {
+            role_arn: params.role_arn,
+            role_session_name: params.role_session_name,
+            duration_seconds: params.duration_seconds,
+            policy_json: params.policy_json,
+            external_id: params.external_id,
+            tags: params.tags,
+            transitive_tag_keys: params.transitive_tag_keys,
+            source_identity: params.source_identity,
+        })
+    }
+
+    pub(super) fn from_web_identity(input: &VerifiedWebIdentityInput<'a>) -> Result<Self> {
+        validate_session_fields(input.session_name, input.session_policy_json)?;
+        canonical_role_key(input.role_arn)?;
+        Ok(Self {
+            role_arn: input.role_arn,
+            role_session_name: input.session_name,
+            duration_seconds: input.duration_seconds,
+            policy_json: input.session_policy_json,
+            external_id: None,
+            tags: input.tags,
+            transitive_tag_keys: input.transitive_tag_keys,
+            source_identity: input.source_identity,
+        })
+    }
+
+    pub(super) fn effective_duration(&self, role: &RoleRecord) -> Result<u64> {
+        let requested = self
+            .duration_seconds
+            .unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
+        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
+            return Err(Error::InvalidArgument(
+                "invalid STS duration or role session name".into(),
+            ));
+        }
+        Ok(requested.min(role.max_session_secs))
+    }
+
+    pub(super) fn into_assumed_role_credentials(
+        self,
+        credentials: TemporaryCredentials,
+    ) -> Result<assume::AssumedRoleCredentials> {
+        let assumed_role_id = format!("{}:{}", credentials.access_key_id, self.role_session_name);
+        let assumed_role_arn = format_assumed_role_user_arn(self.role_arn, self.role_session_name)?;
+        Ok(assume::AssumedRoleCredentials {
+            credentials,
+            assumed_role_id,
+            assumed_role_arn,
+        })
+    }
+}
 
 /// Verified OIDC token identity passed into [`Authority::issue_verified_web_identity`].
 #[derive(Clone, Debug)]
@@ -147,6 +236,17 @@ impl Authority {
         trust::evaluate_role_trust(&self.authorizer, role, trust_principal, params)
     }
 
+    pub(super) fn resolve_enabled_role(&self, role_arn: &str) -> Result<RoleRecord> {
+        let role = self
+            .authz_store
+            .resolve_role_by_arn(role_arn)?
+            .ok_or(Error::Unauthorized)?;
+        if !role.enabled {
+            return Err(Error::Unauthorized);
+        }
+        Ok(role)
+    }
+
     /// Issue AWS-standard `ASIA...` STS credentials for a caller whose OIDC token was already
     /// verified (e.g. by `gamja-id`'s OIDC 1.0 IdP or an external workload OIDC verifier).
     pub async fn issue_verified_web_identity(
@@ -154,53 +254,29 @@ impl Authority {
         input: VerifiedWebIdentityInput<'_>,
     ) -> Result<assume::AssumedRoleCredentials> {
         let _permit = self.enter()?;
-        validate_session_name(input.session_name)?;
-        if let Some(policy_json) = input.session_policy_json {
-            compile_policy(policy_json, PolicyKind::Session)?;
-        }
-        let role = self
-            .authz_store
-            .resolve_role_by_arn(input.role_arn)?
-            .ok_or(Error::Unauthorized)?;
-        let role_arn = input.role_arn;
-        let session_name = input.session_name;
-        let credentials = self.issue_web_identity_for_role(role, input).await?;
-        let assumed_role_id = format!("{}:{}", credentials.access_key_id, session_name);
-        let assumed_role_arn = format_assumed_role_user_arn(role_arn, session_name)?;
-        Ok(assume::AssumedRoleCredentials {
-            credentials,
-            assumed_role_id,
-            assumed_role_arn,
-        })
+        let validated = ValidatedAssumeRoleInput::from_web_identity(&input)?;
+        let role = self.resolve_enabled_role(validated.role_arn)?;
+        let credentials = self
+            .issue_web_identity_for_role(
+                role,
+                validated,
+                input.identity,
+                input.token_exp,
+                input.email_verified,
+            )
+            .await?;
+        validated.into_assumed_role_credentials(credentials)
     }
 
     async fn issue_web_identity_for_role(
         &self,
         role: RoleRecord,
-        input: VerifiedWebIdentityInput<'_>,
+        validated: ValidatedAssumeRoleInput<'_>,
+        mut identity: crate::identity::Identity,
+        token_exp: u64,
+        email_verified: Option<bool>,
     ) -> Result<TemporaryCredentials> {
-        let VerifiedWebIdentityInput {
-            mut identity,
-            token_exp,
-            email_verified,
-            role_arn,
-            session_name,
-            duration_seconds,
-            session_policy_json,
-            tags,
-            transitive_tag_keys,
-            source_identity,
-        } = input;
-        if !role.enabled {
-            return Err(Error::Unauthorized);
-        }
-        let requested =
-            duration_seconds.unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
-        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
-            return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name".into(),
-            ));
-        }
+        let effective_duration = validated.effective_duration(&role)?;
         if identity.provider != crate::identity::IdentityProvider::Local
             && self
                 .scim_enrichment(&identity)
@@ -209,39 +285,43 @@ impl Authority {
         {
             return Err(Error::Unauthorized);
         }
-        let effective_duration = requested.min(role.max_session_secs);
         let now_secs = crate::now()?;
-        let expires = (now_secs + effective_duration).min(token_exp);
+        let expires = now_secs
+            .checked_add(effective_duration)
+            .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?
+            .min(token_exp);
         if expires <= now_secs {
             return Err(Error::Unauthorized);
         }
         let merged = trust::validate_and_merge_tags(
             &identity.tags,
             &identity.transitive_tag_keys,
-            tags,
-            transitive_tag_keys,
+            validated.tags,
+            validated.transitive_tag_keys,
         )?;
-        let final_source_identity = match (identity.source_identity.clone(), source_identity) {
-            (Some(existing), Some(explicit)) if existing != explicit => {
-                return Err(Error::Unauthorized);
-            }
-            (Some(existing), _) => Some(existing),
-            (None, Some(explicit)) => Some(explicit.to_owned()),
-            (None, None) => None,
-        };
+        let final_source_identity =
+            match (identity.source_identity.clone(), validated.source_identity) {
+                (Some(existing), Some(explicit)) if existing != explicit => {
+                    return Err(Error::Unauthorized);
+                }
+                (Some(existing), _) => Some(existing),
+                (None, Some(explicit)) => Some(explicit.to_owned()),
+                (None, None) => None,
+            };
         identity.tags = merged.merged;
         identity.transitive_tag_keys = merged.transitive;
         identity.source_identity = final_source_identity;
         identity.validate()?;
 
-        let trust_arn = format_assumed_role_user_arn(role_arn, session_name)?;
+        let trust_arn =
+            format_assumed_role_user_arn(validated.role_arn, validated.role_session_name)?;
         let trust_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
             kind: PrincipalKind::RoleSession,
             arn: trust_arn,
             namespace: role.namespace.clone(),
             userid: identity.subject.clone(),
             role_name: Some(role.name.clone()),
-            role_session_name: Some(session_name.to_owned()),
+            role_session_name: Some(validated.role_session_name.to_owned()),
             source_identity: identity.source_identity.clone(),
             issuer: (!identity.issuer.is_empty()).then(|| identity.issuer.clone()),
             sub: (!identity.subject.is_empty()).then(|| identity.subject.clone()),
@@ -260,14 +340,15 @@ impl Authority {
             service_account_id: None,
             peer_node_id: None,
         })?;
-        let require_tag_session = !tags.is_empty() || !transitive_tag_keys.is_empty();
+        let require_tag_session =
+            !validated.tags.is_empty() || !validated.transitive_tag_keys.is_empty();
         trust::evaluate_role_trust(
             &self.authorizer,
             &role,
             &trust_principal,
             &trust::TrustEvalParams {
                 action: contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
-                role_arn,
+                role_arn: validated.role_arn,
                 now_secs,
                 request_tags: &merged.request,
                 external_id: None,
@@ -277,12 +358,12 @@ impl Authority {
         )?;
         self.persist_issued_credentials(Issued {
             identity,
-            role_arn: role_arn.to_owned(),
-            session_name: session_name.to_owned(),
+            role_arn: validated.role_arn.to_owned(),
+            session_name: validated.role_session_name.to_owned(),
             expires,
             revoked: false,
             inline_policy_json: None,
-            session_policy_json: session_policy_json.map(str::to_owned),
+            session_policy_json: validated.policy_json.map(str::to_owned),
             chain_depth: 0,
             revocation_epoch: None,
             email_verified,
@@ -689,5 +770,238 @@ mod tests {
         }
         assert!(auth.sts_cache.len() <= cache::MAX_STS_SESSION_CACHE_CAPACITY);
         Ok(())
+    }
+
+    #[test]
+    fn validated_assume_role_input_enforces_field_and_duration_bounds() {
+        let valid_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
+        let max_ext_id = "e".repeat(MAX_EXTERNAL_ID_LEN);
+        let too_long_ext_id = "e".repeat(MAX_EXTERNAL_ID_LEN + 1);
+
+        let ok = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+            role_arn: ROLE,
+            role_session_name: "ab",
+            duration_seconds: Some(MIN_SESSION_SECS),
+            policy_json: Some(valid_policy),
+            external_id: Some(&max_ext_id),
+            ..assume::AssumeRoleRequest::default()
+        })
+        .unwrap();
+        assert_eq!(ok.role_arn, ROLE);
+        assert_eq!(ok.role_session_name, "ab");
+        assert_eq!(ok.external_id, Some(max_ext_id.as_str()));
+
+        let bad_role = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+            role_arn: "not-a-role-arn",
+            role_session_name: "sess-1",
+            ..assume::AssumeRoleRequest::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(bad_role, Error::InvalidArgument(ref msg) if msg == "invalid STS RoleArn")
+        );
+
+        for bad_session in ["a", &"s".repeat(65), "bad/name", "bad name"] {
+            let err = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+                role_arn: ROLE,
+                role_session_name: bad_session,
+                ..assume::AssumeRoleRequest::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name"),
+                "expected InvalidArgument for session name {bad_session:?}, got {err:?}"
+            );
+        }
+
+        let bad_policy = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+            role_arn: ROLE,
+            role_session_name: "sess-1",
+            policy_json: Some("{invalid json"),
+            ..assume::AssumeRoleRequest::default()
+        })
+        .unwrap_err();
+        assert!(matches!(bad_policy, Error::InvalidArgument(_)));
+
+        for bad_ext in ["", too_long_ext_id.as_str(), "bad\nid", "bad\0id"] {
+            let err = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+                role_arn: ROLE,
+                role_session_name: "sess-1",
+                external_id: Some(bad_ext),
+                ..assume::AssumeRoleRequest::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(ref msg) if msg == "invalid STS ExternalId"),
+                "expected invalid STS ExternalId for {bad_ext:?}, got {err:?}"
+            );
+        }
+
+        let expected_bad_policy_msg = match compile_policy("{invalid json", PolicyKind::Session) {
+            Err(Error::InvalidArgument(msg)) => msg,
+            other => panic!("expected InvalidArgument from compile_policy, got {other:?}"),
+        };
+
+        for (bad_arn, expected_msg) in [
+            ("not-a-role-arn", "ARN must begin with 'arn:'"),
+            ("arn:gamja:s3:::not-a-role", "expected IAM role ARN"),
+            (
+                "arn:gamja:iam::root:user/alice",
+                "unsupported IAM ARN resource",
+            ),
+            (
+                "arn:gamja:iam::root:policy/read-only",
+                "expected IAM role/<name> ARN",
+            ),
+        ] {
+            let web_bad_role =
+                ValidatedAssumeRoleInput::from_web_identity(&VerifiedWebIdentityInput {
+                    identity: Identity::default(),
+                    token_exp: 9999,
+                    email_verified: None,
+                    role_arn: bad_arn,
+                    session_name: "sess-1",
+                    duration_seconds: None,
+                    session_policy_json: None,
+                    tags: &[],
+                    transitive_tag_keys: &[],
+                    source_identity: None,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(web_bad_role, Error::InvalidArgument(ref msg) if msg == expected_msg),
+                "expected {expected_msg:?} for web-identity ARN {bad_arn:?}, got {web_bad_role:?}"
+            );
+        }
+
+        // Multi-invalid-field precedence: AssumeRole checks ARN -> session name -> policy -> ExternalId.
+        let assume_arn_first =
+            ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+                role_arn: "not-a-role-arn",
+                role_session_name: "x",
+                policy_json: Some("{invalid json"),
+                external_id: Some(""),
+                ..assume::AssumeRoleRequest::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(assume_arn_first, Error::InvalidArgument(ref msg) if msg == "invalid STS RoleArn")
+        );
+
+        let assume_session_before_policy =
+            ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+                role_arn: ROLE,
+                role_session_name: "x",
+                policy_json: Some("{invalid json"),
+                external_id: Some(""),
+                ..assume::AssumeRoleRequest::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(assume_session_before_policy, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name")
+        );
+
+        let assume_policy_before_ext =
+            ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+                role_arn: ROLE,
+                role_session_name: "sess-1",
+                policy_json: Some("{invalid json"),
+                external_id: Some(""),
+                ..assume::AssumeRoleRequest::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(assume_policy_before_ext, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
+        );
+
+        // Multi-invalid-field precedence: WebIdentity checks session name -> policy -> ARN.
+        let web_session_first =
+            ValidatedAssumeRoleInput::from_web_identity(&VerifiedWebIdentityInput {
+                identity: Identity::default(),
+                token_exp: 9999,
+                email_verified: None,
+                role_arn: "not-a-role-arn",
+                session_name: "x",
+                duration_seconds: None,
+                session_policy_json: Some("{invalid json"),
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(web_session_first, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name")
+        );
+
+        let web_policy_before_arn =
+            ValidatedAssumeRoleInput::from_web_identity(&VerifiedWebIdentityInput {
+                identity: Identity::default(),
+                token_exp: 9999,
+                email_verified: None,
+                role_arn: "not-a-role-arn",
+                session_name: "sess-1",
+                duration_seconds: None,
+                session_policy_json: Some("{invalid json"),
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(web_policy_before_arn, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
+        );
+
+        let mut role = RoleRecord {
+            namespace: "root".into(),
+            name: "data-writer".into(),
+            description: None,
+            trust_policy_json: String::new(),
+            attached_policies: vec![],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 1800,
+            allow_console_admin: false,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let defaulted = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+            role_arn: ROLE,
+            role_session_name: "sess-1",
+            duration_seconds: None,
+            ..assume::AssumeRoleRequest::default()
+        })
+        .unwrap();
+        assert_eq!(defaulted.effective_duration(&role).unwrap(), 1800);
+        role.max_session_secs = 7200;
+        assert_eq!(
+            defaulted.effective_duration(&role).unwrap(),
+            DEFAULT_SESSION_SECS
+        );
+
+        let clamped = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+            role_arn: ROLE,
+            role_session_name: "sess-1",
+            duration_seconds: Some(MAX_SESSION_SECS),
+            ..assume::AssumeRoleRequest::default()
+        })
+        .unwrap();
+        assert_eq!(clamped.effective_duration(&role).unwrap(), 7200);
+
+        for invalid_dur in [MIN_SESSION_SECS - 1, MAX_SESSION_SECS + 1] {
+            let input = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
+                role_arn: ROLE,
+                role_session_name: "sess-1",
+                duration_seconds: Some(invalid_dur),
+                ..assume::AssumeRoleRequest::default()
+            })
+            .unwrap();
+            let err = input.effective_duration(&role).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name"),
+                "expected duration error for {invalid_dur}, got {err:?}"
+            );
+        }
     }
 }
