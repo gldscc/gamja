@@ -109,6 +109,7 @@ impl AuthSessionLimits {
 
 /// External identity providers (OIDC, SAML, SCIM), startup `_gamja.idp.oidc` seed issuers,
 /// and bootstrap admin settings.
+#[derive(Default)]
 pub struct AuthIdentityProviders {
     pub oidc: Option<OidcConfig>,
     /// Optional startup seed persisted into `_gamja.idp.oidc` when the table is initially empty.
@@ -118,20 +119,6 @@ pub struct AuthIdentityProviders {
     pub bootstrap_admin_password: Option<Zeroizing<String>>,
     pub claim_to_tag: BTreeMap<String, String>,
     pub claim_capture: Vec<String>,
-}
-
-impl Default for AuthIdentityProviders {
-    fn default() -> Self {
-        Self {
-            oidc: None,
-            seed_workload_oidc_issuers: Vec::new(),
-            saml: None,
-            scim: ScimConfig::new(),
-            bootstrap_admin_password: None,
-            claim_to_tag: BTreeMap::new(),
-            claim_capture: Vec::new(),
-        }
-    }
 }
 
 impl AuthIdentityProviders {

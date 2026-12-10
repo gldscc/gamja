@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ScimConfig {
     pub enabled: bool,
     pub static_bearer_token: Option<Zeroizing<String>>,
@@ -25,6 +25,12 @@ impl fmt::Debug for ScimConfig {
             .field("max_groups", &self.max_groups)
             .field("max_tokens", &self.max_tokens)
             .finish()
+    }
+}
+
+impl Default for ScimConfig {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -288,5 +294,104 @@ mod tests {
         let rec_dbg = format!("{record:?}");
         assert!(rec_dbg.contains(REDACTED));
         assert!(!rec_dbg.contains("sha256-secret-digest-999999"));
+    }
+
+    #[test]
+    fn scim_config_default_matches_new_and_validates() {
+        let default_cfg = ScimConfig::default();
+        let new_cfg = ScimConfig::new();
+
+        let ScimConfig {
+            enabled: def_enabled,
+            static_bearer_token: def_token,
+            max_users: def_users,
+            max_groups: def_groups,
+            max_tokens: def_tokens,
+        } = &default_cfg;
+        let ScimConfig {
+            enabled: new_enabled,
+            static_bearer_token: new_token,
+            max_users: new_users,
+            max_groups: new_groups,
+            max_tokens: new_tokens,
+        } = &new_cfg;
+
+        assert_eq!(def_enabled, new_enabled);
+        assert!(!def_enabled);
+        assert_eq!(def_token.as_deref(), new_token.as_deref());
+        assert!(def_token.is_none());
+        assert_eq!(def_users, new_users);
+        assert_eq!(def_groups, new_groups);
+        assert_eq!(def_tokens, new_tokens);
+        assert!(default_cfg.validate().is_ok());
+        assert!(new_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn scim_config_explicit_limits_and_bounds_validation() {
+        let custom = ScimConfig {
+            enabled: true,
+            max_users: 1024,
+            max_groups: 256,
+            max_tokens: 32,
+            ..ScimConfig::default()
+        };
+        assert_eq!(custom.max_users, 1024);
+        assert_eq!(custom.max_groups, 256);
+        assert_eq!(custom.max_tokens, 32);
+        assert!(custom.validate().is_ok());
+
+        let min_bounds = ScimConfig {
+            max_users: 1,
+            max_groups: 1,
+            max_tokens: 1,
+            ..ScimConfig::default()
+        };
+        assert!(min_bounds.validate().is_ok());
+
+        let max_bounds = ScimConfig {
+            max_users: 4096,
+            max_groups: 512,
+            max_tokens: 64,
+            ..ScimConfig::default()
+        };
+        assert!(max_bounds.validate().is_ok());
+
+        for invalid in [
+            ScimConfig {
+                max_users: 0,
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                max_users: 4097,
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                max_groups: 0,
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                max_groups: 513,
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                max_tokens: 0,
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                max_tokens: 65,
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                static_bearer_token: Some(Zeroizing::new("short-token-15!".into())),
+                ..ScimConfig::default()
+            },
+            ScimConfig {
+                static_bearer_token: Some(Zeroizing::new("a".repeat(257))),
+                ..ScimConfig::default()
+            },
+        ] {
+            assert!(matches!(invalid.validate(), Err(Error::InvalidArgument(_))));
+        }
     }
 }
