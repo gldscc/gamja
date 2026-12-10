@@ -7,6 +7,7 @@ export interface CloudEvent {
   subject?: string;
   severity?: 'info' | 'warning' | 'critical' | string;
   time_ms?: number;
+  tenant_id?: string | null;
   data?: { summary?: string; [key: string]: unknown };
 }
 
@@ -30,6 +31,7 @@ export interface HookFilter {
   event_types: string[];
   min_severity: HookSeverity;
   subjects: string[];
+  tenant_scope?: string | null;
 }
 
 export interface HookConfig {

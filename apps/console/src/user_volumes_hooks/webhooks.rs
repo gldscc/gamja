@@ -1,33 +1,53 @@
 //! Tenant-scoped Webhook CRUD, synthetic test delivery, and DLQ replay operations.
 
 use crate::{
-    encode_hex,
     router::user::UserHttpAuth,
     shared::{
         hooks_client::{HookTestRequest, HooksClient},
         proxy_transport::ProxyTransport,
     },
     user_ops::{ApiResult, UserApiError, UserOpsService},
+    user_tables_ops::{list_all_tables, table_arn},
 };
+use auth::user::storage::Storage;
 use contracts::{
-    events::{HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest},
-    validation::{MAX_IDENTIFIER_BYTES, validate_identifier},
+    events::{
+        HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest, MAX_HOOK_FILTER_PATTERNS,
+        is_user_scoped_hook_id, scope_user_hook_id, user_hook_prefix, validate_hook_scope_binding,
+        validate_tenant_subject_pattern,
+    },
+    iam_actions,
+    table::is_platform_table_name,
+    validation::{MAX_IDENTIFIER_BYTES, oci_repo, validate_bucket_name, validate_identifier},
 };
 use model::{Error, Result};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
-const USER_ALLOWED_EVENT_PREFIXES: &[&str] = &[
-    "object.",
-    "s3.",
-    "file.",
-    "files.",
-    "table.",
-    "registry.",
-    "volume.",
-    "snapshot.",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UserHookCategory {
+    Object,
+    File,
+    Table,
+    Registry,
+    Volume,
+}
+
+fn classify_user_event_type(pattern: &str) -> Option<UserHookCategory> {
+    if pattern.starts_with("object.") || pattern.starts_with("s3.") {
+        Some(UserHookCategory::Object)
+    } else if pattern.starts_with("file.") || pattern.starts_with("files.") {
+        Some(UserHookCategory::File)
+    } else if pattern.starts_with("table.") {
+        Some(UserHookCategory::Table)
+    } else if pattern.starts_with("registry.") {
+        Some(UserHookCategory::Registry)
+    } else if pattern.starts_with("volume.") || pattern.starts_with("snapshot.") {
+        Some(UserHookCategory::Volume)
+    } else {
+        None
+    }
+}
 
 impl UserOpsService {
     async fn run_ops_blocking<T, F>(&self, label: &'static str, task: F) -> Result<T>
@@ -59,18 +79,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         mut req: HookUpsertRequest,
     ) -> ApiResult<HookConfig> {
-        if req.id.starts_with("u.") {
-            return Err(UserApiError::Forbidden("reserved user hook id prefix"));
-        }
-        let allow_wildcard = self
-            .authorize_authz(auth, "system:ConfigPut", "*")
-            .await
-            .unwrap_or(false);
-        if !allow_wildcard {
-            validate_user_hook_filter(&req.filter)?;
-        }
-        let raw_id = req.id.clone();
-        req.id = scope_hook_id(&auth.principal, &raw_id)?;
+        let raw_id = self.prepare_user_hook_upsert(auth, &mut req).await?;
         let mut saved = self
             .run_ops_blocking("upsert hook failed", move |ops| ops.upsert_hook(req))
             .await?;
@@ -84,32 +93,22 @@ impl UserOpsService {
         mut req: HookTestRequest,
     ) -> ApiResult<Value> {
         if let Some(id) = req.hook_id.as_deref() {
-            if id.starts_with("u.") {
+            if is_user_scoped_hook_id(id) {
                 return Err(UserApiError::Forbidden("cross-tenant hook access denied"));
             }
-            req.hook_id = Some(scope_hook_id(&auth.principal, id)?);
+            req.hook_id = Some(scope_user_hook_id(&auth.principal, id)?);
         }
         if let Some(hook) = req.hook.as_mut() {
-            if hook.id.starts_with("u.") {
-                return Err(UserApiError::Forbidden("reserved user hook id prefix"));
-            }
-            let allow_wildcard = self
-                .authorize_authz(auth, "system:ConfigPut", "*")
-                .await
-                .unwrap_or(false);
-            if !allow_wildcard {
-                validate_user_hook_filter(&hook.filter)?;
-            }
-            hook.id = scope_hook_id(&auth.principal, &hook.id)?;
+            let _ = self.prepare_user_hook_upsert(auth, hook).await?;
         }
         Ok(self.hooks.test_hook(req).await?)
     }
 
     pub async fn delete_webhook(&self, auth: &UserHttpAuth, id: &str) -> ApiResult<Value> {
-        if id.starts_with("u.") {
+        if is_user_scoped_hook_id(id) {
             return Err(UserApiError::Forbidden("cross-tenant hook access denied"));
         }
-        let scoped = scope_hook_id(&auth.principal, id)?;
+        let scoped = scope_user_hook_id(&auth.principal, id)?;
         let scoped_check = scoped.clone();
         let exists = self
             .run_ops_blocking("hook lookup failed", move |ops| {
@@ -167,53 +166,309 @@ impl UserOpsService {
         }
         Ok(serde_json::to_value(record).map_err(Error::backend)?)
     }
-}
 
-fn user_hook_prefix(principal: &str) -> String {
-    let digest = Sha256::digest(principal.as_bytes());
-    let tag = encode_hex(&digest[..8]);
-    format!("u.{tag}.")
-}
-
-fn scope_hook_id(principal: &str, raw_id: &str) -> Result<String> {
-    validate_identifier(raw_id, MAX_IDENTIFIER_BYTES, "invalid hook identifier")?;
-    let scoped = format!("{}{raw_id}", user_hook_prefix(principal));
-    if scoped.len() > 128 {
-        return Err(Error::InvalidArgument(
-            "hook identifier exceeds 109 chars".into(),
-        ));
+    async fn prepare_user_hook_upsert(
+        &self,
+        auth: &UserHttpAuth,
+        req: &mut HookUpsertRequest,
+    ) -> ApiResult<String> {
+        if is_user_scoped_hook_id(&req.id) {
+            return Err(UserApiError::Forbidden("reserved user hook id prefix"));
+        }
+        self.bind_user_hook_filter(auth, &mut req.filter).await?;
+        let raw_id = req.id.clone();
+        req.id = scope_user_hook_id(&auth.principal, &raw_id)?;
+        validate_hook_scope_binding(&req.id, &req.filter)?;
+        Ok(raw_id)
     }
-    Ok(scoped)
-}
 
-fn validate_user_hook_filter(filter: &HookEventFilter) -> ApiResult<()> {
-    filter.validate()?;
-    if filter.event_types.is_empty() {
-        return Err(UserApiError::Forbidden(
-            "non-admin webhooks must specify user-space event_types",
-        ));
-    }
-    for pat in &filter.event_types {
-        if !USER_ALLOWED_EVENT_PREFIXES
-            .iter()
-            .any(|prefix| pat.starts_with(prefix))
+    async fn bind_user_hook_filter(
+        &self,
+        auth: &UserHttpAuth,
+        filter: &mut HookEventFilter,
+    ) -> ApiResult<()> {
+        if let Some(requested_scope) = filter.tenant_scope.as_deref()
+            && requested_scope != auth.principal
         {
+            return Err(UserApiError::Forbidden("cross-tenant webhook scope denied"));
+        }
+        filter.tenant_scope = None;
+        filter.validate()?;
+
+        if filter.event_types.is_empty() {
             return Err(UserApiError::Forbidden(
-                "admin-only or wildcard event filter rejected for non-admin tenant",
+                "non-admin webhooks must specify user-space event_types",
             ));
         }
+        let mut categories = BTreeSet::new();
+        for pat in &filter.event_types {
+            let Some(category) = classify_user_event_type(pat) else {
+                return Err(UserApiError::Forbidden(
+                    "admin-only or wildcard event filter rejected for non-admin tenant",
+                ));
+            };
+            categories.insert(category);
+        }
+
+        if filter.subjects.is_empty() {
+            if categories.len() != 1 {
+                return Err(UserApiError::Forbidden(
+                    "non-admin webhooks spanning multiple resource categories must specify explicit subjects",
+                ));
+            }
+            let Some(&category) = categories.iter().next() else {
+                return Err(UserApiError::Forbidden(
+                    "non-admin webhooks must specify user-space event_types",
+                ));
+            };
+            let resolved = self.resolve_authorized_subjects(auth, category).await?;
+            if resolved.is_empty() {
+                return Err(UserApiError::Forbidden(
+                    "no authorized subjects available for non-admin webhook filter",
+                ));
+            }
+            if resolved.len() > MAX_HOOK_FILTER_PATTERNS {
+                return Err(UserApiError::Forbidden(
+                    "too many authorized subjects; specify explicit tenant-scoped subjects",
+                ));
+            }
+            filter.subjects = resolved;
+        } else {
+            for subj in &filter.subjects {
+                validate_tenant_subject_pattern(subj).map_err(|_| {
+                    UserApiError::Forbidden(
+                        "wildcard or admin-only subject filter rejected for non-admin tenant",
+                    )
+                })?;
+                for &category in &categories {
+                    self.authorize_subject_for_category(auth, category, subj)
+                        .await?;
+                }
+            }
+        }
+
+        filter.tenant_scope = Some(auth.principal.clone());
+        filter.validate()?;
+        Ok(())
     }
-    for subj in &filter.subjects {
-        if subj == "*"
-            || subj.starts_with("node:")
-            || subj.starts_with("cluster:")
-            || subj.starts_with("controller:")
-            || subj.starts_with("admin:")
-        {
-            return Err(UserApiError::Forbidden(
-                "admin-only subject filter rejected for non-admin tenant",
-            ));
+
+    async fn resolve_authorized_subjects(
+        &self,
+        auth: &UserHttpAuth,
+        category: UserHookCategory,
+    ) -> ApiResult<Vec<String>> {
+        let mut subjects = BTreeSet::new();
+        match category {
+            UserHookCategory::Object => {
+                let buckets = Arc::clone(&self.bucket_storage);
+                let names: Vec<String> = ProxyTransport::run_blocking(
+                    "list buckets for webhook scope failed",
+                    move || Ok(buckets.shares().into_iter().map(|s| s.name).collect()),
+                )
+                .await?;
+                let checks: Vec<(String, String)> = names
+                    .iter()
+                    .map(|b| {
+                        (
+                            iam_actions::s3::GET_OBJECT.to_owned(),
+                            format!("arn:aws:s3:::{b}/*"),
+                        )
+                    })
+                    .collect();
+                let allowed = self.authorize_authz_batch(auth, &checks).await?;
+                for (name, ok) in names.into_iter().zip(allowed) {
+                    if ok && validate_bucket_name(&name).is_ok() {
+                        subjects.insert(format!("{name}/*"));
+                    }
+                }
+            }
+            UserHookCategory::File => {
+                let files = Arc::clone(&self.file_share_storage);
+                let names: Vec<String> = ProxyTransport::run_blocking(
+                    "list shares for webhook scope failed",
+                    move || Ok(files.shares().into_iter().map(|s| s.name).collect()),
+                )
+                .await?;
+                let checks: Vec<(String, String)> = names
+                    .iter()
+                    .map(|s| {
+                        (
+                            "webdav:Read".to_owned(),
+                            format!("arn:gamja:webdav:::share/{s}/*"),
+                        )
+                    })
+                    .collect();
+                let allowed = self.authorize_authz_batch(auth, &checks).await?;
+                for (name, ok) in names.into_iter().zip(allowed) {
+                    if ok
+                        && validate_identifier(&name, MAX_IDENTIFIER_BYTES, "invalid share").is_ok()
+                    {
+                        subjects.insert(format!("{name}/*"));
+                    }
+                }
+            }
+            UserHookCategory::Table => {
+                let pool = self.pool.clone();
+                let ctrl = self.controller.clone();
+                let tables = ProxyTransport::run_blocking(
+                    "list tables for webhook scope failed",
+                    move || Ok(list_all_tables(&pool, ctrl.as_ref())),
+                )
+                .await?;
+                let user_tables: Vec<String> = tables
+                    .into_iter()
+                    .map(|t| t.name)
+                    .filter(|name| !is_platform_table_name(name))
+                    .collect();
+                let checks: Vec<(String, String)> = user_tables
+                    .iter()
+                    .map(|name| ("tables-console:Describe".to_owned(), table_arn(name)))
+                    .collect();
+                let allowed = self.authorize_authz_batch(auth, &checks).await?;
+                for (name, ok) in user_tables.into_iter().zip(allowed) {
+                    if ok {
+                        subjects.insert(format!("{name}/*"));
+                    }
+                }
+            }
+            UserHookCategory::Registry => {
+                let Some(port) = self.user_registry.clone() else {
+                    return Ok(Vec::new());
+                };
+                let page = ProxyTransport::run_blocking(
+                    "list repositories for webhook scope failed",
+                    move || port.repositories("", None, MAX_HOOK_FILTER_PATTERNS + 1),
+                )
+                .await?;
+                let checks: Vec<(String, String)> = page
+                    .items
+                    .iter()
+                    .map(|r| {
+                        (
+                            "registry:Pull".to_owned(),
+                            format!("arn:gamja:registry:::repository/{r}"),
+                        )
+                    })
+                    .collect();
+                let allowed = self.authorize_authz_batch(auth, &checks).await?;
+                for (repo, ok) in page.items.into_iter().zip(allowed) {
+                    if ok && oci_repo(&repo).is_ok() {
+                        subjects.insert(format!("{repo}:*"));
+                    }
+                }
+            }
+            UserHookCategory::Volume => {
+                let volumes = self.list_volumes(auth).await?.volumes;
+                for vol in volumes {
+                    if validate_identifier(&vol.id, MAX_IDENTIFIER_BYTES, "invalid volume").is_ok()
+                    {
+                        subjects.insert(format!("{}/*", vol.id));
+                    }
+                }
+            }
+        }
+        Ok(subjects.into_iter().collect())
+    }
+
+    async fn authorize_subject_for_category(
+        &self,
+        auth: &UserHttpAuth,
+        category: UserHookCategory,
+        subject: &str,
+    ) -> ApiResult<()> {
+        match category {
+            UserHookCategory::Object => {
+                if let Some((bucket, key_pat)) = subject.split_once('/') {
+                    validate_bucket_name(bucket).map_err(|_| {
+                        UserApiError::Forbidden("invalid bucket subject for non-admin tenant")
+                    })?;
+                    self.require_authz(
+                        auth,
+                        iam_actions::s3::GET_OBJECT,
+                        &format!("arn:aws:s3:::{bucket}/{key_pat}"),
+                        "cross-tenant bucket webhook subject denied",
+                    )
+                    .await
+                } else {
+                    validate_bucket_name(subject).map_err(|_| {
+                        UserApiError::Forbidden("invalid bucket subject for non-admin tenant")
+                    })?;
+                    self.require_authz(
+                        auth,
+                        iam_actions::s3::LIST_BUCKET,
+                        &format!("arn:aws:s3:::{subject}"),
+                        "cross-tenant bucket webhook subject denied",
+                    )
+                    .await
+                }
+            }
+            UserHookCategory::File => {
+                if let Some((share, path_pat)) = subject.split_once('/') {
+                    validate_identifier(share, MAX_IDENTIFIER_BYTES, "invalid share").map_err(
+                        |_| UserApiError::Forbidden("invalid share subject for non-admin tenant"),
+                    )?;
+                    self.require_authz(
+                        auth,
+                        "webdav:Read",
+                        &format!("arn:gamja:webdav:::share/{share}/{path_pat}"),
+                        "cross-tenant share webhook subject denied",
+                    )
+                    .await
+                } else {
+                    validate_identifier(subject, MAX_IDENTIFIER_BYTES, "invalid share").map_err(
+                        |_| UserApiError::Forbidden("invalid share subject for non-admin tenant"),
+                    )?;
+                    self.require_authz(
+                        auth,
+                        "webdav:List",
+                        &format!("arn:gamja:webdav:::share/{subject}"),
+                        "cross-tenant share webhook subject denied",
+                    )
+                    .await
+                }
+            }
+            UserHookCategory::Table => {
+                let table = subject.split_once('/').map_or(subject, |(t, _)| t);
+                self.authorize_table(auth, table, "get").await.map_err(|_| {
+                    UserApiError::Forbidden("cross-tenant table webhook subject denied")
+                })
+            }
+            UserHookCategory::Registry => {
+                let repo_part = subject.split_once(':').map_or(subject, |(r, _)| r);
+                if let Some(prefix) = repo_part.strip_suffix("/*") {
+                    oci_repo(prefix).map_err(|_| {
+                        UserApiError::Forbidden("invalid registry subject for non-admin tenant")
+                    })?;
+                } else {
+                    oci_repo(repo_part).map_err(|_| {
+                        UserApiError::Forbidden("invalid registry subject for non-admin tenant")
+                    })?;
+                }
+                self.require_authz(
+                    auth,
+                    "registry:Pull",
+                    &format!("arn:gamja:registry:::repository/{repo_part}"),
+                    "cross-tenant registry webhook subject denied",
+                )
+                .await
+            }
+            UserHookCategory::Volume => {
+                let vol_id = subject.split_once('/').map_or(subject, |(v, _)| v);
+                validate_identifier(vol_id, MAX_IDENTIFIER_BYTES, "invalid volume").map_err(
+                    |_| UserApiError::Forbidden("invalid volume subject for non-admin tenant"),
+                )?;
+                let Some(vol) = self.resolve_real_volume(vol_id)? else {
+                    return Err(UserApiError::Forbidden(
+                        "cross-tenant volume webhook subject denied",
+                    ));
+                };
+                if !self.authorize_volume(auth, &vol, "get").await? {
+                    return Err(UserApiError::Forbidden(
+                        "cross-tenant volume webhook subject denied",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
-    Ok(())
 }

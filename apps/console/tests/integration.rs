@@ -826,23 +826,35 @@ async fn console_user_space_anon_csrf_origin_and_webhook_dlq_isolation() -> Resu
         );
     }
 
-    let mk_h = |id: &str, et: &str| {
+    let mk_h = |id: &str, et: &str, subjects_json: &str| {
         format!(
-            r#"{{"id":"{id}","name":"{id}","preset":"webhook","url":"{}","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["{et}"],"min_severity":"info","subjects":[]}}}}"#,
+            r#"{{"id":"{id}","name":"{id}","preset":"webhook","url":"{}","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["{et}"],"min_severity":"info","subjects":{subjects_json}}}}}"#,
             fx.hurl
         )
     };
+    let spoof_scope = format!(
+        r#"{{"id":"spoof","name":"spoof","preset":"webhook","url":"{}","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["object.created"],"min_severity":"info","subjects":["bucket-a/*"],"tenant_scope":"{}"}}}}"#,
+        fx.hurl, fx.b.principal
+    );
     fx.b.run_cases(&format!(
-        "POST /console/api/user/webhooks | 200 | {}",
-        mk_h("hook-b", "object.created")
+        "POST /console/api/user/webhooks | 200 | {} | {{\"id\":\"hook-b\",\"filter\":{{\"subjects\":[\"bucket-b/*\"],\"tenant_scope\":\"{}\"}}}}",
+        mk_h("hook-b", "object.*", "[]"),
+        fx.b.principal
     ))
     .await;
     fx.a.run_cases(&format!(
         r#"
 POST /console/api/user/webhooks | 403 | {}
 POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 200 | {} | {{"id":"hook-a"}}
-GET /console/api/user/webhooks | 200 | - | {{"hooks":[{{"id":"hook-a"}}]}}
+POST /console/api/user/webhooks | 403 | {}
+POST /console/api/user/webhooks | 403 | {}
+POST /console/api/user/webhooks | 403 | {}
+POST /console/api/user/webhooks | 403 | {}
+POST /console/api/user/webhooks | 403 | {}
+POST /console/api/user/webhooks | 200 | {} | {{"id":"hook-a","filter":{{"subjects":["bucket-a/*"],"tenant_scope":"{}"}}}}
+POST /console/api/user/webhooks | 200 | {} | {{"id":"hook-a-prefix","filter":{{"subjects":["bucket-a/logs/*"],"tenant_scope":"{}"}}}}
+POST /console/api/user/webhooks/hook-a-prefix/delete | 200 | {{}}
+GET /console/api/user/webhooks | 200 | - | {{"hooks":[{{"id":"hook-a","filter":{{"subjects":["bucket-a/*"]}}}}]}}
 GET /console/api/user/webhooks/dlq | 200 | - | {{"entries":[{{"entry_id":"dlq-a"}}]}}
 GET /console/api/admin/branches | 401|403
 GET /console/api/admin/projections | 401|403
@@ -854,9 +866,17 @@ POST /console/api/user/webhooks/dlq/dlq-b/replay | 403 | {{}}
 POST /console/api/user/webhooks/dlq/dlq-a/replay | 200 | {{}} | {{"status":"delivered"}}
 POST /console/api/user/webhooks/hook-a/delete | 200 | {{}}
 "#,
-        mk_h("bad", "cluster.degraded"),
-        mk_h("u.0000000000000000.x", "object.created"),
-        mk_h("hook-a", "object.created")
+        mk_h("bad", "cluster.degraded", "[]"),
+        mk_h("u.0000000000000000.x", "object.created", "[]"),
+        mk_h("cross-b", "object.created", r#"["bucket-b/*"]"#),
+        mk_h("wild-star", "object.created", r#"["*"]"#),
+        mk_h("wild-prefix", "object.created", r#"["bucket-*"]"#),
+        spoof_scope,
+        mk_h("no-tables", "table.item.put", "[]"),
+        mk_h("hook-a", "object.*", "[]"),
+        fx.a.principal,
+        mk_h("hook-a-prefix", "object.created", r#"["bucket-a/logs/*"]"#),
+        fx.a.principal,
     ))
     .await;
     fx.shutdown().await

@@ -65,6 +65,7 @@ fn cloudevent_hook_and_outbox_validation_and_redaction() -> Result<()> {
             event_types: vec!["io.gamja.node.*".into()],
             min_severity: EventSeverity::Warning,
             subjects: vec![],
+            tenant_scope: None,
         },
     };
     req.validate()?;
@@ -168,4 +169,105 @@ fn hook_url_validation_rejects_ssrf_and_requires_opt_in_for_loopback() {
     assert!(
         validate_hook_url_with_loopback("http://169.254.169.254/latest/meta-data/", true).is_err()
     );
+}
+
+#[test]
+fn tenant_scoped_hook_filter_and_id_binding_fail_closed() -> Result<()> {
+    let scoped_id = scope_user_hook_id("tenant-a", "obj-hook")?;
+    assert!(is_user_scoped_hook_id(&scoped_id));
+    assert!(scoped_id.starts_with(&user_hook_prefix("tenant-a")));
+
+    let valid_filter = HookEventFilter {
+        event_types: vec!["object.*".into()],
+        min_severity: EventSeverity::Info,
+        subjects: vec!["bucket-a/*".into()],
+        tenant_scope: Some("tenant-a".into()),
+    };
+    valid_filter.validate()?;
+    validate_hook_scope_binding(&scoped_id, &valid_filter)?;
+
+    let valid_req = HookUpsertRequest {
+        id: scoped_id.clone(),
+        name: "Tenant A Objects".into(),
+        preset: HookTargetPreset::Webhook,
+        url: "https://hooks.example.com/tenant-a".into(),
+        secret: None,
+        enabled: true,
+        dedup_window_secs: 0,
+        filter: valid_filter.clone(),
+    };
+    valid_req.validate()?;
+    valid_req.to_masked_config().validate()?;
+
+    // Empty subjects MUST fail closed for tenant-scoped filters.
+    let mut empty_subjects = valid_filter.clone();
+    empty_subjects.subjects.clear();
+    assert!(empty_subjects.validate().is_err());
+    assert!(validate_hook_scope_binding(&scoped_id, &empty_subjects).is_err());
+
+    // Wildcard-prefix or admin-reserved subjects MUST fail closed.
+    for bad_subject in [
+        "*",
+        "**",
+        "*/*",
+        "bucket-*",
+        "bucket-a*",
+        "bucket-a*/logs/*",
+        "/secret",
+        "bucket-a/",
+        "*:latest",
+        "node:n1",
+        "cluster:all",
+        "controller:leader",
+        "admin:audit",
+    ] {
+        let mut bad = valid_filter.clone();
+        bad.subjects = vec![bad_subject.into()];
+        assert!(
+            bad.validate().is_err(),
+            "expected subject {bad_subject:?} to be rejected"
+        );
+    }
+
+    // Admin/wildcard event types MUST fail closed for tenant-scoped filters.
+    for bad_event in ["*", "cluster.degraded", "io.gamja.node.*"] {
+        let mut bad = valid_filter.clone();
+        bad.event_types = vec![bad_event.into()];
+        assert!(
+            bad.validate().is_err(),
+            "expected event_type {bad_event:?} to be rejected"
+        );
+    }
+
+    // Hook ID and tenant_scope MUST stay crypto-bound 1-to-1.
+    let other_tenant_id = scope_user_hook_id("tenant-b", "obj-hook")?;
+    assert!(validate_hook_scope_binding(&other_tenant_id, &valid_filter).is_err());
+    assert!(validate_hook_scope_binding("plain-admin-id", &valid_filter).is_err());
+
+    // Legacy/unscoped `u.*` hook without tenant_scope MUST fail closed.
+    let unscoped_admin_filter = HookEventFilter {
+        event_types: vec!["object.*".into()],
+        min_severity: EventSeverity::Info,
+        subjects: vec![],
+        tenant_scope: None,
+    };
+    assert!(unscoped_admin_filter.validate().is_ok());
+    assert!(validate_hook_scope_binding(&scoped_id, &unscoped_admin_filter).is_err());
+    assert!(validate_hook_scope_binding("admin-ops", &unscoped_admin_filter).is_ok());
+
+    // CloudEvent with valid or invalid tenant_id.
+    let ev = CloudEvent::new(
+        "evt-tenant",
+        "gamja/gw-s3",
+        "object.created",
+        1_700_000_000_000,
+        "bucket-a/hello.txt",
+        EventSeverity::Info,
+        serde_json::json!({"bucket": "bucket-a"}),
+    )
+    .with_tenant_id("tenant-a");
+    ev.validate()?;
+    let bad_ev = ev.clone().with_tenant_id("");
+    assert!(bad_ev.validate().is_err());
+    Ok(())
 }

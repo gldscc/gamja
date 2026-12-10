@@ -882,6 +882,7 @@ fn sample_auth_and_hooks() -> Result<(
             event_types: vec!["io.gamja.node.degraded".to_owned()],
             min_severity: EventSeverity::Warning,
             subjects: vec!["node-*".to_owned()],
+            tenant_scope: None,
         },
     };
     hook.validate()?;

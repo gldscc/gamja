@@ -1,11 +1,142 @@
 //! Fail-closed validation rules for CloudEvents, webhook configs/URLs, and outbox requests.
 
 use super::types::{
-    CLOUD_EVENT_SPEC_VERSION, CloudEvent, HookConfig, HookEventFilter, HookUpsertRequest,
-    MAX_EVENT_DATA_BYTES, MAX_EVENT_FIELD_BYTES, MAX_HOOK_DEDUP_WINDOW_SECS,
-    MAX_HOOK_FILTER_PATTERNS, MAX_OUTBOX_REPLAY_LIMIT, OutboxEventRecord, OutboxReplayRequest,
+    ADMIN_RESERVED_SUBJECT_PREFIXES, CLOUD_EVENT_SPEC_VERSION, CloudEvent, HookConfig,
+    HookEventFilter, HookUpsertRequest, MAX_EVENT_DATA_BYTES, MAX_EVENT_FIELD_BYTES,
+    MAX_HOOK_DEDUP_WINDOW_SECS, MAX_HOOK_FILTER_PATTERNS, MAX_OUTBOX_REPLAY_LIMIT,
+    OutboxEventRecord, OutboxReplayRequest, USER_ALLOWED_EVENT_PREFIXES, is_user_scoped_hook_id,
+    user_hook_prefix,
 };
 use model::{Error, Result};
+
+fn validate_tenant_id_str(tenant: &str, message: &'static str) -> Result<()> {
+    if tenant.is_empty()
+        || tenant.len() > MAX_EVENT_FIELD_BYTES
+        || tenant.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument(message.into()));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `pattern` starts with one of [`USER_ALLOWED_EVENT_PREFIXES`].
+pub fn is_user_allowed_event_type(pattern: &str) -> bool {
+    USER_ALLOWED_EVENT_PREFIXES
+        .iter()
+        .any(|prefix| pattern.starts_with(prefix))
+}
+
+/// Validate a single subject pattern for a tenant-scoped webhook filter.
+///
+/// Rejects admin-reserved prefixes (`node:`, `cluster:`, `controller:`, `admin:`),
+/// wildcard-only patterns (`*`, `*/*`), and wildcards in the leading resource segment
+/// (e.g. `bucket-*`, `bucket-a*/foo`, `*:latest`).
+pub fn validate_tenant_subject_pattern(pattern: &str) -> Result<()> {
+    if pattern.is_empty()
+        || pattern.len() > MAX_EVENT_FIELD_BYTES
+        || pattern.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument("invalid hook filter pattern".into()));
+    }
+    if ADMIN_RESERVED_SUBJECT_PREFIXES
+        .iter()
+        .any(|prefix| pattern.starts_with(prefix))
+    {
+        return Err(Error::InvalidArgument(
+            "admin-only subject filter rejected for tenant-scoped hook".into(),
+        ));
+    }
+    if let Some((resource, rest)) = pattern.split_once('/') {
+        if resource.is_empty() || resource.contains(['*', '?']) || rest.is_empty() {
+            return Err(Error::InvalidArgument(
+                "tenant-scoped hook subject must specify a concrete resource prefix".into(),
+            ));
+        }
+    } else if let Some((resource, rest)) = pattern.split_once(':') {
+        if resource.is_empty() || resource.contains(['*', '?']) || rest.is_empty() {
+            return Err(Error::InvalidArgument(
+                "tenant-scoped hook subject must specify a concrete resource prefix".into(),
+            ));
+        }
+    } else if pattern.contains(['*', '?']) {
+        return Err(Error::InvalidArgument(
+            "tenant-scoped hook subject must specify a concrete resource prefix".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Canonical fail-closed validator for a tenant-scoped [`HookEventFilter`].
+pub fn validate_tenant_scoped_filter(filter: &HookEventFilter) -> Result<()> {
+    validate_filter_patterns(filter)?;
+    let Some(tenant) = filter.tenant_scope.as_deref() else {
+        return Err(Error::InvalidArgument(
+            "tenant-scoped hook filter requires tenant_scope".into(),
+        ));
+    };
+    validate_tenant_id_str(tenant, "invalid hook tenant_scope")?;
+    if filter.event_types.is_empty() {
+        return Err(Error::InvalidArgument(
+            "tenant-scoped hook filter must specify user-space event_types".into(),
+        ));
+    }
+    for pat in &filter.event_types {
+        if !is_user_allowed_event_type(pat) {
+            return Err(Error::InvalidArgument(
+                "admin-only or wildcard event filter rejected for tenant-scoped hook".into(),
+            ));
+        }
+    }
+    if filter.subjects.is_empty() {
+        return Err(Error::InvalidArgument(
+            "tenant-scoped hook filter must specify non-empty subjects".into(),
+        ));
+    }
+    for subj in &filter.subjects {
+        validate_tenant_subject_pattern(subj)?;
+    }
+    Ok(())
+}
+
+/// Enforce canonical 1-to-1 alignment between a hook's ID namespace (`u.<tag>.*`)
+/// and its [`HookEventFilter::tenant_scope`].
+pub fn validate_hook_scope_binding(hook_id: &str, filter: &HookEventFilter) -> Result<()> {
+    match filter.tenant_scope.as_deref() {
+        Some(tenant) => {
+            validate_tenant_scoped_filter(filter)?;
+            let expected_prefix = user_hook_prefix(tenant);
+            if !hook_id.starts_with(&expected_prefix) {
+                return Err(Error::InvalidArgument(
+                    "user-scoped hook id does not match filter tenant_scope".into(),
+                ));
+            }
+        }
+        None => {
+            if is_user_scoped_hook_id(hook_id) {
+                return Err(Error::InvalidArgument(
+                    "user-scoped hook id requires filter tenant_scope".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_filter_patterns(filter: &HookEventFilter) -> Result<()> {
+    if filter.event_types.len() > MAX_HOOK_FILTER_PATTERNS
+        || filter.subjects.len() > MAX_HOOK_FILTER_PATTERNS
+    {
+        return Err(Error::InvalidArgument(
+            "hook filter exceeds maximum pattern count".into(),
+        ));
+    }
+    for pat in filter.event_types.iter().chain(&filter.subjects) {
+        if pat.is_empty() || pat.len() > MAX_EVENT_FIELD_BYTES {
+            return Err(Error::InvalidArgument("invalid hook filter pattern".into()));
+        }
+    }
+    Ok(())
+}
 
 fn validate_hook_id(id: &str) -> Result<()> {
     if id.is_empty()
@@ -51,6 +182,9 @@ impl CloudEvent {
                 "CloudEvent subject exceeds max len".into(),
             ));
         }
+        if let Some(tenant_id) = self.tenant_id.as_deref() {
+            validate_tenant_id_str(tenant_id, "invalid CloudEvent tenant_id")?;
+        }
         let data_bytes = serde_json::to_vec(&self.data)
             .map_err(|_| Error::InvalidArgument("failed to serialize CloudEvent data".into()))?;
         if data_bytes.len() > MAX_EVENT_DATA_BYTES {
@@ -64,17 +198,9 @@ impl CloudEvent {
 
 impl HookEventFilter {
     pub fn validate(&self) -> Result<()> {
-        if self.event_types.len() > MAX_HOOK_FILTER_PATTERNS
-            || self.subjects.len() > MAX_HOOK_FILTER_PATTERNS
-        {
-            return Err(Error::InvalidArgument(
-                "hook filter exceeds maximum pattern count".into(),
-            ));
-        }
-        for pat in self.event_types.iter().chain(&self.subjects) {
-            if pat.is_empty() || pat.len() > MAX_EVENT_FIELD_BYTES {
-                return Err(Error::InvalidArgument("invalid hook filter pattern".into()));
-            }
+        validate_filter_patterns(self)?;
+        if self.tenant_scope.is_some() {
+            validate_tenant_scoped_filter(self)?;
         }
         Ok(())
     }
@@ -103,7 +229,8 @@ impl HookConfig {
                 "invalid secret_masked length".into(),
             ));
         }
-        self.filter.validate()
+        self.filter.validate()?;
+        validate_hook_scope_binding(&self.id, &self.filter)
     }
 }
 
@@ -128,7 +255,8 @@ impl HookUpsertRequest {
                 "hook dedup_window_secs exceeds 24h cap".into(),
             ));
         }
-        self.filter.validate()
+        self.filter.validate()?;
+        validate_hook_scope_binding(&self.id, &self.filter)
     }
 }
 
