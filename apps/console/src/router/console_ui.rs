@@ -41,6 +41,7 @@ impl AdminRouterState {
     ) -> ApiResult<Response<BoxBody>> {
         let session = authorize_http_caller(
             &self.authority,
+            &self.cfg.security_sync,
             req.method(),
             req.headers(),
             &self.cfg.public_origin,

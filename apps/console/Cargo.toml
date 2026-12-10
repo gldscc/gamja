@@ -29,7 +29,7 @@ auth = { path = "../../crates/auth" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
 dashboard = { path = "../../crates/dashboard", default-features = false }
-gateway-kit = { path = "../../crates/gateway-kit" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["authority"] }
 hooks = { path = "../../crates/hooks" }
 http.workspace = true
 http-body-util.workspace = true

@@ -82,6 +82,13 @@ pub(crate) fn console_static_response(
     Ok(Some(response))
 }
 
+/// Admin Console cluster operation command endpoint owned by [`console_operations_response`].
+///
+/// Authorization is per operation (`cluster:Snapshot` session plus the operation's own node or
+/// device action), so it is enforced by the handler instead of the static route table.
+#[cfg(feature = "admin")]
+pub(crate) const CONSOLE_OPERATIONS_PATH: &str = "/console/api/operations";
+
 /// `POST /console/api/operations`: Admin Console cluster operation commands.
 #[cfg(feature = "admin")]
 pub(crate) async fn console_operations_response<B>(

@@ -315,3 +315,56 @@ async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
     );
     let _ = s2.await;
 }
+
+/// The console user path fails closed while the canonical security sync never ran or is stale,
+/// and only admits callers once a sync pass is recorded inside the staleness bound.
+#[tokio::test]
+async fn authorize_http_caller_fails_closed_when_security_sync_never_ran_or_is_stale() {
+    use gateway_kit::security::{DEFAULT_SECURITY_MAX_STALENESS_MS, SecuritySyncTracker};
+
+    let authority = auth::Authority::new(
+        test_tables(),
+        auth::Config::new("https://console.example.test").unwrap(),
+    )
+    .await
+    .unwrap();
+    let origin = "https://console.example.test";
+    let headers = HeaderMap::new();
+
+    let never_synced = SecuritySyncTracker::new(0, DEFAULT_SECURITY_MAX_STALENESS_MS);
+    let res = super::auth_gate::authorize_http_caller(
+        &authority,
+        &never_synced,
+        &Method::POST,
+        &headers,
+        origin,
+    )
+    .await;
+    assert!(
+        matches!(res, Err(model::Error::Unauthorized)),
+        "never synced must deny"
+    );
+
+    let now = model::time::now_ms();
+    let stale = SecuritySyncTracker::new(
+        now - DEFAULT_SECURITY_MAX_STALENESS_MS - 1_000,
+        DEFAULT_SECURITY_MAX_STALENESS_MS,
+    );
+    let res = super::auth_gate::authorize_http_caller(
+        &authority,
+        &stale,
+        &Method::POST,
+        &headers,
+        origin,
+    )
+    .await;
+    assert!(
+        matches!(res, Err(model::Error::Unauthorized)),
+        "stale sync must deny"
+    );
+
+    // Once a canonical sync pass is recorded inside the bound, the gate opens.
+    assert!(super::auth_gate::ensure_security_fresh(&never_synced).is_err());
+    stale.record_success(model::time::now_ms());
+    assert!(super::auth_gate::ensure_security_fresh(&stale).is_ok());
+}

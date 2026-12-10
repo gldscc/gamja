@@ -91,6 +91,11 @@ pub struct RouterConfig {
     pub public_origin: String,
     pub trusted_proxy_ips: Vec<IpAddr>,
     pub trusted_proxy_cidrs: Vec<IpNet>,
+    /// Canonical gateway security-sync freshness tracker shared with the `security-sync` task.
+    /// It starts at `0` (never synced), so authenticated requests fail closed until the first
+    /// successful quarantine + revocation + authz-epoch pass and again once the pass is staler
+    /// than `DEFAULT_SECURITY_MAX_STALENESS_MS`.
+    pub security_sync: Arc<gateway_kit::security::SecuritySyncTracker>,
 }
 
 impl RouterConfig {
@@ -104,6 +109,10 @@ impl RouterConfig {
                 .ascii_serialization(),
             trusted_proxy_ips: cfg.trusted_proxy_ips.clone(),
             trusted_proxy_cidrs: auth_cfg.network.trusted_proxy_cidrs,
+            security_sync: Arc::new(gateway_kit::security::SecuritySyncTracker::new(
+                0,
+                gateway_kit::security::DEFAULT_SECURITY_MAX_STALENESS_MS,
+            )),
         })
     }
 
@@ -270,9 +279,15 @@ async fn gate_delegated_request(
         }
         Some(requirement) => requirement,
     };
-    let auth = authorize_http_caller(authority, req.method(), req.headers(), &cfg.public_origin)
-        .await
-        .map_err(fail)?;
+    let auth = authorize_http_caller(
+        authority,
+        &cfg.security_sync,
+        req.method(),
+        req.headers(),
+        &cfg.public_origin,
+    )
+    .await
+    .map_err(fail)?;
     if let ResolvedRequirement::Authorize { action, resource } = requirement
         && let Err(err) = require_authorized(
             authority,

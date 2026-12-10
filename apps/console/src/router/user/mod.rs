@@ -108,6 +108,7 @@ impl UserRouterState {
     ) -> ApiResult<Response<BoxBody>> {
         let auth = authorize_user_http(
             &self.authority,
+            &self.cfg.security_sync,
             req.method(),
             req.headers(),
             &self.cfg.public_origin,

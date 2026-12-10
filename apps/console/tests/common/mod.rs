@@ -2203,8 +2203,15 @@ impl TlsClusterHarness {
             })),
         );
 
+        // The real controller persists quarantine records into `_gamja.shield.quarantine`, which
+        // every binary's canonical security sync reads; the mock mirrors that write path.
+        let quarantine_tid =
+            contracts::table::PlatformTableClient::from_unified(Arc::clone(&platform_tables))
+                .ensure_table(&contracts::table::platform_specs::shield_quarantine_spec())?;
+        let quarantine_table = Arc::clone(&platform_tables);
         let dlq_c = dlq.clone();
         let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let quarantine_table = Arc::clone(&quarantine_table);
             let (agents, groups, ts, hooks, dlq, auth_cfg, shield) = (
                 agents_list.clone(),
                 groups_list.clone(),
@@ -2345,8 +2352,8 @@ impl TlsClusterHarness {
                     "/v1/ctrl/ops/shield/policy" => { let pol: contracts::security_shield::ShieldPolicy = js(&req.body); shield.lock().unwrap().policy = pol.clone(); ok(&pol) }
                     "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = js(&req.body); let now = 1_700_000_100_000u64; let lock = contracts::security_shield::WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: s.retain_until_ms.unwrap_or(now + s.retain_secs * 1000), sealed_at_ms: s.sealed_at_ms.unwrap_or(now), sealed_by: s.sealed_by.unwrap_or_else(|| "console".into()) }; shield.lock().unwrap().active_worm_locks.push(lock.clone()); ok(&lock) }
                     "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = js(&req.body); shield.lock().unwrap().active_worm_locks.iter().find(|l| l.lock_id == r.lock_id).cloned().map_or_else(nf, |lock| ok(&json!({"restored":true,"target_scope":r.target_scope.unwrap_or_else(|| lock.target.scope.clone()),"target_generation":r.target_generation.unwrap_or(lock.target.base_generation),"lock":lock,"restored_at_ms":1700000200000u64}))) }
-                    "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = js(&req.body); let rec = contracts::security_shield::QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: 1_700_000_150_000, quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()) }; let mut g = shield.lock().unwrap(); g.quarantined_principals.retain(|p| p.target.principal_id != rec.target.principal_id); g.quarantined_principals.push(rec.clone()); ok(&rec) }
-                    "/v1/ctrl/ops/shield/unquarantine" => { let u: transport::UnquarantineRequest = js(&req.body); let mut g = shield.lock().unwrap(); g.quarantined_principals.iter().position(|p| p.target.principal_id == u.principal_id).map_or_else(nf, |i| ok(&json!({"unquarantined": true, "principal": g.quarantined_principals.remove(i)}))) }
+                    "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = js(&req.body); let rec = contracts::security_shield::QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: 1_700_000_150_000, quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()) }; let mut g = shield.lock().unwrap(); g.quarantined_principals.retain(|p| p.target.principal_id != rec.target.principal_id); g.quarantined_principals.push(rec.clone()); quarantine_table.transact_write(&contracts::shield::put_quarantine_record_transact(quarantine_tid, &rec, None).unwrap()).unwrap(); ok(&rec) }
+                    "/v1/ctrl/ops/shield/unquarantine" => { let u: transport::UnquarantineRequest = js(&req.body); quarantine_table.transact_write(&contracts::shield::delete_quarantine_record_transact(quarantine_tid, &u.principal_id)).unwrap(); let mut g = shield.lock().unwrap(); g.quarantined_principals.iter().position(|p| p.target.principal_id == u.principal_id).map_or_else(nf, |i| ok(&json!({"unquarantined": true, "principal": g.quarantined_principals.remove(i)}))) }
                     _ => nf(),
                 }
             })

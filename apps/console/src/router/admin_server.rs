@@ -122,7 +122,9 @@ pub(in crate::router) struct AdminRouteCtx<'a> {
 
 /// `true` for User Portal routes the admin binary must never serve: `/console/api/user/*`.
 pub(super) fn is_blocked_for_admin(path: &str) -> bool {
-    path == "/console/api/user" || path.starts_with("/console/api/user/")
+    path.strip_prefix("/console/api/")
+        .and_then(|rest| rest.strip_prefix("user"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl SurfaceRouter for AdminRouterState {
@@ -146,7 +148,7 @@ impl SurfaceRouter for AdminRouterState {
                 Err(err) => ConsoleErrorMapper::user_to_response(&err),
             });
         }
-        let is_static_or_ops = path == "/console/api/operations"
+        let is_static_or_ops = path == assets::CONSOLE_OPERATIONS_PATH
             || (!path.starts_with("/console/api/")
                 && (path == "/" || path == "/console" || path.starts_with("/console/")));
         if let Err(reply) = gate_delegated_request(&self.authority, &self.cfg, &req).await {
@@ -197,7 +199,7 @@ impl AdminRouterState {
         if req.uri().query().is_some_and(|q| q.len() > 8192) {
             return Err(Error::InvalidArgument("query too long".into()));
         }
-        if method == Method::POST && path == "/console/api/operations" {
+        if method == Method::POST && path == assets::CONSOLE_OPERATIONS_PATH {
             front_door::CsrfOriginGuard::new(
                 &self
                     .authority
@@ -234,6 +236,7 @@ impl AdminRouterState {
     ) -> ApiResult<Response<BoxBody>> {
         let session = authorize_http_caller(
             &self.authority,
+            &self.cfg.security_sync,
             req.method(),
             req.headers(),
             &self.cfg.public_origin,

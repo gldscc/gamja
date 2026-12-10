@@ -11,6 +11,7 @@ use auth::{
     http::front_door::{CsrfOriginGuard, ParsedAuthorization},
 };
 use contracts::authz::Principal;
+use gateway_kit::security::SecuritySyncTracker;
 use http::{HeaderMap, Method};
 pub(crate) use model::crypto::ct_eq;
 #[cfg(test)]
@@ -93,14 +94,28 @@ pub async fn ensure_root_admin_role(authority: &Authority) -> Result<()> {
     .map_err(|_| Error::ResourceExhausted("authz seed task failed".into()))?
 }
 
+/// Deny (`Unauthorized`) while the canonical security sync never ran or is staler than the
+/// tracker bound, matching the gateway `SecuritySyncTracker::is_stale_configured` deny.
+pub(crate) fn ensure_security_fresh(security_sync: &SecuritySyncTracker) -> Result<()> {
+    if security_sync.is_stale_configured(model::time::now_ms()) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
 /// Authenticate a console HTTP request via either STS Bearer `RoleSession` (`Authorization: Bearer`)
 /// or signed `gamja_session` cookie + Origin/CSRF validation.
+///
+/// Fails closed with `Unauthorized` while `security_sync` reports the quarantine/revocation/authz
+/// state as never synced or stale, matching the gateway `is_stale_configured` deny.
 pub async fn authorize_http_caller(
     authority: &Authority,
+    security_sync: &SecuritySyncTracker,
     method: &Method,
     headers: &HeaderMap,
     public_origin: &str,
 ) -> Result<ConsoleHttpAuth> {
+    ensure_security_fresh(security_sync)?;
     if let Some(ParsedAuthorization::Bearer(bearer)) = ParsedAuthorization::from_headers(headers)? {
         let access_key = bearer.expose_secret();
         let sess = authority

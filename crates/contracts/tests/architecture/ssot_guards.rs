@@ -8096,7 +8096,7 @@ const JSON_CODEC_TOKENS: &[&str] = &[
 
 /// Periodic sync loops that must draw every wait from `model::jitter::JitterSchedule`.
 const JITTERED_SYNC_LOOPS: &[(&str, &str)] = &[
-    ("apps/console/src/auth_ops/mod.rs", "spawn_sync_loop"),
+    ("apps/console/src/auth_ops/sync.rs", "spawn_sync_loop"),
     ("apps/console/src/router/sse_hub.rs", "run_poller_loop"),
     ("crates/dashboard/src/sampler/mod.rs", "new"),
     ("apps/csi/src/failover/mod.rs", "watch"),
@@ -8486,7 +8486,7 @@ fn topology_and_jitter_guards_catch_synthetic_regressions() {
         }
         async fn plain_sleep() { loop { tokio::time::sleep(interval).await; } }
     "#;
-    let rel = "apps/console/src/auth_ops/mod.rs";
+    let rel = "apps/console/src/auth_ops/sync.rs";
     assert!(check_jittered_loop(rel, "spawn_sync_loop", fixed).is_some());
     assert!(check_jittered_loop(rel, "plain_sleep", fixed).is_some());
     assert!(check_jittered_loop(rel, "missing", fixed).is_some());

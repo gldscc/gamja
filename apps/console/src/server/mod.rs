@@ -1,5 +1,6 @@
 //! Shared stateless console runtime core: bootstrap, storage backends, `Authority` + external
-//! auth sync, `:9090` probes/metrics, and ordered graceful shutdown for both console binaries.
+//! auth sync, the canonical gateway security sync (quarantine, revocation and authz epochs),
+//! `:9090` probes/metrics, and ordered graceful shutdown for both console binaries.
 
 #[cfg(feature = "admin")]
 pub mod admin;
@@ -27,6 +28,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::{sync::watch, task::JoinHandle};
 use transport::{
     ActiveBootstrapMode, AgentPool, BootstrapConfig, BootstrapHandle, ControllerClient,
     MetricsServerHandle, bootstrap::TlsReloadCallback,
@@ -112,6 +114,33 @@ pub(crate) struct ConsoleCore {
     pub(crate) drain_timeout: Duration,
 }
 
+/// Run one canonical security-sync pass before serving so a healthy console does not start
+/// in the fail-closed "never synced" state; on failure the tracker stays stale and every
+/// authenticated request is denied until the periodic task succeeds.
+async fn initial_security_sync(
+    pool: &AgentPool,
+    authority: &Arc<auth::Authority>,
+    tracker: &Arc<gateway_kit::security::SecuritySyncTracker>,
+) {
+    let (pool, authority, tracker) = (pool.clone(), Arc::clone(authority), Arc::clone(tracker));
+    let res = tokio::task::spawn_blocking(move || {
+        gateway_kit::security::sync_authority_security_state(&tracker, &pool, &authority, |r| {
+            authority.replace_quarantine_list(r)
+        })
+        .1
+    })
+    .await
+    .map_err(|_| Error::ResourceExhausted("security sync worker failed".into()))
+    .and_then(|r| r);
+    if let Err(err) = res {
+        model::log::warn(
+            "gamja-console",
+            "initial security sync failed; authenticated requests fail closed until it succeeds",
+            &[model::log::Field::display("error", &err)],
+        );
+    }
+}
+
 /// Validate config, bootstrap via `GAMJA_CONTROLLER`/`GAMJA_AGENT`, build storage backends and
 /// the in-process `Authority`. `after_bootstrap` runs on the blocking bootstrap worker and its
 /// output is returned alongside the core.
@@ -165,6 +194,7 @@ where
             &[model::log::Field::display("error", &err)],
         );
     }
+    initial_security_sync(&pool, &authority, &router_cfg.security_sync).await;
     let core = ConsoleCore {
         bootstrap,
         pool,
@@ -178,6 +208,9 @@ where
     Ok((core, extra))
 }
 
+/// Log component for the canonical gateway security-sync task.
+const SECURITY_SYNC_COMPONENT: &str = "gamja-console";
+
 /// Surface-specific drain step run after the router and `Authority` have quiesced.
 pub(crate) type QuiesceStep =
     Box<dyn FnOnce(Instant) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
@@ -189,6 +222,7 @@ pub(crate) struct ConsoleRuntime {
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
     auth_sync: Option<ExternalAuthSyncHandle>,
+    security_sync: Option<(watch::Sender<bool>, JoinHandle<()>)>,
     router: Option<ConsoleHttpServer>,
     authority: Option<Arc<auth::Authority>>,
     quiesce: Vec<QuiesceStep>,
@@ -197,7 +231,12 @@ pub(crate) struct ConsoleRuntime {
 }
 
 impl ConsoleRuntime {
-    /// Start the periodic external-auth sync loop and `:9090` probes for a started router.
+    /// Start the periodic external-auth sync loop, the canonical gateway security sync, and
+    /// `:9090` probes for a started router.
+    ///
+    /// Both binaries hold their own `Authority`, so quarantine, revocation, and authz epochs
+    /// come from the shared controller-backed state through
+    /// `gateway_kit::security::spawn_authority_security_sync`, exactly as every gateway does.
     pub(crate) fn launch(
         core: ConsoleCore,
         config: &ConsoleConfig,
@@ -208,6 +247,15 @@ impl ConsoleRuntime {
             .controller
             .is_some()
             .then(|| core.auth_sync.spawn_sync_loop(DEFAULT_AUTH_SYNC_INTERVAL));
+        let (security_stop, security_stopping) = watch::channel(false);
+        let security_task = gateway_kit::security::spawn_authority_security_sync(
+            SECURITY_SYNC_COMPONENT,
+            security_stopping,
+            Arc::clone(&core.router_cfg.security_sync),
+            core.pool.clone(),
+            Arc::clone(&core.authority),
+            auth::Authority::replace_quarantine_list,
+        );
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), core.pool)?;
@@ -217,6 +265,7 @@ impl ConsoleRuntime {
             drain_timeout: core.drain_timeout,
             ready,
             auth_sync,
+            security_sync: Some((security_stop, security_task)),
             router: Some(router),
             authority: Some(core.authority),
             quiesce,
@@ -247,6 +296,10 @@ impl ConsoleRuntime {
         }
         if let Some(auth_sync) = self.auth_sync.take() {
             auth_sync.shutdown().await;
+        }
+        if let Some((stop, task)) = self.security_sync.take() {
+            let _ = stop.send(true);
+            let _ = task.await;
         }
         if let Some(router) = self.router.take() {
             capture_error(&mut failure, router.shutdown().await);

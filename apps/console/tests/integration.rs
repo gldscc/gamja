@@ -7,7 +7,8 @@ mod common;
 
 use common::{
     DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
-    http_get_raw, j, principal_hook_tag, rs256, start_mock_oidc_idp, start_mock_webhook_server,
+    http_get_raw, j, principal_hook_tag, route_url, rs256, start_mock_oidc_idp,
+    start_mock_webhook_server,
 };
 use contracts::{
     ObjectService,
@@ -142,8 +143,8 @@ async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
     let anon = Session::anon();
     for &(p, c) in cases {
         assert_eq!(
-            anon.send(transport::http_client::HttpRequest::get(format!(
-                "{origin}{p}"
+            anon.send(transport::http_client::HttpRequest::get(route_url(
+                origin, p
             )))
             .await
             .unwrap()
@@ -1185,12 +1186,21 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
             fx.a.principal
         ))
         .await;
-    let blk =
-        fx.a.post(
-            "/console/api/user/objects/presign",
-            r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
-        )
-        .await;
+    // The admin binary persists the quarantine in the controller-backed shield table; the user
+    // binary observes it through its own canonical security sync (1s jittered cadence).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let blk = loop {
+        let resp =
+            fx.a.post(
+                "/console/api/user/objects/presign",
+                r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
+            )
+            .await;
+        if resp.status == 403 || std::time::Instant::now() >= deadline {
+            break resp;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert!(
         fx.adm
             .get("/console/api/admin/shield/status")
@@ -1225,6 +1235,20 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
                         .unwrap()
             })
     );
+    // The user binary drops the quarantine on its next canonical security sync pass.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let resp =
+            fx.a.post(
+                "/console/api/user/objects/presign",
+                r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
+            )
+            .await;
+        if resp.status != 403 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     fx.a.run_cases(
         r#"POST /console/api/user/objects/presign | 200 | {"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
     )
