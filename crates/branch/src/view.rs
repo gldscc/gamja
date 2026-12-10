@@ -12,6 +12,7 @@ use contracts::branch::{
     AsOfPoint, BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus,
 };
 use model::{Error, Result};
+use std::borrow::Cow;
 use std::sync::Arc;
 use volume::{Snapshot, Store};
 
@@ -458,10 +459,11 @@ impl OverlayView {
         &self.resolved.chain
     }
 
-    /// Pin one Store snapshot for a series of lookups using this overlay's branch resolution.
+    /// Pin one Store snapshot for a series of lookups and scans using this overlay's branch resolution.
     pub fn snapshot(&self) -> Result<OverlaySnapshot<'_>> {
         Ok(OverlaySnapshot {
-            overlay: self,
+            resolved: Cow::Borrowed(&self.resolved),
+            base_snapshot: self.base_snapshot.as_deref(),
             snapshot: self.store.snapshot()?,
         })
     }
@@ -498,18 +500,65 @@ impl OverlayView {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.snapshot()?.scan_merged(prefix, after, limit)
+    }
+}
+
+/// Point lookups and merged prefix scans through one branch resolution and one pinned Store snapshot.
+pub struct OverlaySnapshot<'a> {
+    resolved: Cow<'a, View>,
+    base_snapshot: Option<&'a Snapshot>,
+    snapshot: Snapshot,
+}
+
+impl OverlaySnapshot<'static> {
+    /// Open one pinned Store snapshot and resolve `branch_id` (optionally at `as_of`) against it.
+    pub fn open(store: &Store, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
+        let snapshot = store.snapshot()?;
+        let resolved = View::open_branch(&snapshot, branch_id, as_of)?;
+        Ok(Self {
+            resolved: Cow::Owned(resolved),
+            base_snapshot: None,
+            snapshot,
+        })
+    }
+}
+
+impl OverlaySnapshot<'_> {
+    /// Borrow the same Store snapshot for reads of referenced data.
+    pub const fn store_snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Resolve a key, including parent cutoffs and the view's historical base.
+    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.resolved
+            .get_key_with_base(&self.snapshot, self.base_snapshot, key)
+    }
+
+    /// Read `key` through the bounded parent overlay chain, falling back to `as_of_generation`.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.get_bytes(key)?.map(|b| b.to_vec()))
+    }
+
+    /// Merged prefix scan combining parent overlay chain + historical/base snapshot on this pinned snapshot.
+    pub fn scan_merged(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if limit == 0 || limit > MAX_MERGED_SCAN {
             return Err(Error::InvalidArgument(
                 format!("scan_merged limit must be within 1..={MAX_MERGED_SCAN}").into(),
             ));
         }
-        let snap = self.store.snapshot()?;
         let end = keys::prefix_end(prefix);
         let mut out = Vec::with_capacity(limit.min(volume::tree::MAX_SCAN));
         self.resolved.scan_with_base(
-            &snap,
+            &self.snapshot,
             ScanArgs {
-                base_snapshot: self.base_snapshot.as_deref(),
+                base_snapshot: self.base_snapshot,
                 range: ScanRange {
                     start_inclusive: prefix,
                     end_exclusive: end.as_deref(),
@@ -523,28 +572,6 @@ impl OverlayView {
             },
         )?;
         Ok(out)
-    }
-}
-
-/// Point lookups through one branch resolution and one pinned Store snapshot.
-pub struct OverlaySnapshot<'a> {
-    overlay: &'a OverlayView,
-    snapshot: Snapshot,
-}
-
-impl OverlaySnapshot<'_> {
-    /// Borrow the same Store snapshot for reads of referenced data.
-    pub const fn store_snapshot(&self) -> &Snapshot {
-        &self.snapshot
-    }
-
-    /// Resolve a key, including parent cutoffs and the view's historical base.
-    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        self.overlay.resolved.get_key_with_base(
-            &self.snapshot,
-            self.overlay.base_snapshot.as_deref(),
-            key,
-        )
     }
 }
 
@@ -627,5 +654,114 @@ mod tests {
             get_branch_from_snapshot(&snap, &corrupt_bid),
             Err(Error::Corruption(_))
         ));
+    }
+
+    #[test]
+    fn overlay_snapshot_pins_branch_resolution_scan_and_point_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group =
+            Group::create_image(dir.path().join("pinned-overlay.img"), 16 << 20).expect("image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
+
+        let bid = BranchId::parse("exp/pinned-snap").expect("branch id");
+        let meta = BranchRef {
+            branch_id: bid.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace("proj".into()),
+            base_generation: store.generation().expect("gen"),
+            base_timestamp_ms: 1_000,
+            created_at_ms: 1_000,
+            overlay_key_count: 4,
+            status: BranchStatus::Active,
+        };
+        let meta_key = keys::branch_meta_key(&bid);
+        let encoded_meta = encode_ref(&meta).expect("encode meta");
+
+        let dentry_a = keys::branch_overlay_key(&bid, b"d/a").expect("dentry a");
+        let dentry_b = keys::branch_overlay_key(&bid, b"d/b").expect("dentry b");
+        let inode_a = keys::branch_overlay_key(&bid, b"i/1").expect("inode 1");
+        let inode_b = keys::branch_overlay_key(&bid, b"i/2").expect("inode 2");
+        let live_1 = keys::encode_live_value(b"1").expect("live 1");
+        let live_2 = keys::encode_live_value(b"2").expect("live 2");
+        let live_inode_a = keys::encode_live_value(b"alpha-v1").expect("live inode a");
+        let live_inode_b = keys::encode_live_value(b"beta-v1").expect("live inode b");
+
+        store
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(&meta_key, &encoded_meta),
+                    KvOp::Put(&dentry_a, &live_1),
+                    KvOp::Put(&dentry_b, &live_2),
+                    KvOp::Put(&inode_a, &live_inode_a),
+                    KvOp::Put(&inode_b, &live_inode_b),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("seed branch overlay");
+
+        let pinned = OverlaySnapshot::open(&store, &bid, None).expect("open pinned snapshot");
+        assert_eq!(store.activity().read_views, 1);
+
+        // Validate scan_merged limit boundaries on OverlaySnapshot.
+        assert!(matches!(
+            pinned.scan_merged(b"d/", None, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            pinned.scan_merged(b"d/", None, MAX_MERGED_SCAN + 1),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Interleave concurrent unlink of d/a + i/1 and rename of d/b -> d/c + i/2 mutation.
+        let dentry_c = keys::branch_overlay_key(&bid, b"d/c").expect("dentry c");
+        let tombstone = keys::encode_tombstone();
+        let live_inode_b_renamed =
+            keys::encode_live_value(b"charlie-v2").expect("live inode b renamed");
+        store
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(&dentry_a, &tombstone),
+                    KvOp::Put(&inode_a, &tombstone),
+                    KvOp::Put(&dentry_b, &tombstone),
+                    KvOp::Put(&dentry_c, &live_2),
+                    KvOp::Put(&inode_b, &live_inode_b_renamed),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("mutate branch overlay");
+
+        // The pinned snapshot still observes the coherent pre-mutation state for both scan and get.
+        let scanned = pinned.scan_merged(b"d/", None, 16).expect("pinned scan");
+        assert_eq!(
+            scanned,
+            vec![
+                (b"d/a".to_vec(), b"1".to_vec()),
+                (b"d/b".to_vec(), b"2".to_vec()),
+            ]
+        );
+        assert_eq!(
+            pinned.get(b"i/1").expect("pinned i/1"),
+            Some(b"alpha-v1".to_vec())
+        );
+        assert_eq!(
+            pinned.get(b"i/2").expect("pinned i/2"),
+            Some(b"beta-v1".to_vec())
+        );
+
+        // A freshly opened snapshot observes the coherent post-mutation state.
+        let after = OverlaySnapshot::open(&store, &bid, None).expect("open post-mutation snapshot");
+        assert_eq!(
+            after.scan_merged(b"d/", None, 16).expect("after scan"),
+            vec![(b"d/c".to_vec(), b"2".to_vec())]
+        );
+        assert_eq!(after.get(b"i/1").expect("after i/1"), None);
+        assert_eq!(
+            after.get(b"i/2").expect("after i/2"),
+            Some(b"charlie-v2".to_vec())
+        );
+
+        drop(after);
+        drop(pinned);
+        assert_eq!(store.activity().read_views, 0);
     }
 }
