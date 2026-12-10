@@ -14,11 +14,7 @@ use contracts::{
         SqsMessageAttributeValue, SqsPort, estimate_receive_response_decoded_bytes,
     },
 };
-use model::{
-    Error, Result,
-    cdc::Sketch,
-    time::{Clock, SystemClock},
-};
+use model::{Error, Result, cdc::Sketch, time::Clock};
 use parking_lot::Mutex;
 use sqs::{
     SqsConfig, SqsEngine, SqsRpcExtension,
@@ -117,8 +113,28 @@ impl SlabPort for MemSlab {
     }
 }
 
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn new(start_ms: u64) -> Self {
+        Self(AtomicU64::new(start_ms))
+    }
+
+    fn advance_secs(&self, secs: u64) {
+        self.0
+            .fetch_add(secs.saturating_mul(1_000), Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 fn start_real_sqs_rpc_harness() -> (
     tempfile::TempDir,
+    Arc<ManualClock>,
     Arc<SqsEngine>,
     ServerHandle,
     SqsRpcClient,
@@ -128,7 +144,15 @@ fn start_real_sqs_rpc_harness() -> (
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
     let slab: Arc<dyn SlabPort> = Arc::new(MemSlab::default());
     let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
-    let engine = SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default());
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let engine = SqsEngine::open_with_clock(
+        store,
+        slab,
+        tables.clone(),
+        tables,
+        SqsConfig::default(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
 
     const TOKEN: &str = "test-sqs-real-rpc-token-0123456789abcdef";
     let services = MultiplexServices::default()
@@ -137,7 +161,7 @@ fn start_real_sqs_rpc_harness() -> (
     let server = start_multiplex(ServerConfig::loopback(0, TOKEN), services)
         .expect("start loopback multiplex RPC server");
     let client = SqsRpcClient::with_config(ClientConfig::new(server.address(), TOKEN)).unwrap();
-    (dir, engine, server, client)
+    (dir, clock, engine, server, client)
 }
 
 fn heavy_message_attributes(
@@ -157,7 +181,7 @@ fn heavy_message_attributes(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bounded_decoder() {
-    let (_dir, engine, _server, client) = start_real_sqs_rpc_harness();
+    let (_dir, clock, engine, _server, client) = start_real_sqs_rpc_harness();
 
     let dlq = client
         .create_queue(&CreateQueueReq {
@@ -174,7 +198,7 @@ async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bou
                     "MaximumMessageSize".into(),
                     EXTENDED_MAX_MESSAGE_SIZE.to_string(),
                 ),
-                ("VisibilityTimeout".into(), "1".into()),
+                ("VisibilityTimeout".into(), "30".into()),
                 (
                     "RedrivePolicy".into(),
                     serde_json::json!({
@@ -221,7 +245,7 @@ async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bou
             .receive_message(&ReceiveMessageReq {
                 queue_url: src.queue_url.clone(),
                 max_number_of_messages: Some(10),
-                visibility_timeout: Some(1),
+                visibility_timeout: Some(30),
                 attribute_names: vec!["All".into()],
                 message_attribute_names: vec!["All".into()],
                 ..Default::default()
@@ -280,8 +304,8 @@ async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bou
         "no message may be redriven to DLQ when deferred by receive admissibility"
     );
 
-    // Confirm redrive is genuinely active: leave 1 delivered message un-deleted past its
-    // 1s visibility timeout and verify it moves to the DLQ.
+    // Confirm redrive is genuinely active: leave 1 delivered message un-deleted, advance the
+    // injectable clock past its 30s visibility timeout, and verify it moves to the DLQ.
     let poison = client
         .send_message(&SendMessageReq {
             queue_url: src.queue_url.clone(),
@@ -294,13 +318,15 @@ async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bou
     let rec = client
         .receive_message(&ReceiveMessageReq {
             queue_url: src.queue_url.clone(),
-            visibility_timeout: Some(1),
+            visibility_timeout: Some(30),
             ..Default::default()
         })
         .await
         .unwrap();
     assert_eq!(rec.messages.len(), 1);
     assert_eq!(rec.messages[0].message_id, poison.message_id);
+
+    clock.advance_secs(31);
 
     let dlq_resp = client
         .receive_message(&ReceiveMessageReq {
@@ -317,7 +343,7 @@ async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redrive_max_receive_count_one_wire_cap_preserves_deferred_messages() {
-    let (_dir, engine, _server, client) = start_real_sqs_rpc_harness();
+    let (_dir, _clock, engine, _server, client) = start_real_sqs_rpc_harness();
 
     let dlq = client
         .create_queue(&CreateQueueReq {
@@ -334,7 +360,7 @@ async fn redrive_max_receive_count_one_wire_cap_preserves_deferred_messages() {
                     "MaximumMessageSize".into(),
                     EXTENDED_MAX_MESSAGE_SIZE.to_string(),
                 ),
-                ("VisibilityTimeout".into(), "1".into()),
+                ("VisibilityTimeout".into(), "30".into()),
                 (
                     "RedrivePolicy".into(),
                     serde_json::json!({
@@ -366,7 +392,7 @@ async fn redrive_max_receive_count_one_wire_cap_preserves_deferred_messages() {
         .receive_message(&ReceiveMessageReq {
             queue_url: src.queue_url.clone(),
             max_number_of_messages: Some(10),
-            visibility_timeout: Some(1),
+            visibility_timeout: Some(30),
             attribute_names: vec!["All".into()],
             ..Default::default()
         })
@@ -402,7 +428,7 @@ async fn redrive_max_receive_count_one_wire_cap_preserves_deferred_messages() {
         .receive_message(&ReceiveMessageReq {
             queue_url: src.queue_url.clone(),
             max_number_of_messages: Some(10),
-            visibility_timeout: Some(1),
+            visibility_timeout: Some(30),
             attribute_names: vec!["All".into()],
             ..Default::default()
         })
@@ -442,7 +468,7 @@ fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
     let group = Group::create_image(dir.path().join("sqs-cap.img"), 64 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
     let slab: Arc<dyn SlabPort> = Arc::new(MemSlab::default());
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_700_000_000_000));
     let now_ms = clock.now_ms();
     let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms)));
     let wake = Arc::new(tokio::sync::Notify::new());
