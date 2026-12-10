@@ -783,6 +783,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         "k1",
     );
     let basic = format!("Basic {}", STANDARD.encode(format!("builder:{jwt}")));
+    // Model the HTTPS ingress on the verified Edge mTLS hop for every credential request.
     let client = mtls.edge_client();
     let base = format!("https://{}/v2", gw.registry_addr());
     let empty = format!("sha256:{}", sha256_hex(b""));
@@ -794,6 +795,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
                 "{base}/team/app/blobs/uploads/?digest={empty}"
             ))
             .header("host", "127.0.0.1:5000")
+            .unwrap()
+            .header("x-forwarded-proto", "https")
             .unwrap()
             .header("authorization", &basic)
             .unwrap()
@@ -831,6 +834,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             ))
             .header("host", "127.0.0.1:5000")
             .unwrap()
+            .header("x-forwarded-proto", "https")
+            .unwrap()
             .header("authorization", &basic)
             .unwrap()
             .header("content-length", "0")
@@ -845,6 +850,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             transport::http_client::HttpRequest::head(format!("{base}/team/app/blobs/{empty}"))
                 .header("host", "127.0.0.1:5000")
                 .unwrap()
+                .header("x-forwarded-proto", "https")
+                .unwrap()
                 .header("authorization", &basic)
                 .unwrap(),
         )
@@ -857,6 +864,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         .send(
             transport::http_client::HttpRequest::head(format!("{base}/team/app/blobs/{empty}"))
                 .header("host", "127.0.0.1:5000")
+                .unwrap()
+                .header("x-forwarded-proto", "https")
                 .unwrap()
                 .header("authorization", &basic)
                 .unwrap(),
@@ -878,6 +887,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
                 "{base}/team/app/blobs/uploads/?digest={empty}"
             ))
             .header("host", "127.0.0.1:5000")
+            .unwrap()
+            .header("x-forwarded-proto", "https")
             .unwrap()
             .header("authorization", &basic)
             .unwrap()
@@ -943,6 +954,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
                 ))
                 .header("host", "127.0.0.1:5000")
                 .unwrap()
+                .header("x-forwarded-proto", "https")
+                .unwrap()
                 .header("authorization", auth_hdr)
                 .unwrap()
                 .header("content-length", "0")
@@ -958,6 +971,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
                     "{base}/beta/svc/blobs/uploads/?digest={empty}"
                 ))
                 .header("host", "127.0.0.1:5000")
+                .unwrap()
+                .header("x-forwarded-proto", "https")
                 .unwrap()
                 .header("authorization", auth_hdr)
                 .unwrap()

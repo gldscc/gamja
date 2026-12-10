@@ -246,7 +246,9 @@ impl Harness {
     }
 
     async fn ecr(&self, key: &Key, op: &str, payload: Value) -> (u16, Value) {
-        self.ecr_with(key, op, payload, &[]).await
+        // The Edge-role client simulates a request received over HTTPS at ingress.
+        self.ecr_with(key, op, payload, &[("x-forwarded-proto", "https")])
+            .await
     }
 
     /// [`Self::ecr`] over the Edge HTTP/1.1 client with unsigned `extra` request headers.
@@ -309,6 +311,8 @@ impl Harness {
         };
         let mut req = req
             .header("host", HOST)
+            .unwrap()
+            .header("x-forwarded-proto", "https")
             .unwrap()
             .header("authorization", basic)
             .unwrap();
@@ -534,6 +538,8 @@ async fn ecr_policies_in_aws_canonical_and_legacy_arn_forms_authorize_consistent
         .send(
             HttpRequest::post(format!("https://{}/", h.gw.registry_addr()))
                 .header("host", HOST)
+                .unwrap()
+                .header("x-forwarded-proto", "https")
                 .unwrap()
                 .header(amz::TARGET, &format!("{TARGET}DescribeRepositories"))
                 .unwrap()
