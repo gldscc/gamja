@@ -7,7 +7,9 @@ publish.workspace = true
 
 [features]
 default = []
-sigv4 = ["dep:auth", "dep:http"]
+# `auth::Authority` security-sync loop shared by every protocol gateway.
+authority = ["dep:auth"]
+sigv4 = ["authority", "dep:http"]
 http-server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:streaming"]
 http-mtls = ["http-server", "dep:arc-swap", "dep:pki", "dep:tokio-rustls", "dep:tower", "hyper/client", "hyper-util/client-legacy", "hyper-util/http1", "hyper-util/http2"]
 # Shared cluster API listener contract harness for gateway tests (never enable in production).

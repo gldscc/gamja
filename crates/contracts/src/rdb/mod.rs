@@ -33,12 +33,3 @@ pub const PATH_RDB_ROLLBACK: &str = "/v1/rdb/rollback";
 pub const PATH_RDB_COPY_IN: &str = "/v1/rdb/copy_in";
 pub const PATH_RDB_COPY_OUT: &str = "/v1/rdb/copy_out";
 pub const PATH_RDB_ROLE_INFO: &str = "/v1/rdb/role_info";
-
-/// Canonical `_gamja.rdb.*` platform table names.
-pub const RDB_CLUSTERS_TABLE: &str = "_gamja.rdb.clusters";
-pub const RDB_DATABASES_TABLE: &str = "_gamja.rdb.databases";
-pub const RDB_SCHEMAS_TABLE: &str = "_gamja.rdb.schemas";
-pub const RDB_TABLES_TABLE: &str = "_gamja.rdb.tables";
-pub const RDB_INDEXES_TABLE: &str = "_gamja.rdb.indexes";
-pub const RDB_ROLES_TABLE: &str = "_gamja.rdb.roles";
-pub const RDB_SNAPSHOTS_TABLE: &str = "_gamja.rdb.snapshots";

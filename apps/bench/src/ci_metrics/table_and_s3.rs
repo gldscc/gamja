@@ -485,7 +485,13 @@ pub(super) fn run_s3() -> Result<u64> {
                 .build()?;
             let mut get_req =
                 make_s3_request(get_input, http::Method::GET, &format!("/{S3_BUCKET}/{key}"));
-            s3::authenticate_in_process(&gateway, &mut get_req, S3_BUCKET, "s3:GetObject").await?;
+            s3::authenticate_in_process(
+                &gateway,
+                &mut get_req,
+                S3_BUCKET,
+                contracts::iam_actions::s3::GET_OBJECT,
+            )
+            .await?;
             let resp = gateway.get_object(get_req).await?;
             let mut body = resp.output.body.ok_or("missing s3 get_object body")?;
             let mut total = 0usize;

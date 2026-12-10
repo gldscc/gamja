@@ -180,7 +180,7 @@ pub(crate) async fn copy_part(
     if !crate::authentication::allowed(
         &gateway.state,
         &req,
-        "s3:GetObject",
+        contracts::iam_actions::s3::GET_OBJECT,
         Some(&validated.source_bucket),
         Some(&validated.source_key),
     )

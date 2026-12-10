@@ -826,7 +826,7 @@ async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks()
         let table = TableEngine::new(Arc::clone(&store), slab.clone());
 
         let legacy_queues = EnsurePlatformTableSpec {
-            name: contracts::sqs::SQS_QUEUES_TABLE.to_owned(),
+            name: contracts::table::platform_specs::SQS_QUEUES_TABLE.to_owned(),
             service: PlatformService::Sqs,
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
@@ -869,7 +869,7 @@ async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks()
         .unwrap();
 
         let legacy_move_tasks = EnsurePlatformTableSpec {
-            name: contracts::sqs::SQS_MOVE_TASKS_TABLE.to_owned(),
+            name: contracts::table::platform_specs::SQS_MOVE_TASKS_TABLE.to_owned(),
             service: PlatformService::Sqs,
             key_schema: KeySchema {
                 partition_key: KeyAttribute {

@@ -332,7 +332,7 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec("iam:PutRolePolicy", "role", false, &[]),
     spec("iam:DeleteRolePolicy", "role", false, &[]),
     spec(
-        "iam:PassRole",
+        iam::PASS_ROLE,
         "role",
         false,
         &["gamja:target_role_name", "iam:PassedToService"],

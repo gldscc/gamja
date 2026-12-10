@@ -87,27 +87,13 @@ impl RegistryGatewayNode {
 
         let (stop, mut stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
-        let sync_pool = pool.clone();
-        let sync_auth = Arc::clone(&authority);
-        let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
+        let sync_task = gateway_kit::security::spawn_authority_security_sync(
             COMPONENT,
-            "security-sync",
-            gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
-            move || {
-                let (_status, res) = gateway_kit::security::sync_security_state_tracked(
-                    &sync_tracker,
-                    &sync_pool,
-                    |records| sync_auth.replace_quarantine_list(records),
-                    || sync_auth.sync_revocation_epoch().map(|_| ()),
-                    || {
-                        sync_auth.sync_authz_epoch()?;
-                        sync_auth.authorizer().record_security_sync();
-                        Ok(())
-                    },
-                );
-                res
-            },
+            sync_tracker,
+            pool.clone(),
+            Arc::clone(&authority),
+            auth::Authority::replace_quarantine_list,
         );
         let gw_clone = gateway.clone();
         let task = tokio::spawn(async move {

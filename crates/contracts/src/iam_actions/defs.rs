@@ -262,4 +262,5 @@ pub mod iam {
     pub const CREATE_OAUTH_CLIENT: &str = "iam:CreateOAuthClient";
     pub const MANAGE_EMAIL_SETTINGS: &str = "iam:ManageEmailSettings";
     pub const SIMULATE_PRINCIPAL_POLICY: &str = "iam:SimulatePrincipalPolicy";
+    pub const PASS_ROLE: &str = "iam:PassRole";
 }

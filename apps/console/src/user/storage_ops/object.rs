@@ -56,7 +56,7 @@ impl UserOpsService {
 
         self.require_authz(
             auth,
-            "s3:GetObject",
+            contracts::iam_actions::s3::GET_OBJECT,
             &format!("arn:aws:s3:::{}/{}", req.source_bucket, req.source_key),
             "object copy source read denied by IAM policy",
         )
@@ -125,8 +125,8 @@ impl UserOpsService {
         }
         let method = req.method.trim().to_ascii_uppercase();
         let s3_action = match method.as_str() {
-            "GET" => "s3:GetObject",
-            "PUT" => "s3:PutObject",
+            "GET" => contracts::iam_actions::s3::GET_OBJECT,
+            "PUT" => contracts::iam_actions::s3::PUT_OBJECT,
             _ => {
                 return Err(
                     Error::InvalidArgument("presign method must be GET or PUT".into()).into(),

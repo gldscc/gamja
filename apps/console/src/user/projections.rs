@@ -42,7 +42,7 @@ impl UserOpsService {
                 let obj_resource = format!("arn:aws:s3:::{bucket}/{trimmed_prefix}*");
                 self.require_authz(
                     auth,
-                    "s3:GetObject",
+                    contracts::iam_actions::s3::GET_OBJECT,
                     &obj_resource,
                     "S3 object prefix projection access denied",
                 )

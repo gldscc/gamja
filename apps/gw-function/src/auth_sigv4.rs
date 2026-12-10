@@ -1,9 +1,7 @@
 use auth::{authz::VerifiedServiceInvocation, sigv4::SigV4ErrorKind};
 use function::{
     FunctionError, FunctionResult,
-    aws::router::{
-        LAMBDA_SERVICE_PRINCIPAL, PASS_ROLE_ACTION, RouteAuthorization, S3_GET_OBJECT_ACTION,
-    },
+    aws::router::{LAMBDA_SERVICE_PRINCIPAL, RouteAuthorization},
 };
 use gateway_kit::{
     security::FrontDoorTransport,
@@ -41,7 +39,7 @@ pub(crate) async fn authorize(
             .authorize_session(
                 session,
                 SigV4AuthzInput {
-                    action: PASS_ROLE_ACTION.into(),
+                    action: contracts::iam_actions::iam::PASS_ROLE.into(),
                     resource_arn: role,
                     passed_to_service: Some(LAMBDA_SERVICE_PRINCIPAL.into()),
                     transport,
@@ -71,7 +69,7 @@ pub(crate) async fn authorize(
             .authorize_session(
                 session,
                 SigV4AuthzInput {
-                    action: S3_GET_OBJECT_ACTION.into(),
+                    action: contracts::iam_actions::s3::GET_OBJECT.into(),
                     resource_arn: s3_arn,
                     transport,
                     deny_message: "caller policy denies reading function code from S3",

@@ -25,8 +25,6 @@ use contracts::iam_actions::lambda as action;
 use http::Method;
 use model::encoding::percent_decode_utf8;
 
-pub const PASS_ROLE_ACTION: &str = "iam:PassRole";
-pub const S3_GET_OBJECT_ACTION: &str = "s3:GetObject";
 pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
 
 const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
