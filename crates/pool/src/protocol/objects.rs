@@ -100,6 +100,15 @@ impl ScopedObjects {
             .to_owned();
         Ok(object)
     }
+    /// Validate the full identity of a descriptor returned for `scoped_key` before exposing it.
+    fn published(&self, d: DatasetId, scoped_key: &str, object: ObjectInfo) -> Result<ObjectInfo> {
+        if object.dataset_id != d || object.key != scoped_key {
+            return Err(Error::Corruption(
+                "protocol PUT returned another object".into(),
+            ));
+        }
+        self.descriptor(object)
+    }
     fn dataset(&self, d: DatasetId) -> Result<()> {
         if (self.tenant && d == SYSTEM_DATASET) || (!self.tenant && d != SYSTEM_DATASET) {
             return Err(Error::NotFound);
@@ -156,7 +165,8 @@ impl ObjectService for ScopedObjects {
         m: &[u8],
     ) -> Result<ObjectInfo> {
         self.dataset(d)?;
-        self.descriptor(self.inner.put_object(d, &self.key(k)?, r, c, m)?)
+        let key = self.key(k)?;
+        self.published(d, &key, self.inner.put_object(d, &key, r, c, m)?)
     }
     fn prepare_put(
         self: Arc<Self>,
@@ -169,14 +179,17 @@ impl ObjectService for ScopedObjects {
         match Arc::clone(&self.inner).prepare_put(d, &scoped_key, bytes)? {
             Some(contracts::puts::PutPreparation::Buffered(plan)) => {
                 Ok(Some(contracts::puts::PutPreparation::Buffered(
-                    plan.rebind(self, d, &scoped_key, k.to_owned(), bytes)?,
+                    plan.viewed(self, d, &scoped_key, k.to_owned(), bytes)?,
                 )))
             }
-            Some(contracts::puts::PutPreparation::Ingest(body)) => {
-                Ok(Some(contracts::puts::PutPreparation::Ingest(Box::new(
-                    ScopedPreparingPut { scope: self, body },
-                ))))
-            }
+            Some(contracts::puts::PutPreparation::Ingest(body)) => Ok(Some(
+                contracts::puts::PutPreparation::Ingest(Box::new(ScopedPreparingPut {
+                    scope: self,
+                    dataset: d,
+                    key: scoped_key,
+                    body,
+                })),
+            )),
             None => Ok(None),
         }
     }
@@ -189,7 +202,8 @@ impl ObjectService for ScopedObjects {
         m: &[u8],
     ) -> Result<ObjectInfo> {
         self.dataset(d)?;
-        self.descriptor(self.inner.put_object_bytes(d, &self.key(k)?, input, c, m)?)
+        let key = self.key(k)?;
+        self.published(d, &key, self.inner.put_object_bytes(d, &key, input, c, m)?)
     }
     fn put_verified_buffered(
         &self,
@@ -200,9 +214,11 @@ impl ObjectService for ScopedObjects {
         m: &[u8],
     ) -> Result<ObjectInfo> {
         self.dataset(d)?;
-        self.descriptor(
-            self.inner
-                .put_verified_buffered(d, &self.key(k)?, input, c, m)?,
+        let key = self.key(k)?;
+        self.published(
+            d,
+            &key,
+            self.inner.put_verified_buffered(d, &key, input, c, m)?,
         )
     }
     fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
@@ -375,8 +391,17 @@ impl contracts::frames::VerifiedFrameSource for ScopedObjects {
     }
 }
 
+/// The buffered publisher has already proven the exact scoped identity; strip only the prefix.
+impl contracts::puts::BufferedPutView for ScopedObjects {
+    fn descriptor(&self, object: ObjectInfo) -> Result<ObjectInfo> {
+        self.descriptor(object)
+    }
+}
+
 struct ScopedPreparingPut {
     scope: Arc<ScopedObjects>,
+    dataset: DatasetId,
+    key: String,
     body: Box<dyn contracts::puts::PreparingPut>,
 }
 
@@ -390,10 +415,15 @@ impl contracts::puts::PreparingPut for ScopedPreparingPut {
         put: contracts::puts::VerifiedPut,
         worker: &'a dyn contracts::puts::PutWorker,
     ) -> contracts::puts::PutFuture<'a, ObjectInfo> {
-        let Self { scope, body } = *self;
+        let Self {
+            scope,
+            dataset,
+            key,
+            body,
+        } = *self;
         Box::pin(async move {
             let object = body.publish(put, worker).await?;
-            scope.descriptor(object)
+            scope.published(dataset, &key, object)
         })
     }
 }

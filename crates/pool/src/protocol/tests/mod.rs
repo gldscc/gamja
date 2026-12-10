@@ -1,3 +1,4 @@
+mod identity;
 mod real_pool;
 
 use super::{SYSTEM_DATASET, ScopedObjects};

@@ -136,7 +136,9 @@ fn scoped_real_pool_buffered_put_takes_native_path_and_persists_across_reopen() 
         (dataset, "native-64k.bin", max_len as u64)
     );
     assert_eq!(forwarder.prepare_calls.load(Ordering::SeqCst), 3);
-    assert_eq!(forwarder.put_buffered_calls.load(Ordering::SeqCst), 1);
+    // Publication stays with the pool publisher bound at preparation, never re-entering the
+    // intermediate service's own buffered publisher.
+    assert_eq!(forwarder.put_buffered_calls.load(Ordering::SeqCst), 0);
     assert_eq!(forwarder.put_bytes_calls.load(Ordering::SeqCst), 0);
     assert_eq!(forwarder.put_object_calls.load(Ordering::SeqCst), 0);
 
