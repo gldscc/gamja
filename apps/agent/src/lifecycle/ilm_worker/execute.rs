@@ -2,21 +2,31 @@
 //! ILM action execution (CAS expiration and cold-tier marker durability) for [`AgentIlmRuntime`].
 
 use super::{AgentIlmRuntime, COLD_MARKER_LEN, IlmTickReport, ilm_cold_marker_key};
-use crate::lifecycle::dataset::ResolvedDataset;
+use crate::lifecycle::{dataset::ResolvedDataset, worm_guard::RetentionView};
 use contracts::{ops::IlmPolicy, storage::KvBatchOp};
 use model::{DatasetId, Error, ObjectCondition, ObjectVersion, Result};
-use pool::quota_ilm::is_internal_system_key;
+use pool::{WormRetentionFence, quota_ilm::is_internal_system_key};
 use std::collections::BTreeMap;
 
 impl AgentIlmRuntime {
+    /// Delete planned expirations whose retention state is still unprotected at approval time.
+    ///
+    /// The plan's retention decision is never trusted at execution. Each delete is approved under
+    /// the shared [`WormRetentionFence`]: all mounted shards must hold write authority, and
+    /// `retention` is re-read when a seal, a role change, or a shard attachment advanced its
+    /// epoch. The key is re-checked against it and the delete commits before the fence drops.
+    /// Object Lock metadata (legal hold, retain-until) is bound to the evaluated version through
+    /// the `ObjectCondition::Version` delete, so any retention rewrite since evaluation conflicts.
+    /// Mixed authority or a lock read failure fails the rest of the batch closed.
     pub(super) fn execute_expirations(
         &self,
         policy: &IlmPolicy,
         target: &ResolvedDataset,
         actions: &[pool::IlmPlannedAction],
         versions: &BTreeMap<String, ObjectVersion>,
+        retention: &mut RetentionView,
         report: &mut IlmTickReport,
-    ) {
+    ) -> Result<()> {
         for action in actions {
             if is_internal_system_key(action.key.as_bytes()) {
                 report.skipped_internal += 1;
@@ -25,6 +35,11 @@ impl AgentIlmRuntime {
             let Some(&version) = versions.get(&action.key) else {
                 continue;
             };
+            let fence = WormRetentionFence::enter();
+            if retention.protects(&fence, &self.router, target, &action.key)? {
+                report.skipped_worm += 1;
+                continue;
+            }
             match self.objects.delete_object(
                 target.dataset_id,
                 &action.key,
@@ -63,7 +78,9 @@ impl AgentIlmRuntime {
                     );
                 }
             }
+            drop(fence);
         }
+        Ok(())
     }
 
     pub(super) fn execute_transitions(
@@ -138,3 +155,11 @@ impl AgentIlmRuntime {
         shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&marker_key)])
     }
 }
+
+#[cfg(test)]
+#[path = "retention_tests.rs"]
+mod retention_tests;
+
+#[cfg(test)]
+#[path = "retention_change_tests.rs"]
+mod retention_change_tests;

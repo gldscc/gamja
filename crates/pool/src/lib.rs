@@ -36,7 +36,7 @@ pub use backup::{
     BackupManifest, BackupObjectInput, BackupVerifyReport, DEFAULT_WORM_FALLBACK_CAPTURE_BYTES,
     IncrementalBackupEngine, PitrTarget, RestoredObject, RestoredSnapshot, RestoredWormSnapshot,
     ScheduleEvaluation, SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator,
-    SnapshotSchedulePolicy, WormCaptureBudget, WormLockStore, WormObjectInput,
+    SnapshotSchedulePolicy, WormCaptureBudget, WormLockStore, WormObjectInput, WormRetentionFence,
 };
 pub use microstore::{
     DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, PrimaryDiskMicroStoreSpec,

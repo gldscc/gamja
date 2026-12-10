@@ -4,12 +4,11 @@
 use super::{AgentIlmRuntime, IlmTickReport, STORAGE_CLASS_META_KEY};
 use crate::lifecycle::{
     dataset::{ResolvedDataset, resolve_target_datasets},
-    worm_guard::{collect_active_worm_locks, is_worm_protected, resolve_object_created_at_ms},
+    worm_guard::{RetentionView, is_worm_protected, resolve_object_created_at_ms},
 };
 use contracts::{
     object_meta::{self, ObjectMeta},
     ops::IlmPolicy,
-    security_shield::WormLockRecord,
 };
 use gateway_kit::ShutdownSignal;
 use model::{Error, ObjectInfo, ObjectVersion, Result};
@@ -31,7 +30,7 @@ impl AgentIlmRuntime {
             return Ok(report);
         }
 
-        let active_worm_locks = collect_active_worm_locks(&self.router.healthy_shards(), now_ms)?;
+        let mut retention = RetentionView::read(&self.router, now_ms)?;
         let mut active_keys: BTreeSet<(String, u64)> = BTreeSet::new();
         let mut stopped = false;
         for policy in policies.iter() {
@@ -56,7 +55,7 @@ impl AgentIlmRuntime {
                     policy,
                     &policy.rules,
                     target,
-                    &active_worm_locks,
+                    &mut retention,
                     now_ms,
                     &mut report,
                 )? {
@@ -81,7 +80,7 @@ impl AgentIlmRuntime {
         policy: &IlmPolicy,
         pool_rules: &[IlmRule],
         target: &ResolvedDataset,
-        active_worm_locks: &[WormLockRecord],
+        retention: &mut RetentionView,
         now_ms: u64,
         report: &mut IlmTickReport,
     ) -> Result<bool> {
@@ -124,7 +123,7 @@ impl AgentIlmRuntime {
                 target,
                 &obj.key,
                 decoded_meta.as_ref(),
-                active_worm_locks,
+                retention.planning_locks(),
                 now_ms,
             ) {
                 report.skipped_worm += 1;
@@ -156,7 +155,14 @@ impl AgentIlmRuntime {
         let plan = target_shard.evaluate_ilm(pool_rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
-        self.execute_expirations(policy, target, &plan.to_expire, &versions, report);
+        self.execute_expirations(
+            policy,
+            target,
+            &plan.to_expire,
+            &versions,
+            retention,
+            report,
+        )?;
         self.execute_transitions(policy, target, &plan.to_cold, &versions, now_ms, report);
         Ok(true)
     }
