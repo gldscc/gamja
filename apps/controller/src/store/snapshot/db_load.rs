@@ -28,6 +28,7 @@ use contracts::{
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, HookUpsertRequest},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    table::{TableId, TableIdCatalog},
 };
 use kv::{Database, ReadTransaction};
 use model::Result;
@@ -53,8 +54,9 @@ pub(in crate::store) fn build_snapshot_from_db(
 ) -> Result<ControllerReadSnapshot> {
     let tx = db.begin_read()?;
     let ops_state = load_ops_state(&tx)?;
-    let topology = load_topology_snapshot(&tx, meta, log, ops_state.feature_gate)?;
+    let mut topology = load_topology_snapshot(&tx, meta, log, ops_state.feature_gate)?;
     let catalog = load_catalog_snapshot(&tx)?;
+    topology.meta.next_table_id = seed_table_id_watermark(meta.next_table_id, &catalog);
     let ops = load_ops_snapshot(&tx, ops_state.entries)?;
 
     Ok(ControllerReadSnapshot {
@@ -63,6 +65,36 @@ pub(in crate::store) fn build_snapshot_from_db(
         ops,
         security: ops_state.security,
     })
+}
+
+/// Seeds the `TableId` watermark above every id the store already holds: user tables, partition
+/// directories (including ones whose table record is gone) and platform bindings (#889).
+pub(in crate::store) fn seed_table_id_watermark(watermark: u64, catalog: &CatalogSnapshot) -> u64 {
+    let last = |id: Option<TableId>| id.into_iter();
+    TableIdCatalog::seed_watermark(
+        watermark,
+        last(
+            catalog
+                .table_catalog
+                .table_ids
+                .last_key_value()
+                .map(|(id, _)| *id),
+        )
+        .chain(last(
+            catalog
+                .partition_directory
+                .partitions
+                .last_key_value()
+                .map(|(id, _)| *id),
+        ))
+        .chain(last(
+            catalog
+                .platform_table_ids
+                .by_id
+                .last_key_value()
+                .map(|(id, _)| *id),
+        )),
+    )
 }
 
 fn load_topology_snapshot(

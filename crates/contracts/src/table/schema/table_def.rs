@@ -297,19 +297,19 @@ mod tests {
         codec::{decode_table_schema, encode_table_schema},
         json_codec::decode_create_table,
     };
+    use super::TableId;
     use serde_json::json;
 
     #[test]
     fn decode_create_table_allocates_distinct_persisted_incarnations_for_identical_timestamp() {
         let req = json!({
             "TableName": "orders",
-            "TableId": 42,
             "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
             "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
         });
         let (v1, _) = decode_create_table(&req, 1_700_000_000_000).unwrap();
         let (v2, _) = decode_create_table(&req, 1_700_000_000_000).unwrap();
-        assert_eq!(v1.id, v2.id);
+        let (v1, v2) = (v1.into_schema(TableId(42)), v2.into_schema(TableId(42)));
         assert_eq!(v1.created_at_ms, v2.created_at_ms);
         assert_eq!(v1.key_schema, v2.key_schema);
         assert_ne!(v1.incarnation, 0);
@@ -322,5 +322,17 @@ mod tests {
         assert_eq!(rt1.incarnation, v1.incarnation);
         assert_eq!(rt2.incarnation, v2.incarnation);
         assert_ne!(rt1.incarnation_fingerprint(), rt2.incarnation_fingerprint());
+    }
+
+    #[test]
+    fn decode_create_table_rejects_caller_supplied_table_id() {
+        let req = json!({
+            "TableName": "orders",
+            "TableId": 42,
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+        });
+        let err = decode_create_table(&req, 1).unwrap_err();
+        assert!(err.to_string().contains("TableId"), "{err}");
     }
 }

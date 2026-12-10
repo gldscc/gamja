@@ -8013,3 +8013,57 @@ fn topology_and_jitter_guards_catch_synthetic_regressions() {
     let jittered = "async fn tick() { loop { sleep(schedule.next_interval()).await; } }";
     assert!(check_jittered_loop(rel, "tick", jittered).is_none());
 }
+
+/// #889 part 2 tombstones: client-side `TableId` derivation and the id-carrying `CreateTable`
+/// inputs are hard-cut. User DDL carries an id-less `TableSpec`; ids come from `TableIdCatalog`.
+const LEGACY_CLIENT_TABLE_ID_DERIVATIONS: &[&str] = &[
+    "deterministic_table_id",
+    "decode_table_id",
+    "build_user_table_schema",
+    "build_schema_from_req",
+    "is_unknown_request_tag_error",
+];
+
+#[test]
+fn no_client_supplied_table_id_derivations() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    assert!(rs_files.len() > 100, "found {}", rs_files.len());
+
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_forbidden_identifiers(
+            &rel,
+            &content,
+            LEGACY_CLIENT_TABLE_ID_DERIVATIONS,
+            "send an id-less `TableSpec`; only `TableIdCatalog` assigns table ids (#889)",
+        ));
+    }
+    assert!(
+        violations.is_empty(),
+        "Client-supplied TableId violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    let hits = scan_forbidden_identifiers(
+        "crates/demo/src/lib.rs",
+        "pub fn deterministic_table_id(n: &str) {}\n// deterministic_table_id in a comment\n",
+        LEGACY_CLIENT_TABLE_ID_DERIVATIONS,
+        "probe",
+    );
+    assert_eq!(hits.len(), 1, "{hits:?}");
+}

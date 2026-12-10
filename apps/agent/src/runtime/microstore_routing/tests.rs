@@ -203,14 +203,29 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
     let s1 = user_schema(tid1, "orders_s1");
     let s2 = user_schema(tid2, "orders_s2");
 
-    router.create_table(&s0)?;
-    router.create_table(&s1)?;
+    router.create_table_with_id(&s0)?;
+    router.create_table_with_id(&s1)?;
     router.sync_table_schema(&s2)?;
+
+    // Direct mode (#889): the id-less DDL port assigns ids from `TableIdCatalog`, strictly above
+    // every table this agent holds (including `sync_table_schema` installs), and returns them.
+    let max_held = [tid0, tid1, tid2].into_iter().max().unwrap();
+    let a = TableDdlPort::create_table(&router, &user_schema(TableId(1), "direct_a").into())?;
+    let b = TableDdlPort::create_table(&router, &user_schema(TableId(1), "direct_b").into())?;
+    assert_eq!(a.id, TableIdCatalog::next_user_id(0, max_held.get())?);
+    assert!(b.id > a.id);
+    assert_eq!(router.get_table_schema(b.id)?, b);
+    assert!(matches!(
+        TableDdlPort::create_table(&router, &user_schema(TableId(1), "direct_a").into()),
+        Err(Error::Conflict(_))
+    ));
+    router.delete_table(a.id)?;
+    router.delete_table(b.id)?;
 
     // Duplicate name across shards must conflict cleanly.
     let dup_id = fx.find_table_id_for_shard(2, 900);
     assert!(matches!(
-        router.create_table(&user_schema(dup_id, "orders_s1")),
+        router.create_table_with_id(&user_schema(dup_id, "orders_s1")),
         Err(Error::Conflict(_))
     ));
 
@@ -339,8 +354,8 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
 
     let tid0 = fx.find_table_id_for_shard(0, 10);
     let tid1 = fx.find_table_id_for_shard(1, 50);
-    router.create_table(&user_schema(tid0, "batch_s0"))?;
-    router.create_table(&user_schema(tid1, "batch_s1"))?;
+    router.create_table_with_id(&user_schema(tid0, "batch_s0"))?;
+    router.create_table_with_id(&user_schema(tid1, "batch_s1"))?;
 
     // Empty batch/transact requests fail validation cleanly (no primary fallback).
     assert!(matches!(
@@ -1283,8 +1298,8 @@ fn microstore_router_migrates_legacy_sqs_platform_tables_across_four_shards() ->
     }
     .to_table_schema(TableId(3), 101)?;
 
-    table_router.create_table(&legacy_queues)?;
-    table_router.create_table(&legacy_move_tasks)?;
+    table_router.create_table_with_id(&legacy_queues)?;
+    table_router.create_table_with_id(&legacy_move_tasks)?;
 
     let dlq_arn = "arn:aws:sqs:us-east-1:root:multi-dlq";
     let q_url = "http://sqs.local/000000000000/multi-dlq";
@@ -1669,7 +1684,7 @@ fn table_router_preserves_existing_tables_across_add_disk_and_reopen() -> Result
             slab,
             None,
         );
-        table_router.create_table(&user_schema(existing_tid, "orders"))?;
+        table_router.create_table_with_id(&user_schema(existing_tid, "orders"))?;
         table_router.put_item(&PutItemReq {
             table_id: existing_tid,
             item: item("ord-1", "42"),
@@ -1702,7 +1717,7 @@ fn table_router_preserves_existing_tables_across_add_disk_and_reopen() -> Result
         );
 
         // New table whose pure rendezvous winner is shard 4 lands on shard 4.
-        table_router.create_table(&user_schema(new_tid, "invoices"))?;
+        table_router.create_table_with_id(&user_schema(new_tid, "invoices"))?;
         assert_eq!(
             router
                 .shard_for_key_healthy(&new_tid.0.to_be_bytes())?

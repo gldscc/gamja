@@ -2,6 +2,7 @@
 
 use super::{
     platform::authorize_table_schema_peer,
+    platform_ids::MAX_ALLOCATION_ATTEMPTS,
     rpc::{
         drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
         sync_schema_to_partition_primaries,
@@ -15,8 +16,9 @@ use crate::{
     table_split::assign_initial_partition_group,
 };
 use contracts::table::{
-    CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableSchema,
-    VectorSearchPort, is_platform_table_name,
+    CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableId,
+    TableSchema, TableSpec, VectorSearchPort, is_platform_table_name, is_table_id_conflict,
+    table_id_exists_message,
 };
 use model::Error;
 use pki::{PeerPrincipal, PeerRole, now_ms};
@@ -26,6 +28,8 @@ use transport::{
     DescribeTableRequest, ListTablesRequest, ListTablesScope, TableDirectoryRequest,
 };
 
+type HttpResult<T> = std::result::Result<T, ControllerHttpResponse>;
+
 #[derive(Serialize)]
 struct ListTablesReplyRef<'a> {
     tables: &'a [TableSchema],
@@ -33,15 +37,52 @@ struct ListTablesReplyRef<'a> {
     last_evaluated_table_name: Option<&'a str>,
 }
 
+/// Creates a user table from an id-less `spec`. The id comes from the single catalog allocator
+/// ([`ControllerStore::allocate_user_table_id`](crate::store::ControllerStore)); when a concurrent
+/// commit takes it first, the replicated apply rejects the proposal and a fresh id is allocated.
 pub(super) fn create_and_sync_table(
     consensus: &ConsensusEngine,
     peer: &PeerPrincipal,
-    mut schema: TableSchema,
+    mut spec: TableSpec,
     initial_partitions: usize,
-) -> std::result::Result<(TableSchema, PartitionDirectorySnapshot), ControllerHttpResponse> {
-    if schema.incarnation == 0 {
-        schema.incarnation = contracts::table::allocate_table_incarnation();
+) -> HttpResult<(TableSchema, PartitionDirectorySnapshot)> {
+    if spec.incarnation == 0 {
+        spec.incarnation = contracts::table::allocate_table_incarnation();
     }
+    for _ in 0..MAX_ALLOCATION_ATTEMPTS {
+        let table_id = consensus
+            .store()
+            .allocate_user_table_id()
+            .map_err(error_response)?;
+        let schema = spec.clone().into_schema(table_id);
+        schema.validate().map_err(error_response)?;
+        match propose_create_table(consensus, peer, &schema, initial_partitions)? {
+            Ok(directory) => {
+                sync_schema_to_partition_primaries(consensus, &directory, &schema)
+                    .map_err(error_response)?;
+                return Ok((schema, directory));
+            }
+            Err(err) if is_table_id_contention(&err, table_id) => {}
+            Err(err) => return Err(error_response(err)),
+        }
+    }
+    Err(error_response(Error::ResourceExhausted(
+        "table id allocation remained contended".into(),
+    )))
+}
+
+/// The allocated `id` was committed by a concurrent create or platform binding.
+fn is_table_id_contention(err: &Error, id: TableId) -> bool {
+    is_table_id_conflict(err)
+        || matches!(err, Error::Conflict(msg) if msg.as_ref() == table_id_exists_message(id))
+}
+
+fn propose_create_table(
+    consensus: &ConsensusEngine,
+    peer: &PeerPrincipal,
+    schema: &TableSchema,
+    initial_partitions: usize,
+) -> HttpResult<model::Result<PartitionDirectorySnapshot>> {
     let store = consensus.store();
     let now_ms = now_ms();
     let bounds = initial_partition_bounds(initial_partitions);
@@ -96,10 +137,7 @@ pub(super) fn create_and_sync_table(
             audit: Some(Box::new(audit)),
         })
         .map_err(propose_error_response)?;
-    committed.into_result().map_err(error_response)?;
-
-    sync_schema_to_partition_primaries(consensus, &directory, &schema).map_err(error_response)?;
-    Ok((schema, directory))
+    Ok(committed.into_result().map(|_| directory))
 }
 
 pub(super) fn handle_create_table(
@@ -110,14 +148,14 @@ pub(super) fn handle_create_table(
     if let Err(err) = consensus.require_leader() {
         return propose_error_response(err);
     }
-    if req.schema.is_platform_managed() || is_platform_table_name(&req.schema.name) {
+    if req.spec.is_platform_managed() || is_platform_table_name(&req.spec.name) {
         return error_response(Error::Unauthorized);
     }
     if let Err(err) = req.validate() {
         return error_response(err);
     }
 
-    match create_and_sync_table(consensus, &peer, req.schema, req.initial_partitions) {
+    match create_and_sync_table(consensus, &peer, req.spec, req.initial_partitions) {
         Ok((schema, directory)) => ok_json(&CreateTableReply { schema, directory }),
         Err(resp) => resp,
     }

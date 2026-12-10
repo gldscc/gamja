@@ -197,8 +197,7 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
     let (_, _, gw_table) = enroll_peer(&admin, &seeds, PeerRole::GatewayTable, "gw-table-1")?;
 
     // Create a user table via controller CRUD.
-    let user_schema = TableSchema {
-        id: TableId(50),
+    let user_schema = TableSpec {
         name: "tenant_orders".into(),
         ownership: TableOwnership::User,
         key_schema: KeySchema {
@@ -220,7 +219,7 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
         incarnation: 0,
     };
     admin.create_table(&CreateTableRequest {
-        schema: user_schema,
+        spec: user_schema,
         initial_partitions: 1,
     })?;
 
@@ -230,7 +229,7 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
     for peer in [&gw_table, &id_vault, &admin] {
         assert!(matches!(
             peer.create_table(&CreateTableRequest {
-                schema: spec.to_table_schema(TableId(99), 1_700_000_000_000)?,
+                spec: spec.to_table_schema(TableId(99), 1_700_000_000_000)?.into(),
                 initial_partitions: 1,
             }),
             Err(Error::Unauthorized)
@@ -268,14 +267,14 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
     node.shutdown()
 }
 
-fn user_schema(id: u64, name: &str) -> TableSchema {
-    TableSchema {
-        id: TableId(id),
+fn user_spec(name: &str) -> TableSpec {
+    TableSpec {
         name: name.into(),
         ownership: TableOwnership::User,
         ..idp_spec("_gamja.idp.template", None)
-            .to_table_schema(TableId(id), 1_700_000_000_000)
+            .to_table_schema(TableId(1), 1_700_000_000_000)
             .expect("template schema")
+            .into()
     }
 }
 
@@ -340,23 +339,18 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
         Err(Error::Conflict(_))
     ));
 
-    // A user table can never take a platform-bound id; a free id stays distinct.
-    let err = admin
-        .create_table(&CreateTableRequest {
-            schema: user_schema(dlq.table_id.get(), "tenant_orders"),
-            initial_partitions: 1,
-        })
-        .unwrap_err();
-    assert!(is_table_id_conflict(&err), "{err:?}");
+    // User ids come from the same catalog (#889): never a platform-bound id, never caller-chosen.
     let user = admin.create_table(&CreateTableRequest {
-        schema: user_schema(50, "tenant_orders"),
+        spec: user_spec("tenant_orders"),
         initial_partitions: 1,
     })?;
+    let uid = user.schema.id;
+    assert!(uid > dlq.table_id, "{uid:?}");
     let next = ensure(&agent, "_gamja.sqs.outbox", "pk")?;
-    assert!(next.table_id > user.schema.id, "{next:?}");
+    assert!(next.table_id > uid, "{next:?}");
 
     // Adopting an id held by another table fails closed, naming both, and records nothing.
-    let err = adopt(&agent, &[("_gamja.sqs.leases", 50)]).unwrap_err();
+    let err = adopt(&agent, &[("_gamja.sqs.leases", uid.get())]).unwrap_err();
     assert!(is_table_id_conflict(&err), "{err:?}");
     let msg = err.message().unwrap_or_default();
     assert!(
@@ -364,7 +358,8 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
         "{msg}"
     );
     // A [free, conflicting] batch is all-or-nothing: the free entry is not committed either.
-    let err = adopt(&agent, &[("_gamja.sqs.free", 60), ("_gamja.sqs.clash", 50)]).unwrap_err();
+    let clash = [("_gamja.sqs.free", 60), ("_gamja.sqs.clash", uid.get())];
+    let err = adopt(&agent, &clash).unwrap_err();
     assert!(is_table_id_conflict(&err), "{err:?}");
     let free = adopt(&agent, &[("_gamja.sqs.free", 60)])?;
     assert!(
@@ -374,9 +369,10 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
     let err = adopt(&agent, &[("_gamja.sqs.queues", 11)]).unwrap_err();
     assert!(is_table_id_conflict(&err), "{err:?}");
     let leases = ensure(&agent, "_gamja.sqs.leases", "pk")?;
-    assert!(leases.created && leases.table_id != TableId(50));
+    assert!(leases.created && leases.table_id != uid);
 
-    // Concurrent ensures of distinct and repeated names commit unique ids, one per name.
+    // Concurrent platform ensures (distinct and repeated names) racing user creates in the same
+    // cluster: one unique id per platform name, and user and platform ids are disjoint.
     let workers = (0..4)
         .map(|w| {
             let agent = agent.clone();
@@ -390,18 +386,45 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
             })
         })
         .collect::<Vec<_>>();
+    let mut user_ids = std::collections::BTreeSet::from([uid]);
+    for i in 0..12 {
+        let created = admin.create_table(&CreateTableRequest {
+            spec: user_spec(&format!("tenant_race_{i}")),
+            initial_partitions: 1,
+        })?;
+        assert!(user_ids.insert(created.schema.id), "{created:?}");
+    }
     let mut by_name = BTreeMap::new();
     for worker in workers {
         for (name, id) in worker.join().expect("ensure worker")? {
             assert_eq!(*by_name.entry(name).or_insert(id), id);
         }
     }
-    let ids = by_name.values().collect::<std::collections::BTreeSet<_>>();
+    let ids = by_name
+        .values()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(ids.len(), by_name.len());
+    assert_eq!(user_ids.len(), 13);
+    assert!(
+        ids.is_disjoint(&user_ids),
+        "platform {ids:?} vs user {user_ids:?}"
+    );
     assert!(
         ids.iter()
-            .all(|id| ![TableId(7), TableId(8), TableId(50)].contains(id))
+            .all(|id| ![TableId(7), TableId(8), TableId(60)].contains(id))
     );
+    let listed = admin.list_tables(&ListTablesRequest {
+        exclusive_start_table_name: None,
+        limit: 100,
+        scope: Default::default(),
+    })?;
+    let listed_ids = listed
+        .tables
+        .iter()
+        .map(|t| t.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(user_ids.is_subset(&listed_ids) && listed_ids.is_disjoint(&ids));
 
     // Only cluster-internal service roles may bind platform-table ids.
     let (_, _, console) = enroll_peer(&admin, &seeds, PeerRole::Console, "plat-ids-console")?;

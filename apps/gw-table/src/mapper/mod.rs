@@ -241,9 +241,9 @@ pub(super) fn handle_create_table(
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
     let now_ms = model::time::now_ms();
-    let (schema, initial_partitions) = decode_create_table(body, now_ms)?;
+    let (spec, initial_partitions) = decode_create_table(body, now_ms)?;
     let req = CreateTableRequest {
-        schema,
+        spec,
         initial_partitions,
     };
     let reply = control.create_table(&req)?;

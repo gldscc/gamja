@@ -404,7 +404,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
         TableRpcRequest::MultiVectorQuery(j(
             r#"{"table_id":42,"index_name":"colbert-mv","query_vectors":[[0.1,0.2,0.3,0.4],[0.4,0.3,0.2,0.1]],"payload_filter":{"BoolEq":{"attribute":"active","value":true}},"top_k":5,"consistent_read":true,"include_item":true,"explain":true}"#,
         )),
-        TableRpcRequest::CreateTable(Box::new(schema.clone())),
+        TableRpcRequest::CreateTable(Box::new(schema.clone().into())),
         TableRpcRequest::ListTables,
         TableRpcRequest::DeleteTable(tid),
         TableRpcRequest::ApplyGsiBatch(ApplyGsiBatchReq {
@@ -1476,24 +1476,25 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     // Truncating the v2 frame by 8 bytes must NOT silently decode as v1.
     assert!(decode_table_schema(&v2_frame[..v2_frame.len() - 8]).is_err());
 
-    // Mixed-version RPC 1: legacy v1 CreateTable request (tag 23, no incarnation).
-    let mut legacy_create_req = Vec::new();
-    legacy_create_req.extend_from_slice(super::TABLE_WIRE_MAGIC);
-    legacy_create_req.push(5); // FrameKind::RpcRequest
-    legacy_create_req.push(23); // legacy CreateTable v1 tag
-    legacy_create_req.extend_from_slice(&v1_body);
+    // Hard cut (#889): the id-carrying CreateTable tags 23 (v1) and 28 (v2) are gone; only the
+    // id-less spec tag 29 decodes, and it preserves the incarnation.
+    for legacy_tag in [23u8, 28] {
+        let mut legacy_create_req = Vec::new();
+        legacy_create_req.extend_from_slice(super::TABLE_WIRE_MAGIC);
+        legacy_create_req.push(5); // FrameKind::RpcRequest
+        legacy_create_req.push(legacy_tag);
+        legacy_create_req.extend_from_slice(&v1_body);
+        assert!(decode_rpc_request(&legacy_create_req).is_err());
+    }
+    let upgraded_spec = super::TableSpec::from(upgraded.clone());
+    let spec_create_req = encode_rpc_request(&TableRpcRequest::CreateTable(Box::new(
+        upgraded_spec.clone(),
+    )))
+    .unwrap();
+    assert_eq!(spec_create_req[7], 29);
     assert_eq!(
-        decode_rpc_request(&legacy_create_req).unwrap(),
-        TableRpcRequest::CreateTable(Box::new(decoded_v1.clone()))
-    );
-
-    // Upgraded CreateTable request emits tag 28 (v2) and preserves incarnation.
-    let v2_create_req =
-        encode_rpc_request(&TableRpcRequest::CreateTable(Box::new(upgraded.clone()))).unwrap();
-    assert_eq!(v2_create_req[7], 28);
-    assert_eq!(
-        decode_rpc_request(&v2_create_req).unwrap(),
-        TableRpcRequest::CreateTable(Box::new(upgraded.clone()))
+        decode_rpc_request(&spec_create_req).unwrap(),
+        TableRpcRequest::CreateTable(Box::new(upgraded_spec.clone()))
     );
 
     // Mixed-version RPC 2: legacy v1 TableSchema response (tag 13) and multi-entry TableList (tag 20).
@@ -1588,12 +1589,11 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     assert!(TableWireVersion::from_header_value(Some("v2")).is_err());
 
     let v1_create_req = encode_rpc_request_versioned(
-        &TableRpcRequest::CreateTable(Box::new(decoded_v2.clone())),
+        &TableRpcRequest::CreateTable(Box::new(upgraded_spec.clone())),
         TableWireVersion::V1,
     )
     .unwrap();
-    assert_eq!(v1_create_req, legacy_create_req);
-    assert_eq!(v1_create_req[7], 23);
+    assert_eq!(v1_create_req, spec_create_req);
 
     // Fenced requests must fail closed when encoding as V1 (cannot silently drop fences).
     let fence_err = encode_rpc_request_versioned(&fenced_req, TableWireVersion::V1).unwrap_err();
@@ -1620,11 +1620,11 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
 
     // Platform variants respect TableWireVersion identically.
     let plat_v1_create = encode_platform_rpc_request_versioned(
-        &TableRpcRequest::CreateTable(Box::new(decoded_v2.clone())),
+        &TableRpcRequest::CreateTable(Box::new(upgraded_spec)),
         TableWireVersion::V1,
     )
     .unwrap();
-    assert_eq!(plat_v1_create[7], 23);
+    assert_eq!(plat_v1_create[7], 29);
     assert!(encode_platform_rpc_request_versioned(&fenced_req, TableWireVersion::V1).is_err());
     let plat_v1_schema = encode_platform_rpc_response_versioned(
         &TableRpcResponse::TableSchema(Box::new(decoded_v2)),

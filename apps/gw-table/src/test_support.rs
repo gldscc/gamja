@@ -16,9 +16,9 @@ use contracts::{
         DeleteItemResp, GetItemReq, GetItemResp, Item, KeyAttribute, KeyScalar, KeySchema,
         PartitionDirectorySnapshot, PartitionId, PartitionRange, PrepareTransactReq,
         PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot, TablePort, TableScanPort,
-        TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        ScanReq, ScanResp, TableId, TableIdCatalog, TableKey, TableMetricsSnapshot, TablePort,
+        TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use model::{Error, Result as ModelResult};
@@ -374,20 +374,23 @@ impl<P> MapCluster<P> {
 impl<P: Send + Sync + 'static> TableControlPlane for MapCluster<P> {
     fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         let mut s = self.schemas.lock().unwrap();
-        if s.contains_key(&req.schema.name) {
+        if s.contains_key(&req.spec.name) {
             return Err(DynamoError::new(
                 DynamoErrorCode::ResourceInUseException,
                 "table exists",
             ));
         }
-        s.insert(req.schema.name.clone(), req.schema.clone());
-        let dir = split_dir(req.schema.id, 1, &[]);
-        self.dirs
-            .lock()
-            .unwrap()
-            .insert(req.schema.id, Arc::new(dir.clone()));
+        // Ids come from the single catalog allocator (#889), as in the controller.
+        let mut dirs = self.dirs.lock().unwrap();
+        let max_assigned = s.values().map(|t| t.id).chain(dirs.keys().copied()).max();
+        let table_id = TableIdCatalog::next_id(0, max_assigned.map_or(0, TableId::get))
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        let schema = req.spec.clone().into_schema(table_id);
+        s.insert(schema.name.clone(), schema.clone());
+        let dir = split_dir(table_id, 1, &[]);
+        dirs.insert(table_id, Arc::new(dir.clone()));
         Ok(CreateTableReply {
-            schema: req.schema.clone(),
+            schema,
             directory: dir,
         })
     }

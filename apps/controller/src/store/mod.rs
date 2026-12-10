@@ -229,10 +229,12 @@ impl ControllerStore {
         tx.open_table(OPS_STATE)?;
         tx.commit()?;
 
-        let meta = read_raft_meta(&db)?;
+        let mut meta = read_raft_meta(&db)?;
         let log = CatchupLog::open(log_dir, volume_store, MAX_CATCHUP_LOG_BYTES as u64)?;
         let wal_syncs = log.sync_counter();
         let initial_snapshot = build_snapshot_from_db(&db, &meta, &log)?;
+        // Deterministic on every replica (derived from replicated state); the next apply persists it.
+        meta.next_table_id = initial_snapshot.topology.meta.next_table_id;
         let (outbox_tx, _) = tokio::sync::broadcast::channel(512);
 
         let store = Self {

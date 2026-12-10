@@ -125,7 +125,8 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
         "TimeToLiveSpecification": {"AttributeName":"ttl","Enabled":true},
         "ProvisionedThroughput": {"ReadCapacityUnits":50,"WriteCapacityUnits":25}
     });
-    let (schema, parts) = decode_create_table(&create, 1_700_000_000_000).unwrap();
+    let (spec, parts) = decode_create_table(&create, 1_700_000_000_000).unwrap();
+    let schema = spec.into_schema(contracts::table::TableId(1));
     assert_eq!((parts, schema.vector_indexes.len()), (1, 1));
     let key = decode_key(&json!({"pk":{"S":"u1"},"sk":{"N":"7"}}), &schema.key_schema).unwrap();
     assert_eq!(encode_key(&key, &schema.key_schema)["pk"]["S"], "u1");

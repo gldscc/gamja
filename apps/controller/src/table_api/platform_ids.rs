@@ -29,7 +29,7 @@ use transport::{
 pub(super) const PLATFORM_TABLE_ID_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Agent];
 
 /// Fresh allocations retried when a concurrent commit took the allocated id first.
-const MAX_ALLOCATION_ATTEMPTS: usize = 8;
+pub(super) const MAX_ALLOCATION_ATTEMPTS: usize = 8;
 
 static TABLE_ID_CONFLICTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 

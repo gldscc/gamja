@@ -221,7 +221,8 @@ fn sv_mv_codec_ddl_and_scatter_gather_merge() {
         "PayloadIndexes":[{"IndexName":"cat_idx","Attribute":"category","FieldType":"KEYWORD"},{"IndexName":"price_idx","Attribute":"price","FieldType":"NUMERIC"},{"IndexName":"active_idx","Attribute":"active","FieldType":"BOOL"},{"IndexName":"tags_idx","Attribute":"tags","FieldType":"TAG_SET"}],
         "MultiVectorIndexes":[{"IndexName":"colbert_idx","Attribute":"tokens","Dimensions":128,"DistanceMetric":"DOT","Compression":"FLOAT16"}]
     });
-    let (schema, _) = decode_create_table(&create, 1_700_000_000_000).unwrap();
+    let (spec, _) = decode_create_table(&create, 1_700_000_000_000).unwrap();
+    let schema = spec.into_schema(contracts::table::TableId(1));
     assert_eq!(
         schema.sparse_indexes[0].metric,
         SparseMetric::Bm25 {

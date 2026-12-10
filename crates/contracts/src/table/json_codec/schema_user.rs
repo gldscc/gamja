@@ -1,4 +1,4 @@
-//! User Table creation request DTOs and `TableSchema` builder (Dashboard Web wire format).
+//! User Table creation request DTOs and id-less `TableSpec` builder (Dashboard Web wire format).
 
 use super::schema::{
     parse_attr_type, parse_multi_vector_metric, parse_payload_field_type, parse_sparse_metric_tag,
@@ -7,8 +7,8 @@ use super::schema::{
 use crate::table::{
     DistanceMetric, KeyAttribute, KeySchema, MAX_MULTI_VECTOR_DIMENSION, MAX_VECTOR_DIMENSION,
     MAX_VECTOR_NLIST, MultiVectorIndexSpec, PayloadIndexSpec, ProvisionedThroughput,
-    QuantizationKind, SparseIndexSpec, SparseTokenizerMode, TableId, TableName, TableOwnership,
-    TableSchema, VectorIndexSpec,
+    QuantizationKind, SparseIndexSpec, SparseTokenizerMode, TableName, TableOwnership, TableSpec,
+    VectorIndexSpec,
 };
 use model::{Error, Result};
 use serde::Deserialize;
@@ -82,8 +82,9 @@ pub struct CreateUserTableRequest {
     pub multi_vector_indexes: Vec<UserTableMultiVecSpec>,
 }
 
-/// Build and validate a canonical [`TableSchema`] from a [`CreateUserTableRequest`].
-pub fn build_user_table_schema(req: CreateUserTableRequest, now_ms: u64) -> Result<TableSchema> {
+/// Build and validate an id-less [`TableSpec`] from a [`CreateUserTableRequest`]; the table
+/// catalog assigns the id.
+pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result<TableSpec> {
     TableName::validate_str(&req.name)?;
     let key_schema = build_key_schema(req.partition_key, req.sort_key)?;
     let vector_indexes = build_vector_indexes(req.vector_indexes)?;
@@ -97,8 +98,7 @@ pub fn build_user_table_schema(req: CreateUserTableRequest, now_ms: u64) -> Resu
             "provisioned capacity exceeds 1,000,000 units".into(),
         ));
     }
-    let schema = TableSchema {
-        id: TableId(1),
+    let spec = TableSpec {
         name: req.name,
         ownership: TableOwnership::default(),
         key_schema,
@@ -116,8 +116,8 @@ pub fn build_user_table_schema(req: CreateUserTableRequest, now_ms: u64) -> Resu
         created_at_ms: now_ms,
         incarnation: super::super::allocate_table_incarnation(),
     };
-    schema.validate()?;
-    Ok(schema)
+    spec.validate()?;
+    Ok(spec)
 }
 
 fn build_key_schema(
@@ -263,7 +263,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let schema = build_user_table_schema(req, 1_700_000_000_000).unwrap();
+        let schema = build_user_table_spec(req, 1_700_000_000_000).unwrap();
         assert_eq!(schema.vector_indexes.len(), 1);
         assert_eq!(
             schema.vector_indexes[0],

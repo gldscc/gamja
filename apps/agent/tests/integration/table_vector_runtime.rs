@@ -197,7 +197,13 @@ fn mk_doc(pk: &str, sk: i64, emb: Vec<f32>, body: &str, cat: &str, tags: &[&str]
 #[test]
 fn vector_segment_inventory_retains_failed_reads_and_clears_after_delete() -> Result<()> {
     let mut pair = K4ReplicatedAgentPair::start("vector-inventory", 58)?;
-    let tid = TableId(901);
+    // The agent's table catalog assigns the id (#889).
+    let tid = pair
+        .primary()
+        .table_router()
+        .unwrap()
+        .create_table(&base_schema(901, "vector-inventory", false).into())?
+        .id;
     let prefix = keys::table_prefix(tid)?;
     let table_telemetry = |node: &AgentNode| -> Result<TableTelemetrySummary> {
         Ok(test_pki()
@@ -215,7 +221,6 @@ fn vector_segment_inventory_retains_failed_reads_and_clears_after_delete() -> Re
         let primary = pair.primary();
         let router = primary.table_router().unwrap();
         let shard = primary.microstore_shard_for_key(&tid.0.to_be_bytes());
-        router.create_table(&base_schema(tid.0, "vector-inventory", false))?;
         let cli = test_pki().table(primary.rpc_addr())?;
         cli.put_item(&put_req(
             tid,

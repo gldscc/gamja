@@ -104,12 +104,12 @@ impl TableControlPlane for LiveTableBackend {
     ) -> std::result::Result<CreateTableReply, DynamoError> {
         req.validate()
             .map_err(DynamoErrorMapper::from_model_error)?;
-        if req.schema.is_platform_managed()
-            || contracts::table::is_platform_table_name(&req.schema.name)
+        if req.spec.is_platform_managed()
+            || contracts::table::is_platform_table_name(&req.spec.name)
         {
             return Err(DynamoError::access_denied(format!(
                 "access to platform-managed table '{}' is forbidden",
-                req.schema.name
+                req.spec.name
             )));
         }
         let reply = if let Some(ctrl) = &self.controller {
@@ -123,20 +123,18 @@ impl TableControlPlane for LiveTableBackend {
                 .pool
                 .table_client()
                 .map_err(DynamoErrorMapper::from_model_error)?;
-            client
-                .create_table(&req.schema)
+            // Direct mode: the agent's table catalog assigns the id (#889).
+            let schema = client
+                .create_table(&req.spec)
                 .map_err(DynamoErrorMapper::from_model_error)?;
             let directory = client
-                .get_directory(req.schema.id)
+                .get_directory(schema.id)
                 .map_err(DynamoErrorMapper::from_model_error)?;
-            CreateTableReply {
-                schema: req.schema.clone(),
-                directory,
-            }
+            CreateTableReply { schema, directory }
         };
-        self.schema_refresh.invalidate(&req.schema.name);
-        self.pooled.invalidate_schema_by_name(&req.schema.name);
-        self.pooled.invalidate_table(req.schema.id);
+        self.schema_refresh.invalidate(&reply.schema.name);
+        self.pooled.invalidate_schema_by_name(&reply.schema.name);
+        self.pooled.invalidate_table(reply.schema.id);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
         let _ = self.pooled.put_cached_directory(reply.directory.clone());
         Ok(reply)
@@ -461,7 +459,8 @@ mod tests {
     use super::*;
     use crate::test_support::{TestTablePort, impl_table_port, make_schema, split_dir};
     use contracts::table::{
-        AckCdcReq, PollCdcReq, PollCdcResp, StreamConsumerPort, VectorQueryReq, VectorQueryResp,
+        AckCdcReq, PollCdcReq, PollCdcResp, StreamConsumerPort, TableIdCatalog, TableSpec,
+        VectorQueryReq, VectorQueryResp,
     };
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use transport::{
@@ -725,15 +724,19 @@ mod tests {
                 req: &CreateTableRequest,
             ) -> std::result::Result<CreateTableReply, DynamoError> {
                 let mut guard = self.schemas.write();
-                if guard.contains_key(&req.schema.name) {
+                if guard.contains_key(&req.spec.name) {
                     return Err(DynamoError::validation("table already exists"));
                 }
-                guard.insert(req.schema.name.clone(), req.schema.clone());
-                let dir = split_dir(req.schema.id, 1, &[]);
-                let _ = self.pooled.put_cached_schema(req.schema.clone());
+                let max_assigned = guard.values().map(|s| s.id.get()).max().unwrap_or(0);
+                let id = TableIdCatalog::next_id(0, max_assigned)
+                    .map_err(DynamoErrorMapper::from_model_error)?;
+                let schema = req.spec.clone().into_schema(id);
+                guard.insert(schema.name.clone(), schema.clone());
+                let dir = split_dir(schema.id, 1, &[]);
+                let _ = self.pooled.put_cached_schema(schema.clone());
                 let _ = self.pooled.put_cached_directory(dir.clone());
                 Ok(CreateTableReply {
-                    schema: req.schema.clone(),
+                    schema,
                     directory: dir,
                 })
             }
@@ -1052,15 +1055,17 @@ mod tests {
         }
 
         impl TableDdlPort for DirectDdlPort {
-            fn create_table(&self, schema: &TableSchema) -> model::Result<()> {
+            fn create_table(&self, spec: &TableSpec) -> model::Result<TableSchema> {
                 let mut guard = self.schemas.write();
-                if guard.contains_key(&schema.name)
-                    || guard.values().any(|existing| existing.id == schema.id)
-                {
+                if guard.contains_key(&spec.name) {
                     return Err(Error::Conflict("table already exists".into()));
                 }
+                let max_assigned = guard.values().map(|s| s.id.get()).max().unwrap_or(0);
+                let schema = spec
+                    .clone()
+                    .into_schema(TableIdCatalog::next_id(0, max_assigned)?);
                 guard.insert(schema.name.clone(), schema.clone());
-                Ok(())
+                Ok(schema)
             }
             fn list_tables(&self) -> model::Result<Vec<TableSchema>> {
                 Ok(self.schemas.read().values().cloned().collect())
@@ -1117,14 +1122,14 @@ mod tests {
         let beta = make_schema(102, "beta", false, 5, 5);
         let created_a = backend
             .create_table(&CreateTableRequest {
-                schema: alpha.clone(),
+                spec: alpha.clone().into(),
                 initial_partitions: 1,
             })
             .unwrap();
         assert_eq!(created_a.schema.name, "alpha");
         backend
             .create_table(&CreateTableRequest {
-                schema: beta.clone(),
+                spec: beta.clone().into(),
                 initial_partitions: 1,
             })
             .unwrap();
@@ -1133,7 +1138,7 @@ mod tests {
         assert!(
             backend
                 .create_table(&CreateTableRequest {
-                    schema: alpha,
+                    spec: alpha.into(),
                     initial_partitions: 1,
                 })
                 .is_err()
@@ -1141,8 +1146,10 @@ mod tests {
 
         // 2. DescribeTable returns schema + directory and populates cache.
         let described = backend.describe_table("alpha").unwrap();
-        assert_eq!(described.schema.id, TableId(101));
-        assert_eq!(described.directory.table_id, TableId(101));
+        // Ids come from the DDL port's catalog (#889): above the seeded platform table 999.
+        assert_eq!(described.schema.id, created_a.schema.id);
+        assert_eq!(created_a.schema.id, TableId(1000));
+        assert_eq!(described.directory.table_id, created_a.schema.id);
 
         // 3. ListTables paginates sorted user tables and excludes `_gamja.*`.
         let page1 = backend
@@ -1172,7 +1179,7 @@ mod tests {
 
         // 5. DeleteTable removes table and invalidates cache.
         let deleted = backend.delete_table("alpha").unwrap();
-        assert_eq!(deleted.table_id, TableId(101));
+        assert_eq!(deleted.table_id, created_a.schema.id);
         assert!(deleted.deleted);
         assert!(backend.describe_table("alpha").is_err());
 
@@ -1305,20 +1312,21 @@ mod tests {
                     "/v1/ctrl/tables/create" => {
                         let body: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
                         created.store(true, Ordering::Release);
+                        let schema = body.spec.into_schema(TableId(783));
                         let reply = CreateTableReply {
                             directory: PartitionDirectorySnapshot {
-                                table_id: body.schema.id,
+                                table_id: schema.id,
                                 epoch: 1,
                                 partitions: vec![PartitionRange {
                                     id: PartitionId(1),
-                                    table_id: body.schema.id,
+                                    table_id: schema.id,
                                     start_key: vec![],
                                     end_key: None,
                                     group_id: g2.group_id,
                                     epoch: 1,
                                 }],
                             },
-                            schema: body.schema,
+                            schema,
                         };
                         ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
                     }
@@ -1418,7 +1426,7 @@ mod tests {
         let schema = make_schema(783, "split_tbl", false, 5, 5);
         backend
             .create_table(&CreateTableRequest {
-                schema: schema.clone(),
+                spec: schema.clone().into(),
                 initial_partitions: 1,
             })
             .unwrap();

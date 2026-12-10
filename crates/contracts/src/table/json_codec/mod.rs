@@ -19,11 +19,11 @@ pub use dynamo::{
     encode_item, encode_key, estimate_item_bytes,
 };
 pub use schema::{
-    decode_create_table, deterministic_table_id, parse_attr_type, parse_multi_vector_metric,
-    parse_payload_field_type, parse_sparse_metric_tag, parse_sparse_tokenizer,
+    decode_create_table, parse_attr_type, parse_multi_vector_metric, parse_payload_field_type,
+    parse_sparse_metric_tag, parse_sparse_tokenizer,
 };
 pub use schema_ext::encode_table_description;
 pub use schema_user::{
     CreateUserTableRequest, UserTableKeySpec, UserTableMultiVecSpec, UserTablePayloadSpec,
-    UserTableSparseSpec, UserTableVectorSpec, build_user_table_schema,
+    UserTableSparseSpec, UserTableVectorSpec, build_user_table_spec,
 };

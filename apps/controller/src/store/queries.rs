@@ -341,6 +341,18 @@ impl ControllerStore {
     /// Next `TableId` from the single catalog allocator ([`TableIdCatalog`]): strictly above the
     /// durable watermark, every user table id, and every platform-table binding.
     pub fn allocate_table_id(&self) -> Result<TableId> {
+        let (watermark, max_assigned) = self.table_id_floor();
+        TableIdCatalog::next_id(watermark, max_assigned)
+    }
+
+    /// Next user-table `TableId`: like [`Self::allocate_table_id`] but inside the catalog's user
+    /// range, disjoint from platform tables agents still create locally (#889).
+    pub fn allocate_user_table_id(&self) -> Result<TableId> {
+        let (watermark, max_assigned) = self.table_id_floor();
+        TableIdCatalog::next_user_id(watermark, max_assigned)
+    }
+
+    fn table_id_floor(&self) -> (u64, u64) {
         let snap = self.snapshot.load();
         let catalog = &snap.catalog;
         let max_user = catalog
@@ -353,7 +365,7 @@ impl ControllerStore {
             .by_id
             .last_key_value()
             .map_or(0, |(id, _)| id.get());
-        TableIdCatalog::next_id(snap.topology.meta.next_table_id, max_user.max(max_platform))
+        (snap.topology.meta.next_table_id, max_user.max(max_platform))
     }
 
     /// Committed platform-table binding for `name`, if any.

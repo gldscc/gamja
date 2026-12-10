@@ -4,7 +4,7 @@ use super::CreateUserTableRequest;
 use crate::{
     shared::error_mapper::{ApiResult, UserApiError},
     table_view::{TableOverviewView, collect_table_observability, models::build_table_view},
-    user_table_codec::build_schema_from_req,
+    user_table_codec::build_spec_from_req,
 };
 use contracts::table::{
     PartitionDirectoryPort, PartitionDirectorySnapshot, TableName, TableSchema,
@@ -31,9 +31,9 @@ pub fn create_user_table(
             "gamja-controller unavailable for table creation".into(),
         ))
     })?;
-    let schema = build_schema_from_req(req)?;
+    let spec = build_spec_from_req(req)?;
     let reply = ctrl.create_table(&CreateTableRequest {
-        schema,
+        spec,
         initial_partitions: 1,
     })?;
     Ok(build_table_view(reply.schema, Some(&reply.directory), None))

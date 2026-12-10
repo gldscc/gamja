@@ -12,7 +12,7 @@ use crate::{
 use contracts::table::{
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable, Item,
     PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort,
-    ReplicaGroupId, TableId, TableKey, TableName, TableSchema,
+    ReplicaGroupId, TableId, TableIdCatalog, TableKey, TableName, TableSchema,
 };
 use model::{Error, Result, io::Class};
 
@@ -109,14 +109,9 @@ impl PlatformTableEnsurePort for TableEngine {
         req.validate()?;
         let _guard = self.ensure_lock.lock();
         model::io::with_class(Class::Control, || {
-            let mut next_id = self
-                .list_tables()?
-                .iter()
-                .map(|s| s.id.get())
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1)
-                .max(1);
+            // Agent-local platform ids stay below the catalog's user range (#889).
+            let mut next_id =
+                TableIdCatalog::next_local_platform_id(self.list_tables()?.iter().map(|s| s.id))?;
             let mut ensured = Vec::with_capacity(req.tables.len());
 
             for spec in &req.tables {
@@ -132,8 +127,8 @@ impl PlatformTableEnsurePort for TableEngine {
                         });
                     }
                     Err(Error::NotFound) => {
-                        let table_id = TableId(next_id);
-                        next_id = next_id.saturating_add(1);
+                        let table_id = next_id;
+                        next_id = TableIdCatalog::next_local_platform_id([table_id])?;
                         let schema = spec.to_table_schema(table_id, (self.now_ms)())?;
                         match self.create_table(&schema) {
                             Ok(()) => {

@@ -11,7 +11,7 @@ use contracts::{
     },
     events::{CloudEvent, EventSeverity},
     slab::SlabPort,
-    table::{AttributeValue, KeyCondition, QueryReq, TableId, TableName, TablePort},
+    table::{AttributeValue, KeyCondition, QueryReq, TableId, TableName, TablePort, TableSpec},
 };
 use gamja_agent::{
     runtime::microstore_routing::MicroStoreTableRouter,
@@ -96,18 +96,25 @@ fn open_k4_router(
     Ok((router, table_router, rag_rpc))
 }
 
-fn find_non_primary_table_id(router: &MicroStoreRouter, start: u64) -> TableId {
+/// Creates `spec` through the agent's table catalog (#889) until its assigned id hashes onto a
+/// non-primary shard: an id landing on the primary is re-taken by a pad table instead.
+fn create_on_non_primary_shard(
+    router: &MicroStoreRouter,
+    table_router: &MicroStoreTableRouter,
+    spec: &TableSpec,
+) -> Result<TableId> {
     let primary_id = router.healthy_shards()[0].shard_id;
-    for raw in start..start + 1024 {
-        let tid = TableId(raw);
-        let shard = router
-            .shard_for_key_healthy(&tid.0.to_be_bytes())
-            .expect("healthy shard");
-        if shard.shard_id != primary_id {
-            return tid;
+    for pad in 0..64 {
+        let tid = table_router.create_table(spec)?.id;
+        if router.shard_for_key_healthy(&tid.0.to_be_bytes())?.shard_id != primary_id {
+            return Ok(tid);
         }
+        table_router.delete_table(tid)?;
+        let mut pad_spec = spec.clone();
+        pad_spec.name = format!("kb_pad_{pad}");
+        table_router.create_table(&pad_spec)?;
     }
-    panic!("failed to find TableId hashing onto a non-primary shard");
+    panic!("failed to place a table on a non-primary shard");
 }
 
 fn make_put_event(id: &str, bucket: &str, key: &str, ts_ms: u64) -> CloudEvent {
@@ -155,9 +162,8 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v1.clone()))?;
 
         // 2. Now create `kb_chunks` with a TableId hashed onto a NON-authority shard (shard != 0)!
-        target_tid = find_non_primary_table_id(&router, 2000);
-        let target_schema = default_rag_table_schema(target_tid, &policy_v1)?;
-        table_router.create_table(&target_schema)?;
+        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1)?.into();
+        target_tid = create_on_non_primary_shard(&router, &table_router, &target_spec)?;
         assert_eq!(
             table_router
                 .get_table_schema_by_name(&TableName::parse("kb_chunks")?)?

@@ -4,21 +4,12 @@ use super::schema_ext::{decode_multi_vector_index, decode_payload_index, decode_
 use crate::table::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
     LocalSecondaryIndex, PayloadFieldType, Projection, ProvisionedThroughput, QuantizationKind,
-    SparseMetric, SparseTokenizerMode, TableId, TableName, TableOwnership, TableSchema, TtlSpec,
+    SparseMetric, SparseTokenizerMode, TableName, TableOwnership, TableSpec, TtlSpec,
     VectorIndexSpec,
 };
 use model::{Error, Result};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-
-/// Deterministic nonzero `TableId` derived from `table_name` via SHA-256.
-pub fn deterministic_table_id(table_name: &str) -> TableId {
-    let digest = model::crypto::sha256(table_name.as_bytes());
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
-    TableId(if raw == 0 { 1 } else { raw })
-}
 
 /// Parse a key attribute type string (`"S"`/`"STRING"`, `"N"`/`"NUMBER"`, `"B"`/`"BINARY"`).
 pub fn parse_attr_type(kind: &str) -> Result<AttributeType> {
@@ -85,8 +76,11 @@ pub fn parse_multi_vector_metric(raw: &str) -> Result<DistanceMetric> {
     }
 }
 
-/// Parse DynamoDB JSON 1.0 `CreateTable` payload into `(TableSchema, initial_partitions)`.
-pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usize)> {
+/// Parse DynamoDB JSON 1.0 `CreateTable` payload into an id-less `(TableSpec, initial_partitions)`.
+///
+/// The table catalog assigns the [`TableId`](crate::table::TableId); a caller-supplied `TableId`
+/// is rejected (#889).
+pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize)> {
     let obj = val.as_object().ok_or_else(|| {
         Error::InvalidArgument("CreateTable request must be a JSON object".into())
     })?;
@@ -96,7 +90,11 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         .ok_or_else(|| Error::InvalidArgument("CreateTable requires TableName".into()))?;
     TableName::validate_str(table_name)?;
 
-    let id = decode_table_id(obj, table_name)?;
+    if obj.contains_key("TableId") {
+        return Err(Error::InvalidArgument(
+            "CreateTable does not accept TableId: the table catalog assigns it".into(),
+        ));
+    }
     let attr_defs = decode_attr_definitions(obj.get("AttributeDefinitions"))?;
     let key_schema = decode_key_schema(
         obj.get("KeySchema")
@@ -133,8 +131,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         .and_then(Value::as_u64)
         .unwrap_or(1) as usize;
 
-    let schema = TableSchema {
-        id,
+    let spec = TableSpec {
         name: table_name.to_owned(),
         ownership: TableOwnership::default(),
         key_schema,
@@ -149,17 +146,8 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         created_at_ms: now_ms,
         incarnation: super::super::allocate_table_incarnation(),
     };
-    schema.validate()?;
-    Ok((schema, initial_partitions))
-}
-
-fn decode_table_id(obj: &Map<String, Value>, table_name: &str) -> Result<TableId> {
-    match obj.get("TableId") {
-        Some(v) => Ok(TableId(v.as_u64().ok_or_else(|| {
-            Error::InvalidArgument("TableId must be a positive integer".into())
-        })?)),
-        None => Ok(deterministic_table_id(table_name)),
-    }
+    spec.validate()?;
+    Ok((spec, initial_partitions))
 }
 
 fn decode_lsis(

@@ -554,7 +554,7 @@ fn retryable_unpin_for_retire_table_drop_and_projection_races() -> Result<()> {
     // 1. Table delete_table & drop_table_schema retry on NotFound still reclaims stale pin.
     let t1 = TableId(501);
     let t2 = TableId(502);
-    table_router.create_table(&test_table_schema(t1.0, "retry_del"))?;
+    table_router.create_table_with_id(&test_table_schema(t1.0, "retry_del"))?;
     table_router.sync_table_schema(&test_table_schema(t2.0, "retry_drop"))?;
     let before = fx.router.pinned_route_count();
     let s1 = fx.router.shard_for_key_healthy(&t1.0.to_be_bytes())?;

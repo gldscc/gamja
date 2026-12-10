@@ -882,7 +882,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
                     let p: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
                     p.validate().unwrap();
                     ok(serde_json::to_vec(&CreateTableReply {
-                        schema: p.schema,
+                        schema: p.spec.into_schema(d1.table_id),
                         directory: d1.clone(),
                     })
                     .unwrap())
@@ -967,7 +967,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     assert_eq!(
         ctrl_cli
             .create_table(&CreateTableRequest {
-                schema: sch.clone(),
+                spec: sch.clone().into(),
                 initial_partitions: 1
             })?
             .directory
