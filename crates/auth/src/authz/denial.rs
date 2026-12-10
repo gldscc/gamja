@@ -66,19 +66,17 @@ impl DenialEmitter {
     }
 
     pub fn emit(&self, principal: &Principal, action: &str, resource: &str, reason: DenyReason) {
+        let Some(ref sink) = self.sink else {
+            return;
+        };
         let key = DenialRateKey {
             principal_arn: principal.arn().to_owned(),
             action: action.to_owned(),
             reason,
         };
-        if self.limiter.get(&key).is_some() {
+        if !self.limiter.insert_if_absent(key, ()) {
             return;
         }
-        self.limiter.insert(key, ());
-
-        let Some(ref sink) = self.sink else {
-            return;
-        };
         let now_ms = self.clock.now_ms();
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
         let severity = match reason {
@@ -106,5 +104,15 @@ impl DenialEmitter {
         ) {
             sink(event);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limiter_len(&self) -> usize {
+        self.limiter.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_limiter(&self) {
+        self.limiter.clear();
     }
 }

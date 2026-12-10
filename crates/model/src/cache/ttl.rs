@@ -134,6 +134,29 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
             .map(|prev| prev.value)
     }
 
+    /// Inserts `(key, value)` with the cache's default TTL at [`Instant::now()`] only when no
+    /// live (non-expired) entry for `key` exists, returning `true` when inserted.
+    #[inline]
+    pub fn insert_if_absent(&mut self, key: K, value: V) -> bool
+    where
+        K: Clone,
+    {
+        self.insert_if_absent_at(key, value, Instant::now())
+    }
+
+    /// Inserts `(key, value)` with the cache's default TTL at monotonic `now` only when no live
+    /// (non-expired) entry for `key` exists, returning `true` when inserted.
+    pub fn insert_if_absent_at(&mut self, key: K, value: V, now: Instant) -> bool
+    where
+        K: Clone,
+    {
+        if self.get_at(&key, now).is_some() {
+            return false;
+        }
+        self.insert_with_ttl_at(key, value, self.ttl, now);
+        true
+    }
+
     /// Removes `key`, returning its value only if it had not expired at [`Instant::now()`].
     #[inline]
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -276,6 +299,40 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         self.shards[shard_index(&key, self.shard_mask)]
             .write()
             .insert(key, value)
+    }
+
+    /// Atomically inserts `(key, value)` with the cache's default TTL only when no live
+    /// (non-expired) entry exists for `key`, returning `true` if admitted.
+    ///
+    /// Live hits return `false` under a shared shard read lock; misses and expired entries
+    /// re-check and insert atomically under the shard write lock.
+    pub fn insert_if_absent(&self, key: K, value: V) -> bool
+    where
+        K: Clone,
+    {
+        self.insert_if_absent_with_hooks(key, value, Instant::now, || {})
+    }
+
+    fn insert_if_absent_with_hooks(
+        &self,
+        key: K,
+        value: V,
+        mut now: impl FnMut() -> Instant,
+        on_before_write_lock: impl FnOnce(),
+    ) -> bool
+    where
+        K: Clone,
+    {
+        let idx = shard_index(&key, self.shard_mask);
+        {
+            let shard = self.shards[idx].read();
+            if shard.inner.contains_key(&key) && shard.get_at(&key, now()).is_some() {
+                return false;
+            }
+        }
+        on_before_write_lock();
+        let mut shard = self.shards[idx].write();
+        shard.insert_if_absent_at(key, value, now())
     }
 
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
@@ -708,5 +765,136 @@ mod tests {
         assert_eq!(samples.load(Ordering::Acquire), 1);
         assert_eq!(purged, 1);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn ttl_cache_insert_if_absent_respects_ttl_and_does_not_refresh_live_entry() {
+        let t0 = Instant::now();
+        let mut cache = TtlCache::new(4, Duration::from_secs(5));
+
+        assert!(cache.insert_if_absent_at("a", 1, t0));
+        // Live entry must reject duplicate admission and preserve original value + deadline.
+        assert!(!cache.insert_if_absent_at("a", 2, t0 + Duration::from_secs(2)));
+        assert_eq!(cache.get_at("a", t0 + Duration::from_secs(4)), Some(&1));
+
+        // At exact expiry boundary (`expires_at == now`), entry is expired and re-admitted.
+        let t5 = t0 + Duration::from_secs(5);
+        assert!(cache.insert_if_absent_at("a", 3, t5));
+        assert_eq!(cache.get_at("a", t5), Some(&3));
+        assert!(!cache.insert_if_absent_at("a", 4, t5 + Duration::from_secs(1)));
+        assert_eq!(cache.get_at("a", t5 + Duration::from_secs(1)), Some(&3));
+    }
+
+    #[test]
+    fn sharded_ttl_clock_cache_insert_if_absent_is_atomic_and_lock_scoped() {
+        use std::sync::atomic::AtomicUsize;
+
+        let t0 = Instant::now();
+        let cache: ShardedTtlClockCache<&'static str, u64> =
+            ShardedTtlClockCache::with_shards(8, 1, Duration::from_secs(5));
+        let idx = shard_index(&"k", cache.shard_mask);
+
+        // 1. Miss path: skips read-lock clock sample, samples once under write lock, admits.
+        let mut miss_samples = 0u64;
+        assert!(cache.insert_if_absent_with_hooks(
+            "k",
+            10,
+            || {
+                miss_samples += 1;
+                assert_write_lock_held(&cache.shards[idx]);
+                t0
+            },
+            || {},
+        ));
+        assert_eq!(miss_samples, 1);
+
+        // 2. Live fast path: samples once under read lock and never takes write lock.
+        let mut hit_samples = 0u64;
+        assert!(!cache.insert_if_absent_with_hooks(
+            "k",
+            20,
+            || {
+                hit_samples += 1;
+                assert_read_lock_held(&cache.shards[idx]);
+                t0 + Duration::from_secs(2)
+            },
+            || panic!("live fast path must not acquire write lock"),
+        ));
+        assert_eq!(hit_samples, 1);
+        assert_eq!(
+            cache.shards[idx]
+                .read()
+                .get_at("k", t0 + Duration::from_secs(2)),
+            Some(&10)
+        );
+
+        // 3. Race between read-lock miss (expired) and write-lock acquisition: concurrent writer
+        //    admits first, so the losing caller returns `false` without overwriting.
+        let clock_secs = AtomicU64::new(10);
+        let samples = AtomicU64::new(0);
+        let start_writer = Barrier::new(2);
+        let writer_done = Barrier::new(2);
+        let admitted = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start_writer.wait();
+                let mut guard = cache.shards[idx].write();
+                assert!(guard.insert_if_absent_at("k", 30, t0 + Duration::from_secs(10)));
+                drop(guard);
+                writer_done.wait();
+            });
+
+            let res = cache.insert_if_absent_with_hooks(
+                "k",
+                40,
+                || {
+                    let secs = clock_secs.load(Ordering::Acquire);
+                    match samples.fetch_add(1, Ordering::AcqRel) {
+                        0 => assert_read_lock_held(&cache.shards[idx]),
+                        1 => assert_write_lock_held(&cache.shards[idx]),
+                        n => panic!("unexpected extra TTL timestamp sample #{n}"),
+                    }
+                    t0 + Duration::from_secs(secs)
+                },
+                || {
+                    start_writer.wait();
+                    writer_done.wait();
+                },
+            );
+            writer.join().expect("writer thread panicked");
+            res
+        });
+        assert!(!admitted);
+        assert_eq!(samples.load(Ordering::Acquire), 2);
+        assert_eq!(
+            cache.shards[idx]
+                .read()
+                .get_at("k", t0 + Duration::from_secs(10)),
+            Some(&30)
+        );
+
+        // 4. Barrier-synchronized concurrent contention: 16 threads race on the same key across
+        //    32 rounds; exactly one thread is admitted per key within the TTL window.
+        let concurrent: ShardedTtlClockCache<usize, ()> =
+            ShardedTtlClockCache::new(128, Duration::from_secs(60));
+        let threads = 16usize;
+        for round in 0..32usize {
+            let barrier = Barrier::new(threads);
+            let admitted_count = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        if concurrent.insert_if_absent(round, ()) {
+                            admitted_count.fetch_add(1, Ordering::AcqRel);
+                        }
+                    });
+                }
+            });
+            assert_eq!(
+                admitted_count.load(Ordering::Acquire),
+                1,
+                "round {round} must admit exactly once"
+            );
+        }
     }
 }
