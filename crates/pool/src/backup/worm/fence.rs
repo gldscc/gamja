@@ -8,17 +8,18 @@
 //!
 //! - a local WORM seal commit ([`super::WormLockStore::seal_worm_snapshot`]),
 //! - a write-authority (role) change of any approval runtime (`approval::Runtime` attach, replace,
-//!   demote, follower mode). Retention records only arrive through replication while a runtime is
-//!   a Follower, so every replicated lock a node can observe lands between two role changes;
+//!   demote, follower mode). A Follower can project retention records without advancing the
+//!   epoch, including while sibling runtimes are already writable;
 //! - publication of a live-attached shard whose existing store may already hold durable locks
 //!   (`MicroStoreRouter::add_disk`).
 //!
 //! A retention-gated deleter (background ILM expiration) approves each delete under the shared
-//! side: it compares the epoch its lock view was read at with [`WormRetentionFence::epoch`] and
-//! re-reads the locks of every mounted shard when they differ, then commits the
-//! version-conditioned delete before releasing the guard. Each delete is thereby ordered wholly
-//! before or wholly after every retention change, and a decision read in an earlier epoch (an
-//! earlier write-authority term or topology) is never used to approve a delete.
+//! side: it requires write authority across every mounted shard (not just the delete's
+//! destination), compares the epoch its lock view was read at with [`WormRetentionFence::epoch`],
+//! and re-reads the locks when they differ. It then commits the version-conditioned delete
+//! before releasing the guard. Every follower projection is excluded by the node-wide authority
+//! requirement, not by the fence alone, and a view read before the return to write authority
+//! cannot approve a delete without being refreshed.
 //!
 //! Lock ordering: the fence is the outermost retention lock. Seals acquire it BEFORE
 //! [`super::commit::lock_worm_id`] and the branch catalog/overlay guards; role changes acquire it
@@ -36,8 +37,9 @@ static RETENTION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Shared side of the WORM retention fence held across one retention-gated delete approval.
 ///
-/// While alive, no seal, role change or shard publication can run, so a lock view read in the
-/// current [`Self::epoch`] stays the current retention decision until the guard drops.
+/// While alive, no seal, role change or shard publication can run. A lock view in the current
+/// [`Self::epoch`] is reusable for approval only when all mounted shards are writable: follower
+/// projection is not serialized by this fence.
 #[must_use = "the retention decision is only current while the fence is held"]
 pub struct WormRetentionFence {
     _shared: RwLockReadGuard<'static, ()>,

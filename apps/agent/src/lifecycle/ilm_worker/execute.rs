@@ -12,13 +12,12 @@ impl AgentIlmRuntime {
     /// Delete planned expirations whose retention state is still unprotected at approval time.
     ///
     /// The plan's retention decision is never trusted at execution. Each delete is approved under
-    /// the shared [`WormRetentionFence`]: `retention` is re-read from every mounted shard when a
-    /// seal, a write-authority change, or a live shard attachment advanced the retention epoch
-    /// since it was read, the key is re-checked against it, and the delete commits before the
-    /// fence drops, so no retention change can interleave. Object Lock metadata (legal hold,
-    /// retain-until) is bound to the evaluated version through the `ObjectCondition::Version`
-    /// delete, so any retention rewrite since evaluation conflicts. A lock read failure fails the
-    /// rest of the batch closed.
+    /// the shared [`WormRetentionFence`]: all mounted shards must hold write authority, and
+    /// `retention` is re-read when a seal, a role change, or a shard attachment advanced its
+    /// epoch. The key is re-checked against it and the delete commits before the fence drops.
+    /// Object Lock metadata (legal hold, retain-until) is bound to the evaluated version through
+    /// the `ObjectCondition::Version` delete, so any retention rewrite since evaluation conflicts.
+    /// Mixed authority or a lock read failure fails the rest of the batch closed.
     pub(super) fn execute_expirations(
         &self,
         policy: &IlmPolicy,

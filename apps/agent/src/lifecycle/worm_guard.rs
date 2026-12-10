@@ -30,9 +30,9 @@ pub(super) fn resolve_object_created_at_ms(
 
 /// Active WORM locks of every mounted shard, bound to the retention epoch they were read in.
 ///
-/// A view read in one epoch never approves a delete in another: a seal, a write-authority change
-/// (and with it any lock replicated while this node followed), or a live shard attachment advances
-/// the epoch, and [`Self::protects`] then re-reads the locks under the caller's fence.
+/// A view read in one epoch never approves a delete in another: a seal, a write-authority change,
+/// or a live shard attachment advances the epoch. [`Self::protects`] requires write authority on
+/// every mounted shard under the caller's fence before reusing or re-reading the view.
 pub(crate) struct RetentionView {
     epoch: u64,
     now_ms: u64,
@@ -63,9 +63,11 @@ impl RetentionView {
         &self.locks
     }
 
-    /// Whether a WORM lock current for the epoch `fence` holds protects `key`, re-reading every
-    /// mounted shard first when any retention change ran since this view was read. A read
-    /// failure fails the caller closed.
+    /// Whether a WORM lock current for the epoch `fence` holds protects `key`. A follower
+    /// may project new locks without advancing the epoch, and their scopes can span shards.
+    /// Require every mounted runtime to be writable before consulting even a current-epoch view:
+    /// the fence excludes role changes and seals through delete approval, but not follower
+    /// projection. A mixed-authority node (or any authority or lock read failure) fails closed.
     pub(crate) fn protects(
         &mut self,
         fence: &WormRetentionFence,
@@ -73,6 +75,9 @@ impl RetentionView {
         target: &ResolvedDataset,
         key: &str,
     ) -> Result<bool> {
+        for shard in router.shards().iter() {
+            shard.runtime().require_writable()?;
+        }
         if self.epoch != fence.epoch() {
             *self = Self::read_under(fence, router, self.now_ms)?;
         }
