@@ -513,6 +513,12 @@ mod tests {
     }
 
     pub(super) fn test_mtls() -> Result<TestMtls> {
+        test_mtls_as(pki::PeerRole::GatewayS3, "gw-s3-1")
+    }
+
+    /// mTLS material whose client leaf carries `client_role`, so fixtures exercise the same
+    /// per-`PeerRole` peer policy as the production binary they model.
+    pub(super) fn test_mtls_as(client_role: pki::PeerRole, client_node: &str) -> Result<TestMtls> {
         let now = pki::now_secs();
         let (mat, ca) = pki::CaAuthority::generate("gateway-kit-sec-test", now)?;
         let dns = ["localhost".to_owned()];
@@ -533,7 +539,7 @@ mod tests {
                 Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
             };
         let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-        let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
+        let (cli_cert, cli_key) = issue(11, client_role, client_node)?;
         Ok(TestMtls {
             ca: mat.cert_pem.into_bytes(),
             srv_cert,

@@ -62,7 +62,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        super::tests::{ToggleShieldTable, mount_shield_table, test_mtls},
+        super::tests::{ToggleShieldTable, mount_shield_table, test_mtls_as},
         *,
     };
     use std::{
@@ -82,7 +82,10 @@ mod tests {
 
     async fn setup_fixture() -> Result<AuthoritySyncFixture> {
         let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
+        // `Authority::new` is the credential-authority boot that initializes
+        // `_gamja.auth.sessions`; stateless gateways boot `open_readonly` and are denied that
+        // write (#968), so the fixture presents the Console peer role that owns this path.
+        let mtls = test_mtls_as(pki::PeerRole::Console, "console-1")?;
         let agent = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
@@ -143,11 +146,12 @@ mod tests {
         assert!(tracker.last_sync_at_ms() > 0);
         assert!(fx.authority.last_security_sync_ms() > before_auth_sync_ms);
 
-        // One pass performs: quarantine rev before + rev after (2), revocation epoch (1), authz epoch (1) = 4 gets.
+        // One pass performs: quarantine rev before + rev after (2), revocation epoch (1), and the
+        // authz epoch = policy epoch + resource epoch (2) = 5 gets.
         let get_calls_delta =
             fx.shield_table.get_item_calls.load(Ordering::Acquire) - get_calls_before;
         assert_eq!(
-            get_calls_delta, 4,
+            get_calls_delta, 5,
             "expected exactly one revocation and one authz epoch sync (no double sync)"
         );
         Ok(())
