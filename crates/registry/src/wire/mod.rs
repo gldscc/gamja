@@ -343,47 +343,27 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
     response
 }
 
-/// Response body bounded by the per-request deadline: once `deadline` passes the body fails
-/// with `TimedOut`, resetting only this HTTP/2 stream (or closing the HTTP/1.1 connection).
-struct DeadlineBody {
-    inner: Body,
-    expiry: std::pin::Pin<Box<tokio::time::Sleep>>,
+/// Bound `response` by the per-request `deadline` with the shared
+/// [`gateway_kit::http::DeadlineBody`] watchdog: the admission `permit` and the body producer
+/// (blob reader) are released when the body ends, fails, is reset, or the deadline passes,
+/// independently of whether hyper still polls the body under downstream flow control.
+pub(crate) fn with_deadline(
+    response: Reply,
+    deadline: tokio::time::Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Reply {
+    let lease = gateway_kit::http::PermitLease::new(Some(permit));
+    response.map(|body| gateway_kit::http::DeadlineBody::new(body, deadline, lease).boxed_unsync())
 }
-impl hyper::body::Body for DeadlineBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        if std::future::Future::poll(self.expiry.as_mut(), cx).is_ready() {
-            return std::task::Poll::Ready(Some(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "registry request deadline exceeded",
-            ))));
-        }
-        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
-    }
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-pub(crate) fn with_deadline(mut response: Reply, deadline: tokio::time::Instant) -> Reply {
-    let inner = std::mem::replace(
-        response.body_mut(),
-        Full::new(Bytes::new())
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
-    *response.body_mut() = DeadlineBody {
-        inner,
-        expiry: Box::pin(tokio::time::sleep_until(deadline)),
-    }
-    .boxed_unsync();
-    response
+
+/// A bounded, gateway-generated error (admission or handler deadline): `permit` is released
+/// now and the payload gets its own write budget instead of the expired request deadline.
+pub(crate) fn generated(
+    response: Reply,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Reply {
+    let lease = gateway_kit::http::PermitLease::new(permit);
+    response.map(|body| gateway_kit::http::DeadlineBody::generated(body, lease).boxed_unsync())
 }
 
 #[cfg(test)]

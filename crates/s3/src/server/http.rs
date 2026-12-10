@@ -72,12 +72,19 @@ impl Gateway {
             return Err(Error::Conflict("S3 gateway is quiescing".into()));
         }
         let limits = &self.state.config.limits;
+        // HTTP/1.1 idle reuse keeps the active-request capacity free for fresh clients: past
+        // the reserve a connection serves one request and closes, so its socket slot rotates
+        // under connection pressure. HTTP/2 multiplexes on its connection instead.
+        let http1_reuse_reserve = limits
+            .max_connections
+            .saturating_sub(limits.max_active_requests.min(limits.max_connections));
         let server_cfg = HttpServerConfig::streaming(
             limits.max_connections,
             limits.request_timeout,
             limits.request_timeout,
         )
-        .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]);
+        .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction])
+        .with_http1_reuse_reserve(http1_reuse_reserve);
         let runtime = Arc::new(build_http_runtime(self, middleware));
         let (stop, stopping) = watch::channel(false);
         let mut server = tokio::spawn(serve_api_http(
@@ -189,7 +196,7 @@ async fn handle_http_request(
         match mw.on_request(&RequestMeta::new(&request)) {
             Ok(decision) => decision,
             Err(err) => {
-                return deadline::ResponseBody::wrap(err.into_http_response(), token, None);
+                return token.respond_generated(err.into_http_response());
             }
         }
     } else {
@@ -199,8 +206,8 @@ async fn handle_http_request(
     let permit =
         match tokio::time::timeout_at(token.at, runtime.requests.clone().acquire_owned()).await {
             Ok(Ok(permit)) if tokio::time::Instant::now() < token.at => permit,
-            Ok(Err(_)) => return deadline::ResponseBody::wrap(overload(), token, None),
-            _ => return deadline::ResponseBody::wrap(timeout_response(), token, None),
+            Ok(Err(_)) => return token.respond_generated(overload()),
+            _ => return token.respond_generated(timeout_response()),
         };
     if let Some(trace) = &trace {
         trace.mark(Stage::HttpAdmitted);
@@ -224,7 +231,7 @@ async fn handle_http_request(
     .await
     {
         Ok(io) => io,
-        Err(_) => return deadline::ResponseBody::wrap(overload(), token, None),
+        Err(_) => return token.respond_generated(overload()),
     };
     if let Some(io) = &request_io {
         token.hold_io(io.clone());
@@ -255,13 +262,16 @@ async fn handle_http_request(
     .await
     {
         Ok(response) => response,
-        Err(_) => Ok(timeout_response()),
+        // The request deadline has passed: the generated timeout gets its own write budget.
+        Err(_) => return token.respond_generated(timeout_response()),
     };
     // An s3s transport-level failure fails only this request/stream, never the shared
     // multiplexed connection.
-    let mut response = response.unwrap_or_else(|_| internal_error());
+    let Ok(mut response) = response else {
+        return token.respond_generated(internal_error());
+    };
     apply_response_headers(&mut response, response_headers);
-    deadline::ResponseBody::wrap(response, token, Some(permit))
+    token.respond(response, permit)
 }
 
 fn apply_response_headers(

@@ -117,22 +117,24 @@ impl Gateway {
                 Ok(Ok(permit)) if tokio::time::Instant::now() < deadline => permit,
                 Ok(Err(_)) => return Error::busy().response(),
                 _ => {
-                    return Error::new(408, "UNKNOWN", "registry admission deadline exceeded")
-                        .response();
+                    let timeout =
+                        Error::new(408, "UNKNOWN", "registry admission deadline exceeded");
+                    return wire::generated(timeout.response(), None);
                 }
             };
         if self.state.is_closed() {
             return Error::busy().response();
         }
-        // The admission permit lives until the response body is fully sent or the stream is
-        // reset; the deadline bounds the response body as well as routing.
-        let reply = match tokio::time::timeout_at(deadline, router::route(self, request, peer))
-            .await
-        {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(error)) => error.response(),
-            Err(_) => Error::new(408, "UNKNOWN", "registry request deadline exceeded").response(),
-        };
-        wire::hold(wire::with_deadline(reply, deadline), permit)
+        // The admission permit lives until the response body is fully sent, the stream is
+        // reset, or the deadline watchdog fires; the deadline bounds the response body as well
+        // as routing. A handler timeout is a generated payload with its own write budget.
+        match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await {
+            Ok(Ok(reply)) => wire::with_deadline(reply, deadline, permit),
+            Ok(Err(error)) => wire::with_deadline(error.response(), deadline, permit),
+            Err(_) => {
+                let timeout = Error::new(408, "UNKNOWN", "registry request deadline exceeded");
+                wire::generated(timeout.response(), Some(permit))
+            }
+        }
     }
 }
