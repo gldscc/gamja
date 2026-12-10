@@ -547,7 +547,8 @@ mod tests {
                 .inode;
             assert_eq!(proj.write_overlay(&pid, added, 0, b"content", actor)?, 7);
 
-            let pinned = ProjectionReader::open(&pool.raw_store(), &record.mode)?;
+            let pinned =
+                ProjectionReader::from_snapshot(pool.raw_store().snapshot()?, &record.mode)?;
             proj.rename_overlay(&pid, old, "moving", old, "renamed", actor)?;
             assert_eq!(
                 proj.getattr(&pid, base, "alice", &[])?.full_path,
