@@ -657,3 +657,346 @@ fn concurrent_branch_delete_during_staged_create_never_publishes_unusable_projec
     }
     Ok(())
 }
+
+/// A synchronous approval port that verifies the post-commit notification observes the
+/// committed batch and distinguishes a projected approval from a standalone WAL write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteOutcome {
+    Unbridged,
+    Approved,
+    Rejected,
+    ApprovalLost,
+    ApprovalLanded,
+    PostCommitFailed,
+    ApprovedPostCommitFailed,
+}
+
+impl RouteOutcome {
+    fn approved(self) -> bool {
+        matches!(
+            self,
+            Self::Approved | Self::ApprovalLanded | Self::ApprovedPostCommitFailed
+        )
+    }
+
+    fn landed(self) -> bool {
+        !matches!(self, Self::Rejected | Self::ApprovalLost)
+    }
+
+    fn post_failed(self) -> bool {
+        matches!(
+            self,
+            Self::PostCommitFailed | Self::ApprovedPostCommitFailed
+        )
+    }
+
+    fn events(self) -> &'static [&'static str] {
+        match self {
+            Self::Rejected => &["before"],
+            Self::ApprovalLost | Self::ApprovalLanded => &["before", "approval"],
+            _ => &["before", "approval", "after"],
+        }
+    }
+}
+
+#[derive(Default)]
+struct RouteTrace {
+    events: Vec<&'static str>,
+    batch: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    approved_generation: Option<u64>,
+}
+
+struct RoutingProbe {
+    store: Arc<Store>,
+    outcome: RouteOutcome,
+    trace: parking_lot::Mutex<RouteTrace>,
+}
+
+impl RoutingProbe {
+    fn new(store: Arc<Store>, outcome: RouteOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            outcome,
+            trace: parking_lot::Mutex::new(RouteTrace::default()),
+        })
+    }
+
+    fn take_trace(&self) -> RouteTrace {
+        std::mem::take(&mut *self.trace.lock())
+    }
+}
+
+impl KvDurabilityPort for RoutingProbe {
+    fn before_write(&self, scope_id: u64) -> Result<()> {
+        assert_eq!(scope_id, 0);
+        let mut trace = self.trace.lock();
+        assert!(trace.events.is_empty());
+        trace.events.push("before");
+        if self.outcome == RouteOutcome::Rejected {
+            return Err(Error::resource_exhausted("injected admission rejection"));
+        }
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        assert_eq!(scope_id, 0);
+        let ops = decode_tkv1_ops(
+            encoded_ops,
+            &Tkv1Limits::default(),
+            crate::approval::is_allowed_tkv1_kv_key,
+        )?;
+        let mut trace = self.trace.lock();
+        assert_eq!(trace.events, ["before"]);
+        trace.events.push("approval");
+        let local: Vec<KvOp<'_>> = ops
+            .iter()
+            .map(|op| match *op {
+                KvBatchOp::Put(k, v) => {
+                    trace.batch.push((k.to_vec(), Some(v.to_vec())));
+                    KvOp::Put(k, v)
+                }
+                KvBatchOp::Delete(k) => {
+                    trace.batch.push((k.to_vec(), None));
+                    KvOp::Delete(k)
+                }
+                _ => panic!("pure KV route must not emit preconditions"),
+            })
+            .collect();
+        assert!(!local.is_empty());
+        if self.outcome.approved() {
+            self.store.commit_kv_ops(&local, crate::WRITE_WAIT)?;
+            // A second local apply after a projected approval would repopulate the WAL
+            // overlay or advance the CoW generation. Neither is permitted.
+            self.store.flush_delta_overlay()?;
+            trace.approved_generation = Some(self.store.generation()?);
+        }
+        if matches!(
+            self.outcome,
+            RouteOutcome::ApprovalLost | RouteOutcome::ApprovalLanded
+        ) {
+            return Err(Error::outcome_unknown("injected approval outcome unknown"));
+        }
+        Ok(self.outcome.approved())
+    }
+
+    fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
+        assert_eq!(scope_id, 0);
+        let mut trace = self.trace.lock();
+        assert!(
+            trace.events == ["before", "approval"] || trace.events == ["before"],
+            "notification must follow admission and any approval"
+        );
+        trace.events.push("after");
+        assert_eq!(generation, self.store.generation()?);
+        let snap = self.store.snapshot()?;
+        for (key, expected) in &trace.batch {
+            assert_eq!(snap.get(key)?.as_deref(), expected.as_deref());
+        }
+        if self.outcome.post_failed() {
+            return Err(Error::resource_exhausted("injected post-commit failure"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RoutedCaller {
+    BranchCatalog,
+    BranchOverlay,
+    Projection,
+}
+
+fn assert_route_result(outcome: RouteOutcome, caller: RoutedCaller, result: Result<()>) {
+    match outcome {
+        RouteOutcome::Unbridged | RouteOutcome::Approved => result.unwrap(),
+        RouteOutcome::Rejected => assert!(
+            matches!(result, Err(Error::ResourceExhausted(ref m)) if m.contains("admission")),
+            "{caller:?}: {result:?}"
+        ),
+        _ if matches!(caller, RoutedCaller::Projection) => assert!(
+            matches!(result, Err(Error::OutcomeUnknown(ref m)) if m.contains("staged tree retained")),
+            "{caller:?}: {result:?}"
+        ),
+        _ if outcome.post_failed() => assert!(
+            matches!(result, Err(Error::ResourceExhausted(ref m)) if m.contains("post-commit")),
+            "{caller:?}: {result:?}"
+        ),
+        _ => assert!(
+            matches!(result, Err(Error::OutcomeUnknown(ref m)) if m.contains("approval outcome")),
+            "{caller:?}: {result:?}"
+        ),
+    }
+}
+
+#[test]
+fn branch_and_projection_share_ordered_durability_routes_and_recovery() -> Result<()> {
+    let overlay_id = BranchId::parse("route-overlay")?;
+    let catalog_id = BranchId::parse("route-catalog")?;
+    let req = mount_spec(
+        "route-projection",
+        "/route-projection",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![entry("a.txt", 0, Vec::new())],
+    );
+    let pid = &req.spec.projection_id;
+    for outcome in [
+        RouteOutcome::Unbridged,
+        RouteOutcome::Approved,
+        RouteOutcome::Rejected,
+        RouteOutcome::ApprovalLost,
+        RouteOutcome::ApprovalLanded,
+        RouteOutcome::PostCommitFailed,
+        RouteOutcome::ApprovedPostCommitFailed,
+    ] {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("shared-route.img");
+        {
+            let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+            let store = pool.raw_store();
+            BranchStore::new(Arc::clone(&store)).create_branch(&CreateBranchReq {
+                branch_id: overlay_id.clone(),
+                parent_branch: None,
+                scope: BranchScope::Namespace("route".into()),
+                as_of: None,
+            })?;
+            store.flush_delta_overlay()?;
+            let probe = RoutingProbe::new(Arc::clone(&store), outcome);
+            let branches = BranchStore::with_bridge(
+                Arc::clone(&store),
+                Arc::clone(&probe) as Arc<dyn KvDurabilityPort>,
+            );
+            let overlay = branches.open_view(&overlay_id, None)?;
+            let proj = pool
+                .projection_store()
+                .with_durability(Arc::clone(&probe) as Arc<dyn KvDurabilityPort>);
+
+            // Run the CoW catalog first so the standalone overlay and projection batches
+            // both remain in the WAL when the Store is dropped and reopened.
+            for caller in [
+                RoutedCaller::BranchCatalog,
+                RoutedCaller::BranchOverlay,
+                RoutedCaller::Projection,
+            ] {
+                let generation = store.generation()?;
+                let pending = store.overlay_pending_ops();
+                let result = match caller {
+                    RoutedCaller::BranchCatalog => branches
+                        .create_branch(&CreateBranchReq {
+                            branch_id: catalog_id.clone(),
+                            parent_branch: None,
+                            scope: BranchScope::Namespace("route".into()),
+                            as_of: None,
+                        })
+                        .map(|_| ()),
+                    RoutedCaller::BranchOverlay => overlay.put(b"route/key", b"value"),
+                    RoutedCaller::Projection => proj.create_projection(&req).map(|_| ()),
+                };
+                assert_route_result(outcome, caller, result);
+                let trace = probe.take_trace();
+                assert_eq!(trace.events, outcome.events(), "{outcome:?} {caller:?}");
+                if let Some(approved_generation) = trace.approved_generation {
+                    assert_eq!(store.generation()?, approved_generation);
+                    assert_eq!(store.overlay_pending_ops(), 0, "must not replay locally");
+                } else if !outcome.landed() {
+                    assert_eq!(store.generation()?, generation);
+                    assert_eq!(store.overlay_pending_ops(), pending, "must not fall back");
+                } else if matches!(caller, RoutedCaller::BranchCatalog) {
+                    assert!(store.generation()? > generation, "catalog needs CoW");
+                    assert_eq!(store.overlay_pending_ops(), 0);
+                } else {
+                    assert_eq!(store.generation()?, generation, "pure KV must use WAL");
+                    assert!(store.overlay_pending_ops() > pending);
+                }
+            }
+
+            assert_eq!(branches.get_branch(&catalog_id).is_ok(), outcome.landed());
+            assert_eq!(overlay.get(b"route/key")?.is_some(), outcome.landed());
+            assert_eq!(assert_visible_implies_usable(&pool, pid)?, outcome.landed());
+            if !outcome.landed() {
+                assert_eq!(staged_rows(&pool, pid)?, 0);
+            }
+        }
+
+        let pool = reopen(&img)?;
+        let branches = BranchStore::new(pool.raw_store());
+        assert_eq!(branches.get_branch(&catalog_id).is_ok(), outcome.landed());
+        assert_eq!(
+            branches.open_view(&overlay_id, None)?.get(b"route/key")?,
+            outcome.landed().then(|| b"value".to_vec()),
+        );
+        assert_eq!(assert_visible_implies_usable(&pool, pid)?, outcome.landed());
+        if !outcome.landed() {
+            assert_eq!(staged_rows(&pool, pid)?, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_kv_route_preserves_empty_rejected_and_local_only_boundaries() -> Result<()> {
+    use contracts::storage::NoopKvDurabilityPort;
+    use volume::KvCommitFailure;
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("route-boundaries.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+    store.flush_delta_overlay()?;
+    let rejected = RoutingProbe::new(Arc::clone(&store), RouteOutcome::Rejected);
+    Pool::commit_pure_kv_ops(&store, rejected.as_ref(), &[])
+        .map_err(KvCommitFailure::into_error)?;
+    assert!(
+        rejected.take_trace().events.is_empty(),
+        "empty batch must not call approval"
+    );
+    let failure = Pool::commit_pure_kv_ops(
+        &store,
+        rejected.as_ref(),
+        &[KvOp::Put(b"route/key", b"value")],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        failure,
+        KvCommitFailure::RejectedBeforeDurability(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(rejected.take_trace().events, ["before"]);
+
+    // Standalone Store validation is still definitively pre-durable, not an uncertain
+    // approval error. Use the Store key-size boundary rather than an artificial fault.
+    let oversized_key = vec![0; Tkv1Limits::default().max_key_bytes + 1];
+    let failure = Pool::commit_pure_kv_ops(
+        &store,
+        &NoopKvDurabilityPort,
+        &[KvOp::Put(&oversized_key, b"value")],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        failure,
+        KvCommitFailure::RejectedBeforeDurability(Error::InvalidArgument(_))
+    ));
+    assert_eq!(store.overlay_pending_ops(), 0);
+
+    // A branch main mutation outside the eligible namespaces must remain gated local CoW:
+    // no TKV1 transfer, even if this durability port would approve a replicated batch.
+    let probe = RoutingProbe::new(Arc::clone(&store), RouteOutcome::Approved);
+    let branches = BranchStore::with_bridge(
+        Arc::clone(&store),
+        Arc::clone(&probe) as Arc<dyn KvDurabilityPort>,
+    );
+    let generation = store.generation()?;
+    branches.put_main(b"route/main", b"local")?;
+    assert_eq!(probe.take_trace().events, ["before", "after"]);
+    assert!(store.generation()? > generation);
+    assert_eq!(
+        store.snapshot()?.get(b"route/main")?.as_deref(),
+        Some(b"local".as_slice())
+    );
+    branches.delete_main(b"route/main")?;
+    assert_eq!(probe.take_trace().events, ["before", "after"]);
+    assert!(store.snapshot()?.get(b"route/main")?.is_none());
+    Ok(())
+}
