@@ -70,11 +70,19 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
     )
 }
 
-pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<(usize, bool)> {
+pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<bool> {
     let ops = decode_tkv1(store, bytes)?;
-    let count = ops.len();
-    let applied = apply_ops_to_store(store, &ops)?;
-    Ok((count, applied))
+    apply_ops_to_store(store, &ops)
+}
+
+fn project_tkv1_bytes(store: &Store, bytes: &[u8], op_count: usize) -> Result<bool> {
+    let ops = decode_tkv1(store, bytes)?;
+    if ops.len() != op_count {
+        return Err(Error::Corruption(
+            "TKV1 payload operation count disagrees with decision header".into(),
+        ));
+    }
+    apply_ops_to_store(store, &ops)
 }
 
 fn apply_cow_kv_ops_to_store(
@@ -196,12 +204,7 @@ impl TableKvPreparedContext {
                 "TKV1 approval payload length outside bound".into(),
             ));
         }
-        let (decoded_count, applied) = apply_tkv1_bytes(store, &self.payload)?;
-        if decoded_count != op_count {
-            return Err(Error::Corruption(
-                "TKV1 payload operation count disagrees with decision header".into(),
-            ));
-        }
+        let applied = project_tkv1_bytes(store, &self.payload, op_count)?;
         self.applied.store(applied, Ordering::Release);
         Ok(())
     }
@@ -284,13 +287,7 @@ pub(crate) fn project(
     let _memory = store.reserve_memory(payload_len + 256)?;
     let mut raw = vec![0u8; payload_len];
     payload.read(&mut raw)?;
-    let (decoded_count, _applied) = apply_tkv1_bytes(store, &raw)?;
-    if decoded_count != op_count {
-        return Err(Error::Corruption(
-            "TKV1 payload operation count disagrees with decision header".into(),
-        ));
-    }
-    Ok(())
+    project_tkv1_bytes(store, &raw, op_count).map(drop)
 }
 
 pub(crate) fn checkpoint<'store>(
@@ -337,6 +334,118 @@ mod tests {
 
     fn encode_batch(ops: &[TableKvOp<'_>]) -> Bytes {
         Bytes::from(contracts::table::encode_tkv1_ops(ops.iter().copied(), 64).unwrap())
+    }
+
+    #[test]
+    fn tkv1_mismatched_decision_count_leaves_kv_and_wal_unchanged() -> Result<()> {
+        use crate::approval::{Footprint, Resource};
+        use volume::{
+            device::Group,
+            journal::{
+                Shard,
+                approval::{Access, ApprovalJournal, BatchOutcomes, BatchRecord, Executor, Work},
+            },
+        };
+
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("tkv-count.img");
+        let limits = Limits::default();
+        let key = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/r/rejected";
+        let assert_count_error = |result: Result<()>| {
+            assert!(matches!(result, Err(Error::Corruption(message))
+                if message == "TKV1 payload operation count disagrees with decision header"));
+        };
+        let assert_unchanged = |store: &Store, wal_bytes| -> Result<()> {
+            assert!(store.get(key)?.is_none());
+            assert_eq!(store.overlay_pending_ops(), 0);
+            assert_eq!(store.overlay_wal_used_bytes()?, wal_bytes);
+            Ok(())
+        };
+
+        {
+            let store = Arc::new(Store::new(
+                Group::create_image(&image, 64 << 20)?,
+                limits.clone(),
+            )?);
+            store.approve_backings(&store.stable_backing_ids()?.unwrap())?;
+            let container = store.block_container();
+            let journal = ApprovalJournal::recover(
+                [
+                    Shard::create_embedded(container, Arc::clone(&store), 0)?,
+                    Shard::create_embedded(container, Arc::clone(&store), 1)?,
+                ],
+                |_, _, _| unreachable!("fresh journal"),
+            )?;
+            let executor = Executor::<Footprint, (), 4>::new(journal)?;
+            let receipt = executor.register(Footprint::Single([Access {
+                resource: Resource::TableKv(1),
+                start: 0,
+                end: 1,
+                write: true,
+            }]))?;
+            executor.prepared(receipt, ())?;
+
+            let applied = Arc::new(AtomicBool::new(false));
+            let (mut stage, context) = prepare_batch(
+                &store,
+                1,
+                encode_batch(&[TableKvOp::Put(key, b"value")]),
+                Arc::clone(&applied),
+            )?;
+            let (_, encoded, body) = stage.batch_parts();
+            encoded[Decision::HEADER_BYTES + 16..].copy_from_slice(&2u32.to_be_bytes());
+            let mut records = [BatchRecord {
+                batch_index: 0,
+                epoch: 1,
+                encoded,
+                descriptor: &[],
+                frames: &[body],
+            }];
+            let results = executor
+                .dispatch_batch(Duration::ZERO, |work| match work {
+                    Work::Mutations(items, publication) => {
+                        let (receipt, ()) = items.into_iter().next().unwrap();
+                        let result = publication
+                            .commit_batch(&mut records, |_, payload, record| {
+                                let wal_bytes = store.overlay_wal_used_bytes()?;
+                                assert_count_error(context.project(&store, payload, record));
+                                assert!(!applied.load(Ordering::Acquire));
+                                // Keep the inconsistent approval record for the recovery attempt.
+                                assert_unchanged(&store, wal_bytes)
+                            })
+                            .map(drop);
+                        BatchOutcomes::single((receipt, result))
+                    }
+                    Work::Barrier(..) => unreachable!(),
+                })?
+                .expect("one prepared mutation");
+            results.into_iter().next().unwrap().1?;
+        }
+
+        {
+            let store = Arc::new(Store::new(
+                Group::open(std::slice::from_ref(&image))?,
+                limits.clone(),
+            )?);
+            store.approve_backings(&store.stable_backing_ids()?.unwrap())?;
+            let wal_bytes = store.overlay_wal_used_bytes()?;
+            assert_unchanged(&store, wal_bytes)?;
+            let container = store.block_container();
+            assert_count_error(
+                ApprovalJournal::recover(
+                    [
+                        Shard::open_embedded(container, Arc::clone(&store), 0, true)?,
+                        Shard::open_embedded(container, Arc::clone(&store), 1, true)?,
+                    ],
+                    |payload, record, decision| project(&store, payload, record, decision),
+                )
+                .map(drop),
+            );
+            assert_unchanged(&store, wal_bytes)?;
+        }
+
+        let store = Store::new(Group::open(&[image])?, limits)?;
+        assert_unchanged(&store, 0)
     }
 
     #[test]
