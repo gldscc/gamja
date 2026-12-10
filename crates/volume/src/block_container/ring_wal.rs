@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 use super::layout::RegionBounds;
-pub use super::ring_wal_codec::RingWalHeader;
 use super::ring_wal_codec::{
-    FRAME_HEADER_BYTES, FrameSpan, RING_DATA_OFFSET, RingState, WRAP_LEN_SENTINEL, encode_frame,
-    encode_wrap_sentinel, frame_padded_len, validate_lane_bounds, verify_frame_digest,
+    FRAME_HEADER_BYTES, FrameSpan, RING_DATA_OFFSET, RingState, WRAP_LEN_SENTINEL,
+    encode_wrap_sentinel, frame_padded_len, max_frame_payload_len, validate_lane_bounds,
+    verify_frame_digest,
 };
+pub use super::ring_wal_codec::{RingFrameBuf, RingWalHeader};
 use crate::{Error, PAGE_BYTES, Result, device::IoFile};
 use model::binary::{BLAKE3_TRAILER_LEN, Magic, read_u32_be, read_u64_be};
 use parking_lot::Mutex;
@@ -25,13 +26,15 @@ pub struct RingWal {
     #[cfg(any(test, feature = "test-fast-sync"))]
     fail_next_sync_after_write: AtomicBool,
     #[cfg(test)]
+    header_fault: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
     validated_frames: AtomicUsize,
     #[cfg(test)]
     scan_passes: AtomicUsize,
 }
 
 impl RingWal {
-    /// Initialize a fresh ring WAL lane on disk (dual-slot header slot 0 + cleared slot 1).
+    /// Initialize a fresh ring WAL lane on disk (dual-slot header: active slot 0 + cleared slot 1).
     pub(crate) fn format_lane(file: Arc<IoFile>, bounds: RegionBounds) -> Result<Self> {
         let data_len = validate_lane_bounds(bounds)?;
         let header = RingWalHeader {
@@ -54,6 +57,8 @@ impl RingWal {
             state: Mutex::new(RingState::new_empty(header, false)),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_sync_after_write: AtomicBool::new(false),
+            #[cfg(test)]
+            header_fault: std::sync::atomic::AtomicU8::new(HeaderFault::None as u8),
             #[cfg(test)]
             validated_frames: AtomicUsize::new(0),
             #[cfg(test)]
@@ -90,25 +95,33 @@ impl RingWal {
                 #[cfg(any(test, feature = "test-fast-sync"))]
                 fail_next_sync_after_write: AtomicBool::new(false),
                 #[cfg(test)]
+                header_fault: std::sync::atomic::AtomicU8::new(HeaderFault::None as u8),
+                #[cfg(test)]
                 validated_frames: AtomicUsize::new(0),
                 #[cfg(test)]
                 scan_passes: AtomicUsize::new(0),
             });
         }
         file.read_exact_at(&mut slot1, bounds.offset + PAGE_BYTES as u64)?;
-        let best = [RingWalHeader::decode(&slot0), RingWalHeader::decode(&slot1)]
+        // The newest decodable slot is active regardless of generation parity: images
+        // formatted with generation 1 in slot 0 and images rotated by any prior writer both
+        // recover their real active slot, and the next rotation targets the other one.
+        let (active_slot, best) = [RingWalHeader::decode(&slot0), RingWalHeader::decode(&slot1)]
             .into_iter()
-            .flatten()
-            .filter(|h| h.head_offset < data_len && h.tail_offset <= data_len)
-            .max_by_key(|h| h.generation)
+            .zip(0u64..)
+            .filter_map(|(header, slot)| header.ok().map(|h| (slot, h)))
+            .filter(|(_, h)| h.head_offset < data_len && h.tail_offset <= data_len)
+            .max_by_key(|(_, h)| h.generation)
             .ok_or_else(|| Error::Corruption("no valid ring WAL header slot found".into()))?;
         Ok(Self {
             file,
             bounds,
             data_len,
-            state: Mutex::new(RingState::new_unrecovered(best)),
+            state: Mutex::new(RingState::new_unrecovered(best, active_slot)),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_sync_after_write: AtomicBool::new(false),
+            #[cfg(test)]
+            header_fault: std::sync::atomic::AtomicU8::new(HeaderFault::None as u8),
             #[cfg(test)]
             validated_frames: AtomicUsize::new(0),
             #[cfg(test)]
@@ -122,6 +135,16 @@ impl RingWal {
 
     pub fn data_capacity(&self) -> u64 {
         self.data_len
+    }
+
+    /// Largest payload a single frame may carry in this formatted lane (empty-ring admission).
+    pub fn max_payload_len(&self) -> usize {
+        max_frame_payload_len(self.data_len)
+    }
+
+    /// On-disk padded length of a frame carrying `payload_len` bytes.
+    pub fn padded_frame_len(payload_len: usize) -> Result<u64> {
+        Ok(frame_padded_len(payload_len)? as u64)
     }
 
     pub fn checkpoint_seq(&self) -> u64 {
@@ -162,6 +185,14 @@ impl RingWal {
 
     /// Append one frame to the circular ring (`write_all_at` + `sync_data()`), returning its sequence.
     pub fn append_frame(&self, payload: &[u8]) -> Result<u64> {
+        let mut frame = RingFrameBuf::default();
+        frame.prepare(payload.len())?.copy_from_slice(payload);
+        self.append_prepared(&mut frame)
+    }
+
+    /// Append a frame whose payload was encoded in place via [`RingFrameBuf::prepare`],
+    /// stamping its header and trailer under the append lock and returning its sequence.
+    pub fn append_prepared(&self, frame: &mut RingFrameBuf) -> Result<u64> {
         let mut st = self.state.lock();
         if st.delegated {
             return Err(Error::Conflict(
@@ -169,8 +200,8 @@ impl RingWal {
             ));
         }
         self.ensure_recovered_locked(&mut st)?;
-        let padded = frame_padded_len(payload.len())? as u64;
-        if padded >= self.data_len {
+        let padded = frame.padded_len() as u64;
+        if padded == 0 || padded > Self::padded_frame_len(self.max_payload_len())? {
             return Err(Error::InvalidArgument(
                 "ring WAL frame exceeds lane data capacity".into(),
             ));
@@ -202,7 +233,7 @@ impl RingWal {
             ));
         };
 
-        let frame_bytes = encode_frame(epoch, seq, payload)?;
+        let frame_bytes = frame.seal(epoch, seq)?;
         if wrapped && write_pos < self.data_len {
             let sentinel = encode_wrap_sentinel(epoch)?;
             self.file
@@ -211,7 +242,7 @@ impl RingWal {
         // Recovery eligibility boundary: once frame bytes are submitted to the WAL file,
         // any write or sync_data I/O error may leave a complete, replayable frame on disk.
         self.file
-            .write_all_at(&frame_bytes, self.phys_offset(target_rel))
+            .write_all_at(frame_bytes, self.phys_offset(target_rel))
             .map_err(|error| {
                 Error::OutcomeUnknown(
                     format!("ring WAL frame write failed; frame may be replayable: {error}").into(),
@@ -413,7 +444,7 @@ impl RingWal {
                 ));
             }
             let snap_padded = frame_padded_len(snap.len())? as u64;
-            if snap_padded >= self.data_len {
+            if snap.len() > self.max_payload_len() {
                 return Err(Error::InvalidArgument(
                     "ring WAL snapshot exceeds lane capacity".into(),
                 ));
@@ -427,9 +458,12 @@ impl RingWal {
             let snap_seq = up_to_seq
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceExhausted("ring WAL sequence overflow".into()))?;
-            let encoded = encode_frame(next_epoch, snap_seq, snap)?;
-            self.file
-                .write_all_at(&encoded, self.phys_offset(snap_rel))?;
+            let mut encoded = RingFrameBuf::default();
+            encoded.prepare(snap.len())?.copy_from_slice(snap);
+            self.file.write_all_at(
+                encoded.seal(next_epoch, snap_seq)?,
+                self.phys_offset(snap_rel),
+            )?;
             self.file.sync_data()?;
 
             let next_header = RingWalHeader {
@@ -439,8 +473,7 @@ impl RingWal {
                 head_offset: snap_rel,
                 tail_offset: snap_rel + snap_padded,
             };
-            self.persist_header(&next_header)?;
-            st.header = next_header;
+            self.persist_header(&mut st, next_header)?;
             st.write_pos = snap_rel + snap_padded;
             st.last_seq = snap_seq;
             st.used_bytes = snap_padded;
@@ -467,8 +500,7 @@ impl RingWal {
                 head_offset: 0,
                 tail_offset: 0,
             };
-            self.persist_header(&next_header)?;
-            st.header = next_header;
+            self.persist_header(&mut st, next_header)?;
             st.write_pos = 0;
             st.used_bytes = 0;
             st.frames.clear();
@@ -488,8 +520,7 @@ impl RingWal {
             head_offset: new_head,
             tail_offset: st.write_pos,
         };
-        self.persist_header(&next_header)?;
-        st.header = next_header;
+        self.persist_header(&mut st, next_header)?;
         for _ in 0..=pos {
             if let Some(span) = st.frames.pop_front() {
                 st.used_bytes = st.used_bytes.saturating_sub(span.end - span.start);
@@ -501,19 +532,74 @@ impl RingWal {
         Ok(())
     }
 
-    fn persist_header(&self, header: &RingWalHeader) -> Result<()> {
-        let encoded = header.encode()?;
-        let slot = (header.generation % 2) * PAGE_BYTES as u64;
-        self.file
-            .write_all_at(&encoded, self.bounds.offset + slot)?;
+    /// Crash-atomic header rotation: write `next` into the inactive slot and make it durable
+    /// before adopting it, so the active header stays the recovery fallback until then.
+    fn persist_header(&self, st: &mut RingState, next: RingWalHeader) -> Result<()> {
+        let encoded = next.encode()?;
+        let target_slot = 1 - st.active_slot;
+        let target = self.bounds.offset + target_slot * PAGE_BYTES as u64;
+        #[cfg(test)]
+        self.inject_header_fault(&encoded, target)?;
+        self.file.write_all_at(&encoded, target)?;
         self.file.sync_data()?;
+        st.header = next;
+        st.active_slot = target_slot;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn inject_header_fault(&self, encoded: &[u8], target: u64) -> Result<()> {
+        let fault = self
+            .header_fault
+            .swap(HeaderFault::None as u8, Ordering::AcqRel);
+        let injected = |step: &str| {
+            Err(Error::Io(std::io::Error::other(format!(
+                "injected ring WAL header fault: {step}"
+            ))))
+        };
+        match fault {
+            f if f == HeaderFault::BeforeWrite as u8 => injected("before write"),
+            f if f == HeaderFault::TornWrite as u8 => {
+                self.file
+                    .write_all_at(&encoded[..encoded.len() / 2], target)?;
+                injected("torn write")
+            }
+            f if f == HeaderFault::SyncAfterWrite as u8 => {
+                self.file.write_all_at(encoded, target)?;
+                injected("sync after write")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail the next header rotation at `fault`, leaving the on-disk slots as a crash would.
+    #[cfg(test)]
+    pub(crate) fn inject_next_header_fault(&self, fault: HeaderFault) {
+        self.header_fault.store(fault as u8, Ordering::Release);
     }
 
     fn phys_offset(&self, data_rel: u64) -> u64 {
         self.bounds.offset + RING_DATA_OFFSET + data_rel
     }
 }
+
+/// Crash points of one header rotation, injected by tests to model torn header updates.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HeaderFault {
+    None = 0,
+    /// Crash before any byte of the new header reaches the inactive slot.
+    BeforeWrite = 1,
+    /// Crash after half of the new header page reached the inactive slot.
+    TornWrite = 2,
+    /// The full new header was written but its `sync_data` failed.
+    SyncAfterWrite = 3,
+}
+
+#[cfg(test)]
+#[path = "ring_wal_rotation_tests.rs"]
+mod rotation_tests;
 
 #[cfg(test)]
 mod tests {

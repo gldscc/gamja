@@ -11,7 +11,7 @@ use super::{KvCommitFailure, KvOp, state::OverlayLease};
 use crate::{
     Error, Limits, Result,
     budget::{Budget, exhausted},
-    transaction::{Inner, Store, fenced, lock_error, overlay_wal::MAX_WAL_FRAME_BODY},
+    transaction::{Inner, Store, fenced, lock_error},
 };
 
 type OpSlice = (u32, u32, bool);
@@ -229,9 +229,13 @@ impl GroupCommitter {
         added_bytes: usize,
         wal_bytes: usize,
     ) -> std::result::Result<(), KvCommitFailure> {
-        if wal_bytes > MAX_WAL_FRAME_BODY {
+        // Coalesced epochs stay within the formatted lane so each fits an empty ring.
+        let wal_body_limit = store.overlay_wal_body_limit();
+        if wal_bytes > wal_body_limit {
             return Err(KvCommitFailure::RejectedBeforeDurability(
-                Error::InvalidArgument("delta overlay WAL batch exceeds frame limit".into()),
+                Error::InvalidArgument(
+                    "delta overlay WAL batch exceeds formatted lane capacity".into(),
+                ),
             ));
         }
         let mut queue = self
@@ -251,7 +255,7 @@ impl GroupCommitter {
         }
         let max_ops = self.max_group_ops.load(Ordering::Relaxed);
         while !queue.pending.is_empty()
-            && (queue.pending_wal_bytes.saturating_add(wal_bytes) > MAX_WAL_FRAME_BODY
+            && (queue.pending_wal_bytes.saturating_add(wal_bytes) > wal_body_limit
                 || queue.pending_added_bytes.saturating_add(added_bytes) > self.max_group_bytes
                 || queue.pending.op_count().saturating_add(ops.len()) > max_ops)
         {
