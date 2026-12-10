@@ -4,7 +4,65 @@ use model::{DatasetId, Error, PreparedReceipt, Result};
 
 use crate::filesystem::{CATALOGUE, namespace, read_registration};
 pub use crate::projection::visit_projection_live_receipts;
-const PAGE: usize = 128;
+
+/// Decode and validate a single filesystem catalogue `(key, value)` entry.
+///
+/// Rejects the bare prefix key (missing dataset identity), malformed key lengths,
+/// unknown registration values, and the reserved [`crate::SYSTEM_DATASET`].
+fn decode_filesystem_catalogue_entry(key: &[u8], value: &[u8]) -> Result<DatasetId> {
+    if key == CATALOGUE {
+        return Err(Error::Corruption(
+            "filesystem catalogue key lacks dataset identity".into(),
+        ));
+    }
+    if !key.starts_with(CATALOGUE) || key.len() != CATALOGUE.len() + 8 {
+        return Err(Error::Corruption(
+            "invalid filesystem catalogue record".into(),
+        ));
+    }
+    read_registration(Some(value))?;
+    let dataset = DatasetId(model::binary::read_u64_be(&key[CATALOGUE.len()..])?);
+    if dataset == crate::SYSTEM_DATASET {
+        return Err(Error::Corruption(
+            "filesystem catalogue uses reserved protocol dataset".into(),
+        ));
+    }
+    Ok(dataset)
+}
+
+/// Visit every registered filesystem dataset on `source` using a bounded prefix scan,
+/// failing closed on any malformed or reserved catalogue record without reading
+/// unrelated keys outside [`CATALOGUE`].
+pub(crate) fn visit_filesystem_catalogue(
+    source: &volume::Snapshot,
+    visit: &mut dyn FnMut(DatasetId) -> Result<()>,
+) -> Result<()> {
+    crate::scan_prefix_paged(source, CATALOGUE).visit(|key, value| {
+        let dataset = decode_filesystem_catalogue_entry(key, value)?;
+        visit(dataset)
+    })
+}
+
+/// Stream all live and decision-replay filesystem receipts from `source`, sharing the
+/// canonical catalogue validation authority across GC root tracing and extent auditing.
+pub fn visit_filesystem_live_receipts(
+    source: &volume::Snapshot,
+    emit: &mut dyn FnMut(RootReference) -> Result<()>,
+) -> Result<()> {
+    visit_filesystem_catalogue(source, &mut |dataset| {
+        let transaction =
+            kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
+        filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
+            emit(RootReference {
+                receipt: root.receipt,
+                reason: match root.reason {
+                    filesystem::roots::ReceiptReason::Live => RootReason::Live,
+                    filesystem::roots::ReceiptReason::DecisionReplay => RootReason::DecisionReplay,
+                },
+            })
+        })
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootReason {
@@ -49,55 +107,7 @@ pub fn visit_live_receipts(
             })
         })?;
     }
-    if source.get_with(CATALOGUE, |_| Ok(()))?.is_some() {
-        return Err(Error::Corruption(
-            "filesystem catalogue key lacks dataset identity".into(),
-        ));
-    }
-    let mut cursor = source.retain_bytes(CATALOGUE)?;
-    loop {
-        let page = source.scan(Some(cursor.as_slice()), PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, value) in &page.entries {
-            if !key.starts_with(CATALOGUE) {
-                return Ok(());
-            }
-            if key.len() != CATALOGUE.len() + 8 {
-                return Err(Error::Corruption(
-                    "invalid filesystem catalogue record".into(),
-                ));
-            }
-            read_registration(Some(value.as_slice()))?;
-            let dataset = DatasetId(model::binary::read_u64_be(&key[CATALOGUE.len()..])?);
-            if dataset == crate::SYSTEM_DATASET {
-                return Err(Error::Corruption(
-                    "filesystem catalogue uses reserved protocol dataset".into(),
-                ));
-            }
-            let transaction =
-                kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
-            filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
-                emit(RootReference {
-                    receipt: root.receipt,
-                    reason: match root.reason {
-                        filesystem::roots::ReceiptReason::Live => RootReason::Live,
-                        filesystem::roots::ReceiptReason::DecisionReplay => {
-                            RootReason::DecisionReplay
-                        }
-                    },
-                })
-            })?;
-        }
-        let Some(last) = page.entries.last() else {
-            break;
-        };
-        cursor = source.retain_bytes(&last.0)?;
-        if page.next_cursor.is_none() {
-            break;
-        }
-    }
+    visit_filesystem_live_receipts(source, emit)?;
     Ok(())
 }
 
