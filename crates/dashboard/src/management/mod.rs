@@ -1,5 +1,5 @@
 //! One real blocking operation at a time, with a bounded process-local result history.
-use crate::model::Job;
+use crate::model::{Job, MAX_JOB_DETAIL_BYTES};
 use contracts::agent::CapacityAnalysisDto;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -92,7 +92,7 @@ impl Jobs {
                 Err(e) => ("failed", e.to_string()),
             };
             job.state = state.into();
-            job.detail = detail.chars().take(512).collect();
+            job.detail = model::text::truncate_utf8_owned(&detail, MAX_JOB_DETAIL_BYTES);
             job.updated_at_ms = crate::provider::now_ms();
         }
         self.active = false;

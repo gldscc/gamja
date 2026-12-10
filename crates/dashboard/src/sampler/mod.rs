@@ -303,6 +303,118 @@ mod tests {
             Ok(crate::management::Outcome::default())
         }
     }
+    struct ManagementFixture(Mutex<crate::model::Snapshot>);
+
+    impl Provider for ManagementFixture {
+        fn snapshot(&self) -> Result<crate::model::Snapshot> {
+            Ok(self.0.lock().clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn management_result_byte_bound_preserves_snapshot_refresh() {
+        use crate::management::Outcome;
+        use crate::model::Snapshot;
+
+        let provider = Arc::new(ManagementFixture(Mutex::new(
+            serde_json::from_str(include_str!("../../examples/fixtures/overview.json")).unwrap(),
+        )));
+        let dashboard = Dashboard::new(
+            provider.clone(),
+            Settings {
+                interval: Duration::from_secs(60),
+                ..Settings::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Drive refresh directly, without racing the periodic sampler.
+        dashboard
+            .stop_sampling(Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let cases = [
+            (Ok(("界".repeat(400), false)), "界".repeat(341), "complete"),
+            (Ok(("🚀".repeat(300), true)), "🚀".repeat(256), "submitted"),
+            (
+                Ok((format!("a{}", "🚀".repeat(300)), false)),
+                format!("a{}", "🚀".repeat(255)),
+                "complete",
+            ),
+            (
+                Ok((format!("{}a界", "界".repeat(341)), false)),
+                format!("{}a", "界".repeat(341)),
+                "complete",
+            ),
+            (Ok(("a".repeat(1023), false)), "a".repeat(1023), "complete"),
+            (Ok(("a".repeat(1024), false)), "a".repeat(1024), "complete"),
+            (Ok(("a".repeat(1025), false)), "a".repeat(1024), "complete"),
+            (
+                Err("界".repeat(400)),
+                format!("invalid argument: {}", "界".repeat(335)),
+                "failed",
+            ),
+        ];
+
+        for (input, expected, state) in cases {
+            let result = input
+                .map(|(detail, submitted)| Outcome {
+                    detail,
+                    submitted,
+                    ..Outcome::default()
+                })
+                .map_err(|detail| Error::InvalidArgument(detail.into()));
+            let raw_detail = match &result {
+                Ok(outcome) => outcome.detail.clone(),
+                Err(error) => error.to_string(),
+            };
+            let job_id = {
+                let mut jobs = dashboard.jobs.lock();
+                let job = jobs.start("analyze").unwrap();
+                jobs.finish(job.id, result);
+                job.id
+            };
+
+            dashboard.cache.lock().updated_at = Instant::now() - Duration::from_secs(181);
+            assert!(ConsoleUi::snapshot(dashboard.as_ref()).await.is_err());
+            dashboard.refresh().await.unwrap();
+            let bytes = ConsoleUi::snapshot(dashboard.as_ref()).await.unwrap();
+            let snapshot: Snapshot = serde_json::from_slice(&bytes).unwrap();
+            snapshot.validate().unwrap();
+            assert_eq!(snapshot.jobs[0].id, job_id);
+            assert_eq!(snapshot.jobs[0].state, state);
+            assert_eq!(snapshot.jobs[0].detail, expected);
+
+            // An untruncated provider job is genuinely invalid, not repaired by
+            // validation or sampling. It must leave the last good cache intact.
+            if raw_detail.len() > 1024 {
+                let original_detail = {
+                    let mut snapshot = provider.0.lock();
+                    let original = std::mem::replace(&mut snapshot.jobs[0].detail, raw_detail);
+                    assert!(matches!(
+                        snapshot.validate(),
+                        Err(Error::InvalidArgument(message))
+                            if message == "dashboard text exceeds field bounds"
+                    ));
+                    original
+                };
+                let updated_at = dashboard.cache.lock().updated_at;
+                assert!(matches!(
+                    dashboard.refresh().await,
+                    Err(Error::InvalidArgument(message))
+                        if message == "dashboard text exceeds field bounds"
+                ));
+                {
+                    let cache = dashboard.cache.lock();
+                    assert_eq!(cache.bytes, bytes);
+                    assert_eq!(cache.updated_at, updated_at);
+                }
+                provider.0.lock().jobs[0].detail = original_detail;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stale_samples_fail_and_drain_timeout_keeps_actual_worker() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
