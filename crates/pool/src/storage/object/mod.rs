@@ -110,9 +110,26 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
                 info: object.replayed(),
             });
         }
-        let outcome = self.upload_committing(&upload, input, |receipt| {
+        let outcome = match self.upload_committing(&upload, input, |receipt| {
             commit(publication, &upload, receipt)
-        })?;
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Reclaim prepared staging when metadata authoritatively persisted a
+                // terminal ABORTED decision (e.g. stale generation/precondition rejection).
+                // Never abort a still-Pending publication: uncertain or transient failures
+                // must remain resumable under the same request identity.
+                if let Ok(decision @ OperationDecision::Aborted(_)) =
+                    self.decision(upload.dataset_id, upload.operation_id)
+                {
+                    let _ = self.notify(&decision);
+                    if matches!(error, Error::OutcomeUnknown(_)) {
+                        return Err(Error::conflict("publication operation was aborted"));
+                    }
+                }
+                return Err(error);
+            }
+        };
         outcome.describe(request.application_metadata.clone())
     }
 }
@@ -281,3 +298,6 @@ where
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
