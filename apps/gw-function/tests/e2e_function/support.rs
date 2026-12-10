@@ -24,7 +24,10 @@ use function::{
 };
 use gamja_gw_function::{
     FunctionGatewayConfig,
-    gateway::{AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, build_service, serve_http},
+    gateway::{
+        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, IdVaultRoleAssumer, build_service,
+        serve_http,
+    },
 };
 use gateway_kit::{
     http::{
@@ -55,6 +58,8 @@ use tokio::{
     task::JoinHandle,
 };
 use transport::http_client::{HttpClient, HttpRequest, HttpResponse};
+
+use super::id_vault::MockIdVault;
 
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
 pub const EVENT_INVOKE_FUNCTIONS: &str = "/2019-09-25/functions";
@@ -103,6 +108,8 @@ pub struct Fixture {
     gateway: Server,
     _s3: Server,
     _sqs: Server,
+    /// Mock `gamja-id` that mints and revokes every execution-role session over cluster mTLS.
+    pub id_vault: MockIdVault,
     workers: Option<AsyncWorkerPool>,
     pub s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
     pub sqs_deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
@@ -220,6 +227,23 @@ impl Fixture {
                 .map(|pki| pki.slot(PeerRole::GatewaySqs, "gw-sqs-0")),
         )
         .await;
+        // gw-function holds no STS write path: execution roles always come from id-vault mTLS.
+        let id_vault_pki = cluster
+            .clone()
+            .unwrap_or_else(|| Arc::new(ClusterTestPki::new()));
+        let id_vault = MockIdVault::spawn(
+            authority.clone(),
+            id_vault_pki.slot(PeerRole::IdVault, "gamja-id-0"),
+        )
+        .await;
+        config.id_vault_url = Some(id_vault.url());
+        let assumer = Arc::new(
+            IdVaultRoleAssumer::new(
+                config.id_vault_url.as_deref(),
+                Some(id_vault_pki.slot(PeerRole::GatewayFunction, "gw-function-0")),
+            )
+            .unwrap(),
+        );
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
         config.runtime.max_isolates = 1;
@@ -241,7 +265,7 @@ impl Fixture {
             &config,
             metadata,
             objects.clone(),
-            authority.clone(),
+            assumer,
             SandboxWorkerSpec {
                 program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-function")),
                 args: vec!["_sandbox-worker".into()],
@@ -279,6 +303,7 @@ impl Fixture {
             gateway: Server { addr, stop, task },
             _s3: s3,
             _sqs: sqs_srv,
+            id_vault,
             workers: Some(workers),
             s3_gate,
             sqs_deliveries,

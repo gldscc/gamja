@@ -1,10 +1,11 @@
 use super::support::{
-    DENIED_ROLE, GOOD_ROLE, MockBridge, authority, credentials, request, sandbox_worker, value,
+    DENIED_ROLE, GOOD_ROLE, IdVaultSessions, MockBridge, authority, credentials, request,
+    sandbox_worker, value,
 };
 use function::{
     FunctionError,
     ports::{FunctionRuntime, RuntimePolicyConfig},
-    runtime::{AuthorityRoleAssumer, ExecutionCredentialCache, RoleAssumer, V8FunctionRuntime},
+    runtime::{ExecutionCredentialCache, RoleAssumer, V8FunctionRuntime},
 };
 use model::time::now_secs;
 use std::{
@@ -21,7 +22,7 @@ async fn real_authority_caches_trusted_role_and_rejects_untrusted_role() {
     let runtime = V8FunctionRuntime::new(
         "us-east-1".into(),
         RuntimePolicyConfig::default(),
-        Arc::new(AuthorityRoleAssumer::new(authority.clone())),
+        Arc::new(IdVaultSessions(authority.clone())),
         Arc::new(MockBridge::default()),
         sandbox_worker(),
     )
@@ -65,8 +66,7 @@ async fn real_authority_caches_trusted_role_and_rejects_untrusted_role() {
 #[tokio::test]
 async fn concurrent_cache_misses_single_flight_and_evict() {
     let authority = authority().await;
-    let cache =
-        ExecutionCredentialCache::new(Arc::new(AuthorityRoleAssumer::new(authority.clone())), 1);
+    let cache = ExecutionCredentialCache::new(Arc::new(IdVaultSessions(authority.clone())), 1);
     let (one, two) = tokio::join!(
         cache.get("root", "function-a", GOOD_ROLE, "lambda-a", 5),
         cache.get("root", "function-a", GOOD_ROLE, "lambda-a", 5)
@@ -296,8 +296,7 @@ async fn refresh_margin_covers_the_whole_invocation() {
 async fn idle_namespace_evictions_release_authority_quota() {
     // Allow one credential to be minted before its predecessor is evicted.
     let authority = super::support::authority_with_credential_limit(65).await;
-    let cache =
-        ExecutionCredentialCache::new(Arc::new(AuthorityRoleAssumer::new(authority.clone())), 1024);
+    let cache = ExecutionCredentialCache::new(Arc::new(IdVaultSessions(authority.clone())), 1024);
     let mut issued = Vec::new();
     for index in 0..80 {
         let name = format!("function-{index}");

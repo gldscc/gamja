@@ -304,7 +304,9 @@ pub(super) const GATEWAY_FUNCTION_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/objects/activation",
         "arn:gamja:rpc:::/v1/objects/clone",
         "arn:gamja:rpc:::/v1/shield/read",
-        "arn:gamja:rpc:::/v1/shield/event"
+        "arn:gamja:rpc:::/v1/shield/event",
+        "arn:gamja:rpc:::/v1/internal/id-vault/sts/assume-role-as-service",
+        "arn:gamja:rpc:::/v1/internal/id-vault/sts/revoke-credential"
       ]
     },
     {
@@ -317,10 +319,7 @@ pub(super) const GATEWAY_FUNCTION_POLICY_JSON: &str = r#"{
       "Sid": "GatewayFunctionPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": [
-        "arn:gamja:platform-table:::service/function/*",
-        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
-      ]
+      "Resource": "arn:gamja:platform-table:::service/function/*"
     },
     {
       "Sid": "GatewayFunctionPlatformTableReadOnly",

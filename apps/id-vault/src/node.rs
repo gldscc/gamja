@@ -20,12 +20,11 @@ use hyper::body::Incoming;
 use id_vault::{
     IdVaultConfig, IdVaultService,
     crypto::{ShamirUnsealProvider, StaticAutoUnseal, UnsealProvider},
-    http::handle_hyper_request,
+    http::{handle_hyper_request, listener_peer_roles},
     tables::{VaultStore, ensure_vault_tables},
 };
 use model::Result;
 use parking_lot::{Mutex, RwLock};
-use pki::PeerRole;
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -414,11 +413,6 @@ fn log_converge_retry(stage: &str, err: &model::Error, backoff: Duration) {
     );
 }
 
-/// Cluster peers allowed on `:8084`: `gamja-edge-data` (public ingress), `gw-rdb` (Data API
-/// `secretArn` lookups), and `gw-s3` (SSE-KMS).
-const ALLOWED_PEER_ROLES: [PeerRole; 3] =
-    [PeerRole::Edge, PeerRole::GatewayRdb, PeerRole::GatewayS3];
-
 async fn serve_http(
     listener: TcpListener,
     tls_rx: oneshot::Receiver<Option<ClusterTlsSlot>>,
@@ -440,7 +434,7 @@ async fn serve_http(
         listener,
         tls,
         HttpServerConfig::api(max_conns, Duration::from_secs(15), drain_timeout)
-            .with_allowed_roles(ALLOWED_PEER_ROLES),
+            .with_allowed_roles(listener_peer_roles()),
         stop,
         move |req, peer| {
             let slot = Arc::clone(&slot);

@@ -1,8 +1,13 @@
 //! id-vault over cluster HTTP/2 mTLS: the shared listener contract (SigV4 `:authority` without
 //! `Host`, `Host`/`:authority` mismatch `400`, unauthorized `PeerRole` `403`) on the same
-//! `serve_api_http` + `handle_hyper_request` composition and peer allowlist as the id-vault node.
+//! `serve_api_http` + `handle_hyper_request` composition and peer allowlist
+//! (`listener_peer_roles()`) as the id-vault node.
 
-use crate::{crypto::StaticAutoUnseal, http::handle_hyper_request, tests::open_test_vault};
+use crate::{
+    crypto::StaticAutoUnseal,
+    http::{handle_hyper_request, listener_peer_roles},
+    tests::open_test_vault,
+};
 use bytes::Bytes;
 use gateway_kit::http::test_support::{
     ClusterTestPki, SignedCall, assert_cluster_api_contract, signed_h2_request,
@@ -51,7 +56,7 @@ async fn cluster_h2_listener_contract() {
         listener,
         Some(pki.slot(PeerRole::IdVault, "id-vault-0")),
         HttpServerConfig::api(8, Duration::from_secs(5), Duration::from_millis(200))
-            .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayRdb, PeerRole::GatewayS3]),
+            .with_allowed_roles(listener_peer_roles()),
         stop_rx,
         move |req: http::Request<hyper::body::Incoming>, peer: Option<std::net::SocketAddr>| {
             let svc = Arc::clone(&svc);

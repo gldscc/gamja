@@ -1,7 +1,11 @@
 //! STS credential types, signing sessions, token derivation, and issued-record persistence.
 
 use super::{CachedSigningSession, assume};
-use crate::{Authority, identity::Identity, records::Kind};
+use crate::{
+    Authority,
+    identity::{Identity, IdentityProvider},
+    records::Kind,
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -190,20 +194,38 @@ pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
 }
 
 impl Authority {
-    /// Delete an issued STS credential and release its authority quota.
-    pub async fn revoke_sts_credential(&self, access_key_id: &str) -> Result<()> {
+    /// Delete an STS session that [`Self::assume_role_as_service`] minted for
+    /// `service_principal` and release its authority quota. A missing session is already
+    /// revoked; a session minted for any other principal is `Unauthorized` and left intact.
+    pub async fn revoke_service_sts_credential(
+        &self,
+        service_principal: &str,
+        access_key_id: &str,
+    ) -> Result<()> {
         let _request = self.enter()?;
         let key = key(access_key_id)?;
-        let result = self.delete_issued_credential(&key).await;
+        let result = self
+            .delete_issued_credential(&key, |issued| {
+                issued.identity.provider == IdentityProvider::Local
+                    && issued.identity.issuer == service_principal
+            })
+            .await;
         self.sts_cache.invalidate_access(access_key_id);
         result
     }
 
-    async fn delete_issued_credential(&self, key: &str) -> Result<()> {
+    async fn delete_issued_credential(
+        &self,
+        key: &str,
+        owned: impl Fn(&Issued) -> bool,
+    ) -> Result<()> {
         for _ in 0..crate::cas::DEFAULT_CAS_RETRIES {
-            let Some((_, raw)) = self.json::<Issued>(key.to_owned()).await? else {
+            let Some((issued, raw)) = self.json::<Issued>(key.to_owned()).await? else {
                 return Ok(());
             };
+            if !owned(&issued) {
+                return Err(Error::Unauthorized);
+            }
             match self.delete_counted(Kind::Credential, key, &raw).await {
                 Err(Error::Conflict(_)) => continue,
                 result => return result,

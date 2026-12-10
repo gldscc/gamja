@@ -25,7 +25,7 @@ use contracts::iam_actions::lambda as action;
 use http::Method;
 use model::encoding::percent_decode_utf8;
 
-pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
+pub use transport::id_vault_rpc::LAMBDA_SERVICE_PRINCIPAL;
 
 const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
 const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";

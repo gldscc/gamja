@@ -1,9 +1,6 @@
 use crate::{FunctionError, FunctionResult};
 use async_trait::async_trait;
-use auth::{
-    Authority, TemporaryCredentials,
-    sts::assume::{AssumeRoleRequest, AssumedRoleCredentials},
-};
+use auth::{TemporaryCredentials, sts::assume::AssumedRoleCredentials};
 use model::{cache::ClockCache, time::now_secs};
 use parking_lot::Mutex;
 use std::{
@@ -12,15 +9,18 @@ use std::{
     sync::Arc,
 };
 
-const SESSION_SECONDS: u64 = 3600;
+/// Requested lifetime of one execution-role STS session.
+pub const EXECUTION_SESSION_SECONDS: u64 = 3600;
 /// A cached session must outlive the invocation by a minute, and never be closer to expiry than
-/// the minimum. The maximum keeps the margin well below [`SESSION_SECONDS`].
+/// the minimum. The maximum keeps the margin well below [`EXECUTION_SESSION_SECONDS`].
 const REFRESH_SLACK_SECONDS: u64 = 60;
 const MIN_REFRESH_MARGIN_SECONDS: u64 = 300;
 const MAX_REFRESH_MARGIN_SECONDS: u64 = 720;
 const MAX_ENTRIES_PER_NAMESPACE: usize = 64;
 const REFRESH_STRIPES: usize = 64;
 
+/// Execution-role STS session source. The only production implementation calls the id-vault
+/// (`gamja-id`) peer RPC; `gw-function` never mints or revokes sessions itself.
 #[async_trait]
 pub trait RoleAssumer: Send + Sync + 'static {
     async fn assume_execution_role(
@@ -30,48 +30,6 @@ pub trait RoleAssumer: Send + Sync + 'static {
     ) -> FunctionResult<AssumedRoleCredentials>;
 
     async fn revoke_credentials(&self, _access_key_id: &str) {}
-}
-
-pub struct AuthorityRoleAssumer {
-    authority: Arc<Authority>,
-}
-
-impl AuthorityRoleAssumer {
-    pub fn new(authority: Arc<Authority>) -> Self {
-        Self { authority }
-    }
-}
-
-#[async_trait]
-impl RoleAssumer for AuthorityRoleAssumer {
-    async fn revoke_credentials(&self, access_key_id: &str) {
-        if let Err(error) = self.authority.revoke_sts_credential(access_key_id).await {
-            model::log::warn(
-                "function",
-                "could not revoke execution credential",
-                &[model::log::Field::display("error", &error)],
-            );
-        }
-    }
-
-    async fn assume_execution_role(
-        &self,
-        role_arn: &str,
-        session_name: &str,
-    ) -> FunctionResult<AssumedRoleCredentials> {
-        self.authority
-            .assume_role_as_service(
-                crate::aws::router::LAMBDA_SERVICE_PRINCIPAL,
-                AssumeRoleRequest {
-                    role_arn,
-                    role_session_name: session_name,
-                    duration_seconds: Some(SESSION_SECONDS),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(FunctionError::from)
-    }
 }
 
 /// Namespace, unqualified function name, role ARN: versions and aliases share one session.
