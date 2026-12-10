@@ -32,8 +32,8 @@ pub use contracts::controller::{
     SPIFFE_TRUST_DOMAIN, validate_cluster_id, validate_node_id,
 };
 pub use jwks::{
-    AudClaim, DecodedJwk, JwkEntry, JwkKeyKind, JwksDoc, jwk_to_decoding_key, parse_jwks,
-    verify_jwt_with_jwks,
+    AudClaim, DecodedJwk, JwkKeyKind, MAX_JWKS_BYTES, MAX_JWKS_KEYS, SUPPORTED_JWKS_ALGORITHMS,
+    parse_jwks, verify_jwt_with_jwks,
 };
 pub use tls::{
     ALPN_H2, ALPN_HTTP11, ClientTlsConfig, client_tls_ca, client_tls_webpki, client_tls_with,

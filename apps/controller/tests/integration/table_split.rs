@@ -44,7 +44,7 @@ struct TblState {
     purged: Vec<SealedRange>,
     purge_pages_remaining: usize,
     compactions: Vec<CompactVectorsReq>,
-    fail_on_seal: bool,
+    fail_seal_tables: BTreeSet<TableId>,
     epoch: u64,
     owner_token: u64,
     retired_op_watermark: u64,
@@ -160,7 +160,7 @@ impl TableSplitPort for MockTableAgent {
     }
     fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64> {
         let mut g = self.0.lock();
-        if g.fail_on_seal {
+        if g.fail_seal_tables.contains(&req.table_id) {
             return Err(Error::Conflict("simulated seal failure".into()));
         }
         let (owner_token, retired_op_watermark, current_range) = g
@@ -306,6 +306,21 @@ impl TableSplitPort for MockTableAgent {
         self.0.lock().dropped.push(id);
         Ok(())
     }
+}
+
+/// Builds a single-node cluster with the background `FailoverReconciler` disabled
+/// (`failover_grace_ms = 0`) so tests that stage raw `TableSplitOp` records and invoke
+/// `ControllerNode::reconcile_table_splits` explicitly never race background sweeps.
+fn build_manual_reconcile_cluster(
+    root: &std::path::Path,
+    cid: &str,
+) -> Result<(
+    gamja_controller::config::ControllerConfig,
+    gamja_controller::config::ClusterInitOutput,
+)> {
+    let (mut cfg, init) = build_single_node_cluster(root, cid)?;
+    cfg.failover_grace_ms = 0;
+    Ok((cfg, init))
 }
 
 /// Raises the catalog watermark so this test's tables get the process-unique id `next`: the split
@@ -455,7 +470,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
         split_key,
         expected_epoch: Some(1),
     };
-    dst_m.0.lock().fail_on_seal = true;
+    dst_m.0.lock().fail_seal_tables.insert(t10);
     assert!(matches!(
         admin.split_partition(&sreq(None)),
         Err(Error::Conflict(_))
@@ -469,7 +484,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             && src_m.0.lock().sealed == [(t10, vec![], Some(b"m".to_vec())), (t10, vec![], None)]
     );
 
-    dst_m.0.lock().fail_on_seal = false;
+    dst_m.0.lock().fail_seal_tables.remove(&t10);
     let (rev0, wcli) = (node.store().raft_meta().revision, mk_admin(seeds, &init)?);
     let watcher = thread::spawn(move || {
         wcli.watch_topology_delta(&WatchTopologyDeltaRequest {
@@ -581,9 +596,10 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
     use gamja_controller::store::{ControllerCommand, TableSplitOp, TableSplitPhase};
 
     let dir = tempfile::tempdir()?;
-    let (cfg, init) = build_single_node_cluster(dir.path(), "b5-reconcile-cluster")?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "b5-reconcile-cluster")?;
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
+    assert!(!node.has_background_failover_reconciler());
     let admin = mk_admin(seeds.clone(), &init)?;
     let (r1, r2) = (replica_id(1), replica_id(2));
     let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
@@ -778,9 +794,10 @@ fn delayed_first_source_seal_rejected_after_leader_abort_and_complete() -> Resul
     use gamja_controller::store::{ControllerCommand, TableSplitOp, TableSplitPhase};
 
     let dir = tempfile::tempdir()?;
-    let (cfg, init) = build_single_node_cluster(dir.path(), "delayed-first-seal")?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "delayed-first-seal")?;
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
+    assert!(!node.has_background_failover_reconciler());
     let admin = mk_admin(seeds.clone(), &init)?;
     let (r1, r2) = (replica_id(1), replica_id(2));
     let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
@@ -866,9 +883,10 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     use gamja_controller::store::{ControllerCommand, TableSplitOp, TableSplitPhase};
 
     let dir = tempfile::tempdir()?;
-    let (cfg, init) = build_single_node_cluster(dir.path(), "paused-reconcile")?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "paused-reconcile")?;
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
+    assert!(!node.has_background_failover_reconciler());
     let admin = mk_admin(seeds.clone(), &init)?;
     let (r1, r2) = (replica_id(1), replica_id(2));
     let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
@@ -1019,9 +1037,10 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
     };
 
     let dir = tempfile::tempdir()?;
-    let (cfg, init) = build_single_node_cluster(dir.path(), "reconcile-independent")?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "reconcile-independent")?;
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
+    assert!(!node.has_background_failover_reconciler());
     let admin = mk_admin(seeds.clone(), &init)?;
     let (r1, r2, r3) = (replica_id(1), replica_id(2), replica_id(3));
     let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
@@ -1080,14 +1099,15 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
         phase: TableSplitPhase::Preparing,
         started_at_ms: 1000,
     };
+    // Fence Table A's source and arm the table-scoped seal failure BEFORE persisting op_a.
+    m1.seal_split_range(
+        &SplitSealReq::conditional(tid_a, vec![], Some(b"m".to_vec()), 0, 901).with_op_id(901),
+    )?;
+    m1.0.lock().fail_seal_tables.insert(tid_a);
     node.consensus()
         .propose(ControllerCommand::BeginTableSplit { op: Box::new(op_a) })
         .unwrap()
         .into_result()?;
-    m1.seal_split_range(
-        &SplitSealReq::conditional(tid_a, vec![], Some(b"m".to_vec()), 0, 901).with_op_id(901),
-    )?;
-    m1.0.lock().fail_on_seal = true;
 
     // Table B (visited second): Committed Purging split on independent healthy agents (m2 -> m3).
     let op_b = TableSplitOp {
@@ -1181,12 +1201,214 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
     );
 
     // Once Table A's source recovers, a subsequent sweep finishes it cleanly.
-    m1.0.lock().fail_on_seal = false;
+    m1.0.lock().fail_seal_tables.remove(&tid_a);
     assert_eq!(node.reconcile_table_splits().unwrap(), 1);
     assert!(node.store().get_table_split_op(tid_a).is_none());
     assert_eq!(m1.0.lock().owner_token, 0);
     assert_eq!(m1.0.lock().current_range, Some((vec![], None)));
 
     let _ = (srv1.shutdown(), srv2.shutdown(), srv3.shutdown());
+    node.shutdown()
+}
+
+#[test]
+fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_agent() -> Result<()> {
+    use gamja_controller::{
+        consensus::ProposeError,
+        store::{ControllerCommand, TableSplitOp, TableSplitPhase},
+    };
+
+    // Default single-node config runs the background FailoverReconciler (which races explicit
+    // sweeps), whereas manual-reconcile clusters deterministically disable it.
+    let default_dir = tempfile::tempdir()?;
+    let (default_cfg, _) = build_single_node_cluster(default_dir.path(), "default-bg-reconciler")?;
+    let default_node = ControllerNode::start(default_cfg)?;
+    assert!(
+        default_node.has_background_failover_reconciler(),
+        "default cluster config must run the background failover reconciler"
+    );
+    default_node.shutdown()?;
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "reconcile-shared-agent")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    assert!(
+        !node.has_background_failover_reconciler(),
+        "manual-reconcile cluster must disable the background failover reconciler"
+    );
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (r1, r2) = (replica_id(1), replica_id(2));
+    let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
+    let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
+
+    reserve_id_floor(&node, 619)?;
+    let t_a = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("reconcile_shared_failing_first"),
+        initial_partitions: 1,
+    })?;
+    let t_b = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("reconcile_shared_healthy_second"),
+        initial_partitions: 1,
+    })?;
+    let tid_a = t_a.schema.id;
+    let tid_b = t_b.schema.id;
+    assert!(tid_a < tid_b);
+
+    let part_a = t_a.directory.partitions[0].clone();
+    let part_b = t_b.directory.partitions[0].clone();
+    let target_grp_a = contracts::controller::ReplicaGroupRecord {
+        group_id: node.store().allocate_replica_group_id()?,
+        leader_replica: r2,
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![r2],
+        erasure: None,
+        last_promotion_ms: 1000,
+        sub_quorum_fail_closed: false,
+    };
+    let target_grp_b = contracts::controller::ReplicaGroupRecord {
+        group_id: node.store().allocate_replica_group_id()?,
+        leader_replica: r2,
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![r2],
+        erasure: None,
+        last_promotion_ms: 1000,
+        sub_quorum_fail_closed: false,
+    };
+
+    // Commit higher TableId (Table B) FIRST in Raft to prove sweep order is sorted by TableId
+    // rather than insertion order, while both tables share source agent m1.
+    let op_b = TableSplitOp {
+        op_id: 912,
+        owner_token: 912,
+        table_id: tid_b,
+        expected_epoch: 1,
+        source_partition: part_b.clone(),
+        source_group_id: part_b.group_id,
+        source_leader_replica: r1,
+        split_key: b"m".to_vec(),
+        new_partition_id: node.store().allocate_partition_id(),
+        target_group: target_grp_b.clone(),
+        phase: TableSplitPhase::Preparing,
+        started_at_ms: 1000,
+    };
+    m1.seal_split_range(
+        &SplitSealReq::conditional(tid_b, vec![], Some(b"m".to_vec()), 0, 912).with_op_id(912),
+    )?;
+    m2.0.lock().synced.push(tid_b);
+    m2.import_range_snapshot(b"MOCKSNAP", 912)?;
+    node.consensus()
+        .propose(ControllerCommand::BeginTableSplit {
+            op: Box::new(op_b.clone()),
+        })
+        .unwrap()
+        .into_result()?;
+    let flipped_dir_b = PartitionDirectorySnapshot {
+        table_id: tid_b,
+        epoch: 2,
+        partitions: vec![
+            PartitionRange {
+                id: part_b.id,
+                table_id: tid_b,
+                start_key: vec![],
+                end_key: Some(b"m".to_vec()),
+                group_id: part_b.group_id,
+                epoch: 2,
+            },
+            PartitionRange {
+                id: op_b.new_partition_id,
+                table_id: tid_b,
+                start_key: b"m".to_vec(),
+                end_key: None,
+                group_id: target_grp_b.group_id,
+                epoch: 2,
+            },
+        ],
+    };
+    node.consensus()
+        .propose(ControllerCommand::FlipPartitionDirectory {
+            table_id: tid_b,
+            expected_epoch: 1,
+            op_id: std::num::NonZeroU64::new(912),
+            directory: Box::new(flipped_dir_b),
+            replica_groups: vec![target_grp_b].into_boxed_slice(),
+            audit: None,
+        })
+        .unwrap()
+        .into_result()?;
+
+    // Stage lower TableId (Table A) SECOND on the same source agent m1, with seal failure scoped
+    // exclusively to tid_a.
+    let op_a = TableSplitOp {
+        op_id: 911,
+        owner_token: 911,
+        table_id: tid_a,
+        expected_epoch: 1,
+        source_partition: part_a.clone(),
+        source_group_id: part_a.group_id,
+        source_leader_replica: r1,
+        split_key: b"m".to_vec(),
+        new_partition_id: node.store().allocate_partition_id(),
+        target_group: target_grp_a,
+        phase: TableSplitPhase::Preparing,
+        started_at_ms: 1000,
+    };
+    m1.seal_split_range(
+        &SplitSealReq::conditional(tid_a, vec![], Some(b"m".to_vec()), 0, 911).with_op_id(911),
+    )?;
+    m1.0.lock().fail_seal_tables.insert(tid_a);
+    node.consensus()
+        .propose(ControllerCommand::BeginTableSplit { op: Box::new(op_a) })
+        .unwrap()
+        .into_result()?;
+
+    // Persisted ops must iterate in deterministic ascending TableId order regardless of commit order.
+    let listed_ids: Vec<TableId> = node
+        .store()
+        .list_table_split_ops()
+        .into_iter()
+        .map(|op| op.table_id)
+        .collect();
+    assert_eq!(listed_ids, vec![tid_a, tid_b]);
+
+    let err = node
+        .reconcile_table_splits()
+        .expect_err("sweep must report Table A's table-scoped seal failure");
+    let ProposeError::Other(err) = err else {
+        panic!("expected ProposeError::Other(..), got {err:?}");
+    };
+    let rendered = err.to_string();
+    assert!(rendered.contains(&format!("table {tid_a}")), "{rendered}");
+    assert!(rendered.contains("simulated seal failure"), "{rendered}");
+    assert!(rendered.contains("reconciled 1"), "{rendered}");
+
+    // Table B completed on shared source agent m1 despite Table A failing on m1.
+    assert!(node.store().get_table_split_op(tid_b).is_none());
+    assert_eq!(
+        m1.0.lock().table_fences.get(&tid_b).cloned(),
+        Some((0, 912, Some((vec![], Some(b"m".to_vec())))))
+    );
+    assert_eq!(
+        m2.0.lock().table_fences.get(&tid_b).cloned(),
+        Some((0, 912, Some((b"m".to_vec(), None))))
+    );
+    assert_eq!(
+        node.store()
+            .get_table_split_op(tid_a)
+            .expect("Table A op must remain durable for retry")
+            .phase,
+        TableSplitPhase::Aborting
+    );
+
+    // Clearing Table A's fault allows the follow-up sweep to finish Table A cleanly.
+    m1.0.lock().fail_seal_tables.remove(&tid_a);
+    assert_eq!(node.reconcile_table_splits().unwrap(), 1);
+    assert!(node.store().get_table_split_op(tid_a).is_none());
+    assert_eq!(
+        m1.0.lock().table_fences.get(&tid_a).cloned(),
+        Some((0, 911, Some((vec![], None))))
+    );
+
+    let _ = (srv1.shutdown(), srv2.shutdown());
     node.shutdown()
 }

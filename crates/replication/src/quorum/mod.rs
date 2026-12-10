@@ -15,9 +15,11 @@ mod worker;
 pub use coordinator::QuorumCoordinator;
 pub use state::BatchGuard;
 
-use contracts::replication::{AuthorityTerm, QuorumReplica, ReplicaGroupId, ReplicaId};
+use contracts::replication::{
+    AuthorityTerm, MAX_REPLICAS_PER_GROUP, QuorumReplica, ReplicaGroupId, ReplicaId,
+};
 use model::{Error, Result};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 pub(super) const MAX_PEER_QUEUE: usize = 64;
 pub(super) const MAX_LOG_GAP_BACKFILL_ROUNDS: usize = 64;
@@ -50,6 +52,37 @@ impl QuorumConfig {
             return Err(Error::InvalidArgument(
                 "quorum rpc_timeout must be greater than zero".into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Canonical Tier 1 membership contract shared by election and [`QuorumCoordinator`]: the
+    /// config is valid, the group (local replica plus `peers`) fits `MAX_REPLICAS_PER_GROUP`, and
+    /// every peer is a distinct, valid, non-local replica whose client speaks for that replica.
+    ///
+    /// Each peer entry counts as an independent quorum member, so this must pass before any peer
+    /// reply is counted toward a quorum.
+    pub fn validate_membership(&self, peers: &[QuorumPeer]) -> Result<()> {
+        self.validate()?;
+        if 1 + peers.len() > MAX_REPLICAS_PER_GROUP {
+            return Err(Error::InvalidArgument(
+                "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        seen.insert(self.replica);
+        for peer in peers {
+            peer.replica.validate()?;
+            if !seen.insert(peer.replica) {
+                return Err(Error::InvalidArgument(
+                    "duplicate or local replica ID in Tier 1 peer list".into(),
+                ));
+            }
+            if peer.client.replica_id() != peer.replica {
+                return Err(Error::InvalidArgument(
+                    "QuorumPeer client replica_id disagrees with configured replica".into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -565,3 +565,194 @@ fn k8s_console_service_accounts_are_split_per_binary() {
     // The monolithic `gamja-console` ServiceAccount no longer enrolls (#718 hard cut).
     assert!(resolve_role_for_service_account("release", "release-console").is_err());
 }
+
+fn jwks_json_with_count(
+    count: usize,
+    active_index: usize,
+    active_kp: &pki::GeneratedKeypair,
+    filler_kp: &pki::GeneratedKeypair,
+) -> String {
+    let keys: Vec<_> = (0..count)
+        .map(|idx| {
+            let kp = if idx == active_index {
+                active_kp
+            } else {
+                filler_kp
+            };
+            serde_json::json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": format!("k8s-sa-{idx}"),
+                "x": URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[1..33]),
+                "y": URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[33..65]),
+            })
+        })
+        .collect();
+    serde_json::json!({ "keys": keys }).to_string()
+}
+
+fn build_enroll_req_with_kid(
+    kid: &str,
+    enc: &EncodingKey,
+    sa_component: &str,
+    pod_name: Option<&str>,
+) -> EnrollK8sRequest {
+    let sa = format!("system:serviceaccount:gamja:release-{sa_component}");
+    let jwt = sign_k8s_jwt(
+        kid,
+        enc,
+        "https://kubernetes.default.svc.cluster.local",
+        &sa,
+        DEFAULT_K8S_ENROLL_AUDIENCE,
+        pod_name,
+    );
+    let kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&jwt, pk)).expect("node keygen");
+    EnrollK8sRequest {
+        jwt,
+        node_id: "fallback".into(),
+        dns_names: vec![format!("release-{sa_component}")],
+        ip_addrs: vec![],
+        pubkey_sec1: kp.pubkey_sec1,
+        pop_signature: kp.pop_signature,
+    }
+}
+
+fn spawn_single_response_jwks_server(body: String) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback jwks listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept jwks request");
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write jwks resp");
+        stream.flush().expect("flush jwks resp");
+    });
+    (format!("http://{addr}/jwks"), handle)
+}
+
+#[test]
+fn k8s_enrollment_enforces_canonical_jwks_key_limit_for_env_file_and_url_sources() {
+    use pki::jwks::MAX_JWKS_KEYS;
+
+    let filler_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("filler keygen");
+    let signer_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("signer keygen");
+    let signer_enc = EncodingKey::from_ec_der(&signer_kp.key_pkcs8_der);
+
+    let last_idx = MAX_JWKS_KEYS - 1;
+    let last_kid = format!("k8s-sa-{last_idx}");
+    let bounded_jwks = jwks_json_with_count(MAX_JWKS_KEYS, last_idx, &signer_kp, &filler_kp);
+    let over_limit_jwks = jwks_json_with_count(MAX_JWKS_KEYS + 1, 0, &signer_kp, &filler_kp);
+
+    let req_last_kid =
+        build_enroll_req_with_kid(&last_kid, &signer_enc, "gw-s3", Some("release-gw-s3-0"));
+    let req_first_kid =
+        build_enroll_req_with_kid("k8s-sa-0", &signer_enc, "gw-s3", Some("release-gw-s3-0"));
+    let req_absent_kid = build_enroll_req_with_kid(
+        "k8s-sa-absent",
+        &signer_enc,
+        "gw-s3",
+        Some("release-gw-s3-0"),
+    );
+
+    // 1. Environment-configured inline JWKS (`GAMJA_K8S_ENROLL_JWKS_JSON`).
+    let env_cfg = |jwks: &str| {
+        K8sEnrollConfig::from_env_with(|key| match key {
+            "GAMJA_K8S_ENROLL_ENABLED" => Some("true".into()),
+            "GAMJA_K8S_ENROLL_NAMESPACE" => Some("gamja".into()),
+            "GAMJA_K8S_ENROLL_FULLNAME" => Some("release".into()),
+            "GAMJA_K8S_ENROLL_JWKS_JSON" => Some(jwks.to_owned()),
+            _ => None,
+        })
+        .expect("env config")
+    };
+    let verified_env = verify_k8s_jwt_and_pop(&env_cfg(&bounded_jwks), &req_last_kid, None)
+        .expect("env JWKS at MAX_JWKS_KEYS must enroll");
+    assert_eq!(verified_env.role, PeerRole::GatewayS3);
+    assert_eq!(verified_env.node_id, "release-gw-s3-0");
+
+    // Over-limit env JWKS is rejected before key search for both present and absent `kid`.
+    let over_env = env_cfg(&over_limit_jwks);
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&over_env, &req_first_kid, None),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&over_env, &req_absent_kid, None),
+        Err(Error::Unauthorized)
+    ));
+
+    // Duplicate `kid` is rejected by canonical `pki::jwks::parse_jwks`.
+    let dup_jwks = serde_json::json!({
+        "keys": [
+            {
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": "k8s-sa-0",
+                "x": URL_SAFE_NO_PAD.encode(&signer_kp.pubkey_sec1[1..33]),
+                "y": URL_SAFE_NO_PAD.encode(&signer_kp.pubkey_sec1[33..65]),
+            },
+            {
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": "k8s-sa-0",
+                "x": URL_SAFE_NO_PAD.encode(&filler_kp.pubkey_sec1[1..33]),
+                "y": URL_SAFE_NO_PAD.encode(&filler_kp.pubkey_sec1[33..65]),
+            },
+        ]
+    })
+    .to_string();
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&env_cfg(&dup_jwks), &req_first_kid, None),
+        Err(Error::Unauthorized)
+    ));
+
+    // 2. Local file-backed JWKS (`jwks_file`).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bounded_path = dir.path().join("jwks-bounded.json");
+    let over_path = dir.path().join("jwks-over.json");
+    model::fs::atomic_write(&bounded_path, bounded_jwks.as_bytes(), None)
+        .expect("write bounded file");
+    model::fs::atomic_write(&over_path, over_limit_jwks.as_bytes(), None).expect("write over file");
+
+    let mut file_cfg = env_cfg("");
+    file_cfg.jwks_json = None;
+    file_cfg.jwks_file = Some(bounded_path);
+    verify_k8s_jwt_and_pop(&file_cfg, &req_last_kid, None)
+        .expect("file JWKS at MAX_JWKS_KEYS must enroll");
+
+    file_cfg.jwks_file = Some(over_path);
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&file_cfg, &req_first_kid, None),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&file_cfg, &req_absent_kid, None),
+        Err(Error::Unauthorized)
+    ));
+
+    // 3. URL-backed JWKS (`jwks_url`).
+    let (ok_url, ok_server) = spawn_single_response_jwks_server(bounded_jwks);
+    let mut url_cfg = env_cfg("");
+    url_cfg.jwks_json = None;
+    url_cfg.jwks_url = Some(ok_url);
+    url_cfg.allow_loopback_jwks = true;
+    verify_k8s_jwt_and_pop(&url_cfg, &req_last_kid, None)
+        .expect("URL JWKS at MAX_JWKS_KEYS must enroll");
+    ok_server.join().expect("join bounded jwks server");
+
+    let (over_url, over_server) = spawn_single_response_jwks_server(over_limit_jwks);
+    url_cfg.jwks_url = Some(over_url);
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&url_cfg, &req_absent_kid, None),
+        Err(Error::Unauthorized)
+    ));
+    over_server.join().expect("join over-limit jwks server");
+}
