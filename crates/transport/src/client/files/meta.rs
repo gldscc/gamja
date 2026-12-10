@@ -216,9 +216,9 @@ impl FilesPropertyPort for FilesClient {
             files_wire::CMD_PROPERTIES_PATCH,
             &files_wire::PropertiesPatchReq {
                 parent,
-                name: name.to_owned(),
+                name: std::borrow::Cow::Borrowed(name),
                 condition,
-                changes: changes.to_vec(),
+                changes: std::borrow::Cow::Borrowed(changes),
             },
         )
     }

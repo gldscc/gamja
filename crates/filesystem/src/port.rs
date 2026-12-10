@@ -352,11 +352,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPropertyPor
         if changes.len() > MAX_PROPERTY_CHANGES {
             return Err(FilesError::resource("property patch exceeds limit"));
         }
-        let pairs: Vec<(bool, FileProperty)> = changes
-            .iter()
-            .map(|c| (c.set, c.property.clone()))
-            .collect();
-        self.patch_file_properties(parent, name, condition, &pairs)
+        self.patch_file_properties(parent, name, condition, changes)
             .map_err(FilesError::from)
     }
 

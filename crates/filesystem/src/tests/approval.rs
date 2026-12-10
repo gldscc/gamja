@@ -670,8 +670,16 @@ fn cow_mutator_barriers_fallbacks_and_lock_dag() {
         value: b"v".into(),
     };
     let pa = fs.getattr(file).unwrap();
-    fs.patch_file_properties(fs.root(), "file", vc(&pa), &[(true, p)])
-        .unwrap();
+    fs.patch_file_properties(
+        fs.root(),
+        "file",
+        vc(&pa),
+        &[contracts::files::PropertyChange {
+            set: true,
+            property: p,
+        }],
+    )
+    .unwrap();
     assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
     fs.remove(fs.root(), "hardlink").unwrap();
     assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);

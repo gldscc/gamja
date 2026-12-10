@@ -2,12 +2,16 @@
 use crate::{FileSystem, directory::common::*, format::*, model::*};
 use contracts::files::{
     EntryCondition, FileAttributes, FileKind, MAX_PROPERTY_CHANGES, MAX_PROPERTY_NAME_BYTES,
-    MAX_PROPERTY_NAMESPACE_BYTES,
+    MAX_PROPERTY_NAMESPACE_BYTES, PropertyChange,
 };
 use contracts::{BlobPort, FileProperty, NamespacePort};
 use kv::WriteTransaction;
 use std::collections::BTreeMap;
 pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
+    encode_refs(properties.iter())
+}
+
+fn encode_refs<'a>(properties: impl ExactSizeIterator<Item = &'a FileProperty>) -> Result<Vec<u8>> {
     if properties.len() > MAX_PROPERTY_CHANGES {
         return Err(Error::Resource);
     }
@@ -122,7 +126,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         parent: u64,
         name: &str,
         condition: EntryCondition,
-        changes: &[(bool, FileProperty)],
+        changes: &[PropertyChange],
     ) -> Result<FileAttributes> {
         if changes.len() > MAX_PROPERTY_CHANGES {
             return Err(Error::Resource);
@@ -143,19 +147,23 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .get(inode)
                 .map_err(backend)?
                 .map(|v| v.value().to_vec());
-            let mut props = BTreeMap::new();
-            for p in old.map(|v| decode(&v)).transpose()?.unwrap_or_default() {
-                props.insert((p.namespace.clone(), p.name.clone()), p);
+            let existing = old.map(|v| decode(&v)).transpose()?.unwrap_or_default();
+            let mut props: BTreeMap<(&str, &str), &FileProperty> = BTreeMap::new();
+            for p in &existing {
+                props.insert((p.namespace.as_str(), p.name.as_str()), p);
             }
-            for (set, p) in changes {
-                if *set {
-                    props.insert((p.namespace.clone(), p.name.clone()), p.clone());
+            for change in changes {
+                let key = (
+                    change.property.namespace.as_str(),
+                    change.property.name.as_str(),
+                );
+                if change.set {
+                    props.insert(key, &change.property);
                 } else {
-                    props.remove(&(p.namespace.clone(), p.name.clone()));
+                    props.remove(&key);
                 }
             }
-            let props = props.into_values().collect::<Vec<_>>();
-            let bytes = encode(&props)?;
+            let bytes = encode_refs(props.values().copied())?;
             if props.is_empty() {
                 tx.open_table(PROPERTIES)
                     .map_err(backend)?
@@ -322,7 +330,13 @@ mod tests {
             .create_node(fs.root(), "file", FileKind::File, &Default::default(), None)
             .unwrap();
         let prop = property("", "name");
-        let changes = vec![(true, prop.clone()); MAX_PROPERTY_CHANGES];
+        let changes = vec![
+            PropertyChange {
+                set: true,
+                property: prop.clone(),
+            };
+            MAX_PROPERTY_CHANGES
+        ];
         let attrs = fs
             .patch_file_properties(fs.root(), "file", EntryCondition::Any, &changes)
             .unwrap();
@@ -331,12 +345,117 @@ mod tests {
         replacement.value = b"replacement".to_vec();
         // Even when every operation targets the same property, the patch-count
         // bound applies before the changes can collapse into one stored property.
-        let rejected = vec![(true, replacement); MAX_PROPERTY_CHANGES + 1];
+        let rejected = vec![
+            PropertyChange {
+                set: true,
+                property: replacement,
+            };
+            MAX_PROPERTY_CHANGES + 1
+        ];
         assert!(matches!(
             fs.patch_file_properties(fs.root(), "file", EntryCondition::Any, &rejected),
             Err(Error::Resource)
         ));
         assert_eq!(fs.file_properties(inode).unwrap(), vec![prop]);
         assert_eq!(fs.getattr(inode).unwrap(), attrs);
+    }
+
+    #[test]
+    fn property_patch_applies_atomically_and_reclaims_empty_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::tests::setup(dir.path());
+        let inode = fs
+            .create_node(fs.root(), "doc", FileKind::File, &Default::default(), None)
+            .unwrap();
+        let initial = fs.getattr(inode).unwrap();
+        let cond = |a: &FileAttributes| EntryCondition::Version {
+            inode: a.inode,
+            generation: a.generation,
+            change: a.change,
+        };
+
+        let mut p1 = property("urn:a", "first");
+        p1.value = b"<x>one</x>".to_vec();
+        let mut p2 = property("urn:b", "second");
+        p2.value = b"<y>two</y>".to_vec();
+        let a1 = fs
+            .patch_file_properties(
+                fs.root(),
+                "doc",
+                cond(&initial),
+                &[
+                    PropertyChange {
+                        set: true,
+                        property: p1.clone(),
+                    },
+                    PropertyChange {
+                        set: true,
+                        property: p2.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            fs.file_properties(inode).unwrap(),
+            vec![p1.clone(), p2.clone()]
+        );
+
+        // Stale version must fail atomically without mutating properties.
+        let mut updated = p1.clone();
+        updated.value = b"<x>updated</x>".to_vec();
+        assert!(matches!(
+            fs.patch_file_properties(
+                fs.root(),
+                "doc",
+                cond(&initial),
+                &[PropertyChange {
+                    set: true,
+                    property: updated.clone(),
+                }],
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(fs.file_properties(inode).unwrap(), vec![p1, p2.clone()]);
+
+        // Update one property and remove the other in a single patch.
+        let a2 = fs
+            .patch_file_properties(
+                fs.root(),
+                "doc",
+                cond(&a1),
+                &[
+                    PropertyChange {
+                        set: true,
+                        property: updated.clone(),
+                    },
+                    PropertyChange {
+                        set: false,
+                        property: p2,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(fs.file_properties(inode).unwrap(), vec![updated.clone()]);
+
+        // Removing the final property deletes the PROPERTIES row (zero residual).
+        fs.patch_file_properties(
+            fs.root(),
+            "doc",
+            cond(&a2),
+            &[PropertyChange {
+                set: false,
+                property: updated,
+            }],
+        )
+        .unwrap();
+        assert!(fs.file_properties(inode).unwrap().is_empty());
+        let tx = fs.database.begin_read().unwrap();
+        assert!(
+            tx.open_table(PROPERTIES)
+                .unwrap()
+                .get(inode)
+                .unwrap()
+                .is_none()
+        );
     }
 }

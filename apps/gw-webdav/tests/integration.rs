@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
-use auth::user::storage::{PropertyStorage, Storage};
+use auth::user::storage::{PropertyChange, PropertyStorage, Storage};
 use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
@@ -182,7 +182,15 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
         name: "author".into(),
         value: "gamja".into(),
     };
-    let patched = remote.patch_properties("docs", "notes/a.txt", &up.version, &[(true, p)])?;
+    let patched = remote.patch_properties(
+        "docs",
+        "notes/a.txt",
+        &up.version,
+        &[PropertyChange {
+            set: true,
+            property: p,
+        }],
+    )?;
     assert_eq!(remote.properties("docs", "notes/a.txt")?.len(), 1);
     remote.delete("docs", "notes/a.txt", &patched.version)?;
 

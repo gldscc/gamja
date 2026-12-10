@@ -18,6 +18,7 @@ use model::{
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::borrow::Cow;
 
 pub(crate) const PATH: &str = "/v1/files";
 pub(crate) const PATH_READ: &str = "/v1/files/read";
@@ -162,13 +163,13 @@ pub(crate) struct WriteGroupItemHeader {
     pub precondition: Option<WritePrecondition>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PropertiesPatchReq {
+pub(crate) struct PropertiesPatchReq<'a> {
     pub parent: u64,
-    pub name: String,
+    pub name: Cow<'a, str>,
     pub condition: EntryCondition,
-    pub changes: Vec<PropertyChange>,
+    pub changes: Cow<'a, [PropertyChange]>,
 }
 
 #[derive(Serialize, Deserialize)]

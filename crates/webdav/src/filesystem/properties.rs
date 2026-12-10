@@ -1,5 +1,5 @@
 use super::*;
-use auth::user::storage::FileProperty;
+use auth::user::storage::{FileProperty, PropertyChange};
 use contracts::files::{MAX_PROPERTY_NAME_BYTES, MAX_PROPERTY_NAMESPACE_BYTES};
 
 type PropertyPatch = Vec<(bool, DavProp)>;
@@ -32,6 +32,24 @@ fn preflight_patch(patch: PropertyPatch) -> std::result::Result<PropertyPatch, P
     Ok(patch)
 }
 
+fn split_patch(patch: PropertyPatch) -> (Vec<PropertyChange>, PropertyStatuses) {
+    let mut changes = Vec::with_capacity(patch.len());
+    let mut statuses = Vec::with_capacity(patch.len());
+    for (set, mut p) in patch {
+        let value = p.xml.take().unwrap_or_default();
+        changes.push(PropertyChange {
+            set,
+            property: FileProperty {
+                namespace: p.namespace.clone().unwrap_or_default(),
+                name: p.name.clone(),
+                value,
+            },
+        });
+        statuses.push((http::StatusCode::OK, p));
+    }
+    (changes, statuses)
+}
+
 impl Files {
     pub(super) async fn properties(&self, p: &str) -> FsResult<Vec<FileProperty>> {
         let scope = self.0.clone();
@@ -62,19 +80,7 @@ impl Files {
             Ok(patch) => patch,
             Err(statuses) => return Ok(statuses),
         };
-        let changes = patch
-            .iter()
-            .map(|(set, p)| {
-                (
-                    *set,
-                    FileProperty {
-                        namespace: p.namespace.clone().unwrap_or_default(),
-                        name: p.name.clone(),
-                        value: p.xml.clone().unwrap_or_default(),
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
+        let (changes, statuses) = split_patch(patch);
         let node = self.node(&path).await?;
         let scope = self.0.clone();
         let modified = self
@@ -95,10 +101,7 @@ impl Files {
         self.0
             .publish_node(modified)
             .map_err(|_| FsError::GeneralFailure)?;
-        Ok(patch
-            .into_iter()
-            .map(|(_, p)| (http::StatusCode::OK, p))
-            .collect())
+        Ok(statuses)
     }
 }
 
@@ -178,5 +181,58 @@ mod tests {
             let patch = vec![(true, property("name", None)); count];
             assert_eq!(preflight_patch(patch).unwrap().len(), count);
         }
+    }
+
+    #[test]
+    fn split_patch_moves_xml_payload_without_cloning_and_preserves_status_metadata() {
+        let payload = b"<tag>large-xml-payload</tag>".to_vec();
+        let payload_ptr = payload.as_ptr();
+        let patch = vec![
+            (
+                true,
+                DavProp {
+                    name: "author".into(),
+                    prefix: Some("x".into()),
+                    namespace: Some("urn:example".into()),
+                    xml: Some(payload),
+                },
+            ),
+            (
+                false,
+                DavProp {
+                    name: "obsolete".into(),
+                    prefix: None,
+                    namespace: None,
+                    xml: None,
+                },
+            ),
+        ];
+
+        let (changes, statuses) = split_patch(patch);
+        assert_eq!(changes.len(), 2);
+        assert!(changes[0].set);
+        assert_eq!(changes[0].property.namespace, "urn:example");
+        assert_eq!(changes[0].property.name, "author");
+        assert_eq!(changes[0].property.value, b"<tag>large-xml-payload</tag>");
+        // XML bytes must move directly into PropertyChange without reallocation/copy.
+        assert_eq!(changes[0].property.value.as_ptr(), payload_ptr);
+
+        assert!(!changes[1].set);
+        assert_eq!(changes[1].property.namespace, "");
+        assert_eq!(changes[1].property.name, "obsolete");
+        assert!(changes[1].property.value.is_empty());
+
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].0, StatusCode::OK);
+        assert_eq!(statuses[0].1.name, "author");
+        assert_eq!(statuses[0].1.prefix.as_deref(), Some("x"));
+        assert_eq!(statuses[0].1.namespace.as_deref(), Some("urn:example"));
+        assert!(statuses[0].1.xml.is_none());
+
+        assert_eq!(statuses[1].0, StatusCode::OK);
+        assert_eq!(statuses[1].1.name, "obsolete");
+        assert_eq!(statuses[1].1.prefix, None);
+        assert_eq!(statuses[1].1.namespace, None);
+        assert!(statuses[1].1.xml.is_none());
     }
 }

@@ -645,7 +645,10 @@ mod tests {
                 dir_b,
                 "obj",
                 contracts::files::EntryCondition::Any,
-                &[(true, prop)],
+                &[contracts::files::PropertyChange {
+                    set: true,
+                    property: prop,
+                }],
             )
             .unwrap();
             fs.remove(dir_b, "f1").unwrap();
