@@ -10,6 +10,7 @@ use parking_lot::Condvar;
 use placement::PlacementPolicy;
 use replication::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, AtomicUsize},
     time::{Duration, Instant},
 };
@@ -565,6 +566,14 @@ fn local_scrub_does_not_count_partial_reads_or_resume_failed_passes() -> Result<
 
 #[test]
 fn scrub_report_merge_preserves_output_order_and_public_json() -> Result<()> {
+    let shard = Tier2ShardIdentity {
+        segment: "bb".repeat(16),
+        shard_index: 3,
+        replica: "cc".repeat(16),
+        node: "node-03".into(),
+        digest: "dd".repeat(32),
+        shard_bytes: 65536,
+    };
     let cases = [
         (
             ScrubFinding::ExtentCorruption {
@@ -596,14 +605,37 @@ fn scrub_report_merge_preserves_output_order_and_public_json() -> Result<()> {
             ),
         ),
         (
-            ScrubFinding::Tier2ShardRepaired {
-                segment: "bb".repeat(16),
-                shard_index: 3,
-                replica: "cc".repeat(16),
-                node: "node-03".into(),
-                digest: "dd".repeat(32),
-                shard_bytes: 65536,
+            ScrubFinding::Tier2ShardDetected {
+                shard: shard.clone(),
+                detail: "shard integrity check failed".into(),
             },
+            "scrub.corruption_detected",
+            EventSeverity::Warning,
+            &format!("{}:3", "bb".repeat(16)),
+            &format!(
+                r#"{{"detail":"shard integrity check failed","digest":"{}","node":"node-03","replica":"{}","segment":"{}","shard_bytes":65536,"shard_index":3}}"#,
+                "dd".repeat(32),
+                "cc".repeat(16),
+                "bb".repeat(16)
+            ),
+        ),
+        (
+            ScrubFinding::Tier2ShardRepairFailed {
+                shard: shard.clone(),
+                repair_failure: Tier2RepairFailure::ReconstructionFailed,
+            },
+            "scrub.repair_failed",
+            EventSeverity::Critical,
+            &format!("{}:3", "bb".repeat(16)),
+            &format!(
+                r#"{{"digest":"{}","node":"node-03","repair_failure":"reconstruction_failed","replica":"{}","segment":"{}","shard_bytes":65536,"shard_index":3}}"#,
+                "dd".repeat(32),
+                "cc".repeat(16),
+                "bb".repeat(16)
+            ),
+        ),
+        (
+            ScrubFinding::Tier2ShardRepaired(shard),
             "scrub.corruption_repaired",
             EventSeverity::Warning,
             &format!("{}:3", "bb".repeat(16)),
@@ -765,6 +797,14 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RepairFault {
+    RejectWrite,
+    IgnoreWrite,
+    ReadbackError,
+    ShortReadback,
+}
+
 struct InstrumentedSlabTransport {
     inner: Arc<BlockTransport>,
     stats: Arc<ParallelProbeStats>,
@@ -776,6 +816,8 @@ struct InstrumentedSlabTransport {
     wait_once: AtomicBool,
     gate_enabled: AtomicBool,
     panic_read: Mutex<Option<(SlabId, u8, u64)>>,
+    repair_faults: Mutex<BTreeMap<u8, RepairFault>>,
+    readback_fault: Mutex<Option<(SlabId, u8, u64, RepairFault)>>,
 }
 
 impl InstrumentedSlabTransport {
@@ -798,6 +840,8 @@ impl InstrumentedSlabTransport {
             wait_once: AtomicBool::new(true),
             gate_enabled: AtomicBool::new(false),
             panic_read: Mutex::new(None),
+            repair_faults: Mutex::new(BTreeMap::new()),
+            readback_fault: Mutex::new(None),
         }
     }
 }
@@ -837,6 +881,21 @@ impl ShardTransport for InstrumentedSlabTransport {
             panic!("simulated scrub shard worker failure");
         }
         drop(panic_read);
+        {
+            let mut readback = self.readback_fault.lock();
+            if readback.as_ref().is_some_and(|(slab, index, off, _)| {
+                (*slab, *index, *off) == (slab_id, shard_index, offset)
+            }) && let Some((_, _, _, fault)) = readback.take()
+            {
+                match fault {
+                    RepairFault::ReadbackError => {
+                        return Err(Error::backend_message("simulated readback error"));
+                    }
+                    RepairFault::ShortReadback => return Ok(Vec::new()),
+                    _ => panic!("unexpected readback fault"),
+                }
+            }
+        }
         if self.gate_enabled.load(Ordering::Acquire) {
             if io::current() != io::Class::Background {
                 self.stats.non_background_io.fetch_add(1, Ordering::Relaxed);
@@ -884,8 +943,20 @@ impl ShardTransport for InstrumentedSlabTransport {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
+        let fault = self.repair_faults.lock().get(&shard_index).copied();
+        match fault {
+            Some(RepairFault::RejectWrite) => {
+                return Err(Error::backend_message("simulated repair rejection"));
+            }
+            Some(RepairFault::IgnoreWrite) => return Ok(()),
+            _ => {}
+        }
         self.inner
-            .repair_range(replica, slab_id, shard_index, offset, data)
+            .repair_range(replica, slab_id, shard_index, offset, data)?;
+        if let Some(fault @ (RepairFault::ReadbackError | RepairFault::ShortReadback)) = fault {
+            *self.readback_fault.lock() = Some((slab_id, shard_index, offset, fault));
+        }
+        Ok(())
     }
 
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
@@ -978,7 +1049,7 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
         .findings
         .iter()
         .filter_map(|finding| match finding {
-            ScrubFinding::Tier2ShardRepaired { shard_index, .. } => Some(*shard_index),
+            ScrubFinding::Tier2ShardRepaired(shard) => Some(shard.shard_index),
             _ => None,
         })
         .collect();
@@ -1051,8 +1122,10 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
         (first.corruptions_detected, first.corruptions_repaired),
         (1, 1)
     );
-    assert_eq!(first.events.len(), 1);
-    assert_eq!(first.events[0].event_type, "scrub.corruption_repaired");
+    assert_eq!(first.events.len(), 2);
+    assert_eq!(first.events[0].event_type, "scrub.corruption_detected");
+    assert_eq!(first.events[1].event_type, "scrub.corruption_repaired");
+    assert_eq!(first.events[0].subject, first.events[1].subject);
 
     let failed_stripe = &stripes[3];
     *tx.panic_read.lock() = Some((
@@ -1072,7 +1145,7 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
         (retry.corruptions_detected, retry.corruptions_repaired),
         (1, 1)
     );
-    assert_eq!(retry.findings.len(), 2);
+    assert_eq!(retry.findings.len(), 3);
     assert_eq!(
         retry.findings.last(),
         Some(&ScrubFinding::PassCompleted(
@@ -1083,7 +1156,7 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
             }
         ))
     );
-    assert_eq!(retry.events[1].event_type, "scrub.pass_completed");
+    assert_eq!(retry.events[2].event_type, "scrub.pass_completed");
 
     let next_first = scrubber.scrub_tier2_stripes(&fabric)?;
     assert_eq!(next_first.shards_checked, 12);
@@ -1102,5 +1175,144 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
             }
         )]
     );
+    Ok(())
+}
+
+#[test]
+fn tier2_scrub_reports_every_detected_shard_and_requires_verified_readback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("scrub-outcomes.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let local = open_embedded_block_transport(dir.path(), "outcomes", 6)?;
+    let tx = Arc::new(InstrumentedSlabTransport::new(
+        Arc::clone(&local),
+        Arc::new(ParallelProbeStats::new(1)),
+        None,
+        None,
+        None,
+        None,
+    ));
+    tx.repair_faults.lock().extend([
+        (0, RepairFault::RejectWrite),
+        (1, RepairFault::IgnoreWrite),
+        (2, RepairFault::ReadbackError),
+        (3, RepairFault::ShortReadback),
+    ]);
+    let (_, fabric) = build_slab_fabric(&dir.path().join("fabric"), 6, "rs_4_2", Some(tx))?;
+
+    use Tier2RepairFailure::*;
+    let cases: &[&[(usize, Option<Tier2RepairFailure>)]] = &[
+        &[
+            (0, Some(ReconstructionFailed)),
+            (1, Some(ReconstructionFailed)),
+            (2, Some(ReconstructionFailed)),
+        ],
+        &[(0, Some(WriteFailed))],
+        &[(1, Some(ReadbackMismatch))],
+        &[(2, Some(ReadbackFailed))],
+        &[(3, Some(ReadbackMismatch))],
+        &[(4, None)],
+    ];
+    for seed in 1..=cases.len() {
+        fabric.put(&pattern_bytes(60 * 1024, seed as u64))?;
+    }
+    let slab = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab);
+    assert_eq!(stripes.len(), cases.len());
+    for (stripe, victims) in stripes.iter().zip(cases) {
+        for &(index, _) in *victims {
+            let victim = &stripe.location.shards[index];
+            flip_shard_bit(
+                local.as_ref(),
+                ReplicaId(victim.replica),
+                slab,
+                victim.index,
+                stripe.shard_disk_offsets[index].unwrap(),
+            )?;
+        }
+    }
+
+    let scrubber = BitRotScrubber::with_config(
+        pool.raw_store(),
+        ScrubConfig {
+            max_stripes_per_tick: 1,
+            ..ScrubConfig::default()
+        },
+    )?;
+    for (stripe, victims) in stripes.iter().zip(cases) {
+        // Exercise the combined tick consumed by the scheduled worker.
+        let report = scrubber.scrub_once(Some(&fabric))?;
+        assert_eq!(report.shards_checked, 6);
+        assert_eq!(report.corruptions_detected, victims.len() as u64);
+        assert_eq!(
+            report.corruptions_repaired,
+            victims
+                .iter()
+                .filter(|(_, failure)| failure.is_none())
+                .count() as u64,
+        );
+        let shard_events: Vec<_> = report
+            .events
+            .iter()
+            .filter(|event| event.event_type != "scrub.pass_completed")
+            .collect();
+        assert_eq!(shard_events.len(), 2 * victims.len());
+
+        for (pair, &(index, failure)) in shard_events.as_chunks::<2>().0.iter().zip(*victims) {
+            let loc = &stripe.location.shards[index];
+            let subject = format!(
+                "slab-{:016x}:{}:{}",
+                slab.0, stripe.header.stripe_index, loc.index
+            );
+            assert_eq!(pair[0].event_type, "scrub.corruption_detected");
+            assert_eq!(pair[0].severity, EventSeverity::Warning);
+            for event in pair {
+                event.validate()?;
+                assert_eq!(event.subject, subject);
+                assert_eq!(event.data["shard_index"], serde_json::json!(index));
+                assert_eq!(
+                    event.data["replica"],
+                    serde_json::json!(ReplicaId(loc.replica).to_hex())
+                );
+                assert_eq!(event.data["node"], serde_json::json!(loc.node));
+                assert_eq!(
+                    event.data["digest"],
+                    serde_json::json!(model::hex::encode(&stripe.shard_digests[index].0))
+                );
+            }
+            match failure {
+                Some(reason) => {
+                    assert_eq!(pair[1].event_type, "scrub.repair_failed");
+                    assert_eq!(pair[1].severity, EventSeverity::Critical);
+                    assert_eq!(pair[1].data["repair_failure"], serde_json::json!(reason));
+                }
+                None => {
+                    assert_eq!(pair[1].event_type, "scrub.corruption_repaired");
+                    assert_eq!(pair[1].severity, EventSeverity::Warning);
+                }
+            }
+        }
+        let pass = report.findings.iter().find_map(|finding| match finding {
+            ScrubFinding::PassCompleted(summary @ ScrubPassSummary::Tier2Stripes { .. }) => {
+                Some(summary)
+            }
+            _ => None,
+        });
+        if stripe.header.stripe_index == stripes.last().unwrap().header.stripe_index {
+            assert_eq!(
+                pass,
+                Some(&ScrubPassSummary::Tier2Stripes {
+                    shards_checked: 36,
+                    corruptions_detected: 8,
+                    corruptions_repaired: 1,
+                })
+            );
+        } else {
+            assert!(pass.is_none());
+        }
+    }
     Ok(())
 }
