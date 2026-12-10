@@ -110,8 +110,9 @@ CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `lld`, Rust `1.99.1`,
    - `fmt` — `cargo fmt --all --check`
    - `web` — `crates/dashboard/web` `npm ci` + `typecheck` + `build` + `test` (`crates/dashboard/ui/dist` is built on demand and not tracked in Git)
    - `lint` — `bash scripts/ci/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `test-and-deploy`:
-     - Build 11 MSA binaries (`bash scripts/ci/run.sh build bins`)
+   - `build-tests` builds the workspace and metrics nextest archives; the `test-fast`/`test-durability` shards depend only on those archives
+   - `build-msa-bins` builds and stages the MSA binaries (`msa-bins`) in parallel for `deploy-check` and `metrics`
+   - `test-and-deploy` (aggregate gate over the jobs above):
      - Run `GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast`
      - Run `GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability`
      - Run CLI/profile smoke (`scripts/ci/run.sh --help`, `scripts/ci/affected.py list --json`, `cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e`) and `python3 scripts/ci/deploy.py` to validate 2-Zone Compose profiles and `deploy/controller`, `deploy/helm`, and `charts/csi` rendering against real `check-config` binaries (without touching a cluster)

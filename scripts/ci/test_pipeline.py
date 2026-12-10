@@ -85,6 +85,20 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertIn("must download `nextest-archive-metrics`", errors)
         self.assertIn("must not download full workspace `nextest-archive`", errors)
 
+    def test_validate_workflow_ssot_keeps_msa_bins_off_test_shards(self) -> None:
+        ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        coupled = ci_yml.replace(
+            "  test-fast:\n    name: Nextest fast (${{ matrix.shard }}/12)\n    needs: [build-tests]",
+            "  test-fast:\n    name: Nextest fast (${{ matrix.shard }}/12)\n    needs: [build-tests, build-msa-bins]",
+        )
+        self.assertNotEqual(coupled, ci_yml)
+        errors = "\n".join(pipeline.validate_workflow_ssot(coupled))
+        self.assertIn("must need only [build-tests]", errors)
+        moved = ci_yml.replace("\n  build-msa-bins:\n", "\n  build-tests-bins:\n", 1)
+        self.assertNotEqual(moved, ci_yml)
+        errors = "\n".join(pipeline.validate_workflow_ssot(moved))
+        self.assertIn("must be uploaded only by build-msa-bins", errors)
+
     def test_validate_metrics_partition_passes_on_real_configs(self) -> None:
         nextest_toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
         dur_filter = (pipeline.REPO_ROOT / ".config/nextest.durability.filter").read_text(

@@ -119,7 +119,7 @@ def metrics_filter_expr() -> str:
     """Return the exact complement of `shard_filter_expr('fast')` inside `profile.fast`."""
     return f"default() & ({METRICS_TEST_FILTER})"
 
-# Binaries staged from `build-tests` into `msa-bins` for metrics and deploy checks.
+# Binaries staged by the dedicated `build-msa-bins` job into `msa-bins` for metrics and deploy checks.
 STAGED_BINARIES: tuple[str, ...] = (
     "gamja",
     "gamja-controller",
@@ -294,6 +294,8 @@ def validate_workflow_ssot(
     current_job: str | None = None
     uploaded_artifacts: set[str] = set()
     metrics_downloads: list[str] = []
+    msa_bins_uploaders: set[str | None] = set()
+    shard_downloads: list[str] = []
     for idx, line in enumerate(lines):
         job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
         if job_match:
@@ -322,12 +324,16 @@ def validate_workflow_ssot(
             )
         if action == "upload":
             uploaded_artifacts.add(artifact_name)
+            if artifact_name == "msa-bins":
+                msa_bins_uploaders.add(current_job)
             if not re.search(r"^\s+overwrite:\s*true\s*$", block, re.MULTILINE):
                 errors.append(
                     f"ci.yml line {idx + 1}: upload-artifact `{artifact_name}` must set `overwrite: true`"
                 )
         elif action == "download" and current_job == "metrics":
             metrics_downloads.append(artifact_name)
+        elif action == "download" and current_job in ("test-fast", "test-durability"):
+            shard_downloads.append(artifact_name)
 
     if "nextest-archive-metrics" not in uploaded_artifacts:
         errors.append("ci.yml build-tests must upload `nextest-archive-metrics`")
@@ -338,6 +344,15 @@ def validate_workflow_ssot(
             "ci.yml metrics job must not download full workspace `nextest-archive`; "
             "use `nextest-archive-metrics` only"
         )
+
+    # MSA binaries build in their own job so test shards gate only on test archives.
+    if msa_bins_uploaders != {"build-msa-bins"}:
+        errors.append(f"ci.yml `msa-bins` must be uploaded only by build-msa-bins (got {sorted(map(str, msa_bins_uploaders))})")
+    if "msa-bins" in shard_downloads:
+        errors.append("ci.yml test-fast/test-durability must not download `msa-bins`")
+    shard_needs = re.findall(r"^  test-(?:fast|durability):\n(?:    .*\n)*?    needs:\s*(\[[^\]]*\])", ci_yml_text, re.MULTILINE)
+    if shard_needs != ["[build-tests]", "[build-tests]"]:
+        errors.append(f"ci.yml test-fast/test-durability must need only [build-tests] (got {shard_needs})")
 
     return errors
 
