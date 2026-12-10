@@ -46,19 +46,37 @@ fn counted<T>(table: &CountingMemTable, queries: usize, op: impl FnOnce() -> T) 
 #[test]
 fn conditional_create_and_write_failure_do_not_overwrite_or_publish_records() {
     let (table, store) = fixture();
-    assert!(counted(&table, 1, || store.create_user(&user("u1", "alice"), 2)).unwrap());
+    assert!(
+        counted(&table, 1, || {
+            store.create_user("alice", 2, || Ok(user("u1", "alice")))
+        })
+        .unwrap()
+        .is_some()
+    );
     assert!(counted(&table, 1, || store.create_group(&group("g1", "team"), 2)).unwrap());
 
-    // Different IDs with duplicate names must not reach the conditional write,
+    // Different IDs with duplicate names must not run build or reach the conditional write,
     // even while there is still capacity.
     table.fail_next_write.store(true, Ordering::Release);
-    assert!(!counted(&table, 1, || store.create_user(&user("u2", "alice"), 2)).unwrap());
+    assert!(
+        counted(&table, 1, || {
+            store.create_user("alice", 2, || {
+                Err(Error::InvalidArgument(
+                    "should not run for duplicate".into(),
+                ))
+            })
+        })
+        .unwrap()
+        .is_none()
+    );
     assert!(!counted(&table, 1, || store.create_group(&group("g2", "team"), 2)).unwrap());
     assert!(table.fail_next_write.swap(false, Ordering::AcqRel));
 
     // Distinct names but an identical primary key must exercise the conditional put.
     assert!(matches!(
-        counted(&table, 1, || store.create_user(&user("u1", "bob"), 2)),
+        counted(&table, 1, || {
+            store.create_user("bob", 2, || Ok(user("u1", "bob")))
+        }),
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
@@ -73,7 +91,9 @@ fn conditional_create_and_write_failure_do_not_overwrite_or_publish_records() {
 
     table.fail_next_write.store(true, Ordering::Release);
     assert!(matches!(
-        counted(&table, 1, || store.create_user(&user("u2", "bob"), 2)),
+        counted(&table, 1, || {
+            store.create_user("bob", 2, || Ok(user("u2", "bob")))
+        }),
         Err(Error::Backend(_))
     ));
     assert!(store.get_user("u2").unwrap().is_none());
@@ -84,7 +104,13 @@ fn conditional_create_and_write_failure_do_not_overwrite_or_publish_records() {
     ));
     assert!(store.get_group("g2").unwrap().is_none());
 
-    assert!(counted(&table, 1, || store.create_user(&user("u2", "bob"), 2)).unwrap());
+    assert!(
+        counted(&table, 1, || {
+            store.create_user("bob", 2, || Ok(user("u2", "bob")))
+        })
+        .unwrap()
+        .is_some()
+    );
     assert!(counted(&table, 1, || store.create_group(&group("g2", "other"), 2)).unwrap());
 }
 
@@ -111,18 +137,30 @@ fn paginated_create_retains_duplicate_precedence_and_exact_quota() {
     // A duplicate on the second page still returns uniqueness even if the
     // quota was lowered below the existing directory size.
     assert!(
-        !counted(&table, 2, || store
-            .create_user(&user("new", "user-0256"), 1))
+        counted(&table, 2, || {
+            store.create_user("user-0256", 1, || Ok(user("new", "user-0256")))
+        })
         .unwrap()
+        .is_none()
     );
     assert!(
         !counted(&table, 2, || store
             .create_group(&group("new", "group-0256"), 1))
         .unwrap()
     );
+    // Validation errors for a non-duplicate precede quota exhaustion.
     assert!(matches!(
-        counted(&table, 2, || store
-            .create_user(&user("new", "new-user"), 257)),
+        counted(&table, 2, || {
+            store.create_user("new-user", 257, || {
+                Err(Error::InvalidArgument("invalid SCIM string field".into()))
+            })
+        }),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        counted(&table, 2, || {
+            store.create_user("new-user", 257, || Ok(user("new", "new-user")))
+        }),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(matches!(
@@ -134,9 +172,11 @@ fn paginated_create_retains_duplicate_precedence_and_exact_quota() {
     assert!(store.get_group("new").unwrap().is_none());
 
     assert!(
-        counted(&table, 2, || store
-            .create_user(&user("new", "new-user"), 258))
+        counted(&table, 2, || {
+            store.create_user("new-user", 258, || Ok(user("new", "new-user")))
+        })
         .unwrap()
+        .is_some()
     );
     assert!(
         counted(&table, 2, || store
@@ -182,7 +222,7 @@ async fn http_creates_query_each_directory_only_once_and_preserve_outcomes() {
         assert_eq!(table.query_calls.load(Ordering::Acquire) - before, queries);
         assert_eq!(table.scan_calls.load(Ordering::Acquire), 0);
         let raw = response.into_body().collect().await.unwrap().to_bytes();
-        if status == 429 {
+        if matches!(status, 400 | 429) {
             Value::Null
         } else {
             serde_json::from_slice(&raw).unwrap()
@@ -209,6 +249,46 @@ async fn http_creates_query_each_directory_only_once_and_preserve_outcomes() {
     let duplicate_user = post("Users", json!({"userName":"alice"}), 409, 1).await;
     assert_eq!(duplicate_user["scimType"], "uniqueness");
     assert_eq!(duplicate_user["detail"], "userName already provisioned");
+    // Duplicate userName with an invalid optional field still returns SCIM 409 in a single query.
+    let duplicate_invalid_display = post(
+        "Users",
+        json!({"userName":"alice","displayName":"bad\nname"}),
+        409,
+        1,
+    )
+    .await;
+    assert_eq!(duplicate_invalid_display["scimType"], "uniqueness");
+    assert_eq!(
+        duplicate_invalid_display["detail"],
+        "userName already provisioned"
+    );
+    let duplicate_invalid_email = post(
+        "Users",
+        json!({"userName":"alice","emails":[{"value":"","primary":true}]}),
+        409,
+        1,
+    )
+    .await;
+    assert_eq!(duplicate_invalid_email["scimType"], "uniqueness");
+    assert_eq!(
+        duplicate_invalid_email["detail"],
+        "userName already provisioned"
+    );
+    // Non-duplicate userName with an invalid optional field still returns 400 before quota (429).
+    post(
+        "Users",
+        json!({"userName":"charlie","displayName":"bad\nname"}),
+        400,
+        1,
+    )
+    .await;
+    post(
+        "Users",
+        json!({"userName":"charlie","emails":[{"value":"","primary":true}]}),
+        400,
+        1,
+    )
+    .await;
     let duplicate_group = post("Groups", json!({"displayName":"team"}), 409, 1).await;
     assert_eq!(duplicate_group["scimType"], "uniqueness");
     assert_eq!(duplicate_group["detail"], "displayName already provisioned");
