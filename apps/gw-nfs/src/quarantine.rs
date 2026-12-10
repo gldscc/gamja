@@ -55,18 +55,24 @@ pub(crate) struct QuarantineFilesDecorator<F> {
     inner: F,
     principals: Vec<String>,
     quarantine: Arc<QuarantineSet>,
-    sync_tracker: Option<Arc<SecuritySyncTracker>>,
+    sync_tracker: Arc<SecuritySyncTracker>,
 }
 
 impl<F> QuarantineFilesDecorator<F> {
-    pub(crate) fn new(inner: F, principal: String, quarantine: Arc<QuarantineSet>) -> Self {
-        Self::for_principals(inner, vec![principal], quarantine)
+    pub(crate) fn new(
+        inner: F,
+        principal: String,
+        quarantine: Arc<QuarantineSet>,
+        sync_tracker: Arc<SecuritySyncTracker>,
+    ) -> Self {
+        Self::for_principals(inner, vec![principal], quarantine, sync_tracker)
     }
 
     pub(crate) fn for_principals(
         inner: F,
         principals: Vec<String>,
         quarantine: Arc<QuarantineSet>,
+        sync_tracker: Arc<SecuritySyncTracker>,
     ) -> Self {
         let mut deduped = Vec::with_capacity(principals.len());
         for p in principals {
@@ -76,21 +82,12 @@ impl<F> QuarantineFilesDecorator<F> {
             inner,
             principals: deduped,
             quarantine,
-            sync_tracker: None,
+            sync_tracker,
         }
     }
 
-    pub(crate) fn with_sync_tracker(mut self, tracker: Arc<SecuritySyncTracker>) -> Self {
-        self.sync_tracker = Some(tracker);
-        self
-    }
-
     fn ensure_not_quarantined(&self, is_write: bool) -> FilesResult<()> {
-        if self
-            .sync_tracker
-            .as_ref()
-            .is_some_and(|t| t.is_stale_configured(model::time::now_ms()))
-        {
+        if self.sync_tracker.is_stale_configured(model::time::now_ms()) {
             return Err(FilesError::Permission);
         }
         if (is_write || self.quarantine.block_reads())
@@ -409,7 +406,8 @@ mod tests {
         )
         .with_cursor_paging(true);
         let q = Arc::new(QuarantineSet::new());
-        let d = QuarantineFilesDecorator::new(adapter, "mallory".into(), q.clone());
+        let tracker = Arc::new(SecuritySyncTracker::default());
+        let d = QuarantineFilesDecorator::new(adapter, "mallory".into(), q.clone(), tracker);
 
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
         assert_eq!(d.readdir(1, 0, 8).unwrap().entries.len(), 1);
@@ -456,7 +454,8 @@ mod tests {
             Some("finance"),
             true,
         );
-        let d = QuarantineFilesDecorator::for_principals(adapter, principals, q.clone());
+        let tracker = Arc::new(SecuritySyncTracker::default());
+        let d = QuarantineFilesDecorator::for_principals(adapter, principals, q.clone(), tracker);
 
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
         for candidate in [
@@ -472,5 +471,51 @@ mod tests {
             q.unquarantine(candidate);
             assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
         }
+    }
+
+    #[test]
+    fn unsynced_tracker_fails_closed_for_reads_and_writes_until_first_sync() {
+        let adapter = ProjectedFilesAdapter::new(
+            Arc::new(StubProjectionPort::with_doc("alice")),
+            ProjectionId::parse("cow").unwrap(),
+            "alice",
+            vec![],
+        )
+        .with_cursor_paging(true);
+        let q = Arc::new(QuarantineSet::new());
+        let tracker = Arc::new(SecuritySyncTracker::unsynced(120_000));
+        let d = QuarantineFilesDecorator::new(adapter, "alice".into(), q.clone(), tracker.clone());
+
+        // Never-synced tracker must deny both reads and writes even when QuarantineSet is empty.
+        assert!(!tracker.has_synced());
+        assert_eq!(d.write(2, 0, b"blocked"), Err(FilesError::Permission));
+        assert!(matches!(
+            d.write_group(&[WriteOp {
+                inode: 2,
+                offset: 0,
+                data: b"blocked".to_vec(),
+                precondition: None,
+            }]),
+            Err(WriteGroupError::Failed {
+                error: FilesError::Permission
+            })
+        ));
+        let mut buf = [0u8; 8];
+        assert_eq!(d.read(2, 0, &mut buf), Err(FilesError::Permission));
+        assert_eq!(d.getattr(2), Err(FilesError::Permission));
+        assert_eq!(d.readdir(1, 0, 8), Err(FilesError::Permission));
+        assert_eq!(d.readdir_plus(1, 0, 8), Err(FilesError::Permission));
+
+        // Once the first sync succeeds, reads and writes open up and quarantine enforcement applies.
+        tracker.record_success(model::time::now_ms());
+        assert!(tracker.has_synced());
+        assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
+        assert!(d.getattr(2).is_ok());
+        assert_eq!(d.readdir(1, 0, 8).unwrap().entries.len(), 1);
+
+        q.quarantine(quarantine_record("alice")).unwrap();
+        assert_eq!(d.write(2, 0, b"blocked"), Err(FilesError::Permission));
+        q.unquarantine("alice");
+        assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
     }
 }
