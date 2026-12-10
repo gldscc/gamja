@@ -187,7 +187,10 @@ pub(super) fn resolve_cluster_map(
     existing: Option<placement::ClusterMap>,
 ) -> Result<Option<placement::ClusterMap>> {
     match existing {
-        Some(map) => Ok(Some(map)),
+        Some(map) if map.covers_membership(targets) => Ok(Some(map)),
+        Some(_) => Err(model::Error::InvalidArgument(
+            "ClusterMap membership disagrees with SlabFabric targets".into(),
+        )),
         None if targets.len() > 1 => Ok(Some(placement::ClusterMap::build(
             1,
             targets.to_vec(),

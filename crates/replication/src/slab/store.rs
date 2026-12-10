@@ -325,11 +325,6 @@ impl SlabFabric {
         self.packer.lock().active_slab_id()
     }
 
-    /// Snapshot the current configured placement targets.
-    pub fn targets_snapshot(&self) -> Vec<ReplicaTarget> {
-        self.config.read().targets.clone()
-    }
-
     /// Load the active [`PlacementPolicy`] governing new slab placement (`SF-90`).
     pub fn placement_policy(&self) -> Arc<PlacementPolicy> {
         self.config.read().placement_policy.load_full()

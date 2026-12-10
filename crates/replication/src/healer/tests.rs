@@ -9,6 +9,8 @@ use crate::{
 };
 use contracts::slab::{SLAB_BYTES, ShardLoc, SlabPort};
 use model::{ChunkId, Error, STRIPE_CHUNK_BYTES};
+use placement::replication::ReplicaTarget;
+use std::collections::BTreeSet;
 use std::sync::{
     OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -135,6 +137,12 @@ fn probe_fixture(
     (targets, stripes)
 }
 
+/// Snapshot the configured topology with every control-plane-healthy target live, as captured
+/// before any transport health change the probe under test observes.
+fn all_live_snapshot(fabric: &SlabFabric) -> Result<SweepSnapshot> {
+    SweepSnapshot::from_liveness(fabric.topology_snapshot()?, &BTreeSet::new())
+}
+
 fn stripe_descriptor(stripe: &StripeRecord, shard_index: u8) -> SlabShardStripeLocation {
     SlabShardStripeLocation {
         shard_index,
@@ -190,12 +198,9 @@ fn metadata_only_probe_requires_an_exact_descriptor_for_every_stripe() -> Result
         ..ProbeTransport::default()
     });
     let fabric = SlabFabric::new(SlabConfig::new(targets.clone()), transport)?;
-    let target_by_replica = targets
-        .iter()
-        .map(|target| (target.replica, target))
-        .collect();
+    let snapshot = all_live_snapshot(&fabric)?;
 
-    let probe = probe_slab(&fabric, slab_id, &stripes, &target_by_replica, false)?;
+    let probe = probe_slab(&fabric, slab_id, &stripes, &snapshot, false)?;
 
     assert_eq!(probe.present, [true, false, false, false, false, true]);
     assert!(probe.corrupt_online.is_empty());
@@ -247,19 +252,10 @@ fn assert_probe_keeps_submitted_shard_indices(verify_checksums: bool) -> Result<
         ..ProbeTransport::default()
     });
     let fabric = SlabFabric::new(SlabConfig::new(targets.clone()), transport.clone())?;
-    let target_by_replica = targets
-        .iter()
-        .map(|target| (target.replica, target))
-        .collect();
+    let snapshot = all_live_snapshot(&fabric)?;
 
     assert!(transport.is_healthy(targets[0].replica));
-    let probe = probe_slab(
-        &fabric,
-        slab_id,
-        &stripes,
-        &target_by_replica,
-        verify_checksums,
-    )?;
+    let probe = probe_slab(&fabric, slab_id, &stripes, &snapshot, verify_checksums)?;
     assert!(!transport.is_healthy(targets[0].replica));
     assert_eq!(probe.present, [false, true, false, !verify_checksums]);
     assert_eq!(
@@ -275,16 +271,13 @@ fn assert_probe_keeps_submitted_shard_indices(verify_checksums: bool) -> Result<
 fn probe_returns_fanout_executor_error() -> Result<()> {
     let (targets, stripes) = probe_fixture(SlabId(1), ErasureProfile::RS_4_2, 1);
     let slab_id = stripes[0].location.slab_id;
-    let target_by_replica = targets
-        .iter()
-        .map(|target| (target.replica, target))
-        .collect();
     // The read stub panics without a read response map, triggering the executor's error path.
     let transport = Arc::new(ProbeTransport::default());
     let fabric = SlabFabric::new(SlabConfig::new(targets.clone()), transport)?;
+    let snapshot = all_live_snapshot(&fabric)?;
 
     assert!(matches!(
-        probe_slab(&fabric, slab_id, &stripes, &target_by_replica, true),
+        probe_slab(&fabric, slab_id, &stripes, &snapshot, true),
         Err(Error::OutcomeUnknown(_))
     ));
     Ok(())

@@ -1,5 +1,6 @@
 //! Shard health probing and cluster node counting for `SlabFabric` self-healing.
 
+use super::snapshot::SweepSnapshot;
 use crate::slab::{ShardTransport, SlabFabric, StripeRecord};
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{ChunkId, Error, Result, crypto::ct_eq, exec::global_fanout_pool};
@@ -20,7 +21,7 @@ pub(super) fn probe_slab(
     fabric: &SlabFabric,
     slab_id: SlabId,
     stripes: &[Arc<StripeRecord>],
-    target_by_replica: &BTreeMap<ReplicaId, &ReplicaTarget>,
+    snapshot: &SweepSnapshot,
     verify_checksums: bool,
 ) -> Result<SlabProbe> {
     let Some(first) = stripes.first() else {
@@ -43,9 +44,7 @@ pub(super) fn probe_slab(
 
     for (idx, shard) in shards.iter().enumerate() {
         let rep = ReplicaId(shard.replica);
-        let unhealthy =
-            target_by_replica.get(&rep).is_some_and(|t| t.unhealthy) || !transport.is_healthy(rep);
-        if unhealthy {
+        if !snapshot.is_reachable(rep) {
             missing_or_unreachable.push(idx as u8);
             continue;
         }
