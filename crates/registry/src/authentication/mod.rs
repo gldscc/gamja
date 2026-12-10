@@ -26,4 +26,61 @@ pub trait Authorizer: Send + Sync {
         action: Action,
     ) -> Result<Option<String>>;
     fn challenge(&self, repository: Option<&str>, action: Action) -> String;
+
+    /// Cheap fail-closed admission check for an AWS ECR JSON 1.1 request before its body is
+    /// buffered. Signature-bound authorizers verify the full request in [`Self::authorize_ecr`].
+    async fn admit_ecr(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
+        Ok(self
+            .authorize(peer, headers, None, Action::Discover)
+            .await?
+            .is_some())
+    }
+
+    /// Authorize one AWS ECR JSON 1.1 operation over its fully buffered (signed) body.
+    /// `Ok(None)` means unauthenticated; `Err` means authenticated but denied.
+    async fn authorize_ecr(
+        &self,
+        peer: IpAddr,
+        headers: &HeaderMap,
+        request: &EcrAuthzRequest<'_>,
+    ) -> Result<Option<EcrGrant>> {
+        let mut principal = None;
+        if request.repositories.is_empty() {
+            principal = self.authorize(peer, headers, None, request.action).await?;
+        }
+        for repo in request.repositories {
+            principal = self
+                .authorize(peer, headers, Some(repo), request.action)
+                .await?;
+            if principal.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(principal.map(|principal| EcrGrant {
+            principal,
+            account: DEFAULT_ECR_ACCOUNT.to_owned(),
+        }))
+    }
+}
+
+/// Default ECR registry account (AWS root alias) when the authorizer has no namespace scope.
+pub const DEFAULT_ECR_ACCOUNT: &str = "000000000000";
+
+/// One AWS ECR JSON 1.1 operation to authorize: its wire name (e.g. `"PutImage"`), the
+/// equivalent OCI [`Action`], targeted repositories (empty = account/catalog scope), and
+/// the fully buffered request body (covered by SigV4 payload signing).
+#[derive(Clone, Copy, Debug)]
+pub struct EcrAuthzRequest<'a> {
+    pub operation: &'a str,
+    pub action: Action,
+    pub repositories: &'a [&'a str],
+    pub body: &'a [u8],
+}
+
+/// Authorized ECR caller: stable principal plus the registry account/namespace used for
+/// `registryId` and repository ARNs in wire responses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcrGrant {
+    pub principal: String,
+    pub account: String,
 }

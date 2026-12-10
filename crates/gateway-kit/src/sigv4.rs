@@ -297,6 +297,51 @@ impl GatewaySigV4Authorizer {
         })
     }
 
+    /// Re-validate the live signing session behind a gateway-minted bearer token that was
+    /// bound to an earlier verified SigV4 request (e.g. ECR `GetAuthorizationToken`):
+    /// staleness, live session lookup (revocation/deletion), expiry, and quarantine are
+    /// enforced exactly as for a signed request; the caller verifies its own token binding.
+    pub async fn resume_session_at(
+        &self,
+        access_key: &str,
+        quarantine_mode: QuarantineMode,
+        now_secs: u64,
+    ) -> Result<VerifiedSigV4Session, GatewaySigV4Error> {
+        self.check_sync_freshness()?;
+        let Some(authority) = &self.authority else {
+            return Err(GatewaySigV4Error::NoAuthority);
+        };
+        let session = authority
+            .signing_session(access_key)
+            .await
+            .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?
+            .ok_or(GatewaySigV4Error::UnknownAccessKey)?;
+        if session
+            .credential
+            .expires_at
+            .is_some_and(|exp| exp <= now_secs)
+        {
+            return Err(GatewaySigV4Error::TokenExpired);
+        }
+        let principal = session.credential.principal.as_str();
+        let blocked = match quarantine_mode {
+            QuarantineMode::AlwaysBlock => {
+                authority.is_quarantined(access_key) || authority.is_quarantined(principal)
+            }
+            QuarantineMode::WriteOrConfiguredReads { is_write } => {
+                is_session_quarantined(authority, None, principal, access_key, is_write)
+            }
+        };
+        if blocked {
+            return Err(GatewaySigV4Error::Quarantined);
+        }
+        Ok(VerifiedSigV4Session {
+            access_key: access_key.to_owned(),
+            session,
+            authority: Arc::clone(authority),
+        })
+    }
+
     /// Authorize an already-verified SigV4 session via `Authorizer::authorize` on `spawn_blocking`.
     pub async fn authorize_session(
         &self,

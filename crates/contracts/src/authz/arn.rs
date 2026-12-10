@@ -136,24 +136,26 @@ impl Arn {
     ///
     /// Maps `"root"` to `"000000000000"` for account-scoped services while keeping S3 empty account (`arn:aws:s3:::...`).
     pub fn to_aws_arn(&self) -> String {
-        let canonical = self.canonical_service();
-        let aws_account = if canonical == "s3" {
-            ""
-        } else {
-            let ns = normalize_account_to_namespace(&self.namespace);
-            if ns == "root" {
-                AWS_ROOT_ACCOUNT_ALIAS
-            } else {
-                ns
-            }
-        };
         format!(
             "arn:aws:{}:{}:{}:{}",
-            aws_wire_service(canonical),
+            self.aws_wire_service(),
             self.region,
-            aws_account,
+            self.aws_account(),
             self.resource
         )
+    }
+
+    /// External AWS account field: `"root"` -> `"000000000000"`, empty for S3.
+    pub fn aws_account(&self) -> &str {
+        if self.canonical_service() == "s3" {
+            return "";
+        }
+        let ns = normalize_account_to_namespace(&self.namespace);
+        if ns == "root" {
+            AWS_ROOT_ACCOUNT_ALIAS
+        } else {
+            ns
+        }
     }
 
     /// Construct a canonical S3 bucket ARN (`arn:gamja:s3:::<bucket>`).

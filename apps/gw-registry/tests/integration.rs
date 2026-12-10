@@ -21,6 +21,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[path = "integration/ecr.rs"]
+mod ecr;
+
 use transport::{
     MultiplexServices, ObjectServices, ServerConfig, TableServices,
     bootstrap::write_pki_files_atomic, start_multiplex_tls,
