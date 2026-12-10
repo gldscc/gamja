@@ -1887,6 +1887,7 @@ dependencies = [
  "transport",
  "url",
  "webdav",
+ "xmltree",
  "zeroize",
 ]
 

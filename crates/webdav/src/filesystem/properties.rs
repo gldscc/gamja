@@ -36,7 +36,9 @@ fn split_patch(patch: PropertyPatch) -> (Vec<PropertyChange>, PropertyStatuses) 
     let mut changes = Vec::with_capacity(patch.len());
     let mut statuses = Vec::with_capacity(patch.len());
     for (set, mut p) in patch {
-        let value = p.xml.take().unwrap_or_default();
+        // Keep XML presence in the response metadata while lending its buffer
+        // to the storage patch. This also distinguishes Some(empty) from None.
+        let value = p.xml.as_mut().map(std::mem::take).unwrap_or_default();
         changes.push(PropertyChange {
             set,
             property: FileProperty {
@@ -48,6 +50,19 @@ fn split_patch(patch: PropertyPatch) -> (Vec<PropertyChange>, PropertyStatuses) 
         statuses.push((http::StatusCode::OK, p));
     }
     (changes, statuses)
+}
+
+fn restore_patch_xml(
+    changes: Vec<PropertyChange>,
+    mut statuses: PropertyStatuses,
+) -> PropertyStatuses {
+    debug_assert_eq!(changes.len(), statuses.len());
+    for (change, (_, p)) in changes.into_iter().zip(&mut statuses) {
+        if let Some(xml) = &mut p.xml {
+            *xml = change.property.value;
+        }
+    }
+    statuses
 }
 
 impl Files {
@@ -83,25 +98,26 @@ impl Files {
         let (changes, statuses) = split_patch(patch);
         let node = self.node(&path).await?;
         let scope = self.0.clone();
-        let modified = self
+        let (modified, changes) = self
             .0
             .state()
             .work(move || {
-                scope
+                let modified = scope
                     .state()
                     .files
                     .as_properties()
                     .ok_or(model::Error::InvalidArgument(
                         "file properties unsupported".into(),
                     ))?
-                    .patch_properties(scope.share(), &path, &node.version, &changes)
+                    .patch_properties(scope.share(), &path, &node.version, &changes)?;
+                Ok((modified, changes))
             })
             .await
             .map_err(|e| error(&self.0, e))?;
         self.0
             .publish_node(modified)
             .map_err(|_| FsError::GeneralFailure)?;
-        Ok(statuses)
+        Ok(restore_patch_xml(changes, statuses))
     }
 }
 
@@ -184,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn split_patch_moves_xml_payload_without_cloning_and_preserves_status_metadata() {
+    fn patch_round_trip_moves_xml_payload_without_cloning_and_preserves_status_metadata() {
         let payload = b"<tag>large-xml-payload</tag>".to_vec();
         let payload_ptr = payload.as_ptr();
         let patch = vec![
@@ -206,10 +222,19 @@ mod tests {
                     xml: None,
                 },
             ),
+            (
+                true,
+                DavProp {
+                    name: "empty".into(),
+                    prefix: None,
+                    namespace: None,
+                    xml: Some(Vec::new()),
+                },
+            ),
         ];
 
         let (changes, statuses) = split_patch(patch);
-        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.len(), 3);
         assert!(changes[0].set);
         assert_eq!(changes[0].property.namespace, "urn:example");
         assert_eq!(changes[0].property.name, "author");
@@ -222,17 +247,24 @@ mod tests {
         assert_eq!(changes[1].property.name, "obsolete");
         assert!(changes[1].property.value.is_empty());
 
-        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses.len(), 3);
         assert_eq!(statuses[0].0, StatusCode::OK);
         assert_eq!(statuses[0].1.name, "author");
         assert_eq!(statuses[0].1.prefix.as_deref(), Some("x"));
         assert_eq!(statuses[0].1.namespace.as_deref(), Some("urn:example"));
-        assert!(statuses[0].1.xml.is_none());
+        assert_eq!(statuses[0].1.xml.as_deref(), Some(&[][..]));
 
         assert_eq!(statuses[1].0, StatusCode::OK);
         assert_eq!(statuses[1].1.name, "obsolete");
         assert_eq!(statuses[1].1.prefix, None);
         assert_eq!(statuses[1].1.namespace, None);
         assert!(statuses[1].1.xml.is_none());
+
+        let statuses = restore_patch_xml(changes, statuses);
+        let xml = statuses[0].1.xml.as_ref().unwrap();
+        assert_eq!(xml, b"<tag>large-xml-payload</tag>");
+        assert_eq!(xml.as_ptr(), payload_ptr);
+        assert!(statuses[1].1.xml.is_none());
+        assert_eq!(statuses[2].1.xml.as_deref(), Some(&[][..]));
     }
 }

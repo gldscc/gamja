@@ -1,5 +1,5 @@
 //! Live `gamja-edge` (`PeerRole::Edge`) -> `gw-webdav` cluster HTTP/2 + mTLS hop: WebDAV
-//! `PUT`/`GET`/`PROPFIND` sent over h2c with only `:authority` must pass the gateway's Host,
+//! `PUT`/`GET`/`PROPFIND`/`PROPPATCH` sent over h2c with only `:authority` must pass the gateway's Host,
 //! Origin and CSRF checks exactly as over HTTP/1.1.
 
 use super::{MemCatalog, mount_tables, test_mtls};
@@ -23,6 +23,7 @@ use std::{
 use transport::{
     CatalogServices, FilesServices, MultiplexServices, ServerConfig, start_multiplex_tls,
 };
+use xmltree::Element;
 
 const AUTHORITY: &str = "127.0.0.1:8081";
 const ORIGIN: &str = "https://127.0.0.1:8081";
@@ -58,8 +59,76 @@ async fn send(
     (status, res.into_body().collect().await.unwrap().to_bytes())
 }
 
+async fn assert_proppatch_multistatus(sender: &mut SendRequest<Full<Bytes>>, session: &Session) {
+    let patch = |xml: &'static str| {
+        let mut req = session.request(
+            b"PROPPATCH",
+            "/dav/docs/edge.txt",
+            Bytes::from_static(xml.as_bytes()),
+        );
+        req.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/xml"),
+        );
+        req
+    };
+
+    // Seed a property so the following multi-property patch removes an existing value.
+    let (status, body) = send(
+        sender,
+        patch(
+            r#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:test">
+          <D:set><D:prop><x:obsolete>old</x:obsolete></D:prop></D:set>
+        </D:propertyupdate>"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body:?}");
+    assert!(String::from_utf8_lossy(&body).contains("200 OK"));
+
+    let (status, body) = send(
+        sender,
+        patch(r#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:test">
+          <D:set><D:prop><x:author format="rich">gamja<x:display lang="en">Gamja Storage</x:display></x:author></D:prop></D:set>
+          <D:remove><D:prop><x:obsolete/></D:prop></D:remove>
+        </D:propertyupdate>"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body:?}");
+    let multistatus = Element::parse(body.as_ref()).unwrap();
+    assert_eq!(multistatus.name, "multistatus");
+    assert_eq!(multistatus.namespace.as_deref(), Some("DAV:"));
+    let response = multistatus.get_child(("response", "DAV:")).unwrap();
+    let propstat = response.get_child(("propstat", "DAV:")).unwrap();
+    let status = propstat.get_child(("status", "DAV:")).unwrap();
+    assert_eq!(status.get_text().as_deref(), Some("HTTP/1.1 200 OK"));
+    let prop = propstat.get_child(("prop", "DAV:")).unwrap();
+    assert_eq!(
+        prop.children
+            .iter()
+            .filter_map(|node| node.as_element())
+            .count(),
+        2
+    );
+    let author = prop.get_child(("author", "urn:test")).unwrap();
+    assert_eq!(
+        author.attributes.get("format").map(String::as_str),
+        Some("rich")
+    );
+    assert_eq!(author.get_text().as_deref(), Some("gamja"));
+    let display = author.get_child(("display", "urn:test")).unwrap();
+    assert_eq!(
+        display.attributes.get("lang").map(String::as_str),
+        Some("en")
+    );
+    assert_eq!(display.get_text().as_deref(), Some("Gamja Storage"));
+    let obsolete = prop.get_child(("obsolete", "urn:test")).unwrap();
+    assert!(obsolete.children.is_empty());
+    assert!(obsolete.attributes.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn edge_h2_webdav_propfind_put_get_through_live_edge() -> Result<()> {
+async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result<()> {
     let share = Container {
         kind: ContainerKind::Share,
         name: "docs".into(),
@@ -175,6 +244,7 @@ async fn edge_h2_webdav_propfind_put_get_through_live_edge() -> Result<()> {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, doc);
+    assert_proppatch_multistatus(&mut sender, &session).await;
     let mut propfind = session.request(b"PROPFIND", "/dav/docs/", Bytes::new());
     propfind
         .headers_mut()
