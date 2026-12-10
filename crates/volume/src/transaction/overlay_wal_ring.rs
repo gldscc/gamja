@@ -1,26 +1,26 @@
 //! Embedded `RingWal` backend adapter for [`super::overlay_wal::OverlayWal`].
 
-use super::{
-    delta_overlay::KvOp,
-    overlay_wal::{OverlayEntries, decode_wal_ops},
-};
+use super::{delta_overlay::KvOp, overlay_wal::decode_wal_ops_each};
 use crate::{Error, Result, block_container::RingWal};
 use model::binary::{checked_u32_len, read_u32_le};
 
-pub(super) fn replay_ring(ring: &RingWal) -> Result<(OverlayEntries, u64)> {
-    let mut recovered = OverlayEntries::new();
+pub(super) fn replay_ring_each<F>(ring: &RingWal, mut on_op: F) -> Result<u64>
+where
+    F: FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+{
     let mut last_seq = ring.checkpoint_seq();
-    for (seq, payload) in ring.replay()? {
+    ring.replay_each(|seq, payload| {
         if payload.len() < 4 {
             return Err(Error::Corruption(
                 "truncated embedded overlay WAL frame".into(),
             ));
         }
         let op_count = read_u32_le(&payload[..4])? as usize;
-        decode_wal_ops(&payload[4..], op_count, &mut recovered)?;
+        decode_wal_ops_each(&payload[4..], op_count, &mut on_op)?;
         last_seq = seq;
-    }
-    Ok((recovered, last_seq))
+        Ok(())
+    })?;
+    Ok(last_seq)
 }
 
 pub(super) fn encode_ring_ops<'a, I>(

@@ -25,6 +25,7 @@ pub(super) struct FrameSpan {
 
 pub(super) struct RingState {
     pub delegated: bool,
+    pub recovered: bool,
     pub header: RingWalHeader,
     pub write_pos: u64,
     pub last_seq: u64,
@@ -36,9 +37,24 @@ impl RingState {
     pub(super) fn new_empty(header: RingWalHeader, delegated: bool) -> Self {
         Self {
             delegated,
+            recovered: true,
             header,
             write_pos: 0,
             last_seq: 0,
+            used_bytes: 0,
+            frames: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn new_unrecovered(header: RingWalHeader) -> Self {
+        let write_pos = header.head_offset;
+        let last_seq = header.checkpoint_seq;
+        Self {
+            delegated: false,
+            recovered: false,
+            header,
+            write_pos,
+            last_seq,
             used_bytes: 0,
             frames: VecDeque::new(),
         }
