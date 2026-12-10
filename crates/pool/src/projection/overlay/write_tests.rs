@@ -9,13 +9,20 @@ use contracts::{
     CreateBranchReq,
     branch::{BranchId, BranchScope},
     files::ROOT_INODE,
+    storage::KvDurabilityPort,
     unified_view::{
         CreateProjectionReq, MountProjectionSpec, ProjectionActor, ProjectionId, ProjectionMode,
         ProjectionPort, ProjectionRbacScope, ProjectionSource,
     },
 };
 use model::{Error, Result};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use volume::Limits;
 
 fn rbac() -> ProjectionRbacScope {
@@ -413,5 +420,301 @@ fn child_branch_preserves_historical_overlay_receipt_roots_across_parent_overwri
         vec![historical_op]
     );
     assert!(branch_gc_root_ops(&pool)?.contains(&historical_op));
+    Ok(())
+}
+
+/// Standalone commit bridge that rejects a subsequent batch deterministically before it
+/// is written, or enforces an independent encoded transfer cap.
+#[derive(Default)]
+struct RetirementBridge {
+    committed: AtomicUsize,
+    fail_after: Option<usize>,
+    transfer_limit: Option<usize>,
+}
+
+impl KvDurabilityPort for RetirementBridge {
+    fn tkv1_transfer_limit(&self) -> Option<usize> {
+        self.transfer_limit
+    }
+
+    fn before_write(&self, _scope: u64) -> Result<()> {
+        if self
+            .fail_after
+            .is_some_and(|limit| self.committed.load(Ordering::SeqCst) >= limit)
+        {
+            return Err(Error::Conflict(
+                "injected interruption before retirement batch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, _scope: u64, encoded: &[u8]) -> Result<bool> {
+        if let Some(limit) = self.transfer_limit {
+            contracts::storage::check_tkv1_transfer(encoded.len(), limit)?;
+        }
+        self.committed.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RetirementKind {
+    Overwrite,
+    Unlink,
+    Replace,
+}
+
+fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("interruption.img");
+    let limits = Limits {
+        max_write_operations: 20,
+        ..Limits::default()
+    };
+    let pid = ProjectionId::parse("interrupted-retirement")?;
+    let branch = BranchId::parse("interrupted-b1")?;
+    let actor = ProjectionActor::new("alice", &[]);
+    let full = [b'X'; 112];
+    let (inode, source, expected);
+    {
+        let pool = Pool::create_image(&image, 64 << 20, limits.clone())?;
+        let proj = pool.projection_store();
+        proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
+        inode = proj
+            .create_overlay_file(&pid, ROOT_INODE, "target", 0o644, "alice", &[])?
+            .inode;
+        source = proj
+            .create_overlay_file(&pid, ROOT_INODE, "source", 0o644, "alice", &[])?
+            .inode;
+        if matches!(kind, RetirementKind::Replace) {
+            proj.write_overlay(&pid, source, 0, &full, actor)?;
+        }
+        for i in 0..28 {
+            proj.write_overlay(&pid, inode, i * 4, &[i as u8; 4], actor)?;
+        }
+        let old = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
+        assert_eq!(old.len(), 28);
+        let bridge = Arc::new(RetirementBridge {
+            fail_after: Some(1),
+            ..Default::default()
+        });
+        let interrupted = pool.projection_store().with_durability(bridge.clone());
+        match kind {
+            RetirementKind::Overwrite => {
+                assert_eq!(
+                    interrupted.write_overlay(&pid, inode, 0, &full, actor)?,
+                    full.len() as u64
+                );
+            }
+            RetirementKind::Unlink => {
+                interrupted.unlink_overlay(&pid, ROOT_INODE, "target", "alice", &[])?;
+            }
+            RetirementKind::Replace => {
+                interrupted
+                    .rename_overlay(&pid, ROOT_INODE, "source", ROOT_INODE, "target", actor)?;
+            }
+        }
+        assert_eq!(bridge.committed.load(Ordering::SeqCst), 1);
+
+        let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+        assert_eq!(
+            view.get(&keys::proj_retirement_key(&pid, inode))?,
+            Some(vec![])
+        );
+        let remaining = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
+        let stale_count = remaining.iter().filter(|id| old.contains(id)).count();
+        assert!(stale_count > 0 && stale_count < old.len());
+        expected = match kind {
+            RetirementKind::Overwrite => remaining
+                .into_iter()
+                .filter(|id| !old.contains(id))
+                .collect(),
+            RetirementKind::Unlink => HashSet::new(),
+            RetirementKind::Replace => live_overlay_receipt_ops(&pool, &branch, &pid, source)?
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            expected.len(),
+            usize::from(!matches!(kind, RetirementKind::Unlink))
+        );
+        // Namespace publication, not the success of any later cleanup, determines GC reachability.
+        assert_eq!(branch_gc_root_ops(&pool)?, expected);
+    }
+    let pool = Pool::open(std::slice::from_ref(&image), limits)?;
+    assert_eq!(branch_gc_root_ops(&pool)?, expected);
+    // A child created AFTER the interrupted overwrite must not pin the already-retired
+    // receipt rows that are still physically visible in its parent's index.
+    if matches!(kind, RetirementKind::Overwrite) {
+        BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse("post-interruption-child")?,
+            parent_branch: Some(branch.clone()),
+            scope: BranchScope::Namespace("interrupted".into()),
+            as_of: None,
+        })?;
+    }
+    let proj = pool.projection_store();
+    proj.get_projection(&pid)?; // Reopen the projection; no retry by the former entry name.
+    let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+    assert_eq!(view.get(&keys::proj_retirement_key(&pid, inode))?, None);
+    let remaining: HashSet<_> = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?
+        .into_iter()
+        .collect();
+    match kind {
+        RetirementKind::Overwrite => {
+            assert_eq!(remaining, expected);
+            assert_eq!(read_all(&pool, &pid, inode, full.len() as u64)?, full);
+        }
+        RetirementKind::Unlink => {
+            assert!(remaining.is_empty());
+            assert!(matches!(
+                proj.lookup(&pid, ROOT_INODE, "target", "alice", &[]),
+                Err(Error::NotFound)
+            ));
+        }
+        RetirementKind::Replace => {
+            assert!(remaining.is_empty());
+            assert_eq!(
+                proj.lookup(&pid, ROOT_INODE, "target", "alice", &[])?.inode,
+                source
+            );
+            assert!(matches!(
+                proj.lookup(&pid, ROOT_INODE, "source", "alice", &[]),
+                Err(Error::NotFound)
+            ));
+            assert_eq!(read_all(&pool, &pid, source, full.len() as u64)?, full);
+        }
+    }
+    assert_eq!(branch_gc_root_ops(&pool)?, expected);
+    Ok(())
+}
+
+#[test]
+fn interrupted_overwrite_retirement_resumes_after_reopen() -> Result<()> {
+    assert_interrupted_retirement(RetirementKind::Overwrite)
+}
+
+#[test]
+fn interrupted_unlink_retirement_resumes_after_reopen() -> Result<()> {
+    assert_interrupted_retirement(RetirementKind::Unlink)
+}
+
+#[test]
+fn interrupted_replacement_retirement_resumes_after_reopen() -> Result<()> {
+    assert_interrupted_retirement(RetirementKind::Replace)
+}
+
+#[test]
+fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Result<()> {
+    const CAP: usize = 128 * 1024;
+    for transfer_limited in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("byte-budget.img");
+        let pid = ProjectionId::parse("byte-budget")?;
+        let parent = BranchId::parse("budget-parent")?;
+        let child = BranchId::parse("budget-child")?;
+        let (inode, historical);
+        {
+            let pool = Pool::create_image(&image, 64 << 20, Limits::default())?;
+            let proj = pool.projection_store();
+            proj.create_projection(&cow_projection_req(pid.as_str(), parent.as_str())?)?;
+            inode = proj
+                .create_overlay_file(&pid, ROOT_INODE, "history", 0o644, "alice", &[])?
+                .inode;
+            for i in 0..12 {
+                proj.write_overlay(
+                    &pid,
+                    inode,
+                    i * 4,
+                    &[i as u8; 4],
+                    ProjectionActor::new("alice", &[]),
+                )?;
+            }
+            historical = live_overlay_receipt_ops(&pool, &parent, &pid, inode)?;
+            let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+            let ikey = keys::proj_inode_key(&pid, inode);
+            let node = keys::decode_inode(&view.get(&ikey)?.ok_or(Error::NotFound)?)?;
+            // Vary pre-image sizes without changing the live spans or operation count.
+            // Every receipt fits alone; retiring all 12 with child history cannot fit CAP.
+            for (i, receipt) in keys::inode_receipts(&node).enumerate() {
+                let receipt = receipt?;
+                let key = keys::proj_overlay_receipt_key(&pid, inode, receipt.operation_id.0);
+                view.put_receipt(&key, &receipt, &vec![0xA5; 18 * 1024 + i * 1024])?;
+            }
+            BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+                branch_id: child.clone(),
+                parent_branch: Some(parent.clone()),
+                scope: BranchScope::Namespace("budget".into()),
+                as_of: None,
+            })?;
+        }
+        let limits = Limits {
+            max_write_operations: 128,
+            max_write_bytes: if transfer_limited {
+                Limits::default().max_write_bytes
+            } else {
+                CAP
+            },
+            ..Limits::default()
+        };
+        let pool = Pool::open(std::slice::from_ref(&image), limits)?;
+        let bridge = Arc::new(RetirementBridge {
+            transfer_limit: transfer_limited.then_some(CAP),
+            ..Default::default()
+        });
+        let proj = pool.projection_store().with_durability(bridge.clone());
+        let data = [b'Z'; 48];
+        assert_eq!(
+            proj.write_overlay(&pid, inode, 0, &data, ProjectionActor::new("alice", &[]))?,
+            data.len() as u64
+        );
+        // Even with the child, all 12 retirements plus fixed namespace keys and metadata
+        // fit the 128-operation limit; only their actual bytes force multiple batches.
+        assert!(bridge.committed.load(Ordering::SeqCst) > 2);
+        let parent_ops = live_overlay_receipt_ops(&pool, &parent, &pid, inode)?;
+        assert_eq!(parent_ops.len(), 1);
+        assert_eq!(
+            live_overlay_receipt_ops(&pool, &child, &pid, inode)?,
+            historical
+        );
+        let mut roots: HashSet<_> = historical.iter().copied().collect();
+        roots.insert(parent_ops[0]);
+        assert_eq!(branch_gc_root_ops(&pool)?, roots);
+        assert_eq!(read_all(&pool, &pid, inode, data.len() as u64)?, data);
+        let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+        assert_eq!(view.get(&keys::proj_retirement_key(&pid, inode))?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn append_across_receipt_pages_publishes_once_without_retirement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("paged-append.img"),
+        64 << 20,
+        Limits::default(),
+    )?;
+    let pid = ProjectionId::parse("paged-append")?;
+    let branch = BranchId::parse("paged-append-b1")?;
+    let proj = pool.projection_store();
+    proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
+    let inode = proj
+        .create_overlay_file(&pid, ROOT_INODE, "append", 0o644, "alice", &[])?
+        .inode;
+    let actor = ProjectionActor::new("alice", &[]);
+    for i in 0..=crate::SCAN_PAGE {
+        proj.write_overlay(&pid, inode, i as u64, &[0xA5], actor)?;
+    }
+    let before = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
+    assert_eq!(before.len(), crate::SCAN_PAGE + 1);
+    let bridge = Arc::new(RetirementBridge::default());
+    let proj = pool.projection_store().with_durability(bridge.clone());
+    proj.write_overlay(&pid, inode, before.len() as u64, &[0x5A], actor)?;
+    assert_eq!(bridge.committed.load(Ordering::SeqCst), 1);
+    let after = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(before.iter().all(|id| after.contains(id)));
     Ok(())
 }

@@ -21,11 +21,7 @@ use contracts::{
     },
 };
 use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result};
-use std::{
-    collections::{BTreeSet, HashSet},
-    io::Cursor,
-    sync::Arc,
-};
+use std::{collections::HashSet, io::Cursor, sync::Arc};
 use volume::Store;
 
 /// Borrowed store and durability dependencies for projection overlay metadata mutations.
@@ -80,15 +76,9 @@ pub(in crate::projection) fn write_file_overlay(
     ))?;
 
     let receipt = prepare_and_commit_blob(ctx.blob, ctx.allocator, record, inode_id, data)?;
+    let previous_live = live_receipt_operations(Some(&inode))?;
     let new_span = ProjectedChunkSpan::from_receipt(offset, write_len, &receipt);
     let new_spans = splice_spans(&inode.spans, new_span)?;
-    let retired_receipts = collect_superseded_overlay_receipts(
-        &view,
-        &record.projection_id,
-        inode_id,
-        &inode.spans,
-        &new_spans,
-    )?;
     inode.spans = new_spans;
     inode.size_bytes = inode.size_bytes.max(write_end);
     inode.mtime_secs = now_secs;
@@ -97,17 +87,21 @@ pub(in crate::projection) fn write_file_overlay(
     let rkey =
         keys::proj_overlay_receipt_key(&record.projection_id, inode_id, receipt.operation_id.0);
     let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
-    let max_batch = mutation.max_batch_user_keys()?;
-    let inline_count = retired_receipts.len().min(max_batch.saturating_sub(2));
-    let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(2 + inline_count);
-    ops.push((&ikey, Some(&encoded_inode)));
-    ops.push((&rkey, Some(&rpayload)));
-    for retired in &retired_receipts[..inline_count] {
-        ops.push((retired.as_slice(), None));
-    }
-    mutation.write_batch(&ops)?;
-    if inline_count < retired_receipts.len() {
-        retire_overlay_receipt_keys(&mutation, &retired_receipts[inline_count..], max_batch)?;
+    let live = live_receipt_operations(Some(&inode))?;
+    let fixed: [OverlayOp<'_>; 2] = [(&ikey, Some(&encoded_inode)), (&rkey, Some(&rpayload))];
+    if previous_live.is_subset(&live) {
+        // Appends and partial writes that preserve every previous receipt require no
+        // retirement scan or intent, even for an inode with many receipt pages.
+        mutation.write_batch(&fixed)?;
+    } else {
+        publish_with_retirement(
+            &view,
+            &mutation,
+            &record.projection_id,
+            inode_id,
+            &live,
+            &fixed,
+        )?;
     }
     Ok(write_len)
 }
@@ -195,20 +189,14 @@ pub(in crate::projection) fn unlink_entry_overlay(
         }
     }
 
-    let max_batch = mutation.max_batch_user_keys()?;
-    let rprefix = keys::proj_overlay_receipt_prefix(&record.projection_id, child_id);
-    let (receipt_rows, maybe_more) =
-        scan_overlay_receipt_batch(&view, &rprefix, max_batch.saturating_sub(2))?;
-    let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(2 + receipt_rows.len());
-    ops.push((&dkey, None));
-    ops.push((&ikey, None));
-    for rkey in &receipt_rows {
-        ops.push((rkey.as_slice(), None));
-    }
-    mutation.write_batch(&ops)?;
-    if maybe_more {
-        retire_overlay_receipt_prefix(&view, &mutation, &rprefix, max_batch)?;
-    }
+    publish_with_retirement(
+        &view,
+        &mutation,
+        &record.projection_id,
+        child_id,
+        &HashSet::new(),
+        &[(&dkey, None), (&ikey, None)],
+    )?;
     Ok(())
 }
 
@@ -251,12 +239,9 @@ pub(in crate::projection) fn rename_entry_overlay(
         ));
     }
 
-    let max_batch = mutation.max_batch_user_keys()?;
     let dst_dkey = keys::proj_dentry_key(&record.projection_id, dst_parent, dst_name)?;
     let mut replaced_ikey: Option<Vec<u8>> = None;
-    let mut replaced_receipt_prefix: Option<Vec<u8>> = None;
-    let mut replaced_receipts: Vec<Vec<u8>> = Vec::new();
-    let mut maybe_more_receipts = false;
+    let mut replaced_id = None;
     if let Some(existing_raw) = view.get(&dst_dkey)? {
         let existing_id = decode_inode_id(&existing_raw)?;
         let existing_ikey = keys::proj_inode_key(&record.projection_id, existing_id);
@@ -278,12 +263,7 @@ pub(in crate::projection) fn rename_entry_overlay(
                 return Err(FilesError::NotEmpty.into());
             }
         }
-        let rprefix = keys::proj_overlay_receipt_prefix(&record.projection_id, existing_id);
-        let (inline_receipts, maybe_more) =
-            scan_overlay_receipt_batch(&view, &rprefix, max_batch.saturating_sub(4))?;
-        replaced_receipts = inline_receipts;
-        maybe_more_receipts = maybe_more;
-        replaced_receipt_prefix = Some(rprefix);
+        replaced_id = Some(existing_id);
         replaced_ikey = Some(existing_ikey);
     }
 
@@ -294,19 +274,24 @@ pub(in crate::projection) fn rename_entry_overlay(
 
     let encoded_src = keys::encode_inode(&src_inode)?;
     let src_id_bytes = src_id.to_be_bytes();
-    let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(4 + replaced_receipts.len());
+    let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(4);
     ops.push((&src_dkey, None));
     ops.push((&dst_dkey, Some(&src_id_bytes)));
     ops.push((&src_ikey, Some(&encoded_src)));
     if let Some(ref rip) = replaced_ikey {
         ops.push((rip.as_slice(), None));
     }
-    for rkey in &replaced_receipts {
-        ops.push((rkey.as_slice(), None));
-    }
-    mutation.write_batch(&ops)?;
-    if maybe_more_receipts && let Some(ref rprefix) = replaced_receipt_prefix {
-        retire_overlay_receipt_prefix(&view, &mutation, rprefix, max_batch)?;
+    if let Some(inode_id) = replaced_id {
+        publish_with_retirement(
+            &view,
+            &mutation,
+            &record.projection_id,
+            inode_id,
+            &HashSet::new(),
+            &ops,
+        )?;
+    } else {
+        mutation.write_batch(&ops)?;
     }
     Ok(())
 }
@@ -414,87 +399,172 @@ pub(super) fn splice_spans(
     Ok(out)
 }
 
-fn collect_superseded_overlay_receipts(
-    view: &BranchOverlayView,
-    projection_id: &ProjectionId,
-    inode_id: u64,
-    old_spans: &[ProjectedChunkSpan],
-    new_spans: &[ProjectedChunkSpan],
-) -> Result<Vec<Vec<u8>>> {
-    let mut live_overlay_ops = HashSet::with_capacity(new_spans.len());
-    for span in new_spans {
-        let (receipt, _) = span.decode_receipt()?;
-        if receipt.dataset_id == model::DatasetId::SYSTEM {
-            live_overlay_ops.insert(receipt.operation_id.0);
+type OverlayOp<'a> = (&'a [u8], Option<&'a [u8]>);
+
+/// Inode reachability is also the GC authority, so every committed namespace mutation
+/// retires roots immediately, even if physical index cleanup is interrupted.
+fn live_receipt_operations(inode: Option<&ProjectedInode>) -> Result<HashSet<u128>> {
+    let mut live = HashSet::new();
+    if let Some(inode) = inode {
+        for receipt in keys::inode_receipts(inode) {
+            let receipt = receipt?;
+            if receipt.dataset_id == model::DatasetId::SYSTEM {
+                live.insert(receipt.operation_id.0);
+            }
         }
     }
-    let mut superseded_ops = BTreeSet::new();
-    for span in old_spans {
-        let (receipt, _) = span.decode_receipt()?;
-        if receipt.dataset_id == model::DatasetId::SYSTEM
-            && !live_overlay_ops.contains(&receipt.operation_id.0)
-        {
-            superseded_ops.insert(receipt.operation_id.0);
-        }
-    }
-    let mut retired = Vec::with_capacity(superseded_ops.len());
-    for op_id in superseded_ops {
-        let rkey = keys::proj_overlay_receipt_key(projection_id, inode_id, op_id);
-        if view.get(&rkey)?.is_some() {
-            retired.push(rkey);
-        }
-    }
-    Ok(retired)
+    Ok(live)
 }
 
-fn scan_overlay_receipt_batch(
+struct RetirementPage {
+    retired: Vec<Vec<u8>>,
+    next: Option<Vec<u8>>,
+}
+
+fn retirement_page(
     view: &BranchOverlayView,
     prefix: &[u8],
-    limit: usize,
-) -> Result<(Vec<Vec<u8>>, bool)> {
-    let page_limit = limit.min(MAX_MERGED_SCAN);
-    if page_limit == 0 {
-        return Ok((Vec::new(), true));
+    live: &HashSet<u128>,
+    after: Option<&[u8]>,
+) -> Result<RetirementPage> {
+    let limit = crate::SCAN_PAGE.min(MAX_MERGED_SCAN);
+    let rows = view.scan_merged(prefix, after, limit)?;
+    let next = (rows.len() == limit)
+        .then(|| rows.last().map(|(key, _)| key.clone()))
+        .flatten();
+    let mut retired = Vec::new();
+    for (key, _) in rows {
+        if !live.contains(&keys::decode_overlay_receipt_operation(&key, prefix)?) {
+            retired.push(key);
+        }
     }
-    let rows = view.scan_merged(prefix, None, page_limit)?;
-    let keys: Vec<Vec<u8>> = rows
-        .into_iter()
-        .take_while(|(key, _)| key.starts_with(prefix))
-        .map(|(key, _)| key)
-        .collect();
-    let maybe_more = keys.len() == page_limit;
-    Ok((keys, maybe_more))
+    Ok(RetirementPage { retired, next })
 }
 
-fn retire_overlay_receipt_keys(
+/// Publish the namespace and inline receipt retirement atomically. A durable per-inode
+/// intent is installed in that same batch if any cleanup remains, never as an afterthought.
+fn publish_with_retirement(
+    view: &BranchOverlayView,
     mutation: &OverlayMutation<'_>,
-    receipt_keys: &[Vec<u8>],
-    max_batch: usize,
+    projection_id: &ProjectionId,
+    inode_id: u64,
+    live: &HashSet<u128>,
+    fixed: &[OverlayOp<'_>],
 ) -> Result<()> {
-    let chunk_size = max_batch.max(1);
-    for chunk in receipt_keys.chunks(chunk_size) {
-        let ops: Vec<(&[u8], Option<&[u8]>)> =
-            chunk.iter().map(|key| (key.as_slice(), None)).collect();
-        mutation.write_batch(&ops)?;
+    let prefix = keys::proj_overlay_receipt_prefix(projection_id, inode_id);
+    let page = retirement_page(view, &prefix, live, None)?;
+    let intent = keys::proj_retirement_key(projection_id, inode_id);
+    let mut ops = fixed.to_vec();
+    ops.extend(page.retired.iter().map(|key| (key.as_slice(), None)));
+    let deferred = mutation.write_batch_with_deferred(
+        &ops,
+        fixed.len(),
+        (&intent, Some(&[])),
+        page.next.is_some(),
+    )?;
+    if deferred {
+        // Namespace publication already succeeded. Never turn a cleanup failure into a
+        // failed write/unlink/rename: the persisted intent owns the remaining work.
+        report_retirement_result(
+            projection_id,
+            drain_retirement(view, mutation, projection_id, inode_id),
+        );
     }
     Ok(())
 }
 
-fn retire_overlay_receipt_prefix(
+fn drain_retirement(
     view: &BranchOverlayView,
     mutation: &OverlayMutation<'_>,
-    prefix: &[u8],
-    max_batch: usize,
+    projection_id: &ProjectionId,
+    inode_id: u64,
 ) -> Result<()> {
-    let page_limit = max_batch.clamp(1, MAX_MERGED_SCAN);
+    let inode = view
+        .get(&keys::proj_inode_key(projection_id, inode_id))?
+        .map(|raw| keys::decode_inode(&raw))
+        .transpose()?;
+    let live = live_receipt_operations(inode.as_ref())?;
+    let prefix = keys::proj_overlay_receipt_prefix(projection_id, inode_id);
+    let mut after = None;
     loop {
-        let (keys, _) = scan_overlay_receipt_batch(view, prefix, page_limit)?;
-        if keys.is_empty() {
+        let page = retirement_page(view, &prefix, &live, after.as_deref())?;
+        let ops: Vec<OverlayOp<'_>> = page
+            .retired
+            .iter()
+            .map(|key| (key.as_slice(), None))
+            .collect();
+        let mut remaining = ops.as_slice();
+        while !remaining.is_empty() {
+            let accepted = mutation.write_batch_prefix(remaining)?;
+            remaining = &remaining[accepted..];
+        }
+        let Some(next) = page.next else { break };
+        after = Some(next);
+    }
+    let intent = keys::proj_retirement_key(projection_id, inode_id);
+    mutation.write_batch_prefix(&[(&intent, None)])?;
+    Ok(())
+}
+
+/// Reopen recovery of pending retirement intents. Also used by normal projection lookup:
+/// a follower unable to perform maintenance can still read the committed namespace.
+pub(in crate::projection) fn resume_receipt_retirements(
+    ctx: OverlayStoreContext<'_>,
+    record: &ProjectionRef,
+) {
+    let ProjectionMode::CowBranchOverlay { branch_id } = &record.mode else {
+        return;
+    };
+    let result = (|| {
+        let prefix = keys::proj_retirement_prefix(&record.projection_id);
+        // Retirement intents belong to the writing branch. Avoid resolving its overlay
+        // and ancestry on ordinary lookups when no local intent key has ever existed.
+        let local_prefix = branch::keys::branch_overlay_key(branch_id, &prefix)?;
+        if !ctx.store.snapshot()?.may_contain_prefix(&local_prefix) {
             return Ok(());
         }
-        let ops: Vec<(&[u8], Option<&[u8]>)> =
-            keys.iter().map(|key| (key.as_slice(), None)).collect();
-        mutation.write_batch(&ops)?;
+        let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
+            .with_bridge(Arc::clone(ctx.durability));
+        if view.scan_merged(&prefix, None, 1)?.is_empty() {
+            return Ok(());
+        }
+        let mutation = view.begin_mutation();
+        let mut after = None;
+        loop {
+            let rows = view.scan_merged(
+                &prefix,
+                after.as_deref(),
+                crate::SCAN_PAGE.min(MAX_MERGED_SCAN),
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for (key, value) in rows {
+                if !value.is_empty() {
+                    return Err(Error::Corruption(
+                        "nonempty projection retirement intent".into(),
+                    ));
+                }
+                let inode = keys::decode_retirement_inode(&key, &prefix)?;
+                drain_retirement(&view, &mutation, &record.projection_id, inode)?;
+                after = Some(key);
+            }
+        }
+        Ok(())
+    })();
+    report_retirement_result(&record.projection_id, result);
+}
+
+fn report_retirement_result(projection_id: &ProjectionId, result: Result<()>) {
+    if let Err(error) = result {
+        model::log::warn(
+            "gamja-pool",
+            "projection receipt retirement deferred",
+            &[
+                model::log::Field::display("projection_id", projection_id),
+                model::log::Field::display("error", &error),
+            ],
+        );
     }
 }
 

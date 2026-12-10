@@ -3,11 +3,13 @@
 
 use super::keys as pool_keys;
 use crate::{
+    projection::keys as projection_keys,
     roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
     scan_prefix_paged,
 };
 use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
-use model::Result;
+use model::{Error, Result};
+use std::collections::HashSet;
 use volume::Snapshot;
 
 /// Return the highest `base_generation` pinned by any active branch (`\x82branch_pin/`).
@@ -93,8 +95,32 @@ fn visit_overlay_receipts(
     prefix: &[u8],
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    scan_prefix_paged(source, prefix).visit(|_, value| {
-        if let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)?
+    scan_prefix_paged(source, prefix).visit(|key, value| {
+        let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)? else {
+            return Ok(());
+        };
+        let user_key = match prefix {
+            keys::OVERLAY => keys::decode_branch_overlay_key(key)?.1,
+            keys::HIST => keys::decode_branch_hist_key(key)?.0,
+            keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
+            _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
+        };
+        if projection_keys::is_inode_record_key(user_key) {
+            // The atomic namespace mutation changes reachability immediately. A pending
+            // retirement intent may leave receipt index rows behind, but those rows are never
+            // independent roots. Historical inode pre-images retain every pinned child's data.
+            let inode = projection_keys::decode_inode(payload)?;
+            let mut seen = HashSet::new();
+            for receipt in projection_keys::inode_receipts(&inode) {
+                let receipt = receipt?;
+                if seen.insert((receipt.dataset_id, receipt.operation_id)) {
+                    emit(RootReference {
+                        receipt,
+                        reason: RootReason::Live,
+                    })?;
+                }
+            }
+        } else if !projection_keys::is_overlay_receipt_record_key(user_key)
             && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
         {
             emit(RootReference {

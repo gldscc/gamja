@@ -87,7 +87,18 @@ impl ProjectionStore {
         let raw = snap
             .get(&keys::proj_meta_key(projection_id))?
             .ok_or(Error::NotFound)?;
-        keys::decode_projection_ref(&raw)
+        let record = keys::decode_projection_ref(&raw)?;
+        drop(snap);
+        // The first access after reopen resumes any interrupted index retirement using
+        // the configured durability port. Read-only/fenced handles remain readable.
+        overlay::resume_receipt_retirements(
+            overlay::OverlayStoreContext {
+                store: &self.store,
+                durability: &self.durability,
+            },
+            &record,
+        );
+        Ok(record)
     }
 
     /// List all mounted projections ordered by `projection_id`.

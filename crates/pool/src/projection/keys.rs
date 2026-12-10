@@ -11,7 +11,7 @@ use contracts::{
     },
 };
 use model::{
-    Error, Result,
+    Error, PreparedReceipt, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
@@ -116,16 +116,60 @@ pub fn proj_overlay_receipt_key(id: &ProjectionId, inode: u64, op_id: u128) -> V
     key
 }
 
+/// Projection-owned durable receipt retirement intents, keyed by inode (including deleted inodes).
+/// `\x82proj_inode/<projection_id>\0c`
+pub(crate) fn proj_retirement_prefix(id: &ProjectionId) -> Vec<u8> {
+    let mut key = proj_inode_prefix(id);
+    key.push(b'c');
+    key
+}
+
+/// `\x82proj_inode/<projection_id>\0c<inode_u64_be>`: an empty value denotes pending retirement.
+pub(crate) fn proj_retirement_key(id: &ProjectionId, inode: u64) -> Vec<u8> {
+    let mut key = proj_retirement_prefix(id);
+    key.extend_from_slice(&inode.to_be_bytes());
+    key
+}
+
+pub(crate) fn decode_retirement_inode(key: &[u8], prefix: &[u8]) -> Result<u64> {
+    let suffix = key
+        .strip_prefix(prefix)
+        .ok_or_else(|| Error::Corruption("invalid projection retirement key".into()))?;
+    model::binary::read_u64_be(suffix)
+}
+
+pub(crate) fn decode_overlay_receipt_operation(key: &[u8], prefix: &[u8]) -> Result<u128> {
+    let suffix = key
+        .strip_prefix(prefix)
+        .ok_or_else(|| Error::Corruption("invalid projection receipt key".into()))?;
+    model::binary::read_u128_be(suffix)
+}
+
+fn projection_record_suffix(key: &[u8]) -> Option<&[u8]> {
+    let rest = key.strip_prefix(PROJ_INODE_PREFIX)?;
+    let sep = rest.iter().position(|&b| b == 0)?;
+    Some(&rest[sep + 1..])
+}
+
 /// Returns `true` if `key` encodes a `\x82proj_inode/<id>\0i<inode_u64_be>` record.
 pub fn is_inode_record_key(key: &[u8]) -> bool {
-    let Some(rest) = key.strip_prefix(PROJ_INODE_PREFIX) else {
-        return false;
-    };
-    let Some(sep) = rest.iter().position(|&b| b == 0) else {
-        return false;
-    };
-    let suffix = &rest[sep + 1..];
-    suffix.len() == 9 && suffix[0] == b'i'
+    projection_record_suffix(key).is_some_and(|suffix| suffix.len() == 9 && suffix[0] == b'i')
+}
+
+pub(crate) fn is_overlay_receipt_record_key(key: &[u8]) -> bool {
+    projection_record_suffix(key)
+        .is_some_and(|suffix| suffix.len() == 26 && suffix[0] == b'r' && suffix[9] == 0)
+}
+
+/// The inode span list is the reachability authority for projection overlay receipts.
+/// Both cleanup replay and GC (including branch history) derive roots from this iterator.
+pub(crate) fn inode_receipts(
+    inode: &ProjectedInode,
+) -> impl Iterator<Item = Result<PreparedReceipt>> + '_ {
+    inode
+        .spans
+        .iter()
+        .map(|span| span.decode_receipt().map(|(receipt, _)| receipt))
 }
 
 /// Decode `<name>` from a `\x82proj_inode/<id>\0d<parent_be>\0<name>` key.
