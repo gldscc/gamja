@@ -31,9 +31,32 @@ const DEFAULT_SLAB_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SyncedTopology {
     peers: HashMap<ReplicaId, SocketAddr>,
+    inventory: TargetInventory,
+    // Last accepted allocation, used for no-op detection, not as allocator input.
     targets: Vec<ReplicaTarget>,
     last_unavailable: HashSet<ReplicaId>,
     last_revision: u64,
+}
+
+#[derive(Default)]
+struct TargetInventory {
+    canonical: Vec<ReplicaTarget>,
+    quarantined: Vec<ReplicaTarget>,
+}
+
+impl SyncedTopology {
+    fn new(peers: HashMap<ReplicaId, SocketAddr>, targets: Vec<ReplicaTarget>) -> Self {
+        Self {
+            peers,
+            inventory: TargetInventory {
+                canonical: targets.clone(),
+                quarantined: Vec::new(),
+            },
+            targets,
+            last_unavailable: HashSet::new(),
+            last_revision: 0,
+        }
+    }
 }
 
 /// Combined live `SlabFabric` + RPC extension handles owned by `StoragePlane`.
@@ -177,12 +200,7 @@ impl SlabPlane {
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook,
-            last_synced: Mutex::new(SyncedTopology {
-                peers: peer_addrs,
-                targets,
-                last_unavailable: HashSet::new(),
-                last_revision: 0,
-            }),
+            last_synced: Mutex::new(SyncedTopology::new(peer_addrs, targets)),
         })
     }
 
@@ -268,17 +286,29 @@ impl SlabPlane {
             // Only a complete, representable controller inventory may recover placement.
             return;
         }
-        let mut targets = last.targets.clone();
-        self.merge_local_targets(&mut targets, &mut []);
-        if let Err(err) = assign_unique_target_pools(&mut targets) {
-            self.block_topology(&err);
-            return;
-        }
-        targets.sort_by_key(|t| t.replica);
+        let targets = match self.allocate_targets(&last.inventory) {
+            Ok(targets) => targets,
+            Err(err) => {
+                self.block_topology(&err);
+                return;
+            }
+        };
         match self.fabric.update_targets(targets.clone(), None) {
             Ok(()) => last.targets = targets,
             Err(err) => self.block_topology(&err),
         }
+    }
+
+    fn allocate_targets(&self, inventory: &TargetInventory) -> Result<Vec<ReplicaTarget>> {
+        let mut targets = inventory.canonical.clone();
+        let mut quarantined = inventory.quarantined.clone();
+        self.merge_local_targets(&mut targets, &mut quarantined);
+        // Always allocate from unmodified claims: canonical and bootstrap
+        // targets have priority over quarantine, including on local mounts.
+        targets.extend(quarantined);
+        assign_unique_target_pools(&mut targets)?;
+        targets.sort_by_key(|t| t.replica);
+        Ok(targets)
     }
 
     fn merge_local_targets(
@@ -365,8 +395,8 @@ impl SlabPlane {
         }
 
         let mut peers = HashMap::new();
-        let mut targets = Vec::with_capacity(agents.len());
-        let mut quarantined = Vec::new();
+        let mut inventory = TargetInventory::default();
+        inventory.canonical.reserve(agents.len());
         let mut saw_local = false;
         for agent in agents {
             let is_local = agent.replica_id == self.local_target.replica;
@@ -378,7 +408,7 @@ impl SlabPlane {
                 peers.insert(agent.replica_id, addr);
             }
             match replica_target_from_agent(agent, AgentTargetOptions { force_unhealthy }) {
-                Ok(target) => targets.push(target),
+                Ok(target) => inventory.canonical.push(target),
                 Err(err) => {
                     model::log::warn(
                         "gamja-agent",
@@ -390,7 +420,7 @@ impl SlabPlane {
                         ],
                     );
                     match quarantined_topology_target(agent) {
-                        Ok(target) => quarantined.push(target),
+                        Ok(target) => inventory.quarantined.push(target),
                         Err(err) => {
                             self.block_topology(&err);
                             return;
@@ -400,17 +430,15 @@ impl SlabPlane {
             }
         }
         if !saw_local {
-            targets.push(self.local_target.clone());
+            inventory.canonical.push(self.local_target.clone());
         }
-        self.merge_local_targets(&mut targets, &mut quarantined);
-        // Resolve all live pool claims first, exactly as Controller does when it
-        // skips invalid records. Quarantine must never steal a live pool ID.
-        targets.extend(quarantined);
-        if let Err(err) = assign_unique_target_pools(&mut targets) {
-            self.block_topology(&err);
-            return;
-        }
-        targets.sort_by_key(|t| t.replica);
+        let targets = match self.allocate_targets(&inventory) {
+            Ok(targets) => targets,
+            Err(err) => {
+                self.block_topology(&err);
+                return;
+            }
+        };
 
         let expected_unhealthy: HashSet<ReplicaId> = targets
             .iter()
@@ -422,11 +450,13 @@ impl SlabPlane {
             && last.targets == targets
             && self.fabric.unhealthy_replicas_snapshot() == expected_unhealthy
         {
+            last.inventory = inventory;
             return;
         }
         self.transport.update_peers(peers.clone());
         match self.fabric.update_targets(targets.clone(), None) {
             Ok(()) => {
+                last.inventory = inventory;
                 last.peers = peers;
                 last.targets = targets;
             }
@@ -664,12 +694,7 @@ mod tests {
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook: Arc::new(ArcSwapOption::empty()),
-            last_synced: Mutex::new(SyncedTopology {
-                peers: peer_addrs,
-                targets: vec![test_target(2, 100)],
-                last_unavailable: HashSet::new(),
-                last_revision: 0,
-            }),
+            last_synced: Mutex::new(SyncedTopology::new(peer_addrs, vec![test_target(2, 100)])),
         };
 
         let mk_agent = |id: u8, role: contracts::replication::ReplicaRole, port: u16| AgentRecord {
@@ -824,12 +849,7 @@ mod tests {
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook: Arc::new(ArcSwapOption::empty()),
-            last_synced: Mutex::new(SyncedTopology {
-                peers: peer_addrs,
-                targets,
-                last_unavailable: HashSet::new(),
-                last_revision: 0,
-            }),
+            last_synced: Mutex::new(SyncedTopology::new(peer_addrs, targets)),
         };
 
         let mk_agent =
@@ -949,12 +969,7 @@ mod tests {
             local_target: local_target.clone(),
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook: Arc::new(ArcSwapOption::empty()),
-            last_synced: Mutex::new(SyncedTopology {
-                peers: HashMap::new(),
-                targets: vec![local_target],
-                last_unavailable: HashSet::new(),
-                last_revision: 0,
-            }),
+            last_synced: Mutex::new(SyncedTopology::new(HashMap::new(), vec![local_target])),
         };
 
         let mk_agent = |id: u8,
@@ -1163,12 +1178,7 @@ mod tests {
             local_target: local_target.clone(),
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook: Arc::new(ArcSwapOption::empty()),
-            last_synced: Mutex::new(SyncedTopology {
-                peers: HashMap::new(),
-                targets: vec![local_target],
-                last_unavailable: HashSet::new(),
-                last_revision: 0,
-            }),
+            last_synced: Mutex::new(SyncedTopology::new(HashMap::new(), vec![local_target])),
         };
 
         let valid_local = AgentRecord {
@@ -1275,7 +1285,14 @@ mod tests {
 
         // Exhausted fallback must also block an already healthy two-node
         // fabric, regardless of where the invalid record occurs in inventory.
-        for agents in [exhausted, [valid_local, occupying_peer, invalid_peer]] {
+        for agents in [
+            exhausted,
+            [
+                valid_local.clone(),
+                occupying_peer.clone(),
+                invalid_peer.clone(),
+            ],
+        ] {
             plane.sync_from_agents(&healthy_inventory, None, 3);
             assert_eq!(
                 fabric.current_profile()?,
@@ -1301,6 +1318,65 @@ mod tests {
             fabric.current_profile()?,
             replication::slab::ErasureProfile::RS_1_1
         );
+
+        // A newly mounted local target claims the quarantine's current pool.
+        // Its own fallback is occupied by another valid controller record;
+        // the only representable allocation moves quarantine to its fallback.
+        let mut added_local = test_target(4, 100);
+        added_local.node = plane.local_target.node.clone();
+        added_local.rack = plane.local_target.rack.clone();
+        let mut quarantined = invalid_peer;
+        quarantined.pool_id = added_local.pool.clone();
+        let mut fallback_owner = occupying_peer;
+        fallback_owner.pool_id = added_local.replica.to_hex();
+        let inventory = [valid_local, quarantined.clone(), fallback_owner.clone()];
+        plane.sync_from_agents(&inventory, None, 5);
+        assert!(!fabric.is_placement_blocked());
+        assert_eq!(
+            fabric
+                .topology_snapshot()?
+                .targets()
+                .iter()
+                .find(|t| t.replica == quarantined.replica_id)
+                .unwrap()
+                .pool,
+            added_local.pool
+        );
+        // Simulate local disk registration immediately before its target refresh.
+        plane
+            .extra_local_targets
+            .lock()
+            .insert(added_local.replica, added_local.clone());
+        plane.refresh_local_targets();
+        assert!(!fabric.is_placement_blocked());
+        let refreshed = fabric.topology_snapshot()?;
+        let targets = refreshed.targets();
+        assert_eq!(targets.len(), 4);
+        assert_eq!(
+            targets.iter().find(|t| t.replica == added_local.replica),
+            Some(&added_local)
+        );
+        let quarantine = targets
+            .iter()
+            .find(|t| t.replica == quarantined.replica_id)
+            .unwrap();
+        assert_eq!(quarantine.pool, quarantined.replica_id.to_hex());
+        assert!(quarantine.unhealthy);
+        assert_eq!(
+            targets
+                .iter()
+                .find(|t| t.replica == fallback_owner.replica_id)
+                .unwrap()
+                .pool,
+            fallback_owner.pool_id
+        );
+        assert_eq!(
+            fabric.current_profile()?,
+            replication::slab::ErasureProfile::RS_1_1
+        );
+        // Full sync and local refresh must allocate the exact same topology.
+        plane.sync_from_agents(&inventory, None, 6);
+        assert_eq!(fabric.topology_snapshot()?.targets(), targets);
         Ok(())
     }
 }
