@@ -29,6 +29,10 @@ max-threads = 4
 # disk I/O and FD pressure while allowing 2 concurrent tests on >= 4-vCPU runners.
 max-threads = 4
 
+[test-groups.ci-metrics-serial]
+# Serializes bench::ci_metrics (paired with threads-required = 2) while respecting the sync guard rule that max-threads is never 1.
+max-threads = 2
+
 [profile.default]
 test-threads = "num-cpus"
 retries = 0
@@ -94,6 +98,11 @@ filter = """
 ))
 """
 test-group = "multi-node-durability"
+threads-required = 2
+
+[[profile.default.overrides]]
+filter = 'binary_id(bench::ci_metrics)'
+test-group = 'ci-metrics-serial'
 threads-required = 2
 
 [profile.fast]
