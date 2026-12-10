@@ -9,6 +9,9 @@
 
 mod probe;
 mod repair;
+mod snapshot;
+#[cfg(test)]
+mod snapshot_tests;
 #[cfg(test)]
 mod tests;
 mod throttle;
@@ -21,15 +24,15 @@ use contracts::{
     replication::{BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, StripeHealth},
     slab::{SlabId, SlabLoc},
 };
-use model::{BandwidthBucket, Result, exec::global_fanout_pool};
+use model::{BandwidthBucket, Result};
 use parking_lot::Mutex;
-use placement::replication::ReplicaTarget;
 use probe::{SlabProbe, count_cluster_nodes, probe_slab};
 use repair::{
     HealAssignment, PlanSlabInput, PushedSlab, plan_slab_assignments, reconstruct_and_push_slab,
 };
+use snapshot::SweepSnapshot;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     sync::{Arc, atomic::AtomicU32},
 };
 
@@ -39,9 +42,7 @@ pub use model::time::{Clock, SystemClock};
 pub use throttle::{REBALANCE_BYTES_PER_MBPS, RebalanceThrottle};
 
 struct ReconcileSlabCtx<'a> {
-    targets: &'a [ReplicaTarget],
-    target_by_replica: &'a BTreeMap<ReplicaId, &'a ReplicaTarget>,
-    cluster_map: &'a placement::ClusterMap,
+    snapshot: &'a SweepSnapshot,
     placement_policy: &'a placement::PlacementPolicy,
     now_ms: u64,
 }
@@ -183,14 +184,12 @@ impl SelfHealer {
         let Some(first) = stripes.first() else {
             return Err(model::Error::NotFound);
         };
-        let targets = self.probe_live_targets();
-        let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
-            targets.iter().map(|t| (t.replica, t)).collect();
+        let snapshot = SweepSnapshot::capture(&self.fabric)?;
         let probe = probe_slab(
             &self.fabric,
             slab_id,
             &stripes,
-            &target_by_replica,
+            &snapshot,
             self.policy.verify_checksums_on_scrub,
         )?;
         if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
@@ -214,10 +213,12 @@ impl SelfHealer {
     pub fn sweep(&self) -> Result<ReconcileReport> {
         let _sweep = self.sweep_lock.lock();
         let mut report = ReconcileReport::default();
-        let targets = self.probe_live_targets();
+        // One immutable topology + liveness snapshot drives brakes, probing, planning, and
+        // candidate acceptance for this whole tick.
+        let snapshot = SweepSnapshot::capture(&self.fabric)?;
 
         // Safety Brake #1: Max Down-Node Ratio Circuit Breaker (before any shard reads).
-        let (unhealthy_nodes, total_nodes) = count_cluster_nodes(&targets);
+        let (unhealthy_nodes, total_nodes) = count_cluster_nodes(snapshot.targets());
         if self
             .policy
             .exceeds_unhealthy_ratio(unhealthy_nodes, total_nodes)
@@ -240,18 +241,9 @@ impl SelfHealer {
             return Ok(report);
         }
 
-        let cluster_map = self
-            .fabric
-            .cluster_map_snapshot()
-            .inspect_err(|_| self.mark_pass_incomplete())?;
         let placement_policy = self.fabric.placement_policy();
-        let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
-            targets.iter().map(|t| (t.replica, t)).collect();
-
         let ctx = ReconcileSlabCtx {
-            targets: &targets,
-            target_by_replica: &target_by_replica,
-            cluster_map: &cluster_map,
+            snapshot: &snapshot,
             placement_policy: &placement_policy,
             now_ms,
         };
@@ -282,35 +274,6 @@ impl SelfHealer {
 
         self.record_last_report(&report);
         Ok(report)
-    }
-
-    /// Snapshot targets and incorporate transport liveness probes so peer drops are visible even
-    /// without a Controller revision bump.
-    fn probe_live_targets(&self) -> Vec<ReplicaTarget> {
-        let mut targets = self.fabric.targets_snapshot();
-        let transport = Arc::clone(self.fabric.transport());
-        let check_reps: Vec<ReplicaId> = targets
-            .iter()
-            .filter(|t| !t.unhealthy)
-            .map(|t| t.replica)
-            .collect();
-        let probe_res = global_fanout_pool()
-            .map(check_reps, move |rep| {
-                let alive =
-                    transport.is_healthy(rep) && transport.describe_slab(rep, SlabId(1)).is_ok();
-                (rep, alive)
-            })
-            .unwrap_or_default();
-        let dead: HashSet<ReplicaId> = probe_res
-            .into_iter()
-            .filter_map(|(rep, alive)| (!alive).then_some(rep))
-            .collect();
-        for t in &mut targets {
-            if dead.contains(&t.replica) {
-                t.unhealthy = true;
-            }
-        }
-        targets
     }
 
     fn fetch_next_slab_batch(&self) -> (Vec<SlabId>, bool) {
@@ -354,7 +317,7 @@ impl SelfHealer {
             &self.fabric,
             slab_id,
             &stripes,
-            ctx.target_by_replica,
+            ctx.snapshot,
             self.policy.verify_checksums_on_scrub,
         ) {
             Ok(probe) => probe,
@@ -415,9 +378,7 @@ impl SelfHealer {
 
         let epoch = self.fabric.cas_index().epoch().max(1);
         let assignments = match plan_slab_assignments(&PlanSlabInput {
-            targets: ctx.targets,
-            target_by_replica: ctx.target_by_replica,
-            cluster_map: ctx.cluster_map,
+            snapshot: ctx.snapshot,
             policy: ctx.placement_policy,
             location: &location,
             shard_bytes: shard_bytes_sum,

@@ -186,7 +186,7 @@ pub fn plan_placement_with_policy(
 
         let owned_map;
         let map = match cluster_map {
-            Some(existing) if existing.targets().len() == targets.len() => existing,
+            Some(existing) if existing.covers_membership(targets) => existing,
             _ => {
                 owned_map = ClusterMap::build(1, targets.to_vec(), Default::default())?;
                 &owned_map

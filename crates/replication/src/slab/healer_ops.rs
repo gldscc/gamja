@@ -51,13 +51,19 @@ impl ErasureProfile {
 }
 
 impl SlabFabric {
-    /// Snapshot the cached [`ClusterMap`] for replacement planning, or build one on demand.
-    pub fn cluster_map_snapshot(&self) -> Result<ClusterMap> {
+    /// Capture the control-plane topology revision under one config read as a [`ClusterMap`]
+    /// whose targets are exactly the configured targets, stamped with the cached map's epoch
+    /// and overrides (its provenance). A cached map whose precomputed target state disagrees
+    /// with the configured targets is rebuilt rather than trusted.
+    pub fn topology_snapshot(&self) -> Result<ClusterMap> {
         let cfg = self.config.read();
-        if let Some(map) = &cfg.cluster_map {
-            return Ok(map.clone());
+        match &cfg.cluster_map {
+            Some(map) if map.targets() == cfg.targets.as_slice() => Ok(map.clone()),
+            Some(map) => {
+                ClusterMap::build(map.epoch(), cfg.targets.clone(), map.overrides().clone())
+            }
+            None => ClusterMap::build(1, cfg.targets.clone(), Default::default()),
         }
-        ClusterMap::build(1, cfg.targets.clone(), Default::default())
     }
 
     /// Return the active [`ErasureProfile`] for the current cluster topology and [`PlacementPolicy`].

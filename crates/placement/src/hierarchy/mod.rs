@@ -85,6 +85,21 @@ impl ClusterMap {
         &self.tree
     }
 
+    /// Whether this map was built over exactly the replica membership of `targets`
+    /// (same replica set bound to the same nodes, order-insensitive).
+    pub fn covers_membership(&self, targets: &[ReplicaTarget]) -> bool {
+        if self.targets.len() != targets.len() {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        targets.iter().all(|target| {
+            seen.insert(target.replica)
+                && self
+                    .target_by_replica(target.replica)
+                    .is_some_and(|mapped| mapped.node == target.node)
+        })
+    }
+
     /// Look up a target by `ReplicaId` in `O(log N)`.
     pub fn target_by_replica(&self, replica: ReplicaId) -> Option<&ReplicaTarget> {
         self.tree

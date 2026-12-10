@@ -1,18 +1,15 @@
 //! Replacement planning via `ClusterMap::plan_replacement`, EC reconstruction via
 //! `SlabFabric::reconstruct_stripe_shards`, and verified shard repair/relocation.
 
-use super::probe::SlabProbe;
+use super::{probe::SlabProbe, snapshot::SweepSnapshot};
 use crate::slab::{SlabFabric, StripeRecord};
 use contracts::{
     replication::{BrakeReason, ReplicaId},
     slab::{ShardLoc, SlabId, SlabLoc},
 };
 use model::{ChunkId, Error, Result, crypto::ct_eq};
-use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use placement::PlacementPolicy;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct HealAssignment {
     pub(super) shard_idx: u8,
@@ -31,9 +28,7 @@ pub(super) struct PushedSlab {
 }
 
 pub(super) struct PlanSlabInput<'a> {
-    pub(super) targets: &'a [ReplicaTarget],
-    pub(super) target_by_replica: &'a BTreeMap<ReplicaId, &'a ReplicaTarget>,
-    pub(super) cluster_map: &'a ClusterMap,
+    pub(super) snapshot: &'a SweepSnapshot,
     pub(super) policy: &'a PlacementPolicy,
     pub(super) location: &'a SlabLoc,
     pub(super) shard_bytes: u64,
@@ -46,9 +41,7 @@ pub(super) fn plan_slab_assignments(
     input: &PlanSlabInput<'_>,
 ) -> Result<std::result::Result<Vec<HealAssignment>, BrakeReason>> {
     let PlanSlabInput {
-        targets,
-        target_by_replica,
-        cluster_map,
+        snapshot,
         policy,
         location,
         shard_bytes,
@@ -58,11 +51,7 @@ pub(super) fn plan_slab_assignments(
     } = *input;
     let mut assignments = Vec::new();
     let mut need_relocation = Vec::new();
-    let healthy_online = |rep: ReplicaId| {
-        target_by_replica
-            .get(&rep)
-            .is_some_and(|t| !t.unhealthy && !t.draining)
-    };
+    let healthy_online = |rep: ReplicaId| snapshot.is_eligible(rep);
 
     for &idx in &probe.corrupt_online {
         let Some(shard) = location.shards.get(usize::from(idx)) else {
@@ -96,7 +85,7 @@ pub(super) fn plan_slab_assignments(
                 .map(|s| ReplicaId(s.replica))
         })
         .collect();
-    match cluster_map.plan_replacement(
+    match snapshot.cluster_map().plan_replacement(
         location,
         shard_bytes.max(1),
         epoch.max(1),
@@ -105,10 +94,11 @@ pub(super) fn plan_slab_assignments(
         &exclude,
     ) {
         Ok(planned) => {
-            let all_known = planned
+            // Acceptance reads the same snapshot the plan was drawn from.
+            let all_eligible = planned
                 .iter()
-                .all(|p| targets.iter().any(|t| t.replica == p.target.replica));
-            if !all_known {
+                .all(|p| snapshot.is_eligible(p.target.replica));
+            if !all_eligible {
                 return Ok(Err(BrakeReason::InsufficientHealthyTargets));
             }
             for p in planned {
@@ -319,7 +309,11 @@ mod tests {
     use crate::placement_policy_from_record;
     use crate::test_support::make_target;
     use contracts::{controller::PlacementPolicyRecord, slab::ShardLoc};
-    use placement::replication::plan_shard_replacement;
+    use placement::{
+        ClusterMap,
+        replication::{ReplicaTarget, plan_shard_replacement},
+    };
+    use std::collections::BTreeMap;
 
     fn make_slab_loc(slab_id: u64, targets: &[ReplicaTarget]) -> SlabLoc {
         SlabLoc {
