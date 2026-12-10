@@ -112,8 +112,8 @@ impl AutoRagTableTarget for WeakRouterTableTarget {
 }
 
 /// Typed `:7000` `AutoRagRpcHandler` anchoring all `AutoRagPolicy` metadata in one canonical
-/// replicated authority shard (`MicroStoreTableRouter::primary_engine`) while routing chunk
-/// indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
+/// replicated authority shard (`MicroStoreTableRouter::metadata_authority_engine`) while routing
+/// chunk indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
 ///
 /// Maintains an epoch-coherent in-memory `source_bucket -> prefix_filter` matcher so
 /// non-matching S3 `CloudEvent`s short-circuit in `O(1)` with zero shard scans or eager
@@ -152,7 +152,7 @@ impl AgentAutoRagRpc {
     /// Resolves the single canonical replicated shard owning all Auto-RAG policy/stats/idx/DLQ
     /// metadata and ensures cross-shard `MicroStoreTableRouter` chunk routing is attached.
     fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
-        let rt = self.table_router.primary_engine()?;
+        let rt = self.table_router.metadata_authority_engine()?;
         if !rt.auto_rag().has_table_target() {
             rt.auto_rag()
                 .attach_table_target(Arc::clone(&self.table_target));

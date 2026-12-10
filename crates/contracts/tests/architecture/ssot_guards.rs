@@ -3154,6 +3154,28 @@ const MICROSTORE_ROUTING_PREFIXES: &[&str] = &[
     "apps/agent/src/runtime/microstore_routing.rs",
     "apps/agent/src/runtime/microstore_routing/",
 ];
+const AUTO_RAG_ROUTING_PREFIXES: &[&str] = &[
+    "apps/agent/src/runtime/microstore_routing.rs",
+    "apps/agent/src/runtime/microstore_routing/",
+    "apps/agent/src/table_runtime/auto_rag/",
+];
+const METADATA_AUTHORITY_DEFINING_FILE: &str =
+    "apps/agent/src/runtime/microstore_routing/table_ops.rs";
+const METADATA_AUTHORITY_CONSUMER_ALLOWLIST: &[&str] = &[
+    "apps/agent/src/runtime/microstore_routing/table_ops.rs",
+    "apps/agent/src/table_runtime/auto_rag/rpc_handler.rs",
+];
+const FIRST_HEALTHY_CHAINS: &[&str] = &[
+    "healthy_shards().first(",
+    "healthy_shards().last(",
+    "healthy_shards().get(0)",
+    "healthy_shards()[0]",
+    "healthy_shards().into_iter().next(",
+    "healthy_shards().iter().next(",
+    "healthy_shards().pop(",
+    "healthy_shards().remove(0)",
+    "healthy_shards().swap_remove(0)",
+];
 
 fn scan_wave7f_track3_storage_symbols(rel: &str, content: &str) -> Vec<String> {
     scan_forbidden_identifiers(
@@ -3164,17 +3186,322 @@ fn scan_wave7f_track3_storage_symbols(rel: &str, content: &str) -> Vec<String> {
     )
 }
 
+fn extract_fn_decl_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let is_fn_kw = &trimmed[i..i + 2] == "fn"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes[i + 2].is_ascii_whitespace();
+        if is_fn_kw {
+            let rest = trimmed[i + 2..].trim_start();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                let after = rest[name.len()..].trim_start();
+                if after.starts_with('(') || after.starts_with('<') {
+                    return Some(name);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+struct ProdFnBlock {
+    name: String,
+    start_line: usize,
+    body_lines: Vec<(usize, String)>,
+}
+
+fn extract_prod_functions(lines: &[(usize, String)]) -> Vec<ProdFnBlock> {
+    let mut fns = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut active: Option<(usize, ProdFnBlock)> = None;
+    let mut pending: Option<(String, usize)> = None;
+
+    for (line_no, masked) in lines {
+        if active.is_none()
+            && pending.is_none()
+            && let Some(name) = extract_fn_decl_name(masked)
+        {
+            pending = Some((name, *line_no));
+        }
+
+        let depth_before = brace_depth;
+        let opens = masked.bytes().filter(|&b| b == b'{').count();
+        let closes = masked.bytes().filter(|&b| b == b'}').count();
+        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+
+        if let Some((name, start_line)) = pending.as_ref() {
+            if opens > 0 {
+                let block = ProdFnBlock {
+                    name: name.clone(),
+                    start_line: *start_line,
+                    body_lines: vec![(*line_no, masked.clone())],
+                };
+                if brace_depth <= depth_before {
+                    fns.push(block);
+                } else {
+                    active = Some((depth_before, block));
+                }
+                pending = None;
+                continue;
+            } else if masked.contains(';') {
+                pending = None;
+            }
+        }
+
+        if let Some((entry_depth, mut block)) = active.take() {
+            block.body_lines.push((*line_no, masked.clone()));
+            if brace_depth <= entry_depth {
+                fns.push(block);
+            } else {
+                active = Some((entry_depth, block));
+            }
+        }
+    }
+    if let Some((_, block)) = active {
+        fns.push(block);
+    }
+    fns
+}
+
+fn extract_let_binding_name(stmt: &str) -> Option<String> {
+    let rest = stmt.trim_start().strip_prefix("let")?.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let rest = rest
+        .strip_prefix("mut")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+        .unwrap_or(rest);
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn contains_ufcs_primary_self_indirection(compact: &str) -> bool {
+    let mut rest = compact;
+    while let Some(idx) = rest.find("::primary") {
+        let after = &rest[idx + "::primary".len()..];
+        if let Some(paren) = after.find('(') {
+            let fn_tail = &after[..paren];
+            if fn_tail
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                let args = &after[paren + 1..];
+                if args.starts_with("self") || args.starts_with("&self") {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[idx + 2..];
+    }
+    false
+}
+
 fn scan_microstore_primary_fallback(rel: &str, content: &str) -> Vec<String> {
     let prod_lines = extract_production_lines(content);
     let cleaned = strip_rust_comments(&prod_lines);
+    let masked_lines: Vec<(usize, String)> = cleaned
+        .into_iter()
+        .map(|(line_no, code)| (line_no, mask_rust_string_literals(&code)))
+        .collect();
     let mut violations = Vec::new();
-    for (line_no, code) in cleaned {
-        let masked = mask_rust_string_literals(&code);
-        if masked.contains("self.primary") {
+    let mut saw_primary_fallback_line = false;
+    let mut saw_self_primary_ufcs_line = false;
+    let mut saw_primary_engine_line = false;
+
+    for (line_no, masked) in &masked_lines {
+        let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("self.primary") {
+            saw_primary_fallback_line = true;
             violations.push(format!(
                 "{rel}:{line_no}: forbidden `self.primary` fallback in multi-disk microstore router: {}",
                 masked.trim()
             ));
+        }
+        if compact.contains("Self::primary") || contains_ufcs_primary_self_indirection(&compact) {
+            saw_self_primary_ufcs_line = true;
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `Self::primary*` / UFCS primary indirection in routing: {}",
+                masked.trim()
+            ));
+        }
+        if rust_identifiers(masked).contains(&"primary_engine") {
+            saw_primary_engine_line = true;
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden deleted `primary_engine` accessor in routing: {}",
+                masked.trim()
+            ));
+        }
+    }
+
+    let all_compact: String = masked_lines
+        .iter()
+        .map(|(_, m)| m.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+        .collect();
+    if !saw_primary_fallback_line && all_compact.contains("self.primary") {
+        violations.push(format!(
+            "{rel}: forbidden multi-line `self.primary` fallback in multi-disk microstore router"
+        ));
+    }
+    if !saw_self_primary_ufcs_line
+        && (all_compact.contains("Self::primary")
+            || contains_ufcs_primary_self_indirection(&all_compact))
+    {
+        violations.push(format!(
+            "{rel}: forbidden multi-line `Self::primary*` / UFCS primary indirection in routing"
+        ));
+    }
+    if !saw_primary_engine_line
+        && (all_compact.contains("::primary_engine") || all_compact.contains(".primary_engine"))
+    {
+        violations.push(format!(
+            "{rel}: forbidden multi-line `primary_engine` reference in routing"
+        ));
+    }
+
+    for chain in FIRST_HEALTHY_CHAINS {
+        if all_compact.contains(chain) {
+            violations.push(format!(
+                "{rel}: forbidden first-healthy shard selection `{chain}` (#579)"
+            ));
+        }
+    }
+
+    let is_routing_file = MICROSTORE_ROUTING_PREFIXES
+        .iter()
+        .any(|p| rel == *p || rel.starts_with(p));
+    for ProdFnBlock {
+        name: fn_name,
+        start_line,
+        body_lines,
+    } in extract_prod_functions(&masked_lines)
+    {
+        let body_joined: String = body_lines
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body_compact: String = body_joined.chars().filter(|c| !c.is_whitespace()).collect();
+
+        // Catch two-step first-healthy selection (`let shards = ...healthy_shards(); shards.first()`).
+        let mut healthy_bindings: Vec<(String, bool)> = Vec::new();
+        for stmt in body_joined.split([';', '{', '}']) {
+            let stmt_compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
+            if stmt_compact.contains("healthy_shards()")
+                && let Some(var) = extract_let_binding_name(stmt)
+            {
+                let is_iter = stmt_compact.contains("healthy_shards().into_iter()")
+                    || stmt_compact.contains("healthy_shards().iter()");
+                healthy_bindings.push((var, is_iter));
+            }
+        }
+        for (var, is_iter) in &healthy_bindings {
+            let single_selectors = [
+                format!("{var}.first("),
+                format!("{var}.last("),
+                format!("{var}.get(0)"),
+                format!("{var}[0]"),
+                format!("{var}.into_iter().next("),
+                format!("{var}.iter().next("),
+                format!("{var}.pop("),
+                format!("{var}.remove(0)"),
+                format!("{var}.swap_remove(0)"),
+            ];
+            if single_selectors.iter().any(|p| body_compact.contains(p))
+                || (*is_iter && body_compact.contains(&format!("{var}.next(")))
+            {
+                violations.push(format!(
+                    "{rel}:{start_line}: forbidden first-healthy shard selection via `{var}` in `fn {fn_name}` (#579)"
+                ));
+            }
+        }
+
+        // Catch open-coded first-healthy selection over `.shards()` filtered by `is_fenced()`.
+        if (body_compact.contains(".shards().iter().find(")
+            || body_compact.contains(".shards().iter().filter(")
+            || body_compact.contains(".shards().into_iter().find(")
+            || body_compact.contains(".shards().into_iter().filter("))
+            && body_compact.contains("is_fenced()")
+        {
+            violations.push(format!(
+                "{rel}:{start_line}: forbidden open-coded first-healthy shard selection in `fn {fn_name}` (#579)"
+            ));
+        }
+
+        if is_routing_file {
+            if fn_name == "metadata_authority_engine" {
+                if !body_compact.contains("primary_shard()") {
+                    violations.push(format!(
+                        "{rel}:{start_line}: `metadata_authority_engine` must pin Shard 0 via `primary_shard()`"
+                    ));
+                }
+                if !body_compact.contains("is_fenced()")
+                    || !body_compact.contains("ResourceExhausted")
+                {
+                    violations.push(format!(
+                        "{rel}:{start_line}: `metadata_authority_engine` must fail closed with `ResourceExhausted` when Shard 0 is fenced"
+                    ));
+                }
+                for forbidden in [
+                    "healthy_shards(",
+                    ".shards()",
+                    "shard_by_id(",
+                    "shard_for_key",
+                ] {
+                    if body_compact.contains(forbidden) {
+                        violations.push(format!(
+                            "{rel}:{start_line}: `metadata_authority_engine` must not fall back to sibling shards (`{forbidden}`)"
+                        ));
+                    }
+                }
+            } else if body_compact.contains(".primary_shard(") {
+                violations.push(format!(
+                    "{rel}:{start_line}: `primary_shard()` fallback in `fn {fn_name}` outside `metadata_authority_engine`"
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+fn scan_metadata_authority_consumers(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    let allowlisted = METADATA_AUTHORITY_CONSUMER_ALLOWLIST.contains(&rel);
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        for ident in rust_identifiers(&masked) {
+            if ident == "primary_engine" {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden deleted `primary_engine` accessor; use `metadata_authority_engine` only from allowlisted consumers"
+                ));
+            } else if ident == "metadata_authority_engine" {
+                if rel != METADATA_AUTHORITY_DEFINING_FILE
+                    && extract_fn_decl_name(&masked).as_deref() == Some("metadata_authority_engine")
+                {
+                    violations.push(format!(
+                        "{rel}:{line_no}: `metadata_authority_engine` must be defined once in `{METADATA_AUTHORITY_DEFINING_FILE}`"
+                    ));
+                } else if !allowlisted {
+                    violations.push(format!(
+                        "{rel}:{line_no}: `metadata_authority_engine` called outside allowlisted consumer modules"
+                    ));
+                }
+            }
         }
     }
     violations
@@ -3190,7 +3517,6 @@ fn wave7f_track3_multidisk_and_storage_guards() {
     assert!(rs_files.len() > 100);
 
     let mut violations = Vec::new();
-    let mut saw_microstore_routing = false;
     for path in &rs_files {
         let rel = path
             .strip_prefix(&root)
@@ -3203,11 +3529,29 @@ fn wave7f_track3_multidisk_and_storage_guards() {
         let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         violations.extend(scan_wave7f_track3_storage_symbols(&rel, &content));
-        if MICROSTORE_ROUTING_PREFIXES
+    }
+
+    let mut saw_microstore_routing = false;
+    let mut saw_metadata_authority_def = false;
+    for (rel, path) in collect_production_rs_files(&root) {
+        let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_metadata_authority_consumers(&rel, &content));
+        if AUTO_RAG_ROUTING_PREFIXES
             .iter()
             .any(|p| rel == *p || rel.starts_with(p))
         {
-            saw_microstore_routing = true;
+            if MICROSTORE_ROUTING_PREFIXES
+                .iter()
+                .any(|p| rel == *p || rel.starts_with(p))
+            {
+                saw_microstore_routing = true;
+            }
+            if rel == METADATA_AUTHORITY_DEFINING_FILE
+                && content.contains("pub fn metadata_authority_engine(&self)")
+            {
+                saw_metadata_authority_def = true;
+            }
             violations.extend(scan_microstore_primary_fallback(&rel, &content));
         }
     }
@@ -3215,6 +3559,10 @@ fn wave7f_track3_multidisk_and_storage_guards() {
     assert!(
         saw_microstore_routing,
         "expected production files under apps/agent/src/runtime/microstore_routing*"
+    );
+    assert!(
+        saw_metadata_authority_def,
+        "expected `pub fn metadata_authority_engine(&self)` in {METADATA_AUTHORITY_DEFINING_FILE}"
     );
     assert!(
         violations.is_empty(),
@@ -3238,23 +3586,157 @@ fn wave7f_track3_multidisk_and_storage_guards() {
         3
     );
 
-    let router_sample = r#"
+    // Fixture 1 (MUST FAIL): sibling / primary fallback in routing.
+    let sibling_fallback_fixture = r#"
         // self.primary in comment ignored.
-        fn bad(&self) {
-            let _ = self.primary.batch_get(req);
-            let _ = "self.primary in string";
+        impl MicroStoreTableRouter {
+            fn bad_route(&self, req: &Req) {
+                let _ = self.primary.batch_get(req);
+                let _ = "self.primary in string";
+            }
+            pub fn metadata_authority_engine(&self) -> Result<Arc<TableRuntime>> {
+                let shard = self.router.primary_shard();
+                if shard.is_fenced() {
+                    let sibling = self.router.shards().get(1).unwrap();
+                    return self.resolve_shard_engine(sibling);
+                }
+                self.resolve_shard_engine(&shard)
+            }
         }
         #[cfg(test)]
         mod tests {
             fn ok(&self) { let _ = self.primary; }
         }
     "#;
+    let sibling_hits = scan_microstore_primary_fallback(
+        METADATA_AUTHORITY_DEFINING_FILE,
+        sibling_fallback_fixture,
+    );
+    assert!(
+        sibling_hits.len() >= 2,
+        "sibling fallback fixture must fail both routing fallback and authority sibling fallback, got {sibling_hits:#?}"
+    );
+
+    // Fixture 2 (MUST FAIL): first-healthy selection (#579 defect class).
+    let first_healthy_fixture = r#"
+        impl MicroStoreTableRouter {
+            fn direct_first(&self) -> Result<Arc<TableRuntime>> {
+                let shard = self.router.healthy_shards().first().cloned().unwrap();
+                self.resolve_shard_engine(&shard)
+            }
+            fn bound_first(&self) -> Result<Arc<TableRuntime>> {
+                let shards = self.router.healthy_shards();
+                let shard = shards.first().unwrap();
+                self.resolve_shard_engine(shard)
+            }
+            fn open_coded(&self) -> Result<Arc<TableRuntime>> {
+                let shard = self.router.shards().iter().find(|s| !s.is_fenced()).unwrap();
+                self.resolve_shard_engine(shard)
+            }
+        }
+    "#;
+    let first_healthy_hits =
+        scan_microstore_primary_fallback(METADATA_AUTHORITY_DEFINING_FILE, first_healthy_fixture);
     assert_eq!(
-        scan_microstore_primary_fallback(
-            "apps/agent/src/runtime/microstore_routing.rs",
-            router_sample
+        first_healthy_hits.len(),
+        3,
+        "first-healthy fixture must catch direct chain, local binding, and open-coded find, got {first_healthy_hits:#?}"
+    );
+
+    // Fixture 3 (MUST FAIL): `Self::primary_engine(self)`-style indirection.
+    let ufcs_indirection_fixture = r#"
+        impl MicroStoreTableRouter {
+            fn step_primary_shard(&self) -> Result<usize> {
+                let rt = Self::primary_engine(self)?;
+                rt.auto_rag_step()
+            }
+            fn other_indirection(&self) -> Result<usize> {
+                let rt = MicroStoreTableRouter::primary_fallback(self)?;
+                rt.auto_rag_step()
+            }
+        }
+    "#;
+    let indirection_hits = scan_microstore_primary_fallback(
+        METADATA_AUTHORITY_DEFINING_FILE,
+        ufcs_indirection_fixture,
+    );
+    assert!(
+        indirection_hits.len() >= 2,
+        "Self::primary_engine(self)-style indirection fixture must fail, got {indirection_hits:#?}"
+    );
+    assert!(
+        !scan_metadata_authority_consumers(
+            METADATA_AUTHORITY_DEFINING_FILE,
+            ufcs_indirection_fixture
         )
-        .len(),
+        .is_empty(),
+        "consumer scanner must also reject deleted `primary_engine` identifier"
+    );
+
+    // Fixture 4 (MUST PASS): canonical Shard-0 `metadata_authority_engine` + allowlisted callers.
+    let canonical_accessor_fixture = r#"
+        // self.primary and healthy_shards().first() in comments are ignored.
+        impl MicroStoreTableRouter {
+            pub fn metadata_authority_engine(&self) -> Result<Arc<TableRuntime>> {
+                let shard = self.router.primary_shard();
+                if shard.is_fenced() {
+                    let reason = shard
+                        .fence_reason()
+                        .unwrap_or_else(|| "primary micro-store shard is fenced".into());
+                    return Err(model::Error::ResourceExhausted(
+                        format!("primary micro-store shard {} unavailable: {reason}", shard.shard_id)
+                            .into(),
+                    ));
+                }
+                self.resolve_shard_engine(&shard)
+            }
+
+            fn step_primary_shard(
+                &self,
+                mut f: impl FnMut(&TableRuntime) -> Result<usize>,
+            ) -> Result<usize> {
+                let rt = match self.metadata_authority_engine() {
+                    Ok(rt) => rt,
+                    Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => return Ok(0),
+                    Err(err) => return Err(err),
+                };
+                f(&rt)
+            }
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok(&self) { let _ = self.router.healthy_shards().first(); }
+        }
+    "#;
+    assert!(
+        scan_microstore_primary_fallback(
+            METADATA_AUTHORITY_DEFINING_FILE,
+            canonical_accessor_fixture
+        )
+        .is_empty(),
+        "canonical metadata_authority_engine fixture must pass"
+    );
+    assert!(
+        scan_metadata_authority_consumers(
+            METADATA_AUTHORITY_DEFINING_FILE,
+            canonical_accessor_fixture
+        )
+        .is_empty(),
+        "defining module must be allowed to define and call metadata_authority_engine"
+    );
+
+    // Consumer allowlist self-check: Auto-RAG RPC handler passes; arbitrary module fails.
+    let consumer_call = "fn authority(&self) -> Result<Arc<TableRuntime>> { self.table_router.metadata_authority_engine() }";
+    assert!(
+        scan_metadata_authority_consumers(
+            "apps/agent/src/table_runtime/auto_rag/rpc_handler.rs",
+            consumer_call
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        scan_metadata_authority_consumers("apps/agent/src/runtime/unlisted.rs", consumer_call)
+            .len(),
         1
     );
 }
