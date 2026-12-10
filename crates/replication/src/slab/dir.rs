@@ -7,7 +7,7 @@ use model::{CachePadded, ChunkId, Error, Result};
 use parking_lot::RwLock;
 use std::{
     collections::{BTreeMap, BinaryHeap},
-    ops::Bound::{Excluded, Unbounded},
+    ops::Bound::{Excluded, Included, Unbounded},
     sync::Arc,
 };
 
@@ -26,6 +26,13 @@ pub struct StripeRecord {
     pub shard_disk_offsets: Vec<Option<u64>>,
     /// BLAKE3 digest of each full shard slice (`0..total_shards`) for fail-closed verification/repair.
     pub shard_digests: Vec<ChunkId>,
+}
+
+impl StripeRecord {
+    /// Stable directory position of this stripe.
+    pub fn cursor(&self) -> (SlabId, u32) {
+        (self.header.slab_id, self.header.logical_offset)
+    }
 }
 
 struct SlabDirEntry {
@@ -169,6 +176,48 @@ impl StripeDir {
             }
         }
         ids.into_sorted_vec()
+    }
+
+    /// Return at most `limit` records after the exclusive `(SlabId, logical_offset)`
+    /// cursor, in directory order, skipping the active slab. The boolean indicates
+    /// whether another eligible record was observed, even when the page is full.
+    pub fn page_stripes(
+        &self,
+        after: Option<(SlabId, u32)>,
+        active_slab: SlabId,
+        limit: usize,
+    ) -> (Vec<Arc<StripeRecord>>, bool) {
+        let start = after.map_or(Unbounded, |(slab_id, _)| Included(slab_id));
+        let mut page = BTreeMap::new();
+        let mut has_more = false;
+        for shard in &self.shards {
+            let guard = shard.read();
+            let stripes = guard
+                .range((start, Unbounded))
+                .filter(|&(&id, _)| id != active_slab)
+                .flat_map(|(&id, entry)| {
+                    let first = match after {
+                        Some((slab_id, offset)) if id == slab_id => entry
+                            .stripes
+                            .partition_point(|record| record.header.logical_offset <= offset),
+                        _ => 0,
+                    };
+                    &entry.stripes[first..]
+                });
+            for record in stripes {
+                let key = record.cursor();
+                if page.len() == limit {
+                    has_more = true;
+                    // Later records in this shard cannot displace an earlier page entry.
+                    if page.last_key_value().is_none_or(|(&last, _)| key >= last) {
+                        break;
+                    }
+                    page.pop_last();
+                }
+                page.insert(key, Arc::clone(record));
+            }
+        }
+        (page.into_values().collect(), has_more)
     }
 
     /// Snapshot committed stripe records belonging to `slab_id` in offset order.

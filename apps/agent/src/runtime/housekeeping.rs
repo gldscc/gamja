@@ -173,7 +173,7 @@ impl NodeHousekeeping {
         let mut report = self.scrubber_for_shard(&first)?.scrub_once(fabric)?;
         for shard in iter {
             let scrubber = self.scrubber_for_shard(&shard)?;
-            merge_scrub_report(&mut report, scrubber.scrub_extents()?);
+            report.merge(scrubber.scrub_extents()?);
         }
         Ok(report)
     }
@@ -191,17 +191,4 @@ fn merge_gc_report(dst: &mut OnlineGcReport, src: OnlineGcReport) {
         }
         dst.detail.push_str(&src.detail);
     }
-}
-
-fn merge_scrub_report(dst: &mut ScrubReport, src: ScrubReport) {
-    dst.extents_checked = dst.extents_checked.saturating_add(src.extents_checked);
-    dst.shards_checked = dst.shards_checked.saturating_add(src.shards_checked);
-    dst.corruptions_detected = dst
-        .corruptions_detected
-        .saturating_add(src.corruptions_detected);
-    dst.corruptions_repaired = dst
-        .corruptions_repaired
-        .saturating_add(src.corruptions_repaired);
-    dst.findings.extend(src.findings);
-    dst.events.extend(src.events);
 }

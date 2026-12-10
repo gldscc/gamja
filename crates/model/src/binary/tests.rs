@@ -432,3 +432,34 @@ fn binary_writer_checked_length_widths_roundtrip_and_fail_closed_on_overflow() {
         Err(Error::Corruption(_))
     ));
 }
+
+#[test]
+fn prefix_end_handles_ordinary_trailing_ff_all_ff_and_empty_slices() {
+    assert_eq!(prefix_end(b""), None);
+    assert_eq!(prefix_end(b"\xff"), None);
+    assert_eq!(prefix_end(b"\xff\xff"), None);
+    assert_eq!(prefix_end(b"\xff\xff\xff"), None);
+
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"\x00", b"\x01"),
+        (b"\x00\x00", b"\x00\x01"),
+        (b"a", b"b"),
+        (b"abc", b"abd"),
+        (b"ab\xff", b"ac"),
+        (b"a\xff\xff", b"b"),
+        (b"\x00\xff", b"\x01"),
+        (b"\xfe\xff", b"\xff"),
+        (b"\xff\x00", b"\xff\x01"),
+        (b"\xff\xfe\xff", b"\xff\xff"),
+    ];
+    for &(prefix, expected) in cases {
+        let end = prefix_end(prefix).expect("non-all-0xFF prefix must have an exclusive end");
+        assert_eq!(end.as_slice(), expected, "prefix={prefix:?}");
+        assert!(prefix < end.as_slice());
+        assert!(!end.starts_with(prefix));
+
+        let mut extended = prefix.to_vec();
+        extended.extend_from_slice(b"\xff\xff");
+        assert!(extended.as_slice() < end.as_slice());
+    }
+}

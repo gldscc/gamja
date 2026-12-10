@@ -57,7 +57,7 @@ pub use shield::{ShieldDetector, is_precompressed_format};
 pub use storage::{Finalization, UploadOutcome};
 pub use store_view::{ReadSnapshotPort, StoreTelemetryView};
 pub use telemetry_ring::{
-    DownsampleReport, FlushReport, OPS_KEY_PREFIX, RingRecord, RingRecoveryStats, RollupBucket,
-    RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer, TelemetryRollupStore,
-    TelemetrySample,
+    DownsampleReport, FlushReport, OPS_KEY_PREFIX, RingInspection, RingRecord, RingRecoveryStats,
+    RollupBucket, RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer,
+    TelemetryRollupStore, TelemetrySample,
 };

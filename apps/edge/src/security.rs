@@ -36,6 +36,12 @@ impl CidrSet {
         }
         ip.is_some_and(|addr| self.contains(addr))
     }
+
+    /// Restricted-entry check: `true` only for a non-empty list containing `ip` (an empty
+    /// list admits nobody, unlike [`Self::allows_control_client`]).
+    pub fn restricts_to(&self, ip: Option<IpAddr>) -> bool {
+        !self.nets.is_empty() && self.allows_control_client(ip)
+    }
 }
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`) to IPv4 so CIDR checks match.
@@ -282,6 +288,18 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn restricted_entry_point_admits_nobody_when_empty() {
+        let inside = Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 7)));
+        let outside = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let empty = CidrSet::default();
+        assert!(empty.allows_control_client(outside));
+        assert!(!empty.restricts_to(inside) && !empty.restricts_to(None));
+        let set = CidrSet::new(vec!["10.9.0.0/16".parse().expect("valid cidr")]);
+        assert!(set.restricts_to(inside));
+        assert!(!set.restricts_to(outside) && !set.restricts_to(None));
+    }
 
     #[test]
     fn cidr_allowlist_is_fail_closed_when_configured() {

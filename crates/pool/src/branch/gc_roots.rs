@@ -3,8 +3,7 @@
 
 use super::keys as pool_keys;
 use crate::{
-    blob::{format as blob_format, keys as blob_keys},
-    roots::{RootReason, RootReference},
+    roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
     scan_prefix_paged,
 };
 use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
@@ -51,16 +50,25 @@ pub fn visit_branch_live_receipts(
     source: &Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    // 1. Mark all receipts referenced inside `\x82br/<branch_id>\0*` overlays.
-    visit_overlay_receipts(source, keys::OVERLAY, emit)?;
+    let pins = PinBounds::branch(source)?;
+    visit_branch_owned_receipts(source, pins.branch.is_some(), emit)?;
+    visit_pinned_stage_receipts(source, pins, emit)
+}
 
-    // 2. If active branch pins exist, protect `\x82branch_hist/` receipts and base-gen stages.
-    let Some(max_pin) = max_active_pin_generation(source)? else {
-        return Ok(());
-    };
-    visit_overlay_receipts(source, keys::HIST, emit)?;
-    visit_overlay_receipts(source, keys::OHIST, emit)?;
-    visit_pinned_base_stages(source, max_pin, emit)?;
+/// Emit receipts owned by branch keyspaces only: `\x82br/` overlays always, and
+/// `\x82branch_hist/` / `\x82branch_ohist/` history while any branch pin is active.
+///
+/// Pinned committed base stages are classified by [`crate::roots::visit_pinned_committed_stages`].
+pub(crate) fn visit_branch_owned_receipts(
+    source: &Snapshot,
+    pinned: bool,
+    emit: &mut dyn FnMut(RootReference) -> Result<()>,
+) -> Result<()> {
+    visit_overlay_receipts(source, keys::OVERLAY, emit)?;
+    if pinned {
+        visit_overlay_receipts(source, keys::HIST, emit)?;
+        visit_overlay_receipts(source, keys::OHIST, emit)?;
+    }
     Ok(())
 }
 
@@ -96,55 +104,4 @@ fn visit_overlay_receipts(
         }
         Ok(())
     })
-}
-
-pub(crate) fn visit_pinned_base_stages(
-    source: &Snapshot,
-    max_pin_gen: u64,
-    emit: &mut dyn FnMut(RootReference) -> Result<()>,
-) -> Result<()> {
-    let stage_prefix = blob_keys::kind_prefix(blob_keys::STAGE);
-    if !source.may_contain_prefix(&stage_prefix) {
-        return Ok(());
-    }
-    let mut rows = source.try_clone()?.export(Some(&stage_prefix))?;
-    while let Some(row) = rows.next_row()? {
-        if !row.key().starts_with(&stage_prefix) {
-            break;
-        }
-        let (dataset, op) = blob_keys::decode_stage(row.key())?;
-        let stage = blob_format::Stage::decode(row.value())?;
-        if stage.kind != blob_format::StageKind::Committed {
-            continue;
-        }
-        if crate::blob::gc::retired(source, dataset, op)?.is_some() {
-            continue;
-        }
-        if stage_pinned_at_or_before(source, dataset, op, &stage, max_pin_gen)? {
-            emit(RootReference {
-                receipt: stage.receipt(dataset, op)?,
-                reason: RootReason::Live,
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn stage_pinned_at_or_before(
-    source: &Snapshot,
-    dataset: model::DatasetId,
-    op: model::OperationId,
-    stage: &blob_format::Stage,
-    max_pin_gen: u64,
-) -> Result<bool> {
-    if stage.logical == 0 {
-        return Ok(false);
-    }
-    let body = stage.manifest_id(op);
-    let first_manifest_key = blob_keys::manifest(dataset, body, 0);
-    let Some(block_bytes) = source.get(&first_manifest_key)? else {
-        return Ok(false);
-    };
-    let block = blob_format::Block::decode(&block_bytes)?;
-    Ok(block.store_generation != 0 && block.store_generation <= max_pin_gen)
 }

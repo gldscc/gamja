@@ -7,20 +7,39 @@ This chart deploys Gamja's **2-Zone / 4-Port MSA topology** on Kubernetes. State
 | Component | Kubernetes Resource | Ports | Zone / NetworkPolicy |
 | --- | --- | --- | --- |
 | `gamja-agent` | StatefulSet (`OnDelete`, `replicas: 1\|3`) | `:7000` `GJRPC01` mTLS, `:9090` | **Zone 2 internal only** (`gamja-agent-internal`; never exposed to Ingress) |
-| `gamja-console-{user,admin}` | Deployment (stateless, `10001:10001`) | `:8080` HTTP, `:9090` | **Zone 1** (Ingress proxy only; zero LLM keys or external egress; optionally proxies to `gamja-autopilot` via `GAMJA_AUTOPILOT_URL`) |
+| `gamja-console-{user,admin}` | Deployment (stateless, `10001:10001`) | `:8080` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`console-user`: `edge-data` peers only; `console-admin`: `edge-control` peers only; zero LLM keys or external egress; optionally proxies to `gamja-autopilot` via `GAMJA_AUTOPILOT_URL`) |
 | `gamja-autopilot` | Deployment (optional, `autopilot.enabled=true`, default `false`) | `:8082` HTTP, `:9090` | **Zone 2 internal** (`:7443` mTLS to controller; sole pod granted external LLM egress on `443`/`11434`) |
-| `gamja-gw-s3` | Deployment (stateless, `10001:10001`) | `:9000` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
+| `gamja-gw-s3` | Deployment (stateless, `10001:10001`) | `:9000` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` peers only) |
 | `gamja-gw-nfs` | Deployment (optional, `nfs.enabled=true`) | `:2049` TCP, `:9090` | **Zone 1** (restricted to `networkPolicy.nfsCIDRs`) |
-| `gamja-gw-registry` | Deployment (optional, `registry.enabled=true`) | `:5000` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
-| `gamja-gw-webdav` | Deployment (optional, `webdav.enabled=true`) | `:8081` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
+| `gamja-gw-registry` | Deployment (optional, `registry.enabled=true`) | `:5000` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` peers only) |
+| `gamja-gw-webdav` | Deployment (optional, `webdav.enabled=true`) | `:8081` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` peers only) |
 | `gamja-gw-table` | Deployment (optional, `table.enabled=true`) | `:8000` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` and `gw-function` peers only) |
 | `gamja-gw-sqs` | Deployment (optional, `sqs.enabled=true`) | `:8085` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` and `gw-function` peers only) |
 | `gamja-gw-function` | Deployment (optional, `function.enabled=true`) | `:8087` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` and `gw-s3` peers only; egress confined by `gw-function-egress` to agent, controller, DNS, opted-in data gateways, and public HTTPS `443` minus all private ranges) |
 | `gamja-id` | Deployment (optional, `idVault.enabled=true`) | `:8084` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data`, `gw-rdb`, `gw-s3` peers; opt-in `idVault.externalEgressCIDRs` on `443`/`587`/`465`) |
-| `gamja-edge-data` | Deployment (rendered when the Ingress publishes `tableHost`/`sqsHost`/`functionHost`/`rdbDataHost`/`idVaultHost`; requires `connection.mode: cluster`) | `:8443` plaintext h2c/HTTP/1.1, `:9090` | **Zone 1** (Ingress controller only; enrolls `PeerRole::Edge` via ServiceAccount `<fullname>-edge` and dials the gateways above over HTTP/2 mTLS; egress limited to controller `:7443`, DNS, and those gateway ports) |
+| `gamja-edge-data` | Deployment (rendered with `ingress.enabled` whenever a data-plane upstream is enabled; requires `connection.mode: cluster`) | `:8443` plaintext h2c/HTTP/1.1, `:9090` | **Zone 1** (Ingress controller only; enrolls `PeerRole::Edge` via ServiceAccount `<fullname>-edge` and dials `console-user`, `gw-s3`, `gw-registry`, `gw-webdav` and the API gateways above over HTTP/2 mTLS; egress limited to controller `:7443`, DNS, and those ports) |
+| `gamja-edge-control` | Deployment (rendered with `ingress.enabled` and `console.enabled`; requires `connection.mode: cluster`) | `:8443` plaintext h2c/HTTP/1.1, `:9090` | **Zone 1** (Ingress controller only; same `<fullname>-edge` ServiceAccount and `PeerRole::Edge` identity, `gamja-edge serve --role control`; dials `console-admin`, and `gamja-id` only for `edgeControl.idVaultAdminCIDRs` clients; egress limited to controller `:7443`, DNS, and those ports) |
 | `csi` (`charts/csi`) | Optional subchart (`csi.enabled=true`) | Unix socket, `:9090` | Connects to `gamja-agent:7000` via SPIFFE mTLS + Linux kTLS |
 
 Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate namespace using [`deploy/controller`](../controller/README.md). In `connection.mode: cluster`, all Pods enroll automatically via `POST /v1/ctrl/enroll-k8s` using read-only projected `serviceAccountToken`s (`audience: gamja-enroll`, `expirationSeconds: 600`, mounted at `/var/run/secrets/gamja.io/serviceaccount/token` with `automountServiceAccountToken: false`) and optional `connection.controllerCaPin`. For a small single-node release without a controller, set `connection.mode: direct` and provide `connection.directTlsSecret`. Outbound LLM network egress (`443`/`11434`) and `GAMJA_AI_API_KEY` are isolated exclusively to `gamja-autopilot` when `autopilot.enabled=true`.
+
+### Ingress routing (`ingress.enabled`)
+
+This table is the single Helm routing reference. `templates/ingress.yaml` renders it, and `deploy/helm/tests/check.py` plus `scripts/ci/deploy_edge.py` check it against the real `gamja-edge control-paths` output. The Ingress controller terminates public TLS and forwards plaintext h2c only to the two `gamja-edge` Services. The `public-http` NetworkPolicy selects only those two roles. Every console and gateway serves cluster mTLS to `PeerRole::Edge` peers only.
+
+| Ingress host | Path | Backend Service | Upstream (HTTP/2 mTLS) |
+| --- | --- | --- | --- |
+| `ingress.adminConsoleHost` (required) | `/` (Prefix) | `<fullname>-edge-control` | `console-admin:8080` (Admin Console, SCIM `/scim/v2/*`) |
+| `ingress.consoleHost` (data host) | each public `gamja-edge control-paths` rule (`under` -> Prefix, `exact` -> Exact: `/v1/kvstore`, `/v1/rdb`, `/auth/scim`, `/scim`, `/auth/admin/disable`, `/auth/v1/authz`, admin `/console/api/*`) | `<fullname>-edge-control` | `console-admin:8080` |
+| `ingress.consoleHost` | `/auth/v1/authz/capabilities` (Exact, the router's exclusion) and `/` (Prefix): User Portal `/console/`, `/dav`, `/v2`, S3, SigV4 APIs, id-vault data | `<fullname>-edge-data` | `console-user:8080`, `gw-webdav:8081`, `gw-registry:5000`, `gw-s3:9000`, API gateways |
+| `s3Host`, `registryHost`, and each set `webdavHost`/`tableHost`/`sqsHost`/`functionHost`/`rdbDataHost` | `/` (Prefix) | `<fullname>-edge-data` | that host's gateway |
+| `idVaultHost` | public OIDC/OAuth2/STS and email-verification paths only | `<fullname>-edge-data` | `gamja-id:8084` |
+
+id-vault management (`/v1/sys/*`, `/v1/idp/{tenants,users,groups,clients,settings/email,jwks/rotate,simulate-token}`, IAM SigV4) is internal-only. On the data host it falls through to `edge-data`, which answers 404. On the admin host `edge-control` answers 403 unless the effective client IP is inside `edgeControl.idVaultAdminCIDRs`, which is empty by default and is the only restricted entry point. Path-style S3 belongs on `ingress.s3Host`, where `edge-data` gives S3 precedence over every control path.
+
+The Admin Console runs with its own origin, `https://<adminConsoleHost>` (`GAMJA_PUBLIC_ORIGIN` on `console-admin`), so local login and cookie-authenticated mutations pass the origin check on the admin host. `console-user` keeps `auth.publicOrigin` (`https://<consoleHost>`).
+
+> **Breaking change (#647): `ingress.adminConsoleHost` is required.** With `ingress.enabled` and `console.enabled`, rendering fails unless `ingress.adminConsoleHost` is set and differs from `ingress.consoleHost`. The Admin Console is served only at `https://<adminConsoleHost>/console/`. `https://<consoleHost>/console/` now serves the User Portal, and the old admin URL does not redirect. Before upgrading, add a DNS record and a TLS certificate SAN (`ingress.tlsSecretName`) for the admin host, set `ingress.adminConsoleHost`, and update admin bookmarks and automation. Keep `auth.trustedProxyCIDRs` (consoles, `gw-s3`, `gw-webdav`) and `registry.trustedProxyCIDRs` (`gw-registry`) covering the `gamja-edge` pod CIDR: those upstreams still trust forwarded headers by CIDR rather than by the verified Edge mTLS peer.
 
 ### io_uring seccomp profile (node requirement)
 

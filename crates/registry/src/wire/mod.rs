@@ -343,6 +343,29 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
     response
 }
 
+/// Bound `response` by the per-request `deadline` with the shared
+/// [`gateway_kit::http::DeadlineBody`] watchdog: the admission `permit` and the body producer
+/// (blob reader) are released when the body ends, fails, is reset, or the deadline passes,
+/// independently of whether hyper still polls the body under downstream flow control.
+pub(crate) fn with_deadline(
+    response: Reply,
+    deadline: tokio::time::Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Reply {
+    let lease = gateway_kit::http::PermitLease::new(Some(permit));
+    response.map(|body| gateway_kit::http::DeadlineBody::new(body, deadline, lease).boxed_unsync())
+}
+
+/// A bounded, gateway-generated error (admission or handler deadline): `permit` is released
+/// now and the payload gets its own write budget instead of the expired request deadline.
+pub(crate) fn generated(
+    response: Reply,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Reply {
+    let lease = gateway_kit::http::PermitLease::new(permit);
+    response.map(|body| gateway_kit::http::DeadlineBody::generated(body, lease).boxed_unsync())
+}
+
 #[cfg(test)]
 mod error_tests {
     use super::Error;

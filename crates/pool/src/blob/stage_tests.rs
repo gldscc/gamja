@@ -319,3 +319,271 @@ fn multichunk_parallel_blake3_and_zstd_matches_sequential_encoding_byte_for_byte
     assert_eq!(read_all(&par_blob, &dedup_receipt)?, data);
     Ok(())
 }
+
+/// Real [`SlabFabric`] wrapper with exact live-reference accounting and an injected failure that
+/// fires after the `fail_on`-th idempotent release batch was already applied by the fabric.
+struct AbortSlab {
+    inner: Arc<replication::slab::SlabFabric>,
+    live: std::sync::atomic::AtomicI64,
+    applied: parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>,
+    idempotent_calls: std::sync::atomic::AtomicUsize,
+    fail_on: std::sync::atomic::AtomicUsize,
+}
+
+impl AbortSlab {
+    fn acquired(&self, count: usize) {
+        self.live
+            .fetch_add(count as i64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn live(&self) -> i64 {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl contracts::slab::SlabPort for AbortSlab {
+    fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
+        let ptr = self.inner.put(raw)?;
+        self.acquired(1);
+        Ok(ptr)
+    }
+    fn put_batch(
+        &self,
+        chunks: &[(&[u8], model::cdc::Sketch)],
+    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        let ptrs = self.inner.put_batch(chunks)?;
+        self.acquired(ptrs.len());
+        Ok(ptrs)
+    }
+    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        let ptrs = self.inner.put_stream(input)?;
+        self.acquired(ptrs.len());
+        Ok(ptrs)
+    }
+    fn put_aligned(
+        &self,
+        raw: &[u8],
+        frame_bytes: usize,
+    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        let ptrs = self.inner.put_aligned(raw, frame_bytes)?;
+        self.acquired(ptrs.len());
+        Ok(ptrs)
+    }
+    fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
+        let pinned = self.inner.pin(ptr)?;
+        self.acquired(1);
+        Ok(pinned)
+    }
+    fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
+        self.inner.get(ptr)
+    }
+    fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+        self.inner.get_batch(ptrs)
+    }
+    fn release(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
+        self.inner.release(ptr)?;
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn release_idempotent_batch(
+        &self,
+        items: &[([u8; 32], contracts::slab::ExtentPtr)],
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        self.inner.release_idempotent_batch(items)?;
+        let mut seen = self.applied.lock();
+        let fresh = items
+            .iter()
+            .filter(|(token, _)| seen.insert(*token))
+            .count();
+        drop(seen);
+        self.live.fetch_sub(fresh as i64, Ordering::SeqCst);
+        let call = self.idempotent_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.fail_on.load(Ordering::SeqCst) {
+            return Err(Error::OutcomeUnknown(
+                "injected crash after releasing abort extents".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn compact(&self) -> Result<contracts::slab::CompactReport> {
+        self.inner.compact()
+    }
+}
+
+const ABORT_BLOCKS: usize = 2 * stage::MAX_CLEANUP_BLOCKS + 8;
+
+struct AbortFixture {
+    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    slab: Arc<AbortSlab>,
+    blob: NativeBlob,
+    ptrs: Vec<contracts::slab::ExtentPtr>,
+}
+
+/// One PENDING upload whose Manifest spans `ABORT_BLOCKS` single-extent blocks, so its abort
+/// needs three bounded cleanup batches.
+fn abort_fixture(dataset: DatasetId, operation: OperationId) -> Result<AbortFixture> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("abort.img"), 32 << 20)?,
+        Limits::default(),
+    )?);
+    let slab = Arc::new(AbortSlab {
+        inner: test_support::default_local_slab(&store)?,
+        live: 0.into(),
+        applied: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        idempotent_calls: 0.into(),
+        fail_on: usize::MAX.into(),
+    });
+    let blob = NativeBlob::initialize_with_slab(
+        store.clone(),
+        slab.clone(),
+        Some(Arc::clone(&slab.inner)),
+    )?;
+    let raws: Vec<Vec<u8>> = (0..ABORT_BLOCKS)
+        .map(|i| format!("abort-chunk-{i:04}-").repeat(8).into_bytes())
+        .collect();
+    let batch: Vec<(&[u8], model::cdc::Sketch)> = raws
+        .iter()
+        .map(|raw| (raw.as_slice(), model::cdc::Sketch::ZERO))
+        .collect();
+    let ptrs = contracts::slab::SlabPort::put_batch(slab.as_ref(), &batch)?;
+    blob.claim(dataset, operation)?;
+    let mut tx = store.begin_write_wait(WRITER_WAIT)?;
+    let mut offset = 0u64;
+    for ptr in &ptrs {
+        batch::write_manifest(
+            &mut tx,
+            dataset,
+            operation,
+            offset,
+            std::slice::from_ref(ptr),
+        )?;
+        offset += u64::from(ptr.raw_len);
+    }
+    tx.commit()?;
+    Ok(AbortFixture {
+        _dir: dir,
+        store,
+        slab,
+        blob,
+        ptrs,
+    })
+}
+
+fn prefix_rows(store: &Store, prefix: &[u8]) -> Result<usize> {
+    Ok(store
+        .snapshot()?
+        .scan_prefix(prefix, None, 128)?
+        .entries
+        .len())
+}
+
+fn manifest_rows(f: &AbortFixture, dataset: DatasetId, operation: OperationId) -> Result<usize> {
+    prefix_rows(&f.store, &keys::manifest_prefix(dataset, operation))
+}
+
+fn intent_rows(f: &AbortFixture) -> Result<usize> {
+    prefix_rows(
+        &f.store,
+        contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+    )
+}
+
+fn is_live(f: &AbortFixture, ptr: &contracts::slab::ExtentPtr) -> bool {
+    f.slab
+        .inner
+        .cas_index()
+        .lookup_live_ptr(ptr.content_id)
+        .is_some()
+}
+
+#[test]
+fn multi_batch_abort_releases_every_upload_reference_before_acknowledging() -> Result<()> {
+    let (dataset, operation) = (DatasetId(11), OperationId(41));
+    let f = abort_fixture(dataset, operation)?;
+    assert_eq!(manifest_rows(&f, dataset, operation)?, ABORT_BLOCKS);
+    assert_eq!(f.slab.live(), ABORT_BLOCKS as i64);
+
+    f.blob.apply_decision(&abort_decision(dataset, operation))?;
+
+    assert_eq!(manifest_rows(&f, dataset, operation)?, 0);
+    assert_eq!(intent_rows(&f)?, 0);
+    assert_eq!(f.slab.live(), 0);
+    assert!(f.ptrs.iter().all(|ptr| !is_live(&f, ptr)));
+    let batches = ABORT_BLOCKS.div_ceil(stage::MAX_CLEANUP_BLOCKS);
+    assert_eq!(
+        f.slab
+            .idempotent_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        batches
+    );
+    let stage = read::stage(&f.store.snapshot()?, dataset, operation)?;
+    assert_eq!(stage.kind, StageKind::Aborted);
+
+    // A duplicate replay of the acknowledged decision releases nothing twice.
+    f.blob.apply_decision(&abort_decision(dataset, operation))?;
+    assert_eq!(f.slab.live(), 0);
+    Ok(())
+}
+
+#[test]
+fn interrupted_abort_replays_durable_release_intent_without_leak_or_double_release() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (dataset, operation) = (DatasetId(12), OperationId(42));
+    let f = abort_fixture(dataset, operation)?;
+    // A second, independent reference to an extent released by the interrupted second batch.
+    let shared = f.ptrs[stage::MAX_CLEANUP_BLOCKS + 1];
+    let survivor = contracts::slab::SlabPort::pin(f.slab.as_ref(), &shared)?;
+    f.slab.fail_on.store(2, Ordering::SeqCst);
+
+    assert!(matches!(
+        f.blob.apply_decision(&abort_decision(dataset, operation)),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    // The interrupted batch's Manifest rows are gone, but its release intent survived the
+    // failure, and the third batch was never started before the decision was acknowledged.
+    assert_eq!(
+        manifest_rows(&f, dataset, operation)?,
+        ABORT_BLOCKS - 2 * stage::MAX_CLEANUP_BLOCKS
+    );
+    assert_eq!(intent_rows(&f)?, 1);
+
+    f.slab.fail_on.store(usize::MAX, Ordering::SeqCst);
+    f.blob.apply_decision(&abort_decision(dataset, operation))?;
+
+    assert_eq!(manifest_rows(&f, dataset, operation)?, 0);
+    assert_eq!(intent_rows(&f)?, 0);
+    // Replaying the already-applied intent tokens never dropped the surviving reference.
+    assert_eq!(f.slab.live(), 1);
+    assert!(is_live(&f, &shared));
+    assert_eq!(
+        contracts::slab::SlabPort::get(f.slab.as_ref(), &survivor)?.as_ref(),
+        format!("abort-chunk-{:04}-", stage::MAX_CLEANUP_BLOCKS + 1)
+            .repeat(8)
+            .as_bytes()
+    );
+    contracts::slab::SlabPort::release(f.slab.as_ref(), &survivor)?;
+    assert_eq!(f.slab.live(), 0);
+    assert!(f.ptrs.iter().all(|ptr| !is_live(&f, ptr)));
+    Ok(())
+}
+
+#[test]
+fn abort_cleanup_rejects_out_of_range_batch_limits() -> Result<()> {
+    let (dataset, operation) = (DatasetId(13), OperationId(43));
+    let f = abort_fixture(dataset, operation)?;
+    f.blob.apply_decision(&abort_decision(dataset, operation))?;
+    for limit in [0, stage::MAX_CLEANUP_BLOCKS + 1] {
+        assert!(matches!(
+            f.blob.cleanup_aborted(dataset, operation, limit),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    let done = f
+        .blob
+        .cleanup_aborted(dataset, operation, stage::MAX_CLEANUP_BLOCKS)?;
+    assert!(done.removed_blocks == 0 && !done.more);
+    Ok(())
+}

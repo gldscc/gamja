@@ -2,7 +2,7 @@
 //! WORM keyspace codecs, branch-lock inspection, and offline/online GC root marking.
 
 use crate::{
-    roots::{RootReason, RootReference},
+    roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
     scan_prefix_paged,
 };
 use contracts::security_shield::{WORM_LOCK_PREFIX, WormLockRecord};
@@ -45,6 +45,17 @@ pub fn visit_worm_live_receipts(
     source: &Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
+    visit_worm_lock_receipts(source, emit)?;
+    visit_pinned_stage_receipts(source, PinBounds::worm(source)?, emit)
+}
+
+/// Emit receipts recorded under active WORM locks (`\x82worm_rcpt/`) only.
+///
+/// Pinned committed base stages are classified by [`crate::roots::visit_pinned_committed_stages`].
+pub(crate) fn visit_worm_lock_receipts(
+    source: &Snapshot,
+    emit: &mut dyn FnMut(RootReference) -> Result<()>,
+) -> Result<()> {
     let active_locks: std::collections::BTreeSet<String> =
         if source.may_contain_prefix(WORM_RCPT_PREFIX) {
             list_worm_locks_from_snapshot(source)?
@@ -66,9 +77,6 @@ pub fn visit_worm_live_receipts(
                 reason: RootReason::Live,
             })
         })?;
-    }
-    if let Some(max_pin) = max_worm_pin_generation(source)? {
-        crate::branch::visit_pinned_base_stages(source, max_pin, emit)?;
     }
     Ok(())
 }

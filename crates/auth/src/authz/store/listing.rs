@@ -100,20 +100,11 @@ impl AuthzStore {
         let mut items = Vec::with_capacity(cap + 1);
         while items.len() <= cap {
             let batch_limit = (cap + 1 - items.len()).min(MAX_QUERY_LIMIT);
-            let page = store.list(prefix, after.as_deref(), batch_limit)?;
-            if page.keys.is_empty() {
-                break;
-            }
-            for key in &page.keys {
-                if let Some(raw) = store.load(key)? {
-                    items.push(decode_json::<T>(&raw)?);
-                    if items.len() > cap {
-                        break;
-                    }
-                }
-                after = Some(key.clone());
-            }
-            if page.next_cursor.is_none() {
+            let (batch, next_cursor) =
+                store.list_records(prefix, after.as_deref(), batch_limit, decode_json::<T>)?;
+            items.extend(batch);
+            after = next_cursor;
+            if after.is_none() {
                 break;
             }
         }
@@ -126,3 +117,6 @@ impl AuthzStore {
         Ok(PageResult { items, next_cursor })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,26 +5,24 @@ use crate::{
 };
 use contracts::files::FilesPort;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
-    remaining_drain, start_gateway_metrics,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
+    http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http},
+    open_gateway_authority, remaining_drain, start_gateway_metrics,
 };
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use model::{DatasetId, Error, Result};
 use std::{
-    convert::Infallible,
     net::SocketAddr,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-    task::JoinHandle,
-};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-webdav";
+/// Bounded concurrent `:8081` HTTP/2 + HTTP/1.1 mTLS connections.
+const MAX_WEBDAV_CONNECTIONS: usize = 32;
+/// TLS handshake + request-header read deadline for the `:8081` listener.
+const WEBDAV_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Running stateless `gamja-gw-webdav` server handle.
 pub struct WebdavGatewayNode {
@@ -48,7 +46,7 @@ impl WebdavGatewayNode {
         config.validate()?;
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
@@ -94,6 +92,7 @@ impl WebdavGatewayNode {
         let (stop, stopping) = watch::channel(false);
         let (webdav_addr, http_task) = serve_webdav_http(
             config.bind,
+            tls,
             &config,
             Arc::clone(&authority),
             role_gateway,
@@ -178,13 +177,17 @@ impl WebdavGatewayNode {
     }
 }
 
+/// Serve `:8081` WebDAV as HTTP/2 (`h2`, [`gateway_kit::http::Http2Tuning::streaming`]) +
+/// HTTP/1.1 over hot-reloadable cluster mTLS restricted to `PeerRole::Edge`; HTTP/2
+/// `:authority` is normalized into `Host` before `dav-server` `Destination` and origin checks.
 async fn serve_webdav_http(
     address: SocketAddr,
+    tls: Option<ClusterTlsSlot>,
     config: &WebdavGatewayConfig,
     authority: Arc<auth::Authority>,
     role_gateway: Arc<WebdavRoleGateway>,
-    shutdown_timeout: Duration,
-    mut stopping: watch::Receiver<bool>,
+    drain_timeout: Duration,
+    stopping: watch::Receiver<bool>,
 ) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
     if !address.ip().is_loopback()
         && (!config.public_origin.starts_with("https://")
@@ -197,50 +200,27 @@ async fn serve_webdav_http(
     }
     let listener = TcpListener::bind(address).await.map_err(Error::backend)?;
     let bound = listener.local_addr().map_err(Error::backend)?;
-    let slots = Arc::new(Semaphore::new(32));
-    let task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = transport::wait_for_shutdown_signal(&mut stopping) => break,
-                (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < 32 => {
-                    let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
-                    let authority = Arc::clone(&authority);
-                    let role_gateway = Arc::clone(&role_gateway);
-                    let mut conn_stop = stopping.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let service = service_fn(move |request| {
-                            let authority = Arc::clone(&authority);
-                            let role_gateway = Arc::clone(&role_gateway);
-                            async move {
-                                let resp = if WebdavRoleGateway::is_role_first_dav_request(&request) {
-                                    role_gateway.handle_role_dav(request, peer.ip()).await
-                                } else {
-                                    authority.handle_http_request(request, peer.ip()).await
-                                };
-                                Ok::<_, Infallible>(resp)
-                            }
-                        });
-                        let builder = transport::hardened_http1_api_builder();
-                        let connection = builder.serve_connection(TokioIo::new(stream), service);
-                        tokio::pin!(connection);
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(600)) => {},
-                            _ = connection.as_mut() => {},
-                            _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
-                                connection.as_mut().graceful_shutdown();
-                                let _ = tokio::time::timeout(shutdown_timeout, connection.as_mut()).await;
-                            },
-                        }
-                    });
-                },
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+    let server_cfg =
+        HttpServerConfig::streaming(MAX_WEBDAV_CONNECTIONS, WEBDAV_HEADER_TIMEOUT, drain_timeout)
+            .with_allowed_roles([PeerRole::Edge]);
+    let task = tokio::spawn(serve_api_http(
+        listener,
+        tls,
+        server_cfg,
+        stopping,
+        move |request, peer| {
+            let authority = Arc::clone(&authority);
+            let role_gateway = Arc::clone(&role_gateway);
+            async move {
+                let peer_ip = peer.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |p| p.ip());
+                if WebdavRoleGateway::is_role_first_dav_request(&request) {
+                    role_gateway.handle_role_dav(request, peer_ip).await
+                } else {
+                    authority.handle_http_request(request, peer_ip).await
+                }
             }
-        }
-        while tasks.join_next().await.is_some() {}
-        Ok(())
-    });
+        },
+    ));
     Ok((bound, task))
 }
 

@@ -29,6 +29,7 @@ use auth::{
     http::{HttpReply, boxed_reply, front_door, gateway_denial, wire::request_cookie},
 };
 use bytes::Bytes;
+use gateway_kit::http::ClusterTlsSlot;
 use http::{Method, Request, Response};
 use hyper::body::Incoming;
 use model::{Error, Result};
@@ -48,6 +49,8 @@ pub struct AdminRouterParams {
     pub shield: Arc<ConsoleShieldService>,
     pub cfg: RouterConfig,
     pub drain_timeout: Duration,
+    /// Hot-reloadable cluster mTLS listener slot (`None`: loopback-only plaintext).
+    pub tls: Option<ClusterTlsSlot>,
 }
 
 pub async fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttpServer> {
@@ -62,8 +65,9 @@ pub async fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttp
         shield,
         cfg,
         drain_timeout,
+        tls,
     } = params;
-    serve_surface(bind, drain_timeout, move |stopping| AdminRouterState {
+    serve_surface(bind, tls, drain_timeout, move |stopping| AdminRouterState {
         sse_hub: Arc::new(sse_hub::OutboxSseHub::new(
             Arc::clone(&ops) as Arc<dyn OpsEventsBackend>,
             stopping,

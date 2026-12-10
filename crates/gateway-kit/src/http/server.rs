@@ -21,7 +21,7 @@ use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,11 @@ pub struct HttpServerConfig {
     pub require_tls_on_non_loopback: bool,
     /// Optional mTLS client certificate [`PeerRole`] allowlist enforced fail-closed with `403`.
     pub allowed_roles: Option<Vec<PeerRole>>,
+    /// HTTP/1.1 idle-reuse reserve: at most this many HTTP/1.1 connections keep their socket
+    /// slot alive between requests; every other HTTP/1.1 connection serves one request and
+    /// closes (`Connection: close`) so the slot rotates to the next client under connection
+    /// pressure. HTTP/2 connections multiplex and never rotate. `None` = unlimited reuse.
+    pub http1_reuse_reserve: Option<usize>,
 }
 
 impl HttpServerConfig {
@@ -68,6 +73,7 @@ impl HttpServerConfig {
             http2: Http2Tuning::api(),
             require_tls_on_non_loopback: true,
             allowed_roles: None,
+            http1_reuse_reserve: None,
         }
     }
 
@@ -84,6 +90,7 @@ impl HttpServerConfig {
             http2: Http2Tuning::streaming(),
             require_tls_on_non_loopback: true,
             allowed_roles: None,
+            http1_reuse_reserve: None,
         }
     }
 
@@ -96,12 +103,20 @@ impl HttpServerConfig {
             http2: Http2Tuning::api(),
             require_tls_on_non_loopback: false,
             allowed_roles: None,
+            http1_reuse_reserve: None,
         }
     }
 
     /// Restrict accepted mTLS peers to the specified [`PeerRole`] allowlist (fail-closed `403`).
     pub fn with_allowed_roles(mut self, roles: impl Into<Vec<PeerRole>>) -> Self {
         self.allowed_roles = Some(roles.into());
+        self
+    }
+
+    /// Bound HTTP/1.1 keep-alive reuse to `reserve` connections (see
+    /// [`Self::http1_reuse_reserve`]).
+    pub fn with_http1_reuse_reserve(mut self, reserve: usize) -> Self {
+        self.http1_reuse_reserve = Some(reserve);
         self
     }
 
@@ -118,10 +133,36 @@ fn reject_response<B>(status: StatusCode, msg: &'static [u8]) -> Response<Either
     resp
 }
 
+/// One HTTP/1.1 connection's reuse decision under [`HttpServerConfig::http1_reuse_reserve`]:
+/// it keeps the socket alive only while it holds a reserve slot (or with no reserve at all).
+struct Http1Reuse {
+    keep_alive: bool,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl Http1Reuse {
+    fn acquire(reserve: Option<&Arc<Semaphore>>) -> Self {
+        match reserve {
+            None => Self {
+                keep_alive: true,
+                _slot: None,
+            },
+            Some(reserve) => {
+                let slot = Arc::clone(reserve).try_acquire_owned().ok();
+                Self {
+                    keep_alive: slot.is_some(),
+                    _slot: slot,
+                }
+            }
+        }
+    }
+}
+
 async fn serve_http1_connection<I, S, B>(
     stream: I,
     header_timeout: Duration,
     drain_timeout: Duration,
+    reuse: Http1Reuse,
     mut conn_stop: watch::Receiver<bool>,
     svc: S,
 ) where
@@ -132,7 +173,9 @@ async fn serve_http1_connection<I, S, B>(
     B: Body<Data = Bytes> + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let conn = build_http1_builder(header_timeout).serve_connection(TokioIo::new(stream), svc);
+    let mut builder = build_http1_builder(header_timeout);
+    builder.keep_alive(reuse.keep_alive);
+    let conn = builder.serve_connection(TokioIo::new(stream), svc);
     tokio::pin!(conn);
     tokio::select! {
         _ = conn.as_mut() => {}
@@ -173,6 +216,7 @@ async fn serve_http_connection<I, F, Fut, B>(
     mut stream: I,
     protocol: ConnectionProtocol,
     config: &HttpServerConfig,
+    http1_reserve: Option<&Arc<Semaphore>>,
     mut conn_stop: watch::Receiver<bool>,
     make_resp: F,
 ) where
@@ -194,6 +238,7 @@ async fn serve_http_connection<I, F, Fut, B>(
                 stream,
                 config.header_timeout,
                 config.drain_timeout,
+                Http1Reuse::acquire(http1_reserve),
                 conn_stop,
                 svc,
             )
@@ -223,8 +268,15 @@ async fn serve_http_connection<I, F, Fut, B>(
                     if remaining.is_zero() {
                         return;
                     }
-                    serve_http1_connection(io, remaining, config.drain_timeout, conn_stop, svc)
-                        .await;
+                    serve_http1_connection(
+                        io,
+                        remaining,
+                        config.drain_timeout,
+                        Http1Reuse::acquire(http1_reserve),
+                        conn_stop,
+                        svc,
+                    )
+                    .await;
                 }
                 DetectedProtocol::Http2 => {
                     serve_http2_connection(io, &config.http2, config.drain_timeout, conn_stop, svc)
@@ -233,6 +285,13 @@ async fn serve_http_connection<I, F, Fut, B>(
             }
         }
     }
+}
+
+/// One listener-wide HTTP/1.1 reuse reserve per [`HttpServerConfig::http1_reuse_reserve`].
+fn http1_reserve(config: &HttpServerConfig) -> Option<Arc<Semaphore>> {
+    config
+        .http1_reuse_reserve
+        .map(|reserve| Arc::new(Semaphore::new(reserve)))
 }
 
 async fn run_accept_loop<F, Fut>(
@@ -316,6 +375,7 @@ where
 
     let max_conns = config.max_connections;
     let drain_timeout = config.drain_timeout;
+    let http1_reserve = http1_reserve(&config);
     let config = Arc::new(config);
     let handler = Arc::new(handler);
     run_accept_loop(
@@ -326,18 +386,26 @@ where
         move |stream, peer, conn_stop| {
             let h = Arc::clone(&handler);
             let cfg = Arc::clone(&config);
+            let reserve = http1_reserve.clone();
             async move {
                 let peer_addr = Some(peer);
-                serve_http_connection(stream, protocol, &cfg, conn_stop, move |mut req| {
-                    let h = Arc::clone(&h);
-                    async move {
-                        if let Err(status) = normalize_h2_authority_host(&mut req) {
-                            return reject_response(status, b"invalid host or :authority");
+                serve_http_connection(
+                    stream,
+                    protocol,
+                    &cfg,
+                    reserve.as_ref(),
+                    conn_stop,
+                    move |mut req| {
+                        let h = Arc::clone(&h);
+                        async move {
+                            if let Err(status) = normalize_h2_authority_host(&mut req) {
+                                return reject_response(status, b"invalid host or :authority");
+                            }
+                            req.extensions_mut().insert(peer);
+                            h(req, peer_addr).await.map(Either::Left)
                         }
-                        req.extensions_mut().insert(peer);
-                        h(req, peer_addr).await.map(Either::Left)
-                    }
-                })
+                    },
+                )
                 .await;
             }
         },
@@ -418,6 +486,7 @@ where
 {
     let max_conns = config.max_connections;
     let drain_timeout = config.drain_timeout;
+    let http1_reserve = http1_reserve(&config);
     let config = Arc::new(config);
     let handler = Arc::new(handler);
     run_accept_loop(
@@ -429,6 +498,7 @@ where
             let h = Arc::clone(&handler);
             let tls = Arc::clone(&tls);
             let cfg = Arc::clone(&config);
+            let reserve = http1_reserve.clone();
             async move {
                 let acceptor = tls.load().acceptor.clone();
                 let tls_stream = tokio::select! {
@@ -461,24 +531,31 @@ where
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(&principal.role));
 
-                serve_http_connection(tls_stream, protocol, &cfg, conn_stop, move |mut req| {
-                    let h = Arc::clone(&h);
-                    let principal = principal.clone();
-                    async move {
-                        if !role_allowed {
-                            return reject_response(
-                                StatusCode::FORBIDDEN,
-                                b"unauthorized client peer role",
-                            );
+                serve_http_connection(
+                    tls_stream,
+                    protocol,
+                    &cfg,
+                    reserve.as_ref(),
+                    conn_stop,
+                    move |mut req| {
+                        let h = Arc::clone(&h);
+                        let principal = principal.clone();
+                        async move {
+                            if !role_allowed {
+                                return reject_response(
+                                    StatusCode::FORBIDDEN,
+                                    b"unauthorized client peer role",
+                                );
+                            }
+                            if let Err(status) = normalize_h2_authority_host(&mut req) {
+                                return reject_response(status, b"invalid host or :authority");
+                            }
+                            req.extensions_mut().insert(peer);
+                            req.extensions_mut().insert(principal.clone());
+                            h(req, principal, peer).await.map(Either::Left)
                         }
-                        if let Err(status) = normalize_h2_authority_host(&mut req) {
-                            return reject_response(status, b"invalid host or :authority");
-                        }
-                        req.extensions_mut().insert(peer);
-                        req.extensions_mut().insert(principal.clone());
-                        h(req, principal, peer).await.map(Either::Left)
-                    }
-                })
+                    },
+                )
                 .await;
             }
         },

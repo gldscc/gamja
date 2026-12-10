@@ -487,32 +487,6 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
 {{- end -}}
 {{- end -}}
 
-{{/*
-`gamja-edge-data` renders whenever the Ingress publishes at least one of the cluster-mTLS API
-gateways (#646): gw-table, gw-sqs, gw-function, the gw-rdb Data API, or gamja-id.
-*/}}
-{{- define "gamja.edgeDataRoutes" -}}
-{{- $v := .Values -}}
-{{- $i := $v.ingress -}}
-{{- $routes := list -}}
-{{- if and $v.daemon.enabled $i.enabled -}}
-{{- range $r := list (list $v.table.enabled $i.tableHost "gw-table" (int $v.table.port) "table_host" "gw_table")
-    (list $v.sqs.enabled $i.sqsHost "gw-sqs" (int $v.sqs.port) "sqs_host" "gw_sqs")
-    (list $v.function.enabled $i.functionHost "gw-function" (int $v.function.port) "function_host" "gw_function")
-    (list $v.rdb.enabled $i.rdbDataHost "gw-rdb" (int $v.rdb.dataApiPort) "rdb_data_host" "gw_rdb")
-    (list $v.idVault.enabled $i.idVaultHost "id-vault" (int $v.idVault.port) "id_vault_host" "id_vault") -}}
-{{- if and (index $r 0) (index $r 1) (ne (index $r 1) $i.consoleHost) -}}
-{{- $routes = append $routes (dict "host" (index $r 1) "component" (index $r 2) "port" (index $r 3) "routerKey" (index $r 4) "upstreamKey" (index $r 5)) -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
-{{- toJson $routes -}}
-{{- end -}}
-
-{{- define "gamja.edgeDataEnabled" -}}
-{{- if gt (len (include "gamja.edgeDataRoutes" . | fromJsonArray)) 0 }}true{{ end -}}
-{{- end -}}
-
 {{/* Cluster-mTLS listener leaf DNS SANs: the in-namespace Service names peers dial. */}}
 {{- define "gamja.certDnsEnv" -}}
 {{- $root := index . 0 -}}
