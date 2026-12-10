@@ -4,13 +4,14 @@ use super::common::{
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromoteTermRequest},
-    controller::ForceRecoverRequest,
+    controller::{ClusterSnapshot, ForceRecoverRequest},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
 };
 use gamja_controller::ControllerNode;
 use model::{Error, Result};
 use pki::now_ms;
 use std::{
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -19,16 +20,19 @@ use transport::{
     control::PromotionAuditRequest,
 };
 
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
+
 fn start_group_agents(
     admin: &ControllerClient,
     seeds: &[String],
     grp: ReplicaGroupId,
     specs: &[(u8, &str, ReplicaRole, u64)],
-) -> Result<Vec<EnrolledMockAgent>> {
-    specs
-        .iter()
-        .map(|&(id, name, role, ord)| {
-            let a = EnrolledMockAgent::start(
+) -> Result<(Vec<EnrolledMockAgent>, ClusterSnapshot)> {
+    thread::scope(|scope| {
+        let mut stops = Vec::with_capacity(specs.len());
+        let mut workers = Vec::with_capacity(specs.len());
+        for &(id, name, role, ord) in specs {
+            let agent = EnrolledMockAgent::start(
                 admin,
                 seeds,
                 MockAgentAdmin::for_group(
@@ -41,16 +45,34 @@ fn start_group_agents(
                     "127.0.0.1:7000",
                 ),
             )?;
-            a.heartbeat()?;
-            Ok(a)
-        })
-        .collect()
+            agent.heartbeat()?;
+
+            // Keep each agent live while the remaining agents enroll.
+            let (stop, stopped) = mpsc::channel::<()>();
+            stops.push(stop);
+            workers.push(scope.spawn(move || {
+                while stopped.recv_timeout(HEARTBEAT_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+                    agent.heartbeat()?;
+                }
+                Ok(agent)
+            }));
+        }
+
+        let snapshot = admin.cluster_snapshot();
+        // Disconnect and join the workers before the test simulates an outage.
+        drop(stops);
+        let agents = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("setup heartbeat worker panicked"))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((agents, snapshot?))
+    })
 }
 
 fn wait_snap<T>(
     admin: &ControllerClient,
     hb: &[&EnrolledMockAgent],
-    mut f: impl FnMut(&contracts::controller::ClusterSnapshot) -> Option<T>,
+    mut f: impl FnMut(&ClusterSnapshot) -> Option<T>,
 ) -> Result<T> {
     let dl = Instant::now() + Duration::from_secs(6);
     loop {
@@ -61,7 +83,7 @@ fn wait_snap<T>(
             return Ok(v);
         }
         assert!(Instant::now() < dl, "failover condition timed out");
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(HEARTBEAT_INTERVAL);
     }
 }
 
@@ -86,7 +108,7 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
     let (admin, grp) = (mk_admin(seeds.clone(), &init)?, group_id(5));
-    let mut ag = start_group_agents(
+    let (mut ag, initial) = start_group_agents(
         &admin,
         &seeds,
         grp,
@@ -96,7 +118,7 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
             (12, "agent-3", ReplicaRole::Follower, 50),
         ],
     )?;
-    let g0 = &admin.cluster_snapshot()?.replica_groups[0];
+    let g0 = &initial.replica_groups[0];
     assert!(
         g0.leader_replica == replica_id(10)
             && g0.term == AuthorityTerm(1)
@@ -168,7 +190,7 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
     let (admin, grp) = (mk_admin(seeds.clone(), &init)?, group_id(6));
-    let mut ag = start_group_agents(
+    let (mut ag, _) = start_group_agents(
         &admin,
         &seeds,
         grp,
