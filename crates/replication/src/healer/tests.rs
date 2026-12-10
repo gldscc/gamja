@@ -7,7 +7,7 @@ use crate::{
     },
     test_support::{ManualClock, create_store, make_target, pattern_bytes},
 };
-use contracts::slab::{ShardLoc, SlabPort};
+use contracts::slab::{SLAB_BYTES, ShardLoc, SlabPort};
 use model::{ChunkId, Error, STRIPE_CHUNK_BYTES};
 use std::sync::{
     OnceLock, Weak,
@@ -469,6 +469,9 @@ struct RepairReadbackTransport {
     local: BlockTransport,
     replacement: Mutex<Option<ReplicaId>>,
     appended_bytes: AtomicU64,
+    fail_after_appended_bytes: AtomicU64,
+    source_bytes_since_readback: AtomicU64,
+    peak_source_bytes_between_readbacks: AtomicU64,
     retire_on_readback: OnceLock<Weak<SlabFabric>>,
 }
 
@@ -506,20 +509,39 @@ impl ShardTransport for RepairReadbackTransport {
         len: usize,
     ) -> Result<Vec<u8>> {
         if *self.replacement.lock() != Some(replica) {
+            self.source_bytes_since_readback
+                .fetch_add(len as u64, Ordering::Relaxed);
             return self
                 .local
                 .read_range(replica, slab_id, shard_index, offset, len);
         }
-        let Some(fabric) = self.retire_on_readback.get() else {
+        self.peak_source_bytes_between_readbacks.fetch_max(
+            self.source_bytes_since_readback.swap(0, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        if self.retire_on_readback.get().is_none()
+            && self.appended_bytes.load(Ordering::Relaxed)
+                > self.fail_after_appended_bytes.load(Ordering::Relaxed)
+        {
             return Err(Error::backend_message("injected repair readback failure"));
-        };
+        }
         let bytes = self
             .local
             .read_range(replica, slab_id, shard_index, offset, len)?;
-        // Retire after the replacement write and before the healer can verify and publish it.
-        let fabric = fabric.upgrade().expect("healer must hold the fabric");
-        assert!(fabric.retire_slab_for_gc(slab_id)?.is_some());
+        if let Some(fabric) = self.retire_on_readback.get() {
+            // Retire after the replacement write and before the healer can verify and publish it.
+            let fabric = fabric.upgrade().expect("healer must hold the fabric");
+            assert!(fabric.retire_slab_for_gc(slab_id)?.is_some());
+        }
         Ok(bytes)
+    }
+
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        self.local.describe_slab(replica, slab_id)
     }
 
     fn repair_range(
@@ -558,7 +580,15 @@ struct RepairReadbackFixture {
     clock: Arc<ManualClock>,
 }
 
-fn repair_readback_fixture(policy_rate: u64) -> Result<RepairReadbackFixture> {
+fn repair_readback_fixture(policy_rate: u64, stripe_count: usize) -> Result<RepairReadbackFixture> {
+    let single_stripe = stripe_count == 1;
+    // The small test layout uses 1 MiB slots. Use the large-device layout for
+    // the 32 MiB shard payload plus its segment and stripe headers.
+    let disk_capacity = if single_stripe {
+        MIN_CONTAINER_CAPACITY
+    } else {
+        256 << 20
+    };
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "heal.img", 64 << 20, Limits::default())?;
     let transport = Arc::new(RepairReadbackTransport::default());
@@ -570,19 +600,24 @@ fn repair_readback_fixture(policy_rate: u64) -> Result<RepairReadbackFixture> {
         transport.local.open_or_format_disk(
             target.replica,
             dir.path().join(format!("{disk}.img")),
-            MIN_CONTAINER_CAPACITY,
+            disk_capacity,
             disk,
         )?;
     }
     let mut config = SlabConfig::new(targets.clone());
     config.fault_tolerance = 1;
     let fabric = Arc::new(SlabFabric::new(config, transport.clone())?);
-    fabric.put(&pattern_bytes(2 * STRIPE_CHUNK_BYTES, 0x807))?;
-    let slab_id = fabric.seal_active_slab()?;
+    let slab_id = fabric.active_slab_id();
+    for stripe in 0..stripe_count {
+        fabric.put(&pattern_bytes(
+            2 * STRIPE_CHUNK_BYTES,
+            0x807 + stripe as u64,
+        ))?;
+    }
+    fabric.seal_active_slab()?;
     let stripes = fabric.directory().slab_stripes(slab_id);
-    let [stripe] = stripes.as_slice() else {
-        panic!("fixture must contain one stripe");
-    };
+    assert_eq!(stripes.len(), stripe_count);
+    let stripe = &stripes[0];
     let shard_bytes = u64::from(stripe.header.shard_bytes);
     let old_shard = stripe.location.shards.last().unwrap();
     targets
@@ -614,11 +649,12 @@ fn repair_readback_fixture(policy_rate: u64) -> Result<RepairReadbackFixture> {
         ReconcilePolicy {
             grace_window_secs: 0,
             max_repair_bytes_per_sec: policy_rate,
+            verify_checksums_on_scrub: single_stripe,
             ..ReconcilePolicy::default()
         },
         clock.clone(),
     )?
-    .with_rebalance_throttle(Arc::new(AtomicU32::new(1)));
+    .with_rebalance_throttle(Arc::new(AtomicU32::new(u32::from(single_stripe))));
     Ok(RepairReadbackFixture {
         _dir: dir,
         healer,
@@ -638,7 +674,7 @@ fn retirement_before_publication_does_not_count_as_repair() -> Result<()> {
         slab_id,
         shard_bytes,
         ..
-    } = repair_readback_fixture(STRIPE_CHUNK_BYTES as u64)?;
+    } = repair_readback_fixture(STRIPE_CHUNK_BYTES as u64, 1)?;
     transport
         .retire_on_readback
         .set(Arc::downgrade(&healer.fabric))
@@ -665,6 +701,98 @@ fn retirement_before_publication_does_not_count_as_repair() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn full_rs_slab_repair_bounds_reconstruction_and_retries_partial_readback() -> Result<()> {
+    let stripe_count = SLAB_BYTES as usize / (2 * STRIPE_CHUNK_BYTES);
+    let RepairReadbackFixture {
+        _dir,
+        healer,
+        transport,
+        slab_id,
+        shard_bytes,
+        ..
+    } = repair_readback_fixture(u64::from(SLAB_BYTES), stripe_count)?;
+    let directory = healer.fabric.directory();
+    let before = directory.slab_stripes(slab_id);
+    assert_eq!(
+        before[0].header.profile,
+        ErasureProfile::Rs {
+            data_shards: 2,
+            parity_shards: 1,
+        }
+    );
+    assert_eq!(
+        before
+            .iter()
+            .map(|s| s.header.padded_stripe_bytes)
+            .sum::<u32>(),
+        SLAB_BYTES
+    );
+    assert!(
+        before
+            .iter()
+            .all(|s| s.header.shard_bytes as u64 == shard_bytes)
+    );
+    let shard_idx = before[0].location.shards.len() - 1;
+    let replacement = transport.replacement.lock().unwrap();
+    transport
+        .fail_after_appended_bytes
+        .store(shard_bytes, Ordering::Relaxed);
+
+    let failed = healer.sweep()?;
+    assert_eq!(failed.shards_repaired, 0);
+    assert_eq!(failed.bytes_repaired, 0);
+    assert_eq!(
+        transport.appended_bytes.load(Ordering::Relaxed),
+        2 * shard_bytes
+    );
+    let after_failure = directory.slab_stripes(slab_id);
+    assert_eq!(after_failure.len(), before.len());
+    assert!(
+        before
+            .iter()
+            .zip(after_failure)
+            .all(|(old, current)| Arc::ptr_eq(old, &current))
+    );
+    assert_eq!(
+        directory.locate(slab_id).as_ref(),
+        Some(before[0].location.as_ref())
+    );
+
+    transport
+        .fail_after_appended_bytes
+        .store(u64::MAX, Ordering::Relaxed);
+    let repaired = healer.sweep()?;
+    assert_eq!(repaired.shards_repaired, 1);
+    assert_eq!(repaired.bytes_repaired, u64::from(SLAB_BYTES) / 2);
+    // In RS(2,1), each window fetches two intact shards and reconstructs the
+    // third. The first readback would see all 64 MiB of source reads if repair
+    // reconstructed the whole slab before pushing any payload.
+    assert_eq!(
+        transport
+            .peak_source_bytes_between_readbacks
+            .load(Ordering::Relaxed),
+        2 * shard_bytes
+    );
+
+    let physical = transport
+        .local
+        .describe_slab(replacement, slab_id)?
+        .unwrap();
+    let published = directory.slab_stripes(slab_id);
+    assert_eq!(published.len(), stripe_count);
+    assert_eq!(physical.stripes.len(), stripe_count);
+    for (rec, target) in published.iter().zip(physical.stripes) {
+        assert_eq!(rec.location.shards[shard_idx].replica, replacement.0);
+        assert_eq!(
+            rec.header.logical_offset,
+            target.frame.header.logical_offset
+        );
+        assert_eq!(rec.shard_disk_offsets[shard_idx], Some(target.disk_offset));
+    }
+    Ok(())
+}
+
 fn assert_failed_repair_throttles_retry(policy_rate: u64) -> Result<()> {
     let RepairReadbackFixture {
         _dir,
@@ -673,7 +801,7 @@ fn assert_failed_repair_throttles_retry(policy_rate: u64) -> Result<()> {
         shard_bytes,
         clock,
         ..
-    } = repair_readback_fixture(policy_rate)?;
+    } = repair_readback_fixture(policy_rate, 1)?;
 
     let limiting_rate = policy_rate.min(REBALANCE_BYTES_PER_MBPS);
     assert!(shard_bytes <= limiting_rate);
