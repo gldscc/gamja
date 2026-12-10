@@ -51,5 +51,5 @@ use epoch::{READ_VIEW_SHARDS, current_epoch_shard, current_view_shard};
 pub(crate) use inner::{
     Admission, Inner, JournalBackings, Kind, LOCK_LEVEL_ADMISSION, LOCK_LEVEL_DELTA_OVERLAY,
     LOCK_LEVEL_GROUP, Permit, PublishedView, ReadState, ReclaimState, fenced, lock_error,
-    reserve_working,
+    reserve_batch_scratch, reserve_working, reserve_working_in,
 };

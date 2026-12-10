@@ -5,10 +5,11 @@ use super::{
     state::OverlayRun,
 };
 use crate::{
-    Error, Limits, Result,
+    Error, Result,
+    budget::Budget,
     device::Group,
     fault::{WritePhase, must_fence},
-    transaction::{Store, fenced, reserve_working},
+    transaction::{Store, fenced, reserve_batch_scratch, reserve_working_in},
     tree::{self, Mutation, Tree},
 };
 
@@ -44,64 +45,138 @@ fn for_each_mutation_chunk<'a>(
     Ok(())
 }
 
+/// A failed direct overlay application into `Group`, classified by the Volume
+/// write-phase policy ([`must_fence`]).
+pub(super) struct DirectFlushError {
+    pub(super) error: Error,
+    /// The Group may hold a partial or published write the owner can no longer serve
+    /// from without a reopen and WAL replay.
+    pub(super) fence: bool,
+}
+
+/// Direct `Tree::apply_batch` application into a locked `Group`, outside a `Transaction`.
+///
+/// Holds the fixed working lease for the whole flush and leases each chunk's batch scratch
+/// through [`reserve_batch_scratch`], halving a chunk the budget cannot cover so every
+/// batch stays inside `MemoryBudget`.
+struct DirectApply<'g> {
+    group: &'g mut Group,
+    budget: &'g Budget,
+    tree: Tree,
+    /// Progress of the chunk in flight when an error surfaced.
+    phase: WritePhase,
+    /// A chunk root already reached `commit_app_data`.
+    published: bool,
+}
+
+impl DirectApply<'_> {
+    fn apply(&mut self, chunk: &[Mutation<'_>]) -> Result<()> {
+        let _scratch = match reserve_batch_scratch(self.budget, chunk.len()) {
+            Ok(lease) => lease,
+            Err(Error::ResourceExhausted(_)) if chunk.len() > 1 => {
+                let (head, tail) = chunk.split_at(chunk.len() / 2);
+                self.apply(head)?;
+                return self.apply(tail);
+            }
+            Err(error) => {
+                self.phase = WritePhase::Admission;
+                return Err(error);
+            }
+        };
+        self.phase = WritePhase::Staged;
+        let updated = self.tree.apply_batch(&mut *self.group, chunk)?;
+        if updated.root() != self.tree.root() {
+            self.phase = WritePhase::Published;
+            self.group.commit_app_data(updated.root())?;
+            self.published = true;
+            self.tree = updated;
+        }
+        Ok(())
+    }
+
+    fn fail(self, error: Error) -> DirectFlushError {
+        let phase = if self.published {
+            WritePhase::Published
+        } else {
+            self.phase
+        };
+        // Uncommitted pages of a failed batch are discarded like a transaction rollback;
+        // a rollback that cannot run leaves the Group unusable without a reopen.
+        let rollback_failed =
+            matches!(self.phase, WritePhase::Staged) && self.group.rollback_uncommitted().is_err();
+        DirectFlushError {
+            fence: must_fence(&error, phase) || rollback_failed || self.group.is_fenced(),
+            error,
+        }
+    }
+}
+
 fn apply_chunks_into_group<'a>(
     group: &mut Group,
-    limits: &Limits,
+    budget: &Budget,
     hint_len: usize,
     entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
-) -> Result<()> {
+) -> std::result::Result<(), DirectFlushError> {
     if hint_len == 0 {
         return Ok(());
     }
+    let limits = budget.limits();
     let max_chunk_bytes =
         (limits.max_write_bytes / 2).max(tree::MAX_VALUE_BYTES + tree::MAX_KEY_BYTES);
     let max_chunk_ops = ((limits.memory_bytes / 4).saturating_sub(tree::WORKING_BYTES) / 1024)
         .max(1)
         .min(limits.max_write_operations.max(1));
 
-    let mut tree = Tree::new(group.root());
-    for_each_mutation_chunk(entries, hint_len, max_chunk_ops, max_chunk_bytes, |chunk| {
-        let updated = tree.apply_batch(group, chunk)?;
-        if updated.root() != tree.root() {
-            group.commit_app_data(updated.root())?;
-            tree = updated;
-        }
-        Ok(())
-    })
+    let mut direct = DirectApply {
+        tree: Tree::new(group.root()),
+        group,
+        budget,
+        phase: WritePhase::Admission,
+        published: false,
+    };
+    let result = reserve_working_in(budget).and_then(|_working| {
+        for_each_mutation_chunk(entries, hint_len, max_chunk_ops, max_chunk_bytes, |chunk| {
+            direct.apply(chunk)
+        })
+    });
+    result.map_err(|error| direct.fail(error))
 }
 
 /// Apply recovered overlay mutations directly into `Group` during `Store::new` startup.
+/// A failure leaves the overlay WAL unsettled so the next open replays it.
 pub(super) fn flush_recovered_into_group(
     group: &mut Group,
-    limits: &Limits,
+    budget: &Budget,
     entries: &OverlayMap,
 ) -> Result<()> {
     apply_chunks_into_group(
         group,
-        limits,
+        budget,
         entries.len(),
         entries.iter().map(|(k, v)| (k.as_ref(), v.as_deref())),
     )
+    .map_err(|failure| failure.error)
 }
 
 /// Apply a single recovered op directly into `Group` when even one op exceeds the recovery budget.
 pub(super) fn flush_single_recovered_op_into_group(
     group: &mut Group,
-    limits: &Limits,
+    budget: &Budget,
     key: &[u8],
     value: Option<&[u8]>,
 ) -> Result<()> {
-    apply_chunks_into_group(group, limits, 1, std::iter::once((key, value)))
+    apply_chunks_into_group(group, budget, 1, std::iter::once((key, value)))
+        .map_err(|failure| failure.error)
 }
 
 fn flush_overlay_into_group(
     group: &mut Group,
-    limits: &Limits,
+    budget: &Budget,
     state: &DeltaOverlayState,
-) -> Result<()> {
+) -> std::result::Result<(), DirectFlushError> {
     apply_chunks_into_group(
         group,
-        limits,
+        budget,
         state.pending_ops(),
         OverlayRawIter::from_state(&state.runs, state.hot.as_deref(), state.flushing.as_deref()),
     )
@@ -175,9 +250,15 @@ impl Store {
                 "injected overlay flush refusal".into(),
             ));
         }
-        let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.lock_group()?;
-        flush_overlay_into_group(&mut group, self.limits(), &state)?;
+        if let Err(failure) = flush_overlay_into_group(&mut group, &self.inner.budget, &state) {
+            // Fence under the Group lock so no caller observes a poisoned Group behind
+            // an unfenced Store; pre-write refusals stay retryable.
+            if failure.fence {
+                self.inner.fenced.store(true, Ordering::Release);
+            }
+            return Err(failure.error);
+        }
         self.inner.refresh_reserve_exhausted(&group);
         self.settle_cleared_overlay(&mut state)
     }

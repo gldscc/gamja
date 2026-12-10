@@ -1,10 +1,9 @@
 use super::{Transaction, writer::Writer};
 use crate::{
     Error, Result,
-    budget::Class,
     fault::{WritePhase, must_fence},
     telemetry::Stage,
-    tree::{self, Mutation, Tree},
+    tree::Mutation,
 };
 use std::sync::atomic::Ordering;
 
@@ -14,10 +13,7 @@ impl Transaction<'_> {
         if count == 0 {
             return Ok(());
         }
-        let additional = Tree::batch_working_bytes(count)?
-            .checked_sub(tree::WORKING_BYTES)
-            .ok_or_else(crate::budget::exhausted)?;
-        let _scratch = self.inner.reserve(additional, Class::General)?;
+        let _scratch = crate::transaction::reserve_batch_scratch(&self.inner.budget, count)?;
         let own;
         let mutations = match borrowed {
             Some(mutations) => mutations,
