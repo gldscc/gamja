@@ -7,11 +7,11 @@ use super::{
         UpsertRoleInput,
     },
 };
+use contracts::authz::validate_namespace;
 pub use contracts::authz::{
     AuthzManifest, ManifestNamespace, ManifestPolicy, ManifestResourcePolicy, ManifestRole,
     PolicyDocInput,
 };
-use contracts::authz::{PolicyKind, validate_namespace};
 use model::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -109,7 +109,6 @@ pub fn apply_manifest(
 
     for pol in manifest.policies {
         let policy_json = pol.policy.into_json_string()?;
-        contracts::authz::compile_policy(&policy_json, PolicyKind::Managed)?;
         if let Some(existing) = store.get_policy(&pol.namespace, &pol.name)?
             && existing.description == pol.description
             && existing.policy_json == policy_json
@@ -157,8 +156,12 @@ pub fn apply_manifest(
             && existing.enabled == input.enabled
         {
             // Compare the same validated, deduplicated references that the store persists.
-            let (attached_policies, permission_boundary) =
-                store.validate_and_normalize_role_refs(actor, &input)?;
+            let (attached_policies, permission_boundary) = store.validate_and_normalize_role_refs(
+                actor,
+                &input.namespace,
+                &input.attached_policies,
+                input.permission_boundary.as_deref(),
+            )?;
             if existing.attached_policies == attached_policies
                 && existing.permission_boundary == permission_boundary
             {

@@ -10,17 +10,15 @@ mod entities;
 mod listing;
 
 use super::types::{
-    ActorAuthority, MAX_AUTHZ_RECORD_BYTES, NamespaceCounts, NamespaceRecord, UpsertNamespaceInput,
-    validate_optional_text,
+    ActorAuthority, MAX_AUTHZ_RECORD_BYTES, NamespaceCounts, NamespaceRecord, PolicyInput,
+    UpsertNamespaceInput, validate_optional_text,
 };
 use crate::{
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
     table_store::{AuthRecordMutation, AuthTable, AuthTableKind, RecordCondition},
 };
 use contracts::{
-    authz::{
-        AuthzQuotas, MAX_AUTHZ_LIST_PAGE_SIZE, PolicyKind, compile_policy, validate_namespace,
-    },
+    authz::{AuthzQuotas, MAX_AUTHZ_LIST_PAGE_SIZE, PolicyKind, validate_namespace},
     table::PlatformTableClient,
 };
 use model::{ChunkId, Error, Result, time::now_secs};
@@ -230,21 +228,40 @@ impl AuthzStore {
         actor: &ActorAuthority,
         input: UpsertNamespaceInput,
     ) -> Result<(NamespaceRecord, u64)> {
-        validate_namespace(&input.namespace)?;
-        if !actor.can_mutate_namespace(&input.namespace) {
+        self.upsert_namespace_with_policy(
+            actor,
+            input.namespace,
+            input.display_name,
+            input.description,
+            input.boundary_policy_json.map(PolicyInput::Raw),
+        )
+    }
+
+    pub(crate) fn upsert_namespace_with_policy(
+        &self,
+        actor: &ActorAuthority,
+        namespace: String,
+        display_name: Option<String>,
+        description: Option<String>,
+        boundary_policy: Option<PolicyInput>,
+    ) -> Result<(NamespaceRecord, u64)> {
+        validate_namespace(&namespace)?;
+        if !actor.can_mutate_namespace(&namespace) {
             return Err(Error::Unauthorized);
         }
-        validate_optional_text(input.display_name.as_deref(), 128, "invalid display_name")?;
-        validate_optional_text(input.description.as_deref(), 512, "invalid description")?;
-        if let Some(ref boundary) = input.boundary_policy_json {
+        validate_optional_text(display_name.as_deref(), 128, "invalid display_name")?;
+        validate_optional_text(description.as_deref(), 512, "invalid description")?;
+        let boundary_policy_json = if let Some(boundary) = boundary_policy {
             if !actor.is_root_admin {
                 return Err(Error::Unauthorized);
             }
-            compile_policy(boundary, PolicyKind::Boundary)?;
-        }
+            Some(boundary.into_validated_json(PolicyKind::Boundary)?)
+        } else {
+            None
+        };
 
-        let nkey = ns_key(&input.namespace);
-        let ckey = ns_counts_key(&input.namespace);
+        let nkey = ns_key(&namespace);
+        let ckey = ns_counts_key(&namespace);
         let now = now_secs();
 
         cas_mutate(
@@ -256,14 +273,12 @@ impl AuthzStore {
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
                 if let Some((mut prev, prev_raw)) = existing {
-                    if !actor.is_root_admin
-                        && prev.boundary_policy_json != input.boundary_policy_json
-                    {
+                    if !actor.is_root_admin && prev.boundary_policy_json != boundary_policy_json {
                         return Err(Error::Unauthorized);
                     }
-                    prev.display_name = input.display_name.clone();
-                    prev.description = input.description.clone();
-                    prev.boundary_policy_json = input.boundary_policy_json.clone();
+                    prev.display_name = display_name.clone();
+                    prev.description = description.clone();
+                    prev.boundary_policy_json = boundary_policy_json.clone();
                     prev.updated_at = now;
                     return Ok(CasStep::Apply {
                         changes: vec![
@@ -289,10 +304,10 @@ impl AuthzStore {
                     .checked_add(1)
                     .ok_or_else(|| Error::Corruption("namespace counter overflow".into()))?;
                 let record = NamespaceRecord {
-                    namespace: input.namespace.clone(),
-                    display_name: input.display_name.clone(),
-                    description: input.description.clone(),
-                    boundary_policy_json: input.boundary_policy_json.clone(),
+                    namespace: namespace.clone(),
+                    display_name: display_name.clone(),
+                    description: description.clone(),
+                    boundary_policy_json: boundary_policy_json.clone(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -329,13 +344,26 @@ impl AuthzStore {
         namespace: &str,
         boundary_policy_json: Option<String>,
     ) -> Result<(NamespaceRecord, u64)> {
+        self.set_namespace_boundary_with_policy(
+            actor,
+            namespace,
+            boundary_policy_json.map(PolicyInput::Raw),
+        )
+    }
+
+    pub(crate) fn set_namespace_boundary_with_policy(
+        &self,
+        actor: &ActorAuthority,
+        namespace: &str,
+        boundary_policy: Option<PolicyInput>,
+    ) -> Result<(NamespaceRecord, u64)> {
         if !actor.is_root_admin {
             return Err(Error::Unauthorized);
         }
         validate_namespace(namespace)?;
-        if let Some(ref json) = boundary_policy_json {
-            compile_policy(json, PolicyKind::Boundary)?;
-        }
+        let boundary_policy_json = boundary_policy
+            .map(|p| p.into_validated_json(PolicyKind::Boundary))
+            .transpose()?;
         let nkey = ns_key(namespace);
         let now = now_secs();
         cas_mutate(
