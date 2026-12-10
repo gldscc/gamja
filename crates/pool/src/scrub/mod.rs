@@ -184,19 +184,13 @@ impl ScrubReport {
     }
 }
 
-#[derive(Default)]
-struct ScrubCursors {
-    extent_offset: usize,
-    locator_after: Option<Vec<u8>>,
-}
-
 /// Bounded `P2` idle bit-rot scrubber over a shard's `volume::Store`,
 /// verifying committed payload extents and Tier 2 shards.
 pub struct BitRotScrubber {
     store: Arc<volume::Store>,
     config: ScrubConfig,
     dynamic_iops_limit: Arc<AtomicU32>,
-    cursors: Mutex<ScrubCursors>,
+    local_pages: Mutex<Option<volume::tree::PageCursor>>,
     tier2_progress: Mutex<tier2::Tier2Progress>,
     event_seq: AtomicU64,
 }
@@ -214,7 +208,7 @@ impl BitRotScrubber {
             store,
             config,
             dynamic_iops_limit: Arc::new(AtomicU32::new(0)),
-            cursors: Mutex::new(ScrubCursors::default()),
+            local_pages: Mutex::new(None),
             tier2_progress: Mutex::new(tier2::Tier2Progress::default()),
             event_seq: AtomicU64::new(1),
         })
