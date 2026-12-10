@@ -3,7 +3,7 @@
 use super::{
     FRAME_HEADER_BYTES,
     codec::parse_frame_header,
-    retention::{evict_excess_segments, unlink_evicted_segments},
+    retention::{PendingDeletions, evict_excess_segments},
 };
 use contracts::replication::{AuthorityTerm, ReplicatedBatch, codec::decode_batch};
 use model::binary::frame::{self, FrameScanStep, TailPolicy};
@@ -35,12 +35,14 @@ pub(super) struct Segment {
     pub first_order: u64,
     pub last_order: u64,
     pub frames: Vec<FrameIndex>,
+    pub eviction_pending: bool,
 }
 
 pub(super) struct Inner {
     pub segments: VecDeque<Segment>,
     pub active_file: Option<File>,
-    pub total_bytes: u64,
+    pub retained_bytes: u64,
+    pub pending_deletes: PendingDeletions,
     pub earliest_retained_order: u64,
     pub last_order: u64,
 }
@@ -303,7 +305,7 @@ fn commit_existing_segment_chunk(
     seg.file_len = new_len;
     seg.last_order = last_order;
     seg.frames.extend(indices);
-    inner.total_bytes = inner.total_bytes.saturating_add(added_bytes);
+    inner.retained_bytes = inner.retained_bytes.saturating_add(added_bytes);
     inner.last_order = last_order;
     if inner.earliest_retained_order == 0 {
         inner.earliest_retained_order = first_order;
@@ -345,8 +347,9 @@ fn commit_new_segment_chunk(
         first_order,
         last_order,
         frames: indices,
+        eviction_pending: false,
     });
-    inner.total_bytes = inner.total_bytes.saturating_add(file_len);
+    inner.retained_bytes = inner.retained_bytes.saturating_add(file_len);
     inner.last_order = last_order;
     if inner.earliest_retained_order == 0 {
         inner.earliest_retained_order = first_order;
@@ -403,14 +406,17 @@ pub(super) fn commit_frames_to_segments(
         }
     }
 
-    let evicted_paths = {
-        let mut inner = inner_mutex.lock();
-        if active_file.is_some() {
-            inner.active_file = active_file;
-        }
-        evict_excess_segments(&mut inner, target.max_bytes, target.max_evictable_order)
-    };
-    unlink_evicted_segments(target.dir, evicted_paths);
+    if active_file.is_some() {
+        inner_mutex.lock().active_file = active_file;
+    }
+    // Retention failures leave the affected segment/bytes tracked in `inner` for
+    // accounting and automatic/explicit retry without undoing already-synced appends.
+    let _ = evict_excess_segments(
+        target.dir,
+        inner_mutex,
+        target.max_bytes,
+        target.max_evictable_order,
+    );
 
     BatchWriteOutcome {
         committed_count: cursor,
@@ -563,6 +569,7 @@ pub(super) fn recover_segment(
         first_order,
         last_order,
         frames,
+        eviction_pending: false,
     })
 }
 
