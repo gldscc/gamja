@@ -24,25 +24,25 @@ use zeroize::Zeroizing;
 
 const ATTEMPT_SHARDS: usize = 16;
 const TOTAL_ATTEMPTS_CAPACITY: usize = 1024;
+const REQUEST_SLOTS: u32 = 8;
+const ARGON_SLOTS: u32 = 1;
+const HTTP_SLOTS: u32 = 8;
+const STATE_SLOTS: u32 = 8;
+const CATALOG_SLOTS: u32 = 2;
+const FILE_SLOTS: u32 = 2;
+const JWT_SLOTS: u32 = 8;
 
 pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |byte: u64| hash = (hash ^ byte).wrapping_mul(0x0100_0000_01b3);
     match ip {
         IpAddr::V4(v4) => {
-            hash ^= 4;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-            for byte in v4.octets() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+            mix(4);
+            v4.octets().into_iter().for_each(|b| mix(u64::from(b)));
         }
         IpAddr::V6(v6) => {
-            hash ^= 6;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-            for byte in v6.octets() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+            mix(6);
+            v6.octets().into_iter().for_each(|b| mix(u64::from(b)));
         }
     }
     ((hash ^ (hash >> 16)) as usize) & (ATTEMPT_SHARDS - 1)
@@ -185,19 +185,19 @@ impl Authority {
             authorizer,
             last_security_sync_ms,
             master: Zeroizing::new(master),
-            requests: Arc::new(Semaphore::new(8)),
-            argon: Arc::new(Semaphore::new(1)),
+            requests: Arc::new(Semaphore::new(REQUEST_SLOTS as usize)),
+            argon: Arc::new(Semaphore::new(ARGON_SLOTS as usize)),
             attempts: std::array::from_fn(|_| {
                 CachePadded::new(Mutex::new(cache::Attempts::with_capacity(
                     TOTAL_ATTEMPTS_CAPACITY / ATTEMPT_SHARDS,
                 )))
             }),
             oidc_client,
-            http_slots: Arc::new(Semaphore::new(8)),
-            state_slots: Arc::new(Semaphore::new(8)),
-            catalog_slots: Arc::new(Semaphore::new(2)),
-            file_slots: Arc::new(Semaphore::new(2)),
-            jwt_slots: Arc::new(Semaphore::new(8)),
+            http_slots: Arc::new(Semaphore::new(HTTP_SLOTS as usize)),
+            state_slots: Arc::new(Semaphore::new(STATE_SLOTS as usize)),
+            catalog_slots: Arc::new(Semaphore::new(CATALOG_SLOTS as usize)),
+            file_slots: Arc::new(Semaphore::new(FILE_SLOTS as usize)),
+            jwt_slots: Arc::new(Semaphore::new(JWT_SLOTS as usize)),
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
             local_revocation_epoch,
@@ -218,11 +218,10 @@ impl Authority {
         if !seed_workload_oidc.is_empty() {
             let store = Arc::clone(&this.idp_oidc);
             let allow_http = this.config.network.allow_insecure_loopback;
-            tokio::task::spawn_blocking(move || {
+            this.run_state_blocking("idp oidc seed worker failed", move || {
                 store.seed_if_empty(&seed_workload_oidc, allow_http)
             })
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp oidc seed worker failed".into()))??;
+            .await?;
         }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
@@ -243,11 +242,7 @@ impl Authority {
         if self.closing.load(Ordering::Acquire) {
             return Err(Error::ResourceExhausted("authority is draining".into()));
         }
-        let permit = self
-            .requests
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("authority request limit reached".into()))?;
+        let permit = Self::try_acquire_slot(&self.requests, "authority request limit reached")?;
         if self.closing.load(Ordering::Acquire) {
             return Err(Error::ResourceExhausted("authority is draining".into()));
         }
@@ -262,12 +257,12 @@ impl Authority {
             if let Some(dav) = &self.config.ports.webdav {
                 dav.quiesce(timeout).await?;
             }
-            let _requests = self.requests.clone().acquire_many_owned(8).await;
-            let _catalog = self.catalog_slots.clone().acquire_many_owned(2).await;
-            let _files = self.file_slots.clone().acquire_many_owned(2).await;
-            let _state = self.state_slots.clone().acquire_many_owned(8).await;
-            let _jwt = self.jwt_slots.clone().acquire_many_owned(8).await;
-            let _argon = self.argon.clone().acquire_owned().await;
+            let _requests = self.requests.acquire_many(REQUEST_SLOTS).await;
+            let _catalog = self.catalog_slots.acquire_many(CATALOG_SLOTS).await;
+            let _files = self.file_slots.acquire_many(FILE_SLOTS).await;
+            let _state = self.state_slots.acquire_many(STATE_SLOTS).await;
+            let _jwt = self.jwt_slots.acquire_many(JWT_SLOTS).await;
+            let _argon = self.argon.acquire_many(ARGON_SLOTS).await;
             Ok::<(), Error>(())
         })
         .await
@@ -285,17 +280,32 @@ impl Authority {
         model::crypto::ct_eq(&expected, tag)
     }
 
-    pub(crate) async fn load(&self, key: String, max: usize) -> Result<Option<Vec<u8>>> {
-        let permit = self
-            .state_slots
-            .clone()
+    fn try_acquire_slot(
+        sem: &Arc<Semaphore>,
+        busy: &'static str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        sem.clone()
             .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
-        let store = self.records.clone();
+            .map_err(|_| Error::ResourceExhausted(busy.into()))
+    }
+
+    pub(crate) async fn run_state_blocking<T: Send + 'static>(
+        &self,
+        worker_failed: &'static str,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = Self::try_acquire_slot(&self.state_slots, "authority state workers busy")?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            // Local declaration order drops the backend Arc before releasing actual-work admission.
-            let records = store;
+            work()
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted(worker_failed.into()))?
+    }
+
+    pub(crate) async fn load(&self, key: String, max: usize) -> Result<Option<Vec<u8>>> {
+        let records = self.records.clone();
+        self.run_state_blocking("authority state worker failed", move || {
             let bytes = records.load(&key)?;
             if bytes.as_ref().is_some_and(|b| b.len() > max) {
                 return Err(Error::Corruption(
@@ -305,7 +315,6 @@ impl Authority {
             Ok(bytes)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
 
     pub(crate) fn check_login_attempt(&self, ip: IpAddr) -> Result<()> {
@@ -362,26 +371,17 @@ impl Authority {
 
     /// Try to acquire a bounded HTTP concurrency slot.
     pub fn try_acquire_http_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        self.http_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("busy".into()))
+        Self::try_acquire_slot(&self.http_slots, "busy")
     }
 
     /// Try to acquire a bounded catalog/metadata worker slot.
     pub fn try_acquire_catalog_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        self.catalog_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("catalog workers busy".into()))
+        Self::try_acquire_slot(&self.catalog_slots, "catalog workers busy")
     }
 
     /// Try to acquire a bounded file-transfer worker slot.
     pub fn try_acquire_file_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        self.file_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("file transfers busy".into()))
+        Self::try_acquire_slot(&self.file_slots, "file transfers busy")
     }
 
     /// Configured public origin URL.
@@ -476,9 +476,10 @@ impl Authority {
     ) -> Result<Vec<contracts::ops::WorkloadOidcIssuerConfig>> {
         let _permit = self.enter()?;
         let store = Arc::clone(&self.idp_oidc);
-        tokio::task::spawn_blocking(move || store.load_from_table())
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp oidc list worker failed".into()))?
+        self.run_state_blocking("idp oidc list worker failed", move || {
+            store.load_from_table()
+        })
+        .await
     }
 
     /// Validate and atomically replace all federated Workload OIDC issuers in canonical `_gamja.idp.oidc`,
@@ -490,9 +491,11 @@ impl Authority {
         let _permit = self.enter()?;
         let store = Arc::clone(&self.idp_oidc);
         let allow_http = self.config.network.allow_insecure_loopback;
-        let saved = tokio::task::spawn_blocking(move || store.replace_all(&issuers, allow_http))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp oidc replace worker failed".into()))??;
+        let saved = self
+            .run_state_blocking("idp oidc replace worker failed", move || {
+                store.replace_all(&issuers, allow_http)
+            })
+            .await?;
         self.oidc_client.clear_caches().await;
         self.bump_revocation_epoch_async().await?;
         Ok(saved)
@@ -690,5 +693,454 @@ mod tests {
             shards[attempt_shard_index(ip_b)].lock().check(ip_b),
             Err(Error::ResourceExhausted(_))
         ));
+    }
+
+    struct BlockingGate {
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<Result<()>>,
+    }
+
+    #[derive(Default)]
+    struct GatedMemTable {
+        inner: contracts::test_support::MemTable,
+        query_gate: Mutex<Option<BlockingGate>>,
+        put_gate: Mutex<Option<BlockingGate>>,
+    }
+
+    impl GatedMemTable {
+        fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+            PlatformTableClient::from_unified(Arc::clone(self))
+        }
+
+        fn arm_gate(
+            slot: &Mutex<Option<BlockingGate>>,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<Result<()>>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *slot.lock() = Some(BlockingGate {
+                entered: Some(entered_tx),
+                release: release_rx,
+            });
+            (entered_rx, release_tx)
+        }
+
+        fn arm_query(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<Result<()>>,
+        ) {
+            Self::arm_gate(&self.query_gate)
+        }
+
+        fn arm_put(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<Result<()>>,
+        ) {
+            Self::arm_gate(&self.put_gate)
+        }
+
+        fn wait_gate(slot: &Mutex<Option<BlockingGate>>) -> Result<()> {
+            let Some(mut gate) = slot.lock().take() else {
+                return Ok(());
+            };
+            if let Some(tx) = gate.entered.take() {
+                let _ = tx.send(());
+            }
+            match gate.release.recv() {
+                Ok(outcome) => outcome,
+                Err(_) => Ok(()),
+            }
+        }
+    }
+
+    impl contracts::table::TablePort for GatedMemTable {
+        fn put_item(
+            &self,
+            req: &contracts::table::PutItemReq,
+        ) -> Result<contracts::table::PutItemResp> {
+            Self::wait_gate(&self.put_gate)?;
+            self.inner.put_item(req)
+        }
+        fn get_item(
+            &self,
+            req: &contracts::table::GetItemReq,
+        ) -> Result<contracts::table::GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn update_item(
+            &self,
+            req: &contracts::table::UpdateItemReq,
+        ) -> Result<contracts::table::UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(
+            &self,
+            req: &contracts::table::DeleteItemReq,
+        ) -> Result<contracts::table::DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
+            Self::wait_gate(&self.query_gate)?;
+            self.inner.query(req)
+        }
+        fn batch_get(
+            &self,
+            req: &contracts::table::BatchGetReq,
+        ) -> Result<contracts::table::BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(
+            &self,
+            req: &contracts::table::BatchWriteReq,
+        ) -> Result<contracts::table::BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(
+            &self,
+            req: &contracts::table::TransactWriteReq,
+        ) -> Result<contracts::table::TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(
+            &self,
+            req: &contracts::table::PrepareTransactReq,
+        ) -> Result<contracts::table::PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(
+            &self,
+            table_id: contracts::table::TableId,
+        ) -> Result<contracts::table::TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    impl contracts::table::PartitionDirectoryPort for GatedMemTable {
+        fn get_table_schema(
+            &self,
+            table_id: contracts::table::TableId,
+        ) -> Result<contracts::table::TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(
+            &self,
+            name: &contracts::table::TableName,
+        ) -> Result<contracts::table::TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(
+            &self,
+            table_id: contracts::table::TableId,
+        ) -> Result<contracts::table::PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(
+            &self,
+            table_id: contracts::table::TableId,
+            pk_bytes: &[u8],
+        ) -> Result<contracts::table::PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn is_platform_managed_table(&self, table_id: contracts::table::TableId) -> Option<bool> {
+            self.inner.is_platform_managed_table(table_id)
+        }
+    }
+
+    impl contracts::table::PlatformTableEnsurePort for GatedMemTable {
+        fn ensure_platform_tables(
+            &self,
+            req: &contracts::table::EnsurePlatformTablesRequest,
+        ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
+        }
+    }
+
+    fn sample_workload_issuer() -> contracts::ops::WorkloadOidcIssuerConfig {
+        contracts::ops::WorkloadOidcIssuerConfig {
+            name: "k8s-prod".into(),
+            issuer_url: "https://issuer.example.com".into(),
+            audiences: vec!["sts.gamja.internal".into()],
+            allowed_algorithms: Vec::new(),
+            jwks_uri_override: None,
+            enabled: true,
+        }
+    }
+
+    fn sample_external_identity() -> crate::identity::Identity {
+        crate::identity::Identity {
+            provider: crate::identity::IdentityProvider::Oidc,
+            issuer: "https://issuer.example.com".into(),
+            subject: "sub-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_all_permits_reclaimed(auth: &Authority) {
+        assert_eq!(auth.requests.available_permits(), REQUEST_SLOTS as usize);
+        assert_eq!(auth.state_slots.available_permits(), STATE_SLOTS as usize);
+    }
+
+    #[tokio::test]
+    async fn workload_issuer_list_and_replace_reclaim_permits_on_success_error_and_exhaustion() {
+        let table = Arc::new(GatedMemTable::default());
+        let auth = Authority::new(table.into_client(), crate::test_support::loopback_cfg())
+            .await
+            .unwrap();
+
+        // Success path for replace + list.
+        let saved = auth
+            .replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_all_permits_reclaimed(&auth);
+
+        let listed = auth.list_workload_oidc_issuers().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_all_permits_reclaimed(&auth);
+
+        // Error path for list.
+        let (entered, release) = table.arm_query();
+        let list_fut = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            async move { auth.list_workload_oidc_issuers().await }
+        });
+        entered.await.unwrap();
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+        release
+            .send(Err(Error::backend_message("injected list failure")))
+            .unwrap();
+        assert!(list_fut.await.unwrap().is_err());
+        assert_all_permits_reclaimed(&auth);
+
+        // Error path for replace.
+        let (entered, release) = table.arm_put();
+        let replace_fut = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            async move {
+                auth.replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+        release
+            .send(Err(Error::backend_message("injected replace failure")))
+            .unwrap();
+        assert!(replace_fut.await.unwrap().is_err());
+        assert_all_permits_reclaimed(&auth);
+
+        // Role-lookup success + error paths.
+        let id = sample_external_identity();
+        assert!(
+            auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_all_permits_reclaimed(&auth);
+
+        let (entered, release) = table.arm_query();
+        let role_fut = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            let id = id.clone();
+            async move {
+                auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+        release
+            .send(Err(Error::backend_message("injected role lookup failure")))
+            .unwrap();
+        assert!(role_fut.await.unwrap().is_err());
+        assert_all_permits_reclaimed(&auth);
+
+        // Exhaustion path: holding all state_slots rejects all three operations without spawning.
+        let held = auth
+            .state_slots
+            .clone()
+            .acquire_many_owned(STATE_SLOTS)
+            .await
+            .unwrap();
+        assert!(matches!(
+            auth.list_workload_oidc_issuers().await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            auth.replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+                .await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
+                .await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(auth.requests.available_permits(), REQUEST_SLOTS as usize);
+        drop(held);
+        assert_all_permits_reclaimed(&auth);
+    }
+
+    #[tokio::test]
+    async fn cancelling_workload_issuer_list_holds_worker_permit_until_quiesce_drains() {
+        let table = Arc::new(GatedMemTable::default());
+        let auth = Authority::new(table.into_client(), crate::test_support::loopback_cfg())
+            .await
+            .unwrap();
+        auth.replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+            .await
+            .unwrap();
+
+        let (entered, release) = table.arm_query();
+        let task = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            async move { auth.list_workload_oidc_issuers().await }
+        });
+        entered.await.unwrap();
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        task.abort();
+        let join_err = task.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+        // Outer request permit dropped on cancellation, but blocking worker still holds state_slots.
+        assert_eq!(auth.requests.available_permits(), REQUEST_SLOTS as usize);
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        assert!(matches!(
+            auth.quiesce(Duration::from_millis(50)).await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        release.send(Ok(())).unwrap();
+        auth.quiesce(Duration::from_secs(2)).await.unwrap();
+        assert_all_permits_reclaimed(&auth);
+    }
+
+    #[tokio::test]
+    async fn cancelling_workload_issuer_replace_holds_worker_permit_until_quiesce_drains() {
+        let table = Arc::new(GatedMemTable::default());
+        let auth = Authority::new(table.into_client(), crate::test_support::loopback_cfg())
+            .await
+            .unwrap();
+
+        let (entered, release) = table.arm_put();
+        let task = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            async move {
+                auth.replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        task.abort();
+        let join_err = task.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+        assert_eq!(auth.requests.available_permits(), REQUEST_SLOTS as usize);
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        assert!(matches!(
+            auth.quiesce(Duration::from_millis(50)).await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        release.send(Ok(())).unwrap();
+        auth.quiesce(Duration::from_secs(2)).await.unwrap();
+        assert_all_permits_reclaimed(&auth);
+    }
+
+    #[tokio::test]
+    async fn cancelling_role_lookup_holds_worker_permit_until_quiesce_drains() {
+        let table = Arc::new(GatedMemTable::default());
+        let auth = Authority::new(table.into_client(), crate::test_support::loopback_cfg())
+            .await
+            .unwrap();
+        let id = sample_external_identity();
+        // Warm SCIM directory cache so the armed query gate intercepts the role-lookup worker.
+        assert!(
+            auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (entered, release) = table.arm_query();
+        let task = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            async move {
+                auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        task.abort();
+        let join_err = task.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        assert!(matches!(
+            auth.quiesce(Duration::from_millis(50)).await,
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            auth.state_slots.available_permits(),
+            STATE_SLOTS as usize - 1
+        );
+
+        release.send(Ok(())).unwrap();
+        auth.quiesce(Duration::from_secs(2)).await.unwrap();
+        assert_all_permits_reclaimed(&auth);
     }
 }
