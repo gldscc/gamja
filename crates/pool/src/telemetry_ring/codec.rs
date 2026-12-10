@@ -25,6 +25,8 @@ pub(super) const RECORD_SCAN_OVERLAP_BYTES: usize = RECORD_MAGIC.len() - 1;
 pub(super) struct RingHeader {
     pub(super) identity: [u8; 16],
     pub(super) capacity_bytes: u64,
+    /// Durable reservation watermark. `u64::MAX` is the terminal exhausted
+    /// state; the last sequence that can be reserved is `u64::MAX - 1`.
     pub(super) next_seq: u64,
     pub(super) generation: u64,
 }
@@ -66,8 +68,10 @@ impl RingHeader {
         capacity_bytes: u64,
         max_seq: u64,
     ) -> Result<()> {
-        // A lost tail must not undo sequence reservations, even when earlier
-        // records remain or the configured capacity changes.
+        // Neither the validated header nor the newest valid record may lower
+        // the other's watermark. The scan determines write position, not
+        // permission to reuse a reservation. Saturation preserves exhaustion
+        // when the scan reaches the sequence-space boundary.
         let next = self.advanced(capacity_bytes, self.next_seq.max(max_seq.saturating_add(1)))?;
         self.publish(file, next)
     }
@@ -102,11 +106,11 @@ pub(super) fn append_locked(
 ) -> Result<u64> {
     let rec_len = (RECORD_HEADER_BYTES + payload.len()) as u64;
     let seq = state.header.next_seq;
-    let hdr = encode_record_header(seq, timestamp_ms, payload)?;
     // Reserve the sequence durably before any record bytes become visible.
     // Even a failed/partial append may leave a valid record for a later scan,
     // so its sequence must not be reused by a subsequent append.
     let reserved = state.header.reservation()?;
+    let hdr = encode_record_header(seq, timestamp_ms, payload)?;
     state.header.publish(&mut state.file, reserved)?;
 
     if state.write_pos + rec_len > data_capacity {
