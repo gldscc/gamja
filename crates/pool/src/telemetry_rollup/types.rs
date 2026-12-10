@@ -2,7 +2,7 @@ use model::{
     Error, Result,
     binary::{
         BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, decode_sealed_frame,
-        encode_sealed_frame,
+        encode_sealed_frame, verify_blake3_frame,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -25,9 +25,10 @@ pub const ROLLUP_1H_TTL_SECS: u64 = 2_592_000;
 const MAX_METRIC_NAME_BYTES: usize = 128;
 pub(super) const MAX_PENDING_BUCKETS: usize = 4096;
 const ROLLUP_BUCKET_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRollupBucket.as_4();
-const ROLLUP_BUCKET_VERSION: u16 = 1;
+// Version 1 discarded observation timestamps; it cannot establish temporal order.
+const ROLLUP_BUCKET_VERSION: u16 = 2;
 const RING_ENVELOPE_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRingEnvelope.as_4();
-const RING_ENVELOPE_VERSION: u16 = 1;
+const RING_ENVELOPE_VERSION: u16 = 2;
 const MAX_ROLLUP_RECORD_BYTES: usize = 4096;
 
 /// Resolution tier for `_gamja_ops` telemetry rollups under `b"\x82ops/"`.
@@ -64,7 +65,7 @@ impl RollupResolution {
         (timestamp_ms / self.bucket_ms()) * self.bucket_ms()
     }
 
-    const fn to_wire_tag(self) -> u8 {
+    pub(super) const fn to_wire_tag(self) -> u8 {
         match self {
             Self::OneMinute => 0,
             Self::FiveMinutes => 1,
@@ -72,7 +73,7 @@ impl RollupResolution {
         }
     }
 
-    fn from_wire_tag(tag: u8) -> Result<Self> {
+    pub(super) fn from_wire_tag(tag: u8) -> Result<Self> {
         match tag {
             0 => Ok(Self::OneMinute),
             1 => Ok(Self::FiveMinutes),
@@ -88,6 +89,7 @@ impl RollupResolution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetrySample {
     pub metric: String,
+    /// Observation time of `last`, even when the sample summarizes multiple values.
     pub timestamp_ms: u64,
     pub count: u64,
     pub sum: u64,
@@ -137,7 +139,10 @@ pub struct RollupBucket {
     pub sum: u64,
     pub min: u64,
     pub max: u64,
+    /// Value at the latest observation timestamp; equal timestamps prefer the larger value.
     pub last: u64,
+    /// Original observation time, not the aligned bucket start.
+    pub last_observed_at_ms: u64,
 }
 
 impl RollupBucket {
@@ -151,6 +156,7 @@ impl RollupBucket {
             min: sample.min,
             max: sample.max,
             last: sample.last,
+            last_observed_at_ms: sample.timestamp_ms,
         }
     }
 
@@ -159,16 +165,31 @@ impl RollupBucket {
         self.sum = self.sum.saturating_add(other.sum);
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
-        self.last = other.last;
+        // Lexicographic max makes the last observation independent of arrival,
+        // replay, and aggregation order, including ties at millisecond precision.
+        if (other.last_observed_at_ms, other.last) > (self.last_observed_at_ms, self.last) {
+            self.last_observed_at_ms = other.last_observed_at_ms;
+            self.last = other.last;
+        }
     }
 
     pub const fn mean(&self) -> Option<u64> {
         self.sum.checked_div(self.count)
     }
+
+    fn validate_observation_timestamp(&self) -> Result<()> {
+        if self.resolution.align_ts(self.last_observed_at_ms) != self.bucket_start_ms {
+            return Err(Error::corruption(
+                "rollup bucket last observation outside bucket",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Encode for RollupBucket {
     fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
+        self.validate_observation_timestamp()?;
         w.write_str_u16(
             &self.metric,
             MAX_METRIC_NAME_BYTES,
@@ -182,6 +203,7 @@ impl Encode for RollupBucket {
         w.write_u64_le(self.min);
         w.write_u64_le(self.max);
         w.write_u64_le(self.last);
+        w.write_u64_le(self.last_observed_at_ms);
         Ok(())
     }
 }
@@ -203,7 +225,8 @@ impl Decode for RollupBucket {
         let min = r.read_u64_le()?;
         let max = r.read_u64_le()?;
         let last = r.read_u64_le()?;
-        Ok(Self {
+        let last_observed_at_ms = r.read_u64_le()?;
+        let bucket = Self {
             metric,
             resolution,
             bucket_start_ms,
@@ -212,7 +235,10 @@ impl Decode for RollupBucket {
             min,
             max,
             last,
-        })
+            last_observed_at_ms,
+        };
+        bucket.validate_observation_timestamp()?;
+        Ok(bucket)
     }
 }
 
@@ -290,9 +316,28 @@ pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {
         ROLLUP_BUCKET_MAGIC,
         ROLLUP_BUCKET_VERSION,
         Endian::Little,
-        51 + bucket.metric.len(),
+        59 + bucket.metric.len(),
         bucket,
     )
+}
+
+/// Recognize a sealed obsolete v1 frame solely for retirement. Do not decode
+/// its payload or invent an observation timestamp. A damaged frame is not a
+/// valid obsolete record and must fail closed instead of being silently erased.
+pub(super) fn is_obsolete_bucket_frame(bytes: &[u8]) -> Result<bool> {
+    let version_offset = ROLLUP_BUCKET_MAGIC.len();
+    if !bytes.starts_with(ROLLUP_BUCKET_MAGIC)
+        || bytes.get(version_offset..version_offset + 2) != Some(&1_u16.to_le_bytes())
+    {
+        return Ok(false);
+    }
+    if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
+        return Err(Error::corruption(
+            "obsolete rollup bucket record exceeds bound",
+        ));
+    }
+    verify_blake3_frame(bytes, ROLLUP_BUCKET_MAGIC, 2)?;
+    Ok(true)
 }
 
 pub(super) fn decode_bucket(bytes: &[u8]) -> Result<RollupBucket> {
@@ -315,7 +360,7 @@ pub(super) fn encode_ring_envelope(env: &RingRollupEnvelope) -> Result<Vec<u8>> 
         RING_ENVELOPE_MAGIC,
         RING_ENVELOPE_VERSION,
         Endian::Little,
-        52 + env.bucket.metric.len(),
+        60 + env.bucket.metric.len(),
         env,
     )
 }
@@ -341,9 +386,57 @@ pub(super) fn is_expired(resolution: RollupResolution, bucket_start_ms: u64, now
         .is_some_and(|cutoff| bucket_start_ms <= cutoff)
 }
 
+/// Reconstruct a historical sealed frame for fixtures only. Production has no
+/// v1 encoder or decoder.
+#[cfg(test)]
+pub(super) fn version_one_frame_for_test(bytes: &[u8], magic: &[u8]) -> Result<Vec<u8>> {
+    let mut body = verify_blake3_frame(bytes, magic, 2)?.to_vec();
+    body[..2].copy_from_slice(&1_u16.to_le_bytes());
+    body.truncate(body.len() - size_of::<u64>());
+    Ok(model::binary::seal_blake3_frame(magic, &body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_observation_is_independent_of_merge_order_including_equal_timestamps() {
+        let buckets = [(60_000, 99), (119_999, 7), (119_999, 8)].map(|(ts, value)| {
+            RollupBucket::from_sample(
+                RollupResolution::OneMinute,
+                &TelemetrySample::point("m", ts, value),
+            )
+        });
+        for [a, b, c] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut merged = buckets[a].clone();
+            merged.merge(&buckets[b]);
+            merged.merge(&buckets[c]);
+            assert_eq!(
+                (
+                    merged.count,
+                    merged.sum,
+                    merged.min,
+                    merged.max,
+                    merged.last,
+                    merged.last_observed_at_ms
+                ),
+                (3, 114, 7, 99, 8, 119_999)
+            );
+            let mut grouped = buckets[b].clone();
+            grouped.merge(&buckets[c]);
+            let mut first = buckets[a].clone();
+            first.merge(&grouped);
+            assert_eq!(first, merged);
+        }
+    }
 
     #[test]
     fn rollup_bucket_and_ring_envelope_binary_codecs_roundtrip_and_reject_corrupt_or_json()
@@ -357,6 +450,7 @@ mod tests {
             min: 100,
             max: 300,
             last: 250,
+            last_observed_at_ms: 599_999,
         };
         model::binary::assert_sealed_codec_contract(
             &bucket,
@@ -382,6 +476,57 @@ mod tests {
         );
         assert!(matches!(
             decode_ring_envelope(br#"{"kind":1}"#),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rollup_codecs_enforce_timestamp_bounds_and_reject_version_one() -> Result<()> {
+        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+
+        // Alignment must work at the epoch and at the largest representable timestamp.
+        for timestamp in [0, 59_999, 60_000, u64::MAX] {
+            let bucket = RollupBucket::from_sample(
+                RollupResolution::OneMinute,
+                &TelemetrySample::point("m", timestamp, 5),
+            );
+            assert_eq!(decode_bucket(&encode_bucket(&bucket)?)?, bucket);
+            let env = RingRollupEnvelope { kind: 1, bucket };
+            assert_eq!(decode_ring_envelope(&encode_ring_envelope(&env)?)?, env);
+        }
+
+        let mut bucket = RollupBucket::from_sample(
+            RollupResolution::OneMinute,
+            &TelemetrySample::point("m", 60_000, 5),
+        );
+        let encoded = encode_bucket(&bucket)?;
+        let encoded_env = encode_ring_envelope(&RingRollupEnvelope {
+            kind: 1,
+            bucket: bucket.clone(),
+        })?;
+        for timestamp in [59_999_u64, 120_000] {
+            bucket.last_observed_at_ms = timestamp;
+            assert!(matches!(encode_bucket(&bucket), Err(Error::Corruption(_))));
+            let mut body = verify_blake3_frame(&encoded, ROLLUP_BUCKET_MAGIC, 2)?.to_vec();
+            let offset = body.len() - size_of::<u64>();
+            body[offset..].copy_from_slice(&timestamp.to_le_bytes());
+            assert!(matches!(
+                decode_bucket(&seal_blake3_frame(ROLLUP_BUCKET_MAGIC, &body)),
+                Err(Error::Corruption(_))
+            ));
+        }
+
+        // Reconstruct the sealed v1 formats, whose payloads ended at `last`.
+        assert!(matches!(
+            decode_bucket(&version_one_frame_for_test(&encoded, ROLLUP_BUCKET_MAGIC)?),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            decode_ring_envelope(&version_one_frame_for_test(
+                &encoded_env,
+                RING_ENVELOPE_MAGIC
+            )?),
             Err(Error::Corruption(_))
         ));
         Ok(())

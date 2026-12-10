@@ -2,6 +2,7 @@
 //! backed by a shard's `volume::Store` with non-blocking fallback to [`TelemetryRingBuffer`].
 #![forbid(unsafe_code)]
 
+mod retirement;
 mod storage;
 mod types;
 
@@ -101,7 +102,8 @@ impl TelemetryRollupStore {
     }
 
     /// Non-blocking flush of pending 1m rollups into `Store` (`b"\x82ops/1m/..."`).
-    /// If the store is fenced, draining, or congested (`ResourceExhausted`), falls back to `telemetry.ring`.
+    /// Retires obsolete v1 buckets in bounded batches before writing v2. While retirement is
+    /// pending, or the store is fenced, draining, or congested, falls back to `telemetry.ring`.
     pub fn flush_pending(&self) -> Result<FlushReport> {
         io::with_class(io::Class::Background, || self.flush_pending_inner())
     }
