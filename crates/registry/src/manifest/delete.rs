@@ -85,7 +85,9 @@ pub(crate) fn cleanup(state: &State, limit: usize) -> Result<()> {
 }
 
 fn cleanup_orphan(state: &State, entry: String, orphan: Orphan, rev: ChunkId) -> Result<()> {
-    let _guard = state.lock_repository(&orphan.repo);
+    let Some(_guard) = state.try_lock_repository(&orphan.repo) else {
+        return Ok(());
+    };
     match by_digest(state, &orphan.repo, &orphan.digest) {
         Ok(_) => {}
         Err(error) if error.status == 404 => delete_orphan_object(state, &orphan.key)?,
@@ -103,5 +105,39 @@ fn delete_orphan_object(state: &State, object_key: &str) -> Result<()> {
     ) {
         Ok(()) | Err(model::Error::NotFound) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_manifest_cleanup_skips_locked_repo_without_blocking_worker() {
+        let state = crate::server::test_state();
+        let entry = format!("manifest-gc/{:020}/orphan-1", 0u64);
+        let orphan = Orphan {
+            repo: "shared".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+            key: "r/shared/manifests/orphan".into(),
+        };
+        storage::put_manifest_gc(&state, &entry, &storage::encoded(&orphan).unwrap()).unwrap();
+
+        let guard = state.lock_repository("shared");
+        cleanup(&state, 16).unwrap();
+        assert_eq!(
+            storage::list_manifest_gc::<Orphan>(&state, 16)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        drop(guard);
+        cleanup(&state, 16).unwrap();
+        assert!(
+            storage::list_manifest_gc::<Orphan>(&state, 16)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

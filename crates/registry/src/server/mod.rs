@@ -1,3 +1,4 @@
+mod locks;
 mod router;
 mod runtime;
 pub(crate) mod spool;
@@ -10,7 +11,8 @@ use contracts::{ObjectService, table::PlatformTableClient};
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use model::{CachePadded, DatasetId, Result as DomainResult};
+use locks::{KeyedLockGuard, KeyedLockTable};
+use model::{DatasetId, Result as DomainResult};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::{
     sync::{
@@ -41,8 +43,8 @@ pub(crate) struct State {
     #[cfg(test)]
     spool_read_contended_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
-    uploads: [CachePadded<Mutex<()>>; 64],
-    repositories: [CachePadded<Mutex<()>>; 64],
+    uploads: KeyedLockTable,
+    repositories: KeyedLockTable,
     counter: Mutex<()>,
 }
 
@@ -50,11 +52,6 @@ const DEFAULT_SPOOL_LEASE_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_SPOOL_LEASE_HIGH_WATER: u64 = 16 * 1024 * 1024;
 
 impl State {
-    fn shard(value: &str) -> usize {
-        use sha2::Digest;
-        usize::from(sha2::Sha256::digest(value.as_bytes())[0]) % 64
-    }
-
     pub(crate) fn inflight_bytes(&self) -> u64 {
         self.inflight_bytes.load(Ordering::Acquire)
     }
@@ -226,12 +223,20 @@ impl State {
         self.closed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn lock_upload(&self, upload_id: &str) -> MutexGuard<'_, ()> {
-        self.uploads[Self::shard(upload_id)].lock()
+    pub(crate) fn lock_upload(&self, upload_id: &str) -> KeyedLockGuard<'_> {
+        self.uploads.lock(upload_id)
     }
 
-    pub(crate) fn lock_repository(&self, repo: &str) -> MutexGuard<'_, ()> {
-        self.repositories[Self::shard(repo)].lock()
+    pub(crate) fn try_lock_upload(&self, upload_id: &str) -> Option<KeyedLockGuard<'_>> {
+        self.uploads.try_lock(upload_id)
+    }
+
+    pub(crate) fn lock_repository(&self, repo: &str) -> KeyedLockGuard<'_> {
+        self.repositories.lock(repo)
+    }
+
+    pub(crate) fn try_lock_repository(&self, repo: &str) -> Option<KeyedLockGuard<'_>> {
+        self.repositories.try_lock(repo)
     }
 
     pub(crate) fn lock_counter(&self) -> MutexGuard<'_, ()> {
@@ -289,8 +294,8 @@ pub(crate) fn init_state(
         #[cfg(test)]
         spool_read_contended_hook: Mutex::new(None),
         closed: AtomicBool::new(false),
-        uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-        repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+        uploads: KeyedLockTable::default(),
+        repositories: KeyedLockTable::default(),
         counter: Mutex::new(()),
     }))
 }
@@ -412,6 +417,9 @@ pub(crate) async fn manifest_bytes(body: Incoming, limit: usize) -> Result<Vec<u
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_state;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use model::{ObjectCondition, ObjectInfo, ObjectPage};
@@ -452,7 +460,7 @@ mod tests {
         }
     }
 
-    fn test_state() -> State {
+    pub(crate) fn test_state() -> State {
         let config = Config::stateless(DatasetId(1));
         let client =
             PlatformTableClient::from_unified(Arc::new(contracts::test_support::MemTable::new()));
@@ -473,23 +481,14 @@ mod tests {
             #[cfg(test)]
             spool_read_contended_hook: Mutex::new(None),
             closed: AtomicBool::new(false),
-            uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-            repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+            uploads: KeyedLockTable::default(),
+            repositories: KeyedLockTable::default(),
             counter: Mutex::new(()),
         }
     }
 
     #[test]
-    fn registry_shard_locks_are_cache_line_padded() {
-        assert_eq!(
-            std::mem::align_of::<CachePadded<Mutex<()>>>(),
-            model::CACHE_LINE_ALIGN
-        );
-        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
-    }
-
-    #[test]
-    fn state_encapsulates_inflight_closed_and_sharded_locks() {
+    fn state_encapsulates_inflight_closed_and_keyed_locks() {
         let state = test_state();
 
         assert_eq!(state.inflight_bytes(), 0);
@@ -509,7 +508,11 @@ mod tests {
         assert!(state.is_closed());
 
         let _u = state.lock_upload("upload-1");
+        assert!(state.try_lock_upload("upload-1").is_none());
+        assert!(state.try_lock_upload("upload-2").is_some());
         let _r = state.lock_repository("org/app");
+        assert!(state.try_lock_repository("org/app").is_none());
+        assert!(state.try_lock_repository("org/other").is_some());
         let _c = state.lock_counter();
     }
 
