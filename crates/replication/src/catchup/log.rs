@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-use volume::Store;
+use volume::{Store, budget::MemoryLease};
 
 #[derive(Clone)]
 pub(super) struct FrameIndex {
@@ -63,6 +63,8 @@ pub(super) struct OwnedEncodedFrame {
     pub digest: ChunkId,
     pub header: [u8; FRAME_HEADER_BYTES],
     pub body: Vec<u8>,
+    // Drop the body before returning its reservation to the store budget.
+    pub _memory: MemoryLease,
 }
 
 impl OwnedEncodedFrame {
