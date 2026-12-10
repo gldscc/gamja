@@ -90,7 +90,7 @@ impl Harness {
             gw,
             mem,
             quarantine_tid,
-            client: HttpClient::new(Default::default()).unwrap(),
+            client: mtls.edge_client(),
             _agent: agent,
             _mtls: mtls,
         })
@@ -257,7 +257,7 @@ impl Harness {
             service: "ecr",
         };
         let signature = sign_v4(creds, "POST", "/", "", &headers, &date, &hash);
-        let mut req = HttpRequest::post(format!("http://{}/", self.gw.registry_addr()));
+        let mut req = HttpRequest::post(format!("https://{}/", self.gw.registry_addr()));
         for (k, v) in headers {
             req = req.header(k, v).unwrap();
         }
@@ -276,7 +276,7 @@ impl Harness {
         basic: &str,
         body: Option<(&str, Vec<u8>)>,
     ) -> HttpResponse {
-        let url = format!("http://{}/v2{path}", self.gw.registry_addr());
+        let url = format!("https://{}/v2{path}", self.gw.registry_addr());
         let req = match method {
             "GET" => HttpRequest::get(url),
             "HEAD" => HttpRequest::head(url),
@@ -508,7 +508,7 @@ async fn ecr_policies_in_aws_canonical_and_legacy_arn_forms_authorize_consistent
     let unsigned = h
         .client
         .send(
-            HttpRequest::post(format!("http://{}/", h.gw.registry_addr()))
+            HttpRequest::post(format!("https://{}/", h.gw.registry_addr()))
                 .header("host", HOST)
                 .unwrap()
                 .header(amz::TARGET, &format!("{TARGET}DescribeRepositories"))

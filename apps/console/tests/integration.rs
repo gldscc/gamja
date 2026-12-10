@@ -4,6 +4,8 @@
     clippy::disallowed_types
 )]
 mod common;
+#[path = "integration/sse_h2.rs"]
+mod sse_h2;
 
 use common::{
     DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
@@ -1670,7 +1672,7 @@ async fn status_at(
     path: &str,
 ) -> u16 {
     let mut req =
-        transport::http_client::HttpRequest::new(method.clone(), format!("http://{addr}{path}"))
+        transport::http_client::HttpRequest::new(method.clone(), format!("https://{addr}{path}"))
             .header("Cookie", &sess.cookie)
             .unwrap()
             .header("Origin", &sess.origin)

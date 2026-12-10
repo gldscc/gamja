@@ -30,7 +30,20 @@ struct TestMtls {
     ca: Vec<u8>,
     srv_cert: Vec<u8>,
     srv_key: Vec<u8>,
+    edge_cert: Vec<u8>,
+    edge_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
+}
+
+impl TestMtls {
+    /// `PeerRole::Edge` client for the gateway's cluster mTLS `:9000` listener.
+    fn edge_client(&self) -> transport::http_client::HttpClient {
+        gateway_kit::http::test_support::cluster_peer_http_client(
+            &self.edge_cert,
+            &self.edge_key,
+            &self.ca,
+        )
+    }
 }
 
 fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
@@ -55,12 +68,15 @@ fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
     };
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
+    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
     let client_tls_dir = dir.join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
         ca,
         srv_cert,
         srv_key,
+        edge_cert,
+        edge_key,
         client_tls_dir,
     })
 }
@@ -239,9 +255,9 @@ async fn send_signed(
     };
     let authz = sign_v4(creds, method, path, query, &hdrs, &date, &hash);
     let url = if query.is_empty() {
-        format!("http://{host}{path}")
+        format!("https://{host}{path}")
     } else {
-        format!("http://{host}{path}?{query}")
+        format!("https://{host}{path}?{query}")
     };
     let mut req = transport::http_client::HttpRequest::new(method.parse().unwrap(), url)
         .header("host", &host)
@@ -446,7 +462,7 @@ impl Harness {
             agent,
             gw,
             seed_auth,
-            client: transport::http_client::HttpClient::new(Default::default()).unwrap(),
+            client: mtls.edge_client(),
             outbox,
             objects,
             tables,

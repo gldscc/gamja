@@ -1759,6 +1759,7 @@ dependencies = [
  "contracts",
  "gateway-kit",
  "http",
+ "http-body-util",
  "ipnet",
  "model",
  "pki",

@@ -25,6 +25,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
 pki = { path = "../../crates/pki" }
