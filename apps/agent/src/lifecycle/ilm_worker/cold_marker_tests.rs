@@ -113,6 +113,7 @@ impl Fixture {
                 ObjectCondition::Missing,
                 &metadata,
             )?
+            .info()
             .version)
     }
 }
