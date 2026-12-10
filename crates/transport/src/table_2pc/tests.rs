@@ -1,0 +1,284 @@
+use super::{ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver};
+use contracts::table::{
+    AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+    CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PartitionId,
+    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
+    TableMetricsSnapshot, TablePort, TransactId, TransactWriteAction, TransactWriteReq,
+    TransactWriteResp, UpdateItemReq, UpdateItemResp,
+};
+use model::{Error, Result};
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Clone)]
+enum PrepareBehavior {
+    Ok,
+    ConditionFailed,
+    PartitionMoved,
+    /// Acquires the prepared lock on the participant, then returns an indeterminate I/O error.
+    IndeterminateAfterLock,
+}
+
+#[derive(Clone)]
+enum AbortBehavior {
+    Ok,
+    IoError,
+    Timeout,
+}
+
+#[derive(Default)]
+struct MockState {
+    prepare_calls: usize,
+    commit_calls: usize,
+    abort_calls: usize,
+    held_locks: BTreeSet<(TransactId, PartitionId)>,
+}
+
+struct MockParticipant {
+    prepare_behavior: PrepareBehavior,
+    abort_behavior: AbortBehavior,
+    state: Mutex<MockState>,
+}
+
+impl MockParticipant {
+    fn new(prepare_behavior: PrepareBehavior, abort_behavior: AbortBehavior) -> Arc<Self> {
+        Arc::new(Self {
+            prepare_behavior,
+            abort_behavior,
+            state: Mutex::new(MockState::default()),
+        })
+    }
+
+    fn snapshot(&self) -> (usize, usize, usize, usize) {
+        let st = self.state.lock();
+        (
+            st.prepare_calls,
+            st.commit_calls,
+            st.abort_calls,
+            st.held_locks.len(),
+        )
+    }
+}
+
+impl TablePort for MockParticipant {
+    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        let mut st = self.state.lock();
+        st.prepare_calls += 1;
+        match self.prepare_behavior {
+            PrepareBehavior::Ok => {
+                st.held_locks.insert((req.tx_id, req.partition_id));
+                Ok(PrepareTransactResp { prepared: true })
+            }
+            PrepareBehavior::ConditionFailed => {
+                Err(Error::Conflict("ConditionalCheckFailed".into()))
+            }
+            PrepareBehavior::PartitionMoved => Err(Error::Conflict(
+                "partition epoch mismatch: range split".into(),
+            )),
+            PrepareBehavior::IndeterminateAfterLock => {
+                st.held_locks.insert((req.tx_id, req.partition_id));
+                Err(Error::Io(std::io::Error::other(
+                    "prepare reply lost after lock",
+                )))
+            }
+        }
+    }
+
+    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+        self.state.lock().commit_calls += 1;
+        Ok(())
+    }
+
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        let mut st = self.state.lock();
+        st.abort_calls += 1;
+        match self.abort_behavior {
+            AbortBehavior::Ok => {
+                st.held_locks.remove(&(req.tx_id, req.partition_id));
+                Ok(())
+            }
+            AbortBehavior::IoError => Err(Error::Io(std::io::Error::other(
+                "abort RPC failed before applying",
+            ))),
+            AbortBehavior::Timeout => Err(Error::outcome_unknown("abort RPC timed out")),
+        }
+    }
+
+    fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    }
+}
+
+struct StaticResolver {
+    ports: Vec<(PartitionId, Arc<dyn TablePort>)>,
+    refreshes: AtomicUsize,
+}
+
+impl StaticResolver {
+    fn new(ports: Vec<(PartitionId, Arc<dyn TablePort>)>) -> Self {
+        Self {
+            ports,
+            refreshes: AtomicUsize::new(0),
+        }
+    }
+
+    fn refresh_count(&self) -> usize {
+        self.refreshes.load(Ordering::SeqCst)
+    }
+}
+
+impl Tx2pcResolver for StaticResolver {
+    fn resolve_actions(
+        &self,
+        req: &TransactWriteReq,
+    ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+        assert_eq!(req.items.len(), self.ports.len());
+        Ok(self
+            .ports
+            .iter()
+            .enumerate()
+            .map(|(index, (pid, port))| ResolvedTxAction {
+                index,
+                table_id: TableId(42),
+                partition_id: *pid,
+                participant_key: (42, pid.0),
+                port: Arc::clone(port),
+            })
+            .collect())
+    }
+
+    fn refresh_directory(&self, _table_id: TableId) {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn put_action(pk: &str) -> TransactWriteAction {
+    let mut item = BTreeMap::new();
+    item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
+    TransactWriteAction::Put {
+        table_id: TableId(42),
+        item,
+        condition: None,
+    }
+}
+
+fn three_item_req(token: &str) -> TransactWriteReq {
+    TransactWriteReq {
+        client_request_token: Some(token.to_owned()),
+        items: vec![put_action("a"), put_action("b"), put_action("c")],
+    }
+}
+
+#[test]
+fn prepared_participant_abort_failure_returns_outcome_unknown_and_rolls_back_peers() {
+    let p1 = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::IoError);
+    let p2 = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok);
+    let p3 = MockParticipant::new(PrepareBehavior::ConditionFailed, AbortBehavior::Ok);
+    let resolver = StaticResolver::new(vec![
+        (PartitionId(1), p1.clone()),
+        (PartitionId(2), p2.clone()),
+        (PartitionId(3), p3.clone()),
+    ]);
+
+    let err = Table2pcCoordinator::execute(&resolver, &three_item_req("tok-prep-abort-fail"))
+        .unwrap_err();
+    assert!(
+        matches!(err, Tx2pcError::OutcomeUnknown(_)),
+        "expected OutcomeUnknown when prepared participant abort fails, got {err:?}"
+    );
+
+    // P1's abort failed before applying, so its prepared lock persists.
+    assert_eq!(p1.snapshot(), (1, 0, 1, 1));
+    // P2 is healthy and must still be aborted with zero residual locks.
+    assert_eq!(p2.snapshot(), (1, 0, 1, 0));
+    // P3 rejected prepare definitely, so it never held a lock and needed no abort.
+    assert_eq!(p3.snapshot(), (1, 0, 0, 0));
+}
+
+#[test]
+fn indeterminate_participant_abort_failure_returns_outcome_unknown_and_rolls_back_peers() {
+    let p1 = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok);
+    let p2 = MockParticipant::new(
+        PrepareBehavior::IndeterminateAfterLock,
+        AbortBehavior::Timeout,
+    );
+    let p3 = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok);
+    let resolver = StaticResolver::new(vec![
+        (PartitionId(1), p1.clone()),
+        (PartitionId(2), p2.clone()),
+        (PartitionId(3), p3.clone()),
+    ]);
+
+    let err = Table2pcCoordinator::execute(&resolver, &three_item_req("tok-indet-abort-fail"))
+        .unwrap_err();
+    assert!(
+        matches!(err, Tx2pcError::OutcomeUnknown(_)),
+        "expected OutcomeUnknown when indeterminate participant abort fails, got {err:?}"
+    );
+
+    // Healthy prepared peers are rolled back cleanly.
+    assert_eq!(p1.snapshot(), (1, 0, 1, 0));
+    assert_eq!(p3.snapshot(), (1, 0, 1, 0));
+    // Indeterminate peer attempted abort once and retains its unconfirmed lock.
+    assert_eq!(p2.snapshot(), (1, 0, 1, 1));
+}
+
+#[test]
+fn partition_moved_does_not_retry_when_prepared_abort_fails() {
+    let p1 = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::IoError);
+    let p2 = MockParticipant::new(PrepareBehavior::PartitionMoved, AbortBehavior::Ok);
+    let p3 = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok);
+    let resolver = StaticResolver::new(vec![
+        (PartitionId(1), p1.clone()),
+        (PartitionId(2), p2.clone()),
+        (PartitionId(3), p3.clone()),
+    ]);
+
+    let err = Table2pcCoordinator::execute(&resolver, &three_item_req("tok-move-abort-fail"))
+        .unwrap_err();
+    assert!(
+        matches!(err, Tx2pcError::OutcomeUnknown(_)),
+        "expected OutcomeUnknown instead of PartitionMoved retry, got {err:?}"
+    );
+    assert_eq!(
+        resolver.refresh_count(),
+        0,
+        "must not refresh directory or retry while prior prepared abort is unconfirmed"
+    );
+
+    // Every participant saw only attempt 1; P1 still holds its lock, P3 was cleaned up.
+    assert_eq!(p1.snapshot(), (1, 0, 1, 1));
+    assert_eq!(p2.snapshot(), (1, 0, 0, 0));
+    assert_eq!(p3.snapshot(), (1, 0, 1, 0));
+}
