@@ -151,6 +151,11 @@ SHARD_STAGE_DIR = "target/ci-shards"
 # nextest tool-config name carrying each shard's `archive.include` (lower priority than
 # .config/nextest.toml, which therefore must not set `archive.include` itself).
 ARCHIVE_TOOL = "gamja-ci"
+# `archive_mib` manifest key of one ARCHIVE_INCLUDES path (`include:ci-bins`); package and fixed
+# unit keys are `unit_archive_key`s. The `test` job step that downloads its shard (the planner's
+# download cost is measured from this step's log span; `validate_workflow_ssot` pins the name).
+INCLUDE_KEY_PREFIX = "include:"
+DOWNLOAD_STEP = "Download this job's shard archive, plan and runtime files"
 # Single-compression archive tuning (#976): cargo-nextest compresses the archive once with zstd;
 # ci.yml uploads it with `compression-level: 0` (guarded by `validate_workflow_ssot`). Level 6 +
 # `--zstd-long` (128 MiB window, within zstd's default decode limit) deduplicates repeated crates
@@ -374,12 +379,21 @@ def unit_partition(unit: str) -> str | None:
     return f"count:{unit.split(':', 1)[1]}" if ":" in unit else None
 
 
+def _invocation_cost(pkgs: list[str], shards: int, cpus: float, timings: dict[str, Any]) -> float:
+    """Wall of one nextest invocation per profile over `pkgs` (each cut to one of `shards`
+    partitions): its serial seconds spread over `cpus`, bounded below by its longest single test.
+    Test jobs compile nothing, so there is no compile term."""
+    total = 0.0
+    for p in PROFILES:
+        serial = sum(float(timings["units"][pkg][p]) for pkg in pkgs) / shards
+        longest = max((float(timings["units"][pkg].get(f"{p}_max", 0.0)) for pkg in pkgs), default=0.0)
+        total += max(serial / cpus, longest)
+    return total
+
+
 def _shard_cost(pkg: str, shards: int, timings: dict[str, Any]) -> float:
-    """Test wall of one shard: serial seconds over the runner CPUs, bounded below by the longest
-    single test of each profile. Test jobs compile nothing, so there is no compile term."""
-    u = timings["units"][pkg]
-    cpus = float(timings["runner_cpus"])
-    return sum(max(float(u[p]) / shards / cpus, float(u.get(f"{p}_max", 0.0))) for p in PROFILES)
+    """Test wall of one `count:k/shards` shard of `pkg` (or the whole package) on its own."""
+    return _invocation_cost([pkg], shards, float(timings["runner_cpus"]), timings)
 
 
 def split_count(pkg: str, timings: dict[str, Any]) -> int:
@@ -405,7 +419,7 @@ def plan_units(timings: dict[str, Any]) -> list[str]:
 
 
 def unit_cost(name: str, timings: dict[str, Any]) -> float:
-    """Wall seconds a unit adds to its job (measured test execution only)."""
+    """Wall seconds of a unit run on its own (measured test execution only)."""
     fixed = timings.get("fixed_units", {})
     if name in fixed:
         return float(fixed[name])
@@ -415,13 +429,44 @@ def unit_cost(name: str, timings: dict[str, Any]) -> float:
     return _shard_cost(pkg, shards, timings)
 
 
+def job_archive_mib(units: list[str], timings: dict[str, Any]) -> float:
+    """Compressed MiB of the shard archive `units` ship in: each archive content key once
+    (`archive_content_keys`), sized by the measured `archive_mib` manifest (unmeasured keys 0)."""
+    sizes = timings["archive_mib"]
+    return sum(float(sizes.get(k, 0.0)) for k in archive_content_keys(units))
+
+
+def job_exec(units: list[str], timings: dict[str, Any]) -> float:
+    """Execution wall of a job, mirroring `cmd_run_job`: its whole packages share one nextest
+    invocation per profile (`_invocation_cost`, so their longest tests overlap instead of adding
+    up), each partition shard runs its own invocation after it, the deploy chain runs beside
+    the tests holding one runner CPU, and the metrics tail runs alone afterwards."""
+    cpus = float(timings["runner_cpus"])
+    deploy = DEPLOY_UNIT in units
+    test_cpus = max(cpus - 1, 1.0) if deploy else cpus
+    whole = sorted(u for u in units if unit_package(u) is not None and unit_partition(u) is None)
+    tests = _invocation_cost(whole, 1, test_cpus, timings)
+    for shard in (u for u in units if unit_partition(u) is not None):
+        tests += _invocation_cost([str(unit_package(shard))], int(shard.rsplit("/", 1)[1]), test_cpus, timings)
+    deploy_secs = unit_cost(DEPLOY_UNIT, timings) if deploy else 0.0
+    metrics_secs = unit_cost(METRICS_UNIT, timings) if METRICS_UNIT in units else 0.0
+    return max(tests, deploy_secs) + metrics_secs
+
+
 def job_load(units: list[str], timings: dict[str, Any]) -> float:
-    """Job wall seconds: setup (incl. archive download) + archive extraction + units."""
+    """Job wall seconds: fixed setup + this job's own archive download and extraction (its shard
+    archive MiB times the measured `archive_secs_per_mib`) + its units' execution (`job_exec`)."""
     return (
         float(timings["job_setup_secs"])
-        + float(timings["archive_extract_secs"])
-        + sum(unit_cost(u, timings) for u in units)
+        + float(timings["archive_secs_per_mib"]) * job_archive_mib(units, timings)
+        + job_exec(units, timings)
     )
+
+
+def unit_weight(unit: str, timings: dict[str, Any]) -> float:
+    """Wall seconds `unit` takes in an empty job: its execution plus downloading and extracting
+    its own archive content (the LPT placement order)."""
+    return job_load([unit], timings) - job_load([], timings)
 
 
 def _exclusive_group(unit: str) -> str | None:
@@ -441,13 +486,15 @@ def _spread(loads: list[float]) -> float:
 def plan_test_jobs(timings: dict[str, Any], jobs: int = TEST_JOBS) -> dict[str, Any]:
     """Pack units into `jobs` by longest-processing-time, then refine with single moves/swaps.
 
-    Every unit is placed largest-first on the job whose resulting load is smallest, never next
-    to a sibling shard; a deterministic local search then moves or swaps single units out of the
-    heaviest / into the lightest job while the max-min spread shrinks.
+    Loads are whole job walls (`job_load`): a unit weighs its execution plus the archive bytes
+    it adds to its job's shard download and extraction. Every unit is placed heaviest-first
+    (`unit_weight`) on the job whose resulting load is smallest, never next to a sibling shard;
+    a deterministic local search then moves or swaps single units out of the heaviest / into the
+    lightest job while the max-min spread shrinks.
     """
     units = plan_units(timings)
     assignments: list[list[str]] = [[] for _ in range(jobs)]
-    for unit in sorted(units, key=lambda u: (-unit_cost(u, timings), u)):
+    for unit in sorted(units, key=lambda u: (-unit_weight(u, timings), u)):
         best = min(
             (j for j in range(jobs) if _fits(assignments[j], unit)),
             key=lambda j: (job_load(assignments[j] + [unit], timings), j),
@@ -598,6 +645,52 @@ def archive_filterset(units: list[str]) -> str:
 def _shard_extras(units: list[str], table: dict[str, tuple[str, ...]]) -> list[str]:
     keys = {unit_archive_key(u) for u in units}
     return sorted({path for key in keys for path in table.get(key, ())})
+
+
+def archive_content_keys(units: list[str]) -> list[str]:
+    """What a job's shard archive holds, as `archive_mib` manifest keys: the binaries of each
+    archive key its units run (a split package's once per shard) and each ARCHIVE_INCLUDES path
+    once (`include:<path>`), even when several of its units need it."""
+    keys = sorted({unit_archive_key(u) for u in units} - {DEPLOY_UNIT})
+    return keys + [INCLUDE_KEY_PREFIX + p for p in _shard_extras(units, ARCHIVE_INCLUDES)]
+
+
+def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: Callable[[pathlib.Path], int]) -> dict[str, int]:
+    """Uncompressed bytes per archive content key of one build.
+
+    `binaries` is the `nextest list --list-type binaries-only` JSON (the archive's
+    `binaries-metadata.json`): test binaries count for `binary_archive_key`, non-test binaries
+    for their package; each ARCHIVE_INCLUDES path counts for `include:<path>`. `size` measures
+    a file or directory (`path_bytes` on the build host)."""
+    sizes: dict[str, int] = {}
+    package_of: dict[str, str] = {}
+    for binary_id, meta in binaries["rust-binaries"].items():
+        key = binary_archive_key(binary_id, meta["binary-name"])
+        package_of[meta["package-id"]] = binary_id.split("::", 1)[0]
+        sizes[key] = sizes.get(key, 0) + size(pathlib.Path(meta["binary-path"]))
+    for package_id, bins in binaries.get("rust-build-meta", {}).get("non-test-binaries", {}).items():
+        package = package_of.get(package_id)
+        if package is not None:
+            sizes[package] = sizes.get(package, 0) + sum(size(target_dir / b["path"]) for b in bins)
+    for path in sorted({p for paths in ARCHIVE_INCLUDES.values() for p in paths}):
+        sizes[INCLUDE_KEY_PREFIX + path] = size(target_dir / path)
+    return sizes
+
+
+def path_bytes(path: pathlib.Path) -> int:
+    if path.is_dir():
+        return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    return path.stat().st_size if path.is_file() else 0
+
+
+def shard_content_bytes(units: list[str], compressed: int, sizes: dict[str, int]) -> dict[str, int]:
+    """Attribute one shard archive's compressed bytes to its content keys by uncompressed share
+    (files nextest adds beyond the keyed ones, e.g. build-script outputs, spread with it)."""
+    keys = archive_content_keys(units)
+    total = sum(sizes.get(k, 0) for k in keys)
+    if total <= 0:
+        return {k: 0 for k in keys}
+    return {k: round(compressed * sizes.get(k, 0) / total) for k in keys}
 
 
 def shard_archive_spec(units: list[str]) -> dict[str, Any]:
@@ -880,6 +973,8 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
             errors.append(f"ci.yml `test` must not compile Rust (found `{token}`)")
 
     downloads = _action_steps(ci_yml_text, "actions/download-artifact")
+    if not re.search(rf"- name: {re.escape(DOWNLOAD_STEP)}\n\s+uses: actions/download-artifact@", ci_yml_text):
+        errors.append(f"ci.yml `test` must download its shard in the step named `{DOWNLOAD_STEP}` (measure reads its span)")
     if (
         len(downloads) != 1
         or line_owner.get(downloads[0][0]) != "test"
@@ -1388,6 +1483,15 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             failed.append("archive partition proof")
     cpu, iowait = cpu_delta(cpu0, read_proc_stat())
     shard_bytes = [a.stat().st_size if a.is_file() else 0 for a in archives]
+    # What each shard's bytes are made of, for `measure` to refresh the `archive_mib` manifest.
+    content: list[dict[str, int]] = []
+    if not failed:
+        try:
+            sizes = content_key_sizes(json.loads(binaries_json.read_text(encoding="utf-8")), workspace / "target", path_bytes)
+            content = [shard_content_bytes(units, b, sizes) for units, b in zip(plan["assignments"], shard_bytes)]
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"ARCHIVE CONTENT SIZES FAILED: {exc}", file=sys.stderr)
+            failed.append("archive content sizes")
     report = {
         "job": "build",
         "units": [f"archive test ({j})" for j in range(1, TEST_JOBS + 1)],
@@ -1398,6 +1502,8 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         "work_iowait_pct": iowait,
         "archive_bytes": sum(shard_bytes),
         "shard_archive_bytes": shard_bytes,
+        "shard_assignments": plan["assignments"],
+        "shard_content_bytes": content,
         "shard_filtersets": [spec["filterset"] for spec in specs],
         "archive_partition_errors": proof,
         "phases": runner.phases,
@@ -1649,7 +1755,7 @@ def write_timings(timings: dict[str, Any], path: pathlib.Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-_LOG_LINE = re.compile(r"^(test \((\d+)\))\t[^\t]*\t(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z ?(.*)$")
+_LOG_LINE = re.compile(r"^(test \((\d+)\))\t([^\t]*)\t\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z ?(.*)$")
 _SUMMARY_HEAD = re.compile(r"^### test \((\d+)\): (.*)$")
 _SUMMARY_WALL = re.compile(r"^- Wall \*\*([\d.]+)s\*\*")
 _SUMMARY_ROW = re.compile(r"^\| (.+?) \| ([\d.]+) \| [^|]* \| [^|]* \| -?\d+ \|$")
@@ -1657,18 +1763,23 @@ _SUMMARY_ROW = re.compile(r"^\| (.+?) \| ([\d.]+) \| [^|]* \| [^|]* \| -?\d+ \|$
 
 def parse_job_log(text: str) -> dict[int, dict[str, Any]]:
     """Per `test (N)` job of a raw `gh run view --log` dump: its step-summary units, wall,
-    phases, and the setup/teardown overhead (job span from log timestamps minus work wall)."""
+    phases, the shard download (log span of DOWNLOAD_STEP) and the fixed setup/teardown
+    overhead (job span from log timestamps minus download and work wall)."""
     jobs: dict[int, dict[str, Any]] = {}
     span: dict[int, list[float]] = {}
+    download: dict[int, list[float]] = {}
     for raw in text.splitlines():
         m = _LOG_LINE.match(raw.lstrip("\ufeff"))
         if not m:
             continue
         job = int(m.group(2))
-        ts = time.mktime(time.strptime(m.group(3), "%Y-%m-%dT%H:%M:%S"))
-        span.setdefault(job, [ts, ts])
-        span[job] = [min(span[job][0], ts), max(span[job][1], ts)]
-        content = m.group(4)
+        whole, _, frac = m.group(4).partition(".")
+        ts = time.mktime(time.strptime(whole, "%Y-%m-%dT%H:%M:%S")) + float(f"0.{frac or 0}")
+        for spans, hit in ((span, True), (download, m.group(3) == DOWNLOAD_STEP)):
+            if hit:
+                lo, hi = spans.get(job, [ts, ts])
+                spans[job] = [min(lo, ts), max(hi, ts)]
+        content = m.group(5)
         head = _SUMMARY_HEAD.match(content)
         if head and int(head.group(1)) == job:
             jobs[job] = {"units": head.group(2).split(), "wall_secs": None, "phases": []}
@@ -1683,8 +1794,10 @@ def parse_job_log(text: str) -> dict[int, dict[str, Any]]:
         if row and row.group(1) != "phase":
             block["phases"].append({"phase": row.group(1), "secs": float(row.group(2))})
     for job, block in jobs.items():
+        lo, hi = download.get(job, [0.0, 0.0])
+        block["download_secs"] = round(hi - lo, 1)
         if block["wall_secs"] is not None and job in span:
-            block["overhead_secs"] = round(span[job][1] - span[job][0] - block["wall_secs"], 1)
+            block["overhead_secs"] = round(span[job][1] - span[job][0] - block["download_secs"] - block["wall_secs"], 1)
     return jobs
 
 
@@ -1709,29 +1822,46 @@ def parse_junit_stats(junit_path: pathlib.Path) -> dict[str, tuple[float, float]
 
 
 _REPORT_DIR = re.compile(rf"^{REPORT_ARTIFACT}-(?:(\d+)-)?(\d+)$")
+_BUILD_REPORT_DIR = re.compile(r"^build-report-(\d+)$")
+MIB = float(2**20)
 
 
 def measure_timings(
     timings: dict[str, Any],
     reports: list[pathlib.Path],
     logs: list[str],
+    build_reports: list[pathlib.Path] | None = None,
 ) -> dict[str, Any]:
-    """Rewrite the manifest from run-job reports (with their JUnit next to them) and raw logs.
+    """Rewrite the manifest from run-job reports (with their JUnit next to them), raw logs and
+    `build-report-<attempt>` reports.
 
     Reports come from `test-report-<attempt>-<job>` artifact directories. A raw log of any
     attempt of the same plan contributes its per-job phase walls: each report's JUnit sums are
     scaled by max(phase wall over every source with the same job and units) / its own phase
     wall, so a package keeps the slowest attempt observed. Shards of one package in one attempt
     add up; attempts combine by maximum. Test jobs compile nothing, so only execution timings,
-    the archive extraction and the fixed units are measured.
+    the archive cost and the fixed units are measured: `archive_mib` keeps each content key's
+    largest attributed size (`shard_content_bytes`), `archive_secs_per_mib` is the total
+    download (DOWNLOAD_STEP span) plus extraction seconds over the total shard MiB of every job
+    whose attempt's build report cut its archive, and `job_setup_secs` is the mean remaining
+    span (setup and teardown, the same for every job).
     """
     out = json.loads(json.dumps(timings))
     log_jobs = [parse_job_log(text) for text in logs]
     per_attempt: dict[str, dict[str, dict[str, float]]] = {}
-    extract: list[float] = []
     fixed: dict[str, list[float]] = {u: [] for u in FIXED_UNITS}
     overhead: list[float] = []
     cpus: list[int] = []
+    builds: dict[str, dict[str, Any]] = {}
+    for path in build_reports or []:
+        m = _BUILD_REPORT_DIR.match(path.parent.name)
+        builds[m.group(1) if m else path.parent.name] = json.loads(path.read_text(encoding="utf-8"))
+    archive_mib: dict[str, float] = {}
+    for build in builds.values():
+        for content in build.get("shard_content_bytes", []):
+            for key, size in content.items():
+                archive_mib[key] = max(archive_mib.get(key, 0.0), size / MIB)
+    archive_secs, archive_total_mib = 0.0, 0.0
     for blocks in log_jobs:
         overhead.extend(b["overhead_secs"] for b in blocks.values() if "overhead_secs" in b)
     for path in reports:
@@ -1741,11 +1871,12 @@ def measure_timings(
         job, units = int(report["job"]), list(report["units"])
         if report.get("runner_cpus"):
             cpus.append(int(report["runner_cpus"]))
-        sources = [report["phases"]] + [
-            b["phases"] for blocks in log_jobs for j, b in blocks.items() if j == job and b["units"] == units
-        ]
-        if _phase_sum(report["phases"], "archive extract"):
-            extract.append(max(_phase_sum(src, "archive extract") for src in sources))
+        matching = [b for blocks in log_jobs for j, b in blocks.items() if j == job and b["units"] == units]
+        sources = [report["phases"]] + [b["phases"] for b in matching]
+        build = builds.get(attempt)
+        if build and matching and build.get("shard_assignments", [])[job - 1 : job] == [units]:
+            archive_secs += max(b["download_secs"] for b in matching) + _phase_sum(report["phases"], "archive extract")
+            archive_total_mib += build["shard_archive_bytes"][job - 1] / MIB
         for unit, prefix in ((DEPLOY_UNIT, "deploy: "), (METRICS_UNIT, "metrics: ")):
             if _phase_sum(report["phases"], prefix):
                 fixed[unit].append(max(_phase_sum(src, prefix) for src in sources))
@@ -1773,13 +1904,15 @@ def measure_timings(
     for unit in out["units"].values():
         for k in list(unit):
             unit[k] = round(float(unit[k]), 1)
-    if extract:
-        out["archive_extract_secs"] = round(max(extract), 1)
+    if archive_mib:
+        out["archive_mib"] = {k: round(v, 1) for k, v in sorted(archive_mib.items())}
+    if archive_total_mib > 0:
+        out["archive_secs_per_mib"] = round(archive_secs / archive_total_mib, 4)
     out["fixed_units"] = {
         u: round(max(v), 1) if v else float(out.get("fixed_units", {}).get(u, 0.0)) for u, v in fixed.items()
     }
     if overhead:
-        out["job_setup_secs"] = round(max(overhead), 1)
+        out["job_setup_secs"] = round(sum(overhead) / len(overhead), 1)
     if cpus:
         out["runner_cpus"] = max(cpus)
     return out
@@ -1793,11 +1926,12 @@ def cmd_measure(args: argparse.Namespace) -> int:
         print(f"ERROR: no run-job reports match {args.reports}", file=sys.stderr)
         return 1
     logs = [pathlib.Path(p).read_text(encoding="utf-8", errors="replace") for p in args.log]
-    measured = measure_timings(timings, reports, logs)
+    builds = sorted(pathlib.Path(p) for p in glob.glob(args.build_reports, recursive=True)) if args.build_reports else []
+    measured = measure_timings(timings, reports, logs, builds)
     if args.doc:
         measured["_doc"] = args.doc
     write_timings(measured, path)
-    print(f"measured {len(reports)} reports and {len(logs)} logs into {path}")
+    print(f"measured {len(reports)} reports, {len(builds)} build reports and {len(logs)} logs into {path}")
     return 0
 
 
@@ -1852,6 +1986,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"glob of job-report.json inside downloaded `{REPORT_ARTIFACT}-<attempt>-<job>` directories",
     )
     p_me.add_argument("--log", action="append", default=[], help="raw `gh run view --log` dump of an attempt")
+    p_me.add_argument(
+        "--build-reports", default=None,
+        help="glob of build-report.json inside downloaded `build-report-<attempt>` directories (archive sizes)",
+    )
     p_me.add_argument("--doc", default=None, help="replace the manifest `_doc` provenance note")
     p_me.add_argument("--timings", default=str(TIMINGS_PATH))
     p_me.set_defaults(func=cmd_measure)
