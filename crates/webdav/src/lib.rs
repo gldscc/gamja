@@ -236,8 +236,8 @@ mod tests {
     struct UnusedStorage;
 
     impl Storage for UnusedStorage {
-        fn shares(&self) -> Vec<Share> {
-            Vec::new()
+        fn shares(&self) -> Result<Vec<Share>> {
+            Ok(Vec::new())
         }
         fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
             Err(Error::InvalidArgument("unused".into()))
