@@ -140,12 +140,12 @@ pub(super) trait SurfaceRouter: Send + Sync + 'static {
     ) -> impl Future<Output = HttpReply> + Send;
 }
 
-/// Bind `bind` and serve `build(stopping)` as HTTP/2 (`h2`) + HTTP/1.1 over hot-reloadable
+/// Serve `build(stopping)` on the already-bound listener as HTTP/2 (`h2`) + HTTP/1.1 over hot-reloadable
 /// cluster mTLS ([`Http2Tuning::api`](gateway_kit::http::Http2Tuning::api), `PeerRole::Edge`
 /// allowlist, RFC 9113 `:authority` -> `Host` normalization) with bounded connections and
 /// graceful drain. Without cluster PKI (`tls = None`) only loopback binds are served.
-pub(super) async fn serve_surface<S, F>(
-    bind: SocketAddr,
+pub(super) fn serve_surface<S, F>(
+    listener: TcpListener,
     tls: Option<ClusterTlsSlot>,
     drain_timeout: Duration,
     build: F,
@@ -154,7 +154,6 @@ where
     S: SurfaceRouter,
     F: FnOnce(watch::Receiver<bool>) -> S,
 {
-    let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
     let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, stopping) = watch::channel(false);
     let ctx = Arc::new(build(stopping.clone()));

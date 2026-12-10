@@ -15,6 +15,7 @@ pub mod tls;
 pub mod upstream_tls;
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -291,6 +292,14 @@ pub fn build_proxy_server(
     upstream_tls: Option<ClusterTlsSlot>,
     metrics: Arc<EdgeMetrics>,
 ) -> Result<Server> {
+    build_bound_proxy_server(cfg, upstream_tls, metrics).map(|(server, _)| server)
+}
+
+fn build_bound_proxy_server(
+    cfg: &EdgeConfig,
+    upstream_tls: Option<ClusterTlsSlot>,
+    metrics: Arc<EdgeMetrics>,
+) -> Result<(Server, SocketAddr)> {
     install_rustls_ring_provider();
     if cfg.tcp.is_enabled() && cfg.role != EdgeRole::Data {
         return Err(Error::InvalidArgument(
@@ -347,7 +356,7 @@ pub fn build_proxy_server(
     };
 
     let listener = bind_serving_listener(cfg.bind)?;
-    let bound_addr = listener.local_addr().unwrap_or(cfg.bind);
+    let bound_addr = listener.local_addr().map_err(Error::backend)?;
     let service = BoundProxyService::new(
         "Pingora HTTP Proxy Service",
         bound_addr,
@@ -409,7 +418,7 @@ pub fn build_proxy_server(
         }
     }
 
-    Ok(server)
+    Ok((server, bound_addr))
 }
 
 /// Start the `gamja-edge` Pingora server (and optional `:9090` probe server) and block until
@@ -452,6 +461,17 @@ pub fn serve_with_shutdown(
     upstream_tls: Option<ClusterTlsSlot>,
     shutdown_trigger: Option<Arc<Notify>>,
 ) -> Result<()> {
+    serve_with_shutdown_on_bound(cfg, upstream_tls, shutdown_trigger, |_, _| {})
+}
+
+/// Serve with a callback reporting the actual HTTP and optional metrics listener addresses
+/// after both have bound and before entering the Pingora run loop. This also supports port 0.
+pub fn serve_with_shutdown_on_bound(
+    cfg: EdgeConfig,
+    upstream_tls: Option<ClusterTlsSlot>,
+    shutdown_trigger: Option<Arc<Notify>>,
+    on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>),
+) -> Result<()> {
     cfg.validate()?;
     install_rustls_ring_provider();
     if cfg.upstream_tls && upstream_tls.is_none() {
@@ -464,7 +484,7 @@ pub fn serve_with_shutdown(
     // Start not-ready; `BoundProxyService` publishes ready only once its own bound
     // serving socket is registered and accepting connections.
     let metrics = EdgeMetrics::new(false, cert_gen);
-    let server = build_proxy_server(&cfg, upstream_tls, Arc::clone(&metrics))?;
+    let (server, bound_addr) = build_bound_proxy_server(&cfg, upstream_tls, Arc::clone(&metrics))?;
 
     let probe_rt = if let Some(metrics_bind) = cfg.metrics_bind {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -492,12 +512,16 @@ pub fn serve_with_shutdown(
         "gamja-edge",
         "proxy listening",
         &[
-            model::log::Field::display("bind", &cfg.bind),
+            model::log::Field::display("bind", &bound_addr),
             model::log::Field::str("role", cfg.role.as_str()),
             model::log::Field::bool("upstream_tls", cfg.upstream_tls),
         ],
     );
 
+    on_bound(
+        bound_addr,
+        probe_rt.as_ref().map(|(_, handle)| handle.addr()),
+    );
     server.run(RunArgs {
         shutdown_signal: Box::new(GracefulShutdownWatch {
             metrics: Arc::clone(&metrics),

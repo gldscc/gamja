@@ -20,6 +20,7 @@ use gateway_kit::remaining_drain;
 use model::{Error, Result};
 use serde::Serialize;
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 use transport::DirectPeerPool;
 
 struct ConsoleApp {
@@ -180,6 +181,20 @@ impl ConsoleAdminNode {
     /// Bootstrap, wire the cluster provider, dashboard sampler, guarded admin ops, ops proxy,
     /// shield, and autopilot proxy, and start `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
+        let listener = TcpListener::bind(config.bind)
+            .await
+            .map_err(Error::backend)?;
+        Self::start_with_listener(config, listener).await
+    }
+
+    /// Start on a caller-owned listening socket, without rebinding. Its local address
+    /// replaces `config.bind`, so validation uses the actual listener address.
+    /// This lets callers configure a public origin from an OS-assigned port before startup.
+    pub async fn start_with_listener(
+        mut config: ConsoleConfig,
+        listener: TcpListener,
+    ) -> Result<Self> {
+        config.bind = listener.local_addr().map_err(Error::backend)?;
         let (on_tls_reload, reloader, ap_slot) = admin_tls_reload();
         let autopilot_url = config.autopilot_url.clone();
         let (core, extra) = start_core(&config, Some(on_tls_reload), move |handle| {
@@ -217,7 +232,7 @@ impl ConsoleAdminNode {
         let _ = shield.status().await;
 
         let router = start_admin_router(AdminRouterParams {
-            bind: config.bind,
+            listener,
             authority: Arc::clone(&core.authority),
             auth_ops: Arc::new(ConsoleAuthService::new(
                 Arc::clone(&core.auth_sync),
@@ -231,8 +246,7 @@ impl ConsoleAdminNode {
             cfg: core.router_cfg.clone(),
             drain_timeout: core.drain_timeout,
             tls: core.tls.clone(),
-        })
-        .await?;
+        })?;
         let quiesce: Vec<QuiesceStep> = vec![Box::new(move |deadline| {
             Box::pin(async move { console_ui.quiesce(remaining_drain(deadline)).await })
         })];

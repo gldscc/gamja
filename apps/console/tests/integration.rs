@@ -29,6 +29,7 @@ use model::{DatasetId, Result};
 use pki::now_secs;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, atomic::Ordering},
 };
@@ -327,6 +328,47 @@ POST /auth/v1/authz/roles | 200 | {}
         self.idp_h.abort();
         self.h.shutdown().await
     }
+}
+
+// All pairs stay live until every HTTP and metrics listener has been checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_concurrent_ephemeral_listeners_are_distinct_and_connectable() -> Result<()> {
+    const PAIRS: usize = 8;
+    let metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let harnesses = futures_util::future::try_join_all(
+        (0..PAIRS)
+            .map(|_| DirectHarness::start("pw-listeners-123", metrics_bind, None, None, None)),
+    )
+    .await?;
+    let mut addrs = BTreeSet::new();
+    for h in &harnesses {
+        let admin = h.node.admin.http_addr();
+        let user = h.node.user.http_addr();
+        let metrics = h.node.metrics_addr().unwrap();
+        for addr in [admin, user, metrics] {
+            assert!(addr.ip().is_loopback() && addr.port() != 0, "{addr}");
+            assert!(addrs.insert(addr), "duplicate live listener {addr}");
+        }
+        assert_eq!(h.origin, format!("https://{admin}"));
+        assert_eq!(
+            route_url(&h.origin, "/console/api/user/endpoints"),
+            format!("https://{user}/console/api/user/endpoints")
+        );
+        check_anon(
+            &h.origin,
+            &[
+                ("/console/api/cluster/snapshot", 401),
+                ("/console/api/user/endpoints", 401),
+            ],
+        )
+        .await;
+        assert_eq!(http_get_raw(metrics, "/readyz")?.0, 200);
+    }
+    assert_eq!(addrs.len(), PAIRS * 3);
+    for h in harnesses {
+        h.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

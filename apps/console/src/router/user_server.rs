@@ -16,8 +16,9 @@ use auth::{
 use gateway_kit::http::ClusterTlsSlot;
 use http::Request;
 use hyper::body::Incoming;
-use model::Result;
+use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
 pub struct UserRouterParams {
     pub bind: SocketAddr,
@@ -40,13 +41,15 @@ pub async fn start_user_router(params: UserRouterParams) -> Result<ConsoleHttpSe
         drain_timeout,
         tls,
     } = params;
-    serve_surface(bind, tls, drain_timeout, move |_stopping| UserRouterState {
-        authority,
-        console_http,
-        user_ops,
-        cfg,
+    let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
+    serve_surface(listener, tls, drain_timeout, move |_stopping| {
+        UserRouterState {
+            authority,
+            console_http,
+            user_ops,
+            cfg,
+        }
     })
-    .await
 }
 
 pub(in crate::router) struct UserRouterState {
