@@ -1,13 +1,17 @@
 //! Platform-table persistence adapter for `_gamja.auth.{policies, resource_policies, sessions}`.
 
+mod counters;
+
+pub(crate) use counters::CounterStripeUpdate;
+
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, EnsurePlatformTableSpec,
     FilterExpr, GetItemReq, Item, KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT,
-    PlatformTableClient, QueryReq, TableId, TableKey, TransactWriteAction, TransactWriteReq,
+    PlatformTableClient, QueryReq, TableId, TableKey,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
 #[cfg(test)]
-use contracts::table::{PutItemReq, ReturnValues};
+use contracts::table::{PutItemReq, ReturnValues, TransactWriteReq};
 use model::{ChunkId, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -375,32 +379,7 @@ impl AuthTable {
     }
 
     pub(crate) fn apply(&self, changes: &[AuthRecordMutation]) -> Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let table_id = self.ensure_rw()?;
-        let mut actions = Vec::with_capacity(changes.len());
-        for change in changes {
-            let condition = self.build_condition(&change.condition);
-            let action = match &change.value {
-                Some(bytes) => TransactWriteAction::Put {
-                    table_id,
-                    item: self.build_item(&change.key, bytes, change.ttl_secs, change.epoch),
-                    condition,
-                },
-                None => TransactWriteAction::Delete {
-                    table_id,
-                    key: self.table_key(&change.key),
-                    condition,
-                },
-            };
-            actions.push(action);
-        }
-        self.client.tables().transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })?;
-        Ok(())
+        self.apply_with_counters(&[], changes)
     }
 
     pub(crate) fn list(

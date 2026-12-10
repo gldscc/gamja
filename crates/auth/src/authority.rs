@@ -82,7 +82,7 @@ impl Authority {
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
-        let master = records::initialize(records.clone()).await?;
+        let master = records::initialize(records.clone(), config.limits).await?;
         Self::assemble(tables, config, records, master).await
     }
 
