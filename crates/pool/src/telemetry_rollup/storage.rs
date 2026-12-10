@@ -11,7 +11,10 @@ use model::{
     Error, Result,
     binary::{read_bytes, read_u64_be, seal_blake3_frame, verify_blake3_frame},
 };
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+};
 use volume::fault::{RetryClass, is_transient, retry_class};
 
 /// Durable replay cursor stored in the shard `volume::Store` alongside 1m rollups.
@@ -19,22 +22,105 @@ use volume::fault::{RetryClass, is_transient, retry_class};
 /// queries, downsampling, and TTL pruning never touch it.
 const RING_REPLAY_CHECKPOINT_KEY: &[u8] = b"\x82ops/ring_replay_seq";
 const RING_REPLAY_SCAN_LIMIT: usize = 256;
-/// Durable high-water mark of completed downsampling passes, advanced before
-/// pruning any source rows. Kept outside all resolution prefixes.
-const FINALIZED_THROUGH_KEY: &[u8] = b"\x82ops/rollup_finalized_through_ms";
+/// Durable per-parent accumulators of pruned source children, stored outside
+/// `{1m,5m,1h}/` and updated atomically in the same Store transaction that
+/// deletes expired source rows. Deleted atomically when the parent expires.
+const PRUNED_5M_PREFIX: &[u8] = b"\x82ops/pruned/5m/";
+const PRUNED_1H_PREFIX: &[u8] = b"\x82ops/pruned/1h/";
 
-fn encode_finalized_through(now_ms: &u64) -> Vec<u8> {
-    seal_blake3_frame(&[], &now_ms.to_be_bytes())
+const fn parent_resolution(resolution: RollupResolution) -> Option<RollupResolution> {
+    match resolution {
+        RollupResolution::OneMinute => Some(RollupResolution::FiveMinutes),
+        RollupResolution::FiveMinutes => Some(RollupResolution::OneHour),
+        RollupResolution::OneHour => None,
+    }
 }
 
-fn decode_finalized_through(bytes: &[u8]) -> Result<u64> {
-    read_u64_be(verify_blake3_frame(bytes, &[], 8)?)
+fn encode_pruned_key(
+    resolution: RollupResolution,
+    bucket_start_ms: u64,
+    metric: &str,
+) -> Option<Vec<u8>> {
+    let prefix = match resolution {
+        RollupResolution::OneMinute => return None,
+        RollupResolution::FiveMinutes => PRUNED_5M_PREFIX,
+        RollupResolution::OneHour => PRUNED_1H_PREFIX,
+    };
+    let mut key = Vec::with_capacity(prefix.len() + 8 + 1 + metric.len());
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(&bucket_start_ms.to_be_bytes());
+    key.push(b'/');
+    key.extend_from_slice(metric.as_bytes());
+    Some(key)
 }
 
-fn read_finalized_through_tx(tx: &volume::Transaction<'_>) -> Result<Option<u64>> {
-    tx.get_committed(FINALIZED_THROUGH_KEY)?
-        .map(|bytes| decode_finalized_through(&bytes))
-        .transpose()
+fn decode_checked_bucket(
+    bytes: &[u8],
+    expected_resolution: RollupResolution,
+    expected_ts: u64,
+    expected_metric: &str,
+) -> Result<RollupBucket> {
+    let bucket = decode_bucket(bytes)?;
+    if bucket.resolution != expected_resolution
+        || bucket.bucket_start_ms != expected_ts
+        || bucket.metric != expected_metric
+    {
+        return Err(Error::corruption("telemetry rollup key/value mismatch"));
+    }
+    Ok(bucket)
+}
+
+/// Recompute a parent bucket `(target, target_ts, metric)` inside an atomic
+/// Store transaction as `pruned_base ⊕ merge(all live source children)`.
+/// Every committed source child is either still live in `source` or already
+/// folded into `pruned_base` at the same committed version, so parent
+/// aggregates never lose pruned children and never double-count.
+fn recompute_parent_tx(
+    tx: &mut volume::Transaction<'_>,
+    source: RollupResolution,
+    target: RollupResolution,
+    target_ts: u64,
+    metric: &str,
+) -> Result<bool> {
+    let mut parent = match encode_pruned_key(target, target_ts, metric)
+        .map(|key| tx.get(&key))
+        .transpose()?
+        .flatten()
+    {
+        Some(bytes) => Some(decode_checked_bucket(
+            bytes.as_slice(),
+            target,
+            target_ts,
+            metric,
+        )?),
+        None => None,
+    };
+
+    let slots = target.bucket_ms() / source.bucket_ms();
+    for slot in 0..slots {
+        let child_ts = target_ts + slot * source.bucket_ms();
+        let child_key = encode_rollup_key(source, child_ts, metric);
+        if let Some(child_bytes) = tx.get(&child_key)? {
+            let child = decode_checked_bucket(child_bytes.as_slice(), source, child_ts, metric)?;
+            match &mut parent {
+                Some(acc) => acc.merge(&child),
+                None => {
+                    parent = Some(RollupBucket {
+                        resolution: target,
+                        bucket_start_ms: target_ts,
+                        ..child
+                    });
+                }
+            }
+        }
+    }
+
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let target_key = encode_rollup_key(target, target_ts, metric);
+    tx.put_if_changed(&target_key, &encode_bucket(&parent)?)?;
+    Ok(true)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,15 +196,6 @@ pub(super) fn flush_failure_action(err: &model::Error) -> FlushFailureAction {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BucketWrite {
-    Merge,
-    Aggregate {
-        source: RollupResolution,
-        now_ms: u64,
-    },
-}
-
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
         self.flush_pending_and_retire().map(|(report, _)| report)
@@ -159,7 +236,7 @@ impl TelemetryRollupStore {
 
         let batch_limit = self.checkpoint_batch_limit();
         for chunk in pending.chunks(batch_limit) {
-            match self.write_buckets_nonblocking(chunk, BucketWrite::Merge) {
+            match self.write_merge_buckets_nonblocking(chunk) {
                 Ok(n) => report.flushed_to_store += n,
                 Err(err) => match flush_failure_action(&err) {
                     FlushFailureAction::Spill => {
@@ -360,16 +437,9 @@ impl TelemetryRollupStore {
         };
         report.written_1h = w1h;
 
-        // Every candidate was written before any source deletion. Publish
-        // this durable frontier first, so a crash or partial prune cannot
-        // make a subsequent pass overwrite a finalized window.
-        match self.write_rollup_tx(|tx| {
-            let finalized = read_finalized_through_tx(tx)?.unwrap_or(now_ms).max(now_ms);
-            tx.put_if_changed(FINALIZED_THROUGH_KEY, &encode_finalized_through(&finalized))
-        }) {
-            Ok(()) => {}
-            Err(err) if is_transient(&err) => return Ok(report),
-            Err(err) => return Err(err),
+        #[cfg(test)]
+        if let Some(hook) = self.test_before_prune.lock().take() {
+            hook();
         }
 
         report.pruned_1m =
@@ -389,55 +459,44 @@ impl TelemetryRollupStore {
         batch_limit: usize,
     ) -> Result<Option<usize>> {
         let mut written = 0usize;
-        let mode = BucketWrite::Aggregate { source, now_ms };
-        let mut batch = Vec::with_capacity(batch_limit);
-        let mut emit_window = |window: BTreeMap<String, RollupBucket>| -> Result<()> {
-            for bucket in window.into_values() {
-                batch.push(bucket);
+        let mut batch: Vec<(u64, String)> = Vec::with_capacity(batch_limit);
+        let mut emit_window = |target_ts: u64, metrics: BTreeSet<String>| -> Result<()> {
+            for metric in metrics {
+                batch.push((target_ts, metric));
                 if batch.len() == batch_limit {
-                    written += self.write_buckets_nonblocking(&batch, mode)?;
+                    written += self.recompute_targets_nonblocking(source, target, &batch)?;
                     batch.clear();
                 }
             }
             Ok(())
         };
         // Source keys are ordered by timestamp. Keep only one destination
-        // window's metric aggregates in memory, plus a bounded write batch.
-        let mut window_start = None;
-        let mut aggregated: BTreeMap<String, RollupBucket> = BTreeMap::new();
+        // window's metric set in memory, plus a bounded write batch.
+        let mut window_start: Option<u64> = None;
+        let mut metrics: BTreeSet<String> = BTreeSet::new();
         let result = self
-            .visit_resolution_rows(source, None, |ts, metric, value| {
+            .visit_resolution_rows(source, None, |ts, metric, _| {
                 let target_ts = target.align_ts(ts);
                 if is_expired(target, target_ts, now_ms) {
                     return Ok(true);
                 }
-                let bucket = decode_bucket(value)?;
-                if bucket.resolution != source
-                    || bucket.bucket_start_ms != ts
-                    || bucket.metric != metric
+                if window_start != Some(target_ts)
+                    && let Some(prev_ts) = window_start.replace(target_ts)
                 {
-                    return Err(Error::corruption("telemetry rollup key/value mismatch"));
+                    emit_window(prev_ts, std::mem::take(&mut metrics))?;
                 }
-                if window_start != Some(target_ts) {
-                    emit_window(std::mem::take(&mut aggregated))?;
-                    window_start = Some(target_ts);
-                }
-                // Include expired children that are still durable; they must
-                // contribute to the final aggregate before pruning starts.
-                aggregated
-                    .entry(bucket.metric.clone())
-                    .and_modify(|acc| acc.merge(&bucket))
-                    .or_insert_with(|| RollupBucket {
-                        resolution: target,
-                        bucket_start_ms: target_ts,
-                        ..bucket
-                    });
+                metrics.insert(metric.to_owned());
                 Ok(true)
             })
-            .and_then(|()| emit_window(aggregated))
+            .and_then(|()| {
+                if let Some(last_ts) = window_start {
+                    emit_window(last_ts, metrics)?;
+                }
+                Ok(())
+            })
             .and_then(|()| {
                 if !batch.is_empty() {
-                    written += self.write_buckets_nonblocking(&batch, mode)?;
+                    written += self.recompute_targets_nonblocking(source, target, &batch)?;
                 }
                 Ok(written)
             });
@@ -446,6 +505,25 @@ impl TelemetryRollupStore {
             Err(err) if is_transient(&err) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    fn recompute_targets_nonblocking(
+        &self,
+        source: RollupResolution,
+        target: RollupResolution,
+        targets: &[(u64, String)],
+    ) -> Result<usize> {
+        let mut count = 0usize;
+        self.write_rollup_tx(|tx| {
+            count = 0;
+            for (target_ts, metric) in targets {
+                if recompute_parent_tx(tx, source, target, *target_ts, metric)? {
+                    count += 1;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     pub(super) fn query_range(
@@ -530,52 +608,20 @@ impl TelemetryRollupStore {
         self.store.transaction(op)
     }
 
-    fn write_buckets_nonblocking(
-        &self,
-        buckets: &[RollupBucket],
-        mode: BucketWrite,
-    ) -> Result<usize> {
+    fn write_merge_buckets_nonblocking(&self, buckets: &[RollupBucket]) -> Result<usize> {
         let mut count = 0usize;
         self.write_rollup_tx(|tx| {
             count = 0;
-            let finalized = match mode {
-                BucketWrite::Aggregate { .. } => read_finalized_through_tx(tx)?,
-                BucketWrite::Merge => None,
-            };
             for bucket in buckets {
                 let key =
                     encode_rollup_key(bucket.resolution, bucket.bucket_start_ms, &bucket.metric);
-                match mode {
-                    BucketWrite::Merge => {
-                        let mut merged = bucket.clone();
-                        if let Some(existing_bytes) = tx.get(&key)? {
-                            let mut existing = decode_bucket(existing_bytes.as_slice())?;
-                            existing.merge(bucket);
-                            merged = existing;
-                        }
-                        tx.put(&key, &encode_bucket(&merged)?)?;
-                    }
-                    BucketWrite::Aggregate { source, now_ms } => {
-                        // Once any possible child has been eligible for
-                        // pruning in a completed pass, its window is immutable.
-                        // Without a frontier, existing rows beyond the source
-                        // TTL cannot be proven to have all their children.
-                        let source_final =
-                            is_expired(source, bucket.bucket_start_ms, finalized.unwrap_or(now_ms));
-                        let target_expired = is_expired(
-                            bucket.resolution,
-                            bucket.bucket_start_ms,
-                            finalized.map_or(now_ms, |ts| ts.max(now_ms)),
-                        );
-                        if target_expired
-                            || source_final
-                                && (finalized.is_some() || tx.get_committed(&key)?.is_some())
-                        {
-                            continue;
-                        }
-                        tx.put_if_changed(&key, &encode_bucket(bucket)?)?;
-                    }
+                let mut merged = bucket.clone();
+                if let Some(existing_bytes) = tx.get(&key)? {
+                    let mut existing = decode_bucket(existing_bytes.as_slice())?;
+                    existing.merge(bucket);
+                    merged = existing;
                 }
+                tx.put(&key, &encode_bucket(&merged)?)?;
                 count += 1;
             }
             Ok(())
@@ -592,26 +638,82 @@ impl TelemetryRollupStore {
         let Some(cutoff_ms) = now_ms.checked_sub(resolution.ttl_ms()) else {
             return Ok(0);
         };
-        let mut expired_keys = Vec::new();
-        self.visit_resolution_rows(resolution, None, |ts, metric, _| {
-            if ts > cutoff_ms {
-                return Ok(false);
-            }
-            expired_keys.push(encode_rollup_key(resolution, ts, metric));
-            Ok(true)
-        })?;
+        // Each pruned row performs up to 4 KV writes (delete source, delete own
+        // pruned base, update parent pruned base, update parent bucket).
+        let prune_batch_limit = (batch_limit / 4).max(1);
+        let parent = parent_resolution(resolution);
         let mut deleted = 0usize;
-        for chunk in expired_keys.chunks(batch_limit) {
-            match self.store.transaction(|tx| {
-                for key in chunk {
-                    tx.delete(key)?;
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let mut chunk: Vec<(u64, String, Vec<u8>)> = Vec::with_capacity(prune_batch_limit);
+            let mut last_key: Option<Vec<u8>> = None;
+            match self.visit_resolution_rows(resolution, cursor.as_deref(), |ts, metric, _| {
+                if ts > cutoff_ms {
+                    return Ok(false);
                 }
-                Ok(())
+                let key = encode_rollup_key(resolution, ts, metric);
+                last_key = Some(key.clone());
+                chunk.push((ts, metric.to_owned(), key));
+                Ok(chunk.len() < prune_batch_limit)
             }) {
-                Ok(()) => deleted += chunk.len(),
+                Ok(()) => {}
                 Err(err) if is_transient(&err) => break,
                 Err(err) => return Err(err),
             }
+            if chunk.is_empty() {
+                break;
+            }
+            let mut chunk_deleted = 0usize;
+            match self.write_rollup_tx(|tx| {
+                chunk_deleted = 0;
+                for (ts, metric, source_key) in &chunk {
+                    let Some(raw) = tx.get(source_key)? else {
+                        continue;
+                    };
+                    let bucket = decode_checked_bucket(raw.as_slice(), resolution, *ts, metric)?;
+                    tx.delete(source_key)?;
+                    if let Some(own_pruned_key) = encode_pruned_key(resolution, *ts, metric)
+                        && tx.get(&own_pruned_key)?.is_some()
+                    {
+                        tx.delete(&own_pruned_key)?;
+                    }
+                    if let Some(target) = parent {
+                        let target_ts = target.align_ts(*ts);
+                        if !is_expired(target, target_ts, now_ms)
+                            && let Some(pruned_key) = encode_pruned_key(target, target_ts, metric)
+                        {
+                            let mut folded = RollupBucket {
+                                resolution: target,
+                                bucket_start_ms: target_ts,
+                                ..bucket
+                            };
+                            if let Some(existing_bytes) = tx.get(&pruned_key)? {
+                                let mut existing = decode_checked_bucket(
+                                    existing_bytes.as_slice(),
+                                    target,
+                                    target_ts,
+                                    metric,
+                                )?;
+                                existing.merge(&folded);
+                                folded = existing;
+                            }
+                            tx.put(&pruned_key, &encode_bucket(&folded)?)?;
+                            recompute_parent_tx(tx, resolution, target, target_ts, metric)?;
+                        }
+                    }
+                    chunk_deleted += 1;
+                }
+                Ok(())
+            }) {
+                Ok(()) => deleted += chunk_deleted,
+                Err(err) if is_transient(&err) => break,
+                Err(err) => return Err(err),
+            }
+            let Some(mut next_cursor) = last_key else {
+                break;
+            };
+            next_cursor.push(0);
+            cursor = Some(next_cursor);
         }
         Ok(deleted)
     }
@@ -943,13 +1045,17 @@ mod tests {
                 assert!(residual.entries.is_empty());
                 assert!(residual.next_cursor.is_none());
             }
+            for prefix in [super::PRUNED_5M_PREFIX, super::PRUNED_1H_PREFIX] {
+                let residual = snap.scan_prefix(prefix, None, 1)?;
+                assert!(residual.entries.is_empty());
+                assert!(residual.next_cursor.is_none());
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn first_pass_finalizes_retained_children_and_preserves_existing_older_destinations()
-    -> Result<()> {
+    fn first_pass_finalizes_retained_children_before_pruning() -> Result<()> {
         let (_dir, rollups) = harness(0)?;
         let minute = RollupResolution::OneMinute;
         let five = RollupResolution::FiveMinutes;
@@ -960,20 +1066,202 @@ mod tests {
         rollups.record_sample(TelemetrySample::point("m", start + minute.bucket_ms(), 99))?;
 
         // Even at the first child's TTL boundary, both rows are still on
-        // disk. A missing destination must be built before either is pruned.
+        // disk. A missing destination must be built before either is pruned,
+        // and the pruned child must remain folded on subsequent passes.
         assert_eq!(rollups.downsample_and_prune(expiry)?.pruned_1m, 1);
         assert_stats(&rollups, five, start, (2, 100, 1, 99))?;
         assert_stats(&rollups, hour, start, (2, 100, 1, 99))?;
 
-        // Exercise a store whose earlier pruning predated the frontier.
-        // An existing destination cannot safely be recomputed from the
-        // remaining child without proof that the source window is intact.
-        rollups
-            .store()
-            .transaction(|tx| tx.delete(super::FINALIZED_THROUGH_KEY))?;
-        rollups.downsample_and_prune(expiry)?;
+        rollups.downsample_and_prune(expiry + 1)?;
         assert_stats(&rollups, five, start, (2, 100, 1, 99))?;
         assert_stats(&rollups, hour, start, (2, 100, 1, 99))?;
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_writes_and_ring_replay_populate_absent_and_sparse_windows_after_boundary()
+    -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let boundary = start + minute.ttl_ms();
+
+        // Seed a sparse window for "sparse" (only minute 2) and an existing
+        // partially-pruned window for "partial" (minute 0 + minute 2).
+        // Metric "absent_direct" and "absent_replay" have no samples yet.
+        rollups.record_sample(TelemetrySample::point(
+            "sparse",
+            start + 2 * minute.bucket_ms(),
+            50,
+        ))?;
+        rollups.record_sample(TelemetrySample::point("partial", start, 1))?;
+        rollups.record_sample(TelemetrySample::point(
+            "partial",
+            start + 2 * minute.bucket_ms(),
+            99,
+        ))?;
+        assert_eq!(rollups.downsample_and_prune(boundary)?.pruned_1m, 1);
+
+        // After the window start has crossed the 1m TTL boundary, deliver
+        // delayed unexpired children via both direct flush and ring replay.
+        rollups.record_sample(TelemetrySample::point(
+            "absent_direct",
+            start + minute.bucket_ms(),
+            10,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "sparse",
+            start + minute.bucket_ms(),
+            20,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "partial",
+            start + 3 * minute.bucket_ms(),
+            40,
+        ))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 3);
+
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+        rollups.record_sample(TelemetrySample::point(
+            "absent_replay",
+            start + minute.bucket_ms(),
+            15,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "sparse",
+            start + 3 * minute.bucket_ms(),
+            80,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "partial",
+            start + 4 * minute.bucket_ms(),
+            60,
+        ))?;
+        assert_eq!(rollups.flush_pending()?.spilled_to_ring, 3);
+
+        rollups.downsample_and_prune(boundary + 1)?;
+        for (metric, expected) in [
+            ("absent_direct", (1, 10, 10, 10)),
+            ("absent_replay", (1, 15, 15, 15)),
+            ("sparse", (3, 150, 20, 80)),
+            ("partial", (4, 200, 1, 99)),
+        ] {
+            for resolution in [five, hour] {
+                let rows = rollups.query(resolution, Some(metric), start, start, 2)?;
+                assert_eq!(rows.len(), 1, "missing {resolution:?} bucket for {metric}");
+                let b = &rows[0];
+                assert_eq!((b.count, b.sum, b.min, b.max), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_backlog_exceeding_one_page_and_spill_backpressure_preserve_all_children() -> Result<()>
+    {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let boundary = start + minute.ttl_ms();
+
+        // Seed minute 0 durably in the Store, then spill > RING_REPLAY_SCAN_LIMIT
+        // records so a valid unexpired minute-1 child for the same window sits
+        // past the first replay page.
+        rollups.record_sample(TelemetrySample::point("m", start, 1))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+
+        let filler_count = super::RING_REPLAY_SCAN_LIMIT + 4;
+        for i in 0..filler_count {
+            let metric = format!("filler-{i}");
+            rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+            rollups.record_sample(TelemetrySample::point(&metric, start + five.bucket_ms(), 1))?;
+            assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+        }
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+        rollups.record_sample(TelemetrySample::point("m", start + minute.bucket_ms(), 99))?;
+        assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+
+        // Pass 1 at the first child's expiry replays only the first page (256)
+        // and prunes minute 0; minute 1 for "m" is still waiting in the ring.
+        let pass1 = rollups.downsample_and_prune(boundary)?;
+        assert_eq!(pass1.flushed_1m, super::RING_REPLAY_SCAN_LIMIT);
+        assert_eq!(pass1.pruned_1m, 1);
+        assert_stats(&rollups, five, start, (1, 1, 1, 1))?;
+
+        // Pass 2 replays the remaining backlog, plus a pending bucket that hits
+        // backpressure and spills on pass 2 before replaying on pass 3.
+        rollups.record_sample(TelemetrySample::point(
+            "m",
+            start + 2 * minute.bucket_ms(),
+            50,
+        ))?;
+        let pass2 = rollups.downsample_and_prune(boundary + 1)?;
+        assert!(pass2.flushed_1m >= 5);
+        assert_stats(&rollups, five, start, (3, 150, 1, 99))?;
+        assert_stats(&rollups, hour, start, (3, 150, 1, 99))?;
+
+        // Transient refusal on a pending minute-3 sample at pass 3 spills it
+        // while minute 1 expires; pass 4 replays and incorporates it cleanly.
+        rollups.record_sample(TelemetrySample::point(
+            "m",
+            start + 3 * minute.bucket_ms(),
+            25,
+        ))?;
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+        let pass3 = rollups.downsample_and_prune(boundary + minute.bucket_ms())?;
+        assert_eq!(pass3.spilled_to_ring, 1);
+        assert_eq!(pass3.pruned_1m, 1);
+
+        let pass4 = rollups.downsample_and_prune(boundary + minute.bucket_ms() + 1)?;
+        assert_eq!(pass4.flushed_1m, 1);
+        assert_stats(&rollups, five, start, (4, 175, 1, 99))?;
+        assert_stats(&rollups, hour, start, (4, 175, 1, 99))?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_write_overlapping_prune_is_incorporated_without_double_counting() -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let boundary = start + minute.ttl_ms();
+
+        rollups.record_sample(TelemetrySample::point("m", start, 1))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+
+        // Deterministically overlap a concurrent flush from a second handle
+        // AFTER aggregate_resolution has snapshotted and written, and right
+        // BEFORE prune_resolution deletes expired 1m rows. Include both an
+        // expired minute-0 contribution and an unexpired minute-1 contribution.
+        let writer =
+            TelemetryRollupStore::new(Arc::clone(rollups.store()), Arc::clone(rollups.ring()));
+        *rollups.test_before_prune.lock() = Some(Box::new(move || {
+            writer
+                .record_sample(TelemetrySample::point("m", start + 500, 19))
+                .unwrap();
+            writer
+                .record_sample(TelemetrySample::point("m", start + minute.bucket_ms(), 80))
+                .unwrap();
+            assert_eq!(writer.flush_pending().unwrap().flushed_to_store, 2);
+        }));
+
+        let first = rollups.downsample_and_prune(boundary)?;
+        assert_eq!(first.pruned_1m, 1);
+        // Pruning atomically folded the latest minute-0 row (1 + 19) into
+        // pruned/5m and recomputed 5m with live minute-1 (80).
+        assert_stats(&rollups, five, start, (3, 100, 1, 80))?;
+
+        // Next pass propagates the updated 5m bucket to 1h without
+        // double-counting either the pruned minute-0 or live minute-1 rows.
+        rollups.downsample_and_prune(boundary + 1)?;
+        assert_stats(&rollups, five, start, (3, 100, 1, 80))?;
+        assert_stats(&rollups, hour, start, (3, 100, 1, 80))?;
         Ok(())
     }
 
@@ -1011,16 +1299,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn finalization_frontier_codec_contract() {
-        model::binary::contract::assert_codec_contract(
-            &123u64,
-            |ts| Ok(super::encode_finalized_through(ts)),
-            super::decode_finalized_through,
-        );
-        model::binary::contract::assert_rejects_legacy_json(super::decode_finalized_through);
     }
 
     #[test]

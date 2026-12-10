@@ -50,8 +50,8 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         (report.flushed_1m, report.written_5m, report.written_1h),
         (1, 1, 1)
     );
-    // Advancing the durable finalization frontier overwrites its single key
-    // rather than adding a new marker for each downsampling pass.
+    // Repeated downsampling before any source expiry creates no pruned-base
+    // accumulators or extra metadata keys.
     rollups.downsample_and_prune(240_000).unwrap();
 
     let expected_buckets = [
@@ -79,11 +79,11 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         }
     }
     assert_eq!(bucket_keys, expected_buckets.len());
-    // Two durable metadata keys live outside the resolution prefixes:
-    // the completed v2 retirement marker and the monotonic finalization
-    // frontier persisted before source pruning to protect complete rollups.
-    // The empty ring has no replay checkpoint; no other keys should remain.
-    assert_eq!(ops_keys, expected_buckets.len() + 2);
+    // The completed v2 retirement marker is durable even on a fresh Store
+    // and lives outside the resolution prefixes. An empty ring has no replay
+    // checkpoint and no source rows have been pruned, so there is exactly one
+    // additional ops metadata key.
+    assert_eq!(ops_keys, expected_buckets.len() + 1);
     drop(rows);
     assert_eq!(
         pool::BitRotScrubber::new(store)

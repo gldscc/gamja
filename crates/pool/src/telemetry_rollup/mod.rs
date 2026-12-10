@@ -32,6 +32,8 @@ pub struct TelemetryRollupStore {
     pub(super) corrupt_ring_envelopes: AtomicU64,
     #[cfg(test)]
     pub(super) test_fault: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    pub(super) test_before_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TelemetryRollupStore {
@@ -45,6 +47,8 @@ impl TelemetryRollupStore {
             corrupt_ring_envelopes: AtomicU64::new(0),
             #[cfg(test)]
             test_fault: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            test_before_prune: Mutex::new(None),
         }
     }
 
