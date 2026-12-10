@@ -13,7 +13,6 @@ use contracts::{
     },
 };
 use model::{Error, Result, time::now_ms};
-use parking_lot::Mutex;
 use std::{io::Write, sync::Arc};
 use volume::Store;
 
@@ -25,7 +24,6 @@ pub struct ProjectionStore {
     pub(super) allocator: Arc<dyn OperationAllocator + Send + Sync>,
     pub(super) durability: Arc<dyn KvDurabilityPort>,
     pub(super) clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-    pub(super) overlay_lock: Arc<Mutex<()>>,
 }
 
 impl ProjectionStore {
@@ -40,7 +38,6 @@ impl ProjectionStore {
             allocator,
             durability: Arc::new(NoopKvDurabilityPort),
             clock_ms: Arc::new(now_ms),
-            overlay_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -56,7 +53,6 @@ impl ProjectionStore {
             allocator,
             durability: Arc::new(NoopKvDurabilityPort),
             clock_ms: Arc::new(now_ms),
-            overlay_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -129,10 +125,6 @@ impl ProjectionStore {
             length,
             sink,
         )
-    }
-
-    fn lock_overlay(&self) -> Result<parking_lot::MutexGuard<'_, ()>> {
-        Ok(self.overlay_lock.lock())
     }
 }
 
@@ -239,7 +231,6 @@ impl ProjectionPort for ProjectionStore {
     ) -> Result<u64> {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(actor.principal, actor.roles, true)?;
-        let _guard = self.lock_overlay()?;
         overlay::write_file_overlay(
             overlay::OverlayWriteContext {
                 store: &self.store,
@@ -266,7 +257,6 @@ impl ProjectionPort for ProjectionStore {
     ) -> Result<ProjectedInode> {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(principal, roles, true)?;
-        let _guard = self.lock_overlay()?;
         overlay::create_entry_overlay(
             overlay::OverlayStoreContext {
                 store: &self.store,
@@ -292,7 +282,6 @@ impl ProjectionPort for ProjectionStore {
     ) -> Result<ProjectedInode> {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(principal, roles, true)?;
-        let _guard = self.lock_overlay()?;
         overlay::create_entry_overlay(
             overlay::OverlayStoreContext {
                 store: &self.store,
@@ -317,7 +306,6 @@ impl ProjectionPort for ProjectionStore {
     ) -> Result<()> {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(principal, roles, true)?;
-        let _guard = self.lock_overlay()?;
         overlay::unlink_entry_overlay(
             overlay::OverlayStoreContext {
                 store: &self.store,
@@ -340,7 +328,6 @@ impl ProjectionPort for ProjectionStore {
     ) -> Result<()> {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(actor.principal, actor.roles, true)?;
-        let _guard = self.lock_overlay()?;
         overlay::rename_entry_overlay(
             overlay::OverlayStoreContext {
                 store: &self.store,

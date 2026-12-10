@@ -10,6 +10,8 @@ mod read;
 mod tree_builder;
 
 #[cfg(test)]
+mod concurrency_tests;
+#[cfg(test)]
 mod tests;
 
 pub use catalog::ProjectionStore;
