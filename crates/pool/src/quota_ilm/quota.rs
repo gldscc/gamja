@@ -290,7 +290,10 @@ impl QuotaEnforcer {
     }
 
     /// Evaluate capacity decision for a prospective write without mutating usage or rate buckets.
-    /// Bytes held by outstanding [`QuotaReservation`]s count as already used.
+    ///
+    /// Bytes held by outstanding [`QuotaReservation`]s count against the hard cap only: the soft
+    /// warning tracks committed usage, so a writer whose committed delta is recorded while its own
+    /// reservation is still held is never counted twice.
     pub fn check_capacity(
         &self,
         scope: &QuotaScope,
@@ -301,21 +304,23 @@ impl QuotaEnforcer {
         let Some(entry) = map.get(scope) else {
             return Ok(QuotaDecision::Allow);
         };
-        let reserved = entry.reserved_bytes.load(Ordering::Acquire);
         let proj_logical = entry
             .logical_bytes
             .load(Ordering::Acquire)
-            .saturating_add(reserved)
             .saturating_add(add_logical_bytes);
         let proj_physical = entry
             .physical_bytes
             .load(Ordering::Acquire)
-            .saturating_add(reserved)
             .saturating_add(add_physical_bytes);
-        Ok(evaluate_capacity_decision(
-            &entry.rule,
-            proj_logical.max(proj_physical),
-        ))
+        let projected = proj_logical.max(proj_physical);
+        let reserved = entry.reserved_bytes.load(Ordering::Acquire);
+        if matches!(
+            evaluate_capacity_decision(&entry.rule, projected.saturating_add(reserved)),
+            QuotaDecision::RejectHardLimit
+        ) {
+            return Ok(QuotaDecision::RejectHardLimit);
+        }
+        Ok(evaluate_capacity_decision(&entry.rule, projected))
     }
 
     /// Atomically reserve `add_bytes` of pending growth against every installed scope in

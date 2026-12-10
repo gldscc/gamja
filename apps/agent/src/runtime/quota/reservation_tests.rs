@@ -339,3 +339,25 @@ fn concurrent_file_writers_reserve_before_publish_and_release_on_failure() -> Re
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
     Ok(())
 }
+
+#[test]
+fn committed_write_does_not_double_count_its_own_reservation_for_soft_warning() -> Result<()> {
+    // Warn threshold is 80% of HARD (800): two 300-byte writes stay below it, a third crosses it.
+    let fx = fixture("soft", "bucket:soft")?;
+    let scope = QuotaScope::bucket("soft");
+    let svc = fx.quota.wrap_objects(fx.owner.user_objects());
+    svc.put_object_bytes(fx.dataset, "a", &[b'a'; 300], ObjectCondition::Missing, b"")?;
+    svc.put_object(
+        fx.dataset,
+        "b",
+        &mut io::Cursor::new(vec![b'b'; 300]),
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 600);
+    assert_eq!(fx.quota.soft_warnings_total(), 0);
+    svc.put_object_bytes(fx.dataset, "c", &[b'c'; 300], ObjectCondition::Missing, b"")?;
+    assert_eq!(fx.quota.soft_warnings_total(), 1);
+    assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
+    Ok(())
+}

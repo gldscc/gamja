@@ -320,11 +320,11 @@ fn quota_reservations_never_over_admit_concurrent_writers_at_the_hard_cap() -> R
                     else {
                         continue;
                     };
-                    // Committed usage plus every outstanding reservation stays within the cap.
-                    let committed = enforcer.usage(&scope).unwrap().logical_bytes;
-                    assert!(committed + enforcer.reserved_bytes(&scope) <= HARD);
-                    // Commit order: apply usage first, release the reservation afterwards.
+                    // Commit order: apply usage first, release the reservation afterwards. A
+                    // committing writer's bytes briefly sit in both counters (conservative), so
+                    // the invariant is that committed usage never passes the cap.
                     enforcer.apply_usage_delta(&scope, 100, 100).unwrap();
+                    assert!(enforcer.usage(&scope).unwrap().logical_bytes <= HARD);
                     admitted.fetch_add(CHUNK, Ordering::Relaxed);
                     drop(held);
                 }
@@ -410,6 +410,45 @@ fn quota_reservations_survive_rule_refresh_and_scope_removal() -> Result<()> {
         enforcer
             .try_reserve(std::slice::from_ref(&scope), 600)
             .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn held_reservation_gates_hard_cap_but_not_soft_warning_on_committed_usage() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::tenant("analytics");
+    let rule = QuotaRule {
+        soft_bytes: Some(500),
+        hard_bytes: Some(1_000),
+        max_iops: None,
+        max_bandwidth_bps: None,
+        warn_at_pct: 80,
+    };
+    enforcer.set_rule(scope.clone(), rule, 0)?;
+
+    // A writer records its committed delta while its own reservation is still held: the soft
+    // warning must see committed usage (300 < 400) instead of counting those bytes twice.
+    let held = enforcer
+        .try_reserve(std::slice::from_ref(&scope), 300)
+        .ok_or(model::Error::NotFound)?;
+    assert!(!held.warn());
+    enforcer.apply_usage_delta(&scope, 300, 300)?;
+    assert_eq!(enforcer.check_capacity(&scope, 0, 0)?, QuotaDecision::Allow);
+
+    // Outstanding reservations still count against the hard cap (300 + 300 + 401 > 1_000).
+    assert_eq!(
+        enforcer.check_capacity(&scope, 401, 401)?,
+        QuotaDecision::RejectHardLimit
+    );
+    assert_eq!(
+        enforcer.check_capacity(&scope, 100, 100)?,
+        QuotaDecision::WarnNearSoft
+    );
+    drop(held);
+    assert_eq!(
+        enforcer.check_capacity(&scope, 401, 401)?,
+        QuotaDecision::WarnNearSoft
     );
     Ok(())
 }
