@@ -166,9 +166,14 @@ impl HookEngine {
             .unwrap_or(0)
     }
 
-    /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`).
+    /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`, `tenant_scope`).
     pub fn matches_filter(filter: &HookEventFilter, event: &CloudEvent) -> bool {
         filter::matches_event_filter(filter, event)
+    }
+
+    /// Evaluate whether `event` matches `hook`'s canonical tenant scope binding and event filter.
+    pub fn matches_hook(hook: &HookConfig, event: &CloudEvent) -> bool {
+        filter::matches_hook_filter(&hook.id, &hook.filter, event)
     }
 
     /// Dispatch `event` to all matching enabled hooks using current wall-clock time.

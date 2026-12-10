@@ -1145,6 +1145,7 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
                 time_ms: 1,
                 subject: format!("docs/doc-{i}.txt"),
                 severity: EventSeverity::Info,
+                tenant_id: None,
                 data: serde_json::json!({}),
             },
             dataset_hint_id: Some(i as u64 + 1),

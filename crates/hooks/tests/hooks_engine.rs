@@ -223,6 +223,7 @@ async fn dispatch_hmac_presets_filter_dedup_and_parallel_fanout() {
         event_types: vec!["io.gamja.node.*".into()],
         min_severity: EventSeverity::Warning,
         subjects: vec!["node-*".into()],
+        tenant_scope: None,
     };
     for (id, preset) in [
         ("h-webhook", HookTargetPreset::Webhook),
@@ -752,4 +753,159 @@ async fn a30_a32_a33_a34_dlq_ids_half_open_secret_preserve_and_pagerduty_opsgeni
         rb[0].record.as_ref().unwrap().delivery_id
     );
     fail_srv.abort();
+}
+
+#[tokio::test]
+async fn tenant_scoped_hooks_isolate_cross_tenant_object_events_and_preserve_admin() {
+    let (url, cap, _hits, srv) = mock_http(vec![200], Duration::ZERO).await;
+    let eng = mk_engine(0, CircuitBreakerConfig::default(), 10_000);
+
+    let hook_a_id = contracts::events::scope_user_hook_id("tenant-a", "obj-events").unwrap();
+    let hook_b_id = contracts::events::scope_user_hook_id("tenant-b", "obj-events").unwrap();
+
+    // Registering a user-scoped hook with empty subjects, wildcard subject, or missing tenant_scope MUST fail closed.
+    for (bad_id, bad_filter) in [
+        (
+            hook_a_id.clone(),
+            HookEventFilter {
+                event_types: vec!["object.*".into()],
+                min_severity: EventSeverity::Info,
+                subjects: vec![],
+                tenant_scope: Some("tenant-a".into()),
+            },
+        ),
+        (
+            hook_a_id.clone(),
+            HookEventFilter {
+                event_types: vec!["object.*".into()],
+                min_severity: EventSeverity::Info,
+                subjects: vec!["*".into()],
+                tenant_scope: Some("tenant-a".into()),
+            },
+        ),
+        (
+            hook_a_id.clone(),
+            HookEventFilter {
+                event_types: vec!["object.*".into()],
+                min_severity: EventSeverity::Info,
+                subjects: vec![],
+                tenant_scope: None,
+            },
+        ),
+        (
+            hook_b_id.clone(),
+            HookEventFilter {
+                event_types: vec!["object.*".into()],
+                min_severity: EventSeverity::Info,
+                subjects: vec!["bucket-a/*".into()],
+                tenant_scope: Some("tenant-a".into()),
+            },
+        ),
+    ] {
+        let bad_req = HookUpsertRequest {
+            id: bad_id,
+            name: "bad".into(),
+            preset: HookTargetPreset::Webhook,
+            url: format!("{url}/bad"),
+            secret: None,
+            enabled: true,
+            dedup_window_secs: 0,
+            filter: bad_filter,
+        };
+        assert!(eng.upsert_hook(&bad_req).is_err());
+    }
+
+    // Register tenant-a, tenant-b, and an admin wildcard hook.
+    add_hook(
+        &eng,
+        &hook_a_id,
+        HookTargetPreset::Webhook,
+        format!("{url}/tenant-a"),
+        None,
+        0,
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec!["bucket-a/*".into()],
+            tenant_scope: Some("tenant-a".into()),
+        },
+    );
+    add_hook(
+        &eng,
+        &hook_b_id,
+        HookTargetPreset::Webhook,
+        format!("{url}/tenant-b"),
+        None,
+        0,
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec!["bucket-b/*".into()],
+            tenant_scope: Some("tenant-b".into()),
+        },
+    );
+    add_hook(
+        &eng,
+        "admin-all-objects",
+        HookTargetPreset::Webhook,
+        format!("{url}/admin"),
+        None,
+        0,
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec![],
+            tenant_scope: None,
+        },
+    );
+
+    // Event for bucket-a reaches tenant-a and admin, NEVER tenant-b.
+    let ev_a = evt("object.created", "bucket-a/hello.txt", EventSeverity::Info);
+    let rep_a = eng.dispatch_event_at(&ev_a, 1_000).await.unwrap();
+    let delivered_a: Vec<&str> = rep_a
+        .iter()
+        .filter(|r| !r.skipped_filter)
+        .map(|r| r.hook_id.as_str())
+        .collect();
+    assert!(delivered_a.contains(&hook_a_id.as_str()));
+    assert!(delivered_a.contains(&"admin-all-objects"));
+    assert!(!delivered_a.contains(&hook_b_id.as_str()));
+
+    // Event for bucket-b reaches tenant-b and admin, NEVER tenant-a.
+    let ev_b = evt("object.created", "bucket-b/secret.txt", EventSeverity::Info);
+    let rep_b = eng.dispatch_event_at(&ev_b, 2_000).await.unwrap();
+    let delivered_b: Vec<&str> = rep_b
+        .iter()
+        .filter(|r| !r.skipped_filter)
+        .map(|r| r.hook_id.as_str())
+        .collect();
+    assert!(delivered_b.contains(&hook_b_id.as_str()));
+    assert!(delivered_b.contains(&"admin-all-objects"));
+    assert!(!delivered_b.contains(&hook_a_id.as_str()));
+
+    // Event tagged with tenant-b ownership NEVER reaches tenant-a even if subject matches.
+    let ev_wrong_tenant =
+        evt("object.created", "bucket-a/spoof.txt", EventSeverity::Info).with_tenant_id("tenant-b");
+    let rep_wrong = eng
+        .dispatch_event_at(&ev_wrong_tenant, 3_000)
+        .await
+        .unwrap();
+    let delivered_wrong: Vec<&str> = rep_wrong
+        .iter()
+        .filter(|r| !r.skipped_filter)
+        .map(|r| r.hook_id.as_str())
+        .collect();
+    assert!(!delivered_wrong.contains(&hook_a_id.as_str()));
+    assert!(delivered_wrong.contains(&"admin-all-objects"));
+
+    assert_eq!(cap.lock().unwrap().len(), 5);
+    for reports in [&rep_a, &rep_b, &rep_wrong] {
+        assert!(
+            reports
+                .iter()
+                .filter(|r| !r.skipped_filter)
+                .all(|r| r.record.as_ref().unwrap().status == HookDeliveryStatus::Delivered)
+        );
+    }
+    srv.abort();
 }

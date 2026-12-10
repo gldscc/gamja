@@ -26,6 +26,59 @@ pub const MAX_HOOK_DEDUP_WINDOW_SECS: u64 = 86_400;
 /// Maximum outbox replay batch limit.
 pub const MAX_OUTBOX_REPLAY_LIMIT: usize = 4096;
 
+/// Canonical hook ID namespace prefix for tenant/user-scoped webhooks.
+pub const USER_HOOK_ID_PREFIX: &str = "u.";
+
+/// Canonical user-space event type prefixes permitted on tenant-scoped webhooks.
+pub const USER_ALLOWED_EVENT_PREFIXES: &[&str] = &[
+    "object.",
+    "s3.",
+    "file.",
+    "files.",
+    "table.",
+    "registry.",
+    "volume.",
+    "snapshot.",
+];
+
+/// Reserved infrastructure subject prefixes forbidden on tenant-scoped webhooks.
+pub const ADMIN_RESERVED_SUBJECT_PREFIXES: &[&str] =
+    &["node:", "cluster:", "controller:", "admin:"];
+
+/// Returns `true` when `hook_id` belongs to the tenant/user-scoped hook namespace (`u.*`).
+pub fn is_user_scoped_hook_id(hook_id: &str) -> bool {
+    hook_id.starts_with(USER_HOOK_ID_PREFIX)
+}
+
+/// Deterministic user-scoped hook ID prefix (`u.<16-hex-sha256>.`) bound to `tenant_principal`.
+pub fn user_hook_prefix(tenant_principal: &str) -> String {
+    let digest = model::crypto::sha256(tenant_principal.as_bytes());
+    let tag = model::hex::encode(&digest[..8]);
+    format!("{USER_HOOK_ID_PREFIX}{tag}.")
+}
+
+/// Construct a validated tenant-scoped hook ID (`u.<16-hex-sha256>.<raw_id>`).
+pub fn scope_user_hook_id(tenant_principal: &str, raw_id: &str) -> Result<String> {
+    if tenant_principal.is_empty()
+        || tenant_principal.len() > MAX_EVENT_FIELD_BYTES
+        || tenant_principal.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument("invalid hook tenant_scope".into()));
+    }
+    crate::validation::validate_identifier(
+        raw_id,
+        crate::validation::MAX_IDENTIFIER_BYTES,
+        "invalid hook identifier",
+    )?;
+    let scoped = format!("{}{raw_id}", user_hook_prefix(tenant_principal));
+    if scoped.len() > 128 {
+        return Err(Error::InvalidArgument(
+            "hook identifier exceeds 109 chars".into(),
+        ));
+    }
+    Ok(scoped)
+}
+
 /// Canonical data-plane CloudEvent `type` strings shared across gateways, Auto-RAG, and webhooks.
 pub mod data_plane_events {
     pub const OBJECT_CREATED: &str = "object.created";
@@ -88,6 +141,8 @@ pub struct CloudEvent {
     pub time_ms: u64,
     pub subject: String,
     pub severity: EventSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
     #[serde(default)]
     pub data: serde_json::Value,
 }
@@ -111,8 +166,16 @@ impl CloudEvent {
             time_ms,
             subject: subject.into(),
             severity,
+            tenant_id: None,
             data,
         }
+    }
+
+    /// Attach canonical tenant ownership metadata to this [`CloudEvent`].
+    #[must_use]
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
     }
 
     /// Serialize a typed `data` payload into JSON, construct a [`CloudEvent`],
@@ -199,6 +262,12 @@ pub struct HookEventFilter {
     pub min_severity: EventSeverity,
     #[serde(default)]
     pub subjects: Vec<String>,
+    /// Canonical authenticated tenant principal bound to a non-admin user-scoped webhook.
+    ///
+    /// `None` denotes an admin/cluster-scoped hook. When `Some`, the filter is tenant-scoped:
+    /// empty `event_types`, empty `subjects`, or wildcard resource prefixes fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_scope: Option<String>,
 }
 
 /// Publicly inspectable webhook configuration with secret masked (`secret_masked`).

@@ -1,6 +1,6 @@
 //! Webhook payload formatting, HMAC signing, exponential-backoff HTTP delivery, and dispatch.
 
-use super::{HookDispatchReport, HookEngine, filter::matches_event_filter, state::DeliveryOutcome};
+use super::{HookDispatchReport, HookEngine, filter::matches_hook_filter, state::DeliveryOutcome};
 use crate::{
     error::{HookError, Result},
     format::{format_hook_payload_with_secret, resolve_pagerduty_routing_key},
@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use transport::http_client::{Bytes, HttpRequest};
 
 enum HookGateOutcome {
-    Deliver(HookConfig, Option<SecretString>),
+    Deliver(Box<HookConfig>, Option<SecretString>),
     SkippedFilter,
     SuppressedDedup,
     SkippedCircuitOpen,
@@ -120,7 +120,9 @@ impl HookEngine {
             .hooks
             .get(hook_id)
             .ok_or_else(|| HookError::NotFound(format!("hook {hook_id} not found")))?;
-        if apply_filter_and_dedup && !matches_event_filter(&hook.config.filter, event) {
+        if apply_filter_and_dedup
+            && !matches_hook_filter(&hook.config.id, &hook.config.filter, event)
+        {
             return Ok(HookGateOutcome::SkippedFilter);
         }
         let dedup_window_secs = hook.config.dedup_window_secs;
@@ -143,7 +145,7 @@ impl HookEngine {
             return Ok(HookGateOutcome::SkippedCircuitOpen);
         }
         Ok(HookGateOutcome::Deliver(
-            hook_mut.config.clone(),
+            Box::new(hook_mut.config.clone()),
             hook_mut.secret.clone(),
         ))
     }

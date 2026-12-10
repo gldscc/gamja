@@ -34,3 +34,117 @@ fn wildcard_match_multibyte_utf8_korean_and_emoji() {
     assert!(!wildcard_match("한글", "한굴"));
     assert!(!wildcard_match("🚨*", "🚧-warn"));
 }
+
+#[test]
+fn tenant_scoped_hook_filter_matching_fails_closed() {
+    use super::HookEngine;
+    use contracts::events::{
+        CloudEvent, EventSeverity, HookConfig, HookEventFilter, HookTargetPreset,
+        scope_user_hook_id,
+    };
+
+    let hook_a_id = scope_user_hook_id("tenant-a", "obj").unwrap();
+    let hook_b_id = scope_user_hook_id("tenant-b", "obj").unwrap();
+    let mk_evt = |ty: &str, subj: &str, tenant: Option<&str>| {
+        let mut e = CloudEvent::new(
+            "evt-1",
+            "gamja/gw-s3",
+            ty,
+            1_700_000_000_000,
+            subj,
+            EventSeverity::Info,
+            serde_json::json!({}),
+        );
+        if let Some(t) = tenant {
+            e = e.with_tenant_id(t);
+        }
+        e
+    };
+    let mk_hook = |id: String, filter: HookEventFilter| HookConfig {
+        id,
+        name: "h".into(),
+        preset: HookTargetPreset::Webhook,
+        url: "https://hooks.example.com/cb".into(),
+        secret_masked: None,
+        enabled: true,
+        dedup_window_secs: 0,
+        filter,
+    };
+
+    let tenant_a_hook = mk_hook(
+        hook_a_id.clone(),
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec!["bucket-a/*".into()],
+            tenant_scope: Some("tenant-a".into()),
+        },
+    );
+    let evt_a = mk_evt("object.created", "bucket-a/file.txt", None);
+    let evt_b = mk_evt("object.created", "bucket-b/secret.txt", None);
+    let evt_a_wrong_tenant = mk_evt("object.created", "bucket-a/file.txt", Some("tenant-b"));
+    let evt_a_same_tenant = mk_evt("object.created", "bucket-a/file.txt", Some("tenant-a"));
+    let evt_empty_subject = mk_evt("object.created", "", Some("tenant-a"));
+
+    assert!(HookEngine::matches_hook(&tenant_a_hook, &evt_a));
+    assert!(HookEngine::matches_hook(&tenant_a_hook, &evt_a_same_tenant));
+    assert!(!HookEngine::matches_hook(&tenant_a_hook, &evt_b));
+    assert!(!HookEngine::matches_hook(
+        &tenant_a_hook,
+        &evt_a_wrong_tenant
+    ));
+    assert!(!HookEngine::matches_hook(
+        &tenant_a_hook,
+        &evt_empty_subject
+    ));
+
+    // Empty subjects MUST NEVER match all subjects for a user-scoped hook.
+    let empty_subjects_filter = HookEventFilter {
+        event_types: vec!["object.*".into()],
+        min_severity: EventSeverity::Info,
+        subjects: vec![],
+        tenant_scope: Some("tenant-a".into()),
+    };
+    assert!(!HookEngine::matches_filter(&empty_subjects_filter, &evt_a));
+    assert!(!HookEngine::matches_hook(
+        &mk_hook(hook_a_id.clone(), empty_subjects_filter),
+        &evt_a
+    ));
+
+    // Legacy/unscoped `u.*` hook without tenant_scope MUST fail closed.
+    let unscoped_user_hook = mk_hook(
+        hook_a_id,
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec![],
+            tenant_scope: None,
+        },
+    );
+    assert!(!HookEngine::matches_hook(&unscoped_user_hook, &evt_a));
+
+    // Misaligned hook ID vs tenant_scope MUST fail closed.
+    let misaligned_hook = mk_hook(
+        hook_b_id,
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec!["bucket-a/*".into()],
+            tenant_scope: Some("tenant-a".into()),
+        },
+    );
+    assert!(!HookEngine::matches_hook(&misaligned_hook, &evt_a));
+
+    // Admin hook (non-`u.*` ID, tenant_scope: None, empty subjects) behavior is unchanged.
+    let admin_hook = mk_hook(
+        "admin-ops".into(),
+        HookEventFilter {
+            event_types: vec!["object.*".into()],
+            min_severity: EventSeverity::Info,
+            subjects: vec![],
+            tenant_scope: None,
+        },
+    );
+    assert!(HookEngine::matches_hook(&admin_hook, &evt_a));
+    assert!(HookEngine::matches_hook(&admin_hook, &evt_b));
+}
