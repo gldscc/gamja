@@ -67,8 +67,7 @@ impl NfsGatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
         let quarantine = Arc::new(QuarantineSet::default());
-        let security_sync_tracker = Arc::new(SecuritySyncTracker::new(
-            model::time::now_ms(),
+        let security_sync_tracker = Arc::new(SecuritySyncTracker::unsynced(
             config
                 .authz
                 .security_max_staleness_secs
@@ -86,14 +85,12 @@ impl NfsGatewayNode {
                 share_name.as_deref(),
                 true,
             );
-            Arc::new(
-                QuarantineFilesDecorator::for_principals(
-                    pool.pooled_files(Some(dataset)),
-                    principals,
-                    Arc::clone(&quarantine),
-                )
-                .with_sync_tracker(Arc::clone(&security_sync_tracker)),
-            ) as Arc<dyn FilesPort>
+            Arc::new(QuarantineFilesDecorator::for_principals(
+                pool.pooled_files(Some(dataset)),
+                principals,
+                Arc::clone(&quarantine),
+                Arc::clone(&security_sync_tracker),
+            )) as Arc<dyn FilesPort>
         });
 
         let export_id = if root_files.is_some() {
@@ -119,14 +116,12 @@ impl NfsGatewayNode {
                     share_name.as_deref(),
                     false,
                 );
-                Ok(Arc::new(
-                    QuarantineFilesDecorator::for_principals(
-                        pool_for_shares.pooled_files(Some(dataset)),
-                        principals,
-                        Arc::clone(&quarantine_for_shares),
-                    )
-                    .with_sync_tracker(Arc::clone(&tracker_for_shares)),
-                ) as Arc<dyn FilesPort>)
+                Ok(Arc::new(QuarantineFilesDecorator::for_principals(
+                    pool_for_shares.pooled_files(Some(dataset)),
+                    principals,
+                    Arc::clone(&quarantine_for_shares),
+                    Arc::clone(&tracker_for_shares),
+                )) as Arc<dyn FilesPort>)
             }),
         )?;
         let exports = Arc::new(UnifiedExports::new_with_quarantine(
@@ -134,6 +129,7 @@ impl NfsGatewayNode {
             projections,
             config.read_only,
             Arc::clone(&quarantine),
+            Arc::clone(&security_sync_tracker),
         )?);
 
         let mut nfs_cfg = nfs::Config::with_tables(pool.platform_tables());
@@ -150,6 +146,14 @@ impl NfsGatewayNode {
         nfs_cfg.max_reply_bytes = config.max_io_bytes as usize + 4096;
         nfs_cfg.max_replay_bytes = config.max_replay_bytes;
         nfs_cfg.lease = Duration::from_secs(config.lease_seconds);
+
+        if let Err(err) = sync_security_once(&pool, &quarantine, &security_sync_tracker) {
+            model::log::warn(
+                COMPONENT,
+                "initial security sync failed; NFS I/O will fail closed until sync succeeds",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
 
         let bound = if let Some(token) = handoff {
             nfs::Server::bind_handoff(config.bind, exports, nfs_cfg, token)?
@@ -198,6 +202,10 @@ impl NfsGatewayNode {
 
     pub fn is_quarantined(&self, principal_id: &str) -> bool {
         self.quarantine.is_quarantined(principal_id)
+    }
+
+    pub fn security_synced(&self) -> bool {
+        self.security_sync_tracker.has_synced()
     }
 
     pub fn set_quarantine_block_reads(&self, block: bool) {

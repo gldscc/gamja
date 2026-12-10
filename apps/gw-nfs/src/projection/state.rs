@@ -10,6 +10,7 @@ use contracts::{
     routing::ShardId,
     unified_view::{ProjectionId, ProjectionPort, files_adapter::ProjectedFilesAdapter},
 };
+use gateway_kit::security::SecuritySyncTracker;
 use nfs::{
     FileSystem,
     remote::RemoteExport,
@@ -89,6 +90,7 @@ pub(super) struct ProjectionExportsState {
     mount_lock: Mutex<()>,
     pub(super) read_only: bool,
     quarantine: Arc<QuarantineSet>,
+    sync_tracker: Arc<SecuritySyncTracker>,
 }
 
 impl ProjectionExportsState {
@@ -96,6 +98,7 @@ impl ProjectionExportsState {
         ctx: ProjectionMountContext,
         read_only: bool,
         quarantine: Arc<QuarantineSet>,
+        sync_tracker: Arc<SecuritySyncTracker>,
     ) -> Self {
         Self {
             ctx,
@@ -106,6 +109,7 @@ impl ProjectionExportsState {
             mount_lock: Mutex::new(()),
             read_only,
             quarantine,
+            sync_tracker,
         }
     }
 
@@ -184,6 +188,7 @@ impl ProjectionExportsState {
             adapter,
             principal.to_owned(),
             Arc::clone(&self.quarantine),
+            Arc::clone(&self.sync_tracker),
         )) as Arc<dyn FilesPort>;
         Ok(Arc::new(RemoteExport::new(port)?))
     }
@@ -397,6 +402,7 @@ pub(crate) mod tests {
             ProjectionMountContext::new(port, "alice", vec![]),
             false,
             Arc::new(QuarantineSet::default()),
+            Arc::new(SecuritySyncTracker::default()),
         );
         let id = ProjectionId::parse("dataset-a").unwrap();
         let (shard, _) = state.export_for_id(&id).unwrap();
@@ -583,6 +589,7 @@ pub(crate) mod tests {
             ProjectionMountContext::new(port1, "alice", vec![]),
             false,
             Arc::new(QuarantineSet::default()),
+            Arc::new(SecuritySyncTracker::default()),
         );
         // Replica A accesses in order C -> A -> B.
         let shard_c1 = replica_a.export_for_id(&id_c).unwrap().0;
@@ -598,6 +605,7 @@ pub(crate) mod tests {
             ProjectionMountContext::new(port2, "alice", vec![]),
             false,
             Arc::new(QuarantineSet::default()),
+            Arc::new(SecuritySyncTracker::default()),
         );
         assert_eq!(replica_b.export_for_id(&id_b).unwrap().0, shard_b1);
         assert_eq!(replica_b.export_for_id(&id_a).unwrap().0, shard_a1);
@@ -613,6 +621,7 @@ pub(crate) mod tests {
             ProjectionMountContext::new(port3, "alice", vec![]),
             false,
             Arc::new(QuarantineSet::default()),
+            Arc::new(SecuritySyncTracker::default()),
         );
         assert_eq!(
             restarted.export_for_shard(shard_a1).unwrap().root(),

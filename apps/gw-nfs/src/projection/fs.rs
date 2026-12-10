@@ -6,6 +6,7 @@ use super::{
 };
 use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes};
 use contracts::{QuarantineSet, routing::ShardId};
+use gateway_kit::security::SecuritySyncTracker;
 use model::{Error, Result as ModelResult};
 use nfs::{
     FileSystem, PreparedWriteBatch,
@@ -29,13 +30,14 @@ impl UnifiedExports {
         projections: Option<ProjectionMountContext>,
         read_only: bool,
         quarantine: Arc<QuarantineSet>,
+        sync_tracker: Arc<SecuritySyncTracker>,
     ) -> ModelResult<Self> {
         let proj_dir_inode = InodeAddress::encode(ShardId(PROJ_ROOT_SHARD), EXPORT_ROOT)
             .map_err(|_| Error::InvalidArgument("invalid projection root inode".into()))?;
         Ok(Self {
             base,
             projections: projections
-                .map(|ctx| ProjectionExportsState::new(ctx, read_only, quarantine)),
+                .map(|ctx| ProjectionExportsState::new(ctx, read_only, quarantine, sync_tracker)),
             proj_dir_inode,
         })
     }

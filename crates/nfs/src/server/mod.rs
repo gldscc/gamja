@@ -265,9 +265,10 @@ impl Server {
         token: Option<crate::HandoffToken>,
     ) -> io::Result<Self> {
         config.validate()?;
-        filesystem
-            .getattr(filesystem.root())
-            .map_err(io::Error::other)?;
+        match filesystem.getattr(filesystem.root()) {
+            Ok(_) | Err(crate::wire::NfsError(crate::wire::PERM)) => {}
+            Err(err) => return Err(io::Error::other(err)),
+        }
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
         let (state, replays) = if let Some(token) = token {

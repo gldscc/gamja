@@ -23,7 +23,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -104,6 +104,7 @@ impl SecuritySyncStatus {
 /// table scans, decodes, and `QuarantineSet` rebuilds on unchanged 1s ticks.
 #[derive(Debug)]
 pub struct SecuritySyncTracker {
+    synced: AtomicBool,
     last_sync_at_ms: AtomicU64,
     max_staleness_ms: u64,
     quarantine_budget: QuarantineSyncBudget,
@@ -113,7 +114,19 @@ pub struct SecuritySyncTracker {
 impl SecuritySyncTracker {
     pub fn new(now_ms: u64, max_staleness_ms: u64) -> Self {
         Self {
+            synced: AtomicBool::new(now_ms > 0),
             last_sync_at_ms: AtomicU64::new(now_ms),
+            max_staleness_ms,
+            quarantine_budget: QuarantineSyncBudget::default(),
+            quarantine_state: Mutex::new(None),
+        }
+    }
+
+    /// Create a fail-closed tracker that stays stale until [`Self::record_success`] is called.
+    pub fn unsynced(max_staleness_ms: u64) -> Self {
+        Self {
+            synced: AtomicBool::new(false),
+            last_sync_at_ms: AtomicU64::new(0),
             max_staleness_ms,
             quarantine_budget: QuarantineSyncBudget::default(),
             quarantine_state: Mutex::new(None),
@@ -134,6 +147,10 @@ impl SecuritySyncTracker {
         self.quarantine_budget
     }
 
+    pub fn has_synced(&self) -> bool {
+        self.synced.load(Ordering::Acquire)
+    }
+
     pub fn last_sync_at_ms(&self) -> u64 {
         self.last_sync_at_ms.load(Ordering::Acquire)
     }
@@ -144,10 +161,14 @@ impl SecuritySyncTracker {
 
     pub fn record_success(&self, now_ms: u64) {
         self.last_sync_at_ms.fetch_max(now_ms, Ordering::AcqRel);
+        self.synced.store(true, Ordering::Release);
     }
 
-    /// True if `now_ms - last_sync_at_ms > max_staleness_ms`.
+    /// True if never synced or `now_ms - last_sync_at_ms > max_staleness_ms`.
     pub fn is_stale(&self, now_ms: u64, max_staleness_ms: u64) -> bool {
+        if !self.synced.load(Ordering::Acquire) {
+            return true;
+        }
         now_ms.saturating_sub(self.last_sync_at_ms()) > max_staleness_ms
     }
 
@@ -1717,5 +1738,27 @@ mod tests {
 
         agent.shutdown()?;
         Ok(())
+    }
+
+    #[test]
+    fn unsynced_tracker_is_stale_even_within_staleness_window_until_first_success() {
+        let tracker = SecuritySyncTracker::unsynced(120_000);
+        assert!(!tracker.has_synced());
+        assert_eq!(tracker.last_sync_at_ms(), 0);
+        assert!(tracker.is_stale(0, 120_000));
+        assert!(tracker.is_stale_configured(0));
+        assert!(tracker.is_stale_configured(500));
+        assert!(tracker.is_stale_configured(120_000));
+
+        let zero_seeded = SecuritySyncTracker::new(0, 120_000);
+        assert!(!zero_seeded.has_synced());
+        assert!(zero_seeded.is_stale_configured(500));
+
+        tracker.record_success(1_000);
+        assert!(tracker.has_synced());
+        assert_eq!(tracker.last_sync_at_ms(), 1_000);
+        assert!(!tracker.is_stale_configured(1_000));
+        assert!(!tracker.is_stale_configured(121_000));
+        assert!(tracker.is_stale_configured(121_001));
     }
 }

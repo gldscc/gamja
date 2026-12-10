@@ -1201,3 +1201,332 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
     agent.shutdown()?;
     Ok(())
 }
+
+struct FailingShieldTable {
+    inner: Arc<MemTable>,
+    shield_table_id: contracts::table::TableId,
+    fail_queries: std::sync::atomic::AtomicBool,
+}
+
+impl TablePort for FailingShieldTable {
+    fn put_item(
+        &self,
+        req: &contracts::table::PutItemReq,
+    ) -> Result<contracts::table::PutItemResp> {
+        self.inner.put_item(req)
+    }
+
+    fn get_item(
+        &self,
+        req: &contracts::table::GetItemReq,
+    ) -> Result<contracts::table::GetItemResp> {
+        if req.table_id == self.shield_table_id
+            && self.fail_queries.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::backend_message("simulated shield get_item outage"));
+        }
+        self.inner.get_item(req)
+    }
+
+    fn delete_item(
+        &self,
+        req: &contracts::table::DeleteItemReq,
+    ) -> Result<contracts::table::DeleteItemResp> {
+        self.inner.delete_item(req)
+    }
+
+    fn update_item(
+        &self,
+        req: &contracts::table::UpdateItemReq,
+    ) -> Result<contracts::table::UpdateItemResp> {
+        self.inner.update_item(req)
+    }
+
+    fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
+        if req.table_id == self.shield_table_id
+            && self.fail_queries.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::backend_message("simulated shield query outage"));
+        }
+        self.inner.query(req)
+    }
+
+    fn batch_get(
+        &self,
+        req: &contracts::table::BatchGetReq,
+    ) -> Result<contracts::table::BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+
+    fn batch_write(
+        &self,
+        req: &contracts::table::BatchWriteReq,
+    ) -> Result<contracts::table::BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+
+    fn transact_write(
+        &self,
+        req: &contracts::table::TransactWriteReq,
+    ) -> Result<contracts::table::TransactWriteResp> {
+        self.inner.transact_write(req)
+    }
+
+    fn prepare_transact_item(
+        &self,
+        req: &contracts::table::PrepareTransactReq,
+    ) -> Result<contracts::table::PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+
+    fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+
+    fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+
+    fn table_metrics(
+        &self,
+        table_id: contracts::table::TableId,
+    ) -> Result<contracts::table::TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for FailingShieldTable {
+    fn get_table_schema(
+        &self,
+        table_id: contracts::table::TableId,
+    ) -> Result<contracts::table::TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+
+    fn get_table_schema_by_name(
+        &self,
+        name: &contracts::table::TableName,
+    ) -> Result<contracts::table::TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+
+    fn get_directory(
+        &self,
+        table_id: contracts::table::TableId,
+    ) -> Result<contracts::table::PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+
+    fn route_key(
+        &self,
+        table_id: contracts::table::TableId,
+        pk_bytes: &[u8],
+    ) -> Result<contracts::table::PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+
+    fn is_platform_managed_table(&self, table_id: contracts::table::TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for FailingShieldTable {
+    fn ensure_platform_tables(
+        &self,
+        req: &contracts::table::EnsurePlatformTablesRequest,
+    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
+    }
+}
+
+#[test]
+fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()> {
+    let mem_tables = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(mem_tables.clone());
+    let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
+
+    // Seed a pre-existing quarantine record for `nfs:default` before gateway startup.
+    let pre_quarantined = QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL.into(),
+            reason: "pre-startup-ransomware".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-startup-1".into(),
+        quarantined_at_ms: 1,
+        quarantined_by: "engine".into(),
+    };
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        quarantine_tid,
+        &pre_quarantined,
+        None,
+    )?)?;
+
+    // Make shield-table queries fail during startup so the initial sync cannot succeed.
+    let shield_table = Arc::new(FailingShieldTable {
+        inner: mem_tables.clone(),
+        shield_table_id: quarantine_tid,
+        fail_queries: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut table_svc = TableServices::new(shield_table.clone() as Arc<dyn TablePort>);
+    table_svc.directory = Some(shield_table.clone() as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(shield_table.clone() as Arc<dyn PlatformTableEnsurePort>);
+
+    let root_files = mem_files(50);
+    let existing_ino = root_files
+        .create(
+            contracts::files::ROOT_INODE,
+            "existing.txt",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )
+        .unwrap();
+    contracts::files::FilesIoPort::write(&*root_files, existing_ino, 0, b"seed-data").unwrap();
+
+    let share = Container {
+        kind: ContainerKind::Share,
+        name: "team-share".into(),
+        id: "team-share".into(),
+        dataset: 51,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+        creation_token: None,
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(DatasetId(50), root_files)
+                .with_dataset(DatasetId(51), mem_files(51)),
+        )
+        .with_table(table_svc)
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+
+    let gw = NfsGatewayNode::start(
+        gw_cfg(
+            agent.address(),
+            &mtls.client_tls_dir,
+            50,
+            Some(50),
+            "127.0.0.0/8",
+            false,
+        ),
+        None,
+    )?;
+    assert!(!gw.security_synced());
+
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+    let cid = rpc.handshake(b"gw-nfs-startup-fail-closed");
+    let mut empty = nfs::wire::Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    let create_how = || OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: empty.bytes.clone(),
+    };
+
+    // 1. Before any sync succeeds, BOTH writes and reads MUST fail closed with NFS4ERR_PERM.
+    let write_attempt = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Open {
+            seqid: 1,
+            share_access: 3,
+            share_deny: 0,
+            owner: OpenOwner4 {
+                clientid: cid,
+                owner: b"w1".to_vec(),
+            },
+            openhow: create_how(),
+            claim: OpenClaim4::Null("blocked.txt".into()),
+        },
+    ]);
+    assert_eq!(write_attempt.status, nfs::wire::PERM);
+
+    let read_lookup_attempt =
+        rpc.call(vec![ArgOp::Putrootfh, ArgOp::Lookup("existing.txt".into())]);
+    assert_eq!(read_lookup_attempt.status, nfs::wire::PERM);
+
+    let share_lookup_attempt = rpc.call(vec![ArgOp::Putrootfh, ArgOp::Lookup("team-share".into())]);
+    assert_eq!(share_lookup_attempt.status, nfs::wire::PERM);
+
+    // 2. Restore shield table and complete the first sync: pre-quarantined `nfs:default`
+    //    is now enforced (writes remain rejected, non-blocked reads succeed).
+    shield_table
+        .fail_queries
+        .store(false, std::sync::atomic::Ordering::Release);
+    gw.sync_quarantine_now()?;
+    assert!(gw.security_synced());
+    assert!(gw.is_quarantined(gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL));
+
+    let still_blocked_write = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Open {
+            seqid: 2,
+            share_access: 3,
+            share_deny: 0,
+            owner: OpenOwner4 {
+                clientid: cid,
+                owner: b"w2".to_vec(),
+            },
+            openhow: create_how(),
+            claim: OpenClaim4::Null("still-blocked.txt".into()),
+        },
+    ]);
+    assert_eq!(still_blocked_write.status, nfs::wire::PERM);
+
+    let (existing_fh, existing_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"ro",
+        "existing.txt",
+        OpenFlag4::NoCreate,
+    );
+    let read_res = rpc.call(vec![
+        ArgOp::Putfh(existing_fh),
+        ArgOp::Read {
+            stateid: existing_st,
+            offset: 0,
+            count: 16,
+        },
+    ]);
+    assert_eq!(read_res.status, 0);
+
+    // 3. Unquarantine `nfs:default` and sync: writes recover immediately.
+    mem_tables.transact_write(&contracts::shield::delete_quarantine_record_transact(
+        quarantine_tid,
+        gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL,
+    ))?;
+    gw.sync_quarantine_now()?;
+    assert!(!gw.is_quarantined(gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL));
+
+    let (new_fh, new_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"w3",
+        "allowed.txt",
+        create_how(),
+    );
+    let write_res = rpc.call(vec![
+        ArgOp::Putfh(new_fh),
+        ArgOp::Write {
+            stateid: new_st,
+            offset: 0,
+            stable: 2,
+            data: b"recovered".to_vec(),
+        },
+    ]);
+    assert_eq!(write_res.status, 0);
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
