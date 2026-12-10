@@ -12,9 +12,12 @@
 //! detection    election_timeout_max + ELECTION_TICK   last contact <= death, timer <= max
 //! round 1      VOTE_ROUND_TIMEOUT                     may split or be rejected
 //! retry        split_vote_retry(group_size - 1)       rank-ordered, distinct per replica
+//! retry wake   ELECTION_TICK                          driver tick after the retry expires
 //! round 2      VOTE_ROUND_TIMEOUT                     lowest-rank live candidate wins
 //! observation  ELECTION_TICK                          one driver/poll tick
 //! ```
+//!
+//! With the defaults this is 2695 ms for 3 replicas and 2935 ms for 7 replicas.
 //!
 //! The rank-ordered retry replaces a random `[150, 450)` ms backoff: two survivors that split
 //! a vote used to pick independent random retries and could split again, adding unbounded
@@ -72,6 +75,7 @@ pub fn worst_case_failover(cfg: &ControllerConfig) -> Duration {
         .saturating_add(ELECTION_TICK)
         .saturating_add(VOTE_ROUND_TIMEOUT)
         .saturating_add(split_vote_retry(highest_rank))
+        .saturating_add(ELECTION_TICK)
         .saturating_add(VOTE_ROUND_TIMEOUT)
         .saturating_add(ELECTION_TICK)
 }
@@ -127,7 +131,11 @@ mod tests {
         }
         assert_eq!(
             worst_case_failover(&cfg(3, 1)),
-            Duration::from_millis(2_670)
+            Duration::from_millis(2_695)
+        );
+        assert_eq!(
+            worst_case_failover(&cfg(7, 1)),
+            Duration::from_millis(2_935)
         );
     }
 
@@ -153,6 +161,13 @@ mod tests {
         let mut c = cfg(3, 2);
         c.election_timeout_min_ms = 1_200;
         c.election_timeout_max_ms = 2_400;
+        assert!(matches!(validate(&c), Err(Error::InvalidArgument(_))));
+        // Exactly at the SLO is accepted; one retry wakeup tick past it is rejected.
+        c.election_timeout_min_ms = 900;
+        c.election_timeout_max_ms = 1_805;
+        assert_eq!(worst_case_failover(&c), FAILOVER_SLO);
+        validate(&c).unwrap();
+        c.election_timeout_max_ms = 1_830;
         assert!(matches!(validate(&c), Err(Error::InvalidArgument(_))));
         c.election_timeout_max_ms = 1_100;
         c.election_timeout_min_ms = 1_100;
