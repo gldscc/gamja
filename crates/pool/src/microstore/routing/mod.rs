@@ -359,20 +359,27 @@ impl MicroStoreRouter {
         Ok(target)
     }
 
-    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths.
+    /// Returns `true` if `key` currently has a durable route pin in the router topology.
+    pub fn is_key_pinned(&self, key: &[u8]) -> bool {
+        self.topology.load().key_routes.contains_key(key)
+    }
+
+    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths,
+    /// returning `(shard, newly_pinned)` so callers can distinguish a freshly persisted pin from
+    /// a pre-existing pin.
     ///
     /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
     /// `key` is pinned.
-    pub fn pin_key_healthy(&self, key: &[u8]) -> Result<Arc<MicroStoreShard>> {
+    pub fn pin_key_healthy_with_status(&self, key: &[u8]) -> Result<(Arc<MicroStoreShard>, bool)> {
         let current = self.topology.load();
         if current.key_routes.contains_key(key) {
-            return current.resolve_key_healthy(key);
+            return current.resolve_key_healthy(key).map(|shard| (shard, false));
         }
         let kv_key = key_route_kv_key(key)?;
         let _route_guard = self.lock_routes()?;
         let current = self.topology.load();
         if current.key_routes.contains_key(key) {
-            return current.resolve_key_healthy(key);
+            return current.resolve_key_healthy(key).map(|shard| (shard, false));
         }
         let target = current.resolve_key_healthy(key)?;
         if current.total_pins() >= MAX_PINNED_ROUTES {
@@ -389,7 +396,16 @@ impl MicroStoreRouter {
         let mut updated = (**current).clone();
         updated.key_routes.insert(key.to_vec(), target.shard_id);
         self.topology.store(Arc::new(updated));
-        Ok(target)
+        Ok((target, true))
+    }
+
+    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths.
+    ///
+    /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
+    /// `key` is pinned.
+    pub fn pin_key_healthy(&self, key: &[u8]) -> Result<Arc<MicroStoreShard>> {
+        self.pin_key_healthy_with_status(key)
+            .map(|(shard, _)| shard)
     }
 
     /// Remove a durable dataset route pin (e.g. after dataset retirement) with zero residual KV.
@@ -457,5 +473,84 @@ mod tests {
             decode_route_entry,
         );
         assert_rejects_legacy_json(|bytes| decode_route_entry(bytes).map(|_| ()));
+    }
+
+    #[test]
+    fn pin_key_healthy_with_status_distinguishes_new_and_existing_pins_across_reopen() -> Result<()>
+    {
+        use super::super::{DiskSpec, MicroStoreConfig};
+        use placement::MediaClass;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new()?;
+        let cap = 16 << 20;
+        let make_disks = || {
+            (0..4)
+                .map(|i| DiskSpec {
+                    disk_id: format!("disk-{i}"),
+                    control_path: tmp.path().join(format!("disk-{i}")),
+                    devices: Vec::new(),
+                    media_class: MediaClass::Nvme,
+                    shards_override: Some(1),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let key = b"proj-pin-status";
+        let expected_shard_id = {
+            let router = MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                make_disks(),
+                cap,
+                None,
+            )?;
+            assert!(!router.is_key_pinned(key));
+            assert_eq!(router.pinned_route_count(), 0);
+
+            let (shard1, newly_pinned_1) = router.pin_key_healthy_with_status(key)?;
+            assert!(newly_pinned_1);
+            assert!(router.is_key_pinned(key));
+            assert_eq!(router.pinned_route_count(), 1);
+
+            let (shard2, newly_pinned_2) = router.pin_key_healthy_with_status(key)?;
+            assert!(!newly_pinned_2);
+            assert_eq!(shard1.shard_id, shard2.shard_id);
+
+            router.unpin_key(key)?;
+            assert!(!router.is_key_pinned(key));
+            assert_eq!(router.pinned_route_count(), 0);
+
+            let (shard3, newly_pinned_3) = router.pin_key_healthy_with_status(key)?;
+            assert!(newly_pinned_3);
+            assert_eq!(shard3.shard_id, shard1.shard_id);
+            shard3.shard_id
+        };
+
+        {
+            let reopened = MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                make_disks(),
+                cap,
+                None,
+            )?;
+            assert!(reopened.is_key_pinned(key));
+            let (shard_after_reopen, newly_pinned_after_reopen) =
+                reopened.pin_key_healthy_with_status(key)?;
+            assert!(!newly_pinned_after_reopen);
+            assert_eq!(shard_after_reopen.shard_id, expected_shard_id);
+
+            reopened.unpin_key(key)?;
+            assert!(!reopened.is_key_pinned(key));
+        }
+
+        let reopened_after_unpin = MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            make_disks(),
+            cap,
+            None,
+        )?;
+        assert!(!reopened_after_unpin.is_key_pinned(key));
+        assert_eq!(reopened_after_unpin.pinned_route_count(), 0);
+        Ok(())
     }
 }
