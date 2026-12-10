@@ -7,7 +7,7 @@ use contracts::{
 };
 use dashboard::{
     model::*,
-    provider::{PerformanceWindow, now_ms},
+    provider::{TelemetrySource, now_ms},
 };
 use model::Result;
 
@@ -28,18 +28,11 @@ impl ClusterProvider {
         let (services, sub_quorum_groups) = build_services(self.controller.as_ref(), &s);
         let notices = build_notices(&s, sub_quorum_groups);
 
-        let performance = {
-            let mut guard = self.performance.lock();
-            match guard.as_mut() {
-                Some(window) => window.sample(telemetry.io),
-                None => {
-                    let mut window = PerformanceWindow::new(telemetry.io);
-                    let sample = window.sample(telemetry.io);
-                    *guard = Some(window);
-                    sample
-                }
-            }
-        };
+        let source = TelemetrySource::from_status(&s);
+        let performance = self
+            .performance
+            .lock()
+            .sample(source, s.uptime_secs, telemetry.io);
 
         let mut management = vec![
             "analyze".to_owned(),
@@ -237,4 +230,173 @@ fn build_notices(s: &AgentStatus, sub_quorum_groups: usize) -> Vec<Notice> {
     }
     notices.truncate(8);
     notices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        agent::{DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, StoreActivity},
+        replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    };
+    use std::net::{Ipv4Addr, SocketAddr};
+    use transport::{AgentEndpoint, AgentPool};
+
+    fn test_provider() -> ClusterProvider {
+        let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_001));
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(lo),
+            crate::test_mtls::get().pool_cfg(),
+        )
+        .expect("direct test pool");
+        ClusterProvider::new(pool, None)
+    }
+
+    fn telemetry(
+        node_id: &str,
+        replica_byte: u8,
+        uptime_secs: u64,
+        io: IoTelemetryCounters,
+    ) -> AgentTelemetry {
+        AgentTelemetry {
+            status: AgentStatus {
+                replica_id: ReplicaId([replica_byte; 16]),
+                pool_id: "44444444444444444444444444444444".to_owned(),
+                node_id: node_id.to_owned(),
+                rack: "rack-a".to_owned(),
+                node_state: NodeState::Active,
+                role: ReplicaRole::Primary,
+                group_id: None,
+                last_term: AuthorityTerm(1),
+                last_order: 10,
+                committed_order: 10,
+                applied_order: 10,
+                generation: 1,
+                uptime_secs,
+                version: "0.1.0".to_owned(),
+                disk: DiskGcStats {
+                    capacity_bytes: 104_857_600,
+                    committed_bytes: 1_048_576,
+                    reusable_bytes: 0,
+                    unallocated_bytes: 103_809_024,
+                    append_only: false,
+                    oldest_pinned_snapshot_age_secs: 0,
+                    pending_free_segments: 0,
+                    gc_runs_total: 0,
+                    gc_reclaimed_bytes_total: 0,
+                    gc_adaptive_threshold_percent: 85,
+                },
+                memory: ElasticMemoryStats {
+                    budget_bytes: 33_554_432,
+                    used_bytes: 4_194_304,
+                    peak_bytes: 8_388_608,
+                    cache_bytes: 2_097_152,
+                    rss_bytes: Some(16_777_216),
+                    s3_fifo_small_entries: 0,
+                    s3_fifo_main_entries: 0,
+                    s3_fifo_ghost_entries: 0,
+                    s3_fifo_hits_total: 0,
+                    s3_fifo_misses_total: 0,
+                    s3_fifo_promotions_total: 0,
+                    elastic_reclaims_total: 0,
+                    elastic_reclaimed_bytes_total: 0,
+                    memory_denials_total: 0,
+                },
+                replication: None,
+                activity: StoreActivity::default(),
+                rpc_addr: "127.0.0.1:19001".to_owned(),
+                metrics_addr: None,
+                in_flight_maintenance: Vec::new(),
+            },
+            io,
+            devices: Vec::new(),
+            table: None,
+        }
+    }
+
+    fn assert_unknown(perf: &Performance) {
+        assert!(perf.read_iops.is_none());
+        assert!(perf.write_iops.is_none());
+        assert!(perf.read_bytes_per_second.is_none());
+        assert!(perf.write_bytes_per_second.is_none());
+        assert!(perf.errors_per_second.is_none());
+        assert!(perf.p50_ms.is_none());
+        assert!(perf.p95_ms.is_none());
+        assert!(perf.p99_ms.is_none());
+    }
+
+    #[test]
+    fn failover_and_counter_reset_rebaseline_snapshot_performance() -> Result<()> {
+        let provider = test_provider();
+
+        // First reading from Agent A establishes baseline and emits unknown rates.
+        let mut a_io = IoTelemetryCounters {
+            reads: 10_000,
+            writes: 5_000,
+            read_bytes: 1_000_000,
+            write_bytes: 500_000,
+            errors: 1,
+            latency: [0; 64],
+        };
+        a_io.latency[15] = 100;
+        let first = provider.map_snapshot(telemetry("agent-a", 1, 500, a_io))?;
+        assert_unknown(&first.performance);
+
+        // Consecutive reading from Agent A computes positive rates and latency.
+        a_io.reads += 25;
+        a_io.writes += 10;
+        a_io.read_bytes += 4_096;
+        a_io.latency[15] += 25;
+        let second = provider.map_snapshot(telemetry("agent-a", 1, 502, a_io))?;
+        assert!(second.performance.read_iops.unwrap_or(0.0) > 0.0);
+        assert!(second.performance.write_iops.unwrap_or(0.0) > 0.0);
+        assert!(second.performance.p99_ms.is_some());
+
+        // Primary failover to Agent B (lower counters) rebaselines instead of emitting 0.0.
+        let mut b_io = IoTelemetryCounters {
+            reads: 100,
+            writes: 40,
+            read_bytes: 8_192,
+            write_bytes: 4_096,
+            errors: 0,
+            latency: [0; 64],
+        };
+        b_io.latency[12] = 20;
+        let failover = provider.map_snapshot(telemetry("agent-b", 2, 120, b_io))?;
+        assert_unknown(&failover.performance);
+
+        // Consecutive reading from Agent B computes rates from B's baseline.
+        b_io.reads += 15;
+        b_io.writes += 5;
+        b_io.latency[12] += 15;
+        let b_steady = provider.map_snapshot(telemetry("agent-b", 2, 122, b_io))?;
+        assert!(b_steady.performance.read_iops.unwrap_or(0.0) > 0.0);
+        assert!(b_steady.performance.write_iops.unwrap_or(0.0) > 0.0);
+        assert!(b_steady.performance.p99_ms.is_some());
+
+        // Failback to Agent A (much higher counters than B) rebaselines instead of spiking.
+        a_io.reads += 50_000;
+        let failback = provider.map_snapshot(telemetry("agent-a", 1, 510, a_io))?;
+        assert_unknown(&failback.performance);
+
+        // Agent A restart (uptime & counter reset) rebaselines cleanly.
+        let mut a_restarted = IoTelemetryCounters {
+            reads: 10,
+            writes: 4,
+            read_bytes: 1_024,
+            write_bytes: 512,
+            errors: 0,
+            latency: [0; 64],
+        };
+        a_restarted.latency[11] = 10;
+        let reset = provider.map_snapshot(telemetry("agent-a", 1, 2, a_restarted))?;
+        assert_unknown(&reset.performance);
+
+        a_restarted.reads += 12;
+        a_restarted.latency[11] += 12;
+        let after_reset = provider.map_snapshot(telemetry("agent-a", 1, 4, a_restarted))?;
+        assert!(after_reset.performance.read_iops.unwrap_or(0.0) > 0.0);
+        assert!(after_reset.performance.p99_ms.is_some());
+        Ok(())
+    }
 }
