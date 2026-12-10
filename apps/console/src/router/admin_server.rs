@@ -36,13 +36,14 @@ use gateway_kit::http::ClusterTlsSlot;
 use http::{Method, Request, Response};
 use hyper::body::Incoming;
 use model::{Error, Result};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
 /// Admin Console shell mount point.
 const ADMIN_CONSOLE_ROOT: &str = "/console/";
 
 pub struct AdminRouterParams {
-    pub bind: SocketAddr,
+    pub listener: TcpListener,
     pub authority: Arc<Authority>,
     pub auth_ops: Arc<ConsoleAuthService>,
     pub console_ui: Arc<dyn ConsoleUi>,
@@ -56,9 +57,9 @@ pub struct AdminRouterParams {
     pub tls: Option<ClusterTlsSlot>,
 }
 
-pub async fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttpServer> {
+pub fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttpServer> {
     let AdminRouterParams {
-        bind,
+        listener,
         authority,
         auth_ops,
         console_ui,
@@ -70,21 +71,22 @@ pub async fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttp
         drain_timeout,
         tls,
     } = params;
-    serve_surface(bind, tls, drain_timeout, move |stopping| AdminRouterState {
-        sse_hub: Arc::new(sse_hub::OutboxSseHub::new(
-            Arc::clone(&ops) as Arc<dyn OpsEventsBackend>,
-            stopping,
-        )),
-        authority,
-        auth_ops,
-        console_ui,
-        autopilot,
-        ops,
-        catalogs,
-        shield,
-        cfg,
+    serve_surface(listener, tls, drain_timeout, move |stopping| {
+        AdminRouterState {
+            sse_hub: Arc::new(sse_hub::OutboxSseHub::new(
+                Arc::clone(&ops) as Arc<dyn OpsEventsBackend>,
+                stopping,
+            )),
+            authority,
+            auth_ops,
+            console_ui,
+            autopilot,
+            ops,
+            catalogs,
+            shield,
+            cfg,
+        }
     })
-    .await
 }
 
 pub(in crate::router) struct AdminRouterState {

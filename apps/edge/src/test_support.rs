@@ -5,7 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,9 +40,8 @@ impl EdgeUnderTest {
     ) -> Self {
         crate::tls::install_rustls_ring_provider();
         let mut cfg = EdgeConfig::for_role(role);
-        cfg.bind = free_loopback_addr();
-        let probe = free_loopback_addr();
-        cfg.metrics_bind = Some(probe);
+        cfg.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        cfg.metrics_bind = Some(cfg.bind);
         cfg.downstream_tls = DownstreamTlsMode::Plaintext;
         // The loopback test client plays the outer TLS-terminating ingress (e.g. Cilium
         // Ingress), so its `X-Forwarded-Proto: https` is kept on the upstream hop.
@@ -53,13 +52,21 @@ impl EdgeUnderTest {
         cfg.drain_timeout_seconds = 0;
         cfg.router = RouterConfig::unified_default();
         upstreams(&mut cfg.upstreams);
-        let addr = cfg.bind;
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
         let shutdown = Arc::new(Notify::new());
         let trigger = Arc::clone(&shutdown);
         let daemon = tokio::task::spawn_blocking(move || {
-            crate::serve_with_shutdown(cfg, Some(edge_tls), Some(trigger))
+            crate::serve_with_shutdown_on_bound(
+                cfg,
+                Some(edge_tls),
+                Some(trigger),
+                |addr, probe| {
+                    let _ = bound_tx.send((addr, probe));
+                },
+            )
         });
-        wait_for_readyz(probe).await;
+        let (addr, probe) = bound_rx.await.expect("edge listeners must bind");
+        wait_for_readyz(probe.expect("edge probe listener must bind")).await;
         Self {
             addr,
             shutdown,
@@ -88,13 +95,6 @@ impl EdgeUnderTest {
         self.shutdown.notify_one();
         self.daemon.await.unwrap().unwrap();
     }
-}
-
-fn free_loopback_addr() -> SocketAddr {
-    StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
 }
 
 async fn wait_for_readyz(probe: SocketAddr) {

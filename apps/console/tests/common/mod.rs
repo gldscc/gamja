@@ -65,12 +65,6 @@ fn js<T: DeserializeOwned>(b: &[u8]) -> T {
 pub fn to_j<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap()
 }
-pub fn free_addr() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 pub fn assert_subset(actual: &Value, expected: &Value) {
     match (actual, expected) {
@@ -1959,13 +1953,17 @@ async fn start_console(
     ap_addr: Option<SocketAddr>,
     bootstrap: BootstrapSettings,
 ) -> (ConsoleNodes, String) {
-    let bind = free_addr();
-    let origin = format!("https://{bind}");
+    // The public origin needs the admin's actual port before either node starts.
+    // Keep this listener open and transfer it to the admin; never reserve then rebind.
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
     let ep = |s: &str| with_ep.then(|| format!("https://{s}.wave25.test"));
     let cfg = ConsoleConfig {
-        bind,
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         metrics_bind,
-        public_origin: origin.clone(),
+        public_origin: origin,
         allow_insecure_loopback: true,
         interval_seconds: 1,
         s3_endpoint: ep("s3"),
@@ -1980,13 +1978,17 @@ async fn start_console(
         bootstrap: Some(bootstrap),
         ..Default::default()
     };
+    let admin = ConsoleAdminNode::start_with_listener(cfg.clone(), listener)
+        .await
+        .unwrap();
+    let origin = format!("https://{}", admin.http_addr());
     let user_cfg = ConsoleConfig {
-        bind: free_addr(),
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_origin: origin.clone(),
         metrics_bind: None,
         autopilot_url: None,
-        ..cfg.clone()
+        ..cfg
     };
-    let admin = ConsoleAdminNode::start(cfg).await.unwrap();
     let user = ConsoleUserNode::start(user_cfg).await.unwrap();
     USER_NODES
         .lock()
