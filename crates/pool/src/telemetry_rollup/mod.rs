@@ -26,8 +26,8 @@ use types::MAX_PENDING_BUCKETS;
 pub struct TelemetryRollupStore {
     pub(super) store: Arc<volume::Store>,
     pub(super) ring: Arc<TelemetryRingBuffer>,
+    pub(super) flush_lock: Mutex<()>,
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
-    pub(super) replayed_ring_seq: AtomicU64,
     pub(super) corrupt_ring_envelopes: AtomicU64,
     #[cfg(test)]
     pub(super) test_fault: std::sync::atomic::AtomicU8,
@@ -39,8 +39,8 @@ impl TelemetryRollupStore {
         Self {
             store,
             ring,
+            flush_lock: Mutex::new(()),
             pending: Mutex::new(BTreeMap::new()),
-            replayed_ring_seq: AtomicU64::new(0),
             corrupt_ring_envelopes: AtomicU64::new(0),
             #[cfg(test)]
             test_fault: std::sync::atomic::AtomicU8::new(0),
