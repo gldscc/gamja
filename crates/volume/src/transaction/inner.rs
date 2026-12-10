@@ -469,8 +469,26 @@ pub(crate) fn lock_error() -> Error {
 }
 
 pub(crate) fn reserve_working(inner: &Inner) -> Result<crate::budget::Lease> {
-    inner.reserve(
+    reserve_working_in(&inner.budget)
+}
+
+/// Lease the fixed tree and backend working allowance every tree write holds.
+pub(crate) fn reserve_working_in(budget: &Budget) -> Result<crate::budget::Lease> {
+    budget.reserve(
         crate::tree::WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
-        Class::General,
+        crate::budget::io_budget_class(),
     )
+}
+
+/// Lease the per-mutation scratch `Tree::apply_batch` requests for `count` mutations
+/// above the [`reserve_working_in`] allowance the caller already holds.
+///
+/// The single authority for batch scratch leasing: every `Tree::apply_batch` caller on
+/// a Store (transaction commit, drained overlay flush, startup overlay recovery) holds
+/// this lease for the duration of the batch.
+pub(crate) fn reserve_batch_scratch(budget: &Budget, count: usize) -> Result<crate::budget::Lease> {
+    let additional = crate::tree::Tree::batch_working_bytes(count)?
+        .checked_sub(crate::tree::WORKING_BYTES)
+        .ok_or_else(crate::budget::exhausted)?;
+    budget.reserve(additional, crate::budget::io_budget_class())
 }

@@ -5,6 +5,8 @@ mod bg_flush;
 mod flush;
 #[cfg(test)]
 pub(in crate::transaction) use flush::inject;
+#[cfg(test)]
+mod direct_flush_tests;
 mod group_commit;
 mod guard;
 mod snapshot;
@@ -228,7 +230,7 @@ impl DeltaOverlayManager {
             // Threshold reached or MemoryLease budget refused growth: spill the buffered
             // prefix into Group before continuing so recovery memory stays bounded.
             if !recovered.is_empty() {
-                flush::flush_recovered_into_group(group, limits, &recovered)?;
+                flush::flush_recovered_into_group(group, budget, &recovered)?;
                 recovered.clear();
                 charged = 0;
                 general_lease.resize(0)?;
@@ -239,14 +241,14 @@ impl DeltaOverlayManager {
                 recovered.insert(Arc::from(key), value.map(Arc::from));
                 charged = new_entry_charge;
             } else {
-                flush::flush_single_recovered_op_into_group(group, limits, key, value)?;
+                flush::flush_single_recovered_op_into_group(group, budget, key, value)?;
             }
             Ok(())
         })?;
 
         if flushed_any {
             if !recovered.is_empty() {
-                flush::flush_recovered_into_group(group, limits, &recovered)?;
+                flush::flush_recovered_into_group(group, budget, &recovered)?;
                 recovered.clear();
                 charged = 0;
                 general_lease.resize(0)?;
