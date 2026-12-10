@@ -316,9 +316,28 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         s.write_all(&fh)?;
         s.write_all(&pl)?;
         let mut rh = [0u8; 16];
-        s.read_exact(&mut rh)?;
+        // Early rejection drops the pending ingress queue and advertises
+        // connection credit, which may precede the stream's error response.
+        loop {
+            s.read_exact(&mut rh)?;
+            assert_eq!(&rh[..4], &fh[..4], "response frame magic");
+            if rh[4] != 0x20 {
+                break;
+            }
+            // Credit-only frames have P0, no opcode, stream id or payload.
+            assert_eq!(&rh[5..14], &[0; 9], "credit frame envelope");
+        }
+        // Require the P1 error response for this request, with or without FIN.
+        assert_eq!(rh[4] & !0x10, 0x0d, "error response flags");
+        assert_eq!(&rh[5..10], &fh[5..10], "response opcode and stream");
         let mut rp = vec![0u8; u32::from_be_bytes(rh[10..14].try_into().unwrap()) as usize];
         s.read_exact(&mut rp)?;
+        assert!(rp.len() >= 5, "missing response head");
+        let head_len = u16::from_be_bytes([rp[0], rp[1]]) as usize;
+        assert!(
+            (3..=rp.len() - 2).contains(&head_len),
+            "response head length"
+        );
         Ok(u16::from_be_bytes([rp[2], rp[3]]))
     }
 
