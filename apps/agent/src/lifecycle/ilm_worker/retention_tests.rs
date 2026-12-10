@@ -2,7 +2,10 @@
 //! state current at execution time, never the stale decision captured during evaluation.
 
 use super::super::{AgentIlmRuntime, IlmTickReport};
-use crate::{catalog::Catalog, lifecycle::dataset::ResolvedDataset};
+use crate::{
+    catalog::Catalog,
+    lifecycle::{dataset::ResolvedDataset, worm_guard::RetentionView},
+};
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind, UploadActivity},
@@ -19,12 +22,12 @@ use std::{
     sync::Arc,
 };
 
-const BUCKET: &str = "vault";
-const KEY: &str = "logs/old.bin";
+pub(super) const BUCKET: &str = "vault";
+pub(super) const KEY: &str = "logs/old.bin";
 const DAY_SECS: u64 = 86_400;
 const LEGAL_HOLD: (&str, &str) = ("x-amz-object-lock-legal-hold", "ON");
 
-type Hook = Box<dyn FnOnce() -> Result<()> + Send>;
+pub(super) type Hook = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// Runs a one-shot retention mutation right after ILM evaluation lists the batch, i.e. after the
 /// plan's retention decision is fixed and before its deletes are approved.
@@ -62,19 +65,27 @@ impl UploadActivity for NoUploads {
     }
 }
 
-struct Node {
-    owner: Arc<Owner>,
-    router: Arc<MicroStoreRouter>,
-    catalog: Arc<Catalog>,
-    objects: Arc<dyn ObjectService>,
+pub(super) struct Node {
+    pub(super) owner: Arc<Owner>,
+    pub(super) router: Arc<MicroStoreRouter>,
+    pub(super) catalog: Arc<Catalog>,
+    pub(super) objects: Arc<dyn ObjectService>,
+}
+
+pub(super) fn open_owner(image: &Path) -> Result<Arc<Owner>> {
+    Ok(Arc::new(Owner::open_for_serving(
+        &[image.to_path_buf()],
+        volume::Limits::default(),
+    )?))
 }
 
 impl Node {
-    fn open(image: &Path) -> Result<Self> {
-        let owner = Arc::new(Owner::open_for_serving(
-            &[image.to_path_buf()],
-            volume::Limits::default(),
-        )?);
+    pub(super) fn open(image: &Path) -> Result<Self> {
+        Self::serve(open_owner(image)?)
+    }
+
+    /// Mount the router and catalog over an already opened (and possibly replicated) owner.
+    pub(super) fn serve(owner: Arc<Owner>) -> Result<Self> {
         let router = Arc::new(MicroStoreRouter::for_primary_owner(owner.clone())?);
         let catalog = Catalog::open(
             owner.clone(),
@@ -92,7 +103,7 @@ impl Node {
         })
     }
 
-    fn ilm(&self, objects: Arc<dyn ObjectService>) -> Result<AgentIlmRuntime> {
+    pub(super) fn ilm(&self, objects: Arc<dyn ObjectService>) -> Result<AgentIlmRuntime> {
         let runtime = AgentIlmRuntime::new(
             Arc::clone(&self.router),
             self.owner.runtime().clone(),
@@ -104,14 +115,14 @@ impl Node {
         Ok(runtime)
     }
 
-    fn ilm_with_hook(&self, hook: Hook) -> Result<AgentIlmRuntime> {
+    pub(super) fn ilm_with_hook(&self, hook: Hook) -> Result<AgentIlmRuntime> {
         self.ilm(Arc::new(AfterListing {
             inner: self.objects.clone(),
             hook: Mutex::new(Some(hook)),
         }))
     }
 
-    fn dataset(&self) -> Result<ResolvedDataset> {
+    pub(super) fn dataset(&self) -> Result<ResolvedDataset> {
         let created = self.catalog.create(Create {
             kind: Kind::Bucket,
             name: BUCKET.into(),
@@ -133,30 +144,34 @@ impl Node {
     }
 }
 
-fn seal_on(router: &MicroStoreRouter, lock_id: &str, now_ms: u64) -> Result<()> {
+pub(super) fn seal_on(router: &MicroStoreRouter, lock_id: &str, now_ms: u64) -> Result<()> {
     router
         .primary_shard()
         .worm_lock_store()
-        .seal_worm_snapshot(&SealWormSnapshotReq {
-            lock_id: lock_id.into(),
-            target: WormLockTarget {
-                scope: format!("bucket:{BUCKET}"),
-                snapshot_id: format!("snap-{lock_id}"),
-                branch_id: None,
-                base_generation: 1,
-                principal_id: "user:alice".into(),
-                reason: "retention published between ILM eval and execute".into(),
-            },
-            sealed_at_ms: now_ms,
-            retain_secs: 3600,
-            sealed_by: "controller".into(),
-            objects: Vec::new(),
-            pinned_receipts: Vec::new(),
-        })
+        .seal_worm_snapshot(&seal_req(lock_id, now_ms))
         .map(|_| ())
 }
 
-fn expire_policy() -> IlmPolicy {
+pub(super) fn seal_req(lock_id: &str, now_ms: u64) -> SealWormSnapshotReq {
+    SealWormSnapshotReq {
+        lock_id: lock_id.into(),
+        target: WormLockTarget {
+            scope: format!("bucket:{BUCKET}"),
+            snapshot_id: format!("snap-{lock_id}"),
+            branch_id: None,
+            base_generation: 1,
+            principal_id: "user:alice".into(),
+            reason: "retention published between ILM eval and execute".into(),
+        },
+        sealed_at_ms: now_ms,
+        retain_secs: 3600,
+        sealed_by: "controller".into(),
+        objects: Vec::new(),
+        pinned_receipts: Vec::new(),
+    }
+}
+
+pub(super) fn expire_policy() -> IlmPolicy {
     IlmPolicy {
         policy_id: "expire-vault".into(),
         dataset: BUCKET.into(),
@@ -188,7 +203,7 @@ fn meta(modified_secs: u64, extra: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// Write one expirable object and return it with a tick time 40 days past its creation.
-fn put_expirable(node: &Node, dataset: &ResolvedDataset) -> Result<(ObjectInfo, u64)> {
+pub(super) fn put_expirable(node: &Node, dataset: &ResolvedDataset) -> Result<(ObjectInfo, u64)> {
     let created_secs = model::time::now_secs();
     let info = node.objects.put_object_bytes(
         dataset.dataset_id,
@@ -201,7 +216,11 @@ fn put_expirable(node: &Node, dataset: &ResolvedDataset) -> Result<(ObjectInfo, 
 }
 
 fn image(dir: &Path) -> Result<PathBuf> {
-    let image = dir.join("ilm-retention.img");
+    named_image(dir, "ilm-retention")
+}
+
+pub(super) fn named_image(dir: &Path, name: &str) -> Result<PathBuf> {
+    let image = dir.join(format!("{name}.img"));
     drop(pool::Pool::create_image(
         &image,
         32 << 20,
@@ -326,7 +345,7 @@ fn stale_plan_executed_after_restart_rechecks_the_durable_lock() -> Result<()> {
             size_bytes: before.size,
         }],
         &BTreeMap::from([(KEY.to_owned(), before.version)]),
-        now_ms,
+        &mut RetentionView::read(&node.router, now_ms)?,
         &mut report,
     )?;
 

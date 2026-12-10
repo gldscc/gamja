@@ -4,7 +4,7 @@
 use super::dataset::{ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY};
 use contracts::{object_meta::ObjectMeta, security_shield::WormLockRecord};
 use model::{ObjectInfo, Result, time::parse_rfc3339_utc};
-use pool::MicroStoreShard;
+use pool::{MicroStoreRouter, MicroStoreShard, WormRetentionFence};
 use std::sync::Arc;
 
 const OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY: &str = "x-amz-object-lock-retain-until-date";
@@ -26,6 +26,64 @@ pub(super) fn resolve_object_created_at_ms(
         return Some(meta.modified.saturating_mul(1000));
     }
     None
+}
+
+/// Active WORM locks of every mounted shard, bound to the retention epoch they were read in.
+///
+/// A view read in one epoch never approves a delete in another: a seal, a write-authority change
+/// (and with it any lock replicated while this node followed), or a live shard attachment advances
+/// the epoch, and [`Self::protects`] then re-reads the locks under the caller's fence.
+pub(crate) struct RetentionView {
+    epoch: u64,
+    now_ms: u64,
+    locks: Vec<WormLockRecord>,
+}
+
+impl RetentionView {
+    /// Read the view at `now_ms` under a briefly held retention fence.
+    pub(crate) fn read(router: &MicroStoreRouter, now_ms: u64) -> Result<Self> {
+        let fence = WormRetentionFence::enter();
+        Self::read_under(&fence, router, now_ms)
+    }
+
+    fn read_under(
+        fence: &WormRetentionFence,
+        router: &MicroStoreRouter,
+        now_ms: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            epoch: fence.epoch(),
+            now_ms,
+            locks: collect_active_worm_locks(&router.shards(), now_ms)?,
+        })
+    }
+
+    /// Locks for planning only; a delete must be approved through [`Self::protects`].
+    pub(crate) fn planning_locks(&self) -> &[WormLockRecord] {
+        &self.locks
+    }
+
+    /// Whether a WORM lock current for the epoch `fence` holds protects `key`, re-reading every
+    /// mounted shard first when any retention change ran since this view was read. A read
+    /// failure fails the caller closed.
+    pub(crate) fn protects(
+        &mut self,
+        fence: &WormRetentionFence,
+        router: &MicroStoreRouter,
+        target: &ResolvedDataset,
+        key: &str,
+    ) -> Result<bool> {
+        if self.epoch != fence.epoch() {
+            *self = Self::read_under(fence, router, self.now_ms)?;
+        }
+        Ok(is_worm_protected(
+            target,
+            key,
+            None,
+            &self.locks,
+            self.now_ms,
+        ))
+    }
 }
 
 /// Union of every active, non-scheduled WORM lock across `shards`.

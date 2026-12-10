@@ -1,5 +1,8 @@
 use super::{Action, QuorumMode, Runtime};
-use crate::approval::{Footprint, Resource, table_kv};
+use crate::{
+    approval::{Footprint, Resource, table_kv},
+    backup::worm::retention_change,
+};
 use bytes::Bytes;
 use model::{Error, Result};
 use std::sync::{Arc, atomic::Ordering};
@@ -19,7 +22,11 @@ impl Runtime {
 
     /// Place this runtime in Tier 1 Follower mode so local client mutations fail closed
     /// while replicated batches from the Primary are still appended and committed.
+    ///
+    /// Every role change is a WORM retention change (see `backup::worm::fence`): retention
+    /// records replicated while this runtime follows must invalidate lock views read before it.
     pub fn set_follower_mode(&self) {
+        let _retention = retention_change();
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
             return;
@@ -30,6 +37,7 @@ impl Runtime {
     /// Atomically demote an active Primary runtime to Follower mode, returning the detached
     /// [`replication::QuorumCoordinator`] if one was attached.
     pub fn demote_to_follower(&self) -> Option<Arc<replication::QuorumCoordinator>> {
+        let _retention = retention_change();
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
             return None;
@@ -43,6 +51,7 @@ impl Runtime {
     /// Attach a Tier 1 Primary [`replication::QuorumCoordinator`] to this live runtime.
     pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
         self.require_healthy()?;
+        let _retention = retention_change();
         let mut guard = self
             .quorum
             .write()
@@ -62,6 +71,7 @@ impl Runtime {
         &self,
         coordinator: Arc<replication::QuorumCoordinator>,
     ) -> Option<Arc<replication::QuorumCoordinator>> {
+        let _retention = retention_change();
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
             return None;

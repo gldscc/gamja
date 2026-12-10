@@ -559,6 +559,10 @@ impl MicroStoreRouter {
             }
         }
 
+        // Publishing a shard opened from an existing store exposes its durable WORM locks: order it
+        // against retention-gated deletes like a seal (`add_lock -> retention fence -> route_lock`)
+        // so no delete approves on a lock view read before the shard became mounted.
+        let _retention = crate::backup::worm::retention_change();
         // Serialize topology expansion with concurrent route pinning (`add_lock -> route_lock`),
         // backfill-pinning any pre-existing shard data durably on each owning shard before exposing
         // new shards.

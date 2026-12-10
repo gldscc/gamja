@@ -12,6 +12,7 @@ mod tests;
 
 pub use capture::{DEFAULT_WORM_FALLBACK_CAPTURE_BYTES, WormCaptureBudget};
 pub use fence::WormRetentionFence;
+pub(crate) use fence::retention_change;
 pub use roots::{
     WORM_PIN_PREFIX, WORM_RCPT_PREFIX, is_branch_worm_locked, max_worm_pin_generation,
     visit_worm_live_receipts, worm_pin_count,
@@ -246,7 +247,7 @@ impl WormLockStore {
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
         let record = build_and_validate_lock_record(req)?;
         // Order this seal wholly before or after every retention-gated deletion batch.
-        let _retention = fence::exclusive_seal();
+        let _retention = fence::retention_change();
         let _worm_guard = commit::lock_worm_id(&record.lock_id);
         // Serialize branch-scoped WORM seals with branch deletion fences (`lock_catalog` ->
         // `lock_overlay`) so a branch can never transition to both WORM-locked and `Deleted`.

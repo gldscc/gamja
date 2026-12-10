@@ -1,46 +1,80 @@
 #![forbid(unsafe_code)]
-//! Process-wide retention fence ordering WORM lock seals against retention-gated deletions.
+//! Process-wide retention fence and epoch ordering retention changes against gated deletions.
 //!
-//! A WORM lock becomes protective at the instant its `worm_lock/` record commits. A deletion that
-//! decided "unprotected" from an earlier lock listing would otherwise race that commit and remove
-//! a live namespace entry the new lock protects. Every seal therefore commits under the exclusive
-//! side of this fence, while a retention-gated deleter (background ILM expiration) holds the shared
-//! side across *both* its current-lock read and its version-conditioned delete commits. Each seal
-//! is thereby ordered wholly before (the deleter observes the lock and keeps the entry) or wholly
-//! after (the entry was already gone when protection began) every gated deletion batch.
+//! A retention decision ("this key is unprotected") is derived from the WORM locks durably held
+//! by the mounted shards *while this node holds write authority*. Three events can invalidate such
+//! a decision, and every one of them runs under the exclusive side of this fence and advances the
+//! retention epoch:
 //!
-//! Lock ordering: the fence is the outermost WORM lock. Seals acquire it BEFORE
-//! [`super::commit::lock_worm_id`] and the branch catalog/overlay guards; deleters acquire it
-//! before any object approval barrier and never re-enter it while holding it.
+//! - a local WORM seal commit ([`super::WormLockStore::seal_worm_snapshot`]),
+//! - a write-authority (role) change of any approval runtime (`approval::Runtime` attach, replace,
+//!   demote, follower mode). Retention records only arrive through replication while a runtime is
+//!   a Follower, so every replicated lock a node can observe lands between two role changes;
+//! - publication of a live-attached shard whose existing store may already hold durable locks
+//!   (`MicroStoreRouter::add_disk`).
+//!
+//! A retention-gated deleter (background ILM expiration) approves each delete under the shared
+//! side: it compares the epoch its lock view was read at with [`WormRetentionFence::epoch`] and
+//! re-reads the locks of every mounted shard when they differ, then commits the
+//! version-conditioned delete before releasing the guard. Each delete is thereby ordered wholly
+//! before or wholly after every retention change, and a decision read in an earlier epoch (an
+//! earlier write-authority term or topology) is never used to approve a delete.
+//!
+//! Lock ordering: the fence is the outermost retention lock. Seals acquire it BEFORE
+//! [`super::commit::lock_worm_id`] and the branch catalog/overlay guards; role changes acquire it
+//! BEFORE the runtime quorum lock; shard publication acquires it after `add_lock` and BEFORE the
+//! route lock; deleters acquire it before any object approval barrier. No holder of either side
+//! re-enters the fence or performs a role change, seal, or shard publication while holding it.
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static RETENTION_FENCE: RwLock<()> = RwLock::new(());
+/// Advanced only under the exclusive side of [`RETENTION_FENCE`], so it is stable while any shared
+/// guard is held.
+static RETENTION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Shared side of the WORM retention fence held by a retention-gated deletion batch.
+/// Shared side of the WORM retention fence held across one retention-gated delete approval.
 ///
-/// While alive, no WORM lock can be sealed, so a lock listing read under this guard stays the
-/// current retention decision for every delete committed before the guard drops.
+/// While alive, no seal, role change or shard publication can run, so a lock view read in the
+/// current [`Self::epoch`] stays the current retention decision until the guard drops.
 #[must_use = "the retention decision is only current while the fence is held"]
 pub struct WormRetentionFence {
     _shared: RwLockReadGuard<'static, ()>,
 }
 
 impl WormRetentionFence {
-    /// Block until no WORM seal is committing, then hold seals off until the guard drops.
+    /// Block until no retention change is running, then hold them off until the guard drops.
     ///
     /// The caller must not already hold a `WormRetentionFence` on this thread and must not seal a
-    /// WORM lock while holding one (the seal would wait on its own guard).
+    /// WORM lock, change a runtime's role, or attach a disk while holding one (each would wait on
+    /// its own guard).
     pub fn enter() -> Self {
         Self {
             _shared: RETENTION_FENCE.read(),
         }
     }
+
+    /// Retention epoch in force while this guard is held. A lock view read in a different epoch
+    /// is stale and must be re-read before it approves anything.
+    pub fn epoch(&self) -> u64 {
+        RETENTION_EPOCH.load(Ordering::Acquire)
+    }
 }
 
-/// Exclusive side held by [`super::WormLockStore::seal_worm_snapshot`] across lock commit.
-pub(super) fn exclusive_seal() -> RwLockWriteGuard<'static, ()> {
-    RETENTION_FENCE.write()
+/// Exclusive side of the fence, held across one retention change.
+pub(crate) struct RetentionChange {
+    _exclusive: RwLockWriteGuard<'static, ()>,
+}
+
+/// Enter a retention change: wait out every in-flight gated delete approval, then advance the
+/// epoch so any lock view read before this change is re-read before its next approval.
+pub(crate) fn retention_change() -> RetentionChange {
+    let exclusive = RETENTION_FENCE.write();
+    RETENTION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    RetentionChange {
+        _exclusive: exclusive,
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +112,7 @@ mod tests {
         let worm = pool.worm_lock_store();
 
         let shared = WormRetentionFence::enter();
+        let epoch_before = shared.epoch();
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::scope(|scope| -> Result<()> {
             let worm = &worm;
@@ -99,8 +134,9 @@ mod tests {
         })?;
         assert_eq!(worm.list_worm_locks()?.len(), 1);
 
-        // A deleter entering after the seal observes the committed lock.
-        let _shared = WormRetentionFence::enter();
+        // A deleter entering after the seal observes the committed lock in a newer epoch.
+        let shared = WormRetentionFence::enter();
+        assert!(shared.epoch() > epoch_before);
         assert_eq!(worm.list_worm_locks()?[0].lock_id, "worm-fence-1");
         Ok(())
     }
