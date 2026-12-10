@@ -29,8 +29,8 @@ use auth::{
     http::{HttpReply, boxed_reply, front_door, gateway_denial, wire::request_cookie},
 };
 use bytes::Bytes;
-use http::{Method, Request, Response};
 use gateway_kit::http::ClusterTlsSlot;
+use http::{Method, Request, Response};
 use hyper::body::Incoming;
 use model::{Error, Result};
 use std::{net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};

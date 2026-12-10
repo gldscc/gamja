@@ -122,7 +122,7 @@ impl PlatformTableEnsurePort for PausedCleanup {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation() {
+async fn bounded_admission_queues_timeouts_and_paused_cleanup() {
     // 1. Queued body waits without staging until active client drops (0 temp files).
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
@@ -211,43 +211,5 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     let resp = tokio::time::timeout(Duration::from_secs(1), f).await;
     release.send(()).unwrap();
     assert_eq!(resp.expect("expiry stalled foreground").status, 404);
-    srv.stop().await;
-
-    // 4. Pressure rotation closes after first PUT without aborting body and serves second client.
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
-    let (reserved, reserve) = reserve_tracker();
-    let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
-        c.limits.request_timeout = Duration::from_secs(3);
-        (c.limits.max_active_requests, c.limits.max_connections) = (1, 1);
-        c.admission.memory_reserve = Some(reserve);
-    })
-    .await;
-    let mut first = put_prefix(&srv, "active-first", b"abcdef", 3, "keep-alive").await;
-    wait_for(Duration::from_secs(1), || {
-        reserved.load(Ordering::Relaxed) == 6
-    })
-    .await;
-    assert!(spools(dir.path()).is_empty());
-    let mut second = put_prefix(&srv, "next-client", b"gh", 2, "close").await;
-    let r = tokio::time::timeout(Duration::from_millis(30), first.read(&mut [0; 1])).await;
-    assert!(r.is_err());
-    first.write_all(b"def").await.unwrap();
-    let (mut r1, mut r2) = (Vec::new(), Vec::new());
-    tokio::time::timeout(Duration::from_secs(1), first.read_to_end(&mut r1))
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut r2))
-        .await
-        .unwrap()
-        .unwrap();
-    let h1 = String::from_utf8_lossy(&r1).to_ascii_lowercase();
-    assert!(r1.starts_with(b"HTTP/1.1 200") && h1.contains("connection: close"));
-    assert!(r2.starts_with(b"HTTP/1.1 200") && store.history.lock().unwrap().len() == 2);
-    assert_eq!(
-        store.objects.lock().unwrap()[&(1, "active-first".into())].1,
-        b"abcdef"
-    );
     srv.stop().await;
 }

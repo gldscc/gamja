@@ -126,7 +126,8 @@ impl Gateway {
         }
         // The admission permit lives until the response body is fully sent or the stream is
         // reset; the deadline bounds the response body as well as routing.
-        let reply = match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await
+        let reply = match tokio::time::timeout_at(deadline, router::route(self, request, peer))
+            .await
         {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => error.response(),

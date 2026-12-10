@@ -563,7 +563,8 @@ impl Running {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move { gw.serve(listener, async { _ = rx.await }).await });
+        let task =
+            tokio::spawn(async move { gw.serve(listener, None, async { _ = rx.await }).await });
         Self {
             gateway: handle,
             address,

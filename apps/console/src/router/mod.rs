@@ -55,8 +55,8 @@ use crate::{
     },
 };
 use auth::{Authority, http::HttpReply};
-use http::{Method, Request, Response};
 use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
+use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use ipnet::IpNet;

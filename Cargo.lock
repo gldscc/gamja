@@ -4324,6 +4324,7 @@ dependencies = [
  "crc32fast",
  "filesystem",
  "futures-util",
+ "gateway-kit",
  "getrandom 0.4.3",
  "hmac",
  "http",

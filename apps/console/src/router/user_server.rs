@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{console_http::ConsoleHttpHandler, user_ops::UserOpsService};
 use auth::{Authority, http::HttpReply};
-use http::Request;
 use gateway_kit::http::ClusterTlsSlot;
+use http::Request;
 use hyper::body::Incoming;
 use model::Result;
 use std::{net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
