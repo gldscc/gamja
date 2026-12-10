@@ -1,4 +1,4 @@
-use super::{ConsoleSession, Principal};
+use super::{ConsoleSession, Principal, Session};
 use crate::{
     Authority,
     authz::RoleRecord,
@@ -7,6 +7,13 @@ use crate::{
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
+
+pub(crate) struct CheckedSessionContext {
+    pub(crate) session_key: String,
+    pub(crate) session: Session,
+    pub(crate) access: crate::user::Access,
+    pub(crate) identity: Option<Identity>,
+}
 
 impl Authority {
     pub(crate) async fn resolve_role_for_external_identity(
@@ -199,23 +206,57 @@ impl Authority {
         Ok((access, Some(effective)))
     }
 
-    pub(crate) async fn session_access_with_context(
+    pub(crate) fn verify_session_csrf(
         &self,
-        cookie: &str,
+        expected_csrf: &str,
         csrf: Option<&str>,
-    ) -> Result<(crate::user::Access, Option<Identity>)> {
-        let (_, session, _) = self.session(cookie).await?;
+    ) -> Result<()> {
         if let Some(csrf) = csrf
             && !self.verify_signature(
                 "csrf",
-                session.csrf.as_bytes(),
+                expected_csrf.as_bytes(),
                 &self.signature("csrf", csrf.as_bytes()),
             )
         {
             return Err(Error::Unauthorized);
         }
-        self.principal_access_with_identity(&session.principal)
-            .await
+        Ok(())
+    }
+
+    pub(crate) async fn checked_session(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<(String, Session, Vec<u8>)> {
+        let (session_key, session, raw) = self.session(cookie).await?;
+        self.verify_session_csrf(&session.csrf, csrf)?;
+        Ok((session_key, session, raw))
+    }
+
+    pub(crate) async fn resolve_checked_session_context(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<CheckedSessionContext> {
+        let (session_key, session, _) = self.checked_session(cookie, csrf).await?;
+        let (access, identity) = self
+            .principal_access_with_identity(&session.principal)
+            .await?;
+        Ok(CheckedSessionContext {
+            session_key,
+            session,
+            access,
+            identity,
+        })
+    }
+
+    pub(crate) async fn session_access_with_context(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<(crate::user::Access, Option<Identity>)> {
+        let ctx = self.resolve_checked_session_context(cookie, csrf).await?;
+        Ok((ctx.access, ctx.identity))
     }
 
     pub(crate) async fn session_identity(&self, cookie: &str) -> Result<Option<Identity>> {
@@ -226,58 +267,20 @@ impl Authority {
         })
     }
 
-    pub(crate) async fn dav_session_principal(
-        &self,
-        cookie: &str,
-        csrf: &str,
-    ) -> Result<(Principal, u64)> {
-        self.session_access(cookie, Some(csrf)).await?;
-        let (_, session, _) = self.session(cookie).await?;
-        Ok((session.principal, session.expires))
-    }
-
     pub(crate) async fn session_access(
         &self,
         cookie: &str,
         csrf: Option<&str>,
     ) -> Result<crate::user::Access> {
-        let (_, session, _) = self.session(cookie).await?;
-        if let Some(csrf) = csrf
-            && !self.verify_signature(
-                "csrf",
-                session.csrf.as_bytes(),
-                &self.signature("csrf", csrf.as_bytes()),
-            )
-        {
-            return Err(Error::Unauthorized);
-        }
-        self.principal_access(&session.principal).await
-    }
-
-    async fn describe_session(&self, cookie: &str) -> Result<ConsoleSession> {
-        let (_, session, _) = self.session(cookie).await?;
-        let (access, identity_opt) = self
-            .principal_access_with_identity(&session.principal)
-            .await?;
-        let provider = identity_opt
-            .as_ref()
-            .map_or_else(|| "local".to_owned(), |id| id.provider.as_str().to_owned());
-        Ok(ConsoleSession {
-            permissions_revision: access.revision.clone(),
-            cookie: String::new(),
-            csrf_token: session.csrf,
-            expires_at: session.expires,
-            is_admin: access.is_admin,
-            principal: access.principal,
-            provider,
-            role: access.role,
-            viewer_range: None,
-        })
+        self.resolve_checked_session_context(cookie, csrf)
+            .await
+            .map(|ctx| ctx.access)
     }
 
     pub async fn user_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
-        self.describe_session(cookie).await
+        let ctx = self.resolve_checked_session_context(cookie, None).await?;
+        Ok(console_session_from_context(ctx))
     }
 
     /// Verify a cookie-authenticated session + CSRF token and confirm writes are currently allowed.
@@ -289,9 +292,9 @@ impl Authority {
 
     pub async fn console_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
-        self.authorize_privileged_action(cookie, None, "cluster:Snapshot", "*")
-            .await?;
-        self.describe_session(cookie).await
+        let ctx = self.resolve_checked_session_context(cookie, None).await?;
+        require_privileged_access(&ctx.access, "cluster:Snapshot", "*")?;
+        Ok(console_session_from_context(ctx))
     }
 
     pub async fn authorize_session(
@@ -317,21 +320,38 @@ impl Authority {
         action: &str,
         resource: &str,
     ) -> Result<(String, crate::user::Access)> {
-        let (session_key, session, _) = self.session(cookie).await?;
-        if let Some(csrf) = csrf
-            && !self.verify_signature(
-                "csrf",
-                session.csrf.as_bytes(),
-                &self.signature("csrf", csrf.as_bytes()),
-            )
-        {
-            return Err(Error::Unauthorized);
-        }
-        let access = self.principal_access(&session.principal).await?;
-        if !access.is_admin || !access.allows(action, resource) {
-            return Err(Error::Unauthorized);
-        }
-        Ok((session_key, access))
+        let ctx = self.resolve_checked_session_context(cookie, csrf).await?;
+        require_privileged_access(&ctx.access, action, resource)?;
+        Ok((ctx.session_key, ctx.access))
+    }
+}
+
+fn require_privileged_access(
+    access: &crate::user::Access,
+    action: &str,
+    resource: &str,
+) -> Result<()> {
+    if !access.is_admin || !access.allows(action, resource) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+fn console_session_from_context(ctx: CheckedSessionContext) -> ConsoleSession {
+    let provider = ctx
+        .identity
+        .as_ref()
+        .map_or_else(|| "local".to_owned(), |id| id.provider.as_str().to_owned());
+    ConsoleSession {
+        permissions_revision: ctx.access.revision.clone(),
+        cookie: String::new(),
+        csrf_token: ctx.session.csrf,
+        expires_at: ctx.session.expires,
+        is_admin: ctx.access.is_admin,
+        principal: ctx.access.principal,
+        provider,
+        role: ctx.access.role,
+        viewer_range: None,
     }
 }
 
@@ -352,68 +372,5 @@ fn enrich_identity_with_scim(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        authz::{ActorAuthority, UpsertRoleInput},
-        test_support::{loopback_cfg, mem_tables},
-    };
-
-    #[tokio::test]
-    async fn role_access_context_enforces_authz_role_policies() {
-        let store = mem_tables();
-        let mut cfg = loopback_cfg();
-        cfg.providers.oidc = Some(crate::OidcConfig::new("https://idp.example", "console"));
-        let auth = Authority::new(store, cfg).await.unwrap();
-        let actor = ActorAuthority::root();
-        auth.authz_store()
-            .upsert_namespace(
-                &actor,
-                crate::authz::UpsertNamespaceInput {
-                    namespace: "root".into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
-        auth.authz_store()
-            .upsert_role(
-                &actor,
-                UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: "reader".into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/secret/*"}]}"#.into()),
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
-
-        let id = Identity {
-            provider: IdentityProvider::Oidc,
-            issuer: "https://idp.example".into(),
-            subject: "bob".into(),
-            ..Default::default()
-        };
-        let (access, _) = auth
-            .role_access_context("arn:gamja:iam::root:role/reader", id.clone())
-            .await
-            .unwrap();
-        assert!(!access.is_admin);
-        assert!(access.allows("s3:GetObject", "arn:aws:s3:::shared/public.txt"));
-        assert!(!access.allows("s3:GetObject", "arn:aws:s3:::shared/secret/key.txt"));
-        assert!(!access.allows("s3:PutObject", "arn:aws:s3:::shared/public.txt"));
-        assert!(!access.allows("s3:GetObject", "arn:aws:s3:::other/public.txt"));
-        assert!(
-            auth.role_access_context("arn:gamja:iam::root:role/missing", id)
-                .await
-                .is_err()
-        );
-    }
-}
+#[path = "access_tests.rs"]
+mod tests;

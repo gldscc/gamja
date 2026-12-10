@@ -137,7 +137,7 @@ impl Authority {
 }
 
 impl Authority {
-    pub(super) async fn dav_credentials_response<B>(
+    pub(crate) async fn dav_credentials_response<B>(
         &self,
         request: Request<B>,
         cookie: &str,
@@ -147,7 +147,7 @@ impl Authority {
         if self.config.ports.webdav.is_none() {
             return Err(Error::NotFound);
         }
-        let (principal, expires) = if let Some(ParsedAuthorization::Bearer(tok)) =
+        let (principal, access, expires) = if let Some(ParsedAuthorization::Bearer(tok)) =
             ParsedAuthorization::from_headers(request.headers())?
         {
             let (identity, expires) = self.verify_external(tok.expose_secret(), None).await?;
@@ -158,16 +158,22 @@ impl Authority {
                 )
                 .await?
                 .ok_or(Error::Unauthorized)?;
-            (
-                crate::session::Principal::External {
-                    identity: Box::new(identity),
-                    role_arn: role.arn(),
-                },
-                expires,
-            )
+            let principal = crate::session::Principal::External {
+                identity: Box::new(identity),
+                role_arn: role.arn(),
+            };
+            let access = self.principal_access(&principal).await?;
+            (principal, access, expires)
         } else {
-            self.dav_session_principal(cookie, csrf).await?
+            let ctx = self
+                .resolve_checked_session_context(cookie, Some(csrf))
+                .await?;
+            (ctx.session.principal, ctx.access, ctx.session.expires)
         };
-        json(&self.issue_dav_credential(principal, expires).await?)
+        json(
+            &self
+                .issue_dav_credential(principal, &access, expires)
+                .await?,
+        )
     }
 }

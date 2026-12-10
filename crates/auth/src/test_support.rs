@@ -44,6 +44,7 @@ pub(crate) struct CountingMemTable {
     pub batch_get_key_counts: parking_lot::Mutex<Vec<usize>>,
     pub last_batch_get_consistent: parking_lot::Mutex<Option<bool>>,
     pub last_batch_get_projection: parking_lot::Mutex<Option<String>>,
+    pub get_item_keys: parking_lot::Mutex<Vec<String>>,
 }
 
 impl CountingMemTable {
@@ -67,6 +68,15 @@ impl CountingMemTable {
         self.get_calls.store(0, Ordering::Release);
         self.batch_get_calls.store(0, Ordering::Release);
         self.batch_get_key_counts.lock().clear();
+        self.get_item_keys.lock().clear();
+    }
+
+    pub fn get_calls_matching(&self, needle: &str) -> usize {
+        self.get_item_keys
+            .lock()
+            .iter()
+            .filter(|key| key.contains(needle))
+            .count()
     }
 
     pub fn batch_get_key_counts(&self) -> Vec<usize> {
@@ -103,6 +113,7 @@ impl TablePort for CountingMemTable {
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.get_calls.fetch_add(1, Ordering::AcqRel);
+        self.get_item_keys.lock().push(format!("{:?}", req.key));
         *self.last_get_projection.lock() = req.projection_expr.clone();
         self.inner.get_item(req)
     }

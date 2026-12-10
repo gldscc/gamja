@@ -131,8 +131,13 @@ impl Authority {
             ));
         }
 
-        let (principal, session_expires) = self.dav_session_principal(req.cookie, req.csrf).await?;
-        let (access, identity_opt) = self.principal_access_with_identity(&principal).await?;
+        let ctx = self
+            .resolve_checked_session_context(req.cookie, Some(req.csrf))
+            .await?;
+        let principal = ctx.session.principal;
+        let session_expires = ctx.session.expires;
+        let access = ctx.access;
+        let identity_opt = ctx.identity;
         self.check_write_allowed(
             &access.principal,
             identity_opt.as_ref().map(|id| id.subject.as_str()),
@@ -154,12 +159,8 @@ impl Authority {
             Principal::External { role_arn, .. }
                 if contracts::authz::canonical_role_key(role_arn).is_ok() =>
             {
-                let role = self
-                    .authz_store
-                    .resolve_role_by_arn(role_arn)?
-                    .filter(|r| r.enabled)
-                    .ok_or(Error::Unauthorized)?;
-                (role.arn(), None, Some(scope_policy_json.to_owned()))
+                let canonical_role_arn = access.role.clone().ok_or(Error::Unauthorized)?;
+                (canonical_role_arn, None, Some(scope_policy_json.to_owned()))
             }
             Principal::External { role_arn, .. } if role_arn == "oidc:registry" => (
                 req.scope.role_arn(),

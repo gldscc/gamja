@@ -30,9 +30,9 @@ impl Authority {
     pub(crate) async fn issue_dav_credential(
         &self,
         principal: Principal,
+        access: &Access,
         until: u64,
     ) -> Result<Credential> {
-        let access = self.principal_access(&principal).await?;
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let now = crate::now()?;
         let expires = until.min(now + self.config.limits.credential_max_ttl.as_secs());
