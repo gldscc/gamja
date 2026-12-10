@@ -3,6 +3,8 @@
 
 mod bg_flush;
 mod flush;
+#[cfg(test)]
+pub(in crate::transaction) use flush::inject;
 mod group_commit;
 mod guard;
 mod snapshot;

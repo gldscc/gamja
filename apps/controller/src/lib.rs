@@ -11,6 +11,7 @@ pub mod audit;
 mod ca;
 pub mod config;
 pub mod consensus;
+pub mod election_timing;
 pub mod enroll_k8s;
 pub mod failover;
 pub mod liveness;
@@ -27,7 +28,7 @@ mod tree;
 
 pub use planes::{
     DurableControlPlane, EphemeralControlPlane, EphemeralRuntime, PeerHealth, PeerHealthTable,
-    SelfReplicaView,
+    PeerProbeEpoch, SelfReplicaView,
 };
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster, validate_ensemble};

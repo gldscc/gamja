@@ -281,10 +281,12 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
     assert!(!has_shard(&local, unused_rep, sealed_slab, 2));
     assert!(fabric.get_extent_bypass_cache(&ptr).is_err());
 
-    // Fail-closed local reverse-scrub deletes aged orphan shard not in StripeDir.
+    // Fail-closed local reverse-scrub deletes aged local-prefix orphan shard not in StripeDir.
+    let local_orphan_slab =
+        contracts::slab::SlabId((u64::from(fabric.replica_prefix()) << 32) | 99_999);
     local.append_stripe(
         rep_id(1),
-        contracts::slab::SlabId(99_999),
+        local_orphan_slab,
         0,
         &[1u8; 8],
         &[2u8; 8],

@@ -37,6 +37,9 @@ const fn default_uploads() -> usize {
 const fn default_ttl_secs() -> u64 {
     86_400
 }
+fn default_region() -> String {
+    "us-east-1".to_owned()
+}
 /// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-registry`.
 pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
 
@@ -148,6 +151,8 @@ pub struct RegistryGatewayConfig {
     pub auth: AuthSettings,
     #[serde(default)]
     pub authz: AuthzSettings,
+    /// AWS region for ECR SigV4 scope and canonical `arn:gamja:registry:{region}:...` ARNs.
+    pub region: String,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +171,8 @@ struct RegistryGatewayConfigWire {
     auth: AuthSettings,
     #[serde(default)]
     authz: AuthzSettings,
+    #[serde(default = "default_region")]
+    region: String,
     #[serde(flatten)]
     _deny_unknown: RejectUnknownFields,
 }
@@ -179,6 +186,7 @@ impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
             limits: w.limits.into_limits(w.stream),
             auth: w.auth,
             authz: w.authz,
+            region: w.region,
         }
     }
 }
@@ -192,6 +200,7 @@ impl Default for RegistryGatewayConfig {
             limits: RegistryStorageLimits::default(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
+            region: default_region(),
         }
     }
 }
@@ -229,6 +238,7 @@ impl RegistryGatewayConfig {
             &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
         )?;
         self.authz.apply_env(&env, "GAMJA_REGISTRY_ROLE_CLAIM")?;
+        env.set_str(gamja_env::REGISTRY_REGION, &mut self.region);
         Ok(())
     }
 
@@ -261,6 +271,15 @@ impl RegistryGatewayConfig {
         self.authz
             .validate("invalid gamja-gw-registry authz configuration")?;
         self.origin_url()?;
+        if self.region.is_empty()
+            || self.region.len() > 64
+            || !self
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::InvalidArgument("invalid AWS region".into()));
+        }
         self.build_auth_config()?;
         self.limits.stream.validate(
             &self.limits.stream_bounds(),

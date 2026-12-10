@@ -1,11 +1,14 @@
 use super::*;
 use crate::{
     config::{
-        ControllerConfig, ControllerPeerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+        ControllerConfig, ControllerPeerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_STATE_CAPACITY_BYTES,
     },
     consensus::{ConsensusEngine, ConsensusRole},
+    election_timing::{
+        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS,
+    },
     store::{ControllerCommand, ControllerStore},
     svc::hooks::ControllerHooks,
 };
@@ -96,8 +99,9 @@ fn peer_health_table_tracks_reachability_and_preserves_last_durable_order() {
     let table = PeerHealthTable::from_peers(&[p2.clone(), p3.clone()]);
     assert_eq!(table.get(p2.replica_id), PeerHealth::default());
 
-    table.record_reachable(p2.replica_id, 42);
-    table.record_reachable(p3.replica_id, 40);
+    let round = table.begin_probe();
+    table.record_reachable(p2.replica_id, round, 42);
+    table.record_reachable(p3.replica_id, round, 40);
     assert_eq!(
         table.get(p2.replica_id),
         PeerHealth {
@@ -106,7 +110,7 @@ fn peer_health_table_tracks_reachability_and_preserves_last_durable_order() {
         }
     );
 
-    table.record_unreachable(p3.replica_id);
+    table.record_unreachable(p3.replica_id, table.begin_probe());
     assert_eq!(
         table.get(p3.replica_id),
         PeerHealth {
@@ -134,6 +138,80 @@ fn peer_health_table_tracks_reachability_and_preserves_last_durable_order() {
     assert!(!statuses[1].is_leader && statuses[1].reachable && statuses[1].durable_order == 42);
     assert_eq!(statuses[2].node_id, "ctrl-3");
     assert!(!statuses[2].is_leader && !statuses[2].reachable && statuses[2].durable_order == 40);
+}
+
+#[test]
+fn peer_health_out_of_order_successes_never_regress_durable_order() {
+    let table = PeerHealthTable::default();
+    let peer = mk_rep(2);
+    let heartbeat = table.begin_probe();
+    let replicate = table.begin_probe();
+    assert!(heartbeat < replicate);
+
+    // Replication ACK at 100 lands first; the older heartbeat round reports 90 late.
+    table.record_reachable(peer, replicate, 100);
+    table.record_reachable(peer, heartbeat, 90);
+    assert_eq!(
+        table.get(peer),
+        PeerHealth {
+            reachable: true,
+            durable_order: 100
+        }
+    );
+
+    // A newer round reporting a lower order (boundary: equal and below) still cannot regress.
+    table.record_reachable(peer, table.begin_probe(), 100);
+    table.record_reachable(peer, table.begin_probe(), 99);
+    assert_eq!(table.get(peer).durable_order, 100);
+    table.record_reachable(peer, table.begin_probe(), 101);
+    assert_eq!(table.get(peer).durable_order, 101);
+}
+
+#[test]
+fn peer_health_stale_results_never_override_newer_reachability() {
+    let table = PeerHealthTable::default();
+    let peer = mk_rep(3);
+    let older = table.begin_probe();
+    let newer = table.begin_probe();
+
+    // Stale failure after a newer success: peer stays reachable.
+    table.record_reachable(peer, newer, 50);
+    table.record_unreachable(peer, older);
+    assert_eq!(
+        table.get(peer),
+        PeerHealth {
+            reachable: true,
+            durable_order: 50
+        }
+    );
+
+    // Stale success after a newer failure: peer stays unreachable but its ACKed
+    // durable progress is still retained monotonically.
+    let stale_ok = table.begin_probe();
+    let fresh_fail = table.begin_probe();
+    table.record_unreachable(peer, fresh_fail);
+    table.record_reachable(peer, stale_ok, 60);
+    assert_eq!(
+        table.get(peer),
+        PeerHealth {
+            reachable: false,
+            durable_order: 60
+        }
+    );
+
+    // Same-round results apply in arrival order; a fresher round recovers the peer.
+    table.record_reachable(peer, fresh_fail, 60);
+    assert!(table.get(peer).reachable);
+    table.record_unreachable(peer, table.begin_probe());
+    assert!(!table.get(peer).reachable);
+    table.record_reachable(peer, table.begin_probe(), 61);
+    assert_eq!(
+        table.get(peer),
+        PeerHealth {
+            reachable: true,
+            durable_order: 61
+        }
+    );
 }
 
 #[test]
@@ -306,12 +384,22 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         agent
     }
 
-    fn record_peer_reachable(&self, replica_id: ReplicaId, durable_order: u64) {
-        self.peers.record_reachable(replica_id, durable_order);
+    fn begin_peer_probe(&self) -> PeerProbeEpoch {
+        self.peers.begin_probe()
     }
 
-    fn record_peer_unreachable(&self, replica_id: ReplicaId) {
-        self.peers.record_unreachable(replica_id);
+    fn record_peer_reachable(
+        &self,
+        replica_id: ReplicaId,
+        epoch: PeerProbeEpoch,
+        durable_order: u64,
+    ) {
+        self.peers
+            .record_reachable(replica_id, epoch, durable_order);
+    }
+
+    fn record_peer_unreachable(&self, replica_id: ReplicaId, epoch: PeerProbeEpoch) {
+        self.peers.record_unreachable(replica_id, epoch);
     }
 
     fn peer_health(&self, replica_id: ReplicaId) -> PeerHealth {
@@ -375,7 +463,8 @@ fn consensus_engine_delegates_lifecycle_and_peer_health_strictly_through_ephemer
     assert_eq!(spy.step_down_calls.load(Ordering::SeqCst), 0);
 
     let peer = mk_rep(2);
-    engine.ephemeral().record_peer_reachable(peer, 77);
+    let probe = engine.ephemeral().begin_peer_probe();
+    engine.ephemeral().record_peer_reachable(peer, probe, 77);
     assert_eq!(
         spy.peer_health(peer),
         PeerHealth {

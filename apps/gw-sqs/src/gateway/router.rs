@@ -1,9 +1,12 @@
 //! Dual wire HTTP/1.1 router auto-negotiating `X-Amz-Target: AmazonSQS.<Op>` (`awsJson1_0`)
 //! and `2012-11-05` `AWS Query` XML (`application/x-www-form-urlencoded`).
 
-use super::response::{encode_response, response_budget_exhausted};
+use super::{
+    authz::{authz_context, bind_caller_namespace, classify_op},
+    response::{encode_response, response_budget_exhausted},
+};
 use crate::{
-    auth_sigv4::{SigV4Request, SigV4Verifier, SqsAuthContext},
+    auth_sigv4::{SigV4Request, SigV4Verifier},
     config::receive_admission_bytes,
     error::{SqsWireFormat, body_collect_error_response, to_http_error},
     wire_json::decode_json_request,
@@ -12,11 +15,7 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     controller::PeerRole,
-    iam_actions::sqs as iam,
-    sqs::{
-        SqsError, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse, format_queue_arn,
-        parse_queue_url_parts,
-    },
+    sqs::{SqsError, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse},
 };
 use gateway_kit::http::{
     BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length,
@@ -134,9 +133,8 @@ impl SqsGatewayApp {
         let query = parts.uri.query().unwrap_or("");
         let method = parts.method.as_str();
 
-        // Determine IAM operation & parsed request cleanly. Note we parse first so we know exact
-        // target resource ARN + queue policy for `Authorizer`, while verifying SigV4 & authorization
-        // before returning any existence errors (`NonExistentQueue`).
+        // Decode an unbound request, authenticate, bind the caller namespace, then authorize the
+        // canonical queue ARN before returning any existence errors (`NonExistentQueue`).
         let (op_name, parsed) = match fmt {
             SqsWireFormat::Json10 => {
                 let target = parts
@@ -152,39 +150,18 @@ impl SqsGatewayApp {
                         &req_id,
                     );
                 }
-                match decode_json_request(target, &body_bytes, "root") {
+                match decode_json_request(target, &body_bytes) {
                     Ok(r) => (target.to_owned(), r),
                     Err(e) => return to_http_error(&e, fmt, &req_id),
                 }
             }
-            SqsWireFormat::QueryXml => match decode_query_request(path, query, &body_bytes, "root")
-            {
+            SqsWireFormat::QueryXml => match decode_query_request(path, query, &body_bytes) {
                 Ok(pair) => pair,
                 Err(e) => return to_http_error(&e, fmt, &req_id),
             },
         };
 
-        let (action, is_write, queue_url_opt, fallback_arn) =
-            classify_op(&op_name, &parsed, self.verifier.region());
-        let transport = self.verifier.resolve_edge_transport(
-            peer_ip,
-            gateway_kit::http::verified_peer(&parts.extensions),
-            &parts.headers,
-        );
-        let mut auth_ctx = SqsAuthContext {
-            resource_arn: fallback_arn,
-            source_ip: transport.source_ip,
-            secure_transport: transport.secure_transport,
-            ..Default::default()
-        };
-        if let Some(ref url) = queue_url_opt
-            && let Ok(info) = self.backend.get_queue_authz_info(url).await
-        {
-            auth_ctx.resource_arn = info.queue_arn;
-            auth_ctx.resource_policy_json = info.policy_json;
-            auth_ctx.resource_policy_namespace = Some(info.namespace);
-        }
-
+        let (action, is_write) = classify_op(&op_name);
         let sig_req = SigV4Request {
             method,
             path,
@@ -192,20 +169,41 @@ impl SqsGatewayApp {
             headers: &parts.headers,
             body: &body_bytes,
         };
-        let identity = match self
-            .verifier
-            .verify_and_authorize(sig_req, action, is_write, auth_ctx)
-            .await
-        {
-            Ok(id) => id,
+        let caller = match self.verifier.authenticate(sig_req, is_write).await {
+            Ok(caller) => caller,
             Err(e) => return to_http_error(&e, fmt, &req_id),
         };
+        // Bind the caller namespace first; the authorized ARN is derived from the bound request
+        // that execution receives, never from a decoder placeholder.
+        let final_req = match bind_caller_namespace(parsed, caller.namespace()) {
+            Ok(r) => r,
+            Err(e) => return to_http_error(&e, fmt, &req_id),
+        };
+        let transport = self.verifier.resolve_edge_transport(
+            peer_ip,
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
+        let authorized = match authz_context(
+            self.backend.as_ref(),
+            self.verifier.region(),
+            &final_req,
+            caller.namespace(),
+            transport,
+        )
+        .await
+        {
+            Ok(ctx) => self.verifier.authorize(&caller, action, ctx).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = authorized {
+            return to_http_error(&e, fmt, &req_id);
+        }
 
         // Release raw request body buffer and its aggregate byte-budget lease before executing
         // potentially long-polling SQS operations (e.g. ReceiveMessage WaitTimeSeconds).
         drop(body_bytes);
 
-        let final_req = bind_caller_namespace(parsed, &identity.namespace);
         self.execute_request(final_req, &op_name, fmt, &req_id)
             .await
     }
@@ -276,92 +274,6 @@ fn negotiate_wire_format(headers: &http::HeaderMap) -> SqsWireFormat {
         return SqsWireFormat::Json10;
     }
     SqsWireFormat::QueryXml
-}
-
-fn bind_caller_namespace(mut req: SqsRpcRequest, namespace: &str) -> SqsRpcRequest {
-    match &mut req {
-        SqsRpcRequest::CreateQueue(r) => r.namespace = namespace.to_owned(),
-        SqsRpcRequest::GetQueueUrl(r) => r.namespace = namespace.to_owned(),
-        SqsRpcRequest::ListQueues(r) => r.namespace = namespace.to_owned(),
-        _ => {}
-    }
-    req
-}
-
-fn classify_op(
-    op: &str,
-    req: &SqsRpcRequest,
-    region: &str,
-) -> (&'static str, bool, Option<String>, String) {
-    let action = match op {
-        "CreateQueue" => iam::CREATE_QUEUE,
-        "DeleteQueue" => iam::DELETE_QUEUE,
-        "GetQueueUrl" => iam::GET_QUEUE_URL,
-        "GetQueueAttributes" => iam::GET_QUEUE_ATTRIBUTES,
-        "SetQueueAttributes" => iam::SET_QUEUE_ATTRIBUTES,
-        "ListQueues" => iam::LIST_QUEUES,
-        "PurgeQueue" => iam::PURGE_QUEUE,
-        "SendMessage" | "SendMessageBatch" => iam::SEND_MESSAGE,
-        "ReceiveMessage" => iam::RECEIVE_MESSAGE,
-        "DeleteMessage" | "DeleteMessageBatch" => iam::DELETE_MESSAGE,
-        "ChangeMessageVisibility" | "ChangeMessageVisibilityBatch" => {
-            iam::CHANGE_MESSAGE_VISIBILITY
-        }
-        "AddPermission" => iam::ADD_PERMISSION,
-        "RemovePermission" => iam::REMOVE_PERMISSION,
-        "TagQueue" => iam::TAG_QUEUE,
-        "UntagQueue" => iam::UNTAG_QUEUE,
-        "ListQueueTags" => iam::LIST_QUEUE_TAGS,
-        "ListDeadLetterSourceQueues" => iam::LIST_DEAD_LETTER_SOURCE_QUEUES,
-        "StartMessageMoveTask" => iam::START_MESSAGE_MOVE_TASK,
-        "CancelMessageMoveTask" => iam::CANCEL_MESSAGE_MOVE_TASK,
-        "ListMessageMoveTasks" => iam::LIST_MESSAGE_MOVE_TASKS,
-        _ => iam::ALL,
-    };
-    let is_write = !matches!(
-        op,
-        "GetQueueUrl"
-            | "GetQueueAttributes"
-            | "ListQueues"
-            | "ListQueueTags"
-            | "ListDeadLetterSourceQueues"
-            | "ListMessageMoveTasks"
-            | "ReceiveMessage"
-    );
-    let url = match req {
-        SqsRpcRequest::DeleteQueue(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::GetQueueAttributes(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::SetQueueAttributes(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::PurgeQueue(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::SendMessage(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::SendMessageBatch(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::ReceiveMessage(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::DeleteMessage(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::DeleteMessageBatch(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::ChangeMessageVisibility(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::AddPermission(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::RemovePermission(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::TagQueue(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::UntagQueue(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::ListQueueTags(r) => Some(r.queue_url.clone()),
-        SqsRpcRequest::ListDeadLetterSourceQueues(r) => Some(r.queue_url.clone()),
-        _ => None,
-    };
-    let fallback_arn = match req {
-        SqsRpcRequest::CreateQueue(r) => format_queue_arn(region, &r.namespace, &r.queue_name),
-        SqsRpcRequest::GetQueueUrl(r) => format_queue_arn(region, &r.namespace, &r.queue_name),
-        SqsRpcRequest::StartMessageMoveTask(r) => r.source_arn.clone(),
-        SqsRpcRequest::ListMessageMoveTasks(r) => r.source_arn.clone(),
-        _ => match url
-            .as_deref()
-            .and_then(|u| parse_queue_url_parts(u, "root").ok())
-        {
-            Some((ns, name)) => format_queue_arn(region, &ns, &name),
-            None => "*".to_owned(),
-        },
-    };
-    (action, is_write, url, fallback_arn)
 }
 
 async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<SqsRpcResponse> {

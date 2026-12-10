@@ -54,20 +54,15 @@ impl MicroStoreBranchRouter {
         scope.validate()?;
         match scope {
             BranchScope::Bucket(name) => {
-                if let Some(ds) = self
-                    .catalog
-                    .bucket(name)
-                    .ok()
-                    .or_else(|| parse_dataset_name(name))
-                {
+                let dataset = lookup_or_missing(self.catalog.bucket(name))?;
+                if let Some(ds) = dataset.or_else(|| parse_dataset_name(name)) {
                     return self.router.shard_for_dataset_healthy(ds);
                 }
-                self.router
-                    .shard_for_key_healthy(format!("bucket:{name}").as_bytes())
             }
             BranchScope::Table(name) => {
                 if let Ok(table_name) = TableName::parse(name)
-                    && let Ok(schema) = self.table_router.get_table_schema_by_name(&table_name)
+                    && let Some(schema) =
+                        lookup_or_missing(self.table_router.get_table_schema_by_name(&table_name))?
                 {
                     return self
                         .router
@@ -76,34 +71,24 @@ impl MicroStoreBranchRouter {
                 if let Ok(raw_id) = name.parse::<u64>() {
                     return self.router.shard_for_key_healthy(&raw_id.to_be_bytes());
                 }
-                self.router
-                    .shard_for_key_healthy(format!("table:{name}").as_bytes())
             }
             BranchScope::Volume(name) => {
                 if let Ok(vol_id) = VolumeId::from_hex(name) {
                     return self.router.shard_for_key_healthy(&vol_id.0);
                 }
-                self.router
-                    .shard_for_key_healthy(format!("volume:{name}").as_bytes())
             }
             BranchScope::Namespace(name) => {
-                let share_ds =
-                    self.catalog
-                        .containers(ContainerKind::Share)
-                        .ok()
-                        .and_then(|entries| {
-                            entries
-                                .into_iter()
-                                .find(|c| c.name == *name)
-                                .map(|c| DatasetId(c.dataset))
-                        });
-                if let Some(ds) = share_ds.or_else(|| parse_dataset_name(name)) {
+                let shares = lookup_or_missing(self.catalog.containers(ContainerKind::Share))?;
+                let dataset = shares
+                    .and_then(|entries| entries.into_iter().find(|share| share.name == *name))
+                    .map(|share| DatasetId(share.dataset));
+                if let Some(ds) = dataset.or_else(|| parse_dataset_name(name)) {
                     return self.router.shard_for_dataset_healthy(ds);
                 }
-                self.router
-                    .shard_for_key_healthy(format!("namespace:{name}").as_bytes())
             }
         }
+        let fallback_key = format!("{}:{}", scope.kind_str(), scope.target());
+        self.router.shard_for_key_healthy(fallback_key.as_bytes())
     }
 
     /// Resolve the healthy [`MicroStoreShard`] that owns an existing `branch_id`.
@@ -221,6 +206,14 @@ impl MicroStoreBranchRouter {
         shard.branch_store().delete_branch(req)?;
         self.branch_shards.remove(req.branch_id.as_str());
         Ok(())
+    }
+}
+
+fn lookup_or_missing<T>(lookup: Result<T>) -> Result<Option<T>> {
+    match lookup {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::NotFound) => Ok(None),
+        Err(err) => Err(err),
     }
 }
 

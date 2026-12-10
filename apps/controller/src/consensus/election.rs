@@ -3,7 +3,10 @@ use super::{
     peers::{CatchUpTask, LeaderEnvelope, repair_from},
     types::{ConsensusRole, random_election_timeout},
 };
-use crate::store::ControllerCommand;
+use crate::{
+    election_timing::{ELECTION_TICK, VOTE_ROUND_TIMEOUT, own_split_vote_retry},
+    store::ControllerCommand,
+};
 use contracts::{
     controller::{ConsensusHeartbeat, VoteRequest},
     replication::AuthorityTerm,
@@ -23,7 +26,7 @@ impl ConsensusEngine {
     // -----------------------------------------------------------------------
 
     pub(super) fn background_loop(self: Arc<Self>, signal: &ShutdownSignal) {
-        let tick = Duration::from_millis(25);
+        let tick = ELECTION_TICK;
         let heartbeat_period = Duration::from_millis(self.config.heartbeat_interval_ms);
         let mut last_hb_sent = Instant::now() - heartbeat_period;
 
@@ -69,7 +72,7 @@ impl ConsensusEngine {
         }
     }
 
-    fn run_election(&self, signal: &ShutdownSignal) {
+    pub(super) fn run_election(&self, signal: &ShutdownSignal) {
         let (vote_req, new_term) = {
             let mut st = self.state.lock();
             let next_term = st.current_term.saturating_add(1);
@@ -84,7 +87,6 @@ impl ConsensusEngine {
             st.role = ConsensusRole::Candidate;
             st.leader_id = None;
             st.leader_addr = None;
-            st.election_deadline = Instant::now() + random_election_timeout(&self.config);
             let (last_order, last_term) = self.store.last_log_cursor();
             (
                 VoteRequest {
@@ -99,7 +101,7 @@ impl ConsensusEngine {
         };
 
         let total_peers = self.peers.len();
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let deadline = Instant::now() + VOTE_ROUND_TIMEOUT;
         let rx = self.dispatcher.dispatch_vote(vote_req, deadline);
 
         let mut tally = VoteTally::new(AuthorityTerm(new_term), 1 + total_peers);
@@ -127,11 +129,11 @@ impl ConsensusEngine {
                                     ],
                                 );
                             }
-                            return;
+                            break;
                         }
                         VoteTallyOutcome::Won { .. } => {
                             self.promote_to_leader(new_term);
-                            return;
+                            break;
                         }
                         VoteTallyOutcome::Pending { .. } => {}
                     }
@@ -143,16 +145,37 @@ impl ConsensusEngine {
             }
         }
 
-        // Split vote or unreachable peers: pick quick retry backoff if another peer is alive.
+        self.arm_after_vote_round(new_term, any_responded);
+    }
+
+    /// The single election-deadline decision after a vote round (#901).
+    ///
+    /// A leader (this node or a heard one) or a vote granted to another candidate already armed
+    /// a full randomized timeout at that event, so it is left alone. Otherwise no leader is
+    /// known: if a live peer answered the round, or this candidate was stepped down to a higher
+    /// term (by a vote reply or a rejected higher-term RequestVote), the rank-ordered
+    /// `own_split_vote_retry` bounds the next round so it cannot split again; only a round no
+    /// peer answered waits a full randomized election timeout.
+    fn arm_after_vote_round(&self, new_term: u64, any_responded: bool) {
         let mut st = self.state.lock();
-        if st.role == ConsensusRole::Candidate && st.current_term == new_term {
-            let retry = if any_responded {
-                replication::random_election_timeout(150, 450)
-            } else {
-                random_election_timeout(&self.config)
-            };
-            st.election_deadline = Instant::now() + retry;
+        if st.role == ConsensusRole::Leader || st.leader_id.is_some() {
+            return;
         }
+        let me = self.config.replica_id;
+        if self
+            .store
+            .raft_meta()
+            .voted_for
+            .is_some_and(|voted| voted != me)
+        {
+            return;
+        }
+        let retry = if any_responded || st.current_term > new_term {
+            own_split_vote_retry(&self.config)
+        } else {
+            random_election_timeout(&self.config)
+        };
+        st.election_deadline = Instant::now() + retry;
     }
 
     pub(super) fn promote_to_leader(&self, term: u64) {
@@ -239,6 +262,7 @@ impl ConsensusEngine {
         let total_peers = self.peers.len();
         let quorum = self.config.quorum();
         let deadline = Instant::now() + Duration::from_millis(350);
+        let probe = self.ephemeral.begin_peer_probe();
         let rx = self.dispatcher.dispatch_heartbeat(hb, deadline);
 
         let mut acks = 1usize;
@@ -265,8 +289,11 @@ impl ConsensusEngine {
                         return;
                     }
                     acks += 1;
-                    self.ephemeral
-                        .record_peer_reachable(peer.replica_id, reply.durable_order);
+                    self.ephemeral.record_peer_reachable(
+                        peer.replica_id,
+                        probe,
+                        reply.durable_order,
+                    );
                     if let Some(from_order) = repair_from(
                         &self.store,
                         my_last_order,
@@ -277,7 +304,8 @@ impl ConsensusEngine {
                     }
                 }
                 Ok((peer, Err(_))) => {
-                    self.ephemeral.record_peer_unreachable(peer.replica_id);
+                    self.ephemeral
+                        .record_peer_unreachable(peer.replica_id, probe);
                 }
                 Err(_) => break,
             }

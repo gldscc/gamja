@@ -169,6 +169,12 @@ impl Store {
         if state.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        if inject::REFUSE_NEXT_FLUSH.replace(false) {
+            return Err(Error::ResourceExhausted(
+                "injected overlay flush refusal".into(),
+            ));
+        }
         let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.lock_group()?;
         flush_overlay_into_group(&mut group, self.limits(), &state)?;
@@ -355,12 +361,12 @@ pub(super) struct OverlayCommitError {
 
 /// Deterministic fault injection for the overlay flush decisions.
 #[cfg(test)]
-pub(super) mod inject {
+pub(in crate::transaction) mod inject {
     use std::cell::Cell;
 
     thread_local! {
         /// Refuse the next full flush before it touches the tree.
-        pub(in crate::transaction::delta_overlay) static REFUSE_NEXT_FLUSH: Cell<bool> =
+        pub(in crate::transaction) static REFUSE_NEXT_FLUSH: Cell<bool> =
             const { Cell::new(false) };
         /// Fail the next post-tree-commit settlement (WAL checkpoint).
         pub(in crate::transaction::delta_overlay) static FAIL_NEXT_SETTLE: Cell<bool> =

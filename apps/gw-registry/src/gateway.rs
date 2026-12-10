@@ -1,4 +1,5 @@
-//! Live stateless `gamja-gw-registry` runtime: `:5000` OCI Distribution HTTP + `:9090` probes.
+//! Live stateless `gamja-gw-registry` runtime: `:5000` OCI Distribution + AWS ECR JSON 1.1
+//! HTTP + `:9090` probes.
 
 use crate::{config::RegistryGatewayConfig, identity::IdentityAuthorizer};
 use contracts::ObjectService;
@@ -68,16 +69,16 @@ impl RegistryGatewayNode {
             |auth_tables| async move { auth::Authority::new(auth_tables, auth_cfg).await },
         )
         .await?;
-        let authorizer: Arc<dyn registry::Authorizer> = match custom_authorizer {
-            Some(authz) => authz,
-            None => Arc::new(IdentityAuthorizer::new(
-                authority.clone(),
-                &config,
-                Arc::clone(&sync_tracker),
-            )?),
-        };
+        let identity = Arc::new(IdentityAuthorizer::new(
+            authority.clone(),
+            &config,
+            Arc::clone(&sync_tracker),
+        )?);
+        let ecr_hook: Arc<dyn registry::ecr::EcrHook> = identity.ecr_hook();
+        let authorizer: Arc<dyn registry::Authorizer> = custom_authorizer.unwrap_or(identity);
 
-        let reg_cfg = config.build_registry_config();
+        let mut reg_cfg = config.build_registry_config();
+        reg_cfg.ecr_hook = Some(ecr_hook);
         let persistent_state = registry::PersistentState::new(objects, tables);
         let gateway =
             registry::Gateway::with_persistent_state(persistent_state, reg_cfg, authorizer)?;

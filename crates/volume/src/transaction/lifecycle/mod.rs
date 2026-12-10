@@ -9,7 +9,7 @@ use super::{Kind, Permit, Store, fenced, lock_error, reserve_working};
 use crate::{Error, Result};
 
 impl Store {
-    /// Trusted typed collector only. Admission remains closed; all existing views must be gone.
+    /// Trusted typed collector only, after a successful drain. Admission remains closed.
     pub fn collect_segments(
         &self,
         visit: impl FnOnce(
@@ -17,18 +17,7 @@ impl Store {
             &mut dyn FnMut(crate::Address, usize) -> Result<()>,
         ) -> Result<()>,
     ) -> Result<crate::device::CollectionStats> {
-        let mut admission = self.inner.lock_admission()?;
-        if !admission.draining || !admission.is_idle() {
-            return Err(Error::ResourceExhausted(
-                "collection requires fully drained Store".into(),
-            ));
-        }
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        admission.writers = 1;
-        drop(admission);
-        let _permit = Permit::new(self.inner.clone(), Kind::Writer);
+        let _permit = self.admit_offline()?;
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
         let mut group = self.inner.lock_group()?;
@@ -152,20 +141,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut crate::device::Group) -> Result<T>,
     ) -> Result<T> {
-        let mut admission = self.inner.lock_admission()?;
-        if !admission.draining || !admission.is_idle() {
-            return Err(Error::ResourceExhausted(
-                "device maintenance requires a fully drained Store"
-                    .to_owned()
-                    .into(),
-            ));
-        }
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        admission.writers = 1;
-        drop(admission);
-        let _permit = Permit::new(self.inner.clone(), Kind::Writer);
+        let _permit = self.admit_offline()?;
         let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.lock_group()?;
         self.inner.retire_published_reader();
@@ -259,7 +235,8 @@ impl Store {
         self.inner.finish_online_commit(&group, result, None)
     }
 
-    /// Permanently stop new admission; a timeout leaves the Store draining for a later retry.
+    /// Permanently stop new admission, then settle the WAL overlay and commit the Group. A timeout
+    /// or settlement failure leaves admission closed and offline work refused until a retry succeeds.
     pub fn drain(&self, timeout: Duration) -> Result<u64> {
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -290,25 +267,35 @@ impl Store {
                 })?;
             admission = waited.0;
         }
-        drop(admission);
         if self.is_fenced() {
             return Err(fenced());
         }
+        // Settlement owns the exclusive writer slot, so offline callbacks and concurrent drains
+        // stay out until `drained` is published after the overlay apply and Group commit.
+        admission.writers = 1;
+        admission.drained = false;
+        drop(admission);
+        let permit = Permit::new(self.inner.clone(), Kind::Writer);
+        let generation = self.settle_drain()?;
+        self.inner.lock_admission()?.drained = true;
+        drop(permit);
+        Ok(generation)
+    }
+
+    fn settle_drain(&self) -> Result<u64> {
         self.inner.delta_overlay.shutdown_bg_flush();
         self.flush_delta_overlay_drained()?;
         let mut group = self.inner.lock_group()?;
         self.inner.retire_published_reader();
         let root = group.root();
-        match group.commit(root) {
-            Ok(generation) => Ok(generation),
-            Err(error) => {
-                self.inner.fenced.store(true, Ordering::Release);
-                Err(error)
-            }
-        }
+        group.commit(root).inspect_err(|_| {
+            self.inner.fenced.store(true, Ordering::Release);
+        })
     }
 }
 
+#[cfg(test)]
+mod drain_gate_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

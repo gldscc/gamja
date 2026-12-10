@@ -229,6 +229,7 @@ register_controller_commands! {
         UpsertReplicaGroup => ("upsert_replica_group", none),
         AdminAuditAndState => ("admin_audit_and_state", required),
         CommitFailoverUpdate => ("commit_failover_update", optional),
+        RestoreGroupQuorum(boxed) => ("restore_group_quorum", required),
         AdvanceClusterEpoch(boxed) => ("advance_cluster_epoch", required),
         RecordPromotionAudit(boxed) => ("record_promotion_audit", required),
         UpsertPlacementPolicy => ("upsert_placement_policy", required),

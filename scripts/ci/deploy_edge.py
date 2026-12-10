@@ -51,6 +51,12 @@ def check_caddy_edge_data_routes(caddy: str):
         body = caddy_handle_body(caddy, matcher)
         if "import edge_data" not in body and "import id_vault" not in body:
             raise SystemExit(f"Caddyfile handle {matcher} must route through gamja-edge-data")
+    registry = caddy[caddy.index("(registry) {"):caddy.index("(edge_data) {")]
+    if "gamja-gw-registry:5000" not in registry:
+        raise SystemExit("Caddyfile (registry) snippet must reverse_proxy gamja-gw-registry:5000")
+    for matcher in ("@registry", "@ecr_target", "@ecr_signed"):
+        if "import registry" not in caddy_handle_body(caddy, matcher):
+            raise SystemExit(f"Caddyfile handle {matcher} must route to gamja-gw-registry")
 
 
 def check_edge_data_service(label: str, services: dict):

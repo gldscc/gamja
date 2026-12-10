@@ -696,14 +696,21 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         let mut c =
             QuorumTcpCluster::start(dir.path(), gid(2), AuthorityTerm(1), TOK, 64 << 20, false)?;
         put_u(&c.rt_p, 21, "k1", b"alpha")?;
-        assert_eq!(
-            (
-                c.rt_p.last_order(),
-                c.rt_f1.last_order(),
-                c.rt_f2.last_order()
-            ),
-            (1, 1, 1)
+        // Success requires a durable quorum at return. Both peer workers still receive the batch.
+        assert_eq!(c.rt_p.last_order(), 1);
+        let follower_orders = || (c.rt_f1.last_order(), c.rt_f2.last_order());
+        let mut orders = follower_orders();
+        assert!(
+            orders.0 == 1 || orders.1 == 1,
+            "write returned without a durable follower: {orders:?}"
         );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while orders != (1, 1) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            orders = follower_orders();
+        }
+        assert_eq!(orders, (1, 1), "healthy followers did not reach order 1");
         c.srv_f2.take().unwrap().shutdown()?;
         put_u(&c.rt_p, 21, "k2", b"beta")?;
         assert_eq!((c.rt_p.last_order(), c.rt_f1.last_order()), (2, 2));

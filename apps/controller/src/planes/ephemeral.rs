@@ -65,50 +65,84 @@ pub struct PeerHealth {
     pub durable_order: u64,
 }
 
+/// Freshness token stamped on a peer heartbeat or replication probe round when it is
+/// queued. Results carry the token of the round that produced them so a delayed result
+/// from an older round can never override a newer reachability observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PeerProbeEpoch(u64);
+
+/// Per-peer slot: last admitted health plus the probe epoch that produced its reachability.
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerSlot {
+    health: PeerHealth,
+    observed: PeerProbeEpoch,
+}
+
+impl PeerSlot {
+    /// Canonical freshness check: admit a reachability observation only when it comes from
+    /// a probe round queued no earlier than the one that produced the current observation.
+    fn observe(&mut self, epoch: PeerProbeEpoch, reachable: bool) {
+        if epoch >= self.observed {
+            self.observed = epoch;
+            self.health.reachable = reachable;
+        }
+    }
+}
+
 /// Dedicated lock-isolated volatile peer-health registry, decoupled from the Raft
 /// consensus state mutex so heartbeat and replication probes never contend on term/vote state.
 pub struct PeerHealthTable {
-    entries: RwLock<BTreeMap<ReplicaId, PeerHealth>>,
+    entries: RwLock<BTreeMap<ReplicaId, PeerSlot>>,
+    next_epoch: AtomicU64,
 }
 
 impl Default for PeerHealthTable {
     fn default() -> Self {
-        Self {
-            entries: RwLock::new(BTreeMap::new()),
-        }
+        Self::from_peers(&[])
     }
 }
 
 impl PeerHealthTable {
     /// Initialize peer-health slots for all configured Raft peers as initially unreachable.
     pub fn from_peers(peers: &[ControllerPeerConfig]) -> Self {
-        let mut map = BTreeMap::new();
-        for peer in peers {
-            map.insert(peer.replica_id, PeerHealth::default());
-        }
+        let map = peers
+            .iter()
+            .map(|peer| (peer.replica_id, PeerSlot::default()))
+            .collect();
         Self {
             entries: RwLock::new(map),
+            next_epoch: AtomicU64::new(1),
         }
     }
 
-    /// Record a successful peer heartbeat or replication ACK at `durable_order`.
-    pub fn record_reachable(&self, replica_id: ReplicaId, durable_order: u64) {
-        self.entries.write().insert(
-            replica_id,
-            PeerHealth {
-                reachable: true,
-                durable_order,
-            },
-        );
+    /// Stamp a new heartbeat or replication probe round before it is dispatched.
+    pub fn begin_probe(&self) -> PeerProbeEpoch {
+        PeerProbeEpoch(self.next_epoch.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Mark a peer unreachable while preserving its last known `durable_order`.
-    pub fn record_unreachable(&self, replica_id: ReplicaId) {
+    /// Record a successful peer heartbeat or replication ACK at `durable_order` from the
+    /// probe round `epoch`. Acknowledged durable progress is monotonic: a delayed ACK can
+    /// never lower it, and reachability changes only through [`PeerSlot::observe`].
+    pub fn record_reachable(
+        &self,
+        replica_id: ReplicaId,
+        epoch: PeerProbeEpoch,
+        durable_order: u64,
+    ) {
         let mut guard = self.entries.write();
-        guard
+        let slot = guard.entry(replica_id).or_default();
+        slot.health.durable_order = slot.health.durable_order.max(durable_order);
+        slot.observe(epoch, true);
+    }
+
+    /// Mark a peer unreachable from probe round `epoch` while preserving its last known
+    /// `durable_order`; a failure from a round older than the latest observation is ignored.
+    pub fn record_unreachable(&self, replica_id: ReplicaId, epoch: PeerProbeEpoch) {
+        self.entries
+            .write()
             .entry(replica_id)
-            .and_modify(|h| h.reachable = false)
-            .or_default();
+            .or_default()
+            .observe(epoch, false);
     }
 
     /// Read the current volatile health snapshot for a peer.
@@ -116,7 +150,7 @@ impl PeerHealthTable {
         self.entries
             .read()
             .get(&replica_id)
-            .copied()
+            .map(|slot| slot.health)
             .unwrap_or_default()
     }
 
@@ -137,7 +171,10 @@ impl PeerHealthTable {
             durable_order: local.durable_order,
         });
         for peer in peers {
-            let health = guard.get(&peer.replica_id).copied().unwrap_or_default();
+            let health = guard
+                .get(&peer.replica_id)
+                .map(|slot| slot.health)
+                .unwrap_or_default();
             out.push(ControllerPeerStatus {
                 replica_id: peer.replica_id,
                 node_id: peer.node_id.clone(),
@@ -204,11 +241,20 @@ pub trait EphemeralControlPlane: Send + Sync {
     /// Overlay volatile heartbeat timestamp and live status onto one durable `AgentRecord`.
     fn merge_agent(&self, agent: AgentRecord) -> AgentRecord;
 
-    /// Mark a controller Raft peer as reachable at `durable_order`.
-    fn record_peer_reachable(&self, replica_id: ReplicaId, durable_order: u64);
+    /// Stamp a heartbeat or replication probe round with a freshness token before dispatch.
+    fn begin_peer_probe(&self) -> PeerProbeEpoch;
 
-    /// Mark a controller Raft peer as unreachable while preserving its last `durable_order`.
-    fn record_peer_unreachable(&self, replica_id: ReplicaId);
+    /// Mark a controller Raft peer as reachable at `durable_order` from probe round `epoch`.
+    fn record_peer_reachable(
+        &self,
+        replica_id: ReplicaId,
+        epoch: PeerProbeEpoch,
+        durable_order: u64,
+    );
+
+    /// Mark a controller Raft peer as unreachable from probe round `epoch` while preserving
+    /// its last `durable_order`.
+    fn record_peer_unreachable(&self, replica_id: ReplicaId, epoch: PeerProbeEpoch);
 
     /// Snapshot volatile health of one controller Raft peer.
     fn peer_health(&self, replica_id: ReplicaId) -> PeerHealth;
@@ -352,12 +398,22 @@ impl EphemeralControlPlane for EphemeralRuntime {
         self.liveness.merge_agent(agent)
     }
 
-    fn record_peer_reachable(&self, replica_id: ReplicaId, durable_order: u64) {
-        self.peer_health.record_reachable(replica_id, durable_order);
+    fn begin_peer_probe(&self) -> PeerProbeEpoch {
+        self.peer_health.begin_probe()
     }
 
-    fn record_peer_unreachable(&self, replica_id: ReplicaId) {
-        self.peer_health.record_unreachable(replica_id);
+    fn record_peer_reachable(
+        &self,
+        replica_id: ReplicaId,
+        epoch: PeerProbeEpoch,
+        durable_order: u64,
+    ) {
+        self.peer_health
+            .record_reachable(replica_id, epoch, durable_order);
+    }
+
+    fn record_peer_unreachable(&self, replica_id: ReplicaId, epoch: PeerProbeEpoch) {
+        self.peer_health.record_unreachable(replica_id, epoch);
     }
 
     fn peer_health(&self, replica_id: ReplicaId) -> PeerHealth {

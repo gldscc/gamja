@@ -22,8 +22,8 @@ pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
-    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig, TableSplitOp,
-    TableSplitPhase,
+    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    TableSplitOp, TableSplitPhase,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{

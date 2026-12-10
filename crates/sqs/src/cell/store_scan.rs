@@ -113,7 +113,7 @@ impl CellDurableStore {
         Ok((out, page.next_cursor.is_some()))
     }
 
-    /// Purge all durable messages and dedup records for `qhash` in bounded 256-key batches.
+    /// Purge all durable messages, dedup records, and FIFO group heads for `qhash` in bounded 256-key batches.
     pub fn purge_queue_records(&self, qhash: &[u8; 8]) -> SqsResult<()> {
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(256);
         let mut ptrs: Vec<PayloadStorage> = Vec::with_capacity(256);
@@ -149,6 +149,6 @@ impl CellDurableStore {
         if !keys.is_empty() {
             self.delete_keys_batch(&keys)?;
         }
-        Ok(())
+        self.purge_group_heads(qhash)
     }
 }

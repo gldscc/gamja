@@ -11,7 +11,7 @@ use contracts::{
     replication::{ErasureScheme, ReplicaRole},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
-use gamja_controller::{ControllerNode, store::ControllerCommand as Cmd};
+use gamja_controller::{ControllerNode, election_timing, store::ControllerCommand as Cmd};
 use model::{Error, Result};
 use pki::{JoinToken, cert_pem_sha256_pin, peer_principal};
 use std::{
@@ -424,12 +424,15 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     );
     let pre = audit_verified(&admin)?;
 
+    // Re-election bound derived from the election timing SSOT, proven within the failover SLO.
+    let bound = election_timing::worst_case_failover(&configs[ldr]);
+    assert!(bound <= election_timing::FAILOVER_SLO);
     let t0 = Instant::now();
     drop(nodes[ldr].take().unwrap());
-    let nl = wait_for_leader(&nodes, Duration::from_secs(3)).expect("new leader");
+    let nl = wait_for_leader(&nodes, bound).expect("new leader");
     assert!(
         nl != ldr
-            && t0.elapsed() < Duration::from_secs(3)
+            && t0.elapsed() <= bound
             && matches!(
                 ControllerClient::enroll_with_token(
                     &seeds,

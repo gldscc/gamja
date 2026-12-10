@@ -10,7 +10,7 @@ pub use types::{
     LayerFailure,
 };
 
-use crate::{Action, server::Gateway, wire::Reply};
+use crate::{Action, EcrAuthzRequest, server::Gateway, wire::Reply};
 use hyper::{Request, body::Body as _, body::Incoming};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{net::IpAddr, sync::Arc};
@@ -34,12 +34,16 @@ pub trait EcrRequestContext: Send + Sync {
 /// custom ECR context formatting and `GetAuthorizationToken` minting.
 #[async_trait::async_trait]
 pub trait EcrHook: Send + Sync {
-    fn context(&self, headers: &http::HeaderMap) -> Arc<dyn EcrRequestContext>;
+    /// Wire context for a caller authorized under registry `account` ([`crate::EcrGrant::account`]).
+    fn context(&self, headers: &http::HeaderMap, account: &str) -> Arc<dyn EcrRequestContext>;
 
+    /// Authenticate the signed `GetAuthorizationToken` request (`body` is the buffered signed
+    /// payload) and mint registry login tokens bound to the verified caller session.
     async fn get_authorization_token(
         &self,
         _peer: IpAddr,
         _headers: &http::HeaderMap,
+        _body: &[u8],
         _registry_ids: Option<&[String]>,
     ) -> Result<Vec<AuthorizationData>, EcrError> {
         Err(EcrError::access_denied(
@@ -50,23 +54,27 @@ pub trait EcrHook: Send + Sync {
 
 struct DefaultEcrContext {
     host: String,
+    account: String,
 }
 
 impl DefaultEcrContext {
-    fn from_headers(headers: &http::HeaderMap) -> Self {
+    fn from_headers(headers: &http::HeaderMap, account: &str) -> Self {
         let host = headers
             .get("host")
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty())
             .unwrap_or("localhost")
             .to_owned();
-        Self { host }
+        Self {
+            host,
+            account: account.to_owned(),
+        }
     }
 }
 
 impl EcrRequestContext for DefaultEcrContext {
     fn registry_id(&self) -> &str {
-        "000000000000"
+        &self.account
     }
 
     fn repository_uri(&self, repo: &str) -> String {
@@ -102,20 +110,48 @@ pub(crate) async fn handle(
     }
 }
 
-async fn authorize_ecr(
-    gateway: &Gateway,
+/// Per-request authorization scope: one `authorize_ecr` call per operation, then the wire
+/// context for the authorized registry account.
+struct EcrCall<'a> {
+    gateway: &'a Gateway,
     peer: IpAddr,
-    headers: &http::HeaderMap,
-    repo: Option<&str>,
-    action: Action,
-) -> Result<(), EcrError> {
-    let authorizer = gateway.state.authorizer().map_err(EcrError::from)?;
-    match authorizer.authorize(peer, headers, repo, action).await {
-        Ok(Some(principal)) if !principal.is_empty() && principal.len() <= 256 => Ok(()),
-        Ok(_) => Err(EcrError::unrecognized_client(
-            "registry authentication required",
-        )),
-        Err(_) => Err(EcrError::access_denied("registry access denied")),
+    headers: &'a http::HeaderMap,
+    operation: &'a str,
+    body: &'a [u8],
+}
+
+impl EcrCall<'_> {
+    async fn authorize(
+        &self,
+        action: Action,
+        repositories: &[&str],
+    ) -> Result<Arc<dyn EcrRequestContext>, EcrError> {
+        let authorizer = self.gateway.state.authorizer().map_err(EcrError::from)?;
+        let request = EcrAuthzRequest {
+            operation: self.operation,
+            action,
+            repositories,
+            body: self.body,
+        };
+        let grant = match authorizer
+            .authorize_ecr(self.peer, self.headers, &request)
+            .await
+        {
+            Ok(Some(grant)) if !grant.principal.is_empty() && grant.principal.len() <= 256 => grant,
+            Ok(_) => {
+                return Err(EcrError::unrecognized_client(
+                    "registry authentication required",
+                ));
+            }
+            Err(_) => return Err(EcrError::access_denied("registry access denied")),
+        };
+        Ok(match self.gateway.state.config.ecr_hook.as_ref() {
+            Some(hook) => hook.context(self.headers, &grant.account),
+            None => Arc::new(DefaultEcrContext::from_headers(
+                self.headers,
+                &grant.account,
+            )),
+        })
     }
 }
 
@@ -141,7 +177,16 @@ async fn dispatch(
     let headers = parts.headers;
 
     // Fail closed before reading request body.
-    authorize_ecr(gateway, peer, &headers, None, Action::Discover).await?;
+    let authorizer = gateway.state.authorizer().map_err(EcrError::from)?;
+    match authorizer.admit_ecr(peer, &headers).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(EcrError::unrecognized_client(
+                "registry authentication required",
+            ));
+        }
+        Err(_) => return Err(EcrError::access_denied("registry access denied")),
+    }
 
     let max_bytes = gateway.state.config.max_manifest_bytes;
     let upper = body.size_hint().upper().unwrap_or(max_bytes as u64);
@@ -153,23 +198,20 @@ async fn dispatch(
         .min(max_bytes * 4);
     let _memory = gateway.json_memory_size(charge).await?;
     let bytes = crate::server::manifest_bytes(body, max_bytes).await?;
-
-    let ctx: Arc<dyn EcrRequestContext> = match gateway.state.config.ecr_hook.as_ref() {
-        Some(hook) => hook.context(&headers),
-        None => Arc::new(DefaultEcrContext::from_headers(&headers)),
+    let call = EcrCall {
+        gateway,
+        peer,
+        headers: &headers,
+        operation: action,
+        body: &bytes,
     };
 
     match action {
         "CreateRepository" => {
             let req: CreateRepositoryReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Push,
-            )
-            .await?;
+            let ctx = call
+                .authorize(Action::Push, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| {
                 ops::create_repository(&state, ctx.as_ref(), req)
             })
@@ -178,13 +220,17 @@ async fn dispatch(
         }
         "DescribeRepositories" => {
             let req: DescribeRepositoriesReq = decode_body(&bytes)?;
-            if let Some(names) = req.repository_names.as_ref().filter(|v| !v.is_empty()) {
-                for name in names {
-                    authorize_ecr(gateway, peer, &headers, Some(name), Action::Pull).await?;
-                }
+            let names: Vec<&str> = req
+                .repository_names
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let ctx = if names.is_empty() {
+                call.authorize(Action::Catalog, &[]).await?
             } else {
-                authorize_ecr(gateway, peer, &headers, None, Action::Catalog).await?;
-            }
+                call.authorize(Action::Pull, &names).await?
+            };
             let resp = run_ecr_work(gateway, move |state| {
                 ops::describe_repositories(&state, ctx.as_ref(), req)
             })
@@ -193,14 +239,9 @@ async fn dispatch(
         }
         "DeleteRepository" => {
             let req: DeleteRepositoryReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Delete,
-            )
-            .await?;
+            let ctx = call
+                .authorize(Action::Delete, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| {
                 ops::delete_repository(&state, ctx.as_ref(), req)
             })
@@ -209,27 +250,16 @@ async fn dispatch(
         }
         "ListImages" => {
             let req: ListImagesReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Pull,
-            )
-            .await?;
+            call.authorize(Action::Pull, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| ops::list_images(&state, req)).await?;
             json_reply(&resp)
         }
         "DescribeImages" => {
             let req: DescribeImagesReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Pull,
-            )
-            .await?;
+            let ctx = call
+                .authorize(Action::Pull, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| {
                 ops::describe_images(&state, ctx.as_ref(), req)
             })
@@ -238,14 +268,9 @@ async fn dispatch(
         }
         "BatchGetImage" => {
             let req: BatchGetImageReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Pull,
-            )
-            .await?;
+            let ctx = call
+                .authorize(Action::Pull, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| {
                 ops::batch_get_image(&state, ctx.as_ref(), req)
             })
@@ -254,28 +279,16 @@ async fn dispatch(
         }
         "BatchDeleteImage" => {
             let req: BatchDeleteImageReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Delete,
-            )
-            .await?;
+            call.authorize(Action::Delete, &[req.repository_name.as_str()])
+                .await?;
             let resp =
                 run_ecr_work(gateway, move |state| ops::batch_delete_image(&state, req)).await?;
             json_reply(&resp)
         }
         "BatchCheckLayerAvailability" => {
             let req: BatchCheckLayerAvailabilityReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Pull,
-            )
-            .await?;
+            call.authorize(Action::Pull, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| {
                 ops::batch_check_layer_availability(&state, req)
             })
@@ -284,14 +297,9 @@ async fn dispatch(
         }
         "PutImage" => {
             let req: PutImageReq = decode_body(&bytes)?;
-            authorize_ecr(
-                gateway,
-                peer,
-                &headers,
-                Some(&req.repository_name),
-                Action::Push,
-            )
-            .await?;
+            let ctx = call
+                .authorize(Action::Push, &[req.repository_name.as_str()])
+                .await?;
             let resp = run_ecr_work(gateway, move |state| {
                 ops::put_image(&state, ctx.as_ref(), req)
             })
@@ -306,7 +314,7 @@ async fn dispatch(
                 ));
             };
             let authorization_data = hook
-                .get_authorization_token(peer, &headers, req.registry_ids.as_deref())
+                .get_authorization_token(peer, &headers, &bytes, req.registry_ids.as_deref())
                 .await?;
             json_reply(&GetAuthorizationTokenResp { authorization_data })
         }

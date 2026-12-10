@@ -7,7 +7,9 @@
 use super::peers::{
     CatchUpTask, PeerReplicateResult, PeerRpcTransport, catch_up_peer, replicate_to_single_peer,
 };
-use crate::{config::ControllerPeerConfig, store::ControllerStore};
+use crate::{
+    config::ControllerPeerConfig, election_timing::VOTE_RPC_TIMEOUT, store::ControllerStore,
+};
 use contracts::{
     controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
     replication::{ReplicaId, ReplicatedBatch},
@@ -24,7 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VOTE_RPC_TIMEOUT: Duration = Duration::from_millis(350);
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_millis(300);
 const COMMIT_HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_millis(250);
 const COMMIT_HEARTBEAT_MAX_STALENESS: Duration = Duration::from_secs(2);

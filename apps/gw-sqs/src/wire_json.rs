@@ -134,7 +134,7 @@ fn parse_send_entry_obj(obj: &Map<String, Value>) -> SqsResult<SendMessageBatchE
 }
 
 /// Decode an `AmazonSQS.<Op>` JSON request body into [`SqsRpcRequest`].
-pub fn decode_json_request(op: &str, body: &[u8], namespace: &str) -> SqsResult<SqsRpcRequest> {
+pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
     let val: Value = if body.is_empty() {
         json!({})
     } else {
@@ -147,7 +147,7 @@ pub fn decode_json_request(op: &str, body: &[u8], namespace: &str) -> SqsResult<
 
     match op {
         "CreateQueue" => Ok(SqsRpcRequest::CreateQueue(CreateQueueReq {
-            namespace: namespace.to_owned(),
+            namespace: String::new(),
             queue_name: req_str(obj, "QueueName")?,
             attributes: str_map(obj, "Attributes")?,
             tags: str_map(obj, "tags")?,
@@ -156,7 +156,7 @@ pub fn decode_json_request(op: &str, body: &[u8], namespace: &str) -> SqsResult<
             queue_url: req_str(obj, "QueueUrl")?,
         })),
         "GetQueueUrl" => Ok(SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
-            namespace: namespace.to_owned(),
+            namespace: String::new(),
             queue_name: req_str(obj, "QueueName")?,
             queue_owner_aws_account_id: opt_str(obj, "QueueOwnerAWSAccountId"),
         })),
@@ -169,7 +169,7 @@ pub fn decode_json_request(op: &str, body: &[u8], namespace: &str) -> SqsResult<
             attributes: str_map(obj, "Attributes")?,
         })),
         "ListQueues" => Ok(SqsRpcRequest::ListQueues(ListQueuesReq {
-            namespace: namespace.to_owned(),
+            namespace: String::new(),
             queue_name_prefix: opt_str(obj, "QueueNamePrefix"),
             next_token: opt_str(obj, "NextToken"),
             max_results: opt_u32(obj, "MaxResults")?,

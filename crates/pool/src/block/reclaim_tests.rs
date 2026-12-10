@@ -1,4 +1,4 @@
-//! Volume-scoped cold-extent reclamation proofs for `NativeBlockShard::delete_volume`.
+//! Cold-extent reclamation proofs for `NativeBlockShard::delete_volume` and the cold-frame sweep.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::{ColdConfig, NativeBlockShard, Scope};
 use crate::{Pool, branch::BranchStore, test_support::create_image};
@@ -281,5 +281,125 @@ fn interrupted_block_delete_recovers_durable_release_intents() -> Result<()> {
             .is_empty(),
         "0 leftover durable release intent keys"
     );
+    Ok(())
+}
+
+fn release_intent_count(pool: &Pool) -> Result<usize> {
+    Ok(pool
+        .raw_store()
+        .snapshot()?
+        .scan_prefix(
+            contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+            None,
+            64,
+        )?
+        .entries
+        .len())
+}
+
+fn cold_frame_rows(pool: &Pool, scope: &Scope) -> Result<i64> {
+    let snap = pool.raw_store().snapshot()?;
+    let page = snap.scan_prefix(scope.key(), None, 128)?;
+    let mut frames = 0;
+    for (key, value) in &page.entries {
+        if super::tier::decode_cold_frame_ptr(key, value)?.is_some() {
+            frames += 1;
+        }
+    }
+    Ok(frames)
+}
+
+#[test]
+fn interrupted_cold_frame_reclamation_replays_durable_release_intent_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (pool, slab) = open_pool(&dir)?;
+    let shard = ShardId(0);
+    let vol = volume(0);
+    let scope = Scope::new(shard, vol)?;
+    let access = contracts::block::Access {
+        volume: vol,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: ATTACHMENT,
+    };
+    let open_owner = || -> Result<NativeBlockShard> {
+        pool.block_owner(shard)
+            .with_slab_port(Arc::clone(&slab) as Arc<dyn SlabPort>)
+            .with_cold_storage(ColdConfig::new(FRAME, 0)?)
+    };
+    let owner = open_owner()?;
+    owner.create_volume(vol, EPOCH, (FRAME * FRAMES_PER_VOLUME) as u64)?;
+    owner.attach(vol, EPOCH, ATTACHMENT)?;
+    for frame in 0..FRAMES_PER_VOLUME {
+        owner.write_and_flush(
+            access,
+            (frame * FRAME) as u64,
+            &vec![frame as u8 + 1; FRAME],
+        )?;
+    }
+    for _ in 0..256 {
+        if owner.cold_stats().map_or(0, |s| s.frames_published) >= FRAMES_PER_VOLUME as u64 {
+            break;
+        }
+        owner.checkpoint_background()?;
+    }
+    assert_eq!(slab.live(), FRAMES_PER_VOLUME as i64);
+
+    // Overwrite every sector of frame 0 so its descriptor becomes unreferenced, then crash the
+    // slab release right after the descriptor deletion commits.
+    owner.write_and_flush(access, 0, &vec![0xEE; FRAME])?;
+    slab.fail_idempotent.store(true, Ordering::SeqCst);
+    let mut injected = None;
+    for _ in 0..256 {
+        if let Err(err) = owner.checkpoint_background() {
+            injected = Some(err);
+            break;
+        }
+    }
+    let err = injected.expect("injected release fault must surface from cold reclamation");
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)), "{err:?}");
+    assert_eq!(owner.cold_stats().map(|s| s.frames_reclaimed), Some(1));
+    assert_eq!(
+        release_intent_count(&pool)?,
+        1,
+        "durable release intent persisted"
+    );
+    let frames_after_crash = cold_frame_rows(&pool, &scope)?;
+    assert_eq!(
+        slab.live(),
+        frames_after_crash + 1,
+        "the reclaimed frame reference is still held, recorded only by its intent"
+    );
+
+    // A retry on the same runtime still fails closed and keeps the intent.
+    assert!(owner.checkpoint_background().is_err());
+    assert_eq!(release_intent_count(&pool)?, 1);
+
+    // Restart: a fresh owner replays the intent on its first background step.
+    drop(owner);
+    slab.fail_idempotent.store(false, Ordering::SeqCst);
+    let owner = open_owner()?;
+    owner.checkpoint_background()?;
+    assert_eq!(
+        release_intent_count(&pool)?,
+        0,
+        "intent cleared after release"
+    );
+    assert_eq!(
+        slab.live(),
+        cold_frame_rows(&pool, &scope)?,
+        "0 leaked references"
+    );
+    assert_eq!(
+        owner.drain_pending_release_intents()?,
+        0,
+        "no double release"
+    );
+
+    BlockAdmin::revoke(&owner, vol, EPOCH, ATTACHMENT)?;
+    BlockAdmin::delete(&owner, vol, EPOCH)?;
+    assert_eq!(scope_keys(&pool, 0)?, 0, "0 orphaned KV keys");
+    assert_eq!(slab.live(), 0, "0 leaked cold SlabPort refcounts");
+    assert_eq!(release_intent_count(&pool)?, 0);
     Ok(())
 }

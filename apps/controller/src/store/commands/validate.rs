@@ -77,8 +77,37 @@ impl ControllerCommand {
     }
 
     fn validate_topology(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        if let Self::UpsertPlacementPolicy { policy, .. } = self {
-            policy.validate().map_err(map_invalid_arg)?;
+        match self {
+            Self::UpsertPlacementPolicy { policy, .. } => {
+                policy.validate().map_err(map_invalid_arg)?;
+            }
+            Self::RestoreGroupQuorum(cmd) => {
+                cmd.group_id.validate().map_err(map_invalid_arg)?;
+                cmd.expected_leader.validate().map_err(map_invalid_arg)?;
+                cmd.expected_term.validate().map_err(map_invalid_arg)?;
+                if cmd.expected_members.is_empty()
+                    || cmd.expected_members.len() > contracts::replication::MAX_REPLICAS_PER_GROUP
+                {
+                    return Err(invalid_domain_arg(
+                        "restore_group_quorum expected_members count out of bounds",
+                    ));
+                }
+                let mut seen = std::collections::HashSet::with_capacity(cmd.expected_members.len());
+                for member in &cmd.expected_members {
+                    member.validate().map_err(map_invalid_arg)?;
+                    if !seen.insert(*member) {
+                        return Err(invalid_domain_arg(
+                            "restore_group_quorum expected_members contains duplicate replica_id",
+                        ));
+                    }
+                }
+                if !seen.contains(&cmd.expected_leader) {
+                    return Err(invalid_domain_arg(
+                        "restore_group_quorum expected_leader must be listed in expected_members",
+                    ));
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
