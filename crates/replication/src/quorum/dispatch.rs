@@ -112,8 +112,14 @@ impl QuorumCoordinator {
 
     /// Execute a linearizable quorum read fence (no disk sync on peers).
     /// Returns `Ok(())` once `1 + confirmed >= q`; steps down and returns `Conflict` on `StaleTerm`.
+    ///
+    /// The fence is admitted under the lifecycle lock exactly like a write batch: a fence
+    /// admitted after `planned_step_down` started draining fails with `Conflict`, and an
+    /// admitted fence stays counted in `in_flight` until its quorum round settles, so
+    /// step-down can neither queue its handoff barrier ahead of the fence's RPCs nor
+    /// finalize while the fence may still confirm this primary's lease.
     pub fn read_fence(&self, read_order: u64) -> Result<()> {
-        self.begin_batch()?;
+        let (_term, _in_flight) = self.begin_batch_guard()?;
         if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {
             return Ok(());
         }
