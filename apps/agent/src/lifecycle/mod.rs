@@ -12,6 +12,8 @@ mod worm_guard;
 
 pub use approval::ApprovalWorkers;
 pub use cluster::{ReplicationCluster, ReplicationOpenParams};
+#[cfg(test)]
+pub(crate) use dataset::ResolvedDataset;
 pub(crate) use dataset::resolve_target_datasets;
 pub use dataset::scheduled_snapshot_id;
 pub(crate) use ilm_worker::ilm_worker_loop;
@@ -22,6 +24,8 @@ pub use promote::{
 pub(crate) use snapshot_worker::snapshot_worker_loop;
 pub use snapshot_worker::{AgentSnapshotRuntime, SnapshotSchedulerStats, SnapshotTickReport};
 pub use workers::{AutoSealWorker, HealerWorker, OrphanGcTickReport, OrphanGcWorker};
+#[cfg(test)]
+pub(crate) use worm_guard::{collect_active_worm_locks, is_worm_protected};
 
 use model::{Error, Result};
 

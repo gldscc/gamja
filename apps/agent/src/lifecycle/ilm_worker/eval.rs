@@ -4,7 +4,7 @@
 use super::{AgentIlmRuntime, IlmTickReport, STORAGE_CLASS_META_KEY};
 use crate::lifecycle::{
     dataset::{ResolvedDataset, resolve_target_datasets},
-    worm_guard::{is_worm_protected, load_active_worm_locks, resolve_object_created_at_ms},
+    worm_guard::{collect_active_worm_locks, is_worm_protected, resolve_object_created_at_ms},
 };
 use contracts::{
     object_meta::{self, ObjectMeta},
@@ -31,18 +31,7 @@ impl AgentIlmRuntime {
             return Ok(report);
         }
 
-        let mut active_worm_locks = Vec::new();
-        let mut seen_locks = BTreeSet::new();
-        for shard in self.router.healthy_shards() {
-            if shard.is_fenced() || shard.is_draining() {
-                continue;
-            }
-            for lock in load_active_worm_locks(&shard, now_ms)? {
-                if seen_locks.insert(lock.lock_id.clone()) {
-                    active_worm_locks.push(lock);
-                }
-            }
-        }
+        let active_worm_locks = collect_active_worm_locks(&self.router.healthy_shards(), now_ms)?;
         let mut active_keys: BTreeSet<(String, u64)> = BTreeSet::new();
         let mut stopped = false;
         for policy in policies.iter() {

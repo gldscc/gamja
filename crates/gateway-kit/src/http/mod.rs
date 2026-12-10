@@ -17,7 +17,10 @@ pub use budget::{
     collect_budgeted_body, parse_content_length,
 };
 #[cfg(feature = "http-mtls")]
-pub use client::{ClusterHttpClient, ClusterHttpClientConfig};
+pub use client::{
+    ClusterHttpClient, ClusterHttpClientConfig, parse_and_validate_cluster_endpoint,
+    validate_cluster_endpoint,
+};
 #[cfg(feature = "http-mtls")]
 pub use cluster_tls::{
     ClusterTlsReloader, ClusterTlsSlot, VerifiedPeer, serve_api_http, verified_peer,

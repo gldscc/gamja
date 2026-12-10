@@ -10,14 +10,12 @@ use super::{
 };
 use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
-    AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReplicaGroupId, ReplicaId, ReplicatedBatch,
-    quorum_size,
+    AuthorityTerm, PeerStatus, ReplicaGroupId, ReplicaId, ReplicatedBatch, quorum_size,
 };
 use model::{Error, OrderedMutex, Result};
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence + Condvar coordination.
 use std::{
-    collections::BTreeSet,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -269,33 +267,11 @@ fn validate_coordinator_config(
     initial_order: u64,
     initial_term: AuthorityTerm,
 ) -> Result<()> {
-    config.validate()?;
-    let total_replicas = 1 + peers.len();
-    if total_replicas > MAX_REPLICAS_PER_GROUP {
-        return Err(Error::InvalidArgument(
-            "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP".into(),
-        ));
-    }
+    config.validate_membership(peers)?;
     if (initial_order == 0) != (initial_term == AuthorityTerm::ZERO) || initial_term > config.term {
         return Err(Error::InvalidArgument(
             "invalid initial approval cursor for QuorumCoordinator".into(),
         ));
-    }
-
-    let mut seen = BTreeSet::new();
-    seen.insert(config.replica);
-    for peer in peers {
-        peer.replica.validate()?;
-        if !seen.insert(peer.replica) {
-            return Err(Error::InvalidArgument(
-                "duplicate or local replica ID in Tier 1 peer list".into(),
-            ));
-        }
-        if peer.client.replica_id() != peer.replica {
-            return Err(Error::InvalidArgument(
-                "QuorumPeer client replica_id disagrees with configured replica".into(),
-            ));
-        }
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ use model::{Error, Result};
 use std::{
     future::Future,
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -107,7 +107,7 @@ impl ClusterHttpClient {
     /// Fail-closed endpoint policy: `https://` only with cluster mTLS, loopback `http://` only
     /// without it. Call at startup on every configured peer endpoint.
     pub fn check_endpoint(&self, uri: &Uri) -> Result<()> {
-        check_endpoint(self.mtls, uri)
+        validate_cluster_endpoint(uri, Some(self.mtls))
     }
 
     /// Send one request and buffer the bounded response body.
@@ -171,14 +171,31 @@ impl ClusterHttpClient {
     }
 }
 
-fn check_endpoint(mtls: bool, uri: &Uri) -> Result<()> {
-    let host = uri
-        .host()
-        .ok_or_else(|| Error::InvalidArgument("cluster peer endpoint has no host".into()))?;
+/// Canonical fail-closed cluster peer endpoint policy shared by config validation,
+/// [`ClusterHttpClient::check_endpoint`], per-request checks, and connection-time dialing.
+///
+/// - `mtls = Some(true)`: requires `https://` over cluster mTLS (rejects all `http://`).
+/// - `mtls = Some(false)`: accepts plaintext `http://` only for loopback IP literals
+///   (`127.0.0.0/8`, `[::1]`).
+/// - `mtls = None`: static config validation before bootstrap determines mTLS mode; accepts
+///   `https://` and loopback IP `http://`, rejecting every non-loopback `http://` endpoint.
+pub fn validate_cluster_endpoint(uri: &Uri, mtls: Option<bool>) -> Result<()> {
+    let auth = uri
+        .authority()
+        .filter(|a| !a.as_str().contains('@'))
+        .ok_or_else(|| {
+            Error::InvalidArgument("cluster peer endpoint has invalid authority".into())
+        })?;
+    let host = auth.host();
+    if host.is_empty() {
+        return Err(Error::InvalidArgument(
+            "cluster peer endpoint has no host".into(),
+        ));
+    }
     match (uri.scheme_str(), mtls) {
-        (Some("https"), true) => Ok(()),
-        (Some("http"), false) if is_loopback(host) => Ok(()),
-        (Some("https"), false) => Err(Error::InvalidArgument(
+        (Some("https"), Some(true) | None) => Ok(()),
+        (Some("http"), Some(false) | None) if parse_loopback_ip(host).is_some() => Ok(()),
+        (Some("https"), Some(false)) => Err(Error::InvalidArgument(
             "https cluster peer endpoint requires cluster mTLS".into(),
         )),
         _ => Err(Error::InvalidArgument(
@@ -188,9 +205,27 @@ fn check_endpoint(mtls: bool, uri: &Uri) -> Result<()> {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+/// Parse a raw `http://` or `https://` cluster peer endpoint URL and enforce
+/// [`validate_cluster_endpoint`].
+pub fn parse_and_validate_cluster_endpoint(
+    raw: &str,
+    mtls: Option<bool>,
+) -> Result<(transport::http_client::ParsedUrl, Uri)> {
+    let parsed = transport::http_client::parse_http_url(raw)?;
+    let probe: Uri = format!("{}/", parsed.origin)
+        .parse()
+        .map_err(|_| Error::InvalidArgument("invalid cluster peer endpoint".into()))?;
+    validate_cluster_endpoint(&probe, mtls)?;
+    Ok((parsed, probe))
+}
+
+fn parse_loopback_ip(host: &str) -> Option<IpAddr> {
+    let ip = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        IpAddr::V6(inner.parse().ok()?)
+    } else {
+        host.parse::<IpAddr>().ok()?
+    };
+    ip.is_loopback().then_some(ip)
 }
 
 #[derive(Clone)]
@@ -214,19 +249,35 @@ impl tower::Service<Uri> for ClusterConnector {
         let connector = self.tls.as_ref().map(|slot| slot.load().connector.clone());
         let timeout = self.connect_timeout;
         Box::pin(async move {
-            check_endpoint(connector.is_some(), &uri)?;
+            validate_cluster_endpoint(&uri, Some(connector.is_some()))?;
             let host = uri.host().unwrap_or_default().to_owned();
             let default_port = if connector.is_some() { 443 } else { 80 };
             let port = uri.port_u16().unwrap_or(default_port);
             let dial = async {
-                let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
-                tcp.set_nodelay(true)?;
                 let stream = match connector {
                     Some(connector) => {
+                        let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
+                        tcp.set_nodelay(true)?;
                         let name = pki::tls::parse_server_name(&host)?;
                         PeerStream::Tls(Box::new(connector.connect(name, tcp).await?))
                     }
-                    None => PeerStream::Plain(tcp),
+                    None => {
+                        let ip = parse_loopback_ip(&host).ok_or_else(|| {
+                            Error::InvalidArgument(
+                                "cluster peer endpoint must be https over cluster mTLS (plaintext is loopback-only)"
+                                    .into(),
+                            )
+                        })?;
+                        let tcp = TcpStream::connect(SocketAddr::new(ip, port)).await?;
+                        if !tcp.peer_addr()?.ip().is_loopback() {
+                            return Err(BoxError::from(Error::InvalidArgument(
+                                "plaintext cluster peer connection resolved to non-loopback address"
+                                    .into(),
+                            )));
+                        }
+                        tcp.set_nodelay(true)?;
+                        PeerStream::Plain(tcp)
+                    }
                 };
                 Ok::<_, BoxError>(TokioIo::new(stream))
             };

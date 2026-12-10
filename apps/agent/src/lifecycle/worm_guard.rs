@@ -5,6 +5,7 @@ use super::dataset::{ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY};
 use contracts::{object_meta::ObjectMeta, security_shield::WormLockRecord};
 use model::{ObjectInfo, Result, time::parse_rfc3339_utc};
 use pool::MicroStoreShard;
+use std::sync::Arc;
 
 const OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY: &str = "x-amz-object-lock-retain-until-date";
 const OBJECT_LOCK_LEGAL_HOLD_KEY: &str = "x-amz-object-lock-legal-hold";
@@ -27,20 +28,29 @@ pub(super) fn resolve_object_created_at_ms(
     None
 }
 
-pub(super) fn load_active_worm_locks(
-    shard: &MicroStoreShard,
+/// Union of every active, non-scheduled WORM lock across `shards`.
+///
+/// Lock IDs are only unique within one shard `Store`, so records are never collapsed by
+/// `lock_id`: two shards holding the same ID for different targets each keep protecting their
+/// own target. Any shard read failure aborts the sweep (fail closed) instead of shrinking the
+/// protection set.
+pub(crate) fn collect_active_worm_locks(
+    shards: &[Arc<MicroStoreShard>],
     now_ms: u64,
 ) -> Result<Vec<WormLockRecord>> {
-    let locks = shard.list_worm_locks()?;
-    Ok(locks
-        .into_iter()
-        .filter(|lock| {
+    let mut active = Vec::new();
+    for shard in shards {
+        if shard.is_fenced() || shard.is_draining() {
+            continue;
+        }
+        active.extend(shard.list_worm_locks()?.into_iter().filter(|lock| {
             !lock.can_expire_at(now_ms) && lock.sealed_by != SCHEDULED_SNAPSHOT_SEALED_BY
-        })
-        .collect())
+        }));
+    }
+    Ok(active)
 }
 
-pub(super) fn is_worm_protected(
+pub(crate) fn is_worm_protected(
     target: &ResolvedDataset,
     key: &str,
     meta: Option<&ObjectMeta>,

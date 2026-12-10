@@ -9,6 +9,10 @@ pub const MAX_MUTATION_BYTES: usize = PROOF - MUTATION;
 const RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::VolumeJournalRecord.as_8();
 pub(super) const HEADER: u64 = PAGE_BYTES as u64;
 pub(super) const MAX_PAYLOAD_OFFSET: u64 = i64::MAX as u64;
+pub(in crate::journal) const CHECKPOINT_KEY_BYTES: usize = 20;
+pub(in crate::journal) const CURSOR_VALUE_BYTES: usize = 32;
+pub(in crate::journal) const BATCH_HEAD_PREFIX_BYTES: usize = 19;
+pub(in crate::journal) const BATCH_HEAD_KEY_BYTES: usize = 27;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -219,11 +223,11 @@ impl Identity {
         Ok(cursor)
     }
 
-    pub(super) fn checkpoint_key(self) -> [u8; 20] {
+    pub(super) fn checkpoint_key(self) -> [u8; CHECKPOINT_KEY_BYTES] {
         Self::checkpoint_key_for(self.shard)
     }
 
-    pub(super) fn checkpoint_key_for(shard: u16) -> [u8; 20] {
+    pub(super) fn checkpoint_key_for(shard: u16) -> [u8; CHECKPOINT_KEY_BYTES] {
         let mut key = *b"\x80volume/shard-cut/\x00\x00";
         key[18..].copy_from_slice(&shard.to_be_bytes());
         key
@@ -236,12 +240,28 @@ impl Identity {
         key
     }
 
+    /// Shared COW prefix for every batch-head override belonging to this shard.
+    pub(super) fn batch_head_prefix(self) -> [u8; BATCH_HEAD_PREFIX_BYTES] {
+        let mut prefix = *b"\x80volume/shard-hd/\x00\x00";
+        prefix[17..19].copy_from_slice(&self.shard.to_be_bytes());
+        prefix
+    }
+
     /// COW key recording that the publication batch starting at `batch_start` was cut short.
-    pub(super) fn batch_head_key(self, batch_start: u64) -> [u8; 27] {
-        let mut key = *b"\x80volume/shard-hd/\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-        key[17..19].copy_from_slice(&self.shard.to_be_bytes());
-        key[19..].copy_from_slice(&batch_start.to_be_bytes());
+    pub(super) fn batch_head_key(self, batch_start: u64) -> [u8; BATCH_HEAD_KEY_BYTES] {
+        let mut key = [0u8; BATCH_HEAD_KEY_BYTES];
+        key[..BATCH_HEAD_PREFIX_BYTES].copy_from_slice(&self.batch_head_prefix());
+        key[BATCH_HEAD_PREFIX_BYTES..].copy_from_slice(&batch_start.to_be_bytes());
         key
+    }
+
+    /// Batch start encoded in `key` when it is one of this shard's [`Self::batch_head_key`]s.
+    pub(super) fn batch_head_start(self, key: &[u8]) -> Option<u64> {
+        let prefix = self.batch_head_prefix();
+        if key.len() != BATCH_HEAD_KEY_BYTES || key[..BATCH_HEAD_PREFIX_BYTES] != prefix {
+            return None;
+        }
+        model::binary::read_u64_be(&key[BATCH_HEAD_PREFIX_BYTES..]).ok()
     }
 
     pub(super) fn encode_removal(self, removal: Removal) -> [u8; 32] {
@@ -298,7 +318,7 @@ impl Identity {
         (HEADER..=MAX_PAYLOAD_OFFSET).contains(&tail)
     }
 
-    pub(super) fn encode_cursor(self, cut: Cursor) -> [u8; 32] {
+    pub(super) fn encode_cursor(self, cut: Cursor) -> [u8; CURSOR_VALUE_BYTES] {
         let mut bytes = [0; 32];
         bytes[..16].copy_from_slice(&self.incarnation);
         bytes[16..24].copy_from_slice(&cut.sequence.to_be_bytes());

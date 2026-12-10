@@ -5,7 +5,9 @@
 use crate::config::KmsSettings;
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
+use gateway_kit::http::{
+    ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot, parse_and_validate_cluster_endpoint,
+};
 use model::{
     Error, Result,
     time::{format_amz_date_utc, now_secs},
@@ -13,7 +15,7 @@ use model::{
 use s3::{GeneratedDataKey, SseKmsPort};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
-use transport::http_client::{Bytes, HttpRequest, Method, parse_http_url};
+use transport::http_client::{Bytes, HttpRequest, Method};
 use zeroize::Zeroizing;
 
 const DEFAULT_KMS_REGION: &str = "us-east-1";
@@ -42,7 +44,7 @@ impl HttpSseKmsAdapter {
         else {
             return Ok(None);
         };
-        let parsed = parse_http_url(raw_ep)?;
+        let (parsed, _probe) = parse_and_validate_cluster_endpoint(raw_ep, Some(tls.is_some()))?;
         let ak = cfg
             .access_key_id
             .as_deref()
@@ -71,10 +73,6 @@ impl HttpSseKmsAdapter {
                 ..ClusterHttpClientConfig::default()
             },
         );
-        let probe: http::Uri = format!("{}/", parsed.origin)
-            .parse()
-            .map_err(|_| Error::InvalidArgument("invalid KMS endpoint".into()))?;
-        client.check_endpoint(&probe)?;
         let region = cfg
             .region
             .as_deref()
@@ -306,5 +304,125 @@ mod tests {
             .expect("dec");
         assert_eq!(pt.as_slice(), &[0x7au8; 32]);
         srv.await.expect("srv join");
+    }
+
+    fn test_kms_settings(endpoint: &str) -> KmsSettings {
+        KmsSettings {
+            endpoint: Some(endpoint.to_owned()),
+            region: Some("us-east-1".into()),
+            default_key_id: Some("alias/gamja/s3".into()),
+            access_key_id: Some("AKIA_KMS_TEST".into()),
+            secret_access_key: Some(SecretString::new("secret-kms-key")),
+            session_token: Some(SecretString::new("session-kms-token")),
+        }
+    }
+
+    fn test_cluster_tls_slot() -> ClusterTlsSlot {
+        use arc_swap::ArcSwap;
+        use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            sync::Arc,
+        };
+
+        let now = now_secs();
+        let (ca_mat, ca) = CaAuthority::generate("gw-s3-kms-test", now).expect("ca");
+        let kp = generate_keypair_and_pop(|_| b"kms-test-pop".to_vec()).expect("kp");
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let leaf = ca
+            .sign_leaf(&LeafCertSpec {
+                serial: 1,
+                role: PeerRole::GatewayS3,
+                node_id: "gw-s3-test",
+                dns_names: &dns,
+                ip_addrs: &ips,
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: pki::LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })
+            .expect("leaf");
+        let tls = pki::tls::cluster_http_mtls(
+            leaf.cert_pem.as_bytes(),
+            kp.key_pem.as_bytes(),
+            ca_mat.cert_pem.as_bytes(),
+        )
+        .expect("mtls");
+        Arc::new(ArcSwap::from_pointee(tls))
+    }
+
+    #[test]
+    fn from_settings_rejects_remote_http_and_enforces_mtls_policy() {
+        let slot = test_cluster_tls_slot();
+
+        for bad_http in [
+            "http://kms.example:8080",
+            "http://10.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://127.0.0.1@kms.example:8080",
+        ] {
+            let cfg = test_kms_settings(bad_http);
+            let err_plain = HttpSseKmsAdapter::from_settings(&cfg, None)
+                .err()
+                .unwrap_or_else(|| panic!("plaintext client must reject {bad_http}"));
+            assert!(matches!(err_plain, Error::InvalidArgument(_)));
+
+            let err_mtls = HttpSseKmsAdapter::from_settings(&cfg, Some(slot.clone()))
+                .err()
+                .unwrap_or_else(|| panic!("mTLS client must reject {bad_http}"));
+            assert!(matches!(err_mtls, Error::InvalidArgument(_)));
+        }
+
+        // Loopback IP HTTP is accepted only without cluster mTLS and rejected when mTLS is active.
+        for loopback_http in ["http://127.0.0.1:8084", "http://[::1]:8084"] {
+            let cfg = test_kms_settings(loopback_http);
+            assert!(
+                HttpSseKmsAdapter::from_settings(&cfg, None)
+                    .expect("loopback HTTP without mTLS")
+                    .is_some()
+            );
+            let err = HttpSseKmsAdapter::from_settings(&cfg, Some(slot.clone()))
+                .err()
+                .expect("plaintext loopback HTTP must be rejected when cluster mTLS is active");
+            assert!(matches!(err, Error::InvalidArgument(_)));
+        }
+
+        // HTTPS requires cluster mTLS.
+        let https_cfg = test_kms_settings("https://kms.example:8084");
+        assert!(matches!(
+            HttpSseKmsAdapter::from_settings(&https_cfg, None),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(
+            HttpSseKmsAdapter::from_settings(&https_cfg, Some(slot))
+                .expect("HTTPS with cluster mTLS")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn call_kms_refuses_remote_http_before_sending_credentials() {
+        let mut adapter =
+            HttpSseKmsAdapter::from_settings(&test_kms_settings("http://127.0.0.1:1"), None)
+                .expect("from_settings")
+                .expect("adapter");
+        // Simulate a tampered or misrouted non-loopback HTTP destination: ClusterHttpClient must
+        // fail closed before opening any socket or transmitting SigV4 headers/session tokens.
+        adapter.endpoint = "http://kms.example:8080".into();
+        adapter.host_header = "kms.example:8080".into();
+
+        let ctx = BTreeMap::from([("bucket".into(), "b1".into())]);
+        let gdk_err = adapter
+            .generate_data_key(None, &ctx)
+            .await
+            .expect_err("GenerateDataKey must fail closed for remote HTTP");
+        assert!(matches!(gdk_err, Error::InvalidArgument(_)));
+
+        let dec_err = adapter
+            .decrypt(None, b"ciphertext", &ctx)
+            .await
+            .expect_err("Decrypt must fail closed for remote HTTP");
+        assert!(matches!(dec_err, Error::InvalidArgument(_)));
     }
 }
