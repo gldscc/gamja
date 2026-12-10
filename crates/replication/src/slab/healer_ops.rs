@@ -137,6 +137,7 @@ impl SlabFabric {
         record: &StripeRecord,
         skip_indices: &[usize],
     ) -> Result<ReconstructedStripe> {
+        record.header.validate()?;
         let profile = record.header.profile;
         let total = profile.total_shards();
         let shard_len = record.header.shard_bytes as usize;

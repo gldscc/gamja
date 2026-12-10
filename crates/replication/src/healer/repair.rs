@@ -159,7 +159,7 @@ pub(super) fn reconstruct_and_push_slab(
     assignments: &[HealAssignment],
     mut charge_write_attempt: impl FnMut(u64),
 ) -> Result<Option<PushedSlab>> {
-    let Some(first) = stripes.first() else {
+    let Some(first) = stripes.first().filter(|_| !assignments.is_empty()) else {
         return Ok(None);
     };
     let mut updated_loc = (*first.location).clone();
@@ -184,52 +184,76 @@ pub(super) fn reconstruct_and_push_slab(
         .map(|&idx| usize::from(idx))
         .collect();
 
-    let mut reconstructed = Vec::with_capacity(stripes.len());
-    for rec in stripes {
-        let Ok(recon) = fabric.reconstruct_stripe_shards(rec, &skip) else {
-            return Ok(None);
-        };
-        reconstructed.push((rec, recon));
-    }
-
     let transport = fabric.transport();
     let epoch = fabric.cas_index().epoch().max(1);
-    let mut updated_offsets: Vec<Vec<Option<u64>>> = stripes
-        .iter()
-        .map(|s| s.shard_disk_offsets.clone())
-        .collect();
-
-    let mut repaired_shards = 0u64;
-    let mut corrupt_healed = 0u64;
-    let mut repaired_bytes = 0u64;
-
+    let mut targets = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         let idx = usize::from(assignment.shard_idx);
         let in_place = assignment.in_place_overwrite
             && stripes
                 .iter()
                 .all(|s| s.shard_disk_offsets.get(idx).copied().flatten().is_some());
+        let segment_header = if in_place {
+            None
+        } else {
+            Some(SlabFabric::encode_segment_header(
+                slab_id,
+                assignment.shard_idx,
+                first.header.profile,
+                epoch,
+                &new_location,
+            )?)
+        };
+        targets.push((assignment, segment_header));
+    }
+    let has_append_targets = targets.iter().any(|(_, header)| header.is_some());
+    let mut updated_offsets = Vec::with_capacity(stripes.len());
+    let mut repaired_bytes = 0u64;
 
-        if !in_place {
-            // Start cleanly on relocation/missing-shard append targets.
-            let _ = transport.delete_shard(assignment.replica, slab_id, assignment.shard_idx);
-        }
+    // The reconstruction window is one stripe. Retain only verified offsets across
+    // iterations, and hand them to the publisher only after every target is complete.
+    for (stripe_pos, rec) in stripes.iter().enumerate() {
+        let Ok(recon) = fabric.reconstruct_stripe_shards(rec, &skip) else {
+            return Ok(None);
+        };
+        let frame = if has_append_targets {
+            SlabFabric::encode_stripe_frame(rec)?
+        } else {
+            Vec::new()
+        };
+        let mut offsets = rec.shard_disk_offsets.clone();
 
-        let seg_hdr = SlabFabric::encode_segment_header(
-            slab_id,
-            assignment.shard_idx,
-            first.header.profile,
-            epoch,
-            &new_location,
-        )?;
-
-        let mut ok_all = true;
-        for (stripe_pos, (rec, recon)) in reconstructed.iter().enumerate() {
+        for (assignment, segment_header) in &targets {
+            let idx = usize::from(assignment.shard_idx);
             let shard_data = &recon.shards[idx];
-            let disk_off = if in_place {
-                let Some(off) = rec.shard_disk_offsets[idx] else {
-                    ok_all = false;
-                    break;
+            let disk_off = if let Some(segment_header) = segment_header {
+                // A retry must start a new segment after an incomplete append.
+                let header = if stripe_pos == 0 {
+                    if transport
+                        .delete_shard(assignment.replica, slab_id, assignment.shard_idx)
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    segment_header.as_slice()
+                } else {
+                    &[]
+                };
+                charge_write_attempt(shard_data.len() as u64);
+                let Ok(off) = transport.append_stripe(
+                    assignment.replica,
+                    slab_id,
+                    assignment.shard_idx,
+                    header,
+                    &frame,
+                    shard_data,
+                ) else {
+                    return Ok(None);
+                };
+                off
+            } else {
+                let Some(off) = offsets[idx] else {
+                    return Ok(None);
                 };
                 charge_write_attempt(shard_data.len() as u64);
                 if transport
@@ -242,66 +266,29 @@ pub(super) fn reconstruct_and_push_slab(
                     )
                     .is_err()
                 {
-                    ok_all = false;
-                    break;
+                    return Ok(None);
                 }
                 off
-            } else {
-                let frame = SlabFabric::encode_stripe_frame(rec)?;
-                let hdr_slice = if stripe_pos == 0 {
-                    seg_hdr.as_slice()
-                } else {
-                    &[]
-                };
-                charge_write_attempt(shard_data.len() as u64);
-                match transport.append_stripe(
-                    assignment.replica,
-                    slab_id,
-                    assignment.shard_idx,
-                    hdr_slice,
-                    &frame,
-                    shard_data,
-                ) {
-                    Ok(off) => off,
-                    Err(_) => {
-                        ok_all = false;
-                        break;
-                    }
-                }
             };
 
-            // Read back and verify BLAKE3 digest before committing directory/WAL update.
-            match transport.read_range(
+            let Ok(verified) = transport.read_range(
                 assignment.replica,
                 slab_id,
                 assignment.shard_idx,
                 disk_off,
                 shard_data.len(),
-            ) {
-                Ok(verified)
-                    if verified.len() == shard_data.len()
-                        && ct_eq(&ChunkId::from_bytes(&verified).0, &rec.shard_digests[idx].0) =>
-                {
-                    updated_offsets[stripe_pos][idx] = Some(disk_off);
-                    repaired_bytes = repaired_bytes.saturating_add(shard_data.len() as u64);
-                }
-                _ => {
-                    ok_all = false;
-                    break;
-                }
+            ) else {
+                return Ok(None);
+            };
+            if verified.len() != shard_data.len()
+                || !ct_eq(&ChunkId::from_bytes(&verified).0, &rec.shard_digests[idx].0)
+            {
+                return Ok(None);
             }
+            offsets[idx] = Some(disk_off);
+            repaired_bytes = repaired_bytes.saturating_add(shard_data.len() as u64);
         }
-        if !ok_all {
-            return Ok(None);
-        }
-        repaired_shards += 1;
-        if assignment.was_corrupt {
-            corrupt_healed += 1;
-        }
-    }
-
-    if repaired_shards == 0 {
-        return Ok(None);
+        updated_offsets.push(offsets);
     }
 
     let new_stripes: Vec<Arc<StripeRecord>> = stripes
@@ -320,8 +307,8 @@ pub(super) fn reconstruct_and_push_slab(
     Ok(Some(PushedSlab {
         new_location,
         new_stripes,
-        repaired_shards,
-        corrupt_healed,
+        repaired_shards: assignments.len() as u64,
+        corrupt_healed: assignments.iter().filter(|a| a.was_corrupt).count() as u64,
         repaired_bytes,
     }))
 }
