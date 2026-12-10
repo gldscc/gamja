@@ -15,6 +15,8 @@
 #      network to a migrated gateway port is rejected.
 #
 # Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized build, cached by CI),
+#      GAMJA_SMOKE_CARGO_HOME (isolated CARGO_HOME for the container; must not point inside
+#      $HOME/.cargo, defaults to a per-run temp dir),
 #      GAMJA_SMOKE_SKIP_BUILD=1 (reuse existing gamja-*:local images), GAMJA_SMOKE_KEEP=1.
 set -euo pipefail
 
@@ -22,6 +24,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DOCKER_DIR="${ROOT}/deploy/docker"
 TARGET_DIR="${GAMJA_SMOKE_TARGET_DIR:-${ROOT}/target/smoke-bookworm}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
+CARGO_HOME_DIR="${GAMJA_SMOKE_CARGO_HOME:-${WORK}/cargo-home}"
 PROJECT="gamja-smoke"
 HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
 # component dir : cargo package : binary : image (matching compose.yaml's `*_IMAGE` defaults).
@@ -118,9 +121,20 @@ build_images() {
   docker build --quiet --target toolchain -t "${toolchain}" \
     -f "${DOCKER_DIR}/edge/Dockerfile" "${WORK}/toolchain-ctx" >/dev/null
   log "building ${#COMPONENTS[@]} binaries once in ${toolchain}"
-  mkdir -p "${TARGET_DIR}" "${HOME}/.cargo/registry"
-  docker run --rm -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
-    -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR=/target \
+  case "${CARGO_HOME_DIR%/}" in
+    "${HOME%/}/.cargo"|"${HOME%/}/.cargo/"*)
+      fail "GAMJA_SMOKE_CARGO_HOME must not point inside ${HOME}/.cargo (would race with host cargo)" ;;
+  esac
+  mkdir -p "${TARGET_DIR}" "${CARGO_HOME_DIR}"
+  CARGO_HOME_DIR="$(cd "${CARGO_HOME_DIR}" && pwd -P)"
+  case "${CARGO_HOME_DIR%/}" in
+    "${HOME%/}/.cargo"|"${HOME%/}/.cargo/"*)
+      fail "GAMJA_SMOKE_CARGO_HOME must not resolve inside ${HOME}/.cargo (would race with host cargo)" ;;
+  esac
+  docker run --rm --user "$(id -u):$(id -g)" \
+    -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
+    -v "${CARGO_HOME_DIR}:/cargo-home" \
+    -e CARGO_HOME=/cargo-home -e HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
     -w /source "${toolchain}" cargo build --locked --release "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
     IFS=: read -r comp pkg bin image <<<"${entry}"

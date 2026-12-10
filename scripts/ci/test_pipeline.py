@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 import sys
 import argparse
 import tempfile
@@ -16,17 +17,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import pipeline  # noqa: E402
 
 CI_YML = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+SMOKE_EDGE = (pipeline.REPO_ROOT / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
 
 
-def _timings(units: dict[str, tuple[float, float, float]], **over: float) -> dict:
+def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
     t = {
         "job_setup_secs": 10.0,
-        "job_deps_secs": 5.0,
-        "compile_secs_per_kloc": 0.4,
-        "msa_bins_secs": 50.0,
+        "archive_extract_secs": 5.0,
         "runner_cpus": 4,
         "fixed_units": {pipeline.DEPLOY_UNIT: 10.0, pipeline.METRICS_UNIT: 8.0},
-        "units": {k: {"compile": c, "fast": f, "durability": d} for k, (c, f, d) in units.items()},
+        "units": {k: {"fast": f, "durability": d} for k, (f, d) in units.items()},
     }
     t.update(over)
     return t
@@ -45,7 +45,7 @@ class CrateGroupTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
-    def test_real_manifest_packs_six_jobs_within_spread_and_partitions_workspace(self) -> None:
+    def test_real_manifest_packs_five_jobs_within_spread_and_partitions_workspace(self) -> None:
         timings = pipeline.load_timings()
         plan = pipeline.plan_test_jobs(timings)
         errors = pipeline.verify_partitions(plan, pipeline.workspace_packages(), timings)
@@ -53,28 +53,26 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(plan["assignments"]), pipeline.TEST_JOBS)
         self.assertLessEqual(plan["spread"], pipeline.MAX_SPREAD)
 
-    def test_msa_units_take_distinct_jobs_and_each_pays_the_binary_build(self) -> None:
-        units = {"gamja": (1.0, 0.0, 0.0)} | {f"p{i}": (20.0, 0.0, 0.0) for i in range(12)}
-        timings = _timings(units)
-        plan = pipeline.plan_test_jobs(timings)
-        owners = {u: i for i, a in enumerate(plan["assignments"]) for u in a}
-        self.assertEqual(len({owners[u] for u in pipeline.MSA_UNITS}), len(pipeline.MSA_UNITS))
-        self.assertEqual(pipeline.job_load([pipeline.DEPLOY_UNIT], timings), 10 + 5 + 10 + 50)
-        self.assertEqual(pipeline.job_load(["gamja", "p0"], timings), 10 + 5 + 1 + 20 + 50)
+    def test_job_load_has_no_compile_term(self) -> None:
+        # Test jobs run from the shared archive: setup + extraction + measured execution only.
+        timings = _timings({"gamja": (4.0, 0.0), "p0": (80.0, 0.0)})
+        self.assertEqual(pipeline.job_load([pipeline.DEPLOY_UNIT], timings), 10 + 5 + 10)
+        self.assertEqual(pipeline.job_load(["gamja", "p0"], timings), 10 + 5 + 1 + 20)
+        self.assertEqual(pipeline.job_load([], timings), 15)
 
     def test_unit_cost_divides_test_time_by_runner_cpus_bounded_by_longest_test(self) -> None:
-        timings = _timings({"a": (3.0, 8.0, 4.0)})
-        self.assertEqual(pipeline.unit_cost("a", timings), 3.0 + 2.0 + 1.0)
+        timings = _timings({"a": (8.0, 4.0)})
+        self.assertEqual(pipeline.unit_cost("a", timings), 2.0 + 1.0)
         timings["units"]["a"]["durability_max"] = 3.5
-        self.assertEqual(pipeline.unit_cost("a", timings), 3.0 + 2.0 + 3.5)
+        self.assertEqual(pipeline.unit_cost("a", timings), 2.0 + 3.5)
 
     def test_units_over_threshold_split_into_partition_shards_on_distinct_jobs(self) -> None:
-        units = {"big": (20.0, 4 * 150.0, 0.0)} | {f"p{i}": (30.0, 0.0, 0.0) for i in range(12)}
+        units = {"big": (4 * 240.0, 0.0)} | {f"p{i}": (4 * 30.0, 0.0) for i in range(12)}
         timings = _timings(units)
         self.assertEqual(pipeline.split_count("big", timings), 3)
         self.assertEqual(pipeline.unit_partition("big:2/3"), "count:2/3")
         self.assertEqual(pipeline.unit_package("big:2/3"), "big")
-        self.assertEqual(pipeline.unit_cost("big:1/3", timings), 20.0 + 50.0)
+        self.assertEqual(pipeline.unit_cost("big:1/3", timings), 80.0)
         plan = pipeline.plan_test_jobs(timings)
         shard_jobs = [i for i, a in enumerate(plan["assignments"]) for u in a if u.startswith("big:")]
         self.assertEqual(len(shard_jobs), 3)
@@ -84,15 +82,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(pipeline.verify_partitions(plan, packages, timings), [])
 
     def test_split_stops_when_one_test_dominates(self) -> None:
-        timings = _timings({"slow": (10.0, 400.0, 0.0)})
+        timings = _timings({"slow": (400.0, 0.0)})
         timings["units"]["slow"]["fast_max"] = 100.0
         self.assertEqual(pipeline.split_count("slow", timings), 1)
 
     def test_verify_partitions_rejects_incomplete_shards(self) -> None:
-        timings = _timings({"a": (1.0, 0.0, 0.0)})
+        timings = _timings({"a": (1.0, 0.0)})
         plan = {
-            "assignments": [["a:1/2", pipeline.DEPLOY_UNIT], [pipeline.METRICS_UNIT], [], [], [], []],
-            "loads_secs": [1, 1, 1, 1, 1, 1],
+            "assignments": [["a:1/2", pipeline.DEPLOY_UNIT], [pipeline.METRICS_UNIT], [], [], []],
+            "loads_secs": [1, 1, 1, 1, 1],
             "spread": 0.0,
         }
         joined = "\n".join(pipeline.verify_partitions(plan, {"a"}, timings))
@@ -102,7 +100,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn("more than one `shards:a`", joined)
 
     def test_plan_is_deterministic_and_balances_heavy_units(self) -> None:
-        units = {f"p{i}": (float(10 + i), float(i), 0.0) for i in range(30)}
+        units = {f"p{i}": (float(40 + 4 * i), 0.0) for i in range(30)}
         timings = _timings(units)
         a = pipeline.plan_test_jobs(timings)
         b = pipeline.plan_test_jobs(timings)
@@ -110,10 +108,10 @@ class PlanTests(unittest.TestCase):
         self.assertLessEqual(a["spread"], 0.15)
 
     def test_verify_partitions_rejects_missing_duplicate_and_wide_spread(self) -> None:
-        timings = _timings({"a": (1.0, 0.0, 0.0), "b": (1.0, 0.0, 0.0)})
+        timings = _timings({"a": (1.0, 0.0), "b": (1.0, 0.0)})
         plan = {
-            "assignments": [["a", pipeline.DEPLOY_UNIT], ["a"], [], [], [], []],  # no metrics unit
-            "loads_secs": [100.0, 10.0, 1, 1, 1, 1],
+            "assignments": [["a", pipeline.DEPLOY_UNIT], ["a"], [], [], []],  # no metrics unit
+            "loads_secs": [100.0, 10.0, 1, 1, 1],
             "spread": 0.9,
         }
         joined = "\n".join(pipeline.verify_partitions(plan, {"a", "b", "gamja"}, timings))
@@ -126,6 +124,16 @@ class PlanTests(unittest.TestCase):
     def test_fast_and_metrics_filters_are_exact_complements(self) -> None:
         self.assertEqual(pipeline.fast_filter_expr(), f"default() - ({pipeline.METRICS_TEST_FILTER})")
         self.assertEqual(pipeline.metrics_filter_expr(), f"default() & ({pipeline.METRICS_TEST_FILTER})")
+
+    def test_profile_expr_scopes_archive_runs_to_exact_packages(self) -> None:
+        self.assertEqual(pipeline.package_filter_expr(["pool", "kv"]), "package(=kv) | package(=pool)")
+        self.assertEqual(
+            pipeline.profile_expr("fast", ["pool"]),
+            f"(default() - ({pipeline.METRICS_TEST_FILTER})) & (package(=pool))",
+        )
+        self.assertEqual(pipeline.profile_expr("durability", ["pool"]), "default() & (package(=pool))")
+        with self.assertRaises(ValueError):
+            pipeline.package_filter_expr([])
 
 
 class WorkflowTests(unittest.TestCase):
@@ -141,10 +149,29 @@ class WorkflowTests(unittest.TestCase):
             "\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n\n  test-and-deploy:\n",
         )
         self.assertTrue(any("cap is 12" in e for e in pipeline.validate_workflow_ssot(extra)))
-        wider = CI_YML.replace("job: [1, 2, 3, 4, 5, 6]", "job: [1, 2, 3, 4, 5, 6, 7]")
+        wider = CI_YML.replace("job: [1, 2, 3, 4, 5]", "job: [1, 2, 3, 4, 5, 6]")
         self.assertTrue(any("cap is 12" in e for e in pipeline.validate_workflow_ssot(wider)))
 
-    def test_rejects_archive_hops_retries_and_reusable_nesting(self) -> None:
+    def test_test_jobs_never_compile_rust(self) -> None:
+        marker = "      - name: Run test (${{ matrix.job }}) units"
+        self.assertIn(marker, CI_YML)
+        for token in pipeline.COMPILE_TOKENS:
+            bad = CI_YML.replace(marker, f"      - run: {token} --workspace\n{marker}")
+            self.assertTrue(
+                any("must not compile Rust" in e for e in pipeline.validate_workflow_ssot(bad)), token
+            )
+        unshared = CI_YML.replace("    needs: [build]\n", "")
+        self.assertTrue(any("exactly `[build]`" in e for e in pipeline.validate_workflow_ssot(unshared)))
+        no_archive = CI_YML.replace("pipeline.py build-archive", "pipeline.py plan")
+        self.assertTrue(any("build-archive" in e for e in pipeline.validate_workflow_ssot(no_archive)))
+
+    def test_archive_hand_off_is_single_and_carries_ui_dist(self) -> None:
+        moved = CI_YML.replace("          name: test-archive\n          path: ${{ github.workspace }}", "          name: other\n          path: x")
+        self.assertTrue(any("download artifacts exactly once" in e for e in pipeline.validate_workflow_ssot(moved)))
+        no_dist = CI_YML.replace("            crates/dashboard/ui/dist-admin\n          if-no-files-found: error", "          if-no-files-found: error")
+        self.assertTrue(any("dist-admin" in e for e in pipeline.validate_workflow_ssot(no_dist)))
+
+    def test_rejects_retries_and_reusable_nesting(self) -> None:
         bad = CI_YML.replace("cargo fmt --all --check", "cargo fmt --all --check --retries 2")
         self.assertTrue(any("--retries" in e for e in pipeline.validate_workflow_ssot(bad)))
         nested = CI_YML.replace(
@@ -164,6 +191,119 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(pipeline.report_artifact_name(2, 5), "test-report-2-5")
         unscoped = CI_YML.replace(pipeline.REPORT_ARTIFACT_YML, "test-report-${{ matrix.job }}")
         self.assertTrue(any("one per attempt" in e for e in pipeline.validate_workflow_ssot(unscoped)))
+        self.assertIn(f"name: {pipeline.BUILD_REPORT_ARTIFACT_YML}\n", CI_YML)
+
+    def test_report_artifacts_outlive_reruns(self) -> None:
+        short = CI_YML.replace("retention-days: 30", "retention-days: 7")
+        errors = pipeline.validate_workflow_ssot(short)
+        self.assertTrue(any(pipeline.REPORT_ARTIFACT_YML in e and "retention-days" in e for e in errors))
+        self.assertTrue(any(pipeline.BUILD_REPORT_ARTIFACT_YML in e and "retention-days" in e for e in errors))
+
+    def _errors(self, text: str) -> str:
+        return "\n".join(pipeline.validate_workflow_ssot(text))
+
+    def test_pr_event_cannot_save_a_compiler_cache(self) -> None:
+        # (a) #976: only a `main` push writes compiler caches (sccache and bookworm smoke target).
+        guard = f"&& {pipeline.CACHE_WRITE_GUARD} && steps.sccache-cache"
+        self.assertEqual(CI_YML.count(guard), 2)
+        ungated = CI_YML.replace(guard, "&& steps.sccache-cache", 1)
+        self.assertIn("actions/cache/save must be gated", self._errors(ungated))
+        smoke_guard = f"&& {pipeline.CACHE_WRITE_GUARD} && steps.smoke-cache"
+        self.assertEqual(CI_YML.count(smoke_guard), 1)
+        ungated_smoke = CI_YML.replace(smoke_guard, "&& steps.smoke-cache", 1)
+        self.assertIn("actions/cache/save must be gated", self._errors(ungated_smoke))
+        combined = CI_YML.replace(
+            "        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: ${{ env.SCCACHE_DIR }}",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: ${{ env.SCCACHE_DIR }}",
+            1,
+        )
+        self.assertNotEqual(combined, CI_YML)
+        self.assertIn("not a combined actions/cache step", self._errors(combined))
+        combined_smoke = CI_YML.replace(
+            "        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: target/smoke-bookworm",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: target/smoke-bookworm",
+            1,
+        )
+        self.assertNotEqual(combined_smoke, CI_YML)
+        self.assertIn("not a combined actions/cache step", self._errors(combined_smoke))
+        gha = CI_YML.replace("      RUSTC_WRAPPER: sccache\n", '      RUSTC_WRAPPER: sccache\n      SCCACHE_GHA_ENABLED: "true"\n', 1)
+        self.assertIn("SCCACHE_GHA_ENABLED", self._errors(gha))
+        widened = CI_YML.replace(pipeline.CACHE_WRITE_EXPR, "${{ true }}")
+        self.assertIn(f"must define `{pipeline.CACHE_WRITE_ENV}", self._errors(widened))
+        rederived = CI_YML.replace(
+            f"steps.metrics-ready.outputs.ready == 'true' && {pipeline.CACHE_WRITE_GUARD}",
+            "steps.metrics-ready.outputs.ready == 'true' && github.ref == 'refs/heads/main'",
+        )
+        self.assertNotEqual(rederived, CI_YML)
+        self.assertIn("instead of redefining it", self._errors(rederived))
+
+    def test_compiling_jobs_share_one_compile_fingerprint(self) -> None:
+        # (b) #976: lint and build must hash identically in sccache.
+        wrapper = "      RUSTC_WRAPPER: sccache\n"
+        self.assertEqual(CI_YML.count(wrapper), len(pipeline.COMPILE_JOBS))
+        for override in (
+            '      RUSTFLAGS: "-C target-cpu=native"\n',
+            '      CARGO_INCREMENTAL: "1"\n',
+            "      CARGO_PROFILE_DEV_DEBUG: \"0\"\n",
+        ):
+            diverged = CI_YML.replace(wrapper, wrapper + override, 1)
+            self.assertIn("compile fingerprint lives only in the workflow `env`", self._errors(diverged), override)
+        inline = CI_YML.replace("cargo fetch --locked", "export RUSTFLAGS=-g\n          cargo fetch --locked")
+        self.assertIn("must not set `RUSTFLAGS`", self._errors(inline))
+        dropped = CI_YML.replace('  CARGO_INCREMENTAL: "0"\n', "", 1)
+        self.assertIn("compile fingerprint `CARGO_INCREMENTAL", self._errors(dropped))
+        toolchain = CI_YML.replace(
+            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        with:\n          components: clippy",
+            "dtolnay/rust-toolchain@0000000000000000000000000000000000000000 # 1.98.0\n        with:\n          components: clippy",
+        )
+        self.assertIn("exactly one Rust toolchain", self._errors(toolchain))
+        unwrapped = CI_YML.replace(wrapper, "", 1)
+        self.assertIn("must set `RUSTC_WRAPPER: sccache`", self._errors(unwrapped))
+
+    def test_lint_has_no_serial_compile_tail(self) -> None:
+        # #976: the console audit and Compose smoke run inside the one lint fan-out.
+        tail = CI_YML.replace(
+            "      - name: Save bookworm smoke build (main push only)",
+            "      - name: Console audit\n        run: bash scripts/ci/console_binary_audit.sh\n\n"
+            "      - name: Save bookworm smoke build (main push only)",
+        )
+        self.assertIn("console_binary_audit.sh` exactly once, inside", self._errors(tail))
+        serial = CI_YML.replace("            --cmd 'console=bash scripts/ci/console_binary_audit.sh'\n", "")
+        self.assertIn("console=bash scripts/ci/console_binary_audit.sh", self._errors(serial))
+
+    def test_smoke_container_isolates_cargo_registry_from_host(self) -> None:
+        self.assertEqual(pipeline.validate_smoke_isolation(CI_YML, SMOKE_EDGE), [])
+        for bad_mount in (
+            '-v "${HOME}/.cargo/registry:/usr/local/cargo/registry"',
+            '-v "$HOME/.cargo/registry:/cargo-home"',
+            '-v ~/.cargo/registry:/cargo-home',
+            '--mount type=bind,src=${HOME}/.cargo/registry,dst=/cargo-home',
+        ):
+            mutated = SMOKE_EDGE.replace('-v "${CARGO_HOME_DIR}:/cargo-home"', bad_mount, 1)
+            self.assertNotEqual(mutated, SMOKE_EDGE)
+            errs = "\n".join(pipeline.validate_smoke_isolation(CI_YML, mutated))
+            self.assertIn("must not mount host $HOME/.cargo", errs, bad_mount)
+        legacy_target = SMOKE_EDGE.replace('-v "${CARGO_HOME_DIR}:/cargo-home"', '-v "${CARGO_HOME_DIR}:/usr/local/cargo/registry"', 1)
+        self.assertIn("/usr/local/cargo/registry", "\n".join(pipeline.validate_smoke_isolation(CI_YML, legacy_target)))
+        as_root = SMOKE_EDGE.replace('--user "$(id -u):$(id -g)" ', "", 1)
+        self.assertNotEqual(as_root, SMOKE_EDGE)
+        self.assertIn("must pass `--user`", "\n".join(pipeline.validate_smoke_isolation(CI_YML, as_root)))
+        no_env = SMOKE_EDGE.replace("-e CARGO_HOME=/cargo-home ", "", 1)
+        self.assertIn("isolated CARGO_HOME at /cargo-home", "\n".join(pipeline.validate_smoke_isolation(CI_YML, no_env)))
+        missing_ci_env = CI_YML.replace("          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home\n", "", 1)
+        self.assertIn("must set `GAMJA_SMOKE_CARGO_HOME`", "\n".join(pipeline.validate_smoke_isolation(missing_ci_env, SMOKE_EDGE)))
+        host_ci_env = CI_YML.replace("${{ runner.temp }}/smoke-cargo-home", "$HOME/.cargo/registry", 1)
+        self.assertIn("must not point inside `$HOME/.cargo`", "\n".join(pipeline.validate_smoke_isolation(host_ci_env, SMOKE_EDGE)))
+        chown_reg = CI_YML.replace(
+            "      - name: Save bookworm smoke build (main push only)",
+            '      - name: Fix perms\n        run: sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo/registry"\n\n'
+            "      - name: Save bookworm smoke build (main push only)",
+        )
+        self.assertIn("must not `chown` `$HOME/.cargo/registry`", "\n".join(pipeline.validate_smoke_isolation(chown_reg, SMOKE_EDGE)))
 
     def test_metrics_partition_rejects_dead_override_and_durability_overlap(self) -> None:
         errors = pipeline.validate_metrics_partition(
@@ -253,7 +393,7 @@ class ExecutionTests(unittest.TestCase):
             )
             report = {
                 "job": 1, "units": ["pool"], "packages": ["pool"], "runner_cpus": 4,
-                "phases": [{"phase": "build+list fast packages", "secs": 25.0},
+                "phases": [{"phase": "archive extract", "secs": 7.0},
                            {"phase": "nextest fast packages", "secs": 10.0}],
             }
             (rdir / "job-report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -261,72 +401,91 @@ class ExecutionTests(unittest.TestCase):
                 "test (1)\tRun\t2026-12-10T08:00:0%dZ %s" % (i, line)
                 for i, line in enumerate(
                     ["### test (1): pool", "- Wall **5.0s**", "| nextest fast | 20.0 | 1 | 1 | 0 |",
-                     "| build+list fast | 15.0 | 1 | 1 | 0 |"]
+                     "| archive extract | 9.0 | 1 | 1 | 0 |"]
                 )
             )
             out = pipeline.measure_timings(
-                _timings({"pool": (1.0, 0.0, 0.0)}), [rdir / "job-report.json"], [log], {"pool": 2.0}
+                _timings({"pool": (0.0, 0.0)}), [rdir / "job-report.json"], [log]
             )
             pool = out["units"]["pool"]
             self.assertEqual((pool["fast"], pool["fast_max"]), (16.0, 12.0))
-            self.assertEqual(pool["compile"], 20.0)
+            self.assertNotIn("compile", pool)
+            self.assertEqual(out["archive_extract_secs"], 9.0)
             self.assertEqual(out["runner_cpus"], 4)
 
 
-    def _run_job_with_fake_phases(self, compose_rc: int) -> tuple[int, list[str], list[tuple[str, str]], dict]:
-        """Run cmd_run_job for a job holding a package, deploy and metrics with every phase faked;
-        record phase order and every pair of phases that were in flight at the same time."""
+    def _run_job_with_fake_phases(self, fail_phase: str | None = None) -> tuple[int, list[tuple[str, list[str], dict]], list[tuple[str, str]], dict]:
+        """Run cmd_run_job for a job holding a package, a shard, deploy and metrics with every
+        phase faked; record each phase's command and env and every pair of overlapping phases."""
         lock = threading.Lock()
         active: set[str] = set()
-        order: list[str] = []
+        calls: list[tuple[str, list[str], dict]] = []
         overlaps: list[tuple[str, str]] = []
 
         def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
             with lock:
                 overlaps.extend((name, other) for other in active)
                 active.add(name)
-                order.append(name)
-            time.sleep(0.02)
+                calls.append((name, list(cmd), dict(env or {})))
+            time.sleep(0.01)
             with lock:
                 active.discard(name)
-            return compose_rc if name == "deploy: compose smoke" else 0
+            return 3 if name == fail_phase else 0
 
-        units = ["pool", pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]
+        units = ["pool", "big:1/2", pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]
         plan = {"assignments": [units], "loads_secs": [1.0]}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(pipeline, "load_timings", return_value={}), \
                 mock.patch.object(pipeline, "plan_test_jobs", return_value=plan), \
                 mock.patch.object(pipeline, "runner_cpus", return_value=4), \
-                mock.patch.object(pipeline.shutil, "copy2"), \
+                mock.patch.object(pipeline, "partition_errors", return_value=[]), \
+                mock.patch.object(pipeline, "listed_test_ids", return_value=set()), \
                 mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
-                mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": ""}):
+                mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": "", "RUSTC_WRAPPER": "sccache"}):
             report_out = pathlib.Path(tmp) / "report.json"
             args = argparse.Namespace(
                 timings="unused", job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
-                config_file="unused", compose_smoke=True, report_out=str(report_out),
+                config_file="unused", report_out=str(report_out),
             )
             rc = pipeline.cmd_run_job(args)
             report = json.loads(report_out.read_text(encoding="utf-8"))
-        return rc, order, overlaps, report
+        return rc, calls, overlaps, report
 
-    def test_compose_smoke_never_overlaps_host_cargo_steps(self) -> None:
-        # smoke_edge.sh mounts $HOME/.cargo/registry into a root container cargo build: it must
-        # run after every host Cargo/nextest step (msa-bins, tests, metrics), never beside one.
-        rc, order, overlaps, report = self._run_job_with_fake_phases(compose_rc=0)
+    def test_run_job_runs_only_from_the_archive_under_the_rustc_guard(self) -> None:
+        rc, calls, _, report = self._run_job_with_fake_phases()
         self.assertEqual(rc, 0)
-        self.assertEqual(order[-1], "deploy: compose smoke")
-        self.assertEqual(order.count("deploy: compose smoke"), 1)
-        for phase in ("msa-bins", "nextest fast packages", "nextest durability packages", "metrics: ci_metrics tests"):
-            self.assertIn(phase, order)
-        compose_overlaps = [pair for pair in overlaps if "deploy: compose smoke" in pair]
-        self.assertEqual(compose_overlaps, [])
         self.assertEqual(report["failed"], [])
+        names = [c[0] for c in calls]
+        self.assertEqual(names[0], "archive extract")
+        for phase in ("nextest fast packages", "nextest durability big:1/2", "deploy: deploy render", "metrics: ci_metrics tests"):
+            self.assertIn(phase, names)
+        for name, cmd, env in calls:
+            joined = " ".join(cmd)
+            for token in pipeline.COMPILE_TOKENS:
+                self.assertNotIn(token, joined, name)
+            self.assertNotEqual(cmd[0], "cargo", name)
+            self.assertTrue(env["RUSTC"].endswith("rustc-guard/rustc"), name)
+            self.assertNotIn("RUSTC_WRAPPER", env, name)
+            if cmd[0] == "cargo-nextest":
+                self.assertIn("--binaries-metadata", cmd, name)
+                self.assertNotIn("-p", cmd, name)
+        self.assertEqual(names[-1], "metrics: collect")
 
-    def test_compose_smoke_failure_still_fails_the_job(self) -> None:
-        rc, order, _, report = self._run_job_with_fake_phases(compose_rc=3)
+    def test_archive_extract_failure_fails_the_job_without_running_tests(self) -> None:
+        rc, calls, _, report = self._run_job_with_fake_phases(fail_phase="archive extract")
         self.assertEqual(rc, 1)
-        self.assertIn("compose", report["failed"])
-        self.assertIn("metrics: collect", order)
+        self.assertIn("archive extract", report["failed"])
+        self.assertEqual([c[0] for c in calls], ["archive extract"])
+
+    def test_rustc_guard_fails_any_compile_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = pipeline.rustc_guard_env({"RUSTC_WRAPPER": "sccache", "PATH": "/usr/bin:/bin"}, pathlib.Path(tmp))
+            self.assertNotIn("RUSTC_WRAPPER", env)
+            self.assertEqual(env["RUSTC"], env["CARGO_BUILD_RUSTC"])
+            proc = subprocess.run([env["RUSTC"], "-vV"], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(pipeline.RUSTC_GUARD_MESSAGE, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
