@@ -34,12 +34,16 @@ use std::sync::{
 pub(crate) struct CountingMemTable {
     pub inner: MemTable,
     pub get_calls: AtomicUsize,
+    pub batch_get_calls: AtomicUsize,
     pub query_calls: AtomicUsize,
     pub scan_calls: AtomicUsize,
     pub fail_next_write: AtomicBool,
     pub fail_next_transact: AtomicBool,
     pub last_get_projection: parking_lot::Mutex<Option<String>>,
     pub last_query_projection: parking_lot::Mutex<Option<String>>,
+    pub batch_get_key_counts: parking_lot::Mutex<Vec<usize>>,
+    pub last_batch_get_consistent: parking_lot::Mutex<Option<bool>>,
+    pub last_batch_get_projection: parking_lot::Mutex<Option<String>>,
 }
 
 impl CountingMemTable {
@@ -48,7 +52,33 @@ impl CountingMemTable {
     }
 
     pub fn read_calls(&self) -> usize {
+        self.get_calls.load(Ordering::Acquire) + self.batch_get_calls.load(Ordering::Acquire)
+    }
+
+    pub fn get_calls(&self) -> usize {
         self.get_calls.load(Ordering::Acquire)
+    }
+
+    pub fn batch_get_calls(&self) -> usize {
+        self.batch_get_calls.load(Ordering::Acquire)
+    }
+
+    pub fn reset_read_counts(&self) {
+        self.get_calls.store(0, Ordering::Release);
+        self.batch_get_calls.store(0, Ordering::Release);
+        self.batch_get_key_counts.lock().clear();
+    }
+
+    pub fn batch_get_key_counts(&self) -> Vec<usize> {
+        self.batch_get_key_counts.lock().clone()
+    }
+
+    pub fn last_batch_get_consistent(&self) -> Option<bool> {
+        *self.last_batch_get_consistent.lock()
+    }
+
+    pub fn last_batch_get_projection(&self) -> Option<String> {
+        self.last_batch_get_projection.lock().clone()
     }
 
     pub fn list_calls(&self) -> usize {
@@ -88,6 +118,13 @@ impl TablePort for CountingMemTable {
         self.inner.query(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.batch_get_calls.fetch_add(1, Ordering::AcqRel);
+        let key_count: usize = req.tables.iter().map(|t| t.keys.len()).sum();
+        self.batch_get_key_counts.lock().push(key_count);
+        if let Some(first) = req.tables.first() {
+            *self.last_batch_get_consistent.lock() = Some(first.consistent_read);
+            *self.last_batch_get_projection.lock() = first.projection_expr.clone();
+        }
         self.inner.batch_get(req)
     }
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {

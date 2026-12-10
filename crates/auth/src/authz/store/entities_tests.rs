@@ -1,0 +1,356 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::{
+    authz::{
+        Authorizer, AuthzRequest, DenialEmitter, UpsertNamespaceInput,
+        types::{UpsertPolicyInput, UpsertRoleInput},
+    },
+    test_support::CountingMemTable,
+};
+use contracts::{
+    QuarantineSet,
+    authz::{
+        AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, Decision, DenyReason, Principal,
+        PrincipalKind,
+    },
+    iam_actions::{s3, sts},
+};
+use std::{sync::Arc, time::Duration};
+
+fn allow_policy(action: &str, resource: &str) -> String {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"{resource}"}}]}}"#
+    )
+}
+
+fn trust_policy() -> String {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"{}"}}]}}"#,
+        sts::ASSUME_ROLE
+    )
+}
+
+fn setup_store() -> (Arc<CountingMemTable>, AuthzStore) {
+    let counting = Arc::new(CountingMemTable::default());
+    let store = AuthzStore::new(counting.into_client(), AuthzQuotas::default()).unwrap();
+    (counting, store)
+}
+
+#[test]
+fn load_role_bundle_batches_multi_attachment_cross_namespace_role_with_boundary() -> Result<()> {
+    let (counting, store) = setup_store();
+    let root = ActorAuthority::root();
+
+    for (ns, boundary) in [
+        ("root", None),
+        (
+            "team-a",
+            Some(allow_policy(s3::ALL, "arn:gamja:s3:::team-a-*")),
+        ),
+        (
+            "team-b",
+            Some(allow_policy(s3::GET_OBJECT, "arn:gamja:s3:::team-a-*")),
+        ),
+        (
+            "team-c",
+            Some(allow_policy(s3::PUT_OBJECT, "arn:gamja:s3:::team-c-*")),
+        ),
+    ] {
+        store.upsert_namespace(
+            &root,
+            UpsertNamespaceInput {
+                namespace: ns.to_owned(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: boundary,
+            },
+        )?;
+    }
+
+    let policy_specs = [
+        (
+            "team-b",
+            "p-z",
+            allow_policy(s3::GET_OBJECT, "arn:gamja:s3:::team-a-bucket/*"),
+        ),
+        (
+            "root",
+            "shared-a",
+            allow_policy(s3::LIST_BUCKET, "arn:gamja:s3:::team-a-bucket"),
+        ),
+        (
+            "team-a",
+            "p-m",
+            allow_policy(s3::PUT_OBJECT, "arn:gamja:s3:::team-a-bucket/*"),
+        ),
+        (
+            "team-b",
+            "p-a",
+            allow_policy(s3::HEAD_OBJECT, "arn:gamja:s3:::team-a-bucket/*"),
+        ),
+        (
+            "root",
+            "shared-z",
+            allow_policy(s3::GET_BUCKET_LOCATION, "arn:gamja:s3:::team-a-bucket"),
+        ),
+        (
+            "team-a",
+            "p-1",
+            allow_policy(s3::DELETE_OBJECT, "arn:gamja:s3:::team-a-bucket/*"),
+        ),
+        // Permission boundary in a distinct namespace (only permits GetObject + ListBucket).
+        (
+            "team-c",
+            "pb-read-only",
+            format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{}","{}"],"Resource":"arn:gamja:s3:::team-a-bucket*"}}]}}"#,
+                s3::GET_OBJECT,
+                s3::LIST_BUCKET
+            ),
+        ),
+    ];
+    for (ns, name, json) in &policy_specs {
+        store.upsert_policy(
+            &root,
+            UpsertPolicyInput {
+                namespace: (*ns).to_owned(),
+                name: (*name).to_owned(),
+                description: None,
+                policy_json: json.clone(),
+            },
+        )?;
+    }
+
+    let expected_order = vec![
+        "team-b/p-z".to_owned(),
+        "root/shared-a".to_owned(),
+        "team-a/p-m".to_owned(),
+        "team-b/p-a".to_owned(),
+        "root/shared-z".to_owned(),
+        "team-a/p-1".to_owned(),
+    ];
+    store.upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "team-a".to_owned(),
+            name: "multi-role".to_owned(),
+            description: None,
+            trust_policy_json: trust_policy(),
+            inline_policy_json: None,
+            attached_policies: expected_order.clone(),
+            permission_boundary: Some("team-c/pb-read-only".to_owned()),
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    counting.reset_read_counts();
+    let bundle = store
+        .load_role_bundle("team-a", "multi-role")?
+        .expect("role bundle should exist");
+
+    // 1 GetItem (role) + 2 BatchGets (7 unique policies + 3 unique authoring namespaces).
+    assert_eq!(counting.get_calls(), 1);
+    assert_eq!(counting.batch_get_calls(), 2);
+    assert_eq!(counting.batch_get_key_counts(), vec![7, 3]);
+    assert_eq!(counting.last_batch_get_consistent(), Some(true));
+    assert_eq!(
+        counting.last_batch_get_projection().as_deref(),
+        Some("full_key, val")
+    );
+
+    // Exact reference ordering preserved.
+    let actual_order: Vec<String> = bundle
+        .attached_policies
+        .iter()
+        .map(|p| format!("{}/{}", p.namespace, p.name))
+        .collect();
+    assert_eq!(actual_order, expected_order);
+
+    // Permission boundary and cross-namespace provenance preserved.
+    let pb = bundle
+        .permission_boundary
+        .as_ref()
+        .expect("permission boundary present");
+    assert_eq!(pb.namespace, "team-c");
+    assert_eq!(pb.name, "pb-read-only");
+    let boundary_keys: Vec<&str> = bundle
+        .namespace_boundaries
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(boundary_keys, vec!["root", "team-a", "team-b"]);
+
+    // Verify Authorizer cold effective-set cache miss uses batched reads and preserves decisions.
+    let denials = Arc::new(DenialEmitter::new(Duration::from_secs(60), None));
+    let authorizer = Authorizer::new(
+        Arc::new(store),
+        Arc::new(QuarantineSet::new()),
+        denials,
+        120_000,
+        1 << 20,
+    );
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::team-a:assumed-role/multi-role/sess-1".to_owned(),
+        namespace: "team-a".to_owned(),
+        userid: "u1".to_owned(),
+        role_name: Some("multi-role".to_owned()),
+        role_session_name: Some("sess-1".to_owned()),
+        source_identity: None,
+        issuer: Some("https://idp.test".to_owned()),
+        sub: Some("u1".to_owned()),
+        aud: Vec::new(),
+        tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::SigV4,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })?;
+
+    counting.reset_read_counts();
+    let allow = authorizer.authorize(
+        &principal,
+        &AuthzRequest::new(s3::GET_OBJECT, "arn:gamja:s3:::team-a-bucket/file.txt"),
+    )?;
+    assert_eq!(allow, Decision::Allow);
+    // Cold miss: 2 BatchGets (policies + namespaces), no per-policy serial GetItem loop.
+    assert_eq!(counting.batch_get_calls(), 2);
+    assert!(counting.get_calls() <= 4);
+
+    // PutObject is allowed by team-a/p-m + team-a boundary, but denied by team-c/pb-read-only.
+    counting.reset_read_counts();
+    let deny_by_pb = authorizer.authorize(
+        &principal,
+        &AuthzRequest::new(s3::PUT_OBJECT, "arn:gamja:s3:::team-a-bucket/file.txt"),
+    )?;
+    assert_eq!(deny_by_pb, Decision::Deny(DenyReason::PermissionBoundary));
+    // Warm effective-set cache hit issues zero BatchGets and only epoch/resource checks.
+    assert_eq!(counting.batch_get_calls(), 0);
+    Ok(())
+}
+
+#[test]
+fn load_role_bundle_deduplicates_shared_boundary_and_handles_missing_or_corrupt_records()
+-> Result<()> {
+    let (counting, store) = setup_store();
+    let root = ActorAuthority::root();
+
+    for ns in ["root", "alpha", "beta"] {
+        store.upsert_namespace(
+            &root,
+            UpsertNamespaceInput {
+                namespace: ns.to_owned(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+    }
+
+    // Missing role returns Ok(None) with 1 GetItem and 0 BatchGets.
+    counting.reset_read_counts();
+    assert!(store.load_role_bundle("alpha", "does-not-exist")?.is_none());
+    assert_eq!(counting.get_calls(), 1);
+    assert_eq!(counting.batch_get_calls(), 0);
+
+    // Role with zero attached policies and no boundary skips the policy batch entirely.
+    store.upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "alpha".to_owned(),
+            name: "empty-role".to_owned(),
+            description: None,
+            trust_policy_json: trust_policy(),
+            inline_policy_json: None,
+            attached_policies: Vec::new(),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    counting.reset_read_counts();
+    let empty_bundle = store.load_role_bundle("alpha", "empty-role")?.unwrap();
+    assert!(empty_bundle.attached_policies.is_empty());
+    assert!(empty_bundle.permission_boundary.is_none());
+    assert_eq!(empty_bundle.namespace_boundaries.len(), 1);
+    assert_eq!(counting.get_calls(), 1);
+    assert_eq!(counting.batch_get_calls(), 1);
+    assert_eq!(counting.batch_get_key_counts(), vec![1]);
+
+    // Permission boundary referencing the same policy as an attached policy is fetched once.
+    store.upsert_policy(
+        &root,
+        UpsertPolicyInput {
+            namespace: "alpha".to_owned(),
+            name: "shared-pb".to_owned(),
+            description: None,
+            policy_json: allow_policy(s3::GET_OBJECT, "arn:gamja:s3:::*"),
+        },
+    )?;
+    store.upsert_policy(
+        &root,
+        UpsertPolicyInput {
+            namespace: "beta".to_owned(),
+            name: "deleted-later".to_owned(),
+            description: None,
+            policy_json: allow_policy(s3::LIST_BUCKET, "arn:gamja:s3:::*"),
+        },
+    )?;
+    store.upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "alpha".to_owned(),
+            name: "overlap-role".to_owned(),
+            description: None,
+            trust_policy_json: trust_policy(),
+            inline_policy_json: None,
+            attached_policies: vec![
+                "beta/deleted-later".to_owned(),
+                "alpha/shared-pb".to_owned(),
+            ],
+            permission_boundary: Some("alpha/shared-pb".to_owned()),
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    counting.reset_read_counts();
+    let overlap = store.load_role_bundle("alpha", "overlap-role")?.unwrap();
+    assert_eq!(overlap.attached_policies.len(), 2);
+    assert_eq!(
+        overlap.permission_boundary.as_ref().unwrap().name,
+        "shared-pb"
+    );
+    // 2 unique policy keys (beta/deleted-later + alpha/shared-pb deduplicated), 2 namespaces.
+    assert_eq!(counting.batch_get_key_counts(), vec![2, 2]);
+
+    // Deleting an attached policy omits it and its namespace without failing the bundle load.
+    store.delete_policy(&root, "beta", "deleted-later")?;
+    counting.reset_read_counts();
+    let after_delete = store.load_role_bundle("alpha", "overlap-role")?.unwrap();
+    assert_eq!(after_delete.attached_policies.len(), 1);
+    assert_eq!(after_delete.attached_policies[0].name, "shared-pb");
+    assert!(after_delete.namespace_boundaries.contains_key("alpha"));
+    assert!(!after_delete.namespace_boundaries.contains_key("beta"));
+    assert_eq!(counting.batch_get_key_counts(), vec![2, 1]);
+
+    // Corrupt JSON in a referenced policy fails closed with Error::Corruption.
+    store
+        .authz
+        .save(&policy_key("alpha", "shared-pb"), b"{not-json")?;
+    assert!(matches!(
+        store.load_role_bundle("alpha", "overlap-role"),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}

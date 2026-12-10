@@ -1,15 +1,17 @@
 //! Platform-table persistence adapter for `_gamja.auth.{policies, resource_policies, sessions}`.
 
 use contracts::table::{
-    AttributeValue, ConditionExpr, EnsurePlatformTableSpec, FilterExpr, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableId, TableKey,
-    TransactWriteAction, TransactWriteReq,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, EnsurePlatformTableSpec,
+    FilterExpr, GetItemReq, Item, KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT,
+    PlatformTableClient, QueryReq, TableId, TableKey, TransactWriteAction, TransactWriteReq,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
 #[cfg(test)]
 use contracts::table::{PutItemReq, ReturnValues};
 use model::{ChunkId, Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_BATCH_GET_RETRIES: usize = 4;
 
 pub(crate) type RecordLoader<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>>;
 pub(crate) type RecordVisitor<'a> = dyn FnMut(RecordLoader<'_>) -> Result<()> + 'a;
@@ -267,6 +269,80 @@ impl AuthTable {
             expr_attr_names: BTreeMap::new(),
         })?;
         resp.item.map(Self::take_value).transpose()
+    }
+
+    /// Fetch deduplicated keys via bounded, strongly consistent `BatchGet` chunks.
+    ///
+    /// Retries `unprocessed_keys` up to [`MAX_BATCH_GET_RETRIES`] times and fails closed if any
+    /// remain unprocessed or if any returned item is missing `full_key` or binary `val`.
+    pub(crate) fn load_batch(&self, keys: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let Some(table_id) = self.resolve_ro()? else {
+            return Ok(BTreeMap::new());
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut unique_keys = Vec::with_capacity(keys.len());
+        for key in keys {
+            if seen.insert(key.as_str()) {
+                unique_keys.push(self.table_key(key));
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for chunk in unique_keys.chunks(MAX_BATCH_GET_ITEMS) {
+            let mut pending = chunk.to_vec();
+            for _attempt in 0..=MAX_BATCH_GET_RETRIES {
+                let resp = self.client.tables().batch_get(&BatchGetReq {
+                    tables: vec![BatchGetTableKeys {
+                        table_id,
+                        keys: pending,
+                        consistent_read: true,
+                        projection_expr: Some("full_key, val".to_owned()),
+                        expr_attr_names: BTreeMap::new(),
+                    }],
+                })?;
+                let mut next_pending = Vec::new();
+                for table in resp.tables {
+                    if table.table_id != table_id {
+                        return Err(Error::Corruption(
+                            "auth table batch_get returned unexpected table_id".into(),
+                        ));
+                    }
+                    for item in table.items {
+                        let (full_key, val) = Self::take_key_and_value(item)?;
+                        out.insert(full_key, val);
+                    }
+                    next_pending.extend(table.unprocessed_keys);
+                }
+                if next_pending.is_empty() {
+                    pending = Vec::new();
+                    break;
+                }
+                pending = next_pending;
+            }
+            if !pending.is_empty() {
+                return Err(Error::backend_message(
+                    "auth table batch_get left unprocessed keys",
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn take_key_and_value(mut item: Item) -> Result<(String, Vec<u8>)> {
+        let key = match item.remove("full_key") {
+            Some(AttributeValue::S(key)) => key,
+            _ => {
+                return Err(Error::Corruption(
+                    "auth table item missing string 'full_key'".into(),
+                ));
+            }
+        };
+        let val = Self::take_value(item)?;
+        Ok((key, val))
     }
 
     fn take_value(mut item: Item) -> Result<Vec<u8>> {
