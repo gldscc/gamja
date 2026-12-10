@@ -159,7 +159,10 @@ pub(super) const GATEWAY_REGISTRY_POLICY_JSON: &str = r#"{
       "Sid": "GatewayRegistryPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": "arn:gamja:platform-table:::service/registry/*"
+      "Resource": [
+        "arn:gamja:platform-table:::service/registry/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
+      ]
     },
     {
       "Sid": "GatewayRegistryPlatformTableReadOnly",

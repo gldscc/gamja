@@ -2241,10 +2241,11 @@ fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
 fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_user_tables() {
     const SESSIONS: &str = "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions";
     const TABLE_OP: &str = "arn:gamja:rpc:::/v1/table/op";
-    // Exactly two tracked exceptions; `assert_eq!` below also fails once a listed role loses the
+    // Exactly three tracked exceptions; `assert_eq!` below also fails once a listed role loses the
     // grant, so an exception cannot outlive its fix.
     const PENDING_SESSION_WRITERS: &[&str] = &[
         "gateway-function", // sigee-hub/gamja#961: execution-role STS minting moves to gamja-id.
+        "gateway-registry", // sigee-hub/gamja#978: data-path web-identity role sessions move to gamja-id.
         "gateway-webdav",   // sigee-hub/gamja#962: auth HTTP front door moves off gw-webdav.
     ];
     let gateways: Vec<&str> = builtin::PEER_POLICIES
