@@ -273,41 +273,55 @@ impl CellDurableStore {
             .map_err(SqsError::from_model_error)?;
         let hval = encode_cell_record_ref(&CellKvRecordRef::GroupHead(&head.next))
             .map_err(SqsError::from_model_error)?;
-        let scope_id = u64::from_be_bytes(*qhash);
-
-        let dedup_batch_guard = match expected_dedup_raw {
-            Some(raw) => KvBatchOp::AssertEq(dkey, raw),
-            None => KvBatchOp::AssertAbsent(dkey),
-        };
-        let head_batch_guard = match head.expected_raw {
-            Some(raw) => KvBatchOp::AssertEq(head.key, raw),
-            None => KvBatchOp::AssertAbsent(head.key),
-        };
-        let encoded = encode_tkv1_ops(
-            [
-                KvBatchOp::AssertAbsent(&mkey),
-                dedup_batch_guard,
-                head_batch_guard,
-                KvBatchOp::Put(&mkey, &mval),
-                KvBatchOp::Put(dkey, &dval),
-                KvBatchOp::Put(head.key, &hval),
+        self.commit_guarded_kv_ops(
+            u64::from_be_bytes(*qhash),
+            &[
+                (&mkey, None),
+                (dkey, expected_dedup_raw),
+                (head.key, head.expected_raw),
             ],
-            mkey.len()
-                + mval.len()
-                + dkey.len()
-                + dval.len()
-                + 2 * head.key.len()
-                + hval.len()
-                + expected_dedup_raw.map_or(0, <[u8]>::len)
-                + head.expected_raw.map_or(0, <[u8]>::len)
-                + 96,
+            &[
+                KvOp::Put(&mkey, &mval),
+                KvOp::Put(dkey, &dval),
+                KvOp::Put(head.key, &hval),
+            ],
         )
-        .map_err(SqsError::from_model_error)?;
+    }
+
+    /// Atomically commit `ops` only while every `(key, expected)` guard still holds (`None`
+    /// means absent). Returns `false`, with nothing written, when a concurrent writer won.
+    fn commit_guarded_kv_ops(
+        &self,
+        scope_id: u64,
+        guards: &[(&[u8], Option<&[u8]>)],
+        ops: &[KvOp<'_>],
+    ) -> SqsResult<bool> {
+        let mut batch = Vec::with_capacity(guards.len() + ops.len());
+        let mut size_hint = 32 * (guards.len() + ops.len());
+        for &(key, expected) in guards {
+            size_hint += key.len() + expected.map_or(0, <[u8]>::len);
+            batch.push(match expected {
+                Some(raw) => KvBatchOp::AssertEq(key, raw),
+                None => KvBatchOp::AssertAbsent(key),
+            });
+        }
+        for op in ops {
+            batch.push(match *op {
+                KvOp::Put(k, v) => {
+                    size_hint += k.len() + v.len();
+                    KvBatchOp::Put(k, v)
+                }
+                KvOp::Delete(k) => {
+                    size_hint += k.len();
+                    KvBatchOp::Delete(k)
+                }
+            });
+        }
+        let encoded = encode_tkv1_ops(batch, size_hint).map_err(SqsError::from_model_error)?;
 
         self.durability
             .before_write(scope_id)
             .map_err(SqsError::from_model_error)?;
-
         let committed = match self
             .durability
             .commit_conditional_kv_ops(scope_id, &encoded)
@@ -316,31 +330,21 @@ impl CellDurableStore {
             KvCommitStatus::Committed => true,
             KvCommitStatus::ConditionFailed => false,
             KvCommitStatus::Unbridged => {
-                let dedup_guard = match expected_dedup_raw {
-                    Some(raw) => KvGuard::Equal(dkey, raw),
-                    None => KvGuard::Absent(dkey),
-                };
-                let head_guard = match head.expected_raw {
-                    Some(raw) => KvGuard::Equal(head.key, raw),
-                    None => KvGuard::Absent(head.key),
-                };
+                let kv_guards: Vec<KvGuard<'_>> = guards
+                    .iter()
+                    .map(|&(key, expected)| match expected {
+                        Some(raw) => KvGuard::Equal(key, raw),
+                        None => KvGuard::Absent(key),
+                    })
+                    .collect();
                 self.store
-                    .commit_kv_ops_checked(
-                        &[KvGuard::Absent(&mkey), dedup_guard, head_guard],
-                        &[
-                            KvOp::Put(&mkey, &mval),
-                            KvOp::Put(dkey, &dval),
-                            KvOp::Put(head.key, &hval),
-                        ],
-                        KV_COMMIT_TIMEOUT,
-                    )
+                    .commit_kv_ops_checked(&kv_guards, ops, KV_COMMIT_TIMEOUT)
                     .map_err(SqsError::from_model_error)?
             }
         };
         if !committed {
             return Ok(false);
         }
-
         let gen_num = self
             .store
             .generation()
@@ -349,6 +353,43 @@ impl CellDurableStore {
             .after_commit(scope_id, gen_num)
             .map_err(SqsError::from_model_error)?;
         Ok(true)
+    }
+
+    /// Replace a message record only if it still equals `expected_raw` (from
+    /// [`Self::get_message_raw`]); `false` means a concurrent writer changed or removed it.
+    pub fn update_message_if_eq(
+        &self,
+        qhash: &[u8; 8],
+        msg: &StoredMessageRecord,
+        expected_raw: &[u8],
+    ) -> SqsResult<bool> {
+        let mkey = msg_key(qhash, msg.cell, msg.seq);
+        let mval = encode_cell_record_ref(&CellKvRecordRef::Message(
+            &StoredMessageRecordRef::from(msg),
+        ))
+        .map_err(SqsError::from_model_error)?;
+        self.commit_guarded_kv_ops(
+            u64::from_be_bytes(*qhash),
+            &[(&mkey, Some(expected_raw))],
+            &[KvOp::Put(&mkey, &mval)],
+        )
+    }
+
+    /// Delete a message record only if it still equals `expected_raw`, so exactly one
+    /// concurrent deleter wins and owns releasing the payload.
+    pub fn delete_message_if_eq(
+        &self,
+        qhash: &[u8; 8],
+        cell: u16,
+        seq: u64,
+        expected_raw: &[u8],
+    ) -> SqsResult<bool> {
+        let mkey = msg_key(qhash, cell, seq);
+        self.commit_guarded_kv_ops(
+            u64::from_be_bytes(*qhash),
+            &[(&mkey, Some(expected_raw))],
+            &[KvOp::Delete(&mkey)],
+        )
     }
 
     pub fn update_message(&self, qhash: &[u8; 8], msg: &StoredMessageRecord) -> SqsResult<()> {
@@ -377,6 +418,24 @@ impl CellDurableStore {
             })
             .map_err(SqsError::from_model_error)?;
         Ok(out)
+    }
+
+    /// Read a message record together with its encoded bytes for a guarded rewrite/delete.
+    pub fn get_message_raw(
+        &self,
+        qhash: &[u8; 8],
+        cell: u16,
+        seq: u64,
+    ) -> SqsResult<Option<(StoredMessageRecord, Vec<u8>)>> {
+        let mkey = msg_key(qhash, cell, seq);
+        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
+        snap.get_with(&mkey, |slice| match decode_cell_record(slice)? {
+            CellKvRecord::Message(m) => Ok((*m, slice.to_vec())),
+            CellKvRecord::Dedup(_) | CellKvRecord::GroupHead(_) => {
+                Err(model::Error::corruption("expected SQS message record"))
+            }
+        })
+        .map_err(SqsError::from_model_error)
     }
 
     pub fn get_dedup(&self, dkey: &[u8]) -> SqsResult<Option<StoredDedupRecord>> {
