@@ -123,14 +123,16 @@ impl OverlayMutation<'_> {
     pub(crate) fn write_batch_prefix(&self, ops: &[KvOp<'_>]) -> Result<usize> {
         self.write_batch_inner(
             ops.iter().copied().map(kv_op_parts),
-            BatchMode::Prefix,
+            BatchMode::Prefix { required: 1 },
             |_| Ok(()),
         )
         .map(|outcome| outcome.accepted)
     }
 
     /// Commit fixed namespace operations and as much cleanup as fits. If cleanup must continue,
-    /// the deferred operation is included in the same atomic batch as the namespace operations.
+    /// the deferred operation is included in the same atomic batch when it fits alongside the
+    /// required operations; otherwise it is committed first in its own batch before the required
+    /// operations so restart-safe discoverability never requires spare capacity in a full batch.
     /// Every key, including the deferred key, must be distinct.
     pub(crate) fn write_batch_with_deferred<'a>(
         &self,
@@ -139,7 +141,7 @@ impl OverlayMutation<'_> {
         deferred: KvOp<'a>,
         more: bool,
     ) -> Result<bool> {
-        self.write_batch_inner(
+        let outcome = self.write_batch_inner(
             ops.iter().copied().map(kv_op_parts),
             BatchMode::Deferred {
                 required,
@@ -147,8 +149,21 @@ impl OverlayMutation<'_> {
                 more,
             },
             |_| Ok(()),
-        )
-        .map(|outcome| outcome.deferred)
+        )?;
+        if outcome.needs_precommit {
+            self.write_batch_inner(
+                std::iter::once(kv_op_parts(deferred)),
+                BatchMode::Distinct,
+                |_| Ok(()),
+            )?;
+            self.write_batch_inner(
+                ops.iter().copied().map(kv_op_parts),
+                BatchMode::Prefix { required },
+                |_| Ok(()),
+            )?;
+            return Ok(true);
+        }
+        Ok(outcome.deferred)
     }
 
     /// `inspect` reads the merged pre-write view under the overlay lock, from the same snapshot
@@ -170,6 +185,7 @@ impl OverlayMutation<'_> {
             return Ok(BatchOutcome {
                 accepted: 0,
                 deferred: false,
+                needs_precommit: false,
                 inspected: None,
             });
         }
@@ -213,7 +229,7 @@ impl OverlayMutation<'_> {
         let (accepted, deferred) = match mode {
             BatchMode::Atomic => (ops.len(), None),
             BatchMode::Distinct => (budget.fit(ops.clone(), ops.len(), None)?, None),
-            BatchMode::Prefix => (budget.fit(ops.clone(), 1, None)?, None),
+            BatchMode::Prefix { required } => (budget.fit(ops.clone(), required, None)?, None),
             BatchMode::Deferred {
                 required,
                 deferred,
@@ -222,11 +238,18 @@ impl OverlayMutation<'_> {
                 let all_fit = !more && budget.fit(ops.clone(), required, None)? == ops.len();
                 if all_fit {
                     (ops.len(), None)
+                } else if let Ok(accepted) =
+                    budget.fit_budget(ops.clone(), required, Some(deferred))?
+                {
+                    (accepted, Some(deferred))
                 } else {
-                    (
-                        budget.fit(ops.clone(), required, Some(deferred))?,
-                        Some(deferred),
-                    )
+                    budget.fit(std::iter::once(deferred), 1, None)?;
+                    return Ok(BatchOutcome {
+                        accepted: 0,
+                        deferred: false,
+                        needs_precommit: true,
+                        inspected: None,
+                    });
                 }
             }
         };
@@ -285,6 +308,7 @@ impl OverlayMutation<'_> {
         Ok(BatchOutcome {
             accepted,
             deferred: deferred.is_some(),
+            needs_precommit: false,
             inspected: Some(inspected),
         })
     }
@@ -309,7 +333,9 @@ fn validate_user_key(key: &[u8]) -> Result<()> {
 enum BatchMode<'a, K> {
     Atomic,
     Distinct,
-    Prefix,
+    Prefix {
+        required: usize,
+    },
     Deferred {
         required: usize,
         deferred: (K, Option<&'a [u8]>),
@@ -320,6 +346,7 @@ enum BatchMode<'a, K> {
 struct BatchOutcome<T> {
     accepted: usize,
     deferred: bool,
+    needs_precommit: bool,
     inspected: Option<T>,
 }
 
@@ -342,6 +369,17 @@ impl BatchBudget<'_> {
         required: usize,
         deferred: Option<(K, Option<&'a [u8]>)>,
     ) -> Result<usize> {
+        self.fit_budget(ops, required, deferred)?
+    }
+
+    /// Distinguish write/transfer budget exhaustion (`Ok(Err(limit_err))`) from key validation
+    /// or snapshot read errors (`Err(e)`).
+    fn fit_budget<'a, K: AsRef<[u8]>>(
+        &self,
+        ops: impl Iterator<Item = (K, Option<&'a [u8]>)>,
+        required: usize,
+        deferred: Option<(K, Option<&'a [u8]>)>,
+    ) -> Result<Result<usize>> {
         let mut cost = WriteCost {
             operations: 2,
             bytes: self.catalog_bytes,
@@ -380,20 +418,22 @@ impl BatchBudget<'_> {
         if let Some((key, value)) = deferred {
             cost = cost + key_cost(key.as_ref(), value)?;
         }
-        check_cost(cost, self.limit, self.tkv1_limit)?;
+        if let Err(e) = check_cost(cost, self.limit, self.tkv1_limit) {
+            return Ok(Err(e));
+        }
         let mut accepted = 0;
         for (key, value) in ops {
             let next = cost + key_cost(key.as_ref(), value)?;
             if let Err(e) = check_cost(next, self.limit, self.tkv1_limit) {
                 if accepted < required {
-                    return Err(e);
+                    return Ok(Err(e));
                 }
                 break;
             }
             cost = next;
             accepted += 1;
         }
-        Ok(accepted)
+        Ok(Ok(accepted))
     }
 }
 

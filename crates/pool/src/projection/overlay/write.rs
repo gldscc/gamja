@@ -442,8 +442,9 @@ fn retirement_page(
     Ok(RetirementPage { retired, next })
 }
 
-/// Publish the namespace and inline receipt retirement atomically. A durable per-inode
-/// intent is installed in that same batch if any cleanup remains, never as an afterthought.
+/// Publish the namespace and inline receipt retirement atomically. If cleanup remains, a
+/// durable per-inode intent is included in that batch when budget allows, or committed first
+/// in its own batch so a full namespace batch never loses restart-safe discoverability.
 fn publish_with_retirement(
     view: &BranchOverlayView,
     mutation: &OverlayMutation<'_>,

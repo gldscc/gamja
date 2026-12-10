@@ -428,6 +428,7 @@ fn child_branch_preserves_historical_overlay_receipt_roots_across_parent_overwri
 #[derive(Default)]
 struct RetirementBridge {
     committed: AtomicUsize,
+    last_encoded_bytes: AtomicUsize,
     fail_after: Option<usize>,
     transfer_limit: Option<usize>,
 }
@@ -453,6 +454,8 @@ impl KvDurabilityPort for RetirementBridge {
         if let Some(limit) = self.transfer_limit {
             contracts::storage::check_tkv1_transfer(encoded.len(), limit)?;
         }
+        self.last_encoded_bytes
+            .store(encoded.len(), Ordering::SeqCst);
         self.committed.fetch_add(1, Ordering::SeqCst);
         Ok(false)
     }
@@ -716,5 +719,235 @@ fn append_across_receipt_pages_publishes_once_without_retirement() -> Result<()>
     let after = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
     assert_eq!(after.len(), before.len() + 1);
     assert!(before.iter().all(|id| after.contains(id)));
+    Ok(())
+}
+
+#[test]
+fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("exact-op-cap.img");
+    let pid = ProjectionId::parse("exact-op-cap")?;
+    let parent = BranchId::parse("exact-op-parent")?;
+    let child = BranchId::parse("exact-op-child")?;
+    let actor = ProjectionActor::new("alice", &[]);
+    // With an active child, 2 required keys (unlink: dkey + ikey; overwrite: ikey + rkey)
+    // require 2 overlay puts + 2 history pre-images + 2 fixed metadata puts = 6 ops exactly.
+    let exact_limits = Limits {
+        max_write_operations: 6,
+        ..Limits::default()
+    };
+
+    let (unlink_inode, overwrite_inode, unlink_hist, overwrite_hist);
+    {
+        let pool = Pool::create_image(&image, 64 << 20, Limits::default())?;
+        let proj = pool.projection_store();
+        proj.create_projection(&cow_projection_req(pid.as_str(), parent.as_str())?)?;
+        unlink_inode = proj
+            .create_overlay_file(&pid, ROOT_INODE, "target.bin", 0o644, "alice", &[])?
+            .inode;
+        overwrite_inode = proj
+            .create_overlay_file(&pid, ROOT_INODE, "rewrite.bin", 0o644, "alice", &[])?
+            .inode;
+        for i in 0..5u64 {
+            proj.write_overlay(&pid, unlink_inode, i * 4, &[i as u8; 4], actor)?;
+            proj.write_overlay(&pid, overwrite_inode, i * 4, &[i as u8; 4], actor)?;
+        }
+        unlink_hist = live_overlay_receipt_ops(&pool, &parent, &pid, unlink_inode)?;
+        overwrite_hist = live_overlay_receipt_ops(&pool, &parent, &pid, overwrite_inode)?;
+        BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+            branch_id: child.clone(),
+            parent_branch: Some(parent.clone()),
+            scope: BranchScope::Namespace("exact-op".into()),
+            as_of: None,
+        })?;
+    }
+
+    let expected_overwrite_op;
+    {
+        let pool = Pool::open(std::slice::from_ref(&image), exact_limits.clone())?;
+        // Overwrite at exact 6-op cap with child history succeeds and retires all stale receipts.
+        let full = [b'R'; 20];
+        let proj = pool.projection_store();
+        assert_eq!(
+            proj.write_overlay(&pid, overwrite_inode, 0, &full, actor)?,
+            full.len() as u64
+        );
+        let live_after_overwrite = live_overlay_receipt_ops(&pool, &parent, &pid, overwrite_inode)?;
+        assert_eq!(live_after_overwrite.len(), 1);
+        expected_overwrite_op = live_after_overwrite[0];
+        assert_eq!(read_all(&pool, &pid, overwrite_inode, 20)?, full);
+        assert_eq!(
+            live_overlay_receipt_ops(&pool, &child, &pid, overwrite_inode)?,
+            overwrite_hist
+        );
+
+        // Unlink at exact 6-op cap: batch 1 pre-commits intent (4 ops), batch 2 commits
+        // unlink (6 ops), and batch 3 is interrupted before cleanup drains stale receipts.
+        let bridge = Arc::new(RetirementBridge {
+            fail_after: Some(2),
+            ..Default::default()
+        });
+        let interrupted = pool.projection_store().with_durability(bridge.clone());
+        interrupted.unlink_overlay(&pid, ROOT_INODE, "target.bin", "alice", &[])?;
+        assert_eq!(bridge.committed.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            interrupted.lookup(&pid, ROOT_INODE, "target.bin", "alice", &[]),
+            Err(Error::NotFound)
+        ));
+        let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+        assert_eq!(
+            view.get(&keys::proj_retirement_key(&pid, unlink_inode))?,
+            Some(vec![])
+        );
+        assert_eq!(
+            live_overlay_receipt_ops(&pool, &parent, &pid, unlink_inode)?,
+            unlink_hist
+        );
+    }
+
+    let pool = Pool::open(std::slice::from_ref(&image), exact_limits)?;
+    let proj = pool.projection_store();
+    proj.get_projection(&pid)?;
+    let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+    assert_eq!(
+        view.get(&keys::proj_retirement_key(&pid, unlink_inode))?,
+        None
+    );
+    assert!(live_overlay_receipt_ops(&pool, &parent, &pid, unlink_inode)?.is_empty());
+    assert_eq!(
+        live_overlay_receipt_ops(&pool, &child, &pid, unlink_inode)?,
+        unlink_hist
+    );
+    assert_eq!(
+        live_overlay_receipt_ops(&pool, &child, &pid, overwrite_inode)?,
+        overwrite_hist
+    );
+    let mut expected_roots: HashSet<u128> = unlink_hist.into_iter().chain(overwrite_hist).collect();
+    expected_roots.insert(expected_overwrite_op);
+    assert_eq!(branch_gc_root_ops(&pool)?, expected_roots);
+    Ok(())
+}
+
+#[test]
+fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> Result<()> {
+    for transfer_limited in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("exact-byte-cap.img");
+        let pid = ProjectionId::parse("exact-byte-cap")?;
+        let parent = BranchId::parse("exact-byte-parent")?;
+        let child = BranchId::parse("exact-byte-child")?;
+        let actor = ProjectionActor::new("alice", &[]);
+
+        let (probe_inode, target_inode, probe_hist, target_hist);
+        {
+            let pool = Pool::create_image(&image, 64 << 20, Limits::default())?;
+            let proj = pool.projection_store();
+            proj.create_projection(&cow_projection_req(pid.as_str(), parent.as_str())?)?;
+            probe_inode = proj
+                .create_overlay_file(&pid, ROOT_INODE, "probe1", 0o644, "alice", &[])?
+                .inode;
+            target_inode = proj
+                .create_overlay_file(&pid, ROOT_INODE, "target", 0o644, "alice", &[])?
+                .inode;
+            for i in 0..4u64 {
+                proj.write_overlay(&pid, probe_inode, i * 4, &[i as u8; 4], actor)?;
+                proj.write_overlay(&pid, target_inode, i * 4, &[i as u8; 4], actor)?;
+            }
+            probe_hist = live_overlay_receipt_ops(&pool, &parent, &pid, probe_inode)?;
+            target_hist = live_overlay_receipt_ops(&pool, &parent, &pid, target_inode)?;
+            BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+                branch_id: child.clone(),
+                parent_branch: Some(parent.clone()),
+                scope: BranchScope::Namespace("exact-byte".into()),
+                as_of: None,
+            })?;
+        }
+
+        // Measure the exact encoded size of the 6-op unlink batch on an identical sibling.
+        let exact_tkv1_bytes;
+        {
+            let pool = Pool::open(
+                std::slice::from_ref(&image),
+                Limits {
+                    max_write_operations: 6,
+                    ..Limits::default()
+                },
+            )?;
+            let measure = Arc::new(RetirementBridge {
+                fail_after: Some(2),
+                ..Default::default()
+            });
+            pool.projection_store()
+                .with_durability(measure.clone())
+                .unlink_overlay(&pid, ROOT_INODE, "probe1", "alice", &[])?;
+            assert_eq!(measure.committed.load(Ordering::SeqCst), 2);
+            exact_tkv1_bytes = measure.last_encoded_bytes.load(Ordering::SeqCst);
+        }
+        let exact_logical_bytes = exact_tkv1_bytes - contracts::storage::tkv1_put_batch_bytes(6, 0);
+
+        // Drain probe1's intent cleanly before enforcing the exact byte/transfer cap on target.
+        {
+            let pool = Pool::open(std::slice::from_ref(&image), Limits::default())?;
+            pool.projection_store().get_projection(&pid)?;
+            assert!(live_overlay_receipt_ops(&pool, &parent, &pid, probe_inode)?.is_empty());
+        }
+
+        // Ample operation headroom (128 ops), but zero spare byte/transfer capacity beyond the
+        // fixed unlink batch itself.
+        let byte_limits = Limits {
+            max_write_operations: 128,
+            max_write_bytes: if transfer_limited {
+                Limits::default().max_write_bytes
+            } else {
+                exact_logical_bytes
+            },
+            ..Limits::default()
+        };
+        {
+            let pool = Pool::open(std::slice::from_ref(&image), byte_limits.clone())?;
+            let bridge = Arc::new(RetirementBridge {
+                fail_after: Some(2),
+                transfer_limit: transfer_limited.then_some(exact_tkv1_bytes),
+                ..Default::default()
+            });
+            let interrupted = pool.projection_store().with_durability(bridge.clone());
+            interrupted.unlink_overlay(&pid, ROOT_INODE, "target", "alice", &[])?;
+            assert_eq!(bridge.committed.load(Ordering::SeqCst), 2);
+            assert!(matches!(
+                interrupted.lookup(&pid, ROOT_INODE, "target", "alice", &[]),
+                Err(Error::NotFound)
+            ));
+            let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+            assert_eq!(
+                view.get(&keys::proj_retirement_key(&pid, target_inode))?,
+                Some(vec![])
+            );
+            assert_eq!(
+                live_overlay_receipt_ops(&pool, &parent, &pid, target_inode)?,
+                target_hist
+            );
+        }
+
+        let pool = Pool::open(std::slice::from_ref(&image), byte_limits)?;
+        let resume_bridge = Arc::new(RetirementBridge {
+            transfer_limit: transfer_limited.then_some(exact_tkv1_bytes),
+            ..Default::default()
+        });
+        pool.projection_store()
+            .with_durability(resume_bridge)
+            .get_projection(&pid)?;
+        let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+        assert_eq!(
+            view.get(&keys::proj_retirement_key(&pid, target_inode))?,
+            None
+        );
+        assert!(live_overlay_receipt_ops(&pool, &parent, &pid, target_inode)?.is_empty());
+        assert_eq!(
+            live_overlay_receipt_ops(&pool, &child, &pid, target_inode)?,
+            target_hist
+        );
+        let expected_roots: HashSet<u128> = probe_hist.into_iter().chain(target_hist).collect();
+        assert_eq!(branch_gc_root_ops(&pool)?, expected_roots);
+    }
     Ok(())
 }
