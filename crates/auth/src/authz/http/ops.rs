@@ -21,6 +21,7 @@ use contracts::authz::{
     AuthMethod, AuthenticatedPrincipalSpec, Decision, PolicyKind, Principal, PrincipalKind,
     canonical_role_key, format_assumed_role_user_arn, parse_arn, validate_namespace,
 };
+use contracts::iam_actions::iam;
 use http::Response;
 use http_body_util::Full;
 use model::{Error, Result};
@@ -366,7 +367,7 @@ impl Authority {
                 .run_authz_blocking(move || {
                     authorizer.authorize(
                         &cp_owned,
-                        &AuthzRequest::new("iam:SimulatePrincipalPolicy", &ra_owned),
+                        &AuthzRequest::new(iam::SIMULATE_PRINCIPAL_POLICY, &ra_owned),
                     )
                 })
                 .await?;
