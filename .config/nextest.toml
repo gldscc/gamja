@@ -96,6 +96,7 @@ threads-required = 2
 
 [profile.fast]
 slow-timeout = { period = "5s", terminate-after = 20 }
+junit.path = "junit.xml"
 # BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
 default-filter = """
 all() - (
@@ -178,6 +179,7 @@ default-filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | t
 
 [profile.durability]
 slow-timeout = { period = "15s", terminate-after = 12 }
+junit.path = "junit.xml"
 # BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
 default-filter = """
 (package(volume) & binary(integration) & (

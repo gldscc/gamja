@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   schedule:
     # Nightly soak at 18:00 UTC (03:00 KST).
     - cron: "0 18 * * *"
@@ -19,8 +20,29 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  FAST_SHARDS: "12"
+  DURABILITY_SHARDS: "4"
 
 jobs:
+  review-signal-reset:
+    name: Review signal (reset)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'sigee-min' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["opened","reopened","synchronize","ready_for_review","converted_to_draft"]'), github.event.action)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove ready-for-review label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "ready-for-review" || true
+
   fmt:
     name: Format (cargo fmt)
     if: github.event_name != 'schedule'
@@ -56,6 +78,47 @@ jobs:
         with:
           command: check advisories licenses bans sources
 
+  ui-dist:
+    name: Dashboard UI dist (cached)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: ui-cache
+        name: Cache built dashboard UI dist
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/dashboard/ui/dist-user
+            crates/dashboard/ui/dist-admin
+          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
+
+      - name: Setup Node.js (on ui-dist cache miss)
+        if: steps.ui-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/dashboard/web/package-lock.json
+
+      - name: Build & verify dashboard UI dist (on cache miss)
+        if: steps.ui-cache.outputs.cache-hit != 'true'
+        run: |
+          npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+          npm --prefix crates/dashboard/web run build:verify
+
+      - name: Upload built dashboard UI assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          path: |
+            crates/dashboard/ui/dist-user
+            crates/dashboard/ui/dist-admin
+          if-no-files-found: error
+          retention-days: 1
+
   web:
     name: Console Web (typecheck, build, test)
     if: github.event_name != 'schedule'
@@ -76,44 +139,66 @@ jobs:
         name: Install dashboard web dependencies
         run: npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
 
-      - name: Typecheck dashboard web
+      - name: Run Console Web checks (typecheck, build:verify, test, sticky-comment, audit)
         if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
-        run: npm --prefix crates/dashboard/web run typecheck
+        run: |
+          set -euo pipefail
+          npm --prefix crates/dashboard/web run typecheck &
+          pid_tc=$!
+          npm --prefix crates/dashboard/web run build:verify &
+          pid_build=$!
+          node --test scripts/ci/test_sticky_comment.mjs &
+          pid_sticky=$!
+          npm --prefix crates/dashboard/web audit --audit-level=high &
+          pid_audit=$!
 
-      - id: build-web
-        name: Build & verify dashboard web dist (user + admin)
-        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
-        run: npm --prefix crates/dashboard/web run build:verify
+          fail=0
+          wait "$pid_build" || fail=1
+          if [[ "$fail" -eq 0 ]]; then
+            npm --prefix crates/dashboard/web run test || fail=1
+          fi
+          wait "$pid_tc" || fail=1
+          wait "$pid_sticky" || fail=1
+          wait "$pid_audit" || fail=1
+          exit "$fail"
 
-      - name: Run dashboard web Vitest suite
-        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
-        run: npm --prefix crates/dashboard/web run test
-
-      - name: Run CI sticky-comment script unit tests
-        if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
-        run: node --test scripts/ci/test_sticky_comment.mjs
-
-      - name: Audit crates/dashboard/web lockfile (--audit-level=high)
-        if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
-        run: npm --prefix crates/dashboard/web audit --audit-level=high
-
-      - name: Upload built dashboard UI assets
-        if: ${{ !cancelled() && steps.build-web.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: dashboard-ui-dist
-          path: |
-            crates/dashboard/ui/dist-user
-            crates/dashboard/ui/dist-admin
-          if-no-files-found: error
-          retention-days: 1
-
-  lint:
-    name: Lint (DAG + clippy)
-    needs: [web]
+  dag:
+    name: Cargo DAG & workflow SSOT
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+
+      - name: Restore Cargo registry and git dependencies (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Verify 11-binary MSA Cargo DAG isolation and workflow SSOT
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          bash scripts/ci/dag.sh
+          python3 scripts/ci/pipeline.py check-workflow
+
+  clippy:
+    name: Clippy (${{ matrix.group }})
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [core-storage, data-engines, protocols, core-apps, gateway-apps]
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       RUSTC_WRAPPER: sccache
@@ -121,12 +206,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download built dashboard UI assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: dashboard-ui-dist
-          path: crates/dashboard/ui
 
       - name: Install lld linker
         run: |
@@ -137,8 +216,8 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache Cargo registry and git dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Cargo registry and git dependencies (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -151,13 +230,11 @@ jobs:
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      - name: Verify 11-binary MSA Cargo DAG isolation
+      - name: Run group clippy (-D warnings)
         run: |
-          cargo fetch --locked
-          bash scripts/ci/dag.sh
-
-      - name: Run workspace clippy (-D warnings)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+          set -euo pipefail
+          read -r -a pkg_args <<< "$(python3 scripts/ci/pipeline.py clippy-groups --group "${{ matrix.group }}")"
+          cargo clippy --locked --all-targets "${pkg_args[@]}" -- -D warnings
 
       - name: Show sccache statistics
         if: always()
@@ -166,15 +243,92 @@ jobs:
             sccache --show-stats
           fi
 
-  test-and-deploy:
-    name: Test & Deploy (fast, durability, helm, compose)
-    needs: [web]
+  clippy-ui:
+    name: Clippy (ui-apps)
+    needs: [ui-dist]
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      pull-requests: write
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download built dashboard UI assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          path: crates/dashboard/ui
+
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        with:
+          components: clippy
+
+      - name: Restore Cargo registry and git dependencies (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Configure sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Run ui-apps clippy (-D warnings)
+        run: |
+          set -euo pipefail
+          read -r -a pkg_args <<< "$(python3 scripts/ci/pipeline.py clippy-groups --group ui-apps)"
+          cargo clippy --locked --all-targets "${pkg_args[@]}" -- -D warnings
+
+      - name: Show sccache statistics
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+          fi
+
+  lint:
+    name: Lint (DAG + clippy)
+    needs: [dag, clippy, clippy-ui]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all lint jobs succeeded
+        env:
+          RES_DAG: ${{ needs.dag.result }}
+          RES_CLIPPY: ${{ needs.clippy.result }}
+          RES_CLIPPY_UI: ${{ needs.clippy-ui.result }}
+        run: |
+          set -euo pipefail
+          echo "dag=${RES_DAG} clippy=${RES_CLIPPY} clippy-ui=${RES_CLIPPY_UI}"
+          for pair in "dag:${RES_DAG}" "clippy:${RES_CLIPPY}" "clippy-ui:${RES_CLIPPY_UI}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Required lint gate failed: ${job} ended with '${res}'"
+              exit 1
+            fi
+          done
+
+  build-tests:
+    name: Build nextest archive & MSA binaries
+    needs: [ui-dist]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       RUSTC_WRAPPER: sccache
@@ -187,8 +341,6 @@ jobs:
           if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
             echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
             sudo rm -rf /usr/local/lib/android
-          else
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (>= 16 GiB); skipping disk cleanup"
           fi
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
@@ -197,23 +349,13 @@ jobs:
       - name: Download built dashboard UI assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist
+          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
           path: crates/dashboard/ui
 
-      - name: Install system tools and Function sandbox (lld, ruby, Bubblewrap)
+      - name: Install lld linker
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-function-sandbox.sh lld ruby
-
-      - name: Install Helm v4.3.1
-        run: |
-          set -euo pipefail
-          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
-          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
-          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
-          sudo tar -xzf "${helm_tar}" --strip-components=1 -C /usr/local/bin linux-amd64/helm
-          rm -f "${helm_tar}"
-          sudo chmod 0755 /usr/local/bin/helm
+          sudo apt-get install -y --no-install-recommends lld
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
@@ -222,8 +364,9 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo registry and git dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cargo-cache
+        name: Restore Cargo registry and git dependencies (read-only on PR)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -236,30 +379,210 @@ jobs:
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      - name: Environment diagnostics
+      - name: Build MSA binaries and nextest archive
         run: |
-          uname -a
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-          rustc --version
-          cargo nextest --version
-          helm version
-          docker compose version
-          ruby --version
-          python3 --version
+          set -euo pipefail
+          cargo build --locked --workspace --bins
+          cargo nextest archive \
+            --config-file .config/nextest.toml \
+            --locked \
+            --workspace \
+            --archive-file "$RUNNER_TEMP/gamja-nextest.tar.zst"
+          ls -lh "$RUNNER_TEMP/gamja-nextest.tar.zst"
 
-      - id: build-workspace
-        name: Build workspace tests and 15 MSA binaries
-        run: cargo build --locked --workspace --bins --tests
+      - name: Verify nextest partition completeness (fast + durability)
+        run: |
+          python3 scripts/ci/pipeline.py verify-partitions \
+            --archive "$RUNNER_TEMP/gamja-nextest.tar.zst" \
+            --config-file .config/nextest.toml \
+            --fast-shards "$FAST_SHARDS" \
+            --durability-shards "$DURABILITY_SHARDS"
+
+      - name: Stage MSA binaries and gamja-ci-metrics
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/msa-bins"
+          for bin in \
+            gamja gamja-controller gamja-agent gamja-console gamja-autopilot \
+            gamja-gw-s3 gamja-gw-nfs gamja-gw-registry gamja-gw-webdav \
+            gamja-gw-function gamja-gw-table gamja-gw-sqs gamja-gw-rdb \
+            gamja-id gamja-edge gamja-csi gamja-ci-metrics; do
+            cp -a "target/debug/${bin}" "$RUNNER_TEMP/msa-bins/${bin}"
+          done
+
+      - name: Save Cargo registry cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Upload nextest archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-archive-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gamja-nextest.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload staged MSA binaries artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: msa-bins-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msa-bins
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Show sccache statistics
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+          fi
+
+  test-fast:
+    name: Nextest fast (${{ matrix.shard }}/12)
+    needs: [build-tests]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Function sandbox (Bubblewrap)
+        run: |
+          sudo apt-get update
+          bash scripts/ci/setup-function-sandbox.sh
+
+      - name: Install cargo-nextest v0.9.152
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Download nextest archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nextest-archive-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Run fast shard ${{ matrix.shard }}/${{ env.FAST_SHARDS }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
+          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
+            python3 scripts/ci/pipeline.py run-shard \
+              --archive "$RUNNER_TEMP/gamja-nextest.tar.zst" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --extract-dir "$RUNNER_TEMP/nextest-extract" \
+              --config-file .config/nextest.toml \
+              --profile fast \
+              --shard "${{ matrix.shard }}" \
+              --total-shards "$FAST_SHARDS" \
+              --report-out "$RUNNER_TEMP/shard-timing.json"
+          rm -rf "$RUNNER_TEMP/gamja-fast"
+
+      - name: Upload shard JUnit & timing report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-timings-fast-s${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shard-timing.json
+            ${{ runner.temp }}/nextest-extract/target/nextest/fast/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  test-durability:
+    name: Nextest durability (${{ matrix.shard }}/4)
+    needs: [build-tests]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Function sandbox (Bubblewrap)
+        run: |
+          sudo apt-get update
+          bash scripts/ci/setup-function-sandbox.sh
+
+      - name: Install cargo-nextest v0.9.152
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Download nextest archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nextest-archive-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Run durability shard ${{ matrix.shard }}/${{ env.DURABILITY_SHARDS }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
+          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
+            python3 scripts/ci/pipeline.py run-shard \
+              --archive "$RUNNER_TEMP/gamja-nextest.tar.zst" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --extract-dir "$RUNNER_TEMP/nextest-extract" \
+              --config-file .config/nextest.toml \
+              --profile durability \
+              --shard "${{ matrix.shard }}" \
+              --total-shards "$DURABILITY_SHARDS" \
+              --report-out "$RUNNER_TEMP/shard-timing.json"
+          rm -rf "$RUNNER_TEMP/gamja-durability"
+
+      - name: Upload shard JUnit & timing report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-timings-durability-s${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shard-timing.json
+            ${{ runner.temp }}/nextest-extract/target/nextest/durability/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  metrics:
+    name: CI metrics & baseline compare
+    needs: [build-tests]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download staged MSA binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: msa-bins-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msa-bins
 
       - id: collect-ci-metrics
         name: Collect deterministic CI metrics
-        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
           set -euo pipefail
-          ./target/debug/gamja-ci-metrics --json-out "$RUNNER_TEMP/hotpath-metrics.json"
+          chmod +x "$RUNNER_TEMP/msa-bins/"*
+          "$RUNNER_TEMP/msa-bins/gamja-ci-metrics" --json-out "$RUNNER_TEMP/hotpath-metrics.json"
           python3 scripts/ci/metrics.py collect \
             --hotpath "$RUNNER_TEMP/hotpath-metrics.json" \
-            --bin-dir "$PWD/target/debug" \
+            --bin-dir "$RUNNER_TEMP/msa-bins" \
             --cargo-lock Cargo.lock \
             --commit "$GITHUB_SHA" \
             --out "$RUNNER_TEMP/metrics-current.json"
@@ -283,7 +606,7 @@ jobs:
         if: ${{ !cancelled() && steps.stage-metrics-baseline.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ci-metrics-baseline
+          name: ci-metrics-baseline-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/metrics-baseline/metrics-baseline.json
           if-no-files-found: error
           retention-days: 7
@@ -368,60 +691,59 @@ jobs:
               });
             }
 
-      - name: Run fast workspace test suite
-        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
-          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
-            cargo nextest run \
-              --config-file .config/nextest.toml \
-              --locked \
-              --workspace \
-              --profile fast \
-              --no-fail-fast
-          rm -rf "$RUNNER_TEMP/gamja-fast"
+  deploy-check:
+    name: Deploy render & script smoke
+    needs: [build-tests]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Run real-sync durability and MSA E2E test suite
-        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
+      - name: Install Ruby
         run: |
-          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
-            cargo nextest run \
-              --config-file .config/nextest.toml \
-              --locked \
-              --workspace \
-              --profile durability \
-              --no-fail-fast
-          rm -rf "$RUNNER_TEMP/gamja-durability"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ruby
+
+      - id: helm-cache
+        name: Cache Helm v4.3.1 binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/helm
+          key: helm-v4.3.1-${{ runner.os }}
+
+      - name: Install Helm v4.3.1 (on cache miss)
+        if: steps.helm-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
+          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
+          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
+          tar -xzf "${helm_tar}" --strip-components=1 -C "$HOME/.local/bin" linux-amd64/helm
+          rm -f "${helm_tar}"
+          chmod 0755 "$HOME/.local/bin/helm"
+
+      - name: Download staged MSA binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: msa-bins-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msa-bins
 
       - name: Run MSA deploy render checks and CLI/script smoke
-        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          chmod +x "$RUNNER_TEMP/msa-bins/"*
           bash scripts/ci/run.sh --help >/dev/null
           python3 scripts/ci/affected.py list --json >/dev/null
-          python3 -m unittest scripts/ci/test_metrics.py
-          # Regenerate deploy/seccomp/gamja-io_uring.json from the pinned Moby profile and diff it.
+          python3 -m unittest scripts/ci/test_metrics.py scripts/ci/test_pipeline.py
           python3 scripts/ci/seccomp_profile.py --check
-          GAMJA_BIN_DIR="$PWD/target/debug" python3 scripts/ci/deploy.py
+          GAMJA_BIN_DIR="$RUNNER_TEMP/msa-bins" python3 scripts/ci/deploy.py
 
-      - name: Show sccache statistics
-        if: always()
-        run: |
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats
-          fi
-
-  # #646 Compose data-plane smoke: Caddy :443 -> gamja-edge-data -> cluster-mTLS gateways.
-  # Runs in parallel and is NOT a required check yet (no continue-on-error: a failure is visible).
-  # TODO(#884): fold into the Test & Deploy aggregate gate once that lands.
-  # Binaries: test-and-deploy's debug bins are built against the runner's glibc (newer than the
-  # bookworm runtime images), so smoke_edge.sh compiles all eleven (incl. the gamja CLI) once
-  # inside the edge Dockerfile's `toolchain` stage (pinned bookworm Rust + cmake) and reuses that
-  # build for every image. The stack uses the production compose files unchanged, so the
-  # data-plane services run under deploy/seccomp/gamja-io_uring.json (io_uring on Docker >= 25).
   deploy-smoke:
     name: Deploy smoke (Compose edge-data mTLS)
-    needs: [web]
+    needs: [ui-dist]
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -451,7 +773,7 @@ jobs:
         if: steps.filter.outputs.run == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dashboard-ui-dist
+          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
           path: crates/dashboard/ui
 
       - name: Cache bookworm smoke build
@@ -475,6 +797,89 @@ jobs:
       - name: Restore cache ownership (containerized build writes as root)
         if: always() && steps.filter.outputs.run == 'true'
         run: sudo chown -R "$(id -u):$(id -g)" target/smoke-bookworm "$HOME/.cargo/registry" || true
+
+  test-and-deploy:
+    name: Test & Deploy (fast, durability, helm, compose)
+    needs: [build-tests, test-fast, test-durability, metrics, deploy-check, deploy-smoke]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all test, metrics, and deploy jobs succeeded
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RES_BUILD: ${{ needs.build-tests.result }}
+          RES_FAST: ${{ needs.test-fast.result }}
+          RES_DUR: ${{ needs.test-durability.result }}
+          RES_METRICS: ${{ needs.metrics.result }}
+          RES_DEPLOY_CHECK: ${{ needs.deploy-check.result }}
+          RES_DEPLOY_SMOKE: ${{ needs.deploy-smoke.result }}
+        run: |
+          set -euo pipefail
+          echo "build-tests=${RES_BUILD} test-fast=${RES_FAST} test-durability=${RES_DUR} metrics=${RES_METRICS} deploy-check=${RES_DEPLOY_CHECK} deploy-smoke=${RES_DEPLOY_SMOKE}"
+          for pair in \
+            "build-tests:${RES_BUILD}" \
+            "test-fast:${RES_FAST}" \
+            "test-durability:${RES_DUR}" \
+            "metrics:${RES_METRICS}" \
+            "deploy-check:${RES_DEPLOY_CHECK}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Required Test & Deploy gate failed: ${job} ended with '${res}'"
+              exit 1
+            fi
+          done
+          if [[ "${RES_DEPLOY_SMOKE}" != "success" ]]; then
+            if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${RES_DEPLOY_SMOKE}" == "skipped" ]]; then
+              echo "deploy-smoke skipped on workflow_dispatch (expected)."
+            else
+              echo "::error::Required Test & Deploy gate failed: deploy-smoke ended with '${RES_DEPLOY_SMOKE}'"
+              exit 1
+            fi
+          fi
+
+  review-signal:
+    name: Review signal (ready-for-review)
+    needs: [fmt, web, lint, test-and-deploy]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'sigee-min' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.fmt.result == 'success' &&
+      needs.web.result == 'success' &&
+      needs.lint.result == 'success' &&
+      needs.test-and-deploy.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Mark PR ready and add ready-for-review label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pr_json="$(gh pr view "$PR_NUMBER" -R "$REPO" --json headRefOid,isDraft,labels)"
+          head_oid="$(printf '%s' "$pr_json" | jq -r '.headRefOid')"
+          if [[ "$head_oid" != "$EXPECTED_SHA" ]]; then
+            echo "Stale run: PR head is ${head_oid}, expected ${EXPECTED_SHA}; skipping."
+            exit 0
+          fi
+          is_draft="$(printf '%s' "$pr_json" | jq -r '.isDraft')"
+          if [[ "$is_draft" == "true" ]]; then
+            gh pr ready "$PR_NUMBER" -R "$REPO"
+          fi
+          has_label="$(printf '%s' "$pr_json" | jq -r '[.labels[].name] | index("ready-for-review") != null')"
+          if [[ "$has_label" == "true" ]]; then
+            echo "Label ready-for-review already present; skipping."
+            exit 0
+          fi
+          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "ready-for-review"
 
   heavy-nightly:
     name: Heavy Nightly Soak & Real-Disk Durability
