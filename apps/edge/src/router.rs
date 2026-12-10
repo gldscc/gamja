@@ -151,8 +151,8 @@ pub struct RequestMeta<'a> {
 /// denies them, so the public ingress rejects them on the data host.
 ///
 /// Yields `(rule, included)`: included rules first, then the exceptions that stay on
-/// `--role data`. `gamja-edge control-paths` prints it so every deploy surface (Caddy, Helm
-/// Ingress) is parity-checked against this router instead of a hand-copied list.
+/// `--role data`. `gamja-edge control-paths` prints it so Helm Ingress is parity-checked
+/// against this router instead of a hand-copied list.
 pub fn control_only_path_rules() -> impl Iterator<Item = (PathRule, bool)> {
     CONTROL_ONLY_PATHS
         .iter()

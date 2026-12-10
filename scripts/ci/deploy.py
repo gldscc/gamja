@@ -14,7 +14,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deploy_edge import (  # noqa: E402
-    check_caddy_edge_routes,
     check_edge_compose_argv,
     check_edge_data_only_ingress,
     check_edge_services,
@@ -170,7 +169,6 @@ def check_component_manifest():
         "deploy/controller": ctrl_values,
         "deploy/helm/charts/csi": csi_values,
     }
-    caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text(encoding="utf-8")
 
     for comp in MANIFEST["components"]:
         cid = comp["id"]
@@ -230,10 +228,6 @@ def check_component_manifest():
         elif cid == "controller":
             if int(ctrl_values["ports"]["rpc"]) != comp["ports"]["rpc"] or int(ctrl_values["ports"]["metrics"]) != comp["ports"]["metrics"]:
                 raise SystemExit(f"deploy/controller/values.yaml ports {ctrl_values['ports']} != SSOT {comp['ports']}")
-
-        upstream = comp.get("caddyUpstream")
-        if upstream and upstream not in caddy:
-            raise SystemExit(f"Caddyfile missing SSOT upstream {upstream} for component {cid}")
 
     check_release_workflow()
     check_run_sh_manifest_smoke()
@@ -478,9 +472,8 @@ def check_compose_host_port_overrides(compose: list[str]):
     override_env = clean_gamja_env()
     override_env.update({
         "GAMJA_HTTPS_PORT": "18443",
-        "GAMJA_NFS_PORT": "12049",
-        "GAMJA_EDGE_DATA_HTTPS_PORT": "18444",
         "GAMJA_EDGE_CONTROL_HTTPS_PORT": "18445",
+        "GAMJA_NFS_PORT": "12049",
     })
     rendered = json.loads(
         run(
@@ -490,10 +483,13 @@ def check_compose_host_port_overrides(compose: list[str]):
         )
     )
     svcs = rendered["services"]
-    proxy_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-proxy"].get("ports") or []]
+    data_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-edge-data"].get("ports") or []]
+    control_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-edge-control"].get("ports") or []]
     nfs_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-gw-nfs"].get("ports") or []]
-    if proxy_ports != [("18443", 8443)]:
-        raise SystemExit(f"Compose host-port override: expected gamja-proxy 18443->8443, got {proxy_ports}")
+    if data_ports != [("18443", 8443)]:
+        raise SystemExit(f"Compose host-port override: expected gamja-edge-data 18443->8443, got {data_ports}")
+    if control_ports != [("18445", 8443)]:
+        raise SystemExit(f"Compose host-port override: expected gamja-edge-control 18445->8443, got {control_ports}")
     if nfs_ports != [("12049", 2049)]:
         raise SystemExit(f"Compose host-port override: expected gamja-gw-nfs 12049->2049, got {nfs_ports}")
     check_compose_internal_ports("host-port-override", svcs)
@@ -506,11 +502,11 @@ def check_compose_host_port_overrides(compose: list[str]):
         )
     )
     edge_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-data"].get("ports") or []]
-    if edge_ports != [("18444", 8443)]:
-        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-data 18444->8443, got {edge_ports}")
-    control_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-control"].get("ports") or []]
-    if control_ports != [("18445", 8443)]:
-        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-control 18445->8443, got {control_ports}")
+    if edge_ports != [("18443", 8443)]:
+        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-data 18443->8443, got {edge_ports}")
+    direct_control_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-control"].get("ports") or []]
+    if direct_control_ports != [("18445", 8443)]:
+        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-control 18445->8443, got {direct_control_ports}")
     check_compose_internal_ports("direct-host-port-override", direct["services"])
     print("Compose host-port overrides: published host ports override cleanly without mutating internal listener ports")
 
@@ -520,12 +516,13 @@ def check_docker(bin_dir: Path):
     check_component_manifest()
     check_controller_configs(bin_dir)
 
-    check_caddy_edge_routes((DOCKER_DIR / "proxy" / "Caddyfile").read_text(), bin_dir)
+    if (DOCKER_DIR / "proxy").exists():
+        raise SystemExit("deploy/docker/proxy must remain physically deleted (#648 hard-cut)")
 
     compose = compose_command()
     profiles = [
-        ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-proxy", "gamja-edge-data", "gamja-edge-control"}),
-        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-autopilot", "gamja-gw-s3", "gamja-proxy", "gamja-edge-data", "gamja-edge-control"}),
+        ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-edge-data", "gamja-edge-control"}),
+        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-autopilot", "gamja-gw-s3", "gamja-edge-data", "gamja-edge-control"}),
         ("init", ["-f", "compose.yaml", "--profile", "init"], set(), {"init-storage", "init-controller"}),
         ("nfs", ["-f", "compose.yaml", "--profile", "nfs"], {"gamja-gw-nfs"}, {"gamja-gw-nfs"}),
         ("registry", ["-f", "compose.yaml", "--profile", "registry"], set(), {"gamja-gw-registry"}),
@@ -557,20 +554,16 @@ def check_docker(bin_dir: Path):
         missing_svcs = expected_services - set(services)
         if missing_svcs:
             raise SystemExit(f"Compose {label}: missing expected services: {sorted(missing_svcs)}")
-        if label == "direct" and {"gamja-controller", "gamja-proxy"} & set(services):
-            raise SystemExit("Compose direct: gamja-controller and gamja-proxy must NOT be active in direct bypass mode")
+        if "gamja-proxy" in services:
+            raise SystemExit(f"Compose {label}: legacy gamja-proxy service must not exist (#648 hard-cut)")
+        if label == "direct" and "gamja-controller" in services:
+            raise SystemExit("Compose direct: gamja-controller must NOT be active in direct bypass mode")
 
-        # 2. Verify strict 4-Port exposure: ONLY gamja-proxy (:443 -> 8443) and optional gamja-gw-nfs (:2049 -> 2049) publish host ports.
+        # 2. Verify strict port exposure: ONLY gamja-edge-data (:443 -> 8443), gamja-edge-control
+        #    (:8445 -> 8443), and optional gamja-gw-nfs (:2049 -> 2049) publish host ports.
         for svc_name, svc in services.items():
             ports = svc.get("ports") or []
-            if svc_name == "gamja-proxy":
-                published = [(str(p.get("published")), int(p["target"])) for p in ports]
-                if published != [("443", 8443)]:
-                    raise SystemExit(f"Compose {label}: gamja-proxy must publish only 443->8443, got {published}")
-                svc_nets = set((svc.get("networks") or {}).keys())
-                if "gamja-internal" in svc_nets:
-                    raise SystemExit(f"Compose {label}: gamja-proxy must NEVER attach to gamja-internal")
-            elif svc_name in ("gamja-edge-data", "gamja-edge-control"):
+            if svc_name in ("gamja-edge-data", "gamja-edge-control"):
                 pass  # checked by check_edge_services
             elif svc_name == "gamja-gw-nfs" and svc_name in nfs_enabled:
                 published = [(str(p.get("published")), int(p["target"])) for p in ports]

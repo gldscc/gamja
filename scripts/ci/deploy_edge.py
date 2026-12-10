@@ -1,7 +1,8 @@
-"""#646/#647 deploy assertions: every gateway and console is reachable only through gamja-edge.
+"""#646/#647/#648 deploy assertions: every gateway and console is reachable only through gamja-edge.
 
-Used by deploy.py for the Compose (Caddyfile + rendered services) and Helm (Ingress, edge-data
-config, NetworkPolicy) checks, and to run every deployed gamja-edge argv through the real binary.
+Used by deploy.py for the Compose (rendered edge-data/edge-control services) and Helm (Ingress,
+edge-data/edge-control config, NetworkPolicy) checks, and to run every deployed gamja-edge argv
+through the real binary.
 """
 from __future__ import annotations
 
@@ -14,9 +15,8 @@ import tempfile
 EDGE_BIN = "/usr/local/bin/gamja-edge"
 EDGE_DOCKERFILE = Path(__file__).resolve().parents[2] / "deploy" / "docker" / "edge" / "Dockerfile"
 
-EDGE_DATA_UPSTREAM = "gamja-edge-data:8443"
-EDGE_CONTROL_UPSTREAM = "gamja-edge-control:8443"
 EDGE_ROLES = {"gamja-edge-data": "data", "gamja-edge-control": "control"}
+EDGE_PUBLISHED_PORTS = {"gamja-edge-data": "443", "gamja-edge-control": "8445"}
 # #646: cluster-mTLS gateways that trust forwarded headers only from the verified Edge peer.
 EDGE_DATA_GATEWAYS = {
     "gamja-gw-table": "8000", "gamja-gw-sqs": "8085", "gamja-gw-function": "8087",
@@ -30,14 +30,6 @@ EDGE_IP_TRUSTING = {
 }
 
 
-# #647: signed and presigned S3 requests never take the control split (path-style keys may spell a
-# control path); edge-data's router gives the same S3 precedence.
-CADDY_S3_PRECEDENCE = {
-    'not header_regexp Authorization "Credential=[^ ,]+/s3/aws4_request[, ]"',
-    "not query X-Amz-Algorithm=AWS4-HMAC-SHA256",
-}
-
-
 def control_path_rules(bin_dir: Path) -> list[tuple[str, str, str]]:
     """`(include|exclude, exact|under, path)` from the real router (`gamja-edge control-paths`)."""
     out = subprocess.run([str(bin_dir / "gamja-edge"), "control-paths"], text=True, capture_output=True,
@@ -48,67 +40,6 @@ def control_path_rules(bin_dir: Path) -> list[tuple[str, str, str]]:
     if not rules or any(len(r) != 3 or r[0] not in ("include", "exclude") or r[1] not in ("exact", "under") for r in rules):
         raise SystemExit(f"gamja-edge control-paths printed an unexpected rule set: {out.stdout!r}")
     return rules
-
-
-def caddy_site(caddy: str, address: str) -> str:
-    start = caddy.find(f"{address} {{")
-    if start < 0:
-        raise SystemExit(f"Caddyfile missing site block {address}")
-    start += len(address)
-    depth = 0
-    for pos in range(start, len(caddy)):
-        depth += {"{": 1, "}": -1}.get(caddy[pos], 0)
-        if depth == 0 and caddy[pos] == "}":
-            return caddy[start:pos]
-    raise SystemExit(f"Caddyfile site block {address} is unterminated")
-
-
-def check_caddy_edge_routes(caddy: str, bin_dir: Path):
-    """#647: Caddy only splits the two Edge roles; the control set is the router's, verbatim."""
-    upstreams = {line.split()[1] for line in caddy.splitlines() if line.strip().startswith("reverse_proxy ")}
-    if upstreams != {EDGE_DATA_UPSTREAM, EDGE_CONTROL_UPSTREAM}:
-        raise SystemExit(f"Caddyfile may reverse_proxy only to gamja-edge-data/-control, got {sorted(upstreams)}")
-    for snippet, upstream in (("(edge_data) {", EDGE_DATA_UPSTREAM), ("(edge_control) {", EDGE_CONTROL_UPSTREAM)):
-        body = caddy[caddy.index(snippet):]
-        body = body[:body.index("\n}")]
-        if upstream not in body or "versions h2c" not in body:
-            raise SystemExit(f"Caddyfile {snippet} must reverse_proxy {upstream} over h2c")
-    admin = caddy_site(caddy, "https://{$GAMJA_ADMIN_HOST:admin.localhost}:8443")
-    if "import edge_control" not in admin or "edge_data" in admin:
-        raise SystemExit("Caddyfile admin host must route wholly to gamja-edge-control")
-    data = caddy_site(caddy, "https://{$GAMJA_PUBLIC_HOST:localhost}:8443")
-    matcher = data[data.index("@edge_control {"):]
-    matcher = matcher[:matcher.index("}")]
-    include, exclude, s3_precedence = set(), set(), set()
-    for line in matcher.splitlines()[1:]:
-        tokens = line.split()
-        if tokens[:2] == ["not", "path"]:
-            exclude.update(tokens[2:])
-        elif tokens[:1] == ["path"]:
-            include.update(tokens[1:])
-        elif line.strip() in CADDY_S3_PRECEDENCE:
-            s3_precedence.add(line.strip())
-        elif tokens:
-            raise SystemExit(f"Caddyfile @edge_control has an unexpected matcher line: {line.strip()}")
-    if s3_precedence != CADDY_S3_PRECEDENCE:
-        raise SystemExit(f"Caddyfile @edge_control must keep signed/presigned S3 on edge-data: missing "
-                         f"{sorted(CADDY_S3_PRECEDENCE - s3_precedence)}")
-    want_include, want_exclude = set(), set()
-    for verb, kind, path in control_path_rules(bin_dir):
-        if verb == "exclude":
-            if kind != "exact":
-                raise SystemExit(f"control-paths exclusion must be exact, got {kind} {path}")
-            want_exclude.add(path)
-        else:
-            want_include.update([path, f"{path}/*"] if kind == "under" else [path])
-    if include != want_include or exclude != want_exclude:
-        raise SystemExit(
-            "Caddyfile @edge_control drifted from `gamja-edge control-paths`: "
-            f"missing={sorted(want_include - include)} extra={sorted(include - want_include)} "
-            f"exclude={sorted(exclude)} want_exclude={sorted(want_exclude)}")
-    handles = [line.strip() for line in data.splitlines() if line.strip().startswith(("handle", "import"))]
-    if handles != ["handle @edge_control {", "import edge_control", "handle {", "import edge_data"]:
-        raise SystemExit(f"Caddyfile data host must send @edge_control to edge-control and the rest to edge-data, got {handles}")
 
 
 def service_ips(svc: dict) -> list[str]:
@@ -130,17 +61,14 @@ def check_edge_services(label: str, services: dict):
             raise SystemExit(f"Compose {label}: {name} must attach to gamja-internal to reach the upstreams")
         admin_hosts.add(env.get("GAMJA_EDGE_ADMIN_CONSOLE_HOST"))
         published = [(str(p.get("published")), int(p["target"])) for p in edge.get("ports") or []]
-        if label == "direct":
-            want = {"gamja-edge-data": "8444", "gamja-edge-control": "8445"}[name]
-            if env.get("GAMJA_EDGE_TLS_MODE") != "tls" or published != [(want, 8443)]:
-                raise SystemExit(f"Compose direct: {name} must publish only {want}->8443 over rustls TLS, got {published} mode={env.get('GAMJA_EDGE_TLS_MODE')}")
-        elif published:
-            raise SystemExit(f"Compose {label}: {name} must stay behind gamja-proxy, got {published}")
-    proxy = services.get("gamja-proxy")
-    if proxy is not None:
-        admin_hosts.add((proxy.get("environment") or {}).get("GAMJA_ADMIN_HOST"))
+        want = EDGE_PUBLISHED_PORTS[name]
+        if env.get("GAMJA_EDGE_TLS_MODE") != "tls" or published != [(want, 8443)]:
+            raise SystemExit(
+                f"Compose {label}: {name} must publish only {want}->8443 over rustls TLS, "
+                f"got {published} mode={env.get('GAMJA_EDGE_TLS_MODE')}"
+            )
     if len(admin_hosts) != 1 or None in admin_hosts:
-        raise SystemExit(f"Compose {label}: both Edge roles and gamja-proxy must share one admin host, got {admin_hosts}")
+        raise SystemExit(f"Compose {label}: both Edge roles must share one admin host, got {admin_hosts}")
     volumes = [tuple(sorted(str(v.get("source")) for v in services[n].get("volumes") or [])) for n in EDGE_ROLES]
     if volumes[0] == volumes[1]:
         raise SystemExit(f"Compose {label}: gamja-edge-data and gamja-edge-control must not share a PKI volume")

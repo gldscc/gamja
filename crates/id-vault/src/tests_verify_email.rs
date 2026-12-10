@@ -201,38 +201,6 @@ fn helm_ingress_matches(rules: &[(String, String)], req_path: &str) -> bool {
         })
 }
 
-/// #647: the Docker Caddyfile data host only splits the two Edge roles. A path matched by
-/// `@edge_control` (the public `gamja-edge control-paths` SSOT, parity-checked by
-/// `scripts/ci/deploy_edge.py`) goes to `gamja-edge-control`; every other path goes to
-/// `gamja-edge-data`, whose router sends id-vault data paths to gamja-id and denies the
-/// internal-only id-vault management paths. Unsigned requests only (the S3-precedence
-/// `not header_regexp` / `not query` lines never apply to them).
-fn caddy_routes_to_edge_control(caddyfile: &str, req_path: &str) -> bool {
-    let matcher = caddyfile
-        .split("@edge_control {")
-        .nth(1)
-        .and_then(|rest| rest.split('}').next())
-        .expect("@edge_control matcher in Caddyfile");
-    let matches = |patterns: &[&str]| {
-        patterns.iter().any(|pat| match pat.strip_suffix('*') {
-            Some(prefix) => req_path.starts_with(prefix),
-            None => req_path == *pat,
-        })
-    };
-    let (mut include, mut exclude) = (Vec::new(), Vec::new());
-    for line in matcher.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        match tokens.as_slice() {
-            ["not", "path", rest @ ..] => exclude.extend_from_slice(rest),
-            ["path", rest @ ..] => include.extend_from_slice(rest),
-            ["not", "header_regexp", "Authorization", ..] | ["not", "query", _] => {}
-            [] => {}
-            other => panic!("unexpected @edge_control matcher line: {other:?}"),
-        }
-    }
-    matches(&include) && !matches(&exclude)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn concurrent_invalid_attempts_enforce_attempt_limit_under_cas_conflicts() -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x41; 32]))).await?;
@@ -534,18 +502,12 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
         &repo_root.join("deploy/helm/templates/ingress.yaml"),
         256 * 1024,
     )?;
-    let caddyfile =
-        model::fs::read_text(&repo_root.join("deploy/docker/proxy/Caddyfile"), 256 * 1024)?;
     let ingress_rules = parse_helm_id_vault_ingress_paths(&ingress_yaml);
 
-    // 1. Emailed link path must be reachable through both Helm public Ingress and Docker Caddyfile.
+    // 1. Emailed link path must be reachable through Helm public Ingress.
     assert!(
         helm_ingress_matches(&ingress_rules, link_path),
         "emailed link path {link_path} must be exposed on Helm idVaultHost Ingress: {ingress_rules:?}"
-    );
-    assert!(
-        !caddy_routes_to_edge_control(&caddyfile, link_path),
-        "emailed link path {link_path} must reach gamja-id via Caddyfile edge-data, not @edge_control"
     );
 
     // 2. Fetch the emailed link page and extract its JS fetch(...) submission path.
@@ -562,15 +524,11 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
         .and_then(|rest| rest.split('\'').next())
         .expect("fetch target in confirmation HTML");
 
-    // 3. Submission endpoint must also be reachable through both Helm Ingress and Caddyfile,
+    // 3. Submission endpoint must also be reachable through Helm Ingress,
     //    while internal-only management/lifecycle endpoints remain blocked.
     assert!(
         helm_ingress_matches(&ingress_rules, submit_path),
         "confirmation submit path {submit_path} must be exposed on Helm idVaultHost Ingress"
-    );
-    assert!(
-        !caddy_routes_to_edge_control(&caddyfile, submit_path),
-        "confirmation submit path {submit_path} must reach gamja-id via Caddyfile edge-data, not @edge_control"
     );
     for forbidden in [
         "/v1/sys/init",
@@ -582,10 +540,6 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
         assert!(
             !helm_ingress_matches(&ingress_rules, forbidden),
             "internal path {forbidden} must NEVER be exposed on Helm idVaultHost Ingress"
-        );
-        assert!(
-            !caddy_routes_to_edge_control(&caddyfile, forbidden),
-            "internal path {forbidden} must NEVER be forwarded to Caddyfile @edge_control (edge-data denies it)"
         );
     }
 

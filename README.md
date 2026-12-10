@@ -29,7 +29,7 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 
 ### Docker Compose (Local 2-Zone MSA Stack)
 
-Run from `deploy/docker` (`deploy/docker/compose.yaml` isolates `gamja-internal` on `:7000`/`:7443` behind `gamja-proxy` on `:443`):
+Run from `deploy/docker` (`deploy/docker/compose.yaml` isolates `gamja-internal` on `:7000`/`:7443` behind `gamja-edge-data` on `:443` and `gamja-edge-control` on `:8445`):
 
 ```sh
 mise run build docker

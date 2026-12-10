@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Compose deploy smoke for #646/#647: every gateway and both consoles are reached only via
-# gamja-proxy (:443, public TLS) -> gamja-edge-data / gamja-edge-control (h2c in, HTTP/2 mTLS out
-# as PeerRole::Edge). The admin host (admin.localhost) goes wholly to edge-control; on the data
-# host (localhost) exactly `gamja-edge control-paths` goes to edge-control, the rest to edge-data.
+# Compose deploy smoke for #646/#647/#648: every gateway and both consoles are reached only via
+# gamja-edge-data (:443, public rustls TLS) and gamja-edge-control (:8445, public rustls TLS) over
+# HTTP/2 cluster mTLS as PeerRole::Edge.
 #
 #   1. Compile all images' binaries (incl. the `gamja` CLI behind init-storage) ONCE inside the
 #      edge Dockerfile's `toolchain` stage (pinned bookworm Rust image + cmake; the runner's glibc
@@ -11,16 +10,16 @@
 #      The production compose files are used unchanged: the io_uring data-plane services run
 #      under deploy/seccomp/gamja-io_uring.json exactly as in a real Docker >= 25 deployment.
 #   2. init-storage / init-controller, issue one join token per service, `up --wait`.
-#   3. Assert through Caddy :443: one non-5xx request per API route (DynamoDB ListTables, SQS
-#      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); S3 PUT+GET,
-#      a /v2/ manifest read and a WebDAV PROPFIND answered by their gateways (protocol-shaped
-#      bodies/statuses, never the Edge's 404 deny); the User Portal entry redirect (/console/ ->
-#      303 /console/user/) and shell (/console/user/) on the data host; the Admin Console shell, an
-#      admin API, and a local login + cookie/CSRF mutation under the admin origin (the data origin is
-#      rejected) on the admin host; signed and presigned S3 on control-path keys answered by gw-s3;
-#      internal-only id-vault management rejected on both hosts (404 data, 403 admin); an admin API
-#      and SCIM `/scim/v2/*` on the data host that edge-control demonstrably served (its request
-#      counter rises, deny counter flat);
+#   3. Assert directly against gamja-edge-data (:443) and gamja-edge-control (:8445): one non-5xx
+#      request per API route (DynamoDB ListTables, SQS ListQueues, Lambda ListFunctions, rds-data
+#      ExecuteStatement, OIDC discovery); S3 PUT+GET, a /v2/ manifest read and a WebDAV PROPFIND
+#      answered by their gateways (protocol-shaped bodies/statuses, never the Edge's 404 deny);
+#      the User Portal entry redirect (/console/ -> 303 /console/user/) and shell (/console/user/)
+#      on edge-data; the Admin Console shell, an admin API, and a local login + cookie/CSRF
+#      mutation under the admin origin (the data origin is rejected) on edge-control; signed and
+#      presigned S3 on control-path keys answered by gw-s3; internal-only id-vault management
+#      rejected on both edges (404 data, 403 admin); control-plane paths denied on edge-data (404)
+#      and served by edge-control (its request counter rises, deny counter flat);
 #      the edge-data mTLS upstream metric is > 0; direct plaintext from inside the Compose network
 #      to every Edge-fronted listener is rejected.
 #
@@ -40,6 +39,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
 CARGO_HOME_DIR="${GAMJA_SMOKE_CARGO_HOME:-${WORK}/cargo-home}"
 PROJECT="gamja-smoke"
 HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
+ADMIN_HTTPS_PORT="${GAMJA_SMOKE_ADMIN_HTTPS_PORT:-8445}"
 # component dir : cargo package : binary : image (matching compose.yaml's `*_IMAGE` defaults).
 COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:gamja-controller:local
   agent:gamja-agent:gamja-agent:gamja-agent:local
@@ -192,16 +192,16 @@ write_env() {
   chmod 0444 "${WORK}/secrets/admin-password"
   set_env GAMJA_BOOTSTRAP_PASSWORD_FILE "${WORK}/secrets/admin-password"
   set_env GAMJA_HTTPS_PORT "${HTTPS_PORT}"
+  set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
   set_env GAMJA_ADMIN_ORIGIN "${ADMIN_ORIGIN}"
 }
 
 # Compose silently falls back to a pull, then a full in-Dockerfile build, for a missing
-# `gamja-*:local` image; require every locally-built image the selected profiles reference.
+# `gamja-*:local` image; require every image the selected profiles reference to be built locally.
 check_images() {
   local image missing=()
   while read -r image; do
-    [[ "${image}" == *:local ]] || continue # pinned upstream images (Caddy) are pulled by digest
     docker image inspect "${image}" >/dev/null 2>&1 || missing+=("${image}")
   done < <(compose --profile init config --images | sort -u)
   [[ ${#missing[@]} -eq 0 ]] || fail "images referenced by compose are not built locally: ${missing[*]} (add them to COMPONENTS)"
@@ -252,16 +252,17 @@ start_stack() {
   log "all long-running services up; none restarting or exited non-zero"
 }
 
-# Busybox wget from the pinned Caddy image, attached to the internal network only.
-internal_wget() {
-  local caddy_image
-  caddy_image="$(compose config --images | grep '^caddy:' | head -n1)"
-  docker run --rm --network "${PROJECT}_gamja-internal" --entrypoint wget "${caddy_image}" "$@"
+# Plaintext HTTP/1.0 GET from inside gamja-internal using the locally-built gamja-edge image.
+internal_http_get() {
+  local host="$1" port="$2" path="${3:-/}"
+  docker run --rm --network "${PROJECT}_gamja-internal" --entrypoint timeout gamja-edge:local 5 \
+    bash -c 'exec 3<>"/dev/tcp/$1/$2" && printf "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n" "$3" "$1" >&3 && cat <&3' \
+    _ "${host}" "${port}" "${path}"
 }
 
 ADMIN_HOST="admin.localhost"
-ADMIN_ORIGIN="https://${ADMIN_HOST}$([[ "${HTTPS_PORT}" == 443 ]] || echo ":${HTTPS_PORT}")"
-RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1" --resolve "${ADMIN_HOST}:${HTTPS_PORT}:127.0.0.1")
+ADMIN_ORIGIN="https://${ADMIN_HOST}$([[ "${ADMIN_HTTPS_PORT}" == 443 ]] || echo ":${ADMIN_HTTPS_PORT}")"
+RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1" --resolve "${ADMIN_HOST}:${ADMIN_HTTPS_PORT}:127.0.0.1")
 
 # route NAME CODE_RE BODY_RE curl-args...: the status must match CODE_RE and, when BODY_RE is
 # non-empty, the body must match it (the Edge's own deny is a bare 404, so a protocol-shaped
@@ -271,13 +272,13 @@ route() {
   local code
   code="$(curl -sk "${RESOLVE[@]}" -D "${WORK}/${name}.headers" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
   log "${name}: HTTP ${code}"
-  [[ "${code}" =~ ^(${code_re})$ ]] || fail "${name} via :${HTTPS_PORT} returned ${code} (want ${code_re}): $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
+  [[ "${code}" =~ ^(${code_re})$ ]] || fail "${name} returned ${code} (want ${code_re}): $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
   [[ -z "${body_re}" ]] || grep -Eqi -- "${body_re}" "${WORK}/${name}.body" \
     || fail "${name} body does not match /${body_re}/: $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
 }
 
 assert_routes() {
-  local base="https://localhost:${HTTPS_PORT}" admin="https://${ADMIN_HOST}:${HTTPS_PORT}"
+  local base="https://localhost:${HTTPS_PORT}" admin="https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}"
   local creds="AKIASMOKEEDGE0000000:smoke-secret-key" ok='[1-4][0-9][0-9]'
   local sig=(--user "${creds}")
   route dynamodb-list-tables "${ok}" '' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:dynamodb" \
@@ -330,7 +331,7 @@ assert_routes() {
 # cookie + CSRF authenticated mutation succeed through the admin host, and the data-host origin
 # is rejected there.
 assert_admin_login_and_mutation() {
-  local admin="https://${ADMIN_HOST}:${HTTPS_PORT}" jar="${WORK}/admin.cookies" pw csrf login
+  local admin="https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}" jar="${WORK}/admin.cookies" pw csrf login
   pw="$(cat "${WORK}/secrets/admin-password")"
   login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
   route admin-login-data-origin '401|403' '' -H "Origin: https://localhost" \
@@ -346,12 +347,12 @@ assert_admin_login_and_mutation() {
 
 edge_counter() {
   local metrics
-  metrics="$(internal_wget -qO- "http://$1:9090/metrics")" || fail "$1 metrics unreachable"
+  metrics="$(internal_http_get "$1" 9090 /metrics)" || fail "$1 metrics unreachable"
   awk -v m="$2" '$1 == m { s += $2 } END { print s + 0 }' <<<"${metrics}"
 }
 
-# A control path on the DATA host must be split off by gamja-proxy to edge-control (#647): it is
-# answered by console-admin (not the Edge's 404 deny) and edge-control counts the request.
+# Control-plane paths must be served by gamja-edge-control (request counter rises, deny counter
+# flat) and denied on gamja-edge-data (404, zero lateral admin exposure).
 # via_edge_control NAME CODE_RE URL
 via_edge_control() {
   local before denied_before after denied_after
@@ -365,11 +366,13 @@ via_edge_control() {
   [[ "${denied_after}" == "${denied_before}" ]] || fail "gamja-edge-control denied $1"
 }
 
-assert_data_host_control_paths() {
-  via_edge_control admin-api-data-host 401 "https://localhost:${HTTPS_PORT}/console/api/cluster/snapshot"
-  # SCIM 2.0 provisioning (`/scim/v2/*`) reaches console-admin on both hosts.
-  via_edge_control scim-data-host '[1-4][0-9][0-9]' "https://localhost:${HTTPS_PORT}/scim/v2/Users"
-  via_edge_control scim-admin-host '[1-4][0-9][0-9]' "https://${ADMIN_HOST}:${HTTPS_PORT}/scim/v2/Users"
+assert_control_and_isolation() {
+  # Data edge must deny control-plane paths (404).
+  route admin-api-data-edge-denied 404 'denied on data role' "https://localhost:${HTTPS_PORT}/console/api/cluster/snapshot"
+  route scim-data-edge-denied 404 'denied on data role' "https://localhost:${HTTPS_PORT}/scim/v2/Users"
+  # Control edge serves admin APIs and SCIM 2.0 provisioning (`/scim/v2/*`).
+  via_edge_control admin-api-control-edge 401 "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/console/api/cluster/snapshot"
+  via_edge_control scim-control-edge '[1-4][0-9][0-9]' "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/scim/v2/Users"
 }
 
 assert_edge_metric() {
@@ -380,10 +383,11 @@ assert_edge_metric() {
 }
 
 assert_plaintext_rejected() {
-  local target
+  local target host port
   for target in gamja-gw-table:8000 gamja-gw-s3:9000 gamja-gw-registry:5000 gamja-gw-webdav:8081 \
     gamja-console-user:8080 gamja-console-admin:8080; do
-    if internal_wget -qO- -T 5 "http://${target}/" >/dev/null 2>&1; then
+    IFS=: read -r host port <<<"${target}"
+    if internal_http_get "${host}" "${port}" / 2>/dev/null | grep -q '^HTTP/'; then
       fail "plaintext HTTP to ${target} from the Compose network was served"
     fi
     log "plaintext HTTP to ${target} rejected (cluster mTLS only)"
@@ -399,10 +403,10 @@ main() {
   start_stack
   assert_routes
   assert_admin_login_and_mutation
-  assert_data_host_control_paths
+  assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected
-  log "PASS: API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-proxy -> gamja-edge-{data,control} mTLS; id-vault management rejected; metric > 0; plaintext rejected"
+  log "PASS: API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected"
 }
 
 main "$@"

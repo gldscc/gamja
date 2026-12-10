@@ -68,7 +68,7 @@ pub(super) fn route_amz_target(target: &str) -> Option<UpstreamService> {
 }
 
 /// One control-only path rule. `Under` matches the path itself and every `/`-separated
-/// descendant (Caddy `p p/*`, Ingress `Prefix`); `Exact` matches the path only.
+/// descendant (Ingress `Prefix`); `Exact` matches the path only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathRule {
     Exact(&'static str),
