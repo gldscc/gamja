@@ -10,7 +10,8 @@ use crate::{
 };
 use contracts::{
     controller::{
-        ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, VoteReply, VoteRequest,
+        ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, ReadIndexReply,
+        ReadIndexRequest, VoteReply, VoteRequest,
     },
     replication::{ReplicateReply, ReplicatedBatch},
 };
@@ -53,6 +54,16 @@ impl ConsensusPeerClient {
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
         self.post_json(peer_origin, "/v1/ctrl/consensus/heartbeat", req, timeout)
+    }
+
+    /// Direct follower-to-leader ReadIndex RPC using the same keep-alive peer client.
+    pub fn read_index(
+        &self,
+        peer_origin: &str,
+        req: &ReadIndexRequest,
+        timeout: Duration,
+    ) -> Result<ReadIndexReply> {
+        self.post_json(peer_origin, "/v1/ctrl/consensus/read-index", req, timeout)
     }
 
     /// Direct single-peer controller quorum log replication RPC over `:7443` HTTPS mTLS.

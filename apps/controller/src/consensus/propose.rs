@@ -9,7 +9,7 @@ use crate::{
 };
 use contracts::{
     controller::LeaderRedirect,
-    replication::{AuthorityTerm, ReplicaId, ReplicatedBatch},
+    replication::{AuthorityTerm, ReplicatedBatch},
 };
 use model::{Error, Result};
 use std::{
@@ -95,56 +95,6 @@ impl ConsensusEngine {
             )));
         }
         Ok(())
-    }
-
-    /// Ensure this controller (Leader or healthy Follower) has an active quorum lease
-    /// so read-only discovery, topology, partition directories, and `/v1/ctrl/watch-delta`
-    /// can be served directly from wait-free `ArcSwap<ControllerReadSnapshot>`.
-    pub fn require_readable_quorum(
-        &self,
-    ) -> std::result::Result<(AuthorityTerm, ReplicaId, String), ProposeError> {
-        if self.peers.is_empty() {
-            let term = AuthorityTerm(self.state.lock().current_term);
-            return Ok((
-                term,
-                self.config.replica_id,
-                self.advertise_addr.as_ref().to_owned(),
-            ));
-        }
-        let st = self.state.lock();
-        match st.role {
-            ConsensusRole::Leader => {
-                if st.last_quorum_ack.elapsed()
-                    > Duration::from_millis(self.config.election_timeout_min_ms)
-                {
-                    drop(st);
-                    self.step_down_quorum_lost();
-                    return Err(ProposeError::NoQuorum(
-                        "controller leader lost quorum lease".into(),
-                    ));
-                }
-                Ok((
-                    AuthorityTerm(st.current_term),
-                    self.config.replica_id,
-                    self.advertise_addr.as_ref().to_owned(),
-                ))
-            }
-            ConsensusRole::Follower => {
-                let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
-                if let (Some(lid), Some(laddr)) = (st.leader_id, st.leader_addr.as_deref())
-                    && st.last_leader_contact.elapsed() <= lease_window
-                {
-                    Ok((AuthorityTerm(st.current_term), lid, laddr.to_owned()))
-                } else {
-                    Err(ProposeError::NoQuorum(
-                        "controller follower lacks active leader quorum lease".into(),
-                    ))
-                }
-            }
-            ConsensusRole::Candidate => Err(ProposeError::NoQuorum(
-                "controller leader election in progress".into(),
-            )),
-        }
     }
 
     /// Propose a deterministic `ControllerCommand` through the Leader Group-Commit waiter queue,

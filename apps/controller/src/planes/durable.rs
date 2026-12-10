@@ -2,13 +2,10 @@
 
 use crate::{
     config::ControllerConfig,
-    consensus::{ConsensusEngine, ConsensusRole, ProposeError},
+    consensus::{ConsensusEngine, ConsensusRole, ProposeError, ReadConsistency, ReadLeader},
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
-use contracts::{
-    controller::LeaderRedirect,
-    replication::{AuthorityTerm, ReplicaId},
-};
+use contracts::{controller::LeaderRedirect, replication::AuthorityTerm};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -35,10 +32,11 @@ pub trait DurableControlPlane: Send + Sync {
     /// Verify active Raft leader status with a valid quorum lease.
     fn require_leader(&self) -> std::result::Result<AuthorityTerm, ProposeError>;
 
-    /// Verify a readable quorum lease (Leader or healthy Follower) for wait-free snapshot reads.
-    fn require_readable_quorum(
+    /// Gate an immutable snapshot read at the explicitly requested consistency.
+    fn require_read(
         &self,
-    ) -> std::result::Result<(AuthorityTerm, ReplicaId, String), ProposeError>;
+        consistency: ReadConsistency,
+    ) -> std::result::Result<ReadLeader, ProposeError>;
 
     /// Build a leader-redirect hint for non-leader responses.
     fn leader_redirect(&self, message: &str) -> LeaderRedirect;
@@ -73,10 +71,11 @@ impl DurableControlPlane for ConsensusEngine {
         ConsensusEngine::require_leader(self)
     }
 
-    fn require_readable_quorum(
+    fn require_read(
         &self,
-    ) -> std::result::Result<(AuthorityTerm, ReplicaId, String), ProposeError> {
-        ConsensusEngine::require_readable_quorum(self)
+        consistency: ReadConsistency,
+    ) -> std::result::Result<ReadLeader, ProposeError> {
+        ConsensusEngine::require_read(self, consistency)
     }
 
     fn leader_redirect(&self, message: &str) -> LeaderRedirect {

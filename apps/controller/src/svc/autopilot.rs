@@ -500,7 +500,7 @@ pub(crate) fn handle_get_placement_policy(
     consensus: &ConsensusEngine,
     req: PlacementPolicyGetRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
     let id = req.policy_id.as_deref().unwrap_or("default");
@@ -518,7 +518,7 @@ pub(crate) fn handle_get_placement_policy(
 
 /// Serve `POST /v1/ctrl/erasure-status` from wait-free snapshot (Leader & healthy Followers).
 pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
     let store = consensus.store();
@@ -574,7 +574,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
 
 /// Serve `POST /v1/ctrl/events` returning recent canonical `CloudEvent`s from the durable outbox.
 pub(crate) fn handle_list_events(consensus: &ConsensusEngine) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
     match consensus

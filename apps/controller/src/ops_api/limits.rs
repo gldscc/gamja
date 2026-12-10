@@ -6,14 +6,14 @@ use super::{
         handle_rotate_scim_token, handle_upsert_external_auth, handle_upsert_ilm,
         handle_upsert_quota, handle_upsert_schedule,
     },
-    require_readable,
+    require_read, require_readable,
 };
 use crate::{
     api::{
         dispatch_with_roles, error_json, error_response, ok_json, ok_json_arcs,
         propose_error_response, require_roles, run_blocking,
     },
-    consensus::ConsensusEngine,
+    consensus::{ConsensusEngine, ReadConsistency},
     ops_telemetry,
     svc::ops as ops_svc,
 };
@@ -39,8 +39,8 @@ pub(super) async fn handle_ops_diagnostics_routes(
                     Ok(v) => v,
                     Err(err) => return error_response(err),
                 };
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
+            if let Err(resp) = require_read(consensus, ReadConsistency::Linearizable).await {
+                return resp;
             }
             match ops_telemetry::build_cluster_telemetry(consensus, body.window) {
                 Ok(summary) => ok_json(&summary),
@@ -48,7 +48,7 @@ pub(super) async fn handle_ops_diagnostics_routes(
             }
         }
         "/v1/ctrl/ops/doctor" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
             let consensus = consensus.clone();
@@ -62,7 +62,7 @@ pub(super) async fn handle_ops_diagnostics_routes(
             .await
         }
         "/v1/ctrl/ops/preflight" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
             let consensus = consensus.clone();
@@ -76,7 +76,7 @@ pub(super) async fn handle_ops_diagnostics_routes(
             .await
         }
         "/v1/ctrl/ops/topology/plan" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES).await {
                 return resp;
             }
             match ops_svc::build_topology_plan(consensus) {
@@ -96,8 +96,8 @@ pub(super) async fn handle_ops_diagnostics_routes(
             if let Err(err) = body.validate() {
                 return error_response(err);
             }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
+            if let Err(resp) = require_read(consensus, ReadConsistency::Linearizable).await {
+                return resp;
             }
             match ops_svc::build_upgrade_plan(consensus, &body.target_version) {
                 Ok(plan) => ok_json(&plan),
@@ -127,7 +127,7 @@ pub(super) async fn handle_ops_diagnostics_routes(
             .await
         }
         "/v1/ctrl/ops/runtime-limits" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES).await {
                 return resp;
             }
             ok_json(&consensus.store().runtime_limits())
@@ -153,7 +153,7 @@ pub(super) async fn handle_ops_policy_routes(
             .await
         }
         "/v1/ctrl/ops/quotas/list" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES).await {
                 return resp;
             }
             match consensus.store().list_tenant_quotas() {
@@ -172,7 +172,7 @@ pub(super) async fn handle_ops_policy_routes(
             .await
         }
         "/v1/ctrl/ops/ilm/list" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES).await {
                 return resp;
             }
             match consensus.store().list_ilm_policies() {
@@ -191,7 +191,7 @@ pub(super) async fn handle_ops_policy_routes(
             .await
         }
         "/v1/ctrl/ops/backups/schedule/list" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES).await {
                 return resp;
             }
             match consensus.store().list_snapshot_schedules() {
@@ -210,13 +210,13 @@ pub(super) async fn handle_ops_auth_routes(
 ) -> ControllerHttpResponse {
     match path {
         "/v1/ctrl/ops/auth/get" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
             ok_json(&consensus.store().external_auth_config())
         }
         "/v1/ctrl/ops/auth/runtime" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_CONSOLE_ONLY_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_CONSOLE_ONLY_ROLES).await {
                 return resp;
             }
             ok_json(&consensus.store().external_auth_runtime_config())

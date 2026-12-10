@@ -5,14 +5,14 @@ use super::{
     mutations::{
         handle_delete_hook, handle_events_sse, handle_ingest_outbox_event, handle_upsert_hook,
     },
-    require_readable,
+    require_read, require_readable,
 };
 use crate::{
     api::{
         dispatch_with_roles, error_json, error_response, ok_json, ok_json_arcs,
         propose_error_response, require_roles,
     },
-    consensus::ConsensusEngine,
+    consensus::{ConsensusEngine, ReadConsistency},
 };
 use contracts::events::{CloudEvent, HookUpsertRequest, OutboxReplayRequest};
 use serde::Deserialize;
@@ -48,8 +48,8 @@ pub(super) async fn handle_events_routes(
             if let Err(err) = body.validate() {
                 return error_response(err);
             }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
+            if let Err(resp) = require_read(consensus, ReadConsistency::Linearizable).await {
+                return resp;
             }
             let store = consensus.store();
             if body.newest {
@@ -90,9 +90,9 @@ pub(super) async fn handle_events_routes(
                     Ok(term) => Some(term),
                     Err(err) => return propose_error_response(err),
                 },
-                None => match consensus.require_readable_quorum() {
-                    Ok(_) => None,
-                    Err(err) => return propose_error_response(err),
+                None => match require_read(consensus, ReadConsistency::Linearizable).await {
+                    Ok(()) => None,
+                    Err(resp) => return resp,
                 },
             };
             let records =
@@ -120,7 +120,7 @@ pub(super) async fn handle_events_routes(
             ok_json_arcs(&records)
         }
         "/v1/events/stream" | "/v1/ctrl/events/stream" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
             handle_events_sse(consensus, query, &req.body).await
@@ -136,7 +136,7 @@ pub(super) async fn handle_hooks_routes(
 ) -> ControllerHttpResponse {
     match path {
         "/v1/ctrl/hooks/list" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
             match consensus.store().list_hooks() {
@@ -165,7 +165,7 @@ pub(super) async fn handle_hooks_routes(
             .await
         }
         "/v1/ctrl/hooks/dlq/list" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
             match consensus.store().list_hook_dlq() {

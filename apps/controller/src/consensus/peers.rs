@@ -2,7 +2,10 @@ use super::types::ControllerTlsMaterial;
 use crate::{config::ControllerPeerConfig, store::ControllerStore};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
-    controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
+    controller::{
+        ConsensusHeartbeat, ConsensusHeartbeatReply, ReadIndexReply, ReadIndexRequest, VoteReply,
+        VoteRequest,
+    },
     replication::{AuthorityTerm, ReplicaId, ReplicateReply, ReplicatedBatch},
 };
 use model::Result;
@@ -28,6 +31,13 @@ pub(super) trait PeerRpcTransport: Send + Sync + 'static {
         hb: &ConsensusHeartbeat,
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply>;
+
+    fn read_index(
+        &self,
+        peer: &ControllerPeerConfig,
+        req: &ReadIndexRequest,
+        timeout: Duration,
+    ) -> Result<ReadIndexReply>;
 
     fn replicate_batch(
         &self,
@@ -108,6 +118,15 @@ impl PeerRpcTransport for TlsPeerTransport {
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
         self.client()?.consensus_heartbeat(&peer.addr, hb, timeout)
+    }
+
+    fn read_index(
+        &self,
+        peer: &ControllerPeerConfig,
+        req: &ReadIndexRequest,
+        timeout: Duration,
+    ) -> Result<ReadIndexReply> {
+        self.client()?.read_index(&peer.addr, req, timeout)
     }
 
     fn replicate_batch(

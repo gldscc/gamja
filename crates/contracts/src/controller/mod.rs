@@ -22,7 +22,8 @@ pub use admin::{
     MIN_SCRUB_IOPS, verify_audit_chain,
 };
 pub use consensus::{
-    ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, VoteReply, VoteRequest,
+    ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, ReadIndexReply, ReadIndexRequest,
+    VoteReply, VoteRequest,
 };
 pub use delta_wire::{
     CTRL_BINARY_CONTENT_TYPE, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,

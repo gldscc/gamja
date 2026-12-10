@@ -6,7 +6,10 @@ use crate::{
     store::{ControllerCommand, ControllerStore},
 };
 use contracts::{
-    controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, PeerRole, VoteReply, VoteRequest},
+    controller::{
+        ConsensusHeartbeat, ConsensusHeartbeatReply, PeerRole, ReadIndexReply, ReadIndexRequest,
+        VoteReply, VoteRequest,
+    },
     events::{CloudEvent, EventSeverity, HookEventFilter, HookTargetPreset, HookUpsertRequest},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch},
 };
@@ -49,6 +52,17 @@ impl PeerRpcTransport for UnreachablePeers {
         _: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
         Err(Error::ResourceExhausted("peer unreachable".into()))
+    }
+
+    fn read_index(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReadIndexRequest,
+        _: Duration,
+    ) -> Result<ReadIndexReply> {
+        Err(Error::resource_exhausted(
+            "ReadIndex not routed in this test",
+        ))
     }
 
     fn replicate_batch(

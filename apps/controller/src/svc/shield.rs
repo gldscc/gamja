@@ -163,7 +163,8 @@ impl<'a> ShieldService<'a> {
 
     /// Fetch the unified Ransomware Shield status (policy, WORM locks, quarantine list, alert counter).
     pub fn status(&self) -> Result<ShieldStatusReply> {
-        self.ctx.require_readable_quorum()?;
+        self.ctx
+            .require_read(crate::consensus::ReadConsistency::Linearizable)?;
         Ok(self.ctx.store().shield_status())
     }
 

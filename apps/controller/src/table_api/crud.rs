@@ -166,7 +166,7 @@ pub(super) fn handle_describe_table(
     peer_role: PeerRole,
     req: DescribeTableRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {
@@ -192,7 +192,7 @@ pub(super) fn handle_list_tables(
     peer_role: PeerRole,
     req: ListTablesRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {
@@ -279,7 +279,8 @@ pub(super) fn handle_table_directory(
     peer_role: PeerRole,
     req: TableDirectoryRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_readable_quorum() {
+    // Routing directories are revisioned and tolerate lease-window staleness.
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Lease) {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {

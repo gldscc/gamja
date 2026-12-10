@@ -41,8 +41,8 @@ use contracts::{
     controller::{
         AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DrainNodeRequest, EnrollK8sRequest,
         EnrollRequest, ForceRecoverRequest, JoinTokenSpec, MAX_FULL_RESYNC_RECORDS, NodeDescriptor,
-        PeerRole, PlacementPolicyRecord, RenewRequest, RevokeJoinTokenRequest, VoteRequest,
-        binary_codec,
+        PeerRole, PlacementPolicyRecord, ReadIndexRequest, RenewRequest, RevokeJoinTokenRequest,
+        VoteRequest, binary_codec,
     },
     replication::{QuorumReplica, ReplicaId, ReplicatedBatch},
 };
@@ -107,6 +107,7 @@ async fn handle_request(
     match req.path.as_str() {
         "/v1/ctrl/consensus/vote"
         | "/v1/ctrl/consensus/heartbeat"
+        | "/v1/ctrl/consensus/read-index"
         | "/v1/ctrl/consensus/replicate" => handle_consensus_route(state, req).await,
 
         "/v1/ctrl/enroll"
@@ -191,6 +192,18 @@ async fn handle_consensus_route(
                 move |_, body: ConsensusHeartbeat| match state.consensus.handle_heartbeat(body) {
                     Ok(reply) => ok_json(&reply),
                     Err(err) => error_response(err),
+                },
+            )
+            .await
+        }
+        "/v1/ctrl/consensus/read-index" => {
+            dispatch_with_roles(
+                req,
+                &[PeerRole::Controller],
+                "consensus ReadIndex worker failed",
+                move |_, body: ReadIndexRequest| match state.consensus.handle_read_index(body) {
+                    Ok(reply) => ok_json(&reply),
+                    Err(err) => propose_error_response(err),
                 },
             )
             .await

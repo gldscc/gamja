@@ -8,7 +8,7 @@ mod shield;
 
 use crate::{
     api::{error_json, error_response, propose_error_response, require_roles},
-    consensus::ConsensusEngine,
+    consensus::{ConsensusEngine, ReadConsistency},
 };
 use contracts::controller::PeerRole;
 use pki::PeerPrincipal;
@@ -94,14 +94,29 @@ pub(crate) async fn handle_request(
     }
 }
 
-fn require_readable(
-    consensus: &ConsensusEngine,
+async fn require_readable(
+    consensus: &Arc<ConsensusEngine>,
     req: &ControllerHttpRequest,
     roles: &[PeerRole],
 ) -> Result<(), ControllerHttpResponse> {
     require_roles(req.peer.as_ref(), roles)?;
-    consensus
-        .require_readable_quorum()
+    require_read(consensus, ReadConsistency::Linearizable).await
+}
+
+/// ReadIndex can block on peer RPCs and applied progress, so do not occupy
+/// the async I/O runtime that also serves the incoming heartbeat requests.
+async fn require_read(
+    consensus: &Arc<ConsensusEngine>,
+    consistency: ReadConsistency,
+) -> Result<(), ControllerHttpResponse> {
+    let consensus = Arc::clone(consensus);
+    tokio::task::spawn_blocking(move || consensus.require_read(consistency))
+        .await
+        .map_err(|_| {
+            error_response(model::Error::resource_exhausted(
+                "controller read worker failed",
+            ))
+        })?
         .map(|_| ())
         .map_err(propose_error_response)
 }

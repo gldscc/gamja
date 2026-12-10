@@ -7,11 +7,15 @@ mod election;
 mod outbox_fence_tests;
 mod peers;
 mod propose;
+mod read;
+#[cfg(test)]
+mod read_tests;
 mod rpc;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub use read::{ReadConsistency, ReadLeader};
 pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
@@ -31,6 +35,7 @@ use model::Result;
 use parking_lot::{Mutex, MutexGuard};
 use peers::{PeerRpcTransport, TlsPeerTransport};
 use pki::now_ms;
+use read::PendingReads;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -56,6 +61,8 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
+    heartbeat_round: Mutex<()>,
+    pending_reads: PendingReads,
     pub(in crate::consensus) ephemeral: Arc<dyn EphemeralControlPlane>,
     pub(in crate::consensus) revision_tx: watch::Sender<u64>,
     pub(in crate::consensus) shutdown_signal: ShutdownSignal,
@@ -188,6 +195,8 @@ impl ConsensusEngine {
             }),
             propose_lock: Mutex::new(()),
             propose_queue: Mutex::new(ProposeQueue::default()),
+            heartbeat_round: Mutex::new(()),
+            pending_reads: PendingReads::default(),
             ephemeral,
             revision_tx,
             shutdown_signal: ShutdownSignal::new(),
