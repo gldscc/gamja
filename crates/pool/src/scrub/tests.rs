@@ -3,7 +3,7 @@ use crate::{
     Pool,
     test_support::{create_image, make_target, pattern_bytes, rep_id},
 };
-use contracts::replication::ReplicaId;
+use contracts::replication::{ErasurePolicy, ErasureScheme, ReplicaId};
 use contracts::slab::{SlabId, SlabPort};
 use model::{DatasetId, ObjectCondition, exec::global_fanout_pool};
 use parking_lot::Condvar;
@@ -47,17 +47,17 @@ fn flip_shard_bit(
 fn build_slab_fabric(
     dir: &std::path::Path,
     nodes: u8,
-    erasure_tag: &str,
+    erasure_scheme: ErasureScheme,
     transport: Option<Arc<dyn ShardTransport>>,
 ) -> Result<(Arc<BlockTransport>, Arc<SlabFabric>)> {
     let local = open_embedded_block_transport(dir, "slabs", nodes)?;
     let targets: Vec<_> = (1..=nodes)
         .map(|i| make_target(i, &format!("rack-{}", (i - 1) % 4)))
         .collect();
-    let mut policy = PlacementPolicy::default();
-    policy
-        .preferred_labels
-        .insert("erasure_policy".into(), erasure_tag.into());
+    let policy = PlacementPolicy {
+        erasure_policy: ErasurePolicy::Manual(erasure_scheme),
+        ..PlacementPolicy::default()
+    };
     let mut cfg = SlabConfig::new(targets);
     cfg.fault_tolerance = 1;
     cfg.primary_hint = Some(rep_id(1));
@@ -69,7 +69,7 @@ fn build_slab_fabric(
 
 fn run_repair(
     nodes: u8,
-    erasure_tag: &str,
+    erasure_scheme: ErasureScheme,
     grp_n: u8,
     payload_len: usize,
     victim_idx: usize,
@@ -102,7 +102,7 @@ fn run_repair(
         pool.checkpoint()?;
     }
 
-    let (local, fabric) = build_slab_fabric(dir.path(), nodes, erasure_tag, None)?;
+    let (local, fabric) = build_slab_fabric(dir.path(), nodes, erasure_scheme, None)?;
     let payload = pattern_bytes(payload_len, grp_n as u64);
     let ptr = fabric.put(&payload)?;
     let slab_id = fabric.seal_active_slab()?;
@@ -170,12 +170,12 @@ fn run_repair(
 #[test]
 fn bitrot_scrubber_detects_and_repairs_silent_rs42_shard_corruption_and_scrubs_extents()
 -> Result<()> {
-    run_repair(6, "rs_4_2", 1, 260 * 1024, 1, 128, true)
+    run_repair(6, ErasureScheme::RS_4_2, 1, 260 * 1024, 1, 128, true)
 }
 
 #[test]
 fn bitrot_scrubber_repairs_lrc_12_2_2_silent_shard_corruption() -> Result<()> {
-    run_repair(16, "lrc_12_2_2", 2, 780 * 1024, 3, 512, false)
+    run_repair(16, ErasureScheme::LRC_12_2_2, 2, 780 * 1024, 3, 512, false)
 }
 
 #[test]
@@ -487,7 +487,7 @@ fn local_scrub_checks_current_page_bytes_with_warm_and_cold_caches() -> Result<(
 
             if !warm && index == 0 {
                 // A cold-cache error must not prevent unrelated Tier 2 work.
-                let (_, fabric) = build_slab_fabric(dir.path(), 6, "rs_4_2", None)?;
+                let (_, fabric) = build_slab_fabric(dir.path(), 6, ErasureScheme::RS_4_2, None)?;
                 fabric.put(&[0x5a; 8192])?;
                 fabric.seal_active_slab()?;
                 let combined = scrubber.scrub_once(Some(&fabric))?;
@@ -1056,7 +1056,11 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     let stats = Arc::new(ParallelProbeStats::new(expected_concurrency));
     let signal = Arc::new(OneShotSignal::new());
     let probe_dir = dir.path().join("probe");
-    let (_, fab_probe) = build_slab_fabric(&probe_dir, 7, "rs_4_3", None)?;
+    let rs_4_3 = ErasureScheme::Rs {
+        data_shards: 4,
+        parity_shards: 3,
+    };
+    let (_, fab_probe) = build_slab_fabric(&probe_dir, 7, rs_4_3, None)?;
     let payload = pattern_bytes(60 * 1024, 42);
     let _ptr0 = fab_probe.put(&payload)?;
     let slab0 = fab_probe.seal_active_slab()?;
@@ -1075,7 +1079,7 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
         Some(signal),
     ));
     let run_dir = dir.path().join("run");
-    let (_, fabric) = build_slab_fabric(&run_dir, 7, "rs_4_3", Some(tx.clone()))?;
+    let (_, fabric) = build_slab_fabric(&run_dir, 7, rs_4_3, Some(tx.clone()))?;
     let ptr = fabric.put(&payload)?;
     let slab_id = fabric.seal_active_slab()?;
     let stripes = fabric.directory().slab_stripes(slab_id);
@@ -1253,7 +1257,12 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
         None,
         None,
     ));
-    let (_, fabric) = build_slab_fabric(&dir.path().join("fabric"), 6, "rs_4_2", Some(tx.clone()))?;
+    let (_, fabric) = build_slab_fabric(
+        &dir.path().join("fabric"),
+        6,
+        ErasureScheme::RS_4_2,
+        Some(tx.clone()),
+    )?;
 
     for seed in 1..=4 {
         fabric.put(&pattern_bytes(60 * 1024, seed))?;
@@ -1374,7 +1383,12 @@ fn tier2_scrub_reports_every_detected_shard_and_requires_verified_readback() -> 
         (2, RepairFault::ReadbackError),
         (3, RepairFault::ShortReadback),
     ]);
-    let (_, fabric) = build_slab_fabric(&dir.path().join("fabric"), 6, "rs_4_2", Some(tx))?;
+    let (_, fabric) = build_slab_fabric(
+        &dir.path().join("fabric"),
+        6,
+        ErasureScheme::RS_4_2,
+        Some(tx),
+    )?;
 
     use Tier2RepairFailure::*;
     let cases: &[&[(usize, Option<Tier2RepairFailure>)]] = &[
@@ -1500,9 +1514,12 @@ fn tier2_scrub_repair_fetches_each_candidate_once_for_rs_and_lrc_and_verifies_re
         volume::Limits::default(),
     )?;
 
-    let cases: &[(&str, usize, &[usize])] = &[("rs_4_2", 6, &[1, 4]), ("lrc_12_2_2", 16, &[0, 7])];
+    let cases: &[(&str, ErasureScheme, usize, &[usize])] = &[
+        ("rs_4_2", ErasureScheme::RS_4_2, 6, &[1, 4]),
+        ("lrc_12_2_2", ErasureScheme::LRC_12_2_2, 16, &[0, 7]),
+    ];
 
-    for &(profile, total_shards, victims) in cases {
+    for &(profile, scheme, total_shards, victims) in cases {
         let local = open_embedded_block_transport(dir.path(), profile, total_shards as u8)?;
         let tx = Arc::new(InstrumentedSlabTransport::new(
             Arc::clone(&local),
@@ -1515,7 +1532,7 @@ fn tier2_scrub_repair_fetches_each_candidate_once_for_rs_and_lrc_and_verifies_re
         let (_, fabric) = build_slab_fabric(
             &dir.path().join(format!("fabric-{profile}")),
             total_shards as u8,
-            profile,
+            scheme,
             Some(tx.clone()),
         )?;
         let payload = pattern_bytes(60 * 1024, total_shards as u64 + 7);
@@ -1637,7 +1654,7 @@ fn tier2_scrub_repairs_at_threshold_using_readable_candidate_with_false_health_h
     let (_, fabric) = build_slab_fabric(
         &dir.path().join("fabric-hint-live"),
         6,
-        "rs_4_2",
+        ErasureScheme::RS_4_2,
         Some(tx.clone()),
     )?;
     let payload = pattern_bytes(60 * 1024, 91);

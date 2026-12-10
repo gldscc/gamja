@@ -30,7 +30,7 @@ use replication::{
     slab::{ErasureProfile, SlabDescribePayload},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr},
