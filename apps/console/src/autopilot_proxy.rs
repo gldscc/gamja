@@ -6,8 +6,9 @@
 //! `GET /console/api/autopilot/status` returns a clean `200` standalone-disabled JSON payload
 //! (`tier2_approval_mode: "manual_only"`) and `POST` endpoints return `503 Service Unavailable`.
 
-use crate::shared::validate_segment_id;
+use crate::config::autopilot_target::parse_autopilot_url;
 use bytes::Bytes;
+use contracts::validation::validate_segment_id;
 use http::{HeaderValue, Method, StatusCode};
 use model::{Error, Result};
 use parking_lot::RwLock;
@@ -16,7 +17,6 @@ use transport::{
     bootstrap::PkiMaterial,
     http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode},
 };
-use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,17 +37,16 @@ struct AutopilotTarget {
     base_path: String,
 }
 
+fn parse_autopilot_target(raw: &str) -> Result<AutopilotTarget> {
+    let (origin, base_path) = parse_autopilot_url(raw)?;
+    Ok(AutopilotTarget { origin, base_path })
+}
+
 /// Stateless cluster-mTLS proxy to an optional standalone `gamja-autopilot` HTTPS service.
 #[derive(Clone)]
 pub struct AutopilotProxy {
     target: Option<AutopilotTarget>,
     http: Arc<RwLock<Option<HttpClient>>>,
-}
-
-/// Validate a configured `autopilot_url` (`https://` base URL without credentials, query, or fragment).
-pub fn validate_autopilot_url(raw: &str) -> Result<()> {
-    let _ = parse_autopilot_target(raw)?;
-    Ok(())
 }
 
 impl AutopilotProxy {
@@ -115,35 +114,6 @@ fn build_mtls_http_client(ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Res
         max_response_bytes: MAX_PROXY_RESPONSE_BYTES,
         ..HttpClientConfig::default()
     })
-}
-
-fn parse_autopilot_target(raw: &str) -> Result<AutopilotTarget> {
-    let parsed = Url::parse(raw.trim())
-        .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_URL".into()))?;
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(Error::InvalidArgument(
-            "GAMJA_AUTOPILOT_URL must be an https:// base URL without credentials, query, or fragment".into(),
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or(Error::InvalidArgument(
-            "GAMJA_AUTOPILOT_URL missing host".into(),
-        ))?;
-    let port = parsed
-        .port_or_known_default()
-        .ok_or(Error::InvalidArgument(
-            "GAMJA_AUTOPILOT_URL missing port".into(),
-        ))?;
-    let origin = format!("https://{host}:{port}");
-    let base_path = parsed.path().trim_end_matches('/').to_owned();
-    Ok(AutopilotTarget { origin, base_path })
 }
 
 fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Method, String)> {

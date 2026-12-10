@@ -2,9 +2,11 @@
 
 use crate::{
     encode_hex,
-    ops_proxy::{HookTestRequest, OpsProxyService},
     router::user::UserHttpAuth,
-    shared::proxy_transport::ProxyTransport,
+    shared::{
+        hooks_client::{HookTestRequest, HooksClient},
+        proxy_transport::ProxyTransport,
+    },
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
 use contracts::{
@@ -31,10 +33,10 @@ impl UserOpsService {
     async fn run_ops_blocking<T, F>(&self, label: &'static str, task: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&OpsProxyService) -> Result<T> + Send + 'static,
+        F: FnOnce(&HooksClient) -> Result<T> + Send + 'static,
     {
-        let ops = Arc::clone(&self.ops);
-        ProxyTransport::run_blocking(label, move || task(&ops)).await
+        let hooks = Arc::clone(&self.hooks);
+        ProxyTransport::run_blocking(label, move || task(&hooks)).await
     }
 
     pub async fn list_webhooks(&self, auth: &UserHttpAuth) -> ApiResult<Vec<HookConfig>> {
@@ -100,7 +102,7 @@ impl UserOpsService {
             }
             hook.id = scope_hook_id(&auth.principal, &hook.id)?;
         }
-        Ok(self.ops.test_hook(req).await?)
+        Ok(self.hooks.test_hook(req).await?)
     }
 
     pub async fn delete_webhook(&self, auth: &UserHttpAuth, id: &str) -> ApiResult<Value> {
@@ -159,7 +161,7 @@ impl UserOpsService {
         if !entry.hook_id.starts_with(&prefix) {
             return Err(UserApiError::Forbidden("cross-tenant DLQ replay denied"));
         }
-        let mut record = self.ops.replay_hook_dlq(entry_id).await?;
+        let mut record = self.hooks.replay_hook_dlq(entry_id).await?;
         if let Some(raw) = record.hook_id.strip_prefix(&prefix) {
             record.hook_id = raw.to_owned();
         }

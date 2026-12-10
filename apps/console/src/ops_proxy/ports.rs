@@ -1,31 +1,25 @@
 //! Segregated ISP backend ports for [`super::OpsProxyService`].
 //!
-//! Splits the console control-plane backend into four cohesive capability boundaries:
+//! Splits the console control-plane backend into three cohesive capability boundaries:
 //! - [`OpsPolicyBackend`]: tenant quotas, ILM lifecycle policies, and snapshot schedules.
-//! - [`OpsEventsBackend`]: outbox event listing and synthetic test event recording.
-//! - [`OpsHooksBackend`]: webhook configuration CRUD, test resolution, and DLQ replay.
+//! - [`OpsEventsBackend`]: outbox event listing.
 //! - [`OpsTelemetryBackend`]: cluster telemetry rollups, doctor, preflight, and erasure summaries.
 //!
-//! [`OpsBackend`] composes all four sub-traits via a blanket implementation so callers can
+//! Webhooks live in the shared `crate::shared::hooks_client` owner used by both binaries.
+//! [`OpsBackend`] composes all three sub-traits via a blanket implementation so callers can
 //! depend on the narrowest capability they need while services inject a single
 //! `Arc<dyn OpsBackend>`.
 
 use super::ErasureSummaryReply;
 use contracts::{
-    events::{
-        CloudEvent, HookConfig, HookDeliveryRecord, HookDlqEntry, HookUpsertRequest,
-        OutboxEventRecord,
-    },
+    events::OutboxEventRecord,
     ops::{
         ClusterTelemetrySummary, DoctorReport, IlmPolicy, PreflightReport, RollupWindow,
         SnapshotSchedule, TenantQuota,
     },
 };
 use model::Result;
-use std::{future::Future, pin::Pin, sync::Arc};
-
-/// Boxed `Send` future returned by asynchronous ops-backend methods.
-pub type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+use std::sync::Arc;
 
 /// Control-plane governance policy capability: tenant quotas, ILM policies, and backup schedules.
 pub trait OpsPolicyBackend: Send + Sync {
@@ -37,20 +31,9 @@ pub trait OpsPolicyBackend: Send + Sync {
     fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule>;
 }
 
-/// Event-stream capability: outbox pagination and synthetic test event recording.
+/// Event-stream capability: outbox pagination.
 pub trait OpsEventsBackend: Send + Sync {
     fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>>;
-    fn record_synthetic_event(&self, event: CloudEvent);
-}
-
-/// Native webhook and dead-letter queue capability: CRUD, test lookup, and DLQ replay.
-pub trait OpsHooksBackend: Send + Sync {
-    fn list_hooks(&self) -> Result<Vec<HookConfig>>;
-    fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig>;
-    fn delete_hook(&self, hook_id: &str) -> Result<()>;
-    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>>;
-    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>>;
-    fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord>;
 }
 
 /// Read-only cluster diagnostics capability: telemetry rollups, doctor, preflight, and erasure summary.
@@ -64,16 +47,10 @@ pub trait OpsTelemetryBackend: Send + Sync {
 /// Composite domain port abstracting cluster Controller RPCs vs standalone in-memory ops state.
 ///
 /// Automatically implemented for any type implementing [`OpsPolicyBackend`],
-/// [`OpsEventsBackend`], [`OpsHooksBackend`], and [`OpsTelemetryBackend`].
-pub trait OpsBackend:
-    OpsPolicyBackend + OpsEventsBackend + OpsHooksBackend + OpsTelemetryBackend
-{
-}
+/// [`OpsEventsBackend`], and [`OpsTelemetryBackend`].
+pub trait OpsBackend: OpsPolicyBackend + OpsEventsBackend + OpsTelemetryBackend {}
 
-impl<T> OpsBackend for T where
-    T: OpsPolicyBackend + OpsEventsBackend + OpsHooksBackend + OpsTelemetryBackend + ?Sized
-{
-}
+impl<T> OpsBackend for T where T: OpsPolicyBackend + OpsEventsBackend + OpsTelemetryBackend + ?Sized {}
 
 impl<T: OpsPolicyBackend + ?Sized> OpsPolicyBackend for Arc<T> {
     fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
@@ -100,30 +77,6 @@ impl<T: OpsEventsBackend + ?Sized> OpsEventsBackend for Arc<T> {
     fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
         (**self).list_outbox(since_seq, limit)
     }
-    fn record_synthetic_event(&self, event: CloudEvent) {
-        (**self).record_synthetic_event(event);
-    }
-}
-
-impl<T: OpsHooksBackend + ?Sized> OpsHooksBackend for Arc<T> {
-    fn list_hooks(&self) -> Result<Vec<HookConfig>> {
-        (**self).list_hooks()
-    }
-    fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
-        (**self).upsert_hook(req)
-    }
-    fn delete_hook(&self, hook_id: &str) -> Result<()> {
-        (**self).delete_hook(hook_id)
-    }
-    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>> {
-        (**self).resolve_hook_upsert(hook_id)
-    }
-    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        (**self).list_hook_dlq()
-    }
-    fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord> {
-        (**self).replay_hook_dlq(entry_id)
-    }
 }
 
 impl<T: OpsTelemetryBackend + ?Sized> OpsTelemetryBackend for Arc<T> {
@@ -145,20 +98,8 @@ impl<T: OpsTelemetryBackend + ?Sized> OpsTelemetryBackend for Arc<T> {
 mod tests {
     use super::*;
     use contracts::replication::{AutoSchemeResolution, ErasurePolicy};
-    use model::Error;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct StubOpsBackend {
-        synthetic_recorded: AtomicUsize,
-    }
-
-    impl StubOpsBackend {
-        fn new() -> Self {
-            Self {
-                synthetic_recorded: AtomicUsize::new(0),
-            }
-        }
-    }
+    struct StubOpsBackend;
 
     impl OpsPolicyBackend for StubOpsBackend {
         fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
@@ -184,30 +125,6 @@ mod tests {
     impl OpsEventsBackend for StubOpsBackend {
         fn list_outbox(&self, _since_seq: u64, _limit: usize) -> Result<Vec<OutboxEventRecord>> {
             Ok(vec![])
-        }
-        fn record_synthetic_event(&self, _event: CloudEvent) {
-            self.synthetic_recorded.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    impl OpsHooksBackend for StubOpsBackend {
-        fn list_hooks(&self) -> Result<Vec<HookConfig>> {
-            Ok(vec![])
-        }
-        fn upsert_hook(&self, _req: &HookUpsertRequest) -> Result<HookConfig> {
-            Err(Error::NotFound)
-        }
-        fn delete_hook(&self, _hook_id: &str) -> Result<()> {
-            Ok(())
-        }
-        fn resolve_hook_upsert(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
-            Ok(None)
-        }
-        fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-            Ok(vec![])
-        }
-        fn replay_hook_dlq<'a>(&'a self, _entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord> {
-            Box::pin(async { Err(Error::NotFound) })
         }
     }
 
@@ -247,14 +164,11 @@ mod tests {
         }
     }
 
-    struct EventsOnlyStub(AtomicUsize);
+    struct EventsOnlyStub;
 
     impl OpsEventsBackend for EventsOnlyStub {
         fn list_outbox(&self, _since_seq: u64, _limit: usize) -> Result<Vec<OutboxEventRecord>> {
             Ok(vec![])
-        }
-        fn record_synthetic_event(&self, _event: CloudEvent) {
-            self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -268,18 +182,11 @@ mod tests {
 
     #[test]
     fn sub_traits_compose_into_object_safe_ops_backend_and_arc_blanket() {
-        let stub = Arc::new(StubOpsBackend::new());
-        let backend: Arc<dyn OpsBackend> = stub.clone();
+        let backend: Arc<dyn OpsBackend> = Arc::new(StubOpsBackend);
         let nested: Arc<Arc<dyn OpsBackend>> = Arc::new(backend.clone());
 
         assert_eq!(count_quotas(&*backend as &dyn OpsPolicyBackend), 0);
         assert_eq!(count_outbox(&nested), 0);
-        assert!(
-            (&*backend as &dyn OpsHooksBackend)
-                .list_hooks()
-                .unwrap()
-                .is_empty()
-        );
         assert!(
             (&*backend as &dyn OpsTelemetryBackend)
                 .preflight()
@@ -287,21 +194,6 @@ mod tests {
                 .ready
         );
 
-        let evt = CloudEvent::new(
-            "id-1",
-            "test",
-            "io.gamja.test",
-            1,
-            "subj",
-            contracts::events::EventSeverity::Info,
-            serde_json::json!({}),
-        );
-        (&*backend as &dyn OpsEventsBackend).record_synthetic_event(evt.clone());
-        assert_eq!(stub.synthetic_recorded.load(Ordering::Relaxed), 1);
-
-        let events_only = EventsOnlyStub(AtomicUsize::new(0));
-        assert_eq!(count_outbox(&events_only), 0);
-        events_only.record_synthetic_event(evt);
-        assert_eq!(events_only.0.load(Ordering::Relaxed), 1);
+        assert_eq!(count_outbox(&EventsOnlyStub), 0);
     }
 }

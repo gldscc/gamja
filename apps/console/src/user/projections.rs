@@ -2,7 +2,6 @@
 //! IAM-scoped User Space unified projection ACLs and CRUD operations for `gamja-console`.
 
 use crate::{
-    projection_ops::ProjectionCatalogService,
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
@@ -16,10 +15,6 @@ fn projection_arn(id: &ProjectionId) -> String {
 }
 
 impl UserOpsService {
-    pub(crate) fn projection_catalog(&self) -> &ProjectionCatalogService {
-        &self.projections
-    }
-
     /// Fail-closed authorization check verifying the caller can access `source`
     /// (`S3Bucket` or `OciRepositoryTag`) with `write` when requesting `CowBranchOverlay`.
     pub(crate) async fn authorize_projection_source(
@@ -98,7 +93,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         source_kind: Option<&str>,
     ) -> ApiResult<Vec<ProjectionRef>> {
-        let projections = self.projections.list_projections(source_kind)?;
+        let projections = self.catalogs.projections.list_projections(source_kind)?;
         let mut out = Vec::new();
         for proj in projections {
             let list_ok = self
@@ -149,9 +144,10 @@ impl UserOpsService {
             .await?;
 
         if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode
-            && self.branches.get_branch(branch_id).is_ok()
+            && self.catalogs.branches.get_branch(branch_id).is_ok()
             && let Some(owner) = self
-                .user_state
+                .catalogs
+                .owners
                 .load_branch_owners()?
                 .get(branch_id.as_str())
             && owner != &auth.principal
@@ -164,7 +160,7 @@ impl UserOpsService {
             ));
         }
 
-        Ok(self.projections.create_projection(&req)?)
+        Ok(self.catalogs.projections.create_projection(&req)?)
     }
 
     pub async fn user_delete_projection(
@@ -172,7 +168,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         projection_id: &ProjectionId,
     ) -> ApiResult<()> {
-        let proj = self.projections.get_projection(projection_id)?;
+        let proj = self.catalogs.projections.get_projection(projection_id)?;
         self.require_authz(
             auth,
             "storage:ProjectionManage",
@@ -189,8 +185,11 @@ impl UserOpsService {
         }
         self.authorize_projection_source(auth, &proj.source, false)
             .await?;
-        Ok(self.projections.delete_projection(&DeleteProjectionReq {
-            projection_id: projection_id.clone(),
-        })?)
+        Ok(self
+            .catalogs
+            .projections
+            .delete_projection(&DeleteProjectionReq {
+                projection_id: projection_id.clone(),
+            })?)
     }
 }

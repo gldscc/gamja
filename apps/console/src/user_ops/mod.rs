@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! RBAC- and tenant-scoped User Space backend operations for `gamja-console` (Wave 2.5).
 
-mod backend;
 mod sts;
 mod tables;
 
@@ -10,18 +9,14 @@ pub(crate) use crate::shared::{now_ms, now_secs};
 pub use crate::user::storage_ops::{
     CopyObjectRequest, CreateRepositoryRequest, PresignObjectRequest, RenameFileRequest,
 };
-#[cfg(test)]
-pub(crate) use backend::InMemoryUserStateBackend;
-#[cfg(test)]
-pub(crate) use backend::UnavailableUserStateBackend;
-pub(crate) use backend::{TableUserStateBackend, UserStateBackend};
 pub use sts::StsCredentialsRequest;
 
+#[cfg(test)]
+use crate::shared::owner_state::{
+    OwnerStateBackend, TableOwnerStateBackend, UnavailableOwnerStateBackend,
+};
 use crate::{
-    autorag_ops::AutoRagCatalogService,
-    branch_ops::BranchCatalogService,
-    ops_proxy::OpsProxyService,
-    projection_ops::ProjectionCatalogService,
+    shared::{hooks_client::HooksClient, resource_catalogs::ResourceCatalogs},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
     user_volumes_hooks::block_client::BlockVolumeCatalog,
 };
@@ -31,6 +26,7 @@ use contracts::table::PlatformTableClient;
 use model::Result;
 use serde::Serialize;
 use std::sync::Arc;
+use transport::{AgentPool, ControllerClient};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct UserEndpointsResponse {
@@ -44,22 +40,23 @@ pub struct UserEndpointsResponse {
 
 pub struct UserOpsService {
     pub(crate) authority: Arc<Authority>,
-    pub(crate) ops: Arc<OpsProxyService>,
+    pub(crate) pool: AgentPool,
+    pub(crate) controller: Option<ControllerClient>,
+    pub(crate) hooks: Arc<HooksClient>,
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
     pub(crate) user_registry: Option<Arc<dyn crate::user_storage::registry::Registry>>,
-    pub(crate) user_state: Arc<dyn UserStateBackend>,
-    pub(crate) branches: BranchCatalogService,
+    pub(crate) catalogs: ResourceCatalogs,
     pub(crate) block_volumes: BlockVolumeCatalog,
-    pub(crate) projections: ProjectionCatalogService,
-    pub(crate) autorag: AutoRagCatalogService,
     pub(crate) endpoints: UserEndpointsResponse,
     pub(crate) public_origin: String,
 }
 
 pub struct UserOpsParams {
     pub authority: Arc<Authority>,
-    pub ops: Arc<OpsProxyService>,
+    pub pool: AgentPool,
+    pub controller: Option<ControllerClient>,
+    pub hooks: Arc<HooksClient>,
     pub bucket_storage: Arc<RemoteBucketStorage>,
     pub file_share_storage: Arc<RemoteFileShareStorage>,
     pub public_origin: String,
@@ -70,29 +67,26 @@ impl UserOpsService {
     pub fn new(params: UserOpsParams) -> Result<Self> {
         let UserOpsParams {
             authority,
-            ops,
+            pool,
+            controller,
+            hooks,
             bucket_storage,
             file_share_storage,
             public_origin,
             endpoints,
         } = params;
-        let pool = ops.provider().agent_pool();
-        let user_state: Arc<dyn UserStateBackend> =
-            Arc::new(TableUserStateBackend::new(pool.platform_tables()));
-        let branch_client = pool.branch_client().ok();
-        let proj_client = pool.projection_client().ok();
-        let autorag_client = pool.autorag_client().ok();
+        let catalogs = ResourceCatalogs::new(&pool);
+        let block_volumes = BlockVolumeCatalog::new(pool.branch_client().ok());
         Ok(Self {
             authority,
-            ops,
+            pool,
+            controller,
+            hooks,
             bucket_storage,
             file_share_storage,
             user_registry: None,
-            user_state,
-            branches: BranchCatalogService::new(branch_client.clone()),
-            block_volumes: BlockVolumeCatalog::new(branch_client),
-            projections: ProjectionCatalogService::new(proj_client),
-            autorag: AutoRagCatalogService::new(autorag_client),
+            catalogs,
+            block_volumes,
             endpoints,
             public_origin,
         })
@@ -100,9 +94,9 @@ impl UserOpsService {
 
     #[cfg(test)]
     pub(crate) fn with_platform_tables(mut self, tables: Option<PlatformTableClient>) -> Self {
-        self.user_state = match tables {
-            Some(t) => Arc::new(TableUserStateBackend::new(t)),
-            None => Arc::new(UnavailableUserStateBackend),
+        self.catalogs.owners = match tables {
+            Some(t) => Arc::new(TableOwnerStateBackend::new(t)),
+            None => Arc::new(UnavailableOwnerStateBackend),
         };
         self
     }
@@ -115,7 +109,7 @@ impl UserOpsService {
         match backend {
             Some(b) => self.block_volumes = BlockVolumeCatalog::with_backend(b),
             None => {
-                self.branches = BranchCatalogService::new(None);
+                self.catalogs.branches = crate::branch_ops::BranchCatalogService::new(None);
                 self.block_volumes = BlockVolumeCatalog::new(None);
             }
         }
@@ -123,8 +117,8 @@ impl UserOpsService {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_user_state_backend(mut self, backend: Arc<dyn UserStateBackend>) -> Self {
-        self.user_state = backend;
+    pub(crate) fn with_owner_state_backend(mut self, backend: Arc<dyn OwnerStateBackend>) -> Self {
+        self.catalogs.owners = backend;
         self
     }
 
@@ -179,7 +173,6 @@ impl UserOpsService {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        provider::ClusterProvider,
         shared::error_mapper::ConsoleErrorMapper,
         shared::tests::{test_failing_write_tables, test_tables},
         user_volumes_hooks::VolumeOwnerMeta,
@@ -187,7 +180,7 @@ pub(crate) mod tests {
     use http::StatusCode;
     use model::Error;
     use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool};
+    use transport::AgentEndpoint;
 
     pub(crate) async fn test_user_ops(tables: Option<PlatformTableClient>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
@@ -205,14 +198,9 @@ pub(crate) mod tests {
         let p2 = pool.clone();
         UserOpsService::new(UserOpsParams {
             authority,
-            ops: Arc::new(
-                OpsProxyService::new(
-                    Arc::new(ClusterProvider::new(pool.clone(), None)),
-                    None,
-                    true,
-                )
-                .unwrap(),
-            ),
+            pool: pool.clone(),
+            controller: None,
+            hooks: Arc::new(HooksClient::new(None, true).unwrap()),
             bucket_storage: Arc::new(RemoteBucketStorage::new(
                 cat.clone() as _,
                 Arc::new(pool.pooled_objects(None, Some("user")).unwrap()),
@@ -257,12 +245,13 @@ pub(crate) mod tests {
                 && is_503(failing.remove_table_owner("seeded").unwrap_err())
                 && is_503(
                     failing
-                        .user_state
+                        .catalogs
+                        .owners
                         .save_volume_meta(vol_id, &meta)
                         .unwrap_err()
                 )
                 && failing.load_table_owners()?.is_empty()
-                && failing.user_state.find_volume_meta(vol_id)?.is_none()
+                && failing.catalogs.owners.find_volume_meta(vol_id)?.is_none()
                 && is_503(failing.block_volumes.list_volumes().unwrap_err())
         );
 
@@ -271,11 +260,18 @@ pub(crate) mod tests {
             is_503(unavail.load_table_owners().unwrap_err())
                 && is_503(unavail.save_table_owner("orders", "alice").unwrap_err())
                 && is_503(unavail.remove_table_owner("orders").unwrap_err())
-                && is_503(unavail.user_state.load_volume_meta().unwrap_err())
-                && is_503(unavail.user_state.find_volume_meta(vol_id).unwrap_err())
+                && is_503(unavail.catalogs.owners.load_volume_meta().unwrap_err())
                 && is_503(
                     unavail
-                        .user_state
+                        .catalogs
+                        .owners
+                        .find_volume_meta(vol_id)
+                        .unwrap_err()
+                )
+                && is_503(
+                    unavail
+                        .catalogs
+                        .owners
                         .save_volume_meta(vol_id, &meta)
                         .unwrap_err()
                 )
@@ -285,9 +281,9 @@ pub(crate) mod tests {
 
         for svc in [
             test_user_ops(Some(test_tables())).await,
-            test_user_ops(None)
-                .await
-                .with_user_state_backend(Arc::new(InMemoryUserStateBackend::default())),
+            test_user_ops(None).await.with_owner_state_backend(Arc::new(
+                crate::shared::owner_state::InMemoryOwnerStateBackend::default(),
+            )),
         ] {
             svc.save_table_owner("orders", "alice")?;
             assert_eq!(
@@ -297,9 +293,10 @@ pub(crate) mod tests {
             svc.remove_table_owner("orders")?;
             assert!(svc.load_table_owners()?.is_empty());
 
-            svc.user_state.save_volume_meta(vol_id, &meta)?;
+            svc.catalogs.owners.save_volume_meta(vol_id, &meta)?;
             assert_eq!(
-                svc.user_state
+                svc.catalogs
+                    .owners
                     .find_volume_meta(vol_id)?
                     .and_then(|m| m.owner),
                 Some("alice".into())
@@ -311,7 +308,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn branch_and_autorag_ownership_checks_fail_closed_when_owner_scan_exceeds_page_cap() {
         use crate::{
-            autorag_ops::InMemoryAutoRagBackend, branch_ops::InMemoryBranchBackend,
+            autorag_ops::{AutoRagCatalogService, InMemoryAutoRagBackend},
+            branch_ops::{BranchCatalogService, InMemoryBranchBackend},
             router::user::UserHttpAuth,
         };
         use contracts::{
@@ -321,15 +319,17 @@ pub(crate) mod tests {
         };
         use std::collections::BTreeMap;
 
-        let (truncated_tables, _) = backend::tests::test_paginated_owner_tables(32, true);
+        let (truncated_tables, _) =
+            crate::shared::owner_state::tests::test_paginated_owner_tables(32, true);
         let mut ops = test_user_ops(Some(truncated_tables)).await;
-        ops.branches =
+        ops.catalogs.branches =
             BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
-        ops.autorag =
+        ops.catalogs.autorag =
             AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
 
         let branch_id = BranchId::parse("tenant-a/secret-branch").unwrap();
-        ops.branches
+        ops.catalogs
+            .branches
             .create_branch(&CreateBranchReq {
                 branch_id: branch_id.clone(),
                 parent_branch: None,
@@ -341,7 +341,7 @@ pub(crate) mod tests {
             br#"{"policy_id":"tenant-a-rag","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
         )
         .unwrap();
-        ops.autorag.upsert_policy(&policy_req).unwrap();
+        ops.catalogs.autorag.upsert_policy(&policy_req).unwrap();
 
         // Grant tenant-b broad non-admin IAM permissions that would allow access if the
         // owner map silently omitted tenant-a's records past the 32-page cap.

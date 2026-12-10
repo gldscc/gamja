@@ -5,9 +5,9 @@ use super::{
     http::{
         parse_bounded_limit, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
     },
-    validate_segment_id,
 };
 use bytes::Bytes;
+use contracts::validation::validate_segment_id;
 use contracts::{
     table::{
         AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,

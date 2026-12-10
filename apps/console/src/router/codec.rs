@@ -1,11 +1,17 @@
-use crate::{ops_proxy::OpsProxyService, shared::proxy_transport::ProxyTransport};
+#[cfg(feature = "admin")]
+use crate::ops_proxy::OpsProxyService;
+use crate::shared::proxy_transport::ProxyTransport;
 use model::{Error, Result};
+#[cfg(feature = "admin")]
 use std::sync::Arc;
 
 pub(super) use crate::shared::http::{
-    BoxBody as RouterBoxBody, apply_security_headers, boxed_text, bytes_response, json_response,
-    parse_json, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
-    read_json_body, to_val,
+    BoxBody as RouterBoxBody, boxed_text, json_response, parse_json, parse_optional_json,
+    parse_query, query_param, read_json_body, to_val,
+};
+#[cfg(feature = "admin")]
+pub(super) use crate::shared::http::{
+    apply_security_headers, bytes_response, parse_seq_limit_query,
 };
 pub(super) use contracts::validation::validate_segment_id;
 
@@ -17,6 +23,7 @@ where
     ProxyTransport::run_blocking("console worker failed", f).await
 }
 
+#[cfg(feature = "admin")]
 pub(super) async fn run_ops<T, F>(ops: &Arc<OpsProxyService>, f: F) -> Result<T>
 where
     T: Send + 'static,

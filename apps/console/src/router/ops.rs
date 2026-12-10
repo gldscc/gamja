@@ -1,5 +1,5 @@
 use super::{
-    AdminRouteCtx, AdminRouteMethod, RouterState,
+    AdminRouteCtx, AdminRouteMethod, AdminRouterState,
     codec::{
         RouterBoxBody as BoxBody, bytes_response, parse_json, parse_query, run_blocking, run_ops,
         to_val, validate_segment_id,
@@ -18,7 +18,7 @@ use http::Response;
 use model::{Error, Result};
 use std::sync::Arc;
 
-impl RouterState {
+impl AdminRouterState {
     pub(super) async fn handle_admin_auth(
         &self,
         ctx: AdminRouteCtx<'_>,

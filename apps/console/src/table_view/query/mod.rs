@@ -50,7 +50,7 @@ fn prepare_table_search(
     controller: Option<&ControllerClient>,
     table_name: &str,
 ) -> Result<(TableSchema, PooledTableClient)> {
-    let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
+    let (schema, dir) = super::resolve_table(pool, controller, table_name)?;
     let mut pooled = pool.pooled_table().with_cache_capacity(1);
     if let Some(ctrl) = controller {
         pooled = pooled.with_controller(ctrl.clone());

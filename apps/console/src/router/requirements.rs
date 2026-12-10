@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 //! Static IAM route requirement table and `/auth/v1/authz/*` enforcement for `gamja-console`.
 
-use super::requirements_routes::CORE_AND_USER_REQUIREMENTS;
-use contracts::iam_actions::s3 as s3_actions;
+#[cfg(feature = "admin")]
+use super::requirements_admin::ADMIN_ROUTES;
+use super::requirements_routes::SESSION_ROUTES;
+#[cfg(feature = "user")]
+use super::requirements_user::USER_ROUTES;
 use http::Method;
 use std::borrow::Cow;
 
@@ -10,6 +13,7 @@ use std::borrow::Cow;
 pub(super) enum MethodMatch {
     Get,
     Post,
+    #[cfg(feature = "admin")]
     Put,
     Delete,
     GetOrPost,
@@ -20,6 +24,7 @@ impl MethodMatch {
         match self {
             Self::Get => *method == Method::GET || *method == Method::HEAD,
             Self::Post => *method == Method::POST,
+            #[cfg(feature = "admin")]
             Self::Put => *method == Method::PUT,
             Self::Delete => *method == Method::DELETE,
             Self::GetOrPost => {
@@ -58,16 +63,23 @@ impl PathMatch {
 pub(super) enum ResourceBinding {
     Wildcard,
     FixedArn(&'static str),
+    #[cfg(feature = "user")]
     BucketQueryParam,
     TablePathSegment,
+    #[cfg(feature = "user")]
     VolumePathSegment,
     HookPathSegment,
     ProjectionPathSegment,
     AutoRagPathSegment,
+    #[cfg(feature = "admin")]
     AuthzNsSegment,
+    #[cfg(feature = "admin")]
     AuthzNsEntity(&'static str),
+    #[cfg(feature = "admin")]
     AuthzBucketSegment,
+    #[cfg(feature = "admin")]
     PlatformTableSegment,
+    #[cfg(feature = "user")]
     BodyScoped,
 }
 
@@ -75,6 +87,7 @@ pub(super) enum ResourceBinding {
 pub(super) enum PolicyCheck {
     Public,
     Authenticated,
+    #[cfg(feature = "admin")]
     DynamicAdminOp,
     Require {
         action: &'static str,
@@ -93,6 +106,7 @@ pub(super) struct RouteRule {
 pub(super) enum ResolvedRequirement {
     Public,
     Authenticated,
+    #[cfg(feature = "admin")]
     DynamicAdminOp,
     Authorize {
         action: &'static str,
@@ -119,6 +133,7 @@ pub(super) const fn post(path: &'static str, action: &'static str) -> RouteRule 
     exact_r(MethodMatch::Post, path, action, ResourceBinding::Wildcard)
 }
 
+#[cfg(feature = "admin")]
 pub(super) const fn put(path: &'static str, action: &'static str) -> RouteRule {
     exact_r(MethodMatch::Put, path, action, ResourceBinding::Wildcard)
 }
@@ -170,144 +185,13 @@ pub(super) const fn psfx(
     )
 }
 
-use MethodMatch as M;
-use PathMatch as P;
-use PolicyCheck as C;
-use ResourceBinding as B;
-
-/// Static IAM requirement table for `/auth/v1/authz/*` and identity routes.
-pub(super) const AUTHZ_AND_IDENTITY_REQUIREMENTS: &[RouteRule] = &[
-    // Pure Role-Only Authz routes & Authority identity admin routes.
-    get("/auth/v1/authz/actions", "iam:ListPolicies"),
-    get("/auth/v1/authz/namespaces", "iam:ListNamespaces"),
-    post("/auth/v1/authz/namespaces", "iam:CreateNamespace"),
-    psfx(
-        M::Put,
-        "/auth/v1/authz/namespaces/",
-        "/boundary",
-        "iam:PutNamespaceBoundary",
-        B::AuthzNsSegment,
-    ),
-    psfx(
-        M::Delete,
-        "/auth/v1/authz/namespaces/",
-        "/boundary",
-        "iam:DeleteNamespaceBoundary",
-        B::AuthzNsSegment,
-    ),
-    psfx(
-        M::Get,
-        "/auth/v1/authz/namespaces/",
-        "",
-        "iam:GetNamespace",
-        B::AuthzNsSegment,
-    ),
-    psfx(
-        M::Put,
-        "/auth/v1/authz/namespaces/",
-        "",
-        "iam:UpdateNamespace",
-        B::AuthzNsSegment,
-    ),
-    psfx(
-        M::Delete,
-        "/auth/v1/authz/namespaces/",
-        "",
-        "iam:DeleteNamespace",
-        B::AuthzNsSegment,
-    ),
-    get("/auth/v1/authz/policies", "iam:ListPolicies"),
-    post("/auth/v1/authz/policies", "iam:CreatePolicy"),
-    psfx(
-        M::Get,
-        "/auth/v1/authz/policies/",
-        "",
-        "iam:GetPolicy",
-        B::AuthzNsEntity("policy"),
-    ),
-    psfx(
-        M::Put,
-        "/auth/v1/authz/policies/",
-        "",
-        "iam:UpdatePolicy",
-        B::AuthzNsEntity("policy"),
-    ),
-    psfx(
-        M::Delete,
-        "/auth/v1/authz/policies/",
-        "",
-        "iam:DeletePolicy",
-        B::AuthzNsEntity("policy"),
-    ),
-    get("/auth/v1/authz/roles", "iam:ListRoles"),
-    post("/auth/v1/authz/roles", "iam:CreateRole"),
-    psfx(
-        M::Get,
-        "/auth/v1/authz/roles/",
-        "",
-        "iam:GetRole",
-        B::AuthzNsEntity("role"),
-    ),
-    psfx(
-        M::Put,
-        "/auth/v1/authz/roles/",
-        "",
-        "iam:UpdateRole",
-        B::AuthzNsEntity("role"),
-    ),
-    psfx(
-        M::Delete,
-        "/auth/v1/authz/roles/",
-        "",
-        "iam:DeleteRole",
-        B::AuthzNsEntity("role"),
-    ),
-    get(
-        "/auth/v1/authz/resource-policies",
-        s3_actions::GET_BUCKET_POLICY,
-    ),
-    post(
-        "/auth/v1/authz/resource-policies",
-        s3_actions::PUT_BUCKET_POLICY,
-    ),
-    psfx(
-        M::Get,
-        "/auth/v1/authz/resource-policies/",
-        "",
-        s3_actions::GET_BUCKET_POLICY,
-        B::AuthzBucketSegment,
-    ),
-    psfx(
-        M::Put,
-        "/auth/v1/authz/resource-policies/",
-        "",
-        s3_actions::PUT_BUCKET_POLICY,
-        B::AuthzBucketSegment,
-    ),
-    psfx(
-        M::Delete,
-        "/auth/v1/authz/resource-policies/",
-        "",
-        s3_actions::DELETE_BUCKET_POLICY,
-        B::AuthzBucketSegment,
-    ),
-    post("/auth/v1/authz/explain", "iam:SimulatePrincipalPolicy"),
-    rule(
-        M::Post,
-        P::Exact("/auth/v1/authz/capabilities"),
-        C::Authenticated,
-    ),
-    get("/auth/v1/static-keys", "iam:ListAccessKeys"),
-    post("/auth/v1/static-keys", "iam:CreateAccessKey"),
-    pfx(M::Get, "/auth/v1/static-keys/", "iam:ListAccessKeys"),
-    pfx(M::Post, "/auth/v1/static-keys/", "iam:CreateAccessKey"),
-    pfx(M::Delete, "/auth/v1/static-keys/", "iam:DeleteAccessKey"),
-    post("/auth/dav/credentials", "webdav:Read"),
-    post("/auth/scim/tokens", "cluster:ExternalAuthPut"),
-    post("/auth/scim/tokens/revoke", "cluster:ExternalAuthPut"),
-    post("/auth/scim/users/status", "cluster:ExternalAuthPut"),
-    post("/auth/admin/disable", "cluster:ExternalAuthPut"),
-    post("/auth/revoke", "iam:DeleteAccessKey"),
+/// Requirement tables compiled into this build: shared session routes plus each enabled surface.
+pub(super) const ROUTE_TABLES: &[&[RouteRule]] = &[
+    SESSION_ROUTES,
+    #[cfg(feature = "user")]
+    USER_ROUTES,
+    #[cfg(feature = "admin")]
+    ADMIN_ROUTES,
 ];
 
 pub(super) fn resolve_route_requirement(
@@ -315,8 +199,8 @@ pub(super) fn resolve_route_requirement(
     path: &str,
     query: &str,
 ) -> Option<ResolvedRequirement> {
-    for table in [CORE_AND_USER_REQUIREMENTS, AUTHZ_AND_IDENTITY_REQUIREMENTS] {
-        for rule in table {
+    for table in ROUTE_TABLES {
+        for rule in *table {
             if rule.method.matches(method) && rule.path.matches(path) {
                 return Some(resolve_policy(rule.policy, rule.path, path, query));
             }
@@ -334,6 +218,7 @@ fn resolve_policy(
     match policy {
         PolicyCheck::Public => ResolvedRequirement::Public,
         PolicyCheck::Authenticated => ResolvedRequirement::Authenticated,
+        #[cfg(feature = "admin")]
         PolicyCheck::DynamicAdminOp => ResolvedRequirement::DynamicAdminOp,
         PolicyCheck::Require { action, resource } => {
             match bind_resource(resource, matcher, path, query) {
@@ -353,10 +238,14 @@ fn bind_resource(
     path: &str,
     query: &str,
 ) -> Option<Cow<'static, str>> {
+    #[cfg(not(feature = "user"))]
+    let _ = query;
     match binding {
         ResourceBinding::Wildcard => Some(Cow::Borrowed("*")),
         ResourceBinding::FixedArn(arn) => Some(Cow::Borrowed(arn)),
+        #[cfg(feature = "user")]
         ResourceBinding::BodyScoped | ResourceBinding::VolumePathSegment => None,
+        #[cfg(feature = "user")]
         ResourceBinding::BucketQueryParam => {
             let bucket = query_val(query, "bucket")?;
             Some(Cow::Owned(format!("arn:aws:s3:::{bucket}")))
@@ -379,19 +268,23 @@ fn bind_resource(
             let id = extract_middle(matcher, path)?;
             Some(Cow::Owned(format!("arn:gamja:storage:::autorag/{id}")))
         }
+        #[cfg(feature = "admin")]
         ResourceBinding::AuthzNsSegment => {
             let ns = extract_middle(matcher, path)?;
             Some(Cow::Owned(format!("arn:gamja:iam::{ns}:namespace/{ns}")))
         }
+        #[cfg(feature = "admin")]
         ResourceBinding::AuthzNsEntity(kind) => {
             let tail = extract_middle(matcher, path)?;
             let (ns, name) = tail.split_once('/')?;
             Some(Cow::Owned(format!("arn:gamja:iam::{ns}:{kind}/{name}")))
         }
+        #[cfg(feature = "admin")]
         ResourceBinding::AuthzBucketSegment => {
             let bucket = extract_middle(matcher, path)?;
             Some(Cow::Owned(format!("arn:aws:s3:::{bucket}")))
         }
+        #[cfg(feature = "admin")]
         ResourceBinding::PlatformTableSegment => {
             let table = extract_middle(matcher, path)?;
             let arn = table
@@ -418,6 +311,7 @@ fn extract_middle(matcher: PathMatch, path: &str) -> Option<&str> {
     }
 }
 
+#[cfg(feature = "user")]
 fn query_val<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -467,10 +361,7 @@ mod tests {
 
     #[test]
     fn every_static_route_action_exists_in_action_catalog() {
-        for rule in CORE_AND_USER_REQUIREMENTS
-            .iter()
-            .chain(AUTHZ_AND_IDENTITY_REQUIREMENTS.iter())
-        {
+        for rule in ROUTE_TABLES.iter().flat_map(|t| t.iter()) {
             if let PolicyCheck::Require { action, .. } = rule.policy {
                 assert!(
                     lookup_action(action).is_some(),

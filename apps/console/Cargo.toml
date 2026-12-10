@@ -5,11 +5,30 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["user", "admin"]
+user = ["dashboard/user-ui", "dep:s3"]
+admin = ["dashboard/admin-ui", "dep:placement"]
+
+[lib]
+name = "gamja_console"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gamja-console-user"
+path = "src/bin/console_user.rs"
+required-features = ["user"]
+
+[[bin]]
+name = "gamja-console-admin"
+path = "src/bin/console_admin.rs"
+required-features = ["admin"]
+
 [dependencies]
 auth = { path = "../../crates/auth" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
-dashboard = { path = "../../crates/dashboard" }
+dashboard = { path = "../../crates/dashboard", default-features = false }
 gateway-kit = { path = "../../crates/gateway-kit" }
 hooks = { path = "../../crates/hooks" }
 http.workspace = true
@@ -18,9 +37,9 @@ hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
-placement = { path = "../../crates/placement" }
+placement = { path = "../../crates/placement", optional = true }
 registry = { path = "../../crates/registry" }
-s3 = { path = "../../crates/s3" }
+s3 = { path = "../../crates/s3", optional = true }
 streaming = { path = "../../crates/streaming", features = ["http"] }
 transport = { path = "../../crates/transport" }
 async-trait.workspace = true

@@ -2,10 +2,9 @@
 //! `UnavailableAuthConfigBackend`) and bounded live secret cache (`AuthSecretCache`).
 
 use crate::shared::{controller_unavailable, proxy_transport::ProxyTransport};
-use contracts::ops::{
-    ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthRuntimeConfig,
-    ScimRotateTokenResp,
-};
+use contracts::ops::ExternalAuthRuntimeConfig;
+#[cfg(feature = "admin")]
+use contracts::ops::{ControllerExternalAuthUpsertReq, ExternalAuthConfig, ScimRotateTokenResp};
 use model::{Result, cache::ShardedCache};
 use std::{future::Future, pin::Pin};
 use transport::ControllerClient;
@@ -15,12 +14,15 @@ pub type AuthConfigFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send
 
 /// Domain port abstracting Controller Raft persistence vs fail-closed unavailable backend.
 pub trait AuthConfigBackend: Send + Sync {
+    #[cfg(feature = "admin")]
     fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig>;
     fn get_runtime_config(&self) -> AuthConfigFuture<'_, ExternalAuthRuntimeConfig>;
+    #[cfg(feature = "admin")]
     fn upsert_config(
         &self,
         req: ControllerExternalAuthUpsertReq,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig>;
+    #[cfg(feature = "admin")]
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp>;
 }
 
@@ -36,6 +38,7 @@ impl ControllerAuthConfigBackend {
 }
 
 impl AuthConfigBackend for ControllerAuthConfigBackend {
+    #[cfg(feature = "admin")]
     fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         let ctrl = self.controller.clone();
         Box::pin(async move {
@@ -56,6 +59,7 @@ impl AuthConfigBackend for ControllerAuthConfigBackend {
         })
     }
 
+    #[cfg(feature = "admin")]
     fn upsert_config(
         &self,
         req: ControllerExternalAuthUpsertReq,
@@ -69,6 +73,7 @@ impl AuthConfigBackend for ControllerAuthConfigBackend {
         })
     }
 
+    #[cfg(feature = "admin")]
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
         let ctrl = self.controller.clone();
         Box::pin(async move {
@@ -85,6 +90,7 @@ impl AuthConfigBackend for ControllerAuthConfigBackend {
 pub struct UnavailableAuthConfigBackend;
 
 impl AuthConfigBackend for UnavailableAuthConfigBackend {
+    #[cfg(feature = "admin")]
     fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         Box::pin(async { Err(controller_unavailable()) })
     }
@@ -93,6 +99,7 @@ impl AuthConfigBackend for UnavailableAuthConfigBackend {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
+    #[cfg(feature = "admin")]
     fn upsert_config(
         &self,
         _req: ControllerExternalAuthUpsertReq,
@@ -100,6 +107,7 @@ impl AuthConfigBackend for UnavailableAuthConfigBackend {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
+    #[cfg(feature = "admin")]
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
         Box::pin(async { Err(controller_unavailable()) })
     }
@@ -130,10 +138,12 @@ impl AuthSecretCache {
         this
     }
 
+    #[cfg(feature = "admin")]
     pub(super) fn oidc_secret(&self) -> Option<Zeroizing<String>> {
         self.cache.get(&AuthSecretKey::OidcClientSecret)
     }
 
+    #[cfg(feature = "admin")]
     pub(super) fn scim_token(&self) -> Option<Zeroizing<String>> {
         self.cache.get(&AuthSecretKey::ScimBearerToken)
     }

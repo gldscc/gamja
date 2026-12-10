@@ -1,40 +1,60 @@
 #![forbid(unsafe_code)]
-//! Bounded HTTP/1.1 front-end router for `gamja-console` (`:8080`).
+//! Bounded HTTP/1.1 front-end router shared by `gamja-console-user` and `gamja-console-admin`
+//! (`:8080`).
 //!
-//! Serves `/console/api/autopilot/*`, `/console/api/events/*`, `/console/api/hooks*`,
-//! `/console/api/ops/*`, and `/console/api/tables/*` with identical transport, Origin,
-//! admin session, and CSRF checks as `auth::Authority`, while delegating all other routes
-//! directly in-process to [`auth::Authority::handle_http_request`] without a loopback TCP hop.
+//! Each binary composes its own surface router (`user_server` / `admin_server`) on top of the
+//! shared accept loop, transport check, and IAM route-requirement gate here; every path outside
+//! that surface fails closed with `404` before any delegation to
+//! [`auth::Authority::handle_http_request`].
 
+#[cfg(feature = "admin")]
+mod admin_server;
+#[cfg(feature = "admin")]
 mod autorag;
+#[cfg(feature = "admin")]
 mod branch;
+mod catalog_codec;
 mod codec;
+#[cfg(feature = "admin")]
 mod console_ui;
+#[cfg(feature = "admin")]
 mod events_hooks;
+#[cfg(feature = "admin")]
 mod ops;
+#[cfg(feature = "admin")]
 mod projection;
 mod requirements;
+#[cfg(feature = "admin")]
+mod requirements_admin;
 mod requirements_routes;
+#[cfg(feature = "user")]
+mod requirements_user;
+#[cfg(feature = "admin")]
 mod shield;
+#[cfg(feature = "admin")]
 mod sse_hub;
+#[cfg(feature = "user")]
 pub mod user;
+#[cfg(feature = "user")]
+mod user_server;
+
+#[cfg(feature = "admin")]
+use admin_server::{AdminRouteCtx, AdminRouteMethod, AdminRouterState};
+#[cfg(feature = "admin")]
+pub use admin_server::{AdminRouterParams, start_admin_router};
+#[cfg(feature = "user")]
+use user_server::UserRouterState;
+#[cfg(feature = "user")]
+pub use user_server::{UserRouterParams, start_user_router};
 
 use crate::{
-    admin::shield::ConsoleShieldService,
-    auth_ops::ConsoleAuthService,
-    autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
-    console_http::{ConsoleHttpHandler, ConsoleUi},
-    ops_proxy::{OpsProxyService, ports::OpsEventsBackend},
     shared::{
         auth_gate::{ConsoleHttpAuth, authorize_http_caller, require_authorized},
-        error_mapper::ApiResult,
+        error_mapper::{ApiResult, ConsoleErrorMapper},
     },
-    user_ops::UserOpsService,
 };
 use auth::{Authority, http::HttpReply};
-use bytes::Bytes;
-use console_ui::is_console_ui_api_route;
 use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, service::service_fn};
@@ -43,6 +63,7 @@ use ipnet::IpNet;
 use model::{Error, Result};
 use std::{
     convert::Infallible,
+    future::Future,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -54,8 +75,8 @@ use tokio::{
 };
 
 use codec::{
-    RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, parse_as_of_header,
-    parse_branch_header, read_json_body, reject_as_of_for_unsupported_endpoint,
+    RouterBoxBody as BoxBody, boxed_text, map_error_response, parse_as_of_header,
+    parse_branch_header, reject_as_of_for_unsupported_endpoint,
 };
 use requirements::{ResolvedRequirement, resolve_route_requirement};
 
@@ -65,6 +86,7 @@ use requirements::{ResolvedRequirement, resolve_route_requirement};
 /// normal Console REST and login traffic.
 pub(super) const MAX_CONSOLE_CONNS: usize = 512;
 
+#[derive(Clone)]
 pub struct RouterConfig {
     pub public_origin: String,
     pub trusted_proxy_ips: Vec<IpAddr>,
@@ -114,54 +136,27 @@ impl ConsoleHttpServer {
     }
 }
 
-pub struct ConsoleRouterParams {
-    pub bind: SocketAddr,
-    pub authority: Arc<Authority>,
-    pub auth_ops: Arc<ConsoleAuthService>,
-    pub console_ui: Arc<dyn ConsoleUi>,
-    pub console_http: Arc<ConsoleHttpHandler>,
-    pub autopilot: Arc<AutopilotProxy>,
-    pub ops: Arc<OpsProxyService>,
-    pub shield: Arc<ConsoleShieldService>,
-    pub user_ops: Arc<UserOpsService>,
-    pub cfg: RouterConfig,
-    pub drain_timeout: Duration,
+/// One console surface (user portal or admin console) served by the shared accept loop.
+pub(super) trait SurfaceRouter: Send + Sync + 'static {
+    fn route(&self, req: Request<Incoming>, peer: IpAddr)
+    -> impl Future<Output = HttpReply> + Send;
 }
 
-pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServer> {
-    let ConsoleRouterParams {
-        bind,
-        authority,
-        auth_ops,
-        console_ui,
-        console_http,
-        autopilot,
-        ops,
-        shield,
-        user_ops,
-        cfg,
-        drain_timeout,
-    } = params;
+/// Bind `bind` and serve `build(stopping)` with bounded connections and graceful drain.
+pub(super) async fn serve_surface<S, F>(
+    bind: SocketAddr,
+    drain_timeout: Duration,
+    build: F,
+) -> Result<ConsoleHttpServer>
+where
+    S: SurfaceRouter,
+    F: FnOnce(watch::Receiver<bool>) -> S,
+{
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
     let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, mut stopping) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(MAX_CONSOLE_CONNS));
-    let sse_hub = Arc::new(sse_hub::OutboxSseHub::new(
-        Arc::clone(&ops) as Arc<dyn OpsEventsBackend>,
-        stopping.clone(),
-    ));
-    let ctx = Arc::new(RouterState {
-        authority,
-        auth_ops,
-        console_ui,
-        console_http,
-        autopilot,
-        ops,
-        sse_hub,
-        shield,
-        user_ops,
-        cfg,
-    });
+    let ctx = Arc::new(build(stopping.clone()));
 
     let task = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
@@ -177,7 +172,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
                         let service = service_fn(move |req| {
                             let ctx = Arc::clone(&ctx);
                             async move {
-                                Ok::<_, Infallible>(ctx.handle(req, peer.ip()).await)
+                                Ok::<_, Infallible>(ctx.route(req, peer.ip()).await)
                             }
                         });
                         let builder = transport::hardened_http1_api_builder();
@@ -207,326 +202,92 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
     })
 }
 
-pub(super) struct RouterState {
-    pub(super) authority: Arc<Authority>,
-    pub(super) auth_ops: Arc<ConsoleAuthService>,
-    console_ui: Arc<dyn ConsoleUi>,
-    console_http: Arc<ConsoleHttpHandler>,
-    pub(super) autopilot: Arc<AutopilotProxy>,
-    pub(super) ops: Arc<OpsProxyService>,
-    sse_hub: Arc<sse_hub::OutboxSseHub>,
-    pub(super) shield: Arc<ConsoleShieldService>,
-    pub(super) user_ops: Arc<UserOpsService>,
-    pub(super) cfg: RouterConfig,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AdminRouteMethod {
-    Get,
-    Post,
-    Put,
-    Other,
-}
-
-impl AdminRouteMethod {
-    pub(super) fn from_http(method: &Method) -> Self {
-        match *method {
-            Method::GET => Self::Get,
-            Method::POST => Self::Post,
-            Method::PUT => Self::Put,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct AdminRouteCtx<'a> {
-    pub(super) method: AdminRouteMethod,
-    pub(super) path: &'a str,
-    pub(super) query: &'a str,
-    pub(super) body_bytes: &'a [u8],
-    pub(super) principal: &'a str,
-}
-
 fn into_http_reply(resp: Response<BoxBody>) -> HttpReply {
     resp.map(|b| b.map_err(|never| match never {}).boxed_unsync())
 }
 
-impl RouterState {
-    async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
-        let forwarded_proto =
-            auth::http::front_door::single_header(req.headers(), "x-forwarded-proto");
-        if !self.cfg.accepts_transport(peer, forwarded_proto) {
-            return into_http_reply(boxed_text(403, "untrusted transport"));
-        }
-        let path = req.uri().path();
-        if is_console_ui_api_route(path) {
-            into_http_reply(match self.handle_console_ui_api(req).await {
-                Ok(resp) => resp,
-                Err(err) => user::map_user_error_response(&err),
-            })
-        } else if is_admin_console_route(path) {
-            into_http_reply(match self.handle_admin_console_route(req).await {
-                Ok(resp) => resp,
-                Err(err) => user::map_user_error_response(&err),
-            })
-        } else if user::is_user_space_route(path) {
-            into_http_reply(match self.handle_user_space_route(req).await {
-                Ok(resp) => resp,
-                Err(err) => user::map_user_error_response(&err),
-            })
-        } else if ConsoleHttpHandler::handles_path(path) {
-            self.dispatch_with_gate(req, peer, true).await
-        } else {
-            self.dispatch_with_gate(req, peer, false).await
-        }
-    }
-
-    pub(super) async fn enforce_route_requirement(
-        &self,
-        auth: &ConsoleHttpAuth,
-        method: &Method,
-        path: &str,
-        query: &str,
-    ) -> ApiResult<()> {
-        let Some(req) = resolve_route_requirement(method, path, query) else {
-            if path.starts_with("/console/api/") || path.starts_with("/auth/v1/authz/") {
-                return Err(Error::NotFound.into());
-            }
-            return Ok(());
-        };
-        if let ResolvedRequirement::Authorize { action, resource } = req {
-            require_authorized(
-                &self.authority,
-                auth,
-                action,
-                &resource,
-                "operation denied by IAM policy",
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn dispatch_with_gate(
-        &self,
-        req: Request<Incoming>,
-        peer: IpAddr,
-        to_console_http: bool,
-    ) -> HttpReply {
-        let branch_hdr = match parse_branch_header(req.headers()) {
-            Ok(v) => v,
-            Err(err) => return into_http_reply(map_error_response(&err)),
-        };
-        let as_of_hdr = match parse_as_of_header(req.headers()) {
-            Ok(v) => v,
-            Err(err) => return into_http_reply(map_error_response(&err)),
-        };
-        let path = req.uri().path().to_owned();
-        let query = req.uri().query().unwrap_or("").to_owned();
-        if path.starts_with("/console/api/")
-            && let Err(err) = reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)
-        {
-            return into_http_reply(map_error_response(&err));
-        }
-        if let Some(requirement) = resolve_route_requirement(req.method(), &path, &query)
-            && !matches!(requirement, ResolvedRequirement::Public)
-        {
-            let auth = match authorize_http_caller(
-                &self.authority,
-                req.method(),
-                req.headers(),
-                &self.cfg.public_origin,
-            )
-            .await
-            {
-                Ok(auth) => auth,
-                Err(err) => return into_http_reply(map_error_response(&err)),
-            };
-            if let ResolvedRequirement::Authorize { action, resource } = requirement
-                && let Err(err) = require_authorized(
-                    &self.authority,
-                    &auth,
-                    action,
-                    &resource,
-                    "operation denied by IAM policy",
-                )
-                .await
-            {
-                return into_http_reply(user::map_user_error_response(&err));
-            }
-            if path.starts_with("/console/api/user/")
-                && (branch_hdr.is_some() || as_of_hdr.is_some())
-                && let Some(ref b) = branch_hdr
-                && let Err(err) = self
-                    .user_ops
-                    .validate_user_branch_selector(&auth, Some(b))
-                    .await
-            {
-                return into_http_reply(user::map_user_error_response(&err));
-            }
-        }
-        if to_console_http {
-            self.console_http.handle_http_request(req, peer).await
-        } else {
-            self.authority.handle_http_request(req, peer).await
-        }
-    }
-
-    async fn handle_admin_console_route(
-        &self,
-        req: Request<Incoming>,
-    ) -> ApiResult<Response<BoxBody>> {
-        let session = authorize_http_caller(
-            &self.authority,
-            req.method(),
-            req.headers(),
-            &self.cfg.public_origin,
-        )
-        .await?;
-
-        let as_of_hdr = parse_as_of_header(req.headers())?;
-        reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)?;
-
-        let method = AdminRouteMethod::from_http(req.method());
-        let is_get = method == AdminRouteMethod::Get;
-        let is_post = method == AdminRouteMethod::Post;
-        let is_put = method == AdminRouteMethod::Put;
-        let path = req.uri().path().to_owned();
-        let raw_query = req.uri().query().unwrap_or("");
-        self.enforce_route_requirement(&session, req.method(), &path, raw_query)
-            .await?;
-
-        if is_get && path == "/console/api/events/stream" {
-            let last_event_id = req
-                .headers()
-                .get("last-event-id")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            return Ok(self
-                .handle_sse(req.uri().query().unwrap_or(""), last_event_id)
-                .await?);
-        }
-        let query = if is_get
-            && (matches!(
-                path.as_str(),
-                "/console/api/events/outbox" | "/console/api/ops/telemetry"
-            ) || path == "/console/api/admin/branches"
-                || path.starts_with("/console/api/admin/branches/")
-                || path == "/console/api/admin/projections"
-                || path.starts_with("/console/api/admin/projections/")
-                || path == "/console/api/admin/autorag"
-                || path.starts_with("/console/api/admin/autorag/"))
-        {
-            Some(req.uri().query().unwrap_or("").to_owned())
-        } else {
-            None
-        };
-        let body_bytes = if is_post || is_put {
-            read_json_body(req).await?
-        } else {
-            Bytes::new()
-        };
-
-        if path == "/console/api/autopilot" || path.starts_with("/console/api/autopilot/") {
-            return Ok(self.handle_autopilot(method, &path, body_bytes).await?);
-        }
-
-        let admin_ctx = AdminRouteCtx {
-            method,
-            path: &path,
-            query: query.as_deref().unwrap_or(""),
-            body_bytes: &body_bytes,
-            principal: &session.principal,
-        };
-
-        let val = if path == "/console/api/admin/branches"
-            || path.starts_with("/console/api/admin/branches/")
-        {
-            self.handle_admin_branches(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-                &session.principal,
-            )
-            .await?
-        } else if path == "/console/api/admin/projections"
-            || path.starts_with("/console/api/admin/projections/")
-        {
-            self.handle_admin_projections(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-                &session.principal,
-            )
-            .await?
-        } else if path == "/console/api/admin/autorag"
-            || path.starts_with("/console/api/admin/autorag/")
-        {
-            self.handle_admin_autorag(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-                &session.principal,
-            )
-            .await?
-        } else if path == "/console/api/admin/platform-tables"
-            || path.starts_with("/console/api/admin/platform-tables/")
-        {
-            self.handle_admin_platform_tables(is_get, &path).await?
-        } else if path.starts_with("/console/api/admin/auth/") {
-            self.handle_admin_auth(admin_ctx).await?
-        } else if path.starts_with("/console/api/admin/shield/") {
-            self.handle_admin_shield(admin_ctx).await?
-        } else if path.starts_with("/console/api/events/")
-            || path == "/console/api/hooks"
-            || path.starts_with("/console/api/hooks/")
-        {
-            self.handle_events_and_hooks(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-            )
-            .await?
-        } else if path.starts_with("/console/api/ops/") {
-            self.handle_ops(admin_ctx).await?
-        } else if is_post && path.starts_with("/console/api/tables/") {
-            self.handle_table_search(&path, &body_bytes).await?
-        } else {
-            return Err(Error::NotFound.into());
-        };
-
-        Ok(json_response(&val)?)
-    }
+/// Fail-closed `404` returned for every path outside the serving binary's surface.
+fn not_found_reply() -> HttpReply {
+    into_http_reply(boxed_text(404, "not found"))
 }
 
-fn is_admin_console_route(path: &str) -> bool {
-    path == "/console/api/autopilot"
-        || path.starts_with("/console/api/autopilot/")
-        || path == "/console/api/admin/branches"
-        || path.starts_with("/console/api/admin/branches/")
-        || path == "/console/api/admin/projections"
-        || path.starts_with("/console/api/admin/projections/")
-        || path == "/console/api/admin/autorag"
-        || path.starts_with("/console/api/admin/autorag/")
-        || path == "/console/api/admin/platform-tables"
-        || path.starts_with("/console/api/admin/platform-tables/")
-        || path.starts_with("/console/api/admin/auth/")
-        || path.starts_with("/console/api/admin/shield/")
-        || path == "/console/api/events/stream"
-        || path == "/console/api/events/outbox"
-        || path == "/console/api/hooks"
-        || path.starts_with("/console/api/hooks/")
-        || path.starts_with("/console/api/ops/")
-        || path.starts_with("/console/api/tables/")
+/// Reject requests arriving over an untrusted transport (`403`).
+fn reject_untrusted_transport(cfg: &RouterConfig, req: &Request<Incoming>, peer: IpAddr) -> bool {
+    let forwarded_proto = auth::http::front_door::single_header(req.headers(), "x-forwarded-proto");
+    !cfg.accepts_transport(peer, forwarded_proto)
+}
+
+/// Enforce the static IAM route requirement for an already-authenticated caller; unknown
+/// `/console/api/*` and `/auth/v1/authz/*` routes fail closed with `404`.
+pub(super) async fn enforce_route_requirement(
+    authority: &Authority,
+    auth: &ConsoleHttpAuth,
+    method: &Method,
+    path: &str,
+    query: &str,
+) -> ApiResult<()> {
+    let Some(req) = resolve_route_requirement(method, path, query) else {
+        if path.starts_with("/console/api/") || path.starts_with("/auth/v1/authz/") {
+            return Err(Error::NotFound.into());
+        }
+        return Ok(());
+    };
+    if let ResolvedRequirement::Authorize { action, resource } = req {
+        require_authorized(
+            authority,
+            auth,
+            action,
+            &resource,
+            "operation denied by IAM policy",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Outcome of gating a request delegated to `Authority` or `ConsoleHttpHandler`: the
+/// authenticated caller (`None` for public routes) and the `x-gamja-branch` selector.
+type DelegatedGate = (Option<ConsoleHttpAuth>, Option<String>);
+
+/// Parse branch/as-of headers, then authenticate + authorize a delegated request against the
+/// static requirement table (public routes skip authentication).
+async fn gate_delegated_request(
+    authority: &Authority,
+    cfg: &RouterConfig,
+    req: &Request<Incoming>,
+) -> std::result::Result<DelegatedGate, Box<HttpReply>> {
+    let fail = |err: Error| Box::new(into_http_reply(map_error_response(&err)));
+    let branch = parse_branch_header(req.headers()).map_err(fail)?;
+    let as_of = parse_as_of_header(req.headers()).map_err(fail)?;
+    let path = req.uri().path();
+    let query = req.uri().query().unwrap_or("");
+    if path.starts_with("/console/api/") {
+        reject_as_of_for_unsupported_endpoint(req.method(), as_of).map_err(fail)?;
+    }
+    let requirement = match resolve_route_requirement(req.method(), path, query) {
+        Some(ResolvedRequirement::Public) | None => {
+            return Ok((None, branch));
+        }
+        Some(requirement) => requirement,
+    };
+    let auth = authorize_http_caller(authority, req.method(), req.headers(), &cfg.public_origin)
+        .await
+        .map_err(fail)?;
+    if let ResolvedRequirement::Authorize { action, resource } = requirement
+        && let Err(err) = require_authorized(
+            authority,
+            &auth,
+            action,
+            &resource,
+            "operation denied by IAM policy",
+        )
+        .await
+    {
+        return Err(Box::new(into_http_reply(
+            ConsoleErrorMapper::user_to_response(&err),
+        )));
+    }
+    Ok((Some(auth), branch))
 }
 
 #[cfg(test)]

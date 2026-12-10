@@ -2,7 +2,6 @@
 //! IAM-scoped User Space branch ACLs and CRUD operations for `gamja-console`.
 
 use crate::{
-    branch_ops::BranchCatalogService,
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
@@ -16,10 +15,6 @@ fn branch_arn(branch_id: &BranchId) -> String {
 }
 
 impl UserOpsService {
-    pub(crate) fn branch_catalog(&self) -> &BranchCatalogService {
-        &self.branches
-    }
-
     async fn is_branch_admin(&self, auth: &UserHttpAuth) -> ApiResult<bool> {
         self.authorize_authz(auth, "system:ConfigPut", "*").await
     }
@@ -36,8 +31,8 @@ impl UserOpsService {
         if parsed.is_main() {
             return Ok(());
         }
-        let branch = self.branches.get_branch(&parsed)?;
-        let owners = self.user_state.load_branch_owners()?;
+        let branch = self.catalogs.branches.get_branch(&parsed)?;
+        let owners = self.catalogs.owners.load_branch_owners()?;
         if let Some(owner) = owners.get(parsed.as_str())
             && owner != &auth.principal
             && !self.is_branch_admin(auth).await?
@@ -105,14 +100,6 @@ impl UserOpsService {
         }
     }
 
-    pub(crate) fn save_branch_owner(&self, branch_id: &BranchId, owner: &str) -> model::Result<()> {
-        self.user_state.save_branch_owner(branch_id.as_str(), owner)
-    }
-
-    pub(crate) fn remove_branch_owner(&self, branch_id: &BranchId) -> model::Result<()> {
-        self.user_state.remove_branch_owner(branch_id.as_str())
-    }
-
     pub async fn user_list_branches(
         &self,
         auth: &UserHttpAuth,
@@ -122,8 +109,8 @@ impl UserOpsService {
             self.authorize_branch_scope(auth, s, false).await?;
         }
         let is_admin = self.is_branch_admin(auth).await?;
-        let branches = self.branches.list_branches(scope)?;
-        let owners = self.user_state.load_branch_owners()?;
+        let branches = self.catalogs.branches.list_branches(scope)?;
+        let owners = self.catalogs.owners.load_branch_owners()?;
         let mut out = Vec::new();
         for branch in branches {
             if !is_admin
@@ -160,8 +147,8 @@ impl UserOpsService {
         if let Some(parent) = &req.parent_branch
             && !parent.is_main()
         {
-            let parent_ref = self.branches.get_branch(parent)?;
-            let owners = self.user_state.load_branch_owners()?;
+            let parent_ref = self.catalogs.branches.get_branch(parent)?;
+            let owners = self.catalogs.owners.load_branch_owners()?;
             if let Some(owner) = owners.get(parent.as_str())
                 && owner != &auth.principal
                 && !self.is_branch_admin(auth).await?
@@ -173,9 +160,7 @@ impl UserOpsService {
             self.authorize_branch_scope(auth, &parent_ref.scope, false)
                 .await?;
         }
-        let created = self.branches.create_branch(&req)?;
-        self.save_branch_owner(&created.branch_id, &auth.principal)?;
-        Ok(created)
+        Ok(self.catalogs.create_owned_branch(&req, &auth.principal)?)
     }
 
     pub async fn user_diff_branches(
@@ -185,7 +170,7 @@ impl UserOpsService {
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
         let is_admin = self.is_branch_admin(auth).await?;
-        let owners = self.user_state.load_branch_owners()?;
+        let owners = self.catalogs.owners.load_branch_owners()?;
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {
                 self.require_authz(
@@ -195,7 +180,7 @@ impl UserOpsService {
                     "branch diff denied by IAM policy",
                 )
                 .await?;
-                let branch = self.branches.get_branch(id)?;
+                let branch = self.catalogs.branches.get_branch(id)?;
                 if !is_admin
                     && let Some(owner) = owners.get(id.as_str())
                     && owner != &auth.principal
@@ -206,7 +191,7 @@ impl UserOpsService {
                     .await?;
             }
         }
-        Ok(self.branches.diff_branches(req)?)
+        Ok(self.catalogs.branches.diff_branches(req)?)
     }
 
     pub async fn user_merge_branch(
@@ -216,7 +201,7 @@ impl UserOpsService {
     ) -> ApiResult<MergeReport> {
         req.validate()?;
         let is_admin = self.is_branch_admin(auth).await?;
-        let owners = self.user_state.load_branch_owners()?;
+        let owners = self.catalogs.owners.load_branch_owners()?;
         self.require_authz(
             auth,
             "storage:BranchManage",
@@ -224,7 +209,7 @@ impl UserOpsService {
             "branch merge denied by IAM policy",
         )
         .await?;
-        let src = self.branches.get_branch(&req.source_branch)?;
+        let src = self.catalogs.branches.get_branch(&req.source_branch)?;
         if !is_admin
             && let Some(owner) = owners.get(req.source_branch.as_str())
             && owner != &auth.principal
@@ -233,7 +218,7 @@ impl UserOpsService {
         }
         self.authorize_branch_scope(auth, &src.scope, true).await?;
         if !req.target_branch.is_main() {
-            let dst = self.branches.get_branch(&req.target_branch)?;
+            let dst = self.catalogs.branches.get_branch(&req.target_branch)?;
             if !is_admin
                 && let Some(owner) = owners.get(req.target_branch.as_str())
                 && owner != &auth.principal
@@ -244,7 +229,7 @@ impl UserOpsService {
             }
             self.authorize_branch_scope(auth, &dst.scope, true).await?;
         }
-        Ok(self.branches.merge_branch(&req)?)
+        Ok(self.catalogs.branches.merge_branch(&req)?)
     }
 
     pub async fn user_delete_branch(
@@ -260,8 +245,8 @@ impl UserOpsService {
             "branch delete denied by IAM policy",
         )
         .await?;
-        let branch = self.branches.get_branch(&req.branch_id)?;
-        let owners = self.user_state.load_branch_owners()?;
+        let branch = self.catalogs.branches.get_branch(&req.branch_id)?;
+        let owners = self.catalogs.owners.load_branch_owners()?;
         if let Some(owner) = owners.get(req.branch_id.as_str())
             && owner != &auth.principal
             && !self.is_branch_admin(auth).await?
@@ -270,8 +255,6 @@ impl UserOpsService {
         }
         self.authorize_branch_scope(auth, &branch.scope, true)
             .await?;
-        self.branches.delete_branch(req)?;
-        self.remove_branch_owner(&req.branch_id)?;
-        Ok(())
+        Ok(self.catalogs.delete_owned_branch(req)?)
     }
 }

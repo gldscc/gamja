@@ -353,6 +353,7 @@ impl BranchCatalogService {
         self.backend.list_branches(scope)
     }
 
+    #[cfg(feature = "user")]
     pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
         self.backend.get_branch(branch_id)
     }

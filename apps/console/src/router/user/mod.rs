@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! IAM-scoped User Space Wave 2.5 HTTP router (`/console/api/user/*`).
 
+mod catalogs;
 mod exact;
 mod routes;
 mod tables;
 mod volumes_webhooks;
 
 use super::{
-    RouterState,
+    UserRouterState,
     codec::{
         RouterBoxBody as BoxBody, json_response, parse_as_of_header, parse_branch_header,
         read_json_body,
@@ -100,7 +101,7 @@ pub(super) fn map_user_error_response(err: &UserApiError) -> Response<BoxBody> {
     ConsoleErrorMapper::user_to_response(err)
 }
 
-impl RouterState {
+impl UserRouterState {
     pub(super) async fn handle_user_space_route(
         &self,
         req: Request<Incoming>,
@@ -122,8 +123,14 @@ impl RouterState {
 
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
-        self.enforce_route_requirement(&auth, req.method(), &path, &query)
-            .await?;
+        crate::router::enforce_route_requirement(
+            &self.authority,
+            &auth,
+            req.method(),
+            &path,
+            &query,
+        )
+        .await?;
         let branch_hdr = parse_branch_header(req.headers())?;
         let as_of_hdr = parse_as_of_header(req.headers())?;
         if let Some(ref b) = branch_hdr {

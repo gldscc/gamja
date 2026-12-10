@@ -1,13 +1,14 @@
 //! Shared HTTP authentication, Origin/cookie/CSRF checks, and Role-First `Authorizer` gate.
 
 use super::error_mapper::{ApiResult, UserApiError};
+#[cfg(feature = "user")]
+use auth::sts::SigningCredential;
 use auth::{
     Authority,
     authz::{
         ActorAuthority, AuthzRequest, MAX_CAPABILITIES_BATCH, UpsertNamespaceInput, UpsertRoleInput,
     },
     http::front_door::{CsrfOriginGuard, ParsedAuthorization},
-    sts::SigningCredential,
 };
 use contracts::authz::Principal;
 use http::{HeaderMap, Method};
@@ -27,6 +28,8 @@ pub struct ConsoleHttpAuth {
     pub cookie: String,
     pub csrf_token: String,
     pub signing_access_key: Option<String>,
+    /// STS session credential for user-scoped SigV4 re-signing (User Portal only).
+    #[cfg(feature = "user")]
     pub signing_credential: Option<SigningCredential>,
     pub authz_principal: Option<Principal>,
 }
@@ -129,6 +132,7 @@ pub async fn authorize_http_caller(
             cookie: String::new(),
             csrf_token: String::new(),
             signing_access_key: Some(access_key.to_owned()),
+            #[cfg(feature = "user")]
             signing_credential: Some(sess.credential.clone()),
             authz_principal: Some(principal_obj),
         });
@@ -144,6 +148,7 @@ pub async fn authorize_http_caller(
         cookie,
         csrf_token: session.csrf_token,
         signing_access_key: None,
+        #[cfg(feature = "user")]
         signing_credential: None,
         authz_principal: None,
     })

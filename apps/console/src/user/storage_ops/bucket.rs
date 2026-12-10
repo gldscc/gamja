@@ -73,16 +73,22 @@ impl UserOpsService {
             _ => (None, None),
         };
 
-        let ops = Arc::clone(&self.ops);
+        let controller = self.controller.clone();
         let bucket_owned = bucket.to_owned();
         let principal = auth.principal.clone();
         let (soft_bytes, hard_bytes, ilm_rules) = tokio::task::spawn_blocking(move || {
-            let quotas = ops.list_quotas().unwrap_or_default();
+            let quotas = controller
+                .as_ref()
+                .and_then(|c| c.list_tenant_quotas().ok())
+                .unwrap_or_default();
             let matched_quota = quotas
                 .iter()
                 .find(|q| q.tenant_id == bucket_owned)
                 .or_else(|| quotas.iter().find(|q| q.tenant_id == principal));
-            let policies = ops.list_ilm().unwrap_or_default();
+            let policies = controller
+                .as_ref()
+                .and_then(|c| c.list_ilm_policies().ok())
+                .unwrap_or_default();
             let mut rules = Vec::new();
             let prefixed = format!("bucket:{bucket_owned}");
             for p in policies {

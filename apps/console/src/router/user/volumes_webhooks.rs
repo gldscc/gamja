@@ -3,18 +3,18 @@
 
 use super::{UserHttpAuth, UserRouteCtx, UserRouteMethod, routes::extract_segment_between};
 use crate::{
-    ops_proxy::HookTestRequest,
     router::{
-        RouterState,
+        UserRouterState,
         codec::{parse_json, to_val, validate_segment_id},
     },
+    shared::hooks_client::HookTestRequest,
     user_ops::ApiResult,
     user_volumes_hooks::CreateVolumeSnapshotRequest,
 };
 use contracts::events::HookUpsertRequest;
 use model::Error;
 
-impl RouterState {
+impl UserRouterState {
     pub(super) async fn dispatch_user_volumes(
         &self,
         ctx: UserRouteCtx<'_>,

@@ -1,11 +1,15 @@
 //! Remote OCI registry browser adapter over `PooledObjectClient("protocol:registry")`
 //! and `PlatformTableClient` (`_gamja.registry.*`) (zero local storage state).
 
+#[cfg(feature = "user")]
 use crate::user_storage::registry::{Grants, Registry as ConsoleUserRegistry};
+#[cfg(feature = "user")]
 use auth::identity::Identity;
+#[cfg(feature = "user")]
+use contracts::registry::{Image, Manifest, Page};
 use contracts::{
     ObjectService,
-    registry::{Image, Manifest, Page, Registry},
+    registry::Registry,
     table::PlatformTableClient,
     usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
@@ -16,6 +20,8 @@ const REGISTRY_FANOUT_CONCURRENCY: usize = 16;
 
 pub struct RemoteRegistryView {
     console: registry::console::Console,
+    /// Public registry endpoint advertised to the User Portal.
+    #[cfg(feature = "user")]
     endpoint: String,
 }
 
@@ -28,8 +34,11 @@ impl RemoteRegistryView {
         let mut cfg = registry::Config::stateless(DatasetId::SYSTEM);
         cfg.storage_workers = REGISTRY_FANOUT_CONCURRENCY;
         let console = registry::console::Console::new(objects, tables, cfg)?;
+        #[cfg(not(feature = "user"))]
+        let _ = endpoint;
         Ok(Arc::new(Self {
             console,
+            #[cfg(feature = "user")]
             endpoint: endpoint.trim_end_matches('/').to_owned(),
         }))
     }
@@ -209,6 +218,8 @@ fn measure_repository(
     }
 }
 
+/// User Portal registry browsing (`gamja-console-user` only).
+#[cfg(feature = "user")]
 impl Registry for RemoteRegistryView {
     fn repositories(
         &self,
@@ -242,6 +253,7 @@ impl Registry for RemoteRegistryView {
     }
 }
 
+#[cfg(feature = "user")]
 impl ConsoleUserRegistry for RemoteRegistryView {
     fn has_native_grants(&self) -> bool {
         false

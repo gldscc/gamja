@@ -1,16 +1,16 @@
 use super::{
-    RouterState,
+    AdminRouterState,
     codec::{
         RouterBoxBody as BoxBody, parse_json, parse_query, parse_seq_limit_query, run_ops, to_val,
         validate_segment_id,
     },
 };
-use crate::ops_proxy::HookTestRequest;
+use crate::shared::hooks_client::HookTestRequest;
 use contracts::events::HookUpsertRequest;
 use http::Response;
 use model::{Error, Result};
 
-impl RouterState {
+impl AdminRouterState {
     pub(super) async fn handle_events_and_hooks(
         &self,
         is_get: bool,
@@ -27,16 +27,16 @@ impl RouterState {
                 Ok(serde_json::json!({ "events": list }))
             }
             (true, false, "/console/api/hooks") => {
-                let list = run_ops(&self.ops, |ops| ops.list_hooks()).await?;
+                let list = run_ops(&self.ops, |ops| ops.hooks().list_hooks()).await?;
                 Ok(serde_json::json!({ "hooks": list }))
             }
             (false, true, "/console/api/hooks") => {
                 let req: HookUpsertRequest = parse_json(body_bytes)?;
-                to_val(run_ops(&self.ops, move |ops| ops.upsert_hook(req)).await?)
+                to_val(run_ops(&self.ops, move |ops| ops.hooks().upsert_hook(req)).await?)
             }
             (false, true, "/console/api/hooks/test") => {
                 let req: HookTestRequest = parse_json(body_bytes)?;
-                self.ops.test_hook(req).await
+                self.ops.hooks().test_hook(req).await
             }
             (false, true, p) if p.starts_with("/console/api/hooks/") && p.ends_with("/delete") => {
                 let id = p
@@ -45,10 +45,10 @@ impl RouterState {
                     .unwrap_or("");
                 validate_segment_id(id)?;
                 let id = id.to_owned();
-                run_ops(&self.ops, move |ops| ops.delete_hook(&id)).await
+                run_ops(&self.ops, move |ops| ops.hooks().delete_hook(&id)).await
             }
             (true, false, "/console/api/hooks/dlq") => {
-                let list = run_ops(&self.ops, |ops| ops.list_hook_dlq()).await?;
+                let list = run_ops(&self.ops, |ops| ops.hooks().list_hook_dlq()).await?;
                 Ok(serde_json::json!({ "entries": list }))
             }
             (false, true, p)
@@ -59,7 +59,7 @@ impl RouterState {
                     .and_then(|s| s.strip_suffix("/replay"))
                     .unwrap_or("");
                 validate_segment_id(id)?;
-                to_val(self.ops.replay_hook_dlq(id).await?)
+                to_val(self.ops.hooks().replay_hook_dlq(id).await?)
             }
             _ => Err(Error::NotFound),
         }

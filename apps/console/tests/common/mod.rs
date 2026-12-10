@@ -17,7 +17,7 @@ use contracts::{
     test_support::{MemFiles, MemObjects, MemTable},
 };
 use gamja_console::{
-    ConsoleConfig, ConsoleNode,
+    ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
 };
 use http_body_util::{BodyExt, Full};
@@ -1723,7 +1723,7 @@ impl Session {
         csrf: Option<&str>,
         body: Option<&str>,
     ) -> transport::http_client::HttpResponse {
-        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin));
+        let mut r = transport::http_client::HttpRequest::new(m, route_url(&self.origin, path));
         if let Some(ref ak) = self.access_key_id {
             r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
             if let Some(ref tok) = self.session_token {
@@ -1753,7 +1753,7 @@ impl Session {
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> transport::http_client::HttpResponse {
-        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin));
+        let mut r = transport::http_client::HttpRequest::new(m, route_url(&self.origin, path));
         if let Some(ref ak) = self.access_key_id {
             r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
             if let Some(ref tok) = self.session_token {
@@ -1862,6 +1862,51 @@ impl Session {
     }
 }
 
+/// User-portal node address per public origin: both console binaries share one public origin
+/// (as behind the production ingress) and [`route_url`] sends User Portal paths to the user node.
+static USER_NODES: std::sync::LazyLock<Mutex<BTreeMap<String, SocketAddr>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// `true` for paths the ingress routes to `gamja-console-user`.
+pub fn is_user_portal_path(path: &str) -> bool {
+    path.starts_with("/console/api/user/") || path.starts_with("/console/user/")
+}
+
+/// Resolve `path` under `origin` to the serving binary: User Portal paths go to the user node,
+/// everything else to the admin node bound at `origin`.
+pub fn route_url(origin: &str, path: &str) -> String {
+    if is_user_portal_path(path)
+        && let Some(addr) = USER_NODES.lock().unwrap().get(origin)
+    {
+        return format!("http://{addr}{path}");
+    }
+    format!("{origin}{path}")
+}
+
+/// Both console binaries composed over one bootstrap, sharing a public origin.
+pub struct ConsoleNodes {
+    pub admin: ConsoleAdminNode,
+    pub user: ConsoleUserNode,
+}
+
+impl ConsoleNodes {
+    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
+        self.admin.authority()
+    }
+
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.admin.metrics_addr()
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        let origin = format!("http://{}", self.admin.http_addr());
+        USER_NODES.lock().unwrap().remove(&origin);
+        let user = self.user.shutdown().await;
+        self.admin.shutdown().await?;
+        user
+    }
+}
+
 async fn start_console(
     _dir: &std::path::Path,
     pw: &str,
@@ -1869,7 +1914,7 @@ async fn start_console(
     with_ep: bool,
     ap_addr: Option<SocketAddr>,
     bootstrap: BootstrapSettings,
-) -> (ConsoleNode, String) {
+) -> (ConsoleNodes, String) {
     let bind = free_addr();
     let origin = format!("http://{bind}");
     let ep = |s: &str| with_ep.then(|| format!("https://{s}.wave25.test"));
@@ -1891,12 +1936,24 @@ async fn start_console(
         bootstrap: Some(bootstrap),
         ..Default::default()
     };
-    (ConsoleNode::start(cfg).await.unwrap(), origin)
+    let user_cfg = ConsoleConfig {
+        bind: free_addr(),
+        metrics_bind: None,
+        autopilot_url: None,
+        ..cfg.clone()
+    };
+    let admin = ConsoleAdminNode::start(cfg).await.unwrap();
+    let user = ConsoleUserNode::start(user_cfg).await.unwrap();
+    USER_NODES
+        .lock()
+        .unwrap()
+        .insert(origin.clone(), user.http_addr());
+    (ConsoleNodes { admin, user }, origin)
 }
 
 pub struct DirectHarness {
     pub _dir: tempfile::TempDir,
-    pub node: ConsoleNode,
+    pub node: ConsoleNodes,
     pub rpc_server: ServerHandle,
     pub agent: Arc<MockAgent>,
     pub origin: String,
@@ -1997,7 +2054,7 @@ impl DirectHarness {
 
 pub struct TlsClusterHarness {
     pub _dir: tempfile::TempDir,
-    pub node: ConsoleNode,
+    pub node: ConsoleNodes,
     pub agent_srv: ServerHandle,
     pub ctrl_srv: ServerHandle,
     pub origin: String,

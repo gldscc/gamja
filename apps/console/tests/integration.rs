@@ -1579,3 +1579,144 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
 
     fx.shutdown().await
 }
+
+// Fail-closed `404` surface isolation between `gamja-console-user` and `gamja-console-admin`
+// (#717): neither binary serves or delegates the other surface, even for a root-admin session.
+
+/// Every route family the user binary must reject with `404` (#717 block list).
+const USER_BLOCKED: &[&str] = &[
+    "/console/api/snapshot",
+    "/console/api/cluster/snapshot",
+    "/console/api/admin/branches",
+    "/console/api/admin/platform-tables",
+    "/console/api/admin/auth/config",
+    "/console/api/admin/shield/status",
+    "/console/api/ops/doctor",
+    "/console/api/ops/telemetry",
+    "/console/api/autopilot/status",
+    "/console/api/events/stream",
+    "/console/api/events/outbox",
+    "/console/api/hooks",
+    "/console/api/hooks/h1/test",
+    "/console/api/tables/orders/search",
+    "/console/api/placement/preview",
+    "/console/api/operations",
+    "/auth/v1/authz/roles",
+    "/auth/v1/authz/policies",
+    "/auth/scim/v2/Users",
+    "/auth/admin/disable",
+];
+
+/// User Portal routes the admin binary must reject with `404`.
+const ADMIN_BLOCKED: &[&str] = &[
+    "/console/api/user/endpoints",
+    "/console/api/user/catalog",
+    "/console/api/user/tables",
+    "/console/api/user/branches",
+    "/console/api/user/uploads/command",
+    "/console/api/user/objects/summary",
+];
+
+async fn status_at(
+    sess: &Session,
+    addr: SocketAddr,
+    method: transport::http_client::Method,
+    path: &str,
+) -> u16 {
+    let mut req =
+        transport::http_client::HttpRequest::new(method.clone(), format!("http://{addr}{path}"))
+            .header("Cookie", &sess.cookie)
+            .unwrap()
+            .header("Origin", &sess.origin)
+            .unwrap()
+            .header("X-CSRF-Token", &sess.csrf)
+            .unwrap();
+    if method == transport::http_client::Method::POST {
+        req = req
+            .header("content-type", "application/json")
+            .unwrap()
+            .body("{}".to_owned());
+    }
+    sess.client.send(req).await.unwrap().status.as_u16()
+}
+
+#[tokio::test]
+async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> Result<()> {
+    let pw = "pw-isolation-123";
+    let h = DirectHarness::start(pw, None, None, None, None).await?;
+    let admin = Session::login_local(&h.origin, pw).await;
+    let (user_addr, admin_addr) = (h.node.user.http_addr(), h.node.admin.http_addr());
+
+    for path in USER_BLOCKED {
+        for method in [
+            transport::http_client::Method::GET,
+            transport::http_client::Method::POST,
+        ] {
+            assert_eq!(
+                status_at(&admin, user_addr, method.clone(), path).await,
+                404,
+                "gamja-console-user must fail closed with 404 on {method} {path}"
+            );
+        }
+    }
+    for path in ADMIN_BLOCKED {
+        for method in [
+            transport::http_client::Method::GET,
+            transport::http_client::Method::POST,
+        ] {
+            assert_eq!(
+                status_at(&admin, admin_addr, method.clone(), path).await,
+                404,
+                "gamja-console-admin must fail closed with 404 on {method} {path}"
+            );
+        }
+    }
+
+    // Each binary still serves its own surface and the shared session routes.
+    assert_eq!(
+        status_at(
+            &admin,
+            user_addr,
+            transport::http_client::Method::GET,
+            "/console/api/user/endpoints"
+        )
+        .await,
+        200
+    );
+    for addr in [user_addr, admin_addr] {
+        assert_eq!(
+            status_at(
+                &admin,
+                addr,
+                transport::http_client::Method::GET,
+                "/auth/session"
+            )
+            .await,
+            200
+        );
+        assert_ne!(
+            status_at(
+                &admin,
+                addr,
+                transport::http_client::Method::POST,
+                "/auth/v1/authz/capabilities"
+            )
+            .await,
+            404
+        );
+    }
+    for path in ["/auth/v1/authz/roles", "/console/api/admin/branches"] {
+        assert_ne!(
+            status_at(
+                &admin,
+                admin_addr,
+                transport::http_client::Method::GET,
+                path
+            )
+            .await,
+            404,
+            "gamja-console-admin must serve {path}"
+        );
+    }
+    h.shutdown().await
+}

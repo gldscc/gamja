@@ -1,17 +1,28 @@
-//! Console-only HTTP handlers relocated out of `crates/auth`:
-//! static console UI assets, `/console/api/operations`, and `/console/api/user/*`
+//! Console-only HTTP handlers relocated out of `crates/auth`: shared static console asset
+//! serving (`assets`) plus the User Portal (`user` feature) shell and `/console/api/user/*`
 //! storage, containers, uploads, registry, usage, and catalog routes.
 
 pub mod assets;
+#[cfg(feature = "user")]
 mod catalog;
+#[cfg(feature = "user")]
 mod containers;
+#[cfg(feature = "user")]
 mod registry;
+#[cfg(feature = "user")]
 mod storage;
+#[cfg(feature = "user")]
 mod usage;
 
 pub use assets::{ConsoleAsset, ConsoleUi};
 
+/// User Portal shell mount point served by `gamja-console-user`.
+#[cfg(feature = "user")]
+pub(crate) const USER_PORTAL_ROOT: &str = "/console/user/";
+
+#[cfg(feature = "user")]
 use crate::user_storage::{Catalog, registry::Registry, uploads::Uploads};
+#[cfg(feature = "user")]
 use auth::{
     Authority,
     http::{
@@ -20,18 +31,25 @@ use auth::{
     },
     user::storage::Storage,
 };
+#[cfg(feature = "user")]
 use bytes::Bytes;
+#[cfg(feature = "user")]
 use http::{Request, Response};
+#[cfg(feature = "user")]
 use http_body_util::{BodyExt, Full};
+#[cfg(feature = "user")]
 use hyper::body::Incoming;
+#[cfg(feature = "user")]
 use model::{Error, Result};
+#[cfg(feature = "user")]
 use serde::Deserialize;
+#[cfg(feature = "user")]
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
-/// Console-only HTTP handler state owning static UI assets and user storage/catalog/upload/registry ports.
+#[cfg(feature = "user")]
+/// User Portal HTTP handler state owning the user shell assets and storage/catalog/upload/registry ports.
 pub struct ConsoleHttpHandler {
     pub authority: Arc<Authority>,
-    pub console_ui: Arc<dyn ConsoleUi>,
     pub containers: Option<Arc<dyn contracts::containers::Directory>>,
     pub user_catalog: Option<Arc<dyn Catalog>>,
     pub user_objects: Option<Arc<dyn Storage>>,
@@ -41,6 +59,7 @@ pub struct ConsoleHttpHandler {
     pub user_registry: Option<Arc<dyn Registry>>,
 }
 
+#[cfg(feature = "user")]
 impl ConsoleHttpHandler {
     /// Return `true` when `path` belongs to Console static assets or relocated `/console/api/*` handlers.
     pub fn handles_path(path: &str) -> bool {
@@ -51,7 +70,6 @@ impl ConsoleHttpHandler {
             || (path.starts_with("/console/")
                 && path != "/console/api"
                 && !path.starts_with("/console/api/"))
-            || path == "/console/api/operations"
             || path == "/console/api/user/containers"
             || path == "/console/api/user/usage"
             || path == "/console/api/user/catalog"
@@ -132,16 +150,6 @@ impl ConsoleHttpHandler {
             .to_owned();
 
         match (method.clone(), path.as_str()) {
-            (http::Method::POST, "/console/api/operations") => {
-                assets::console_operations_response(
-                    &self.authority,
-                    self.console_ui.as_ref(),
-                    request,
-                    &cookie,
-                    &csrf,
-                )
-                .await
-            }
             (http::Method::POST, "/console/api/user/containers") => {
                 self.containers_response(request, &cookie, &csrf).await
             }
@@ -165,32 +173,18 @@ impl ConsoleHttpHandler {
             (http::Method::GET | http::Method::POST, "/console/api/user/catalog") => {
                 self.user_catalog(request, &cookie, &csrf, &query).await
             }
-            (http::Method::GET, "/console/")
-                if !cookie.is_empty() && self.console_ui.asset("/console/user/").is_some() =>
-            {
-                if let Ok(session) = self.authority.user_session(&cookie).await
-                    && !session.is_admin
-                {
-                    let mut response = text(303, "");
-                    response.headers_mut().insert(
-                        http::header::LOCATION,
-                        http::HeaderValue::from_static("/console/user/"),
-                    );
-                    response.headers_mut().insert(
-                        http::header::CACHE_CONTROL,
-                        http::HeaderValue::from_static("no-store"),
-                    );
-                    return Ok(response);
-                }
-                assets::console_static_response(self.console_ui.as_ref(), &method, &path)?
-                    .ok_or(Error::NotFound)
-            }
-            _ => assets::console_static_response(self.console_ui.as_ref(), &method, &path)?
-                .ok_or(Error::NotFound),
+            _ => assets::console_static_response(
+                USER_PORTAL_ROOT,
+                dashboard::assets::get_user_asset,
+                &method,
+                &path,
+            )?
+            .ok_or(Error::NotFound),
         }
     }
 }
 
+#[cfg(feature = "user")]
 fn validate_console_route_request<B>(
     method: &http::Method,
     path: &str,
