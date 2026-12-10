@@ -22,6 +22,7 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{self, TableCounters},
         platform::project_gsis_sync,
+        projection::project_lsis,
         schema_cache::global_table_id_key,
         store_io, write_tx,
     },
@@ -505,7 +506,7 @@ impl TableEngine {
         run: &mut MigrationRun,
     ) -> Result<bool> {
         let (max_ops, max_bytes) = self.migration_page_budget();
-        let ops_per_row = 2usize.saturating_add(target.gsis.len());
+        let ops_per_row = 2 + target.gsis.len() + target.lsis.len();
         let row_cap = run.control.apply_row_cap(
             DEFAULT_MAX_PAGE_ROWS
                 .min(max_ops.saturating_sub(6) / ops_per_row)
@@ -570,6 +571,7 @@ impl TableEngine {
                     codec::encode_row_for_write_tx_with_limit(&mut wtx, item, None, new_max)?;
                 let logical_bytes = codec::stored_row_logical_bytes(&encoded)? as u64;
                 wtx.put_owned(rk, encoded)?;
+                project_lsis(&mut wtx, target, key, None, Some(item))?;
                 project_gsis_sync(&mut wtx, target, key, None, Some(item))?;
                 item_count = item_count.saturating_add(1);
                 total_bytes = total_bytes.saturating_add(logical_bytes);

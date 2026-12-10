@@ -424,13 +424,16 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         let marker = marker.map(str::to_owned);
         self.blocking(move |store| {
             store.require_function(&key)?;
-            store.aliases.page(
-                &store.client,
-                &key.child_partition,
-                marker.as_deref(),
-                max_items,
-                |alias: &AliasRecord| target.is_none_or(|target| alias.target == target),
-            )
+            match target {
+                Some(target) => store.aliases_by_target(&key, target, marker.as_deref(), max_items),
+                None => store.aliases.page(
+                    &store.client,
+                    &key.child_partition,
+                    marker.as_deref(),
+                    max_items,
+                    |_| true,
+                ),
+            }
         })
         .await
     }

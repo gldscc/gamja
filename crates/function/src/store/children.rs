@@ -48,9 +48,7 @@ impl PlatformFunctionMetadataStore {
             }
             actions.push(TransactWriteAction::Put {
                 table_id: self.aliases.id,
-                item: self
-                    .aliases
-                    .item(alias_key.clone(), record, &record.revision_id)?,
+                item: self.alias_item(alias_key.clone(), record)?,
                 condition: Some(condition),
             });
             let parent = self.replace_parent(key, &parent, &parent.record)?;
@@ -70,19 +68,13 @@ impl PlatformFunctionMetadataStore {
             .read::<FunctionVersionRecord>(&self.client, version_key.clone())?
             .ok_or_else(|| not_found("Version", &version.to_string()))?;
 
-        let aliases = self.aliases.page(
-            &self.client,
-            &key.child_partition,
-            None,
-            1,
-            |alias: &AliasRecord| alias.target == VersionRef::Published(version),
-        )?;
+        let aliases = self.aliases_by_target(key, VersionRef::Published(version), None, 1)?;
         if !aliases.items.is_empty() {
             return Err(FunctionError::ResourceConflict(format!(
                 "Version {version} is referenced by an alias"
             )));
         }
-        // A concurrent alias write changes the parent etag and invalidates the scan.
+        // A concurrent alias write changes the parent etag and invalidates the index read.
         let intent = key.cleanup_intent(vec![row.record.code.blob_key.clone()], vec![version])?;
         let version_str = version.to_string();
         let cfg_key = key.event_invoke_config(self, &version_str);
