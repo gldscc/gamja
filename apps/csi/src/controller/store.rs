@@ -299,12 +299,10 @@ impl PlatformTableCsiStore {
             "CSI relocation lane out of range".into(),
         ))?;
         let route_bytes = serde_json::to_vec(lane_route).map_err(Error::backend)?;
-        let witness = owner.encode(&route_bytes);
+        let witness = owner.encode(&route_bytes)?;
         let volume_bytes = serde_json::to_vec(record).map_err(Error::backend)?;
-        let witness_item = self.build_record_item(
-            format!("published-owner/{}/{lane}", record.id),
-            witness.to_vec(),
-        );
+        let witness_item =
+            self.build_record_item(format!("published-owner/{}/{lane}", record.id), witness);
         let volume_item =
             self.build_record_item(format!("{VOLUME_PREFIX}{}", record.id), volume_bytes);
         self.client.tables().transact_write(&TransactWriteReq {

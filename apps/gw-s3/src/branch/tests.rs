@@ -509,6 +509,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         gw_srv
             .serve_with_middleware(
                 listener,
+                None,
                 async move {
                     if !*stopping.borrow() {
                         let _ = stopping.changed().await;
@@ -697,6 +698,7 @@ async fn multipart_upload_persists_initiating_branch_across_stateless_replicas()
     let s1 = tokio::spawn(async move {
         g1.serve_with_middleware(
             l1,
+            None,
             async move {
                 if !*sr1.borrow() {
                     let _ = sr1.changed().await;
@@ -737,6 +739,7 @@ async fn multipart_upload_persists_initiating_branch_across_stateless_replicas()
     let s2 = tokio::spawn(async move {
         g2.serve_with_middleware(
             l2,
+            None,
             async move {
                 if !*sr2.borrow() {
                     let _ = sr2.changed().await;

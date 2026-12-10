@@ -72,17 +72,7 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
 }
 
 /// Computes the exclusive lexicographical upper bound for all keys starting with `prefix`.
-pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut end = prefix.to_vec();
-    for idx in (0..end.len()).rev() {
-        if end[idx] != u8::MAX {
-            end[idx] += 1;
-            end.truncate(idx + 1);
-            return Some(end);
-        }
-    }
-    None
-}
+pub use model::binary::prefix_end;
 
 /// Encode a live overlay value (`0x01 || value`).
 pub fn encode_live_value(value: &[u8]) -> Result<Vec<u8>> {

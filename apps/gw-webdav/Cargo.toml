@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 auth = { path = "../../crates/auth", features = ["scim-admin"] }
 contracts = { path = "../../crates/contracts", features = ["files"] }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["authority"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["authority", "http-mtls"] }
 model = { path = "../../crates/model" }
 streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }
@@ -28,6 +28,8 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gamja-edge = { path = "../edge", features = ["test-support"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 ed25519-dalek.workspace = true
 pki = { path = "../../crates/pki" }

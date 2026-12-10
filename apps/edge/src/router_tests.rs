@@ -435,8 +435,9 @@ fn id_vault_native_auth_scopes_and_cross_role_regression_matrix() {
         ),
         RouteTarget::Proxy(UpstreamService::IdVault)
     );
-    // Wrong scope on native PKI/SSH or PKI/SSH scope on non-native path -> 404.
-    assert!(matches!(
+    // An `s3` scope on a native PKI path is a path-style S3 object request (S3 precedence,
+    // #647): it never reaches id-vault. PKI/SSH scope on a non-native path -> 404.
+    assert_eq!(
         route(
             EdgeRole::Data,
             &cfg,
@@ -447,8 +448,8 @@ fn id_vault_native_auth_scopes_and_cross_role_regression_matrix() {
                 ..RequestMeta::default()
             }
         ),
-        RouteTarget::Deny { status: 404, .. }
-    ));
+        RouteTarget::Proxy(UpstreamService::GwS3)
+    );
     assert!(matches!(
         route(
             EdgeRole::Data,

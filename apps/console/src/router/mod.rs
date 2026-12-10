@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Bounded HTTP/1.1 front-end router shared by `gamja-console-user` and `gamja-console-admin`
+//! Bounded HTTP/2 + HTTP/1.1 (cluster mTLS) front-end router shared by `gamja-console-user` and `gamja-console-admin`
 //! (`:8080`).
 //!
 //! Each binary composes its own surface router (`user_server` / `admin_server`) on top of the
@@ -55,24 +55,19 @@ use crate::{
     },
 };
 use auth::{Authority, http::HttpReply};
+use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
 use http::{Method, Request, Response};
 use http_body_util::BodyExt;
-use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::body::Incoming;
 use ipnet::IpNet;
 use model::{Error, Result};
 use std::{
-    convert::Infallible,
     future::Future,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-    task::JoinHandle,
-};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 use codec::{
     RouterBoxBody as BoxBody, boxed_text, map_error_response, parse_as_of_header,
@@ -80,11 +75,14 @@ use codec::{
 };
 use requirements::{ResolvedRequirement, resolve_route_requirement};
 
-/// Maximum concurrent Console HTTP/1.1 TCP connections.
+/// Maximum concurrent Console HTTP/2 + HTTP/1.1 mTLS connections.
 ///
 /// Raised from `64` to `512` so `MAX_SSE_SUBSCRIBERS = 128` (`<= 25%`) can never starve
 /// normal Console REST and login traffic.
 pub(super) const MAX_CONSOLE_CONNS: usize = 512;
+
+/// TLS handshake + request-header read deadline for the Console listener.
+const CONSOLE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct RouterConfig {
@@ -151,9 +149,13 @@ pub(super) trait SurfaceRouter: Send + Sync + 'static {
     -> impl Future<Output = HttpReply> + Send;
 }
 
-/// Bind `bind` and serve `build(stopping)` with bounded connections and graceful drain.
+/// Bind `bind` and serve `build(stopping)` as HTTP/2 (`h2`) + HTTP/1.1 over hot-reloadable
+/// cluster mTLS ([`Http2Tuning::api`](gateway_kit::http::Http2Tuning::api), `PeerRole::Edge`
+/// allowlist, RFC 9113 `:authority` -> `Host` normalization) with bounded connections and
+/// graceful drain. Without cluster PKI (`tls = None`) only loopback binds are served.
 pub(super) async fn serve_surface<S, F>(
     bind: SocketAddr,
+    tls: Option<ClusterTlsSlot>,
     drain_timeout: Duration,
     build: F,
 ) -> Result<ConsoleHttpServer>
@@ -163,46 +165,25 @@ where
 {
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
     let address = listener.local_addr().map_err(Error::backend)?;
-    let (stop, mut stopping) = watch::channel(false);
-    let slots = Arc::new(Semaphore::new(MAX_CONSOLE_CONNS));
+    let (stop, stopping) = watch::channel(false);
     let ctx = Arc::new(build(stopping.clone()));
-
-    let task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = stopping.changed() => break,
-                (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < MAX_CONSOLE_CONNS => {
-                    let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
-                    let ctx = Arc::clone(&ctx);
-                    let mut conn_stop = stopping.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let service = service_fn(move |req| {
-                            let ctx = Arc::clone(&ctx);
-                            async move {
-                                Ok::<_, Infallible>(ctx.route(req, peer.ip()).await)
-                            }
-                        });
-                        let builder = transport::hardened_http1_api_builder();
-                        let conn = builder.serve_connection(TokioIo::new(stream), service);
-                        tokio::pin!(conn);
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(600)) => {},
-                            _ = conn.as_mut() => {},
-                            _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
-                                conn.as_mut().graceful_shutdown();
-                                let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
-                            }
-                        }
-                    });
+    let config = HttpServerConfig::api(MAX_CONSOLE_CONNS, CONSOLE_HEADER_TIMEOUT, drain_timeout)
+        .with_allowed_roles([PeerRole::Edge]);
+    let task = tokio::spawn(serve_api_http(
+        listener,
+        tls,
+        config,
+        stopping,
+        move |req, peer| {
+            let ctx = Arc::clone(&ctx);
+            async move {
+                match peer {
+                    Some(peer) => ctx.route(req, peer.ip()).await,
+                    None => not_found_reply(),
                 }
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             }
-        }
-        while tasks.join_next().await.is_some() {}
-        Ok(())
-    });
+        },
+    ));
 
     Ok(ConsoleHttpServer {
         address,

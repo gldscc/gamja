@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 //! `CowBranchOverlay` mutation operations (`write`, `create`/`mkdir`, `unlink`, `rename`)
 //! and zero-copy span splicing.
+//!
+//! Every mutation runs its lookups, ID allocation and span read-modify-write inside the branch's
+//! canonical [`BranchOverlayView::begin_mutation`] section and publishes before leaving it, so
+//! independent `ProjectionStore` handles of the same projection never act on stale decisions.
 
 use super::{MAX_MERGED_SCAN, decode_inode_id};
 use crate::{branch::BranchOverlayView, projection::keys};
@@ -53,6 +57,7 @@ pub(in crate::projection) fn write_file_overlay(
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
+    let mutation = view.begin_mutation();
     let ikey = keys::proj_inode_key(&record.projection_id, inode_id);
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
     let mut inode = keys::decode_inode(&raw)?;
@@ -77,7 +82,7 @@ pub(in crate::projection) fn write_file_overlay(
     let rkey =
         keys::proj_overlay_receipt_key(&record.projection_id, inode_id, receipt.operation_id.0);
     let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
-    view.write_batch(&[(&ikey, Some(&encoded_inode)), (&rkey, Some(&rpayload))])?;
+    mutation.write_batch(&[(&ikey, Some(&encoded_inode)), (&rkey, Some(&rpayload))])?;
     Ok(write_len)
 }
 
@@ -94,6 +99,7 @@ pub(in crate::projection) fn create_entry_overlay(
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
+    let mutation = view.begin_mutation();
     let parent = load_dir_inode(&view, &record.projection_id, parent_inode)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
@@ -127,7 +133,7 @@ pub(in crate::projection) fn create_entry_overlay(
     let id_bytes = new_inode_id.to_be_bytes();
     let next_bytes = next_after.to_be_bytes();
     let ikey = keys::proj_inode_key(&record.projection_id, new_inode_id);
-    view.write_batch(&[
+    mutation.write_batch(&[
         (&ikey, Some(&encoded_inode)),
         (&dkey, Some(&id_bytes)),
         (&nkey, Some(&next_bytes)),
@@ -145,6 +151,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
+    let mutation = view.begin_mutation();
     load_dir_inode(&view, &record.projection_id, parent_inode)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
@@ -170,7 +177,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
     for rkey in &receipt_rows {
         ops.push((rkey.as_slice(), None));
     }
-    view.write_batch(&ops)
+    mutation.write_batch(&ops)
 }
 
 pub(in crate::projection) fn rename_entry_overlay(
@@ -190,6 +197,7 @@ pub(in crate::projection) fn rename_entry_overlay(
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
+    let mutation = view.begin_mutation();
 
     load_dir_inode(&view, &record.projection_id, src_parent)?;
     let dst_parent_inode = load_dir_inode(&view, &record.projection_id, dst_parent)?;
@@ -259,7 +267,7 @@ pub(in crate::projection) fn rename_entry_overlay(
     for rkey in &replaced_receipts {
         ops.push((rkey.as_slice(), None));
     }
-    view.write_batch(&ops)
+    mutation.write_batch(&ops)
 }
 
 fn require_cow_branch(mode: &ProjectionMode) -> Result<&contracts::BranchId> {

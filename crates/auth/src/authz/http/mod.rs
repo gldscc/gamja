@@ -5,21 +5,18 @@ mod types;
 
 use crate::{
     Authority,
-    authz::types::{MAX_CAPABILITIES_BATCH, MutateReply, validate_policy_doc_and_lint},
+    authz::types::{MAX_CAPABILITIES_BATCH, MutateReply},
     http::wire,
 };
 use bytes::Bytes;
-use contracts::{
-    authz::{PolicyKind, lint_policy},
-    iam_actions::{ACTION_CATALOG, s3 as s3_actions},
-};
+use contracts::iam_actions::{ACTION_CATALOG, s3 as s3_actions};
 use http::{Method, Request, Response};
 use http_body_util::{BodyExt, Full};
 use model::{Error, Result};
 use types::{
     ActionCatalogItem, HttpBoundaryBody, HttpCapabilitiesBody, HttpExplainBody, HttpNamespaceBody,
     HttpPolicyBody, HttpResourcePolicyBody, HttpRoleBody, extract_resource_bucket,
-    parse_query_opts, read_authz_json_body, split_ns_entity, validation_error_response,
+    parse_query_opts, read_authz_json_body, reject_unsupported_dry_run, split_ns_entity,
 };
 
 impl Authority {
@@ -102,7 +99,7 @@ impl Authority {
                     .await
             }
             (&Method::DELETE, p) if p.starts_with("/namespaces/") => {
-                self.handle_namespace_delete(p, cookie, csrf).await
+                self.handle_namespace_delete(p, cookie, csrf, &opts).await
             }
             (&Method::GET, "/policies") => {
                 let caller = self
@@ -193,6 +190,7 @@ impl Authority {
                         &format!("arn:gamja:iam::{ns}:policy/{name}"),
                     )
                     .await?;
+                reject_unsupported_dry_run(&opts)?;
                 let store = self.authz_store().clone();
                 let (ns_o, name_o) = (ns.to_owned(), name.to_owned());
                 let epoch = self
@@ -277,6 +275,7 @@ impl Authority {
                         &format!("arn:gamja:iam::{ns}:role/{name}"),
                     )
                     .await?;
+                reject_unsupported_dry_run(&opts)?;
                 let store = self.authz_store().clone();
                 let (ns_o, name_o) = (ns.to_owned(), name.to_owned());
                 let epoch = self
@@ -356,6 +355,7 @@ impl Authority {
                         &format!("arn:aws:s3:::{bucket}"),
                     )
                     .await?;
+                reject_unsupported_dry_run(&opts)?;
                 let store = self.authz_store().clone();
                 let b_owned = bucket.to_owned();
                 let epoch = self
@@ -411,26 +411,9 @@ impl Authority {
                 )
                 .await?;
             let body: HttpBoundaryBody = read_authz_json_body(request).await?;
-            let json_str = body.policy_json.into_json_string()?;
-            let lint = match validate_policy_doc_and_lint(
-                &json_str,
-                PolicyKind::Boundary,
-                opts.validate,
-            ) {
-                Ok(l) => l,
-                Err(_) if opts.validate => {
-                    return validation_error_response(lint_policy(&json_str, PolicyKind::Boundary));
-                }
-                Err(e) => return Err(e),
-            };
-            let store = self.authz_store().clone();
-            let ns_owned = ns.to_owned();
-            let (item, epoch) = self
-                .run_authz_blocking(move || {
-                    store.set_namespace_boundary(&caller.actor, &ns_owned, Some(json_str))
-                })
-                .await?;
-            return wire::json(&MutateReply { item, epoch, lint });
+            return self
+                .exec_put_namespace_boundary(caller.actor, ns.to_owned(), body, opts)
+                .await;
         }
         let caller = self
             .authorize_authz_route(
@@ -456,6 +439,7 @@ impl Authority {
         subpath: &str,
         cookie: &str,
         csrf: &str,
+        opts: &types::QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
         let tail = subpath.strip_prefix("/namespaces/").unwrap_or("");
         if let Some(ns) = tail.strip_suffix("/boundary") {
@@ -467,6 +451,7 @@ impl Authority {
                     &format!("arn:gamja:iam::{ns}:namespace/{ns}"),
                 )
                 .await?;
+            reject_unsupported_dry_run(opts)?;
             let store = self.authz_store().clone();
             let ns_owned = ns.to_owned();
             let (item, epoch) = self
@@ -488,6 +473,7 @@ impl Authority {
                 &format!("arn:gamja:iam::{tail}:namespace/{tail}"),
             )
             .await?;
+        reject_unsupported_dry_run(opts)?;
         let store = self.authz_store().clone();
         let ns = tail.to_owned();
         let epoch = self

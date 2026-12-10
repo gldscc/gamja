@@ -9,8 +9,9 @@ metadata:
     {{- include "gamja.componentLabels" (list . "edge-data") | nindent 4 }}
 data:
   edge-data.toml: |
-    # gamja-edge --role data (#646): plaintext h2c/HTTP/1.1 from the Ingress controller, HTTP/2
-    # cluster mTLS as PeerRole::Edge (ServiceAccount `{{ $fullname }}-edge`) to the API gateways.
+    # gamja-edge --role data (#646/#647): plaintext h2c/HTTP/1.1 from the Ingress controller,
+    # HTTP/2 cluster mTLS as PeerRole::Edge (ServiceAccount `{{ $fullname }}-edge`) to the User
+    # Portal and every data-plane gateway.
     role = "data"
     bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.metricsPort) | quote }}
@@ -23,9 +24,16 @@ data:
     mode = "plaintext"
 
     [router]
-    unified_root_redirect = false
+    # The shared data host (`ingress.consoleHost`) is served in unified path-dispatch mode; the
+    # Admin Console host is denied here and belongs to `--role control`.
+    unified_root_redirect = true
+    {{- with .Values.ingress.adminConsoleHost }}
+    admin_console_host = {{ . | quote }}
+    {{- end }}
     {{- range $routes }}
+    {{- if .host }}
     {{ .routerKey }} = {{ .host | quote }}
+    {{- end }}
     {{- end }}
 
     [upstreams]

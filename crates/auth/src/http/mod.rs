@@ -53,6 +53,11 @@ pub fn boxed_reply(response: Response<Full<Bytes>>) -> HttpReply {
     response.map(|b| b.map_err(|never| match never {}).boxed_unsync())
 }
 
+/// Matches the WebDAV mount and its descendants on a URI path.
+pub fn is_dav_path(path: &str) -> bool {
+    path == "/dav" || path.starts_with("/dav/")
+}
+
 pub struct RunningServer {
     address: SocketAddr,
     stop: watch::Sender<bool>,
@@ -138,7 +143,7 @@ impl Authority {
         })
     }
     fn request_timeout(path: &str) -> Duration {
-        if path.starts_with("/dav") {
+        if is_dav_path(path) {
             Duration::from_secs(600)
         } else {
             Duration::from_secs(10)
@@ -167,7 +172,7 @@ impl Authority {
     }
 
     async fn handle(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
-        if request.uri().path() == "/dav" || request.uri().path().starts_with("/dav/") {
+        if is_dav_path(request.uri().path()) {
             return self.dav_response(request, peer).await;
         }
         boxed_reply(self.handle_buffered(request, peer).await)

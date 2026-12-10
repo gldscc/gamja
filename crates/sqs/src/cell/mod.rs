@@ -26,7 +26,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use store::{CellDurableStore, dedup_key};
@@ -193,6 +193,7 @@ pub struct QueueRuntime {
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
     pub(crate) delayed_count: AtomicUsize,
+    pub(crate) fenced: AtomicBool,
     pub(crate) write_fence: parking_lot::RwLock<bool>,
 }
 
@@ -524,6 +525,9 @@ impl QueueRuntime {
     }
 
     pub fn purge(&self) -> SqsResult<()> {
+        if self.is_fenced() {
+            return Err(SqsError::non_existent_queue());
+        }
         let fenced = self.write_fence.write();
         if *fenced {
             return Err(SqsError::non_existent_queue());

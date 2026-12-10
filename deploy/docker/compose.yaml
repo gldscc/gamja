@@ -146,7 +146,10 @@ services:
       GAMJA_CONSOLE_BIND: 0.0.0.0:8080
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
+      # X-Forwarded-* is trusted from that Edge hop only.
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      GAMJA_CERT_DNS: gamja-console-user
       GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
       GAMJA_NFS_PORT: ${GAMJA_NFS_PORT:-2049}
@@ -177,7 +180,8 @@ services:
     stop_grace_period: 45s
     restart: unless-stopped
 
-  # Admin Console (`gamja-console-admin`): every other /console/* and /auth/* route.
+  # Admin Console (`gamja-console-admin`): reached only via gamja-edge-control (admin host plus
+  # the data host control-only paths).
   gamja-console-admin:
     <<: *security
     image: ${GAMJA_CONSOLE_ADMIN_IMAGE:-gamja-console-admin:local}
@@ -189,8 +193,11 @@ services:
       GAMJA_NODE_ID: ${GAMJA_CONSOLE_ADMIN_NODE_ID:-gamja-console-admin-1}
       GAMJA_CONSOLE_BIND: 0.0.0.0:8080
       GAMJA_METRICS_BIND: 0.0.0.0:9090
-      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_ADMIN_ORIGIN:-https://admin.localhost}
+      # Edge-fronted (#647): only gamja-edge-control reaches this listener (cluster mTLS, PeerRole::Edge);
+      # X-Forwarded-* is trusted from that Edge hop only.
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_CONTROL_PUBLIC_IP:-172.30.94.22},${GAMJA_EDGE_CONTROL_INTERNAL_IP:-172.30.95.52}
+      GAMJA_CERT_DNS: gamja-console-admin
       GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
       GAMJA_NFS_PORT: ${GAMJA_NFS_PORT:-2049}
@@ -233,7 +240,10 @@ services:
       GAMJA_S3_BIND: 0.0.0.0:9000
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
+      # X-Forwarded-* is trusted from that Edge hop only.
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      GAMJA_CERT_DNS: gamja-gw-s3
       GAMJA_S3_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_S3_JOIN_TOKEN:-}
@@ -260,8 +270,9 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Data-plane edge (#646): plaintext h2c/HTTP/1.1 from gamja-proxy only, HTTP/2 cluster mTLS
-  # (`PeerRole::Edge`, controller-enrolled via join token) to gw-table/sqs/function/rdb/id.
+  # Data-plane edge (#646, #647): plaintext h2c/HTTP/1.1 from gamja-proxy only, HTTP/2 cluster
+  # mTLS (`PeerRole::Edge`, controller-enrolled via join token) to console-user, gw-s3,
+  # gw-registry, gw-webdav, gw-table/sqs/function/rdb and gamja-id.
   # ---------------------------------------------------------------------------
   gamja-edge-data:
     <<: *security
@@ -279,6 +290,7 @@ services:
       GAMJA_EDGE_UPSTREAM_TLS: "true"
       GAMJA_EDGE_TRUSTED_OUTER_CIDRS: ${GAMJA_PROXY_IP:-172.30.94.2}/32
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_EDGE_ADMIN_CONSOLE_HOST: ${GAMJA_ADMIN_HOST:-admin.localhost}
       GAMJA_JOIN_TOKEN: ${GAMJA_EDGE_DATA_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
     volumes:
@@ -300,6 +312,51 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
+  # Control-plane edge (#647): the same gamja-edge image with `--role control`, its own
+  # `PeerRole::Edge` join token and PKI volume. Serves the Admin Console host and the
+  # public control-only paths (`gamja-edge control-paths`) of the shared host via cluster mTLS.
+  # ---------------------------------------------------------------------------
+  gamja-edge-control:
+    <<: *security
+    image: ${GAMJA_EDGE_IMAGE:-gamja-edge:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/edge/Dockerfile
+    command: [serve, --role, control]
+    mem_limit: ${GAMJA_EDGE_CONTROL_MEMORY:-64m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_EDGE_CONTROL_NODE_ID:-gamja-edge-control-1}
+      GAMJA_EDGE_BIND: 0.0.0.0:8443
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_EDGE_TLS_MODE: plaintext
+      GAMJA_EDGE_UPSTREAM_TLS: "true"
+      GAMJA_EDGE_TRUSTED_OUTER_CIDRS: ${GAMJA_PROXY_IP:-172.30.94.2}/32
+      GAMJA_EDGE_CONTROL_ALLOWED_CIDRS: ${GAMJA_EDGE_CONTROL_ALLOWED_CIDRS:-}
+      # Internal-only id-vault management entry point (empty -> 403 for every client).
+      GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS: ${GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS:-}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_EDGE_ADMIN_CONSOLE_HOST: ${GAMJA_ADMIN_HOST:-admin.localhost}
+      GAMJA_JOIN_TOKEN: ${GAMJA_EDGE_CONTROL_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+    volumes:
+      - edge-control-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_EDGE_CONTROL_PUBLIC_IP:-172.30.94.22}
+      gamja-internal:
+        ipv4_address: ${GAMJA_EDGE_CONTROL_INTERNAL_IP:-172.30.95.52}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-edge, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
   # Zone 1 Public Edge Proxy (`:443` HTTPS ONLY — no access to gamja-internal)
   # ---------------------------------------------------------------------------
   gamja-proxy:
@@ -311,16 +368,11 @@ services:
     pids_limit: ${GAMJA_PROXY_PIDS_LIMIT:-128}
     environment:
       GAMJA_PUBLIC_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
-      GAMJA_EXPECT_CONTINUE_TIMEOUT: ${GAMJA_EXPECT_CONTINUE_TIMEOUT:-1s}
-      GAMJA_S3_UPSTREAM_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
+      GAMJA_ADMIN_HOST: ${GAMJA_ADMIN_HOST:-admin.localhost}
     depends_on:
-      gamja-console-user:
-        condition: service_healthy
-      gamja-console-admin:
-        condition: service_healthy
-      gamja-gw-s3:
-        condition: service_healthy
       gamja-edge-data:
+        condition: service_healthy
+      gamja-edge-control:
         condition: service_healthy
     ports:
       - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_HTTPS_PORT:-443}:8443"
@@ -394,7 +446,10 @@ services:
       GAMJA_REGISTRY_BIND: 0.0.0.0:5000
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_REGISTRY_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
+      # X-Forwarded-* is trusted from that Edge hop only.
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      GAMJA_CERT_DNS: gamja-gw-registry
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_REGISTRY_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
@@ -432,7 +487,10 @@ services:
       GAMJA_WEBDAV_BIND: 0.0.0.0:8081
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
+      # X-Forwarded-* is trusted from that Edge hop only.
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      GAMJA_CERT_DNS: gamja-gw-webdav
       GAMJA_WEBDAV_READ_ONLY: ${GAMJA_WEBDAV_READ_ONLY:-false}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_WEBDAV_JOIN_TOKEN:-}
@@ -702,6 +760,7 @@ volumes:
   gw-rdb-pki:
   id-vault-pki:
   edge-data-pki:
+  edge-control-pki:
   caddy-data:
 
 secrets:

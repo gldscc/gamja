@@ -231,3 +231,14 @@ pub enum Endian {
     /// Little-endian byte order.
     Little,
 }
+
+/// Compute the exclusive lexicographical upper bound for all byte keys starting with `prefix`.
+///
+/// Returns `None` when `prefix` is empty or consists solely of `0xFF` bytes.
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let idx = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut end = Vec::with_capacity(idx + 1);
+    end.extend_from_slice(&prefix[..=idx]);
+    end[idx] += 1;
+    Some(end)
+}

@@ -48,6 +48,15 @@ pub struct RingRecoveryStats {
     pub truncated_bytes: u64,
 }
 
+/// Best-effort inspection of an existing ring, without write or recovery privileges.
+#[derive(Debug)]
+pub struct RingInspection {
+    pub capacity_bytes: u64,
+    pub next_seq: u64,
+    pub recovery_stats: RingRecoveryStats,
+    pub recent_records: Vec<RingRecord>,
+}
+
 pub(super) struct RingState {
     pub(super) file: File,
     pub(super) write_pos: u64,
@@ -142,6 +151,62 @@ impl TelemetryRingBuffer {
         })
     }
 
+    /// Inspect an existing ring using only a read-only file descriptor and its
+    /// recorded capacity. No creation, truncation, or recovery writes occur.
+    ///
+    /// A live writer is not locked: this is a best-effort, checksum-validated
+    /// view, not an atomic snapshot. Report invalid headers, invalid lengths,
+    /// I/O failures and observable concurrent appends instead of repairing the
+    /// file. A partially overwritten record may be skipped before the writer
+    /// publishes its new header; corruption counts describe the observed scan.
+    pub fn inspect(path: impl AsRef<Path>, max_records: usize) -> Result<RingInspection> {
+        let path = path.as_ref();
+        // Reject non-regular paths before opening (e.g. a FIFO could block).
+        if !fs::metadata(path)?.is_file() {
+            return Err(Error::InvalidArgument(
+                "telemetry.ring is not a regular file".into(),
+            ));
+        }
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let header = read_ring_header(&mut file)
+            .ok_or_else(|| Error::corruption("invalid or unreadable telemetry.ring header"))?;
+        if !(MIN_TELEMETRY_RING_CAPACITY_BYTES as u64..=TELEMETRY_RING_CAPACITY_BYTES as u64)
+            .contains(&header.capacity_bytes)
+            || file_len < RING_HEADER_BYTES as u64
+            || file_len > header.capacity_bytes
+            || header.next_seq == 0
+        {
+            return Err(Error::corruption(
+                "invalid telemetry.ring capacity, length or sequence",
+            ));
+        }
+
+        let (recovery_stats, max_seq, _) =
+            scan_ring_metadata(&mut file, file_len, header.capacity_bytes)?;
+        let recent_records = read_filtered(&mut file, file_len, None, max_records)?;
+        let after = read_ring_header(&mut file).ok_or_else(|| {
+            Error::corruption("invalid or unreadable telemetry.ring header after scan")
+        })?;
+        let latest_seq = recent_records
+            .last()
+            .map_or(max_seq, |r| max_seq.max(r.seq));
+        if header.capacity_bytes != after.capacity_bytes
+            || header.next_seq != after.next_seq
+            || file.metadata()?.len() != file_len
+            || (header.next_seq != u64::MAX && latest_seq >= header.next_seq)
+        {
+            return Err(Error::conflict("telemetry.ring changed during inspection"));
+        }
+
+        Ok(RingInspection {
+            capacity_bytes: header.capacity_bytes,
+            next_seq: header.next_seq,
+            recovery_stats,
+            recent_records,
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -205,41 +270,198 @@ impl TelemetryRingBuffer {
         }
         let mut state = self.state.lock();
         let file_len = state.file_len.min(self.capacity_bytes as u64);
-        let mut kept: BTreeMap<u64, RingRecord> = BTreeMap::new();
-        scan_ring_records(
-            &mut state.file,
-            file_len,
-            || {},
-            |_, rec_hdr, payload| {
-                if let Some(after) = after_seq
-                    && rec_hdr.seq <= after
-                {
-                    return Ok(());
-                }
-                kept.insert(
-                    rec_hdr.seq,
-                    RingRecord {
-                        seq: rec_hdr.seq,
-                        timestamp_ms: rec_hdr.timestamp_ms,
-                        payload: payload.to_vec(),
-                    },
-                );
-                if kept.len() > max_records {
-                    if after_seq.is_some() {
-                        let _ = kept.pop_last();
-                    } else {
-                        let _ = kept.pop_first();
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        Ok(kept.into_values().collect())
+        read_filtered(&mut state.file, file_len, after_seq, max_records)
     }
 
     pub fn flush(&self) -> Result<()> {
         let mut state = self.state.lock();
         state.file.flush()?;
         Ok(())
+    }
+}
+
+fn read_filtered(
+    file: &mut File,
+    file_len: u64,
+    after_seq: Option<u64>,
+    max_records: usize,
+) -> Result<Vec<RingRecord>> {
+    if max_records == 0 {
+        return Ok(Vec::new());
+    }
+    let mut kept: BTreeMap<u64, RingRecord> = BTreeMap::new();
+    scan_ring_records(
+        file,
+        file_len,
+        || {},
+        |_, rec_hdr, payload| {
+            if let Some(after) = after_seq
+                && rec_hdr.seq <= after
+            {
+                return Ok(());
+            }
+            kept.insert(
+                rec_hdr.seq,
+                RingRecord {
+                    seq: rec_hdr.seq,
+                    timestamp_ms: rec_hdr.timestamp_ms,
+                    payload: payload.to_vec(),
+                },
+            );
+            if kept.len() > max_records {
+                if after_seq.is_some() {
+                    let _ = kept.pop_last();
+                } else {
+                    let _ = kept.pop_first();
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(kept.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_ring_inspection_uses_recorded_capacity_and_preserves_live_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring =
+            TelemetryRingBuffer::open_with_capacity(dir.path(), MIN_TELEMETRY_RING_CAPACITY_BYTES)
+                .unwrap();
+        for n in 1..=40 {
+            ring.append(n, &[7; 200]).unwrap();
+        }
+        let before = model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+
+        let inspection = TelemetryRingBuffer::inspect(ring.path(), 3).unwrap();
+        assert_eq!(
+            inspection.capacity_bytes,
+            MIN_TELEMETRY_RING_CAPACITY_BYTES as u64
+        );
+        assert_eq!(inspection.next_seq, 41);
+        assert_eq!(inspection.recent_records, ring.read_recent(3).unwrap());
+        assert_eq!(inspection.recent_records.last().unwrap().seq, 40);
+        assert_eq!(inspection.recent_records.len(), 3);
+        let empty = TelemetryRingBuffer::inspect(ring.path(), 0).unwrap();
+        assert!(empty.recent_records.is_empty());
+        assert_eq!(empty.recovery_stats, inspection.recovery_stats);
+        assert_eq!(
+            model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            before
+        );
+        assert_eq!(ring.append(41, b"still writable").unwrap(), 41);
+    }
+
+    #[test]
+    fn telemetry_ring_inspection_rejects_invalid_header_and_size_without_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RING_FILE_NAME);
+        assert!(
+            matches!(TelemetryRingBuffer::inspect(&path, 1), Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert!(!path.exists());
+
+        let ring =
+            TelemetryRingBuffer::open_with_capacity(dir.path(), MIN_TELEMETRY_RING_CAPACITY_BYTES)
+                .unwrap();
+        drop(ring);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+
+        // Valid checksum, but the recorded capacity is outside the allowed range.
+        for capacity in [
+            MIN_TELEMETRY_RING_CAPACITY_BYTES as u64 - 1,
+            TELEMETRY_RING_CAPACITY_BYTES as u64 + 1,
+        ] {
+            write_ring_header(&mut file, capacity, 0, 1).unwrap();
+            let before = model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+            assert!(matches!(
+                TelemetryRingBuffer::inspect(&path, 1),
+                Err(Error::Corruption(_))
+            ));
+            assert_eq!(
+                model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+                before
+            );
+        }
+        write_ring_header(&mut file, MIN_TELEMETRY_RING_CAPACITY_BYTES as u64, 0, 1).unwrap();
+        file.set_len(MIN_TELEMETRY_RING_CAPACITY_BYTES as u64 + 1)
+            .unwrap();
+        let before = model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+        assert!(matches!(
+            TelemetryRingBuffer::inspect(&path, 1),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(
+            model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            before
+        );
+
+        file.set_len(3).unwrap();
+        let before = model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+        assert!(matches!(
+            TelemetryRingBuffer::inspect(&path, 1),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(
+            model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn telemetry_ring_inspection_reports_corrupted_record_without_repair() {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring = TelemetryRingBuffer::open(dir.path()).unwrap();
+        let empty = TelemetryRingBuffer::inspect(ring.path(), 32).unwrap();
+        assert_eq!(empty.capacity_bytes, TELEMETRY_RING_CAPACITY_BYTES as u64);
+        assert_eq!(empty.next_seq, 1);
+        assert!(empty.recent_records.is_empty());
+
+        ring.append(1, b"broken").unwrap();
+        ring.append(2, b"valid").unwrap();
+        let mut file = OpenOptions::new().write(true).open(ring.path()).unwrap();
+        file.seek(SeekFrom::Start(
+            (RING_HEADER_BYTES + codec::RECORD_HEADER_BYTES) as u64,
+        ))
+        .unwrap();
+        file.write_all(b"x").unwrap();
+        let before = model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+        let inspection = TelemetryRingBuffer::inspect(ring.path(), 32).unwrap();
+        assert_eq!(inspection.recovery_stats.recovered_records, 1);
+        assert!(inspection.recovery_stats.corrupted_tails_skipped > 0);
+        assert_eq!(inspection.recent_records.len(), 1);
+        assert_eq!(inspection.recent_records[0].seq, 2);
+        assert_eq!(inspection.next_seq, 3);
+        assert_eq!(
+            model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn telemetry_ring_inspection_rejects_record_newer_than_published_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring =
+            TelemetryRingBuffer::open_with_capacity(dir.path(), MIN_TELEMETRY_RING_CAPACITY_BYTES)
+                .unwrap();
+        ring.append(1, b"pending").unwrap();
+        // Simulate the deterministic on-disk state between writing the record and publishing
+        // the next sequence in the header, without relying on thread timing.
+        let mut file = OpenOptions::new().write(true).open(ring.path()).unwrap();
+        write_ring_header(&mut file, MIN_TELEMETRY_RING_CAPACITY_BYTES as u64, 0, 1).unwrap();
+        let before = model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+        assert!(matches!(
+            TelemetryRingBuffer::inspect(ring.path(), 1),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            before
+        );
     }
 }
