@@ -17,11 +17,7 @@ pub(crate) fn decode_operation_key(key: &[u8]) -> Result<OperationCursor> {
 }
 
 pub(crate) fn object_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
-        return Err(Error::InvalidArgument(
-            "key must contain 1..=4096 UTF-8 bytes".into(),
-        ));
-    }
+    validate_object_key_len(key)?;
     let mut bytes = Vec::with_capacity(8 + key.len());
     bytes.extend_from_slice(&dataset.0.to_be_bytes());
     bytes.extend_from_slice(key.as_bytes());

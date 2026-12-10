@@ -90,12 +90,7 @@ pub struct UploadRequest {
 
 impl UploadRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.key.is_empty() || self.key.len() > 4096 {
-            return Err(Error::InvalidArgument(
-                "key must contain 1..=4096 UTF-8 bytes".into(),
-            ));
-        }
-        Ok(())
+        validate_object_key_len(&self.key)
     }
 }
 

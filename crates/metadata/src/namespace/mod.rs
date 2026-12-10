@@ -14,8 +14,8 @@ fn validate_list_bounds(
     after: Option<&str>,
     limit: usize,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    if prefix.len() > MAX_KEY_BYTES
-        || after.is_some_and(|v| v.len() > MAX_KEY_BYTES)
+    if prefix.len() > MAX_OBJECT_KEY_BYTES
+        || after.is_some_and(|v| v.len() > MAX_OBJECT_KEY_BYTES)
         || limit == 0
         || limit > MAX_OBJECT_BATCH
     {

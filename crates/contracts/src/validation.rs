@@ -1,16 +1,14 @@
 //! Single-source-of-truth validation helpers for identifiers, bucket names,
 //! object keys, POSIX shared paths, OCI repositories, and bounded UTF-8 strings.
 
-use model::{Error, Result};
+use model::{Error, Result, is_valid_object_key_len};
+pub use model::{MAX_OBJECT_KEY_BYTES, validate_object_key_len};
 
 /// Maximum UTF-8 byte length of a TOML/JSON configuration file read by daemons, gateways, or CLI.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Maximum byte length of a PEM-encoded TLS certificate, CA bundle, or private key file.
 pub const MAX_PEM_BYTES: usize = 128 * 1024;
-
-/// Maximum UTF-8 byte length of an object key across storage, pool, and gateways.
-pub const MAX_OBJECT_KEY_BYTES: usize = 4096;
 
 /// Maximum UTF-8 byte length of a single POSIX path component.
 pub const MAX_POSIX_COMPONENT_BYTES: usize = 255;
@@ -103,19 +101,9 @@ pub fn validate_segment_id(id: &str) -> Result<()> {
     validate_identifier(id, MAX_IDENTIFIER_BYTES, "invalid resource identifier")
 }
 
-/// Validate that an object key contains `1..=4096` UTF-8 bytes.
-pub fn validate_object_key_len(key: &str) -> Result<()> {
-    validate_non_empty_len(
-        key,
-        MAX_OBJECT_KEY_BYTES,
-        "key must contain 1..=4096 UTF-8 bytes",
-    )
-}
-
-/// Validate an object key is `1..=4096` bytes, NUL-free, and has no `".."` path traversal segment.
+/// Validate an object key has a valid byte length, is NUL-free, and has no `".."` path traversal segment.
 pub fn object_key(key: &str, err: &'static str) -> Result<()> {
-    if key.is_empty()
-        || key.len() > MAX_OBJECT_KEY_BYTES
+    if !is_valid_object_key_len(key.len())
         || key.contains('\0')
         || key.split('/').any(|seg| seg == "..")
     {
@@ -124,17 +112,19 @@ pub fn object_key(key: &str, err: &'static str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a canonical object key (`1..=4096` bytes, no control characters, and no `".."` segment).
+/// Validate a canonical object key with a valid byte length, no control characters, and no `".."` segment.
 pub fn validate_object_key(key: &str) -> Result<()> {
-    non_empty_text(key, MAX_OBJECT_KEY_BYTES, "invalid object key")?;
-    object_key(key, "invalid object key")
+    object_key(key, "invalid object key")?;
+    if key.chars().any(char::is_control) {
+        return Err(Error::InvalidArgument("invalid object key".into()));
+    }
+    Ok(())
 }
 
-/// Validate a shared POSIX-backed object key (`1..=4096` bytes total, each `/`-separated
+/// Validate a shared POSIX-backed object key (bounded total byte length, each `/`-separated
 /// component non-empty, `<= 255` bytes, NUL-free, and neither `"."` nor `".."`).
 pub fn validate_posix_object_key(key: &str) -> Result<()> {
-    if key.is_empty()
-        || key.len() > MAX_OBJECT_KEY_BYTES
+    if !is_valid_object_key_len(key.len())
         || key.split('/').any(|component| {
             component.is_empty()
                 || component.len() > MAX_POSIX_COMPONENT_BYTES
@@ -142,22 +132,28 @@ pub fn validate_posix_object_key(key: &str) -> Result<()> {
                 || component.contains('\0')
         })
     {
-        return Err(Error::InvalidArgument(
-            "shared keys require nonempty POSIX components, each <=255 bytes, total <=4096".into(),
-        ));
+        return Err(invalid_posix_object_key());
     }
     Ok(())
 }
 
-/// Validate a relative POSIX path (`1..=4096` bytes total, each `/`-separated component non-empty,
+fn invalid_posix_object_key() -> Error {
+    Error::InvalidArgument(
+        format!(
+            "shared keys require nonempty POSIX components, each <={MAX_POSIX_COMPONENT_BYTES} bytes, total <={MAX_OBJECT_KEY_BYTES}"
+        )
+        .into(),
+    )
+}
+
+/// Validate a relative POSIX path (bounded total byte length, each `/`-separated component non-empty,
 /// `<= 255` bytes, free of control characters, and neither `"."` nor `".."`).
 pub fn validate_posix_rel_path(path: &str) -> Result<()> {
-    non_empty_text(
-        path,
-        MAX_OBJECT_KEY_BYTES,
-        "shared keys require nonempty POSIX components, each <=255 bytes, total <=4096",
-    )?;
-    validate_posix_object_key(path)
+    validate_posix_object_key(path)?;
+    if path.chars().any(char::is_control) {
+        return Err(invalid_posix_object_key());
+    }
+    Ok(())
 }
 
 /// Validate a bucket label (`1..=63` ASCII `[a-z0-9.-]`).

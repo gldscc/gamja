@@ -4,6 +4,24 @@ use std::fmt;
 
 use crate::{ChunkId, CommittedObject, DatasetId, Error, PreparedReceipt, Result};
 
+/// Maximum UTF-8 byte length of an object key.
+pub const MAX_OBJECT_KEY_BYTES: usize = 4096;
+
+/// Whether an object key's byte length is in the supported range.
+pub fn is_valid_object_key_len(byte_len: usize) -> bool {
+    (1..=MAX_OBJECT_KEY_BYTES).contains(&byte_len)
+}
+
+/// Validate the byte length of an object key without imposing any path or character rules.
+pub fn validate_object_key_len(key: &str) -> Result<()> {
+    if !is_valid_object_key_len(key.len()) {
+        return Err(Error::InvalidArgument(
+            format!("key must contain 1..={MAX_OBJECT_KEY_BYTES} UTF-8 bytes").into(),
+        ));
+    }
+    Ok(())
+}
+
 pub const MAX_META_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,8 +73,7 @@ impl ObjectInfo {
     pub fn from_blob(object: CommittedObject, application_metadata: Vec<u8>) -> Result<Self> {
         validate_meta(&application_metadata)?;
         if object.dataset_id != object.receipt.dataset_id
-            || object.key.is_empty()
-            || object.key.len() > 4096
+            || !is_valid_object_key_len(object.key.len())
             || object.generation == 0
         {
             return Err(Error::Corruption(
@@ -93,9 +110,9 @@ impl ObjectInfo {
         modified_unix_seconds: Option<u64>,
     ) -> Result<Self> {
         validate_meta(&application_metadata)?;
-        if key.is_empty() || key.len() > 4096 {
+        if !is_valid_object_key_len(key.len()) {
             return Err(Error::InvalidArgument(
-                "object key must contain 1..=4096 UTF-8 bytes".into(),
+                format!("object key must contain 1..={MAX_OBJECT_KEY_BYTES} UTF-8 bytes").into(),
             ));
         }
         let mut hash = blake3::Hasher::new();

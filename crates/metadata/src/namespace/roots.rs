@@ -62,7 +62,7 @@ pub fn visit_snapshot_receipts(
     for row in table.iter()? {
         let (key, value) = row?;
         let key = key.value();
-        if key.len() < 9 || key.len() > 8 + MAX_KEY_BYTES {
+        if !is_valid_object_key_len(key.len().saturating_sub(size_of::<u64>())) {
             return Err(Error::corruption("invalid namespace root key"));
         }
         let mut cursor = binary::ByteCursor::new(key);

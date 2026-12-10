@@ -66,8 +66,8 @@ impl OperationRecord {
         })
     }
 
-    // All callers validate the bounded request before storing it.
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        self.request.validate()?;
         let key_len = model::binary::checked_u16_len(self.request.key.len(), "metadata key")?;
         let meta_len = model::binary::checked_u32_len(
             self.application_metadata.len(),
@@ -120,7 +120,7 @@ impl OperationRecord {
         let operation_id = OperationId(u128::from_be_bytes(decoder.take()?));
         let expected_generation = u64::from_be_bytes(decoder.take()?);
         let key_len = u16::from_be_bytes(decoder.take()?) as usize;
-        if key_len == 0 || key_len > MAX_KEY_BYTES {
+        if !is_valid_object_key_len(key_len) {
             return Err(Error::corruption("invalid metadata key length"));
         }
         let key = std::str::from_utf8(decoder.bytes(key_len)?)
@@ -169,5 +169,83 @@ impl OperationRecord {
             outcome,
             application_metadata,
         })
+    }
+}
+
+#[cfg(test)]
+mod object_key_boundaries {
+    use super::*;
+    use contracts::validation;
+
+    fn request(key: String) -> UploadRequest {
+        UploadRequest {
+            dataset_id: DatasetId(1),
+            operation_id: OperationId(2),
+            key,
+            expected_generation: 0,
+        }
+    }
+
+    #[test]
+    fn maximum_utf8_key_round_trips_at_the_record_size_limit() {
+        let request = request("é".repeat(MAX_OBJECT_KEY_BYTES / "é".len()));
+        assert_eq!(request.key.len(), MAX_OBJECT_KEY_BYTES);
+        validation::validate_object_key(&request.key).unwrap();
+        let record = OperationRecord {
+            request,
+            outcome: Outcome::Committed {
+                generation: 1,
+                receipt: PreparedReceipt {
+                    dataset_id: DatasetId(1),
+                    operation_id: OperationId(2),
+                    content_hash: ChunkId([3; 32]),
+                    logical_bytes: 4,
+                },
+            },
+            application_metadata: vec![0; MAX_META_BYTES],
+        };
+        let encoded = record.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_RECORD_BYTES);
+        let decoded = OperationRecord::decode(&encoded).unwrap();
+        assert_eq!(decoded.request, record.request);
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        ObjectInfo::from_blob(
+            decoded.committed_object().unwrap(),
+            decoded.application_metadata,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn empty_and_over_limit_keys_are_rejected_at_both_codec_boundaries() {
+        let oversized = format!("{}x", "é".repeat(MAX_OBJECT_KEY_BYTES / "é".len()));
+        assert_eq!(oversized.len(), MAX_OBJECT_KEY_BYTES + 1);
+        for key in [String::new(), oversized] {
+            assert!(matches!(
+                validation::validate_object_key(&key),
+                Err(Error::InvalidArgument(_))
+            ));
+            let record = OperationRecord::pending(request(key));
+            assert!(matches!(record.encode(), Err(Error::InvalidArgument(_))));
+            assert!(matches!(
+                object_key(record.request.dataset_id, &record.request.key),
+                Err(Error::InvalidArgument(_))
+            ));
+
+            // Build a pending record independently of the encoder so malformed key lengths reach
+            // the decoder's field-level guard without tripping the overall record size bound.
+            let mut bytes = vec![RECORD_VERSION, 0];
+            bytes.extend_from_slice(&record.request.dataset_id.0.to_be_bytes());
+            bytes.extend_from_slice(&record.request.operation_id.0.to_be_bytes());
+            bytes.extend_from_slice(&record.request.expected_generation.to_be_bytes());
+            let key_len = u16::try_from(record.request.key.len()).unwrap();
+            bytes.extend_from_slice(&key_len.to_be_bytes());
+            bytes.extend_from_slice(record.request.key.as_bytes());
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            assert!(matches!(
+                OperationRecord::decode(&bytes),
+                Err(Error::Corruption(message)) if message == "invalid metadata key length"
+            ));
+        }
     }
 }
