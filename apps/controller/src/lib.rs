@@ -142,7 +142,9 @@ impl ControllerNode {
         };
 
         consensus.start_background()?;
-        let failover = Some(FailoverReconciler::start(consensus.clone())?);
+        let failover = (config.failover_grace_ms != 0)
+            .then(|| FailoverReconciler::start(consensus.clone()))
+            .transpose()?;
         let hooks_worker = Some(svc::hooks::start_outbox_dispatcher(
             consensus.clone(),
             server.runtime_handle().clone(),
@@ -190,6 +192,10 @@ impl ControllerNode {
 
     pub fn reconcile_table_splits(&self) -> std::result::Result<usize, consensus::ProposeError> {
         table_split::reconcile_all_table_splits(&self.consensus)
+    }
+
+    pub fn has_background_failover_reconciler(&self) -> bool {
+        self.failover.is_some()
     }
 
     /// Explicit [`DurableControlPlane`] facade for Raft-replicated state and proposals.
