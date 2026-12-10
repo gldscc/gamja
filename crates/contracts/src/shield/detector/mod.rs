@@ -167,6 +167,21 @@ impl ShieldDetector {
         self.buckets.iter().map(SlotBucket::occupied_count).sum()
     }
 
+    /// Snapshot the active sliding-window `(burst_ops, raw_bytes, compressed_bytes)` for
+    /// `(principal, bucket)` at `now_ms`.
+    pub fn observed_window_totals(
+        &self,
+        principal: &str,
+        bucket: &str,
+        now_ms: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let tag = hash_principal_bucket(principal, bucket);
+        let window_ms = self.window_ms.load(Ordering::Relaxed);
+        slots::with_active_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
+            Some((slot.burst_ops, slot.raw_bytes, slot.compressed_bytes))
+        })
+    }
+
     /// Record an object deletion in the `(principal, bucket)` sliding window.
     ///
     /// Performs zero heap allocations.

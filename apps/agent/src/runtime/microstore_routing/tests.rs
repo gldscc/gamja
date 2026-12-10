@@ -1942,12 +1942,79 @@ fn shield_observes_local_publication_once_and_transport_only_forwards() -> Resul
 
     let body = b"sample";
     // The latest main's mutation classification correctly excludes fresh creates.
-    for key in ["once.txt", "forwarded.txt"] {
+    for key in [
+        "once.txt",
+        "forwarded.txt",
+        "journal-over.txt",
+        "oneshot-over.txt",
+        "multibatch-over.txt",
+        "resumed-over.txt",
+    ] {
         assert!(matches!(
             wrapped.put_object_bytes(dataset, key, b"prior", ObjectCondition::Missing, &[])?,
             PutOutcome::Committed { .. }
         ));
     }
+    let shard = fx.router.shard_for_dataset_healthy(dataset)?;
+    let manifest_stored_bytes = |receipt: &model::PreparedReceipt| -> Result<(u64, usize)> {
+        let mut cursor = shard.pool().blob().manifest(receipt)?;
+        let mut total = 0u64;
+        let mut extents = 0usize;
+        while let Some((_, ptr)) = cursor.next_extent()? {
+            total += u64::from(ptr.unwrap().stored_len);
+            extents += 1;
+        }
+        Ok((total, extents))
+    };
+    let mixed_payload = |len: usize, seed: u64| -> Vec<u8> {
+        // Tile a 512 KiB mixed compressible/pseudo-random block so FastCDC cuts at its
+        // 64 KiB target cadence (~80+ extents for 5+ MiB) while CAS keeps slab usage tiny.
+        let tile_len = len.min(512 * 1024);
+        let mut tile = Vec::with_capacity(tile_len);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let pattern = b"gamja-shield-exact-stored-bytes-segment-0123456789abcdef\n";
+        while tile.len() < tile_len {
+            let text_end = (tile.len() + 16 * 1024).min(tile_len);
+            while tile.len() < text_end {
+                let take = pattern.len().min(text_end - tile.len());
+                tile.extend_from_slice(&pattern[..take]);
+            }
+            let rand_end = (tile.len() + 16 * 1024).min(tile_len);
+            while tile.len() < rand_end {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                tile.push(state as u8);
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let take = tile.len().min(len - out.len());
+            out.extend_from_slice(&tile[..take]);
+        }
+        out
+    };
+    struct FailAfterBytes {
+        data: Vec<u8>,
+        fail_at: usize,
+        pos: usize,
+    }
+    impl std::io::Read for FailAfterBytes {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected mid-stream failure",
+                ));
+            }
+            let remain = (self.fail_at - self.pos).min(self.data.len() - self.pos);
+            let n = buf.len().min(remain);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
     let req = PublicationRequest {
         dataset_id: dataset,
         key: "once.txt".into(),
@@ -1964,13 +2031,7 @@ fn shield_observes_local_publication_once_and_transport_only_forwards() -> Resul
     let ObjectReference::Blob(receipt) = &info.reference else {
         panic!("ordinary bucket must use Blob");
     };
-    let shard = fx.router.shard_for_dataset_healthy(dataset)?;
-    let mut cursor = shard.pool().blob().manifest(receipt)?;
-    let mut expected = 0u64;
-    while let Some((_, ptr)) = cursor.next_extent()? {
-        expected += u64::from(ptr.unwrap().stored_len);
-    }
-    drop(cursor);
+    let (expected, _) = manifest_stored_bytes(receipt)?;
     assert_eq!(*stored_bytes, expected);
     assert!(expected > 0);
     assert!(shield.recent_events().is_empty());
@@ -1982,39 +2043,6 @@ fn shield_observes_local_publication_once_and_transport_only_forwards() -> Resul
         shield.recent_events().is_empty(),
         "replay must not count as another write"
     );
-
-    let local_small = wrapped.put_object_bytes(
-        dataset,
-        "local-small.txt",
-        body,
-        ObjectCondition::Missing,
-        &[],
-    )?;
-    assert!(
-        matches!(local_small, PutOutcome::Committed { stored_bytes, .. } if stored_bytes == body.len() as u64)
-    );
-
-    let streaming = vec![7u8; 2 * contracts::MAX_BUFFERED_PUT_BYTES + 137];
-    let local_stream = wrapped.put_object(
-        dataset,
-        "local-stream.txt",
-        &mut streaming.as_slice(),
-        ObjectCondition::Missing,
-        &[],
-    )?;
-    let PutOutcome::Committed { info, stored_bytes } = local_stream else {
-        panic!("streaming local stack must not forward");
-    };
-    let ObjectReference::Blob(receipt) = info.reference else {
-        panic!("bucket stream must use Blob");
-    };
-    let mut cursor = shard.pool().blob().manifest(&receipt)?;
-    let mut stream_expected = 0;
-    while let Some((_, ptr)) = cursor.next_extent()? {
-        stream_expected += u64::from(ptr.unwrap().stored_len);
-    }
-    drop(cursor);
-    assert_eq!(stored_bytes, stream_expected);
 
     let root_outcome =
         wrapped.put_object_bytes(root, "root.txt", body, ObjectCondition::Missing, &[])?;
@@ -2065,6 +2093,248 @@ fn shield_observes_local_publication_once_and_transport_only_forwards() -> Resul
     assert_eq!(event.observed_ratio_pct, 100);
     server.shutdown()?;
 
+    // Exercise all four Shield-wrapped publication paths (uncheckpointed journal, one-shot,
+    // multi-batch exceeding the former extent bound, and resumed publication) and assert exact
+    // detector-side observed stored bytes against independent authoritative extent totals.
+    shield.detector().update_policy(ShieldPolicy {
+        min_burst_ops: 1,
+        min_burst_bytes: 1,
+        compression_ratio_floor: 0.01,
+        auto_quarantine_principal: false,
+        auto_worm_freeze: false,
+        ..Default::default()
+    })?;
+
+    // 1. Uncheckpointed journal publication (observed before checkpoint).
+    let journal_body = mixed_payload(256 * 1024, 1);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let hold_shard = Arc::clone(&shard);
+    let hold_checkpoint = std::thread::spawn(move || -> Result<()> {
+        let store = hold_shard.pool().raw_store();
+        let _writer = store.begin_write()?;
+        let _ = held_tx.send(());
+        let _ = release_rx.recv();
+        Ok(())
+    });
+    held_rx.recv().expect("checkpoint blocker acquired writer");
+    let journal_outcome = crate::runtime::shield::with_principal("shield-path:journal", || {
+        wrapped.put_object_bytes(
+            dataset,
+            "journal-over.txt",
+            &journal_body,
+            ObjectCondition::Any,
+            &[],
+        )
+    })?;
+    let PutOutcome::Committed {
+        info: journal_info,
+        stored_bytes: journal_stored,
+    } = &journal_outcome
+    else {
+        panic!("journal PUT must commit locally");
+    };
+    let ObjectReference::Blob(journal_receipt) = &journal_info.reference else {
+        panic!("journal PUT must use Blob");
+    };
+    assert!(
+        matches!(
+            shard.pool().blob().manifest(journal_receipt),
+            Err(Error::NotFound)
+        ),
+        "journal publication must be observed before checkpoint materializes its manifest"
+    );
+    let journal_observed_before_checkpoint = shield.detector().observed_window_totals(
+        "shield-path:journal",
+        "shield-outcome",
+        model::time::now_ms(),
+    );
+    let journal_alert =
+        RansomwareAlertPayload::from_cloud_event(shield.recent_events().last().unwrap())?;
+    let _ = release_tx.send(());
+    hold_checkpoint.join().expect("checkpoint blocker joined")?;
+    shard.owner.runtime().settle_pending(|| {
+        Ok(matches!(
+            shard.pool().blob().manifest(journal_receipt),
+            Err(Error::NotFound)
+        ))
+    })?;
+    let (journal_expected, journal_extents) = manifest_stored_bytes(journal_receipt)?;
+    assert!(journal_extents > 0);
+    assert!(journal_expected > 0 && journal_expected < journal_body.len() as u64);
+    assert_eq!(*journal_stored, journal_expected);
+    assert_eq!(
+        journal_observed_before_checkpoint,
+        Some((1, journal_body.len() as u64, journal_expected))
+    );
+    assert_eq!(journal_alert.principal_id, "shield-path:journal");
+    assert_eq!(journal_alert.burst_ops, 1);
+    assert_eq!(journal_alert.burst_bytes, journal_body.len() as u64);
+    assert_eq!(
+        journal_alert.observed_ratio_pct,
+        (journal_expected * 100 / journal_body.len() as u64) as u32
+    );
+
+    // 2. One-shot publication (`put_object_once` within `MAX_SMALL_BYTES`).
+    let oneshot_body = mixed_payload(256 * 1024, 2);
+    let oneshot_req = PublicationRequest {
+        dataset_id: dataset,
+        key: "oneshot-over.txt".into(),
+        request_id: ChunkId::from_bytes(b"oneshot-request"),
+        signature: ChunkId::from_bytes(b"oneshot-signature"),
+        condition: ObjectCondition::Any,
+        application_metadata: Vec::new(),
+    };
+    let oneshot_outcome = crate::runtime::shield::with_principal("shield-path:oneshot", || {
+        publication.put_object_once(&oneshot_req, &mut oneshot_body.as_slice())
+    })?;
+    let PutOutcome::Committed {
+        info: oneshot_info,
+        stored_bytes: oneshot_stored,
+    } = &oneshot_outcome
+    else {
+        panic!("one-shot publication must commit locally");
+    };
+    let ObjectReference::Blob(oneshot_receipt) = &oneshot_info.reference else {
+        panic!("one-shot publication must use Blob");
+    };
+    let (oneshot_expected, oneshot_extents) = manifest_stored_bytes(oneshot_receipt)?;
+    assert!(oneshot_extents > 0);
+    assert!(oneshot_expected > 0 && oneshot_expected < oneshot_body.len() as u64);
+    assert_eq!(*oneshot_stored, oneshot_expected);
+    assert_eq!(
+        shield.detector().observed_window_totals(
+            "shield-path:oneshot",
+            "shield-outcome",
+            model::time::now_ms(),
+        ),
+        Some((1, oneshot_body.len() as u64, oneshot_expected))
+    );
+    let oneshot_alert =
+        RansomwareAlertPayload::from_cloud_event(shield.recent_events().last().unwrap())?;
+    assert_eq!(oneshot_alert.principal_id, "shield-path:oneshot");
+    assert_eq!(oneshot_alert.burst_ops, 1);
+    assert_eq!(oneshot_alert.burst_bytes, oneshot_body.len() as u64);
+    assert_eq!(
+        oneshot_alert.observed_ratio_pct,
+        (oneshot_expected * 100 / oneshot_body.len() as u64) as u32
+    );
+
+    // 3. Multi-batch streaming publication exceeding the former extent bound.
+    let multibatch_body = mixed_payload(6 * contracts::MAX_BUFFERED_PUT_BYTES + 137, 3);
+    let multibatch_outcome =
+        crate::runtime::shield::with_principal("shield-path:multibatch", || {
+            wrapped.put_object(
+                dataset,
+                "multibatch-over.txt",
+                &mut multibatch_body.as_slice(),
+                ObjectCondition::Any,
+                &[],
+            )
+        })?;
+    let PutOutcome::Committed {
+        info: multibatch_info,
+        stored_bytes: multibatch_stored,
+    } = &multibatch_outcome
+    else {
+        panic!("streaming local stack must not forward");
+    };
+    let ObjectReference::Blob(multibatch_receipt) = &multibatch_info.reference else {
+        panic!("bucket stream must use Blob");
+    };
+    let (multibatch_expected, multibatch_extents) = manifest_stored_bytes(multibatch_receipt)?;
+    assert!(
+        multibatch_extents > 64,
+        "multi-batch stream must exceed former extent bound, got {multibatch_extents}"
+    );
+    assert!(multibatch_expected > 0 && multibatch_expected < multibatch_body.len() as u64);
+    assert_eq!(*multibatch_stored, multibatch_expected);
+    assert_eq!(
+        shield.detector().observed_window_totals(
+            "shield-path:multibatch",
+            "shield-outcome",
+            model::time::now_ms(),
+        ),
+        Some((1, multibatch_body.len() as u64, multibatch_expected))
+    );
+    let multibatch_alert =
+        RansomwareAlertPayload::from_cloud_event(shield.recent_events().last().unwrap())?;
+    assert_eq!(multibatch_alert.principal_id, "shield-path:multibatch");
+    assert_eq!(multibatch_alert.burst_ops, 1);
+    assert_eq!(multibatch_alert.burst_bytes, multibatch_body.len() as u64);
+    assert_eq!(
+        multibatch_alert.observed_ratio_pct,
+        (multibatch_expected * 100 / multibatch_body.len() as u64) as u32
+    );
+
+    // 4. Resumed multi-batch publication after mid-stream failure.
+    let resumed_body = mixed_payload(2 * contracts::MAX_BUFFERED_PUT_BYTES + 137, 4);
+    let resumed_req = PublicationRequest {
+        dataset_id: dataset,
+        key: "resumed-over.txt".into(),
+        request_id: ChunkId::from_bytes(b"resumed-request"),
+        signature: ChunkId::from_bytes(b"resumed-signature"),
+        condition: ObjectCondition::Any,
+        application_metadata: Vec::new(),
+    };
+    let gen_before_partial = shard.pool().raw_store().generation()?;
+    let mut partial = FailAfterBytes {
+        data: resumed_body.clone(),
+        fail_at: contracts::MAX_BUFFERED_PUT_BYTES + 256 * 1024,
+        pos: 0,
+    };
+    let partial_err = crate::runtime::shield::with_principal("shield-path:resumed", || {
+        publication.put_object_once(&resumed_req, &mut partial)
+    });
+    assert!(partial_err.is_err());
+    assert!(
+        shard.pool().raw_store().generation()? > gen_before_partial,
+        "partial stream must persist a pending prefix batch before failing"
+    );
+    assert_eq!(
+        shield.detector().observed_window_totals(
+            "shield-path:resumed",
+            "shield-outcome",
+            model::time::now_ms(),
+        ),
+        None,
+        "failed partial publication must not record a Shield observation"
+    );
+    let resumed_outcome = crate::runtime::shield::with_principal("shield-path:resumed", || {
+        publication.put_object_once(&resumed_req, &mut resumed_body.as_slice())
+    })?;
+    let PutOutcome::Committed {
+        info: resumed_info,
+        stored_bytes: resumed_stored,
+    } = &resumed_outcome
+    else {
+        panic!("resumed publication must commit locally");
+    };
+    let ObjectReference::Blob(resumed_receipt) = &resumed_info.reference else {
+        panic!("resumed publication must use Blob");
+    };
+    let (resumed_expected, resumed_extents) = manifest_stored_bytes(resumed_receipt)?;
+    assert!(resumed_extents > 16);
+    assert!(resumed_expected > 0 && resumed_expected < resumed_body.len() as u64);
+    assert_eq!(*resumed_stored, resumed_expected);
+    assert_eq!(
+        shield.detector().observed_window_totals(
+            "shield-path:resumed",
+            "shield-outcome",
+            model::time::now_ms(),
+        ),
+        Some((1, resumed_body.len() as u64, resumed_expected))
+    );
+    let resumed_alert =
+        RansomwareAlertPayload::from_cloud_event(shield.recent_events().last().unwrap())?;
+    assert_eq!(resumed_alert.principal_id, "shield-path:resumed");
+    assert_eq!(resumed_alert.burst_ops, 1);
+    assert_eq!(resumed_alert.burst_bytes, resumed_body.len() as u64);
+    assert_eq!(
+        resumed_alert.observed_ratio_pct,
+        (resumed_expected * 100 / resumed_body.len() as u64) as u32
+    );
+
     // The bucket cache was seeded before the PUT. Isolate observation from background
     // checkpoint workers and assert logical KV read telemetry does not move.
     fx.workers.shutdown()?;
@@ -2077,22 +2347,29 @@ fn shield_observes_local_publication_once_and_transport_only_forwards() -> Resul
                 .sum::<u64>()
     };
     let before = reads();
-    shield.detector().update_policy(ShieldPolicy {
-        min_burst_ops: 1,
-        min_burst_bytes: 1,
-        compression_ratio_floor: 0.01,
-        auto_quarantine_principal: false,
-        auto_worm_freeze: false,
-        ..Default::default()
-    })?;
-    shield.observe_put("size-proof", dataset, "once.txt", body, &first);
+    shield.observe_put(
+        "size-proof",
+        dataset,
+        "multibatch-over.txt",
+        &multibatch_body,
+        &multibatch_outcome,
+    );
     assert_eq!(reads(), before);
+    assert_eq!(
+        shield.detector().observed_window_totals(
+            "size-proof",
+            "shield-outcome",
+            model::time::now_ms(),
+        ),
+        Some((1, multibatch_body.len() as u64, multibatch_expected))
+    );
     let events = shield.recent_events();
     let observed = RansomwareAlertPayload::from_cloud_event(events.last().unwrap())?;
     assert_eq!(observed.burst_ops, 1);
+    assert_eq!(observed.burst_bytes, multibatch_body.len() as u64);
     assert_eq!(
         observed.observed_ratio_pct,
-        (expected.min(body.len() as u64) * 100 / body.len() as u64) as u32
+        (multibatch_expected * 100 / multibatch_body.len() as u64) as u32
     );
     Ok(())
 }
