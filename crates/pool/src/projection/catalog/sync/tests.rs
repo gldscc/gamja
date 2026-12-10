@@ -1,0 +1,502 @@
+//! #992: catalog visibility, interrupted deletion, and same-id lifecycle boundaries.
+
+use super::*;
+use contracts::{
+    BlobPort,
+    storage::{KvBatchOp, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
+    unified_view::{
+        ProjectedChunkSpan, ProjectedSourceObject, ProjectionActor, ProjectionPort,
+        ProjectionRbacScope, ProjectionSource,
+    },
+};
+use model::{CommittedObject, DatasetId, OperationDecision, OperationId};
+use parking_lot::Mutex;
+use std::{
+    io::{Cursor, Write},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use volume::{Limits, Store};
+
+fn mount(id: &str, entries: usize) -> CreateProjectionReq {
+    CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: ProjectionId::parse(id).unwrap(),
+        export_path: format!("/{id}"),
+        source: ProjectionSource::S3Bucket {
+            bucket: "b".into(),
+            prefix: String::new(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: Vec::new(),
+            allow_read_roles: Vec::new(),
+            allow_write_roles: Vec::new(),
+            read_only_for_non_owners: true,
+        },
+        entries: (0..entries)
+            .map(|i| ProjectedSourceObject {
+                logical_path: format!("f{i:05}.bin"),
+                size_bytes: 0,
+                chunks: Vec::new(),
+            })
+            .collect(),
+    })
+}
+
+fn inode_rows(store: &Store, id: &ProjectionId) -> Result<usize> {
+    let snap = store.snapshot()?;
+    let mut count = 0;
+    crate::scan_prefix_paged(&snap, &keys::proj_inode_prefix(id)).visit(|_, _| {
+        count += 1;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+fn assert_hidden(proj: &ProjectionStore, id: &ProjectionId) -> Result<()> {
+    assert!(matches!(proj.get_projection(id), Err(Error::NotFound)));
+    assert!(
+        proj.list_projections()?
+            .iter()
+            .all(|record| &record.projection_id != id)
+    );
+    assert!(matches!(
+        proj.getattr(id, 1, "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        proj.readdir(id, 1, "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        proj.lookup(id, 1, "f00000.bin", "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        proj.readdir_page(id, 1, None, 1, "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        proj.read_range(
+            id,
+            1,
+            0,
+            1,
+            ProjectionActor::new("alice", &[]),
+            &mut Vec::new()
+        ),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        proj.create_overlay_file(id, 1, "late", 0o644, "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupt {
+    HideLost,
+    HideLanded,
+    SecondBatchLost,
+    FinalizeLost,
+    FinalizeLanded,
+}
+
+struct BatchPause {
+    reached: mpsc::Sender<()>,
+    resume: Mutex<mpsc::Receiver<()>>,
+}
+
+/// A durability port that observes each approved deletion batch and loses acknowledgement
+/// before or after the chosen local WAL commit. The catalog state must already be hidden
+/// on every inode delete, and the final catalog delete must see an empty inode prefix.
+struct DeleteProbe {
+    store: Arc<Store>,
+    id: ProjectionId,
+    interrupt: Interrupt,
+    inode_batches: AtomicUsize,
+    lose_after_commit: AtomicBool,
+    pause: Option<BatchPause>,
+}
+
+impl DeleteProbe {
+    fn new(store: Arc<Store>, id: &ProjectionId, interrupt: Interrupt) -> Self {
+        Self {
+            store,
+            id: id.clone(),
+            interrupt,
+            inode_batches: AtomicUsize::new(0),
+            lose_after_commit: AtomicBool::new(false),
+            pause: None,
+        }
+    }
+
+    fn interrupted() -> Error {
+        Error::outcome_unknown("injected projection deletion interruption")
+    }
+}
+
+impl KvDurabilityPort for DeleteProbe {
+    fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        let ops = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+        let key = keys::proj_meta_key(&self.id);
+        let prefix = keys::proj_inode_prefix(&self.id);
+        let deleting = self
+            .store
+            .snapshot()?
+            .get_with(&key, |raw| Ok(raw == DELETING_VALUE))?;
+        match ops.as_slice() {
+            [KvBatchOp::Put(k, value)] if *k == key => {
+                assert_eq!(*value, DELETING_VALUE);
+                assert_eq!(deleting, Some(false));
+                assert_eq!(self.inode_batches.load(Ordering::SeqCst), 0);
+                if self.interrupt == Interrupt::HideLost {
+                    return Err(Self::interrupted());
+                }
+                if self.interrupt == Interrupt::HideLanded {
+                    self.lose_after_commit.store(true, Ordering::SeqCst);
+                }
+            }
+            [KvBatchOp::Delete(k)] if *k == key => {
+                assert_eq!(
+                    deleting,
+                    Some(true),
+                    "marker must survive until cleanup ends"
+                );
+                assert_eq!(inode_rows(&self.store, &self.id)?, 0);
+                if self.interrupt == Interrupt::FinalizeLost {
+                    return Err(Self::interrupted());
+                }
+                if self.interrupt == Interrupt::FinalizeLanded {
+                    self.lose_after_commit.store(true, Ordering::SeqCst);
+                }
+            }
+            _ => {
+                assert!(!ops.is_empty());
+                assert!(
+                    ops.iter()
+                        .all(|op| matches!(op, KvBatchOp::Delete(k) if k.starts_with(&prefix)))
+                );
+                assert_eq!(deleting, Some(true), "never delete while mounted");
+                let batch = self.inode_batches.fetch_add(1, Ordering::SeqCst) + 1;
+                if batch == 2 && self.interrupt == Interrupt::SecondBatchLost {
+                    if let Some(pause) = &self.pause {
+                        pause.reached.send(()).expect("reader must be waiting");
+                        // Deadlock escape only; ordering is established by channel rendezvous.
+                        pause
+                            .resume
+                            .lock()
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("reader must finish while deletion is paused");
+                    }
+                    return Err(Self::interrupted());
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
+        if self.lose_after_commit.swap(false, Ordering::SeqCst) {
+            Err(Self::interrupted())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Fenced;
+
+impl KvDurabilityPort for Fenced {
+    fn before_write(&self, _: u64) -> Result<()> {
+        Err(Error::resource_exhausted("injected read-only handle"))
+    }
+}
+
+#[test]
+fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("projection-delete.img");
+    let id = ProjectionId::parse("delete-many")?;
+    let survivor = mount("delete-many-other", 1);
+    let survivor_id = &survivor.spec.projection_id;
+    let remaining;
+    {
+        let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+        let store = pool.raw_store();
+        let reader = pool.projection_store();
+        let files = store.limits().max_write_operations + 64;
+        reader.create_projection(&mount(id.as_str(), files))?;
+        reader.create_projection(&survivor)?;
+        let initial = inode_rows(&store, &id)?;
+        assert_eq!(reader.readdir(&id, 1, "alice", &[])?.len(), files);
+
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let mut probe = DeleteProbe::new(Arc::clone(&store), &id, Interrupt::SecondBatchLost);
+        probe.pause = Some(BatchPause {
+            reached: reached_tx,
+            resume: Mutex::new(resume_rx),
+        });
+        let probe = Arc::new(probe);
+        let deleter = pool.projection_store().with_durability(probe.clone());
+        let req = DeleteProjectionReq {
+            projection_id: id.clone(),
+        };
+        remaining = std::thread::scope(|scope| -> Result<usize> {
+            let worker = scope.spawn(|| deleter.delete_projection(&req));
+            reached_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("second delete batch reached");
+            let remaining = inode_rows(&store, &id)?;
+            assert!(
+                remaining > 0 && remaining < initial,
+                "must observe a partially cleaned tree"
+            );
+            // A mounted-state read cannot slip between the committed hide and cleanup.
+            assert_hidden(&reader, &id)?;
+            assert_eq!(reader.get_projection(survivor_id)?.file_count, 1);
+            resume_tx.send(()).expect("deletion is paused");
+            assert!(matches!(
+                worker.join().expect("delete worker panicked"),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            Ok(remaining)
+        })?;
+        assert_eq!(probe.inode_batches.load(Ordering::SeqCst), 2);
+        assert_eq!(reader.catalog_state(&id)?, Some(CatalogState::Deleting));
+    }
+    // Reopen without flushing. On a fenced handle the deletion stays hidden, but must not
+    // bypass the configured durability port to clean up.
+    {
+        let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+        let store = pool.raw_store();
+        let reader = pool.projection_store().with_durability(Arc::new(Fenced));
+        assert_eq!(inode_rows(&store, &id)?, remaining);
+        assert_hidden(&reader, &id)?;
+        assert_eq!(inode_rows(&store, &id)?, remaining);
+        assert_eq!(reader.catalog_state(&id)?, Some(CatalogState::Deleting));
+
+        // A catalog list on the writable reopened handle resumes cleanup even without a
+        // per-id request, and must not affect an adjacent projection id.
+        let writable = pool.projection_store();
+        assert_eq!(
+            writable.list_projections()?,
+            vec![writable.get_projection(survivor_id)?]
+        );
+        assert_eq!(inode_rows(&store, &id)?, 0);
+        assert_eq!(writable.catalog_state(&id)?, None);
+        assert!(inode_rows(&store, survivor_id)? > 0);
+    }
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let proj = pool.projection_store();
+    assert_hidden(&proj, &id)?;
+    assert_eq!(inode_rows(&pool.raw_store(), &id)?, 0);
+    assert_eq!(proj.catalog_state(&id)?, None);
+    Ok(())
+}
+
+#[test]
+fn deletion_ack_loss_at_visibility_and_finalization_boundaries_converges() -> Result<()> {
+    for interrupt in [
+        Interrupt::HideLost,
+        Interrupt::HideLanded,
+        Interrupt::FinalizeLost,
+        Interrupt::FinalizeLanded,
+    ] {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("delete-boundary.img");
+        let req = mount("delete-boundary", 4);
+        let id = &req.spec.projection_id;
+        let delete = DeleteProjectionReq {
+            projection_id: id.clone(),
+        };
+        let initial;
+        {
+            let pool = Pool::create_image(&img, 64 << 20, Limits::default())?;
+            let store = pool.raw_store();
+            let proj = pool.projection_store();
+            proj.create_projection(&req)?;
+            initial = inode_rows(&store, id)?;
+            let probe = Arc::new(DeleteProbe::new(Arc::clone(&store), id, interrupt));
+            let deleter = pool.projection_store().with_durability(probe.clone());
+            assert!(matches!(
+                deleter.delete_projection(&delete),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            match interrupt {
+                Interrupt::HideLost | Interrupt::HideLanded => {
+                    assert_eq!(probe.inode_batches.load(Ordering::SeqCst), 0);
+                    assert_eq!(inode_rows(&store, id)?, initial);
+                }
+                Interrupt::FinalizeLost | Interrupt::FinalizeLanded => {
+                    assert_eq!(inode_rows(&store, id)?, 0);
+                }
+                Interrupt::SecondBatchLost => unreachable!(),
+            }
+        }
+        let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+        let store = pool.raw_store();
+        let proj = pool.projection_store();
+        match interrupt {
+            Interrupt::HideLost => {
+                assert_eq!(proj.catalog_state(id)?, Some(CatalogState::Mounted));
+                assert_eq!(proj.readdir(id, 1, "alice", &[])?.len(), 4);
+                assert_eq!(inode_rows(&store, id)?, initial);
+                proj.delete_projection(&delete)?;
+            }
+            Interrupt::HideLanded => {
+                assert_eq!(proj.catalog_state(id)?, Some(CatalogState::Deleting));
+                // A delete retry resumes an already hidden projection and reports success.
+                proj.delete_projection(&delete)?;
+            }
+            Interrupt::FinalizeLost => {
+                assert_eq!(proj.catalog_state(id)?, Some(CatalogState::Deleting));
+                // Point lookup on reopen replays a marker even when no inodes remain.
+                assert!(matches!(proj.get_projection(id), Err(Error::NotFound)));
+            }
+            Interrupt::FinalizeLanded => assert_eq!(proj.catalog_state(id)?, None),
+            Interrupt::SecondBatchLost => unreachable!(),
+        }
+        assert_eq!(proj.catalog_state(id)?, None, "{interrupt:?}");
+        assert_eq!(inode_rows(&store, id)?, 0, "{interrupt:?}");
+        assert!(matches!(
+            proj.delete_projection(&delete),
+            Err(Error::NotFound)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn same_id_create_cannot_publish_until_pending_deletion_finishes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("delete-recreate.img");
+    let id = ProjectionId::parse("same-id")?;
+    let pool = Pool::create_image(&img, 64 << 20, Limits::default())?;
+    let store = pool.raw_store();
+    let proj = pool.projection_store();
+    proj.create_projection(&mount(id.as_str(), 5))?;
+    let probe = Arc::new(DeleteProbe::new(
+        Arc::clone(&store),
+        &id,
+        Interrupt::HideLanded,
+    ));
+    let deleter = pool.projection_store().with_durability(probe);
+    let delete = DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    assert!(matches!(
+        deleter.delete_projection(&delete),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let replacement = mount(id.as_str(), 1);
+    let fenced = pool.projection_store().with_durability(Arc::new(Fenced));
+    assert!(matches!(
+        fenced.create_projection(&replacement),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(proj.catalog_state(&id)?, Some(CatalogState::Deleting));
+    let created = proj.create_projection(&replacement)?;
+    assert_eq!(created.file_count, 1);
+    assert_eq!(proj.readdir(&id, 1, "alice", &[])?.len(), 1);
+    assert_eq!(inode_rows(&store, &id)?, 4); // root + file + dentry + next_inode
+    assert!(matches!(
+        proj.lookup(&id, 1, "f00004.bin", "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    proj.delete_projection(&delete)?;
+    assert_eq!(inode_rows(&store, &id)?, 0);
+    assert_eq!(proj.catalog_state(&id)?, None);
+    Ok(())
+}
+
+/// The read-side lease must outlive catalog lookup and inode resolution, including the
+/// actual streaming operation. Check it at the output boundary without relying on a sleep.
+#[test]
+fn range_read_pins_mounted_lifetime_until_stream_completion() -> Result<()> {
+    struct CheckedWriter<'a> {
+        id: &'a ProjectionId,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for CheckedWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            // An exclusive lifecycle operation cannot hide or remove the tree mid-read.
+            assert!(catalog_lock(self.id).try_write().is_none());
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("read-lease.img"),
+        64 << 20,
+        Limits::default(),
+    )?;
+    let payload = b"projection source bytes";
+    let dataset_id = DatasetId(19);
+    let receipt = pool
+        .blob()
+        .prepare(dataset_id, OperationId(0x992), &mut Cursor::new(payload))?;
+    pool.blob()
+        .apply_decision(&OperationDecision::Committed(CommittedObject {
+            dataset_id,
+            key: "source/file".into(),
+            generation: 1,
+            receipt: receipt.clone(),
+        }))?;
+    let mut req = mount("read-lease", 0);
+    req.spec.entries.push(ProjectedSourceObject {
+        logical_path: "file.bin".into(),
+        size_bytes: payload.len() as u64,
+        chunks: vec![ProjectedChunkSpan::from_receipt(
+            0,
+            payload.len() as u64,
+            &receipt,
+        )],
+    });
+    let id = &req.spec.projection_id;
+    let reader = pool.projection_store();
+    let deleter = pool.projection_store();
+    reader.create_projection(&req)?;
+    let inode = reader.lookup(id, 1, "file.bin", "alice", &[])?.inode;
+    let mut writer = CheckedWriter {
+        id,
+        bytes: Vec::new(),
+    };
+    assert_eq!(
+        reader.read_range(
+            id,
+            inode,
+            0,
+            payload.len() as u64,
+            ProjectionActor::new("alice", &[]),
+            &mut writer
+        )?,
+        payload.len() as u64
+    );
+    assert_eq!(writer.bytes, payload);
+    deleter.delete_projection(&DeleteProjectionReq {
+        projection_id: id.clone(),
+    })?;
+    assert_hidden(&reader, id)?;
+    assert_eq!(inode_rows(&pool.raw_store(), id)?, 0);
+    assert_eq!(reader.catalog_state(id)?, None);
+
+    // Unmount only removes projection-owned reference rows; the source object still reads.
+    let mut source = Vec::new();
+    pool.blob()
+        .read_range(&receipt, 0, payload.len() as u64, &mut source)?;
+    assert_eq!(source, payload);
+    Ok(())
+}
