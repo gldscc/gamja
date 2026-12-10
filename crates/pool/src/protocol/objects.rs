@@ -93,12 +93,25 @@ impl ScopedObjects {
         Ok(format!("{}{key}", self.prefix))
     }
     fn descriptor(&self, mut object: ObjectInfo) -> Result<ObjectInfo> {
-        object.key = object
-            .key
-            .strip_prefix(&self.prefix)
-            .ok_or_else(|| Error::Corruption("protocol object escaped its role".into()))?
-            .to_owned();
+        if !object.key.starts_with(&self.prefix) {
+            return Err(Error::Corruption("protocol object escaped its role".into()));
+        }
+        object.key.drain(..self.prefix.len());
         Ok(object)
+    }
+    fn scoped_source(&self, source: &ObjectInfo, metadata: &[u8]) -> Result<ObjectInfo> {
+        self.dataset(source.dataset_id)?;
+        Ok(ObjectInfo {
+            dataset_id: source.dataset_id,
+            key: self.key(&source.key)?,
+            generation: source.generation,
+            size: source.size,
+            version: source.version,
+            content_hash: source.content_hash,
+            reference: source.reference.clone(),
+            application_metadata: metadata.to_vec(),
+            modified_unix_seconds: source.modified_unix_seconds,
+        })
     }
     /// Validate the full identity of a descriptor returned for `scoped_key` before exposing it.
     fn published(&self, d: DatasetId, scoped_key: &str, object: ObjectInfo) -> Result<ObjectInfo> {
@@ -222,9 +235,7 @@ impl ObjectService for ScopedObjects {
         )
     }
     fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
-        self.dataset(o.dataset_id)?;
-        let mut object = o.clone();
-        object.key = self.key(&o.key)?;
+        let object = self.scoped_source(o, &o.application_metadata)?;
         self.inner.get_range(&object, p, n, w)
     }
     fn delete_object(&self, d: DatasetId, k: &str, c: ObjectCondition) -> Result<()> {
@@ -274,9 +285,8 @@ impl ObjectCloning for ScopedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        self.dataset(source.dataset_id)?;
-        let mut source = source.clone();
-        source.key = self.key(&source.key)?;
+        // Native clone compares the entire source descriptor against the current object.
+        let source = self.scoped_source(source, &source.application_metadata)?;
         let object = self
             .inner
             .cloning()
@@ -299,10 +309,10 @@ impl ObjectCloning for ScopedObjects {
         self.dataset(first.dataset_id)?;
         let mut scoped_sources = Vec::with_capacity(sources.len());
         for source in sources {
-            self.dataset(source.dataset_id)?;
-            let mut copy = source.clone();
-            copy.key = self.key(&source.key)?;
-            scoped_sources.push(copy);
+            // Native compose uses immutable receipts, not namespace descriptor metadata.
+            // Keep the scoped key validation and routing/identity fields; target metadata
+            // is supplied separately.
+            scoped_sources.push(self.scoped_source(source, &[])?);
         }
         let object = self
             .inner
@@ -379,9 +389,7 @@ impl contracts::frames::VerifiedFrameSource for ScopedObjects {
         n: u64,
         sink: &mut dyn contracts::frames::FrameSink,
     ) -> Result<()> {
-        self.dataset(o.dataset_id)?;
-        let mut object = o.clone();
-        object.key = self.key(&o.key)?;
+        let object = self.scoped_source(o, &o.application_metadata)?;
         self.inner
             .verified_frames(&object)
             .ok_or(Error::InvalidArgument(
