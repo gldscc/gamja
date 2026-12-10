@@ -5,7 +5,7 @@ use super::{
     delivery::{Replay, deliver},
     rpc::{build_mtls_http_client, normalize_seeds},
 };
-use crate::{bootstrap::pinned_https_post_json, control::types::read_file};
+use crate::bootstrap::pinned_https_post_json;
 use contracts::controller::{
     EnrollK8sRequest, EnrollReply, EnrollRequest, RenewReply, RenewRequest,
 };
@@ -153,13 +153,19 @@ impl ControllerClient {
         })
     }
 
-    /// Connect using persisted `{ca.crt, tls.crt, tls.key}` inside `pki_dir`.
+    /// Connect using the committed PKI generation persisted inside `pki_dir`
+    /// (see [`crate::bootstrap::write_pki_files_atomic`]).
     pub fn connect_mtls_files(seeds: Vec<String>, pki_dir: &Path) -> Result<Self> {
-        use contracts::validation::MAX_PEM_BYTES;
-        let ca = read_file(&pki_dir.join("ca.crt"), MAX_PEM_BYTES)?;
-        let cert = read_file(&pki_dir.join("tls.crt"), MAX_PEM_BYTES)?;
-        let key = read_file(&pki_dir.join("tls.key"), MAX_PEM_BYTES)?;
-        Self::connect_mtls(seeds, &ca, &cert, &key)
+        let pki = crate::bootstrap::load_committed_pki(pki_dir)?.ok_or_else(|| {
+            Error::InvalidArgument(
+                format!(
+                    "no committed, usable PKI generation in {}",
+                    pki_dir.display()
+                )
+                .into(),
+            )
+        })?;
+        Self::connect_mtls(seeds, &pki.ca_pem, &pki.cert_pem, &pki.key_pem)
     }
 
     /// Configure the per-RPC timeout for non-long-poll requests.
