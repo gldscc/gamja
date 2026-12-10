@@ -2,6 +2,7 @@ use super::{
     Client, IssuerKeys, IssuerSpec, KeyLookup, OidcConfig, evict_oldest_if_full, issuer_slot, keys,
 };
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use jsonwebtoken::{Algorithm, DecodingKey};
 use model::{Error, Result};
 use parking_lot::Mutex as SyncMutex;
@@ -143,7 +144,8 @@ impl Client {
             transport::http_client::HttpRequest::get(parsed.as_str()).max_response_bytes(max_bytes);
         let bytes =
             fetch_bounded_document(&self.http, req, "metadata transport unavailable").await?;
-        String::from_utf8(bytes)
+        std::str::from_utf8(&bytes)
+            .map(str::to_owned)
             .map_err(|_| Error::InvalidArgument("metadata must be UTF-8".into()))
     }
 
@@ -375,7 +377,7 @@ impl Client {
         let mut request = transport::http_client::HttpRequest::post(metadata.token_endpoint)
             .header("content-type", "application/x-www-form-urlencoded")
             .map_err(|_| Error::Unauthorized)?
-            .body(transport::http_client::Bytes::from(form_body))
+            .body(Bytes::from(form_body))
             .max_response_bytes(64 * 1024);
         if !config.client_secret_post
             && let Some(secret) = &config.client_secret
@@ -414,7 +416,7 @@ async fn fetch_bounded_document(
     http: &transport::http_client::HttpClient,
     req: transport::http_client::HttpRequest,
     transport_err: &'static str,
-) -> Result<Vec<u8>> {
+) -> Result<Bytes> {
     match http.send(req).await {
         Ok(resp) => bounded_document(resp),
         Err(err) => Err(idp_transport_error(&err, transport_err)),
@@ -441,7 +443,7 @@ fn idp_transport_error(
     }
 }
 
-fn bounded_document(response: transport::http_client::HttpResponse) -> Result<Vec<u8>> {
+fn bounded_document(response: transport::http_client::HttpResponse) -> Result<Bytes> {
     bounded(response).map_err(|error| {
         if matches!(error, Error::Unauthorized) {
             upstream("OIDC provider document unavailable or oversized")
@@ -451,7 +453,7 @@ fn bounded_document(response: transport::http_client::HttpResponse) -> Result<Ve
     })
 }
 
-fn bounded(response: transport::http_client::HttpResponse) -> Result<Vec<u8>> {
+fn bounded(response: transport::http_client::HttpResponse) -> Result<Bytes> {
     if response.status.is_server_error()
         || response.status == transport::http_client::StatusCode::TOO_MANY_REQUESTS
     {
@@ -460,7 +462,7 @@ fn bounded(response: transport::http_client::HttpResponse) -> Result<Vec<u8>> {
     if !response.status.is_success() {
         return Err(Error::Unauthorized);
     }
-    Ok(response.body.to_vec())
+    Ok(response.body)
 }
 
 #[cfg(test)]
@@ -736,5 +738,345 @@ mod tests {
             "loopback socket must never be contacted on OIDC/SAML DNS rebinding"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn bounded_helpers_preserve_owned_bytes_and_error_classification() {
+        use transport::http_client::{HeaderMap, HttpResponse, StatusCode};
+
+        let body = Bytes::from(b"{\"issuer\":\"https://idp.example\"}".to_vec());
+        let expected_ptr = body.as_ptr();
+        let expected_len = body.len();
+
+        let out = bounded(HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: body.clone(),
+        })
+        .unwrap();
+        assert_eq!(out.as_ptr(), expected_ptr);
+        assert_eq!(out.len(), expected_len);
+
+        let doc_out = bounded_document(HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body,
+        })
+        .unwrap();
+        assert_eq!(doc_out.as_ptr(), expected_ptr);
+        assert_eq!(doc_out.len(), expected_len);
+
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            for res in [
+                bounded(HttpResponse {
+                    status,
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                }),
+                bounded_document(HttpResponse {
+                    status,
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                }),
+            ] {
+                let err = res.unwrap_err();
+                assert!(matches!(err, Error::Backend(_)), "{status}: {err:?}");
+                assert_eq!(err.to_string(), "OIDC provider unavailable");
+            }
+        }
+
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(matches!(
+                bounded(HttpResponse {
+                    status,
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                }),
+                Err(Error::Unauthorized)
+            ));
+            let doc_err = bounded_document(HttpResponse {
+                status,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(doc_err, Error::Backend(_)),
+                "{status}: {doc_err:?}"
+            );
+            assert_eq!(
+                doc_err.to_string(),
+                "OIDC provider document unavailable or oversized"
+            );
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    async fn spawn_mock_http<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    {
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req| {
+                                let (status, body) = handler(req.uri().path());
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn bounded_discovery_jwks_token_exchange_and_text_fetch_enforce_caps_and_errors() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let x = URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes());
+        let jwks_body = format!(
+            "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"kid-1\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"x\":\"{x}\"}}]}}"
+        );
+        let jwks_len = jwks_body.len();
+        let (base, srv) = spawn_mock_http(move |path| match path {
+            "/ok/.well-known/openid-configuration" => {
+                // Returned dynamically below via second server; unused here.
+                (404, Vec::new())
+            }
+            "/text-ok" => (200, b"<EntityDescriptor/>".to_vec()),
+            "/text-invalid-utf8" => (200, vec![0xff, 0xfe, 0xfd]),
+            "/text-oversized" => (200, vec![b'a'; 65]),
+            "/text-404" => (404, b"not found".to_vec()),
+            "/text-503" => (503, b"unavailable".to_vec()),
+            "/jwks-ok" => (200, jwks_body.as_bytes().to_vec()),
+            "/jwks-oversized" => (200, vec![b' '; 64 * 1024 + 1]),
+            "/discovery-oversized/.well-known/openid-configuration" => {
+                (200, vec![b' '; 32 * 1024 + 1])
+            }
+            _ => (404, Vec::new()),
+        })
+        .await;
+
+        let client = Client::new(true).unwrap();
+
+        // Text-fetch boundary: valid UTF-8, invalid UTF-8, cap exceeded, 404, 503.
+        assert_eq!(
+            client
+                .fetch_bounded_text(&format!("{base}/text-ok"), true, 64)
+                .await
+                .unwrap(),
+            "<EntityDescriptor/>"
+        );
+        let err = client
+            .fetch_bounded_text(&format!("{base}/text-invalid-utf8"), true, 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        assert_eq!(err.to_string(), "invalid argument: metadata must be UTF-8");
+
+        let err = client
+            .fetch_bounded_text(&format!("{base}/text-oversized"), true, 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(
+            err.to_string(),
+            "OIDC provider document unavailable or oversized"
+        );
+
+        let err = client
+            .fetch_bounded_text(&format!("{base}/text-404"), true, 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(
+            err.to_string(),
+            "OIDC provider document unavailable or oversized"
+        );
+
+        let err = client
+            .fetch_bounded_text(&format!("{base}/text-503"), true, 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(err.to_string(), "OIDC provider unavailable");
+
+        // Oversized discovery document (> 32 KiB) fails with Backend oversized error.
+        let oversized_iss = format!("{base}/discovery-oversized");
+        let err = client
+            .fetch_discovery(&spec(&oversized_iss), true, false)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(
+            err.to_string(),
+            "OIDC provider document unavailable or oversized"
+        );
+
+        // JWKS fetch parses borrowed bytes directly and records exact byte size.
+        let jwks_override = format!("{base}/jwks-ok");
+        let mut jwks_spec = spec(&base);
+        jwks_spec.jwks_uri_override = Some(&jwks_override);
+        client
+            .key(
+                &jwks_spec,
+                &[Algorithm::EdDSA],
+                true,
+                "kid-1",
+                Algorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.keys.stats(), (1, jwks_len));
+
+        // Oversized JWKS (> 64 KiB) fails closed with Backend oversized error.
+        let oversized_jwks = format!("{base}/jwks-oversized");
+        let oversized_jwks_iss = format!("{base}/oversized-jwks-issuer");
+        let mut oversized_spec = spec(&oversized_jwks_iss);
+        oversized_spec.jwks_uri_override = Some(&oversized_jwks);
+        let err = client
+            .key(
+                &oversized_spec,
+                &[Algorithm::EdDSA],
+                true,
+                "kid-1",
+                Algorithm::EdDSA,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(
+            err.to_string(),
+            "OIDC provider document unavailable or oversized"
+        );
+
+        srv.abort();
+
+        // Interactive discovery + token exchange (200, 400 -> Unauthorized, 503 -> Backend, oversized -> Backend).
+        let token_mode = Arc::new(AtomicUsize::new(0));
+        let token_mode_bg = Arc::clone(&token_mode);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = listener.local_addr().unwrap();
+        let idp_base = format!("http://{idp_addr}");
+        let idp_base_bg = idp_base.clone();
+        let idp_srv = tokio::spawn(async move {
+            use http_body_util::Full;
+            use hyper::{Response, server::conn::http1, service::service_fn};
+            use hyper_util::rt::TokioIo;
+
+            while let Ok((stream, _)) = listener.accept().await {
+                let idp_base = idp_base_bg.clone();
+                let mode = Arc::clone(&token_mode_bg);
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req| {
+                                let (status, body) = match req.uri().path() {
+                                    "/.well-known/openid-configuration" => (
+                                        200,
+                                        format!(
+                                            "{{\"issuer\":\"{idp_base}\",\"authorization_endpoint\":\"{idp_base}/authorize\",\"token_endpoint\":\"{idp_base}/token\",\"jwks_uri\":\"{idp_base}/jwks\",\"code_challenge_methods_supported\":[\"S256\"]}}"
+                                        )
+                                        .into_bytes(),
+                                    ),
+                                    "/token" => match mode.load(Ordering::Acquire) {
+                                        0 => (200, b"{\"id_token\":\"tok.abc.def\"}".to_vec()),
+                                        1 => (400, b"{\"error\":\"invalid_grant\"}".to_vec()),
+                                        2 => (503, b"overloaded".to_vec()),
+                                        _ => (200, vec![b' '; 64 * 1024 + 1]),
+                                    },
+                                    _ => (404, Vec::new()),
+                                };
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let oidc_cfg = OidcConfig::new(&idp_base, "client-1");
+        let probed = client.probe_discovery(&idp_base, true).await.unwrap();
+        assert_eq!(probed.issuer, idp_base);
+        assert_eq!(probed.jwks_uri, format!("{idp_base}/jwks"));
+
+        assert_eq!(
+            client
+                .exchange(&oidc_cfg, true, "http://127.0.0.1/cb", "code-1", "ver-1")
+                .await
+                .unwrap(),
+            "tok.abc.def"
+        );
+
+        token_mode.store(1, Ordering::Release);
+        assert!(matches!(
+            client
+                .exchange(&oidc_cfg, true, "http://127.0.0.1/cb", "code-1", "ver-1")
+                .await,
+            Err(Error::Unauthorized)
+        ));
+
+        token_mode.store(2, Ordering::Release);
+        let err = client
+            .exchange(&oidc_cfg, true, "http://127.0.0.1/cb", "code-1", "ver-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(err.to_string(), "OIDC provider unavailable");
+
+        token_mode.store(3, Ordering::Release);
+        let err = client
+            .exchange(&oidc_cfg, true, "http://127.0.0.1/cb", "code-1", "ver-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)));
+        assert_eq!(
+            err.to_string(),
+            "OIDC provider document unavailable or oversized"
+        );
+
+        idp_srv.abort();
     }
 }
