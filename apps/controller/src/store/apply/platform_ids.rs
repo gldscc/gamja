@@ -1,8 +1,9 @@
 //! Apply-time binding of platform-managed table names to catalog `TableId`s (#889).
 //!
 //! The decision is delegated to [`TableIdCatalog::reserve`], the single allocation authority;
-//! this module only gathers the committed owners of the requested name and id from the Raft
-//! state and persists the binding.
+//! this module only gathers the committed owners of each requested name and id from the Raft
+//! state and persists the bindings. A batch is all-or-nothing: every entry is decided before
+//! anything is written, so a conflicting entry rejects the whole command.
 
 use super::{ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
@@ -15,29 +16,40 @@ use crate::store::{
 use contracts::table::{
     MAX_PLATFORM_TABLE_IDS, PlatformTableIdRecord, TableId, TableIdCatalog, TableIdReservation,
 };
+use kv::Table;
 use model::Error;
+use std::collections::BTreeMap;
 
-/// Name of the table currently owning `id` (user table or platform binding), if any.
-pub(super) fn table_id_holder(
-    tx: &kv::WriteTransaction<'_>,
-    id: TableId,
-) -> Result<Option<String>, Error> {
-    let dirs = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
-    if dirs.get(id.get().to_be_bytes().as_slice())?.is_some() {
-        let catalog = tx.open_table(TABLE_CATALOG_TABLE.def())?;
-        let name = TABLE_CATALOG_TABLE
-            .scan(&catalog)?
+type KvTable<'a, 'b> = Table<'a, 'b, &'static [u8], &'static [u8]>;
+
+/// Already-open catalog handles; each table is opened exactly once per write transaction.
+pub(super) struct TableIdOwners<'h, 'a, 'b> {
+    pub(super) catalog: &'h KvTable<'a, 'b>,
+    pub(super) directories: &'h KvTable<'a, 'b>,
+    pub(super) platform: &'h KvTable<'a, 'b>,
+}
+
+impl TableIdOwners<'_, '_, '_> {
+    /// Name of the committed table (user table or platform binding) holding `id`, if any.
+    pub(super) fn holder(&self, id: TableId) -> Result<Option<String>, Error> {
+        if self
+            .directories
+            .get(id.get().to_be_bytes().as_slice())?
+            .is_some()
+        {
+            let name = TABLE_CATALOG_TABLE
+                .scan(self.catalog)?
+                .into_iter()
+                .find(|schema| schema.id == id)
+                .map_or_else(|| format!("user table {id}"), |schema| schema.name);
+            return Ok(Some(name));
+        }
+        Ok(PLATFORM_TABLE_IDS_TABLE
+            .scan(self.platform)?
             .into_iter()
-            .find(|schema| schema.id == id)
-            .map_or_else(|| format!("user table {id}"), |schema| schema.name);
-        return Ok(Some(name));
+            .find(|record| record.table_id() == id)
+            .map(|record| record.name().to_owned()))
     }
-    let platform = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
-    Ok(PLATFORM_TABLE_IDS_TABLE
-        .scan(&platform)?
-        .into_iter()
-        .find(|record| record.table_id() == id)
-        .map(|record| record.name().to_owned()))
 }
 
 fn rejection(err: Error) -> ApplyRejection {
@@ -47,25 +59,57 @@ fn rejection(err: Error) -> ApplyRejection {
     }
 }
 
-pub(super) fn apply_reserve_platform_table_id(
+/// Decide every entry against committed state and the earlier entries of the same batch.
+fn decide_batch(
+    owners: &TableIdOwners<'_, '_, '_>,
+    records: &[PlatformTableIdRecord],
+) -> Result<Vec<PlatformTableIdRecord>, super::ApplyError> {
+    let mut pending: BTreeMap<TableId, &str> = BTreeMap::new();
+    let mut pending_names: BTreeMap<&str, &PlatformTableIdRecord> = BTreeMap::new();
+    let mut binds = Vec::new();
+    for record in records {
+        record.validate().map_err(ApplyRejection::invalid)?;
+        let committed =
+            PLATFORM_TABLE_IDS_TABLE.get_from(owners.platform, record.name().as_bytes())?;
+        let by_name = committed
+            .as_ref()
+            .or_else(|| pending_names.get(record.name()).copied());
+        let holder = match by_name {
+            Some(_) => None,
+            None => match pending.get(&record.table_id()) {
+                Some(name) => Some((*name).to_owned()),
+                None => owners.holder(record.table_id())?,
+            },
+        };
+        let decision =
+            TableIdCatalog::reserve(by_name, holder.as_deref(), record).map_err(rejection)?;
+        if decision == TableIdReservation::Bind {
+            pending.insert(record.table_id(), record.name());
+            pending_names.insert(record.name(), record);
+            binds.push(record.clone());
+        }
+    }
+    Ok(binds)
+}
+
+pub(super) fn apply_reserve_platform_table_ids(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    record: PlatformTableIdRecord,
+    records: Vec<PlatformTableIdRecord>,
     audit: Option<AuditInput>,
 ) -> ApplyResult {
-    record.validate().map_err(ApplyRejection::invalid)?;
-    let key = record.name().as_bytes();
-    let by_name = {
-        let tbl = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
-        PLATFORM_TABLE_IDS_TABLE.get_from(&tbl, key)?
+    let mut platform = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
+    let binds = {
+        let catalog = tx.open_table(TABLE_CATALOG_TABLE.def())?;
+        let directories = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+        let owners = TableIdOwners {
+            catalog: &catalog,
+            directories: &directories,
+            platform: &platform,
+        };
+        decide_batch(&owners, &records)?
     };
-    let holder = match by_name {
-        Some(_) => None,
-        None => table_id_holder(tx, record.table_id())?,
-    };
-    let decision =
-        TableIdCatalog::reserve(by_name.as_ref(), holder.as_deref(), &record).map_err(rejection)?;
-    if decision == TableIdReservation::AlreadyBound {
+    if binds.is_empty() {
         return Ok((
             ApplyOutcome::Ok {
                 revision: meta.revision,
@@ -75,13 +119,16 @@ pub(super) fn apply_reserve_platform_table_id(
         ));
     }
 
-    let mut tbl = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
-    let len = tbl.len()?;
-    if len >= MAX_RECORDS || len >= MAX_PLATFORM_TABLE_IDS as u64 {
+    let len = platform.len()?.saturating_add(binds.len() as u64);
+    if len > MAX_RECORDS || len > MAX_PLATFORM_TABLE_IDS as u64 {
         return Err(ApplyRejection::resource_exhausted("platform_table_ids limit reached").into());
     }
-    PLATFORM_TABLE_IDS_TABLE.put_into(&mut tbl, key, &record)?;
-    drop(tbl);
+    for record in &binds {
+        PLATFORM_TABLE_IDS_TABLE.put_into(&mut platform, record.name().as_bytes(), record)?;
+        meta.next_table_id =
+            TableIdCatalog::advance_watermark(meta.next_table_id, record.table_id());
+    }
+    drop(platform);
 
     let entry = match audit {
         Some(input) => {
@@ -95,7 +142,6 @@ pub(super) fn apply_reserve_platform_table_id(
         }
         None => None,
     };
-    meta.next_table_id = TableIdCatalog::advance_watermark(meta.next_table_id, record.table_id());
     meta.revision = meta.revision.saturating_add(1);
 
     Ok((
@@ -105,7 +151,7 @@ pub(super) fn apply_reserve_platform_table_id(
         },
         SnapshotDelta {
             catalog: CatalogSnapshotDelta {
-                upsert_platform_table_ids: vec![record],
+                upsert_platform_table_ids: binds,
                 ..CatalogSnapshotDelta::default()
             },
             ..SnapshotDelta::default()

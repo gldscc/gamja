@@ -75,6 +75,7 @@ impl PlatformTableIdRecord {
     pub fn validate(&self) -> Result<()> {
         let Self::V1(v1) = self;
         v1.table_id.validate()?;
+        v1.key_schema.validate()?;
         validate_platform_table_name(v1.service, &v1.name)
     }
 
@@ -237,6 +238,15 @@ mod tests {
         );
         assert!(TableIdCatalog::reserve(None, None, &rec("_gamja.idp.x", 4, "pk")).is_err());
         assert!(TableIdCatalog::reserve(None, None, &rec("_gamja.sqs.queues", 0, "pk")).is_err());
+        let mut bad_key = rec("_gamja.sqs.queues", 4, "pk");
+        let PlatformTableIdRecord::V1(v1) = &mut bad_key;
+        v1.key_schema.sort_key = Some(v1.key_schema.partition_key.clone());
+        assert!(matches!(bad_key.validate(), Err(Error::InvalidArgument(_))));
+        assert!(TableIdCatalog::reserve(None, None, &bad_key).is_err());
+        assert!(matches!(
+            TableIdCatalog::reserve(None, None, &rec("_gamja.sqs.queues", 4, "")),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     /// Pins the v1 wire form: replicated logs written by this release must stay decodable.

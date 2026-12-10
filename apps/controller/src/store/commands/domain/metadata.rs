@@ -241,7 +241,7 @@ register_controller_commands! {
         AbortTableSplit => ("abort_table_split", none),
         CompleteTableSplit => ("complete_table_split", none),
         FlipPartitionDirectory => ("flip_partition_directory", optional),
-        ReservePlatformTableId => ("reserve_platform_table_id", optional),
+        ReservePlatformTableIds => ("reserve_platform_table_ids", optional),
     },
     Ops => {
         RecordOutboxEvent => ("record_outbox_event", none),

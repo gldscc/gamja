@@ -243,7 +243,11 @@ pub(crate) fn validate_ownership_and_throughput(
 }
 
 /// Desired schema specification for a single idempotent `EnsurePlatformTables` entry.
+///
+/// Closed: a spec never carries an id (the catalog assigns it), so any caller-supplied `id` or
+/// `table_id` field is rejected instead of ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnsurePlatformTableSpec {
     pub name: String,
     pub service: PlatformService,

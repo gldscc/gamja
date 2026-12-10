@@ -225,10 +225,10 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
-    /// Bind a platform-managed table name to a catalog-allocated or adopted `TableId` (#889).
-    /// Idempotent for an identical binding; fails closed with `TableIdConflict` otherwise.
-    ReservePlatformTableId {
-        record: Box<PlatformTableIdRecord>,
+    /// Bind platform-managed table names to catalog-allocated or adopted `TableId`s (#889).
+    /// All-or-nothing: idempotent for identical bindings; any `TableIdConflict` rejects the batch.
+    ReservePlatformTableIds {
+        records: Vec<PlatformTableIdRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },

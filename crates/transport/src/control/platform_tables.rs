@@ -124,6 +124,14 @@ mod tests {
         let mut raw = serde_json::to_value(&req).unwrap();
         raw["table_id"] = 7.into();
         assert!(serde_json::from_value::<EnsurePlatformTableRequest>(raw).is_err());
+        for field in ["id", "table_id"] {
+            let mut raw = serde_json::to_value(&req).unwrap();
+            raw["spec"][field] = 7.into();
+            assert!(
+                serde_json::from_value::<EnsurePlatformTableRequest>(raw).is_err(),
+                "spec.{field} must be rejected"
+            );
+        }
     }
 
     #[test]

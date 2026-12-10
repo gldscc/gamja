@@ -12,11 +12,24 @@ use tempfile::tempdir;
 const GID: ReplicaGroupId = ReplicaGroupId([0x51; 16]);
 const T1: AuthorityTerm = AuthorityTerm(1);
 
-/// Byte-exact `reserve_platform_table_id` v1 log entry as written by the first #889 release.
-fn reserve_json(name: &str, id: u64, pk: &str) -> String {
+fn record_json(name: &str, id: u64, pk: &str) -> String {
     format!(
-        r#"{{"cmd":"reserve_platform_table_id","record":{{"version":"1","name":"{name}","table_id":{id},"service":"sqs","key_schema":{{"partition_key":{{"name":"{pk}","kind":"String"}},"sort_key":null}}}}}}"#
+        r#"{{"version":"1","name":"{name}","table_id":{id},"service":"sqs","key_schema":{{"partition_key":{{"name":"{pk}","kind":"String"}},"sort_key":null}}}}"#
     )
+}
+
+/// Byte-exact `reserve_platform_table_ids` v1 log entry as written by the first #889 release.
+fn batch_json(records: &[(&str, u64, &str)]) -> String {
+    let records = records
+        .iter()
+        .map(|(name, id, pk)| record_json(name, *id, pk))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"cmd":"reserve_platform_table_ids","records":[{records}]}}"#)
+}
+
+fn reserve_json(name: &str, id: u64, pk: &str) -> String {
+    batch_json(&[(name, id, pk)])
 }
 
 fn create_user_json(id: u64, name: &str) -> String {
@@ -129,8 +142,11 @@ fn bindings_survive_reopen_and_replay_on_follower() {
     let store = leader(ldir.path());
     let mut batches = Vec::new();
     for raw in [
-        reserve_json("_gamja.sqs.queues", 2, "pk"),
-        reserve_json("_gamja.sqs.messages", 5, "pk"),
+        batch_json(&[
+            ("_gamja.sqs.queues", 2, "pk"),
+            ("_gamja.sqs.messages", 5, "pk"),
+        ]),
+        reserve_json("_gamja.sqs.dlq", 3, "pk"),
     ] {
         let cmd: Cmd = serde_json::from_str(&raw).unwrap();
         let batch = store.stage_leader_batch(T1, &cmd).unwrap();
@@ -166,4 +182,77 @@ fn bindings_survive_reopen_and_replay_on_follower() {
     );
     assert_eq!(follower.allocate_table_id().unwrap(), TableId(6));
     assert_parity(&follower);
+}
+
+/// A duplicate user `TableId` is a clean domain conflict: every catalog table is opened once
+/// per transaction, so the holder lookup can never wedge Raft apply with a fatal re-open.
+#[test]
+fn duplicate_user_table_id_is_a_domain_conflict_not_fatal() {
+    let dir = tempdir().unwrap();
+    let store = leader(dir.path());
+    apply_raw(&store, &create_user_json(12, "orders")).unwrap();
+    let err = apply_raw(&store, &create_user_json(12, "invoices")).unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert!(!is_table_id_conflict(&err), "{err:?}");
+    // Apply is still live after the rejection.
+    apply_raw(&store, &create_user_json(13, "invoices")).unwrap();
+    apply_raw(&store, &reserve_json("_gamja.sqs.queues", 14, "pk")).unwrap();
+    assert_parity(&store);
+}
+
+/// A batch commits all of its bindings or none of them, including conflicts that only exist
+/// between entries of the same batch.
+#[test]
+fn reserve_batch_is_all_or_nothing() {
+    let dir = tempdir().unwrap();
+    let store = leader(dir.path());
+    apply_raw(&store, &create_user_json(20, "orders")).unwrap();
+    let before = store.snapshot.load_full();
+    let revision = store.raft_meta().revision;
+
+    let err = apply_raw(
+        &store,
+        &batch_json(&[
+            ("_gamja.sqs.queues", 21, "pk"),
+            ("_gamja.sqs.messages", 20, "pk"),
+        ]),
+    )
+    .unwrap_err();
+    assert!(
+        is_table_id_conflict(&err) && err.to_string().contains("'orders'"),
+        "{err}"
+    );
+    assert_eq!(store.raft_meta().revision, revision);
+    assert_eq!(
+        before.catalog.platform_table_ids,
+        store.snapshot.load_full().catalog.platform_table_ids
+    );
+    assert!(store.get_platform_table_id("_gamja.sqs.queues").is_none());
+    assert_eq!(store.allocate_table_id().unwrap(), TableId(21));
+
+    // Batch-internal duplicates are rejected by command validation.
+    for raw in [
+        batch_json(&[
+            ("_gamja.sqs.queues", 21, "pk"),
+            ("_gamja.sqs.queues", 22, "pk"),
+        ]),
+        batch_json(&[
+            ("_gamja.sqs.queues", 21, "pk"),
+            ("_gamja.sqs.messages", 21, "pk"),
+        ]),
+    ] {
+        let cmd: Cmd = serde_json::from_str(&raw).unwrap();
+        assert!(cmd.validate().is_err(), "{raw}");
+    }
+
+    apply_raw(
+        &store,
+        &batch_json(&[
+            ("_gamja.sqs.queues", 21, "pk"),
+            ("_gamja.sqs.messages", 22, "pk"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(store.allocate_table_id().unwrap(), TableId(23));
+    assert_parity(&store);
 }

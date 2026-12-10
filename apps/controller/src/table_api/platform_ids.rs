@@ -40,30 +40,40 @@ pub(crate) fn table_id_conflicts_total() -> u64 {
 
 type HttpResult<T> = std::result::Result<T, ControllerHttpResponse>;
 
-fn audit(peer: &PeerPrincipal, action: &str, record: &PlatformTableIdRecord) -> AuditInput {
+fn audit(peer: &PeerPrincipal, action: &str, records: &[PlatformTableIdRecord]) -> AuditInput {
+    let target = match records {
+        [one] => one.name().to_owned(),
+        many => format!("{} platform tables", many.len()),
+    };
+    let detail = records
+        .iter()
+        .map(|r| format!("{}={}", r.name(), r.table_id()))
+        .collect::<Vec<_>>()
+        .join(",");
     AuditInput {
         timestamp_ms: now_ms(),
         actor: peer.node_id.clone(),
         actor_role: peer.role,
         action: action.into(),
-        target: record.name().to_owned(),
+        target,
         confirmation_digest: None,
         outcome: "ok".into(),
-        detail: format!("table_id={}", record.table_id()),
+        detail,
     }
 }
 
-/// Commit `record`; `Ok(Err(e))` carries the domain rejection so callers can tell races apart.
+/// Commit `records` as ONE all-or-nothing replicated command; `Ok(Err(e))` carries the domain
+/// rejection so callers can tell races apart.
 fn propose_reservation(
     consensus: &ConsensusEngine,
     peer: &PeerPrincipal,
     action: &str,
-    record: PlatformTableIdRecord,
+    records: Vec<PlatformTableIdRecord>,
 ) -> HttpResult<Result<(), Error>> {
-    let audit = audit(peer, action, &record);
+    let audit = audit(peer, action, &records);
     let committed = consensus
-        .propose(ControllerCommand::ReservePlatformTableId {
-            record: Box::new(record),
+        .propose(ControllerCommand::ReservePlatformTableIds {
+            records,
             audit: Some(Box::new(audit)),
         })
         .map_err(propose_error_response)?;
@@ -94,7 +104,12 @@ fn ensure_one(
         }
         let table_id = store.allocate_table_id().map_err(error_response)?;
         let record = PlatformTableIdRecord::from_spec(spec, table_id).map_err(error_response)?;
-        match propose_reservation(consensus, peer, "platform_table_ensure", record.clone())? {
+        match propose_reservation(
+            consensus,
+            peer,
+            "platform_table_ensure",
+            vec![record.clone()],
+        )? {
             Ok(()) => return Ok(ensured(&record, true)),
             // A concurrent commit took this id (or bound this name): re-read and retry.
             Err(err) if is_table_id_conflict(&err) => {}
@@ -123,25 +138,24 @@ pub(super) fn handle_ensure_platform_table(
     }
 }
 
-fn reject_conflict(peer: &PeerPrincipal, record: &PlatformTableIdRecord, err: Error) -> Error {
+fn reject_conflict(peer: &PeerPrincipal, err: Error) -> ControllerHttpResponse {
     if is_table_id_conflict(&err) {
         TABLE_ID_CONFLICTS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        let id = record.table_id();
-        let detail = err.message().unwrap_or_default();
         model::log::warn(
             "controller.table_ids",
             "platform_table_adoption_refused",
             &[
                 Field::str("peer", &peer.node_id),
-                Field::str("table", record.name()),
-                Field::display("table_id", &id),
-                Field::str("conflict", detail),
+                Field::str("conflict", err.message().unwrap_or_default()),
             ],
         );
     }
-    err
+    error_response(err)
 }
 
+/// Adopt the whole batch atomically: the pre-check reports `created` and refuses obvious
+/// conflicts early, and the single replicated command re-decides every entry at apply time, so
+/// a conflict that races the pre-check still commits nothing.
 fn adopt_all(
     consensus: &ConsensusEngine,
     peer: &PeerPrincipal,
@@ -149,6 +163,7 @@ fn adopt_all(
 ) -> HttpResult<AdoptPlatformTablesReply> {
     let store = consensus.store();
     let mut tables = Vec::with_capacity(req.tables.len());
+    let mut binds = Vec::new();
     for schema in &req.tables {
         let record = PlatformTableIdRecord::from_schema(schema).map_err(error_response)?;
         let existing = store.get_platform_table_id(record.name());
@@ -157,13 +172,16 @@ fn adopt_all(
             None => store.table_id_holder(record.table_id()),
         };
         let decision = TableIdCatalog::reserve(existing.as_deref(), holder.as_deref(), &record)
-            .map_err(|err| error_response(reject_conflict(peer, &record, err)))?;
+            .map_err(|err| reject_conflict(peer, err))?;
         let created = decision == TableIdReservation::Bind;
-        if created {
-            propose_reservation(consensus, peer, "platform_table_adopt", record.clone())?
-                .map_err(|err| error_response(reject_conflict(peer, &record, err)))?;
-        }
         tables.push(ensured(&record, created));
+        if created {
+            binds.push(record);
+        }
+    }
+    if !binds.is_empty() {
+        propose_reservation(consensus, peer, "platform_table_adopt", binds)?
+            .map_err(|err| reject_conflict(peer, err))?;
     }
     Ok(AdoptPlatformTablesReply { tables })
 }

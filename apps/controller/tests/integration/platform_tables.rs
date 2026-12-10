@@ -363,6 +363,14 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
         msg.contains("_gamja.sqs.leases") && msg.contains("tenant_orders"),
         "{msg}"
     );
+    // A [free, conflicting] batch is all-or-nothing: the free entry is not committed either.
+    let err = adopt(&agent, &[("_gamja.sqs.free", 60), ("_gamja.sqs.clash", 50)]).unwrap_err();
+    assert!(is_table_id_conflict(&err), "{err:?}");
+    let free = adopt(&agent, &[("_gamja.sqs.free", 60)])?;
+    assert!(
+        free[0].created && free[0].table_id == TableId(60),
+        "{free:?}"
+    );
     let err = adopt(&agent, &[("_gamja.sqs.queues", 11)]).unwrap_err();
     assert!(is_table_id_conflict(&err), "{err:?}");
     let leases = ensure(&agent, "_gamja.sqs.leases", "pk")?;
