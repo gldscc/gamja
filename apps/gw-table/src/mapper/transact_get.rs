@@ -57,7 +57,7 @@ pub(super) fn handle_transact_get(
     let total_items = parsed.items.len();
     let tasks = route_tasks(parsed.items, executor)?;
     let items = execute_transact_get_tasks(total_items, tasks, executor)?;
-    Ok(encode_transact_get_response(items))
+    encode_transact_get_response(items)
 }
 
 fn parse_transact_get_items(
@@ -304,18 +304,18 @@ fn classify_transact_get_failures(
     DynamoError::transaction_canceled_for_reasons(total_items, &cancel_failures)
 }
 
-fn encode_transact_get_response(items: Vec<Option<Item>>) -> Value {
+fn encode_transact_get_response(items: Vec<Option<Item>>) -> Result<Value, DynamoError> {
     let responses: Vec<Value> = items
         .into_iter()
         .map(|opt| {
             let mut slot = Map::new();
             if let Some(item) = opt {
-                slot.insert("Item".into(), Value::Object(encode_item(&item)));
+                slot.insert("Item".into(), Value::Object(encode_item(&item)?));
             }
-            Value::Object(slot)
+            Ok(Value::Object(slot))
         })
-        .collect();
-    serde_json::json!({ "Responses": responses })
+        .collect::<Result<_, DynamoError>>()?;
+    Ok(serde_json::json!({ "Responses": responses }))
 }
 
 #[cfg(test)]

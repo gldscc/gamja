@@ -188,7 +188,7 @@ impl QueryPlan for HybridPlan {
         schema: &TableSchema,
         pascal_case: bool,
         pushdown: &PushdownStats,
-    ) -> Value {
+    ) -> Result<Value, DynamoError> {
         encode_hybrid_resp_with_pushdown(resp, schema, pascal_case, Some(pushdown))
     }
 }
@@ -282,7 +282,7 @@ impl QueryPlan for MultiVecPlan {
         schema: &TableSchema,
         pascal_case: bool,
         pushdown: &PushdownStats,
-    ) -> Value {
+    ) -> Result<Value, DynamoError> {
         encode_multivec_resp_with_pushdown(resp, schema, pascal_case, Some(pushdown))
     }
 }
