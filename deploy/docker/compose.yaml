@@ -133,15 +133,16 @@ services:
   # ---------------------------------------------------------------------------
   # Default Stateless Services (bridging gamja-public <-> gamja-internal)
   # ---------------------------------------------------------------------------
-  gamja-console:
+  # User Portal (`gamja-console-user`): /console/user/* and /console/api/user/*.
+  gamja-console-user:
     <<: *security
-    image: ${GAMJA_CONSOLE_IMAGE:-gamja-console:local}
+    image: ${GAMJA_CONSOLE_USER_IMAGE:-gamja-console-user:local}
     build:
       context: ../..
-      dockerfile: deploy/docker/console/Dockerfile
-    mem_limit: ${GAMJA_CONSOLE_MEMORY:-128m}
+      dockerfile: deploy/docker/console-user/Dockerfile
+    mem_limit: ${GAMJA_CONSOLE_USER_MEMORY:-128m}
     environment:
-      GAMJA_NODE_ID: ${GAMJA_CONSOLE_NODE_ID:-gamja-console-1}
+      GAMJA_NODE_ID: ${GAMJA_CONSOLE_USER_NODE_ID:-gamja-console-user-1}
       GAMJA_CONSOLE_BIND: 0.0.0.0:8080
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
@@ -152,23 +153,67 @@ services:
       GAMJA_REGISTRY_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_admin
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
-      GAMJA_JOIN_TOKEN: ${GAMJA_CONSOLE_JOIN_TOKEN:-}
+      GAMJA_JOIN_TOKEN: ${GAMJA_CONSOLE_USER_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
     secrets:
       - source: bootstrap_admin
         target: bootstrap_admin
     volumes:
-      - console-pki:/run/gamja/pki
+      - console-user-pki:/run/gamja/pki
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
     networks:
       gamja-public:
-        ipv4_address: ${GAMJA_CONSOLE_PUBLIC_IP:-172.30.94.10}
+        ipv4_address: ${GAMJA_CONSOLE_USER_PUBLIC_IP:-172.30.94.10}
       gamja-internal:
-        ipv4_address: ${GAMJA_CONSOLE_INTERNAL_IP:-172.30.95.40}
+        ipv4_address: ${GAMJA_CONSOLE_USER_INTERNAL_IP:-172.30.95.40}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-console, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-console-user, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+  # Admin Console (`gamja-console-admin`): every other /console/* and /auth/* route.
+  gamja-console-admin:
+    <<: *security
+    image: ${GAMJA_CONSOLE_ADMIN_IMAGE:-gamja-console-admin:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/console-admin/Dockerfile
+    mem_limit: ${GAMJA_CONSOLE_ADMIN_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_CONSOLE_ADMIN_NODE_ID:-gamja-console-admin-1}
+      GAMJA_CONSOLE_BIND: 0.0.0.0:8080
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
+      GAMJA_NFS_PORT: ${GAMJA_NFS_PORT:-2049}
+      GAMJA_REGISTRY_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_admin
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_CONSOLE_ADMIN_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    secrets:
+      - source: bootstrap_admin
+        target: bootstrap_admin
+    volumes:
+      - console-admin-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_CONSOLE_ADMIN_PUBLIC_IP:-172.30.94.21}
+      gamja-internal:
+        ipv4_address: ${GAMJA_CONSOLE_ADMIN_INTERNAL_IP:-172.30.95.51}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-console-admin, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -269,7 +314,9 @@ services:
       GAMJA_EXPECT_CONTINUE_TIMEOUT: ${GAMJA_EXPECT_CONTINUE_TIMEOUT:-1s}
       GAMJA_S3_UPSTREAM_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
     depends_on:
-      gamja-console:
+      gamja-console-user:
+        condition: service_healthy
+      gamja-console-admin:
         condition: service_healthy
       gamja-gw-s3:
         condition: service_healthy
@@ -641,7 +688,8 @@ volumes:
   controller-state:
   agent-data:
   agent-pki:
-  console-pki:
+  console-user-pki:
+  console-admin-pki:
   gw-s3-pki:
   gw-nfs-pki:
   gw-registry-pki:

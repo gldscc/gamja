@@ -1,6 +1,6 @@
 apiVersion: v2
 name: gamja
-description: Gamja 2-Zone MSA storage cluster (gamja-agent, gamja-console, protocol gateways, optional Block CSI)
+description: Gamja 2-Zone MSA storage cluster (gamja-agent, gamja-console-{user,admin}, protocol gateways, optional Block CSI)
 type: application
 version: 0.4.0
 appVersion: "0.2.0"

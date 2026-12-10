@@ -11,6 +11,8 @@ pub mod front_door;
 mod proxy_tests;
 pub mod role_session;
 mod routes;
+#[cfg(feature = "scim-admin")]
+pub use routes::scim_admin::{SCIM_TOKENS_PATH, SCIM_TOKENS_REVOKE_PATH, SCIM_USERS_STATUS_PATH};
 mod webdav;
 pub mod wire;
 

@@ -1,13 +1,13 @@
 # Gamja MSA Helm Chart (`deploy/helm`)
 
-This chart deploys Gamja's **2-Zone / 4-Port MSA topology** on Kubernetes. Stateful storage ownership (`gamja-agent` StatefulSet) is isolated from stateless `gamja-console`, optional `gamja-autopilot` (`autopilot.enabled: false` by default), and protocol gateway Deployments (`gw-s3`, `gw-nfs`, `gw-registry`, `gw-webdav`, `gw-table`) for non-disruptive gateway rolling updates and strict network boundaries.
+This chart deploys Gamja's **2-Zone / 4-Port MSA topology** on Kubernetes. Stateful storage ownership (`gamja-agent` StatefulSet) is isolated from stateless `gamja-console-{user,admin}`, optional `gamja-autopilot` (`autopilot.enabled: false` by default), and protocol gateway Deployments (`gw-s3`, `gw-nfs`, `gw-registry`, `gw-webdav`, `gw-table`) for non-disruptive gateway rolling updates and strict network boundaries.
 
 ## 1. Workloads and Network Isolation
 
 | Component | Kubernetes Resource | Ports | Zone / NetworkPolicy |
 | --- | --- | --- | --- |
 | `gamja-agent` | StatefulSet (`OnDelete`, `replicas: 1\|3`) | `:7000` `GJRPC01` mTLS, `:9090` | **Zone 2 internal only** (`gamja-agent-internal`; never exposed to Ingress) |
-| `gamja-console` | Deployment (stateless, `10001:10001`) | `:8080` HTTP, `:9090` | **Zone 1** (Ingress proxy only; zero LLM keys or external egress; optionally proxies to `gamja-autopilot` via `GAMJA_AUTOPILOT_URL`) |
+| `gamja-console-{user,admin}` | Deployment (stateless, `10001:10001`) | `:8080` HTTP, `:9090` | **Zone 1** (Ingress proxy only; zero LLM keys or external egress; optionally proxies to `gamja-autopilot` via `GAMJA_AUTOPILOT_URL`) |
 | `gamja-autopilot` | Deployment (optional, `autopilot.enabled=true`, default `false`) | `:8082` HTTP, `:9090` | **Zone 2 internal** (`:7443` mTLS to controller; sole pod granted external LLM egress on `443`/`11434`) |
 | `gamja-gw-s3` | Deployment (stateless, `10001:10001`) | `:9000` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
 | `gamja-gw-nfs` | Deployment (optional, `nfs.enabled=true`) | `:2049` TCP, `:9090` | **Zone 1** (restricted to `networkPolicy.nfsCIDRs`) |

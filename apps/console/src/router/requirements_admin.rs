@@ -5,6 +5,7 @@ use super::requirements::{
     MethodMatch as M, PathMatch as P, PolicyCheck as C, ResourceBinding as B, RouteRule, exact_r,
     get, get_post, pfx, post, psfx, put, rule,
 };
+use auth::http::{SCIM_TOKENS_PATH, SCIM_TOKENS_REVOKE_PATH, SCIM_USERS_STATUS_PATH};
 use contracts::iam_actions::s3 as s3_actions;
 
 /// Cluster, ops, autopilot, events/hooks, admin, `/auth/v1/authz/*`, and SCIM admin routes.
@@ -294,8 +295,8 @@ pub(super) const ADMIN_ROUTES: &[RouteRule] = &[
         B::AuthzBucketSegment,
     ),
     post("/auth/v1/authz/explain", "iam:SimulatePrincipalPolicy"),
-    post("/auth/scim/tokens", "cluster:ExternalAuthPut"),
-    post("/auth/scim/tokens/revoke", "cluster:ExternalAuthPut"),
-    post("/auth/scim/users/status", "cluster:ExternalAuthPut"),
+    post(SCIM_TOKENS_PATH, "cluster:ExternalAuthPut"),
+    post(SCIM_TOKENS_REVOKE_PATH, "cluster:ExternalAuthPut"),
+    post(SCIM_USERS_STATUS_PATH, "cluster:ExternalAuthPut"),
     post("/auth/admin/disable", "cluster:ExternalAuthPut"),
 ];

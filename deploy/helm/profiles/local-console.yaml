@@ -1,4 +1,4 @@
-# Local admin console access through kubectl port-forward to gamja-console Pod.
+# Local console access through kubectl port-forward to the gamja-console-admin (or gamja-console-user) Pod.
 console:
   loopbackOnly: true
 auth:

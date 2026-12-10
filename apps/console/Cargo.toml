@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 default = ["user", "admin"]
 user = ["dashboard/user-ui", "dep:s3"]
-admin = ["dashboard/admin-ui", "dep:placement"]
+admin = ["dashboard/admin-ui", "dep:placement", "auth/scim-admin"]
 
 [lib]
 name = "gamja_console"

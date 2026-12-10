@@ -289,7 +289,8 @@ pub fn verify_k8s_jwt_and_pop(
 const SA_COMPONENT_ROLES: &[(&str, PeerRole)] = &[
     ("agent", PeerRole::Agent),
     ("controller", PeerRole::Controller),
-    ("console", PeerRole::Console),
+    ("console-user", PeerRole::Console),
+    ("console-admin", PeerRole::Console),
     ("gw-s3", PeerRole::GatewayS3),
     ("gw-nfs", PeerRole::GatewayNfs),
     ("gw-table", PeerRole::GatewayTable),
@@ -320,7 +321,7 @@ fn role_service_suffixes(role: PeerRole) -> &'static [&'static str] {
         PeerRole::Agent => &["agent", "agent-headless"],
         PeerRole::Controller => &["controller", "controller-headless"],
         PeerRole::Autopilot => &["autopilot"],
-        PeerRole::Console => &["console"],
+        PeerRole::Console => &["console-user", "console-admin"],
         PeerRole::GatewayS3 => &["gw-s3"],
         PeerRole::GatewayTable => &["gw-table"],
         PeerRole::GatewayRegistry => &["gw-registry"],

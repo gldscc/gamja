@@ -40,21 +40,43 @@
       "exposePorts": [7000, 9090]
     },
     {
-      "id": "console",
+      "id": "console-user",
       "package": "gamja-console",
-      "binary": "gamja-console",
-      "image": "gamja-console",
-      "envVar": "GAMJA_CONSOLE_IMAGE",
-      "dockerfile": "deploy/docker/console/Dockerfile",
+      "binary": "gamja-console-user",
+      "image": "gamja-console-user",
+      "envVar": "GAMJA_CONSOLE_USER_IMAGE",
+      "dockerfile": "deploy/docker/console-user/Dockerfile",
       "helmChart": "deploy/helm",
-      "helmValuesKey": "images.console",
+      "helmValuesKey": "images.consoleUser",
       "helmPortSection": "console",
-      "composeService": "gamja-console",
+      "composeService": "gamja-console-user",
       "composeBindVars": {
         "GAMJA_CONSOLE_BIND": 8080,
         "GAMJA_METRICS_BIND": 9090
       },
-      "caddyUpstream": "gamja-console:8080",
+      "caddyUpstream": "gamja-console-user:8080",
+      "ports": {
+        "http": 8080,
+        "metrics": 9090
+      },
+      "exposePorts": [8080, 9090]
+    },
+    {
+      "id": "console-admin",
+      "package": "gamja-console",
+      "binary": "gamja-console-admin",
+      "image": "gamja-console-admin",
+      "envVar": "GAMJA_CONSOLE_ADMIN_IMAGE",
+      "dockerfile": "deploy/docker/console-admin/Dockerfile",
+      "helmChart": "deploy/helm",
+      "helmValuesKey": "images.consoleAdmin",
+      "helmPortSection": "console",
+      "composeService": "gamja-console-admin",
+      "composeBindVars": {
+        "GAMJA_CONSOLE_BIND": 8080,
+        "GAMJA_METRICS_BIND": 9090
+      },
+      "caddyUpstream": "gamja-console-admin:8080",
       "ports": {
         "http": 8080,
         "metrics": 9090

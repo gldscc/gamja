@@ -2,7 +2,8 @@
 {{- $fullname := include "gamja.fullname" . }}
 {{- $components := list
   (dict "name" "agent" "enabled" true "pdb" .Values.agent.podDisruptionBudget)
-  (dict "name" "console" "enabled" .Values.console.enabled "pdb" .Values.console.podDisruptionBudget)
+  (dict "name" "console-user" "enabled" .Values.console.enabled "pdb" .Values.console.podDisruptionBudget)
+  (dict "name" "console-admin" "enabled" .Values.console.enabled "pdb" .Values.console.podDisruptionBudget)
   (dict "name" "autopilot" "enabled" .Values.autopilot.enabled "pdb" .Values.autopilot.podDisruptionBudget)
   (dict "name" "gw-s3" "enabled" .Values.s3.enabled "pdb" .Values.s3.podDisruptionBudget)
   (dict "name" "gw-table" "enabled" .Values.table.enabled "pdb" .Values.table.podDisruptionBudget)

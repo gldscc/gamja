@@ -49,6 +49,22 @@ check_forbidden_feature() {
   printf '  OK  %-20s (feature %-5s, 0/%d forbidden)\n' "${pkg}" "${feature}" "${#forbidden[@]}"
 }
 
+# Fails when a feature-isolated build of `pkg` enables `crate/crate_feature`.
+check_forbidden_crate_feature() {
+  local pkg="$1"
+  local feature="$2"
+  local crate="$3"
+  local crate_feature="$4"
+  local tree
+  # Inverted (`-i`) so every enabled feature of `crate` is listed, whatever path enables it.
+  tree="$(cargo tree --locked --offline -p "${pkg}" --no-default-features --features "${feature}" -e features -i "${crate}" --prefix none)"
+  if printf '%s\n' "${tree}" | grep -Fq "${crate} feature \"${crate_feature}\""; then
+    echo "ERROR: DAG violation in ${pkg} (--features ${feature}): forbidden feature '${crate}/${crate_feature}' enabled!" >&2
+    exit 1
+  fi
+  printf '  OK  %-20s (feature %-5s, no %s/%s)\n' "${pkg}" "${feature}" "${crate}" "${crate_feature}"
+}
+
 check_allowed_direct() {
   local pkg="$1"
   shift
@@ -95,6 +111,7 @@ check_forbidden gamja-gw-rdb      normal pool replication volume kv filesystem o
 check_forbidden gamja-console     all    pool replication volume kv filesystem erasure table rdb vector nfs webdav objects metadata tonic autopilot id-vault
 check_forbidden_feature gamja-console user  placement
 check_forbidden_feature gamja-console admin s3
+check_forbidden_crate_feature gamja-console user auth scim-admin
 check_forbidden gamja-autopilot   all    pool replication volume kv filesystem erasure table rdb vector s3 nfs registry webdav auth dashboard tonic hooks id-vault
 check_forbidden gamja-id          normal pool replication filesystem objects erasure s3 nfs registry webdav sqs rdb dashboard tonic gamja-controller
 check_forbidden gamja-csi         normal pool replication table rdb vector s3 nfs registry webdav auth dashboard hooks autopilot gateway-kit id-vault

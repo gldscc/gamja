@@ -1,7 +1,8 @@
 {{- if .Values.daemon.enabled }}
 {{- $fullname := include "gamja.fullname" . }}
 {{- $components := list
-  (dict "name" "console" "enabled" .Values.console.enabled "hpa" .Values.console.autoscaling)
+  (dict "name" "console-user" "enabled" .Values.console.enabled "hpa" .Values.console.autoscaling)
+  (dict "name" "console-admin" "enabled" .Values.console.enabled "hpa" .Values.console.autoscaling)
   (dict "name" "gw-s3" "enabled" .Values.s3.enabled "hpa" .Values.s3.autoscaling)
   (dict "name" "gw-table" "enabled" .Values.table.enabled "hpa" .Values.table.autoscaling)
   (dict "name" "gw-sqs" "enabled" .Values.sqs.enabled "hpa" .Values.sqs.autoscaling)

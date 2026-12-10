@@ -57,11 +57,25 @@ spec:
                 name: {{ $fullname }}-gw-webdav
                 port: {name: webdav}
           {{- end }}
+          # User Portal (`gamja-console-user`): SPA under /console/user/ and its /console/api/user/* API.
+          - path: /console/user
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-console-user
+                port: {name: http}
+          - path: /console/api/user
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-console-user
+                port: {name: http}
+          # Admin Console (`gamja-console-admin`): /console/*, /auth/* and the root redirect.
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-console
+                name: {{ $fullname }}-console-admin
                 port: {name: http}
     {{- end }}
     {{- if .Values.s3.enabled }}
