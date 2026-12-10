@@ -34,12 +34,15 @@ jobs:
             const LGTM_LABEL = 'lgtm-ready';
             const CHANGES_LABEL = 'changes-requested';
             const LGTM_MARKER = '[Reviewer: LGTM]';
-            const CHANGES_MARKER = '[Reviewer: Changes Requested]';
+            // Accepts `[Reviewer: Changes Requested]` and `[Reviewer: CHANGES_REQUESTED]` in any case;
+            // pinned to `CHANGES_MARKER_RE` in scripts/ci/pipeline.py, which unit-tests it.
+            const CHANGES_MARKER = /\[Reviewer:\s*Changes[\s_]+Requested\]/i;
 
             const body = context.payload.review.body || '';
             let add;
             let remove;
-            if (body.includes(CHANGES_MARKER)) {
+            // Changes Requested wins when both markers appear.
+            if (CHANGES_MARKER.test(body)) {
               [add, remove] = [CHANGES_LABEL, LGTM_LABEL];
             } else if (body.includes(LGTM_MARKER)) {
               [add, remove] = [LGTM_LABEL, CHANGES_LABEL];

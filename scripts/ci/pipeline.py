@@ -132,6 +132,11 @@ VERDICT_LABELS = (LGTM_LABEL, CHANGES_LABEL)
 REVIEW_RESET_LABELS = (READY_LABEL, *VERDICT_LABELS)
 VERDICT_WORKFLOW = ".github/workflows/review-verdict-label.yml"
 VERDICT_REVIEWERS = ("sigee-min", "nAhYUN22")
+# Verdict markers in a review body: LGTM is an exact literal; Changes Requested is the
+# case-insensitive regex below (JS `/.../i` in the workflow, `re.IGNORECASE` here) and wins
+# when both appear. `review_verdict` mirrors the workflow's decision so the tests evaluate it.
+LGTM_MARKER = "[Reviewer: LGTM]"
+CHANGES_MARKER_RE = r"\[Reviewer:\s*Changes[\s_]+Requested\]"
 
 # Fixed (non-package) units. `deploy`: deploy render, Helm and script smoke. `metrics`: CI
 # metrics hotpath, ci_metrics tests, collect/compare and the sticky comment. Both consume the
@@ -933,6 +938,15 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
     return errors
 
 
+def review_verdict(body: str) -> str | None:
+    """The label review-verdict-label.yml applies for a review `body`, or None (no marker)."""
+    if re.search(CHANGES_MARKER_RE, body, re.IGNORECASE):
+        return CHANGES_LABEL
+    if LGTM_MARKER in body:
+        return LGTM_LABEL
+    return None
+
+
 def validate_review_labels(ci_yml_text: str, verdict_yml_text: str) -> list[str]:
     """Pin the stale-verdict reset and the verdict relay to one label-name set (#1037)."""
     errors: list[str] = []
@@ -948,6 +962,18 @@ def validate_review_labels(ci_yml_text: str, verdict_yml_text: str) -> list[str]
     for name, const in ((LGTM_LABEL, "LGTM_LABEL"), (CHANGES_LABEL, "CHANGES_LABEL")):
         if v.count(f"const {const} = '{name}';") != 1:
             errors.append(f"{VERDICT_WORKFLOW} must declare `const {const} = '{name}';` exactly once")
+    markers = (f"const LGTM_MARKER = '{LGTM_MARKER}';", f"const CHANGES_MARKER = /{CHANGES_MARKER_RE}/i;")
+    decision = re.search(
+        r"if \(CHANGES_MARKER\.test\(body\)\) \{\s*\[add, remove\] = \[CHANGES_LABEL, LGTM_LABEL\];\s*"
+        r"\} else if \(body\.includes\(LGTM_MARKER\)\) \{\s*\[add, remove\] = \[LGTM_LABEL, CHANGES_LABEL\];\s*"
+        r"\} else \{",
+        v,
+    )
+    if any(v.count(m) != 1 for m in markers) or not decision:
+        errors.append(
+            f"{VERDICT_WORKFLOW} must declare `{markers[0]}` and `{markers[1]}` once and test "
+            "CHANGES_MARKER before LGTM_MARKER (Changes Requested wins; no marker is a no-op)"
+        )
     triggers = re.search(r"^on:\s*\n((?:[ #].*\n?)+)", v, re.MULTILINE)
     events = re.findall(r"^  ([a-z_]+):", triggers.group(1), re.MULTILINE) if triggers else []
     if events != ["pull_request_review"] or not re.search(r"^    types:\s*\[submitted\]\s*$", v, re.MULTILINE):

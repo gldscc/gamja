@@ -419,6 +419,50 @@ class ReviewLabelTests(unittest.TestCase):
         created = self._mutate("await github.rest.issues.addLabels", "await github.rest.issues.createLabel")
         self.assertIn("must not create labels", self._errors(verdict=created))
 
+    def test_changes_requested_marker_matches_both_spellings_in_any_case(self) -> None:
+        for body in (
+            "[Reviewer: Changes Requested]",
+            "[Reviewer: CHANGES_REQUESTED]",
+            "[reviewer: changes_requested]",
+            "Blocking issues below.\n[REVIEWER:Changes  Requested]\nDetails.",
+            "[Reviewer: changes_ requested]",
+        ):
+            self.assertEqual(pipeline.review_verdict(body), "changes-requested", body)
+
+    def test_changes_requested_wins_over_lgtm(self) -> None:
+        for body in ("[Reviewer: LGTM]\n[Reviewer: CHANGES_REQUESTED]", "[Reviewer: Changes Requested] [Reviewer: LGTM]"):
+            self.assertEqual(pipeline.review_verdict(body), "changes-requested", body)
+
+    def test_lgtm_marker_is_exact_and_unmarked_reviews_are_no_ops(self) -> None:
+        self.assertEqual(pipeline.review_verdict("Looks good.\n[Reviewer: LGTM]"), "lgtm-ready")
+        for body in (
+            "",
+            "[Reviewer: Changes]",
+            "[Reviewer: ChangesRequested]",
+            "[Reviewer: Changes-Requested]",
+            "Reviewer: Changes Requested",
+            "[Reviewer: LGTM!]",
+            "[reviewer: lgtm]",
+            "[Reviewer:LGTM]",
+        ):
+            self.assertIsNone(pipeline.review_verdict(body), body)
+
+    def test_verdict_markers_and_precedence_are_pinned(self) -> None:
+        regex = r"/\[Reviewer:\s*Changes[\s_]+Requested\]/i;"
+        cases = (
+            (regex, r"/\[Reviewer:\s*Changes[\s_]+Requested\]/;"),  # case-sensitive
+            (regex, "'[Reviewer: Changes Requested]';"),  # literal: misses CHANGES_REQUESTED
+            ("'[Reviewer: LGTM]';", "/\\[Reviewer: LGTM\\]/i;"),  # LGTM must stay exact
+            ("CHANGES_MARKER.test(body)", "body.includes(CHANGES_MARKER)"),
+            ("body.includes(LGTM_MARKER)", "LGTM_MARKER.length"),
+        )
+        for old, new in cases:
+            self.assertIn("test CHANGES_MARKER before LGTM_MARKER", self._errors(verdict=self._mutate(old, new)), new)
+        lgtm_first = self._mutate("if (CHANGES_MARKER.test(body)) {", "if (body.includes(LGTM_MARKER)) {")
+        self.assertIn("test CHANGES_MARKER before LGTM_MARKER", self._errors(verdict=lgtm_first))
+        self.assertEqual(pipeline.CHANGES_MARKER_RE, r"\[Reviewer:\s*Changes[\s_]+Requested\]")
+        self.assertEqual(pipeline.LGTM_MARKER, "[Reviewer: LGTM]")
+
     def test_present_verdict_label_is_removed_then_readded(self) -> None:
         remove_add = "await github.rest.issues.removeLabel({ owner, repo, issue_number, name: add });\n"
         check = "if (current.some((l) => l.name === add)) {\n"
