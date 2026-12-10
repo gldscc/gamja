@@ -136,12 +136,9 @@ pub(crate) async fn handle(
     if !auth.permissions.allows(share, "", "share") {
         return Ok(response(403, "share access denied"));
     }
-    let config = state
-        .files
-        .shares()?
-        .into_iter()
-        .find(|s| s.id == share)
-        .ok_or(Error::NotFound)?;
+    let files = state.files.clone();
+    let share_id = share.to_owned();
+    let config = state.work(move || files.share(&share_id)).await?;
     let write = method.operation.is_write();
     if write && config.read_only {
         return Ok(response(403, "read-only share"));

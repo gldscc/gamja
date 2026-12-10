@@ -45,6 +45,17 @@ struct MemFileStorage {
 }
 
 impl MemFileStorage {
+    fn share_metadata(id: &str) -> Share {
+        Share {
+            id: id.into(),
+            name: id.into(),
+            host: "127.0.0.1".into(),
+            port: 2049,
+            read_only: false,
+            export_path: format!("/{id}"),
+        }
+    }
+
     fn new(shares: &[&str]) -> Self {
         Self {
             shares: shares.iter().map(|s| (*s).to_owned()).collect(),
@@ -80,6 +91,15 @@ impl MemFileStorage {
 }
 
 impl Storage for MemFileStorage {
+    fn share(&self, id: &str) -> Result<Arc<Share>> {
+        if let Some(msg) = *self.fail_shares.lock() {
+            return Err(Error::backend_message(msg));
+        }
+        if !self.shares.iter().any(|s| s == id) {
+            return Err(Error::NotFound);
+        }
+        Ok(Arc::new(Self::share_metadata(id)))
+    }
     fn shares(&self) -> Result<Vec<Share>> {
         if let Some(msg) = *self.fail_shares.lock() {
             return Err(Error::backend_message(msg));
@@ -87,14 +107,7 @@ impl Storage for MemFileStorage {
         Ok(self
             .shares
             .iter()
-            .map(|id| Share {
-                id: id.clone(),
-                name: id.clone(),
-                host: "127.0.0.1".into(),
-                port: 2049,
-                read_only: false,
-                export_path: format!("/{id}"),
-            })
+            .map(|id| Self::share_metadata(id))
             .collect())
     }
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {

@@ -139,7 +139,8 @@ pub(super) async fn root(
                 Err(status) => return Ok(response(status.as_u16(), Bytes::new())),
             };
             let shares = if include_shares {
-                state.files.shares()?
+                let files = state.files.clone();
+                state.work(move || files.shares()).await?
             } else {
                 Vec::new()
             };
@@ -536,6 +537,16 @@ mod tests {
     }
 
     impl auth::user::storage::Storage for StubStorage {
+        fn share(&self, id: &str) -> Result<Arc<auth::user::storage::Share>> {
+            self.shares
+                .as_ref()
+                .map_err(Error::duplicate)?
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .map(Arc::new)
+                .ok_or(Error::NotFound)
+        }
         fn shares(&self) -> Result<Vec<auth::user::storage::Share>> {
             self.shares.as_ref().cloned().map_err(Error::duplicate)
         }
@@ -662,10 +673,22 @@ mod tests {
         raw_request: &str,
         allowed: &[(&str, &str, &str)],
     ) -> Result<auth::webdav::Reply> {
+        let gw = test_gateway(Arc::new(storage));
+        run_gateway_handle(&gw, raw_request, allowed).await
+    }
+
+    fn test_gateway(storage: Arc<dyn auth::user::storage::Storage>) -> crate::Gateway {
         let mem = Arc::new(contracts::test_support::MemTable::default());
         let tables = contracts::table::PlatformTableClient::new(Arc::clone(&mem) as _, mem);
-        let gw = crate::Gateway::new(Arc::new(storage), tables, crate::Config::default()).unwrap();
-        let state = gw.0;
+        crate::Gateway::new(storage, tables, crate::Config::default()).unwrap()
+    }
+
+    async fn run_gateway_handle(
+        gw: &crate::Gateway,
+        raw_request: &str,
+        allowed: &[(&str, &str, &str)],
+    ) -> Result<auth::webdav::Reply> {
+        let state = Arc::clone(&gw.0);
         let outcome = Arc::new(parking_lot::Mutex::new(None));
         let out_slot = Arc::clone(&outcome);
         let allowed_owned: Vec<(String, String, String)> = allowed
@@ -1195,5 +1218,162 @@ mod tests {
         )
         .await;
         assert!(matches!(failed_share, Err(Error::Backend(_))));
+    }
+
+    struct CatalogProbe {
+        reactor: std::thread::ThreadId,
+        calls: std::sync::atomic::AtomicUsize,
+        materializations: std::sync::atomic::AtomicUsize,
+        entered: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl contracts::containers::Directory for CatalogProbe {
+        fn containers(
+            &self,
+            kind: contracts::containers::Kind,
+        ) -> Result<Vec<contracts::containers::Container>> {
+            use contracts::containers::{Container, Kind};
+            use std::sync::atomic::Ordering;
+            assert_ne!(std::thread::current().id(), self.reactor);
+            assert_eq!(kind, Kind::Share);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(entered) = self.entered.lock().take() {
+                entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .take()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("catalog RPC should be released by the reactor");
+            }
+            Ok((0..512)
+                .map(|slot| Container {
+                    kind,
+                    name: format!("s{slot}"),
+                    id: format!("share-s{slot}"),
+                    dataset: u64::from(slot) + 1,
+                    revision: 1,
+                    slot,
+                    read_only: true,
+                    creation_token: None,
+                })
+                .collect())
+        }
+
+        fn create(
+            &self,
+            _: contracts::containers::Create,
+        ) -> Result<contracts::containers::Container> {
+            Err(Error::Unauthorized)
+        }
+
+        fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+
+        fn enter(&self, _: model::DatasetId) -> Result<Box<dyn Send + Sync>> {
+            panic!("read-only admission must not acquire a file lease");
+        }
+    }
+
+    struct ProbePolicy(Arc<CatalogProbe>);
+
+    impl auth::user::remote_files::RemoteFilesPolicy for ProbePolicy {
+        fn is_share_read_only(&self, share: &contracts::containers::Container) -> bool {
+            use std::sync::atomic::Ordering;
+            assert_ne!(std::thread::current().id(), self.0.reactor);
+            self.0.materializations.fetch_add(1, Ordering::SeqCst);
+            share.read_only
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_discovery_uses_bounded_workers_and_only_materializes_requested_shares() {
+        use auth::user::remote_files::RemoteFilesStorage;
+        use http_body_util::BodyExt;
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let probe = Arc::new(CatalogProbe {
+            reactor: std::thread::current().id(),
+            calls: 0.into(),
+            materializations: 0.into(),
+            entered: parking_lot::Mutex::new(Some(entered_tx)),
+            release: parking_lot::Mutex::new(Some(release_rx)),
+        });
+        let storage = RemoteFilesStorage::with_policy(
+            probe.clone(),
+            Arc::new(|_| panic!("metadata-only admission must not open a file port")),
+            "localhost".into(),
+            2049,
+            ProbePolicy(probe.clone()),
+        );
+        let gw = test_gateway(Arc::new(storage));
+        let root =
+            "PROPFIND /dav HTTP/1.1\r\nHost: localhost\r\nDepth: 0\r\nConnection: close\r\n\r\n";
+        let write = "PUT /dav/share-s511/file HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let allowed = [("share-s511", "", "share"), ("share-s511", "file", "put")];
+
+        let depth_zero = run_gateway_handle(&gw, root, &allowed).await.unwrap();
+        assert_eq!(depth_zero.status(), StatusCode::MULTI_STATUS);
+        let denied = run_gateway_handle(&gw, write, &[]).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.materializations.load(Ordering::SeqCst), 0);
+
+        let first = run_gateway_handle(&gw, write, &allowed);
+        let follower = async {
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("cold catalog RPC should start")
+                .expect("cold catalog RPC started");
+            let second = run_gateway_handle(&gw, write, &allowed);
+            let release = async {
+                // With the RPC held, the follower must acquire the second
+                // worker permit before it can wait for the single flight.
+                // The timeout is only a deadlock guard, not a timing budget.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while gw.0.workers.available_permits() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("both catalog requests should occupy the worker lane");
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(probe.materializations.load(Ordering::SeqCst), 0);
+                release_tx.send(()).unwrap();
+            };
+            let (second, ()) = tokio::join!(second, release);
+            second
+        };
+        let (first, second) = tokio::join!(first, follower);
+        let warm = run_gateway_handle(&gw, write, &allowed).await;
+        for result in [first, second, warm] {
+            let reply = result.unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                reply.into_body().collect().await.unwrap().to_bytes(),
+                Bytes::from_static(b"read-only share")
+            );
+        }
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.materializations.load(Ordering::SeqCst), 3);
+
+        let depth_one = root.replace("Depth: 0", "Depth: 1");
+        let reply = run_gateway_handle(&gw, &depth_one, &allowed).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::MULTI_STATUS);
+        let xml = reply.into_body().collect().await.unwrap().to_bytes();
+        let xml = Element::parse(xml.as_ref()).unwrap();
+        let hrefs: Vec<_> = xml
+            .children
+            .iter()
+            .filter_map(XMLNode::as_element)
+            .map(|response| response.get_child("href").unwrap().get_text().unwrap())
+            .collect();
+        assert_eq!(hrefs, ["/dav/", "/dav/share-s511/"]);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.materializations.load(Ordering::SeqCst), 3 + 512);
     }
 }

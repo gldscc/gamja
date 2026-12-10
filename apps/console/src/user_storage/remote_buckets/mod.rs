@@ -67,6 +67,17 @@ impl RemoteBucketStorage {
         &self.objects
     }
 
+    fn share_metadata(c: &Container) -> Share {
+        Share {
+            id: c.name.clone(),
+            name: c.name.clone(),
+            host: String::new(),
+            port: 0,
+            read_only: false,
+            export_path: "/".into(),
+        }
+    }
+
     fn resolve_bucket(&self, bucket: &str) -> Result<(Container, bool)> {
         let (buckets, from_cache) = self.buckets_cache.get_or_load(self.catalog.as_ref())?;
         if let Some(found) = buckets
@@ -214,22 +225,19 @@ impl Storage for RemoteBucketStorage {
         self.check_mkdir(bucket).is_ok()
     }
 
+    fn share(&self, id: &str) -> Result<Arc<Share>> {
+        let (buckets, _) = self.buckets_cache.get_or_load(self.catalog.as_ref())?;
+        // Bucket shares advertise their names as IDs, not catalog IDs.
+        let bucket = buckets
+            .iter()
+            .find(|c| c.name == id)
+            .ok_or(Error::NotFound)?;
+        Ok(Arc::new(Self::share_metadata(bucket)))
+    }
+
     fn shares(&self) -> Result<Vec<Share>> {
-        self.buckets_cache
-            .get_or_load(self.catalog.as_ref())
-            .map(|(buckets, _)| {
-                buckets
-                    .iter()
-                    .map(|c| Share {
-                        id: c.name.clone(),
-                        name: c.name.clone(),
-                        host: String::new(),
-                        port: 0,
-                        read_only: false,
-                        export_path: "/".into(),
-                    })
-                    .collect()
-            })
+        let (buckets, _) = self.buckets_cache.get_or_load(self.catalog.as_ref())?;
+        Ok(buckets.iter().map(Self::share_metadata).collect())
     }
 
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<ListingDir> {

@@ -605,6 +605,12 @@ fn mk_share(id: &str, ro: bool) -> Share {
     }
 }
 impl Storage for Tree {
+    fn share(&self, id: &str) -> Result<Arc<Share>> {
+        if !self.ids.iter().any(|s| s == id) {
+            return Err(Error::NotFound);
+        }
+        Ok(Arc::new(mk_share(id, self.ro.load(Ordering::SeqCst))))
+    }
     fn shares(&self) -> Result<Vec<Share>> {
         Ok(self
             .ids

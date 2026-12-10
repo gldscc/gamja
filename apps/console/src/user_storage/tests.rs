@@ -419,17 +419,24 @@ fn bucket_shares_propagates_catalog_failures_distinct_from_empty_catalog() {
     );
 
     assert!(st.shares().unwrap().is_empty());
+    assert!(matches!(st.share("missing"), Err(Error::NotFound)));
     assert!(matches!(st.bind("missing"), Err(Error::NotFound)));
 
     st.invalidate_cache();
     *cat.fail_containers.write() = Some("bucket catalog unavailable");
     assert!(matches!(st.shares(), Err(Error::Backend(_))));
+    assert!(matches!(st.share("missing"), Err(Error::Backend(_))));
     assert!(matches!(st.bind("missing"), Err(Error::Backend(_))));
 
     *cat.fail_containers.write() = None;
-    cat.buckets
-        .write()
-        .push(ctr(CK::Bucket, "alpha", 1, 0, false));
+    let mut bucket = ctr(CK::Bucket, "alpha", 1, 0, false);
+    bucket.id = "catalog-alpha".into();
+    cat.buckets.write().push(bucket);
+    let metadata = st.share("alpha").unwrap();
+    assert_eq!(metadata.id, "alpha");
+    assert_eq!(metadata.name, "alpha");
+    assert!(!metadata.read_only);
+    assert!(matches!(st.share("catalog-alpha"), Err(Error::NotFound)));
     let shares = st.shares().unwrap();
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0].id, "alpha");

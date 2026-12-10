@@ -22,7 +22,7 @@ use crate::user::storage::{
 };
 use cache::ExportInfoCache;
 use contracts::{
-    containers::{Directory as CatalogDirectory, Kind as ContainerKind},
+    containers::{Container, Directory as CatalogDirectory, Kind as ContainerKind},
     files::{EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesPort},
 };
 use io::{RemotePinnedReader, RemoteVersionReader, format_version, to_node};
@@ -105,6 +105,21 @@ impl<P: RemoteFilesPolicy> RemoteFilesStorage<P> {
     /// Returns the active [`RemoteFilesPolicy`] strategy.
     pub fn policy(&self) -> &P {
         &self.policy
+    }
+
+    fn share_metadata(&self, c: &Container) -> Share {
+        Share {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            host: self.public_host.clone(),
+            port: self.public_port,
+            read_only: self.policy.is_share_read_only(c),
+            export_path: if c.slot == 0 {
+                "/".into()
+            } else {
+                format!("/{}", c.name)
+            },
+        }
     }
 
     fn replace_file_with_limit(
@@ -258,26 +273,17 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         })
     }
 
+    fn share(&self, id: &str) -> Result<Arc<Share>> {
+        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref())?;
+        // Unlike lease-backed file operations, discovery accepts only an
+        // advertised ID (never a name alias) and uses the listing snapshot.
+        let container = shares.iter().find(|c| c.id == id).ok_or(Error::NotFound)?;
+        Ok(Arc::new(self.share_metadata(container)))
+    }
+
     fn shares(&self) -> Result<Vec<Share>> {
-        self.shares_cache
-            .get_or_load(self.catalog.as_ref())
-            .map(|(shares, _)| {
-                shares
-                    .iter()
-                    .map(|c| Share {
-                        id: c.id.clone(),
-                        name: c.name.clone(),
-                        host: self.public_host.clone(),
-                        port: self.public_port,
-                        read_only: self.policy.is_share_read_only(c),
-                        export_path: if c.slot == 0 {
-                            "/".into()
-                        } else {
-                            format!("/{}", c.name)
-                        },
-                    })
-                    .collect()
-            })
+        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref())?;
+        Ok(shares.iter().map(|c| self.share_metadata(c)).collect())
     }
 
     fn list(

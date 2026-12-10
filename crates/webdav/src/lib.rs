@@ -236,6 +236,9 @@ mod tests {
     struct UnusedStorage;
 
     impl Storage for UnusedStorage {
+        fn share(&self, _: &str) -> Result<Arc<Share>> {
+            Err(Error::NotFound)
+        }
         fn shares(&self) -> Result<Vec<Share>> {
             Ok(Vec::new())
         }

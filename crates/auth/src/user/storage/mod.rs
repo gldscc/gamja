@@ -69,6 +69,17 @@ mod tests {
     }
 
     impl Storage for MinimalStorage {
+        fn share(&self, id: &str) -> Result<Arc<Share>> {
+            if let Some(message) = self.fail_shares {
+                return Err(Error::backend_message(message));
+            }
+            self.shares
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .map(Arc::new)
+                .ok_or(Error::NotFound)
+        }
         fn shares(&self) -> Result<Vec<Share>> {
             if let Some(message) = self.fail_shares {
                 return Err(Error::backend_message(message));

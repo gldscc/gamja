@@ -27,6 +27,9 @@ macro_rules! stubs {
 }
 struct Unused;
 impl Storage for Unused {
+    fn share(&self, _: &str) -> Result<Arc<Share>> {
+        Err(Error::NotFound)
+    }
     fn shares(&self) -> Result<Vec<Share>> {
         Ok(vec![])
     }

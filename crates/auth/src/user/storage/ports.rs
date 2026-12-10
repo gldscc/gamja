@@ -5,7 +5,7 @@ use contracts::{FileProperty, files::PropertyChange};
 use model::{Error, Result};
 use std::{
     io::{Read, Write},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 /// Random-access byte reader for a version-pinned object or file opened via user storage.
@@ -44,12 +44,10 @@ pub trait Storage: Send + Sync {
         None
     }
     fn bind(&self, share: &str) -> Result<Binding> {
-        if !Self::shares(self)?.iter().any(|s| s.id == share) {
-            return Err(Error::NotFound);
-        }
+        self.share(share)?;
         Ok(Binding {
             id: share.into(),
-            lease: std::sync::Arc::new(()),
+            lease: Arc::new(()),
         })
     }
     fn open_read(&self, _share: &str, _path: &str, _version: &str) -> Result<Box<dyn Reader>> {
@@ -89,6 +87,9 @@ pub trait Storage: Send + Sync {
         }
         Self::move_item(self, s, p, v, s, to, cancel)
     }
+    /// Resolve one share by its exact advertised ID, without materializing
+    /// other shares. A missing ID is NotFound; catalog errors are propagated.
+    fn share(&self, id: &str) -> Result<Arc<Share>>;
     fn shares(&self) -> Result<Vec<Share>>;
     fn supports_mkdir(&self, _: &str) -> bool {
         true
