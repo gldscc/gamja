@@ -388,6 +388,182 @@ fn local_extent_cursor_restarts_at_changed_root_and_finishes_at_exact_limit() ->
 }
 
 #[test]
+fn local_scrub_checks_current_page_bytes_with_warm_and_cold_caches() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    use volume::{Limits, PAGE_BYTES, Store, device::Group, page::PageRead};
+
+    let dir = tempfile::tempdir()?;
+    for warm in [true, false] {
+        let path = dir.path().join(format!("scrub-cache-{warm}.img"));
+        let mut limits = Limits::default();
+        if !warm {
+            limits.cache_bytes = 0;
+        }
+        let store = Arc::new(Store::new(Group::create_image(&path, 64 << 20)?, limits)?);
+        store.transaction(|tx| tx.put(b"page", &[42; PAGE_BYTES]))?;
+        let snap = store.snapshot()?;
+        let mut pages = Vec::new();
+        volume::tree::Tree::new(snap.root()).visit_pages(&snap, |addr| {
+            pages.push(addr);
+            Ok(())
+        })?;
+        // A framed leaf and a raw packed value whose digest is in that leaf.
+        assert_eq!(pages.len(), 2);
+        assert_eq!(Some(pages[0]), snap.root());
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        let scrubber = BitRotScrubber::with_config(
+            Arc::clone(&store),
+            ScrubConfig {
+                // Disabling payload reads must not disable tree checksums.
+                verify_payload_read: !warm,
+                ..ScrubConfig::default()
+            },
+        )?;
+        let clean = scrubber.scrub_extents()?;
+        assert_eq!(clean.extents_checked, 2);
+
+        for (index, addr) in pages.into_iter().enumerate() {
+            // Model a media fault after the immutable page has been read.
+            let byte = snap.read_page(addr)?[PAGE_BYTES - 1];
+            let physical =
+                store.block_container().btree_window().0 + volume::format::physical(addr)?;
+            file.write_all_at(&[byte ^ 1], physical + PAGE_BYTES as u64 - 1)?;
+            assert_eq!(snap.get(b"page").is_ok(), warm);
+
+            let report = scrubber.scrub_extents()?;
+            assert_eq!(report.extents_checked, index as u64);
+            assert_eq!(report.corruptions_detected, 1);
+            assert!(matches!(
+                report.findings.as_slice(),
+                [ScrubFinding::ExtentCorruption {
+                    device,
+                    segment,
+                    generation,
+                    offset,
+                    bytes,
+                    ..
+                }] if (*device, *segment, *generation, *offset, *bytes)
+                    == (addr.device, addr.segment, addr.generation, addr.offset, PAGE_BYTES as u64)
+            ));
+            assert_eq!(report.events[0].event_type, "scrub.corruption_detected");
+
+            if !warm && index == 0 {
+                // A cold-cache error must not prevent unrelated Tier 2 work.
+                let (_, fabric) = build_slab_fabric(dir.path(), 6, "rs_4_2", None)?;
+                fabric.put(&[0x5a; 8192])?;
+                fabric.seal_active_slab()?;
+                let combined = scrubber.scrub_once(Some(&fabric))?;
+                assert_eq!(combined.extents_checked, 0);
+                assert_eq!(combined.corruptions_detected, 1);
+                assert!(combined.shards_checked > 0);
+                assert!(combined.findings.iter().any(|finding| matches!(
+                    finding,
+                    ScrubFinding::PassCompleted(ScrubPassSummary::Tier2Stripes { .. })
+                )));
+            }
+
+            file.write_all_at(&[byte], physical + PAGE_BYTES as u64 - 1)?;
+            let recovered = scrubber.scrub_extents()?;
+            assert_eq!(recovered.extents_checked, 2);
+            assert_eq!(recovered.corruptions_detected, 0);
+            assert!(matches!(
+                recovered.findings.as_slice(),
+                [ScrubFinding::PassCompleted(
+                    ScrubPassSummary::Extents { .. }
+                )]
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_scrub_does_not_count_partial_reads_or_resume_failed_passes() -> Result<()> {
+    use volume::{Limits, PAGE_BYTES, Store, device::Group};
+
+    let dir = tempfile::tempdir()?;
+    let limits = Limits {
+        max_transfer_bytes: PAGE_BYTES / 2,
+        ..Limits::default()
+    };
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("scrub-io.img"), 64 << 20)?,
+        limits,
+    )?);
+    store.transaction(|tx| tx.put(b"external", &[42; PAGE_BYTES]))?;
+    let snap = store.snapshot()?;
+    let scrubber = BitRotScrubber::new(Arc::clone(&store))?;
+    let mut continuation = None;
+    let mut reads = 0;
+    let incomplete = scrubber.scrub_snapshot(&snap, &mut continuation, |address, output| {
+        assert_eq!(output.len(), PAGE_BYTES / 2);
+        reads += 1;
+        if reads == 4 {
+            return Err(Error::Io(std::io::Error::other("injected read failure")));
+        }
+        snap.read_bytes(address, output)
+    })?;
+    assert_eq!(reads, 4);
+    assert_eq!(incomplete.extents_checked, 1);
+    assert_eq!(incomplete.corruptions_detected, 0);
+    assert!(incomplete.findings.is_empty());
+    assert!(continuation.is_none());
+
+    let retry = scrubber.scrub_snapshot(&snap, &mut continuation, |address, output| {
+        snap.read_bytes(address, output)
+    })?;
+    assert!(retry.extents_checked > incomplete.extents_checked);
+    assert_eq!(retry.corruptions_detected, 0);
+    assert!(matches!(
+        retry.findings.as_slice(),
+        [ScrubFinding::PassCompleted(
+            ScrubPassSummary::Extents { .. }
+        )]
+    ));
+
+    // Revoke a real pin after the first successful chunk and before its
+    // second read. The cursor must not count a partially checked page.
+    let mut reads = 0;
+    let expired = scrubber.scrub_snapshot(&snap, &mut continuation, |address, output| {
+        reads += 1;
+        snap.read_bytes(address, output)?;
+        assert_eq!(
+            store.expire_stale_snapshot_pins_at(
+                Instant::now() + volume::DEFAULT_SNAPSHOT_PIN_TTL,
+                100
+            ),
+            1
+        );
+        Ok(())
+    })?;
+    assert_eq!(reads, 2);
+    assert!(snap.is_pin_revoked());
+    assert_eq!(expired.extents_checked, 0);
+    assert_eq!(expired.corruptions_detected, 0);
+    assert!(expired.findings.is_empty());
+    assert!(continuation.is_none());
+
+    // Even cached enumeration must obey a revoked pin.
+    let expired = scrubber.scrub_snapshot(&snap, &mut continuation, |_, _| {
+        panic!("revoked pin reached a physical read")
+    })?;
+    assert_eq!(expired, ScrubReport::default());
+    assert!(continuation.is_none());
+
+    let fresh = scrubber.scrub_extents()?;
+    assert_eq!(fresh.extents_checked, retry.extents_checked);
+    assert_eq!(fresh.corruptions_detected, 0);
+    assert!(matches!(
+        fresh.findings.as_slice(),
+        [ScrubFinding::PassCompleted(
+            ScrubPassSummary::Extents { .. }
+        )]
+    ));
+    Ok(())
+}
+
+#[test]
 fn scrub_report_merge_preserves_output_order_and_public_json() -> Result<()> {
     let cases = [
         (
