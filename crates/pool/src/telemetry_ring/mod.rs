@@ -273,6 +273,17 @@ impl TelemetryRingBuffer {
             return Ok(Vec::new());
         }
         let mut state = self.state.lock();
+        // The watermark normally bounds all valid sequences exclusively. At
+        // saturation it also admits a recovered record at u64::MAX, although
+        // the writer cannot reserve that sequence.
+        let max_possible_seq = if state.header.next_seq == u64::MAX {
+            u64::MAX
+        } else {
+            state.header.next_seq - 1
+        };
+        if after_seq.is_some_and(|after| after >= max_possible_seq) {
+            return Ok(Vec::new());
+        }
         let file_len = state.file_len.min(self.capacity_bytes as u64);
         read_filtered(&mut state.file, file_len, after_seq, max_records)
     }
@@ -282,6 +293,11 @@ impl TelemetryRingBuffer {
         state.file.sync_data()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static MATERIALIZED_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn read_filtered(
@@ -304,6 +320,22 @@ fn read_filtered(
             {
                 return Ok(());
             }
+            if kept.len() == max_records {
+                let outside_limit = if after_seq.is_some() {
+                    kept.last_key_value()
+                        .is_some_and(|(&last, _)| rec_hdr.seq > last)
+                } else {
+                    kept.first_key_value()
+                        .is_some_and(|(&first, _)| rec_hdr.seq < first)
+                };
+                if outside_limit {
+                    return Ok(());
+                }
+            }
+            // Materialize only candidates that can enter the retained set.
+            // Equal keys still replace the preceding physical record.
+            #[cfg(test)]
+            MATERIALIZED_RECORDS.with(|count| count.set(count.get() + 1));
             kept.insert(
                 rec_hdr.seq,
                 RingRecord {
@@ -342,6 +374,69 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn wrapped_reads_retain_only_eligible_records_and_skip_caught_up_scans() {
+        use scan::SCAN_WINDOW_BYTES_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = MIN_TELEMETRY_RING_CAPACITY_BYTES;
+        // Four identical-size frames fit exactly. Seven appends arrange the
+        // physical slots as [5, 6, 7, 4], not chronological order.
+        let payload_len = (capacity - RING_HEADER_BYTES) / 4 - codec::RECORD_HEADER_BYTES;
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+        let record = |seq: u64| RingRecord {
+            seq,
+            timestamp_ms: seq * 10,
+            payload: vec![seq as u8; payload_len],
+        };
+        for seq in 1..=7 {
+            let expected = record(seq);
+            assert_eq!(
+                ring.append(expected.timestamp_ms, &expected.payload)
+                    .unwrap(),
+                seq
+            );
+        }
+        assert_eq!(ring.file_len().unwrap(), capacity as u64);
+
+        let check = |ring: &TelemetryRingBuffer| {
+            MATERIALIZED_RECORDS.set(0);
+            assert_eq!(ring.read_since(4, 2).unwrap(), [record(5), record(6)]);
+            // 7 is above the retained range and 4 is at the cursor.
+            assert_eq!(MATERIALIZED_RECORDS.get(), 2);
+
+            MATERIALIZED_RECORDS.set(0);
+            assert_eq!(ring.read_since(2, 2).unwrap(), [record(4), record(5)]);
+            // A later physical record (4) can displace an earlier one (6).
+            assert_eq!(MATERIALIZED_RECORDS.get(), 3);
+
+            MATERIALIZED_RECORDS.set(0);
+            assert_eq!(ring.read_recent(2).unwrap(), [record(6), record(7)]);
+            // The final physical record (4) cannot enter the retained set.
+            assert_eq!(MATERIALIZED_RECORDS.get(), 3);
+
+            SCAN_WINDOW_BYTES_READ.set(0);
+            MATERIALIZED_RECORDS.set(0);
+            for after in [7, 8, u64::MAX] {
+                assert!(ring.read_since(after, 2).unwrap().is_empty());
+            }
+            assert!(ring.read_since(3, 0).unwrap().is_empty());
+            assert!(ring.read_recent(0).unwrap().is_empty());
+            assert_eq!(SCAN_WINDOW_BYTES_READ.get(), 0);
+            assert_eq!(MATERIALIZED_RECORDS.get(), 0);
+        };
+        check(&ring);
+        drop(ring);
+
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+        assert_eq!(ring.recovery_stats().recovered_records, 4);
+        assert_eq!(ring.next_seq().unwrap(), 8);
+        check(&ring);
+        let next = record(8);
+        assert_eq!(ring.append(next.timestamp_ms, &next.payload).unwrap(), 8);
+        assert_eq!(ring.read_recent(2).unwrap(), [record(7), next]);
     }
 
     #[test]
@@ -402,7 +497,9 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected_survivors
             );
+            scan::SCAN_WINDOW_BYTES_READ.set(0);
             assert!(ring.read_since(acknowledged, 10).unwrap().is_empty());
+            assert_eq!(scan::SCAN_WINDOW_BYTES_READ.get(), 0);
             let replacement = ring.append(3, b"replacement").unwrap();
             assert_eq!(replacement, acknowledged + 1);
             drop(ring);
@@ -469,7 +566,60 @@ mod tests {
                 assert_eq!(inspection.recent_records.len(), 1);
                 assert_eq!(inspection.recent_records[0].seq, last);
             }
+            // At saturation the last reservable sequence is ambiguous: a
+            // recovered terminal record could still be present.
             assert!(ring.read_since(last, 10).unwrap().is_empty());
+            scan::SCAN_WINDOW_BYTES_READ.set(0);
+            assert!(ring.read_since(u64::MAX, 10).unwrap().is_empty());
+            assert_eq!(scan::SCAN_WINDOW_BYTES_READ.get(), 0);
+        }
+    }
+
+    #[test]
+    fn telemetry_ring_recovery_reads_terminal_record_at_saturated_watermark() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = MIN_TELEMETRY_RING_CAPACITY_BYTES;
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+        let path = ring.path().to_owned();
+        let identity = ring.identity();
+        assert_eq!(ring.next_seq().unwrap(), 1);
+        drop(ring);
+
+        // The codec admits this sequence even though append cannot reserve
+        // it. Seed a checksum-valid frame ahead of the persisted watermark.
+        let expected = [RingRecord {
+            seq: u64::MAX,
+            timestamp_ms: 42,
+            payload: b"recovered terminal sequence".to_vec(),
+        }];
+        let terminal = &expected[0];
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(RING_HEADER_BYTES as u64))
+            .unwrap();
+        file.write_all(
+            &codec::encode_record_header(terminal.seq, terminal.timestamp_ms, &terminal.payload)
+                .unwrap(),
+        )
+        .unwrap();
+        file.write_all(&terminal.payload).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // Exercise the first recovery and a subsequent reopen of the
+        // already-saturated header.
+        for _ in 0..2 {
+            let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+            assert_eq!(ring.identity(), identity);
+            assert_eq!(ring.next_seq().unwrap(), u64::MAX);
+            assert_eq!(ring.recovery_stats().recovered_records, 1);
+            assert_eq!(ring.read_recent(1).unwrap(), expected);
+            assert_eq!(ring.read_since(u64::MAX - 1, 1).unwrap(), expected);
+
+            scan::SCAN_WINDOW_BYTES_READ.set(0);
+            assert!(ring.read_since(u64::MAX, 1).unwrap().is_empty());
+            assert_eq!(scan::SCAN_WINDOW_BYTES_READ.get(), 0);
         }
     }
 

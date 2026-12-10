@@ -231,7 +231,7 @@ pub(super) fn interrupt_reservation_for_test(state: &mut RingState) -> Result<()
     Ok(())
 }
 
-fn encode_record_header(
+pub(super) fn encode_record_header(
     seq: u64,
     timestamp_ms: u64,
     payload: &[u8],
