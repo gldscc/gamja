@@ -5,7 +5,7 @@ use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use std::time::Duration;
 use streaming::http::BodyReadError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) const HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const HEADER_COUNT: usize = 16;
@@ -17,10 +17,38 @@ pub(crate) enum InboundBody {
         declared_len: Option<u64>,
         rx: mpsc::Receiver<Result<Bytes>>,
         eof: bool,
+        upload: watch::Sender<Option<UploadControl>>,
     },
 }
 
 impl InboundBody {
+    /// The mux reader observes the upload lifetime as soon as streaming work is admitted.
+    /// Buffered requests never install a streaming lifetime.
+    pub(crate) fn mux(
+        declared_len: Option<u64>,
+        rx: mpsc::Receiver<Result<Bytes>>,
+        eof: bool,
+    ) -> (Self, watch::Receiver<Option<UploadControl>>) {
+        let (upload, ingress) = watch::channel(None);
+        (
+            Self::Mux {
+                declared_len,
+                rx,
+                eof,
+                upload,
+            },
+            ingress,
+        )
+    }
+
+    pub(crate) fn upload_control(&self, timeout: Duration) -> UploadControl {
+        let control = UploadControl::new(timeout, None);
+        if let Self::Mux { upload, .. } = self {
+            upload.send_replace(Some(control.clone()));
+        }
+        control
+    }
+
     pub(crate) fn is_end_stream(&self) -> bool {
         match self {
             Self::Hyper(body) => body.is_end_stream(),
@@ -356,14 +384,7 @@ mod tests {
 
     fn mux(declared_len: Option<u64>) -> (mpsc::Sender<Result<Bytes>>, InboundBody) {
         let (tx, rx) = mpsc::channel(4);
-        (
-            tx,
-            InboundBody::Mux {
-                declared_len,
-                rx,
-                eof: false,
-            },
-        )
+        (tx, InboundBody::mux(declared_len, rx, false).0)
     }
 
     #[tokio::test(start_paused = true)]

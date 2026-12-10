@@ -181,18 +181,10 @@ mod tests {
         let t = Duration::from_secs(2);
         let (_, rx0) = mpsc::channel(1);
         assert!(
-            limits::bytes(
-                InboundBody::Mux {
-                    declared_len: Some(0),
-                    rx: rx0,
-                    eof: true
-                },
-                1024,
-                t
-            )
-            .await
-            .unwrap()
-            .is_empty()
+            limits::bytes(InboundBody::mux(Some(0), rx0, true).0, 1024, t)
+                .await
+                .unwrap()
+                .is_empty()
         );
 
         let orig = Bytes::from(vec![0xAB; 4096]);
@@ -200,17 +192,9 @@ mod tests {
         let (tx1, rx1) = mpsc::channel(2);
         tx1.send(Ok(orig)).await.unwrap();
         drop(tx1);
-        let single = limits::bytes(
-            InboundBody::Mux {
-                declared_len: Some(4096),
-                rx: rx1,
-                eof: false,
-            },
-            8192,
-            t,
-        )
-        .await
-        .unwrap();
+        let single = limits::bytes(InboundBody::mux(Some(4096), rx1, false).0, 8192, t)
+            .await
+            .unwrap();
         assert_eq!((single.len(), single.as_ptr()), (4096, ptr));
 
         let (tx2, rx2) = mpsc::channel(4);
@@ -219,17 +203,9 @@ mod tests {
         }
         drop(tx2);
         assert_eq!(
-            limits::bytes(
-                InboundBody::Mux {
-                    declared_len: None,
-                    rx: rx2,
-                    eof: false
-                },
-                64,
-                t
-            )
-            .await
-            .unwrap(),
+            limits::bytes(InboundBody::mux(None, rx2, false).0, 64, t)
+                .await
+                .unwrap(),
             b"hello world!"[..]
         );
 
@@ -238,16 +214,7 @@ mod tests {
         tx3.send(Ok(Bytes::from(vec![2; 33]))).await.unwrap();
         drop(tx3);
         assert!(matches!(
-            limits::bytes(
-                InboundBody::Mux {
-                    declared_len: None,
-                    rx: rx3,
-                    eof: false
-                },
-                64,
-                t
-            )
-            .await,
+            limits::bytes(InboundBody::mux(None, rx3, false).0, 64, t).await,
             Err(Error::InvalidArgument(_))
         ));
 

@@ -10,7 +10,6 @@ use crate::{
     wire,
 };
 use bytes::Bytes;
-use contracts::upload::UploadControl;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::Response;
 use model::{
@@ -40,7 +39,7 @@ pub(crate) async fn upload_class(
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };
-    let control = UploadControl::new(state.config.request_timeout, None);
+    let control = body.upload_control(state.config.request_timeout);
     let _cancel = control.cancel_on_drop();
     let worker_control = control.clone();
     let (sender, receiver) = mpsc::channel(2);
@@ -260,6 +259,7 @@ impl Write for Output<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::upload::UploadControl;
     use std::{future::pending, time::Duration};
     use tokio::sync::{Semaphore, oneshot};
 

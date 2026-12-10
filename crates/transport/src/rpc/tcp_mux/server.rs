@@ -13,6 +13,7 @@ use crate::{
     server::{PeerConnection, ServerState, dispatch, limits::InboundBody},
 };
 use bytes::{Bytes, BytesMut};
+use contracts::upload::UploadControl;
 use hyper::Response;
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -23,8 +24,8 @@ use tokio::{
 };
 
 /// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`, matching `MAX_WRITE_GROUP_BYTES`),
-/// large enough to absorb disk `fsync` bursts on active uploads without hitting `READER_BACKPRESSURE_TIMEOUT`
-/// while still bounding per-stream memory and isolating genuinely stalled consumers.
+/// large enough to absorb disk `fsync` bursts while bounding per-stream buffering.
+/// A full queue uses the admitted upload's progress deadline, not a fixed send timeout.
 const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
 
 /// Normal queued response payload per P1/P2 tier, sized for two maximum-size frames.
@@ -81,6 +82,7 @@ pub(crate) async fn serve_connection<S>(
 enum StreamSink {
     Open {
         tx: mpsc::Sender<Result<Bytes>>,
+        upload: watch::Receiver<Option<UploadControl>>,
         abort: tokio::task::AbortHandle,
     },
     Discarding,
@@ -118,11 +120,12 @@ impl ServerStreams {
         &mut self,
         stream_id: u32,
         tx: mpsc::Sender<Result<Bytes>>,
+        upload: watch::Receiver<Option<UploadControl>>,
         abort: tokio::task::AbortHandle,
     ) {
         if let Some(prev) = self
             .entries
-            .insert(stream_id, StreamSink::Open { tx, abort })
+            .insert(stream_id, StreamSink::Open { tx, upload, abort })
         {
             if matches!(prev, StreamSink::Discarding) {
                 self.discarding_count -= 1;
@@ -194,15 +197,37 @@ impl ServerStreams {
 async fn deliver_server_stream_frame(
     tx: &mpsc::Sender<Result<Bytes>>,
     payload: Bytes,
+    mut upload: watch::Receiver<Option<UploadControl>>,
 ) -> std::result::Result<(), bool> {
     match tx.try_send(Ok(payload)) {
         Ok(()) => Ok(()),
         Err(mpsc::error::TrySendError::Closed(_)) => Err(false),
         Err(mpsc::error::TrySendError::Full(item)) => {
-            match tokio::time::timeout(READER_BACKPRESSURE_TIMEOUT, tx.send(item)).await {
+            let send = tx.send(item);
+            tokio::pin!(send);
+            // Ordinary buffered reads retain their short isolation bound.
+            // If streaming admission starts while the queue is already full,
+            // switch the same pending send to the shared upload lifetime.
+            let control = tokio::select! {
+                biased;
+                activated = upload.wait_for(Option::is_some) => {
+                    match activated.ok().and_then(|value| value.clone()) {
+                        Some(control) => control,
+                        None => return Err(false),
+                    }
+                }
+                result = tokio::time::timeout(READER_BACKPRESSURE_TIMEOUT, &mut send) => {
+                    return match result {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(_)) => Err(false),
+                        Err(_) => Err(true),
+                    };
+                }
+            };
+            match control.run(send).await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(_)) => Err(false),
-                Err(_) => Err(true),
+                Err(err) => Err(err.kind() == std::io::ErrorKind::TimedOut),
             }
         }
     }
@@ -234,6 +259,7 @@ impl ServerMuxConn {
         stopping: &mut watch::Receiver<bool>,
     ) -> bool {
         let mut read_buf = BytesMut::new();
+        let sched = self.sched.clone();
         loop {
             if !self.reap_finished_tasks() || self.sched.is_closed() {
                 return false;
@@ -261,17 +287,25 @@ impl ServerMuxConn {
                 }
                 continue;
             };
-            let keep_open = if let Some(sink) = self.active_streams.get(hdr.stream_id) {
-                self.handle_existing_stream_frame(sink, &hdr, payload, lease)
-                    .await
-            } else if hdr.is_error() {
-                drop(lease);
-                if let Some(abort) = self.response_aborts.lock().remove(&hdr.stream_id) {
-                    abort.abort();
-                }
-                hdr.is_fin() || self.active_streams.mark_discarding(hdr.stream_id)
-            } else {
-                self.handle_new_stream_frame(hdr, payload, lease).await
+            // A saturated paced queue may wait longer than a socket read.
+            // Shutdown and writer failure must still interrupt that wait.
+            let keep_open = tokio::select! {
+                biased;
+                _ = crate::http_server::wait_for_shutdown_signal(stopping) => return true,
+                _ = sched.closed() => return false,
+                keep_open = async {
+                    if let Some(sink) = self.active_streams.get(hdr.stream_id) {
+                        self.handle_existing_stream_frame(sink, &hdr, payload, lease).await
+                    } else if hdr.is_error() {
+                        drop(lease);
+                        if let Some(abort) = self.response_aborts.lock().remove(&hdr.stream_id) {
+                            abort.abort();
+                        }
+                        hdr.is_fin() || self.active_streams.mark_discarding(hdr.stream_id)
+                    } else {
+                        self.handle_new_stream_frame(hdr, payload, lease).await
+                    }
+                } => keep_open,
             };
             if !keep_open {
                 return false;
@@ -336,7 +370,7 @@ impl ServerMuxConn {
                     self.active_streams.remove(hdr.stream_id);
                 }
             }
-            StreamSink::Open { tx, abort } => {
+            StreamSink::Open { tx, upload, abort } => {
                 if hdr.is_error() {
                     drop(lease);
                     abort.abort();
@@ -346,7 +380,7 @@ impl ServerMuxConn {
                         return false;
                     }
                 } else if !payload.is_empty() {
-                    let delivered = deliver_server_stream_frame(&tx, payload).await;
+                    let delivered = deliver_server_stream_frame(&tx, payload, upload).await;
                     drop(lease);
                     match delivered {
                         Ok(()) => {
@@ -456,18 +490,11 @@ impl ServerMuxConn {
         drop(lease);
 
         let eof = hdr.is_fin() && first_body_empty && req_head.declared_len.is_none_or(|n| n == 0);
-        let abort = self.spawn_rpc_task(
-            hdr,
-            req_head.path,
-            headers,
-            InboundBody::Mux {
-                declared_len: req_head.declared_len,
-                rx,
-                eof,
-            },
-        );
+        let (body, upload) = InboundBody::mux(req_head.declared_len, rx, eof);
+        let abort = self.spawn_rpc_task(hdr, req_head.path, headers, body);
         if !hdr.is_fin() {
-            self.active_streams.insert_open(hdr.stream_id, tx, abort);
+            self.active_streams
+                .insert_open(hdr.stream_id, tx, upload, abort);
         } else {
             drop(tx);
         }
@@ -603,20 +630,55 @@ mod tests {
         streams.remove(1);
         assert!(streams.mark_discarding(MAX_DISCARDING_STREAMS as u32 + 1));
 
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, rx) = mpsc::channel(4);
+        let (_body, upload) = InboundBody::mux(None, rx, false);
         for i in 0..4u8 {
             assert!(
-                deliver_server_stream_frame(&tx, Bytes::from(vec![i; 16]))
+                deliver_server_stream_frame(&tx, Bytes::from(vec![i; 16]), upload.clone())
                     .await
                     .is_ok()
             );
         }
         let t0 = tokio::time::Instant::now();
         assert_eq!(
-            deliver_server_stream_frame(&tx, Bytes::from(vec![9u8; 16])).await,
+            deliver_server_stream_frame(&tx, Bytes::from(vec![9u8; 16]), upload).await,
             Err(true)
         );
         assert!(t0.elapsed() < Duration::from_millis(250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_ingress_queue_observes_upload_activation_progress_and_expiry() {
+        let (tx, rx) = mpsc::channel(1);
+        let (mut body, upload) = InboundBody::mux(None, rx, false);
+        tx.try_send(Ok(Bytes::from_static(b"first"))).unwrap();
+        let pending = tokio::spawn({
+            let tx = tx.clone();
+            let upload = upload.clone();
+            async move { deliver_server_stream_frame(&tx, Bytes::from_static(b"second"), upload).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(READER_BACKPRESSURE_TIMEOUT / 2).await;
+        let timeout = Duration::from_millis(200);
+        let control = body.upload_control(timeout);
+        // The queue cannot drain a complete frame yet, but the storage
+        // consumer receives successive bandwidth grants.
+        for _ in 0..4 {
+            tokio::time::advance(timeout / 2).await;
+            control.progress().unwrap();
+            assert!(!pending.is_finished());
+        }
+        assert_eq!(body.next_chunk().await.unwrap().unwrap(), b"first"[..]);
+        assert_eq!(pending.await.unwrap(), Ok(()));
+        let pending = tokio::spawn(async move {
+            deliver_server_stream_frame(&tx, Bytes::from_static(b"third"), upload).await
+        });
+        tokio::task::yield_now().await;
+        // No more grants: the one full queue expires and the reader can
+        // discard this stream without discarding any other stream.
+        tokio::time::advance(timeout + Duration::from_millis(1)).await;
+        assert_eq!(pending.await.unwrap(), Err(true));
+        assert_eq!(body.next_chunk().await.unwrap().unwrap(), b"second"[..]);
     }
 
     #[test]

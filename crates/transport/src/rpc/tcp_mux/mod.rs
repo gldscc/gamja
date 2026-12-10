@@ -17,4 +17,5 @@ use std::time::Duration;
 
 pub(crate) const MAX_CONCURRENT_STREAMS: usize = 1024;
 pub(crate) const MAX_DISCARDING_STREAMS: usize = 2048;
+/// Isolation bound for buffered request and response consumers; admitted uploads use UploadControl.
 pub(crate) const READER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(50);

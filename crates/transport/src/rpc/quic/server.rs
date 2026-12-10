@@ -182,14 +182,7 @@ async fn serve_quic_stream(
         }
         drop(tx);
         let eof = first_body_empty && req_head.declared_len.is_none_or(|n| n == 0);
-        (
-            InboundBody::Mux {
-                declared_len: req_head.declared_len,
-                rx,
-                eof,
-            },
-            None,
-        )
+        (InboundBody::mux(req_head.declared_len, rx, eof).0, None)
     } else {
         let (tx, rx) = mpsc::channel(4);
         let gate = credit_gate.clone();
@@ -234,11 +227,7 @@ async fn serve_quic_stream(
             }
         });
         (
-            InboundBody::Mux {
-                declared_len: req_head.declared_len,
-                rx,
-                eof: false,
-            },
+            InboundBody::mux(req_head.declared_len, rx, false).0,
             Some(handle),
         )
     };

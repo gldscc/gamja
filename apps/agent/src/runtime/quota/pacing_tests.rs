@@ -21,12 +21,13 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct ControlledClock {
     now: AtomicU64,
     stalled: AtomicBool,
+    wall_wait: AtomicBool,
     waiting: tokio::sync::Notify,
 }
 
@@ -35,6 +36,7 @@ impl ControlledClock {
         Arc::new(Self {
             now: AtomicU64::new(start_ms),
             stalled: AtomicBool::new(false),
+            wall_wait: AtomicBool::new(false),
             waiting: tokio::sync::Notify::new(),
         })
     }
@@ -57,6 +59,9 @@ impl PacingClock for ControlledClock {
             self.waiting.notify_one();
             std::thread::sleep(delay);
         } else {
+            if self.wall_wait.load(Ordering::Acquire) {
+                std::thread::sleep(delay);
+            }
             self.advance(u64::try_from(delay.as_millis()).unwrap());
         }
     }
@@ -489,6 +494,98 @@ fn file_stream_paces_to_eof_and_hard_quota_refusal_does_not_wait() -> Result<()>
     assert_eq!(fix.quota.enforcer().reserved_bytes(&scope), 0);
     assert_eq!(fix.quota.hard_rejections_total(), 1);
     Ok(())
+}
+
+#[test]
+fn real_tcp_mux_upload_survives_saturated_ingress_during_quota_progress() -> Result<()> {
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const FRAME: usize = 1024;
+    // 160 frames exceed the 128-frame TCP ingress queue, even after the
+    // initial 8-frame bandwidth burst and the storage pump's buffered frames.
+    const RATE: u64 = 8 * FRAME as u64;
+    let payload = vec![0xAC; 160 * FRAME];
+    let mut rule = bw_quota("bucket:mux-paced", 100, RATE);
+    rule.limits.hard_bytes = 2 * payload.len() as u64;
+    let fix = fixture("mux-paced", &[rule])?;
+    let scope = QuotaScope::bucket("mux-paced");
+
+    struct FramedInput<'a>(&'a [u8]);
+    impl Read for FramedInput<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let cap = buf.len().min(FRAME);
+            self.0.read(&mut buf[..cap])
+        }
+    }
+
+    // The mux holds each frame's receive lease until its ingress send
+    // completes. Observe a real send blocked beyond the old 50 ms limit
+    // while the quota clock advances through successful refill/grant steps.
+    struct IngressLease {
+        clock: Arc<ControlledClock>,
+        observed: Arc<AtomicBool>,
+        acquired: Instant,
+        start_ms: u64,
+    }
+    impl Drop for IngressLease {
+        fn drop(&mut self) {
+            if self.acquired.elapsed() >= Duration::from_millis(75)
+                && self.clock.now_ms() > self.start_ms
+            {
+                self.observed.store(true, Ordering::Release);
+                // Once the physical boundary has been exercised, finish
+                // the remaining quota waits using the deterministic clock.
+                self.clock.wall_wait.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    let observed = Arc::new(AtomicBool::new(false));
+    fix.clock.wall_wait.store(true, Ordering::Release);
+    let mut config = transport::ServerConfig::loopback(0, TOKEN);
+    config.max_workers = 1;
+    config.io_worker_threads = Some(2);
+    config.request_timeout = Duration::from_secs(5);
+    config.memory_reserve = Some(Arc::new({
+        let clock = fix.clock.clone();
+        let observed = observed.clone();
+        move |bytes| -> Result<Box<dyn Send + Sync>> {
+            if bytes == FRAME {
+                Ok(Box::new(IngressLease {
+                    clock: clock.clone(),
+                    observed: observed.clone(),
+                    acquired: Instant::now(),
+                    start_ms: clock.now_ms(),
+                }))
+            } else {
+                Ok(Box::new(()))
+            }
+        }
+    }));
+    let server = transport::start_objects(config, fix.quota.wrap_objects(fix.objects.clone()), 1)?;
+    let mut config = transport::ClientConfig::new(server.address(), TOKEN);
+    config.timeout = Duration::from_secs(30);
+    // Plaintext loopback RPC uses TCP mux (QUIC requires TLS).
+    let client = transport::ObjectClient::with_config(config, 1)?;
+    let start = fix.clock.now_ms();
+    let committed = client.put_object(
+        fix.dataset,
+        "paced",
+        &mut FramedInput(&payload),
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    assert!(
+        observed.load(Ordering::Acquire),
+        "ingress queue never blocked across the old timeout"
+    );
+    assert_eq!(fix.clock.now_ms() - start, 19_000);
+    assert_published(&fix, committed.info(), &payload, &scope)?;
+    assert_eq!(
+        fix.quota.enforcer().usage(&scope)?.logical_bytes,
+        payload.len() as u64
+    );
+    assert!(!fix.quota.object_targets.is_held(fix.dataset, "paced"));
+    server.shutdown()
 }
 
 #[test]
