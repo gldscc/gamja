@@ -30,19 +30,17 @@ pub(super) fn resolve_object_created_at_ms(
 
 /// Union of every active, non-scheduled WORM lock across `shards`.
 ///
-/// Lock IDs are only unique within one shard `Store`, so records are never collapsed by
-/// `lock_id`: two shards holding the same ID for different targets each keep protecting their
-/// own target. Any shard read failure aborts the sweep (fail closed) instead of shrinking the
-/// protection set.
+/// Callers pass every mounted shard (`MicroStoreRouter::shards`), not only healthy ones: a fenced
+/// or draining shard still holds durable locks, so its records are read like any other. Lock IDs
+/// are only unique within one shard `Store`, so records are never collapsed by `lock_id`: two
+/// shards holding the same ID for different targets each keep protecting their own target. Any
+/// shard read failure aborts the caller (fail closed) instead of shrinking the protection set.
 pub(crate) fn collect_active_worm_locks(
     shards: &[Arc<MicroStoreShard>],
     now_ms: u64,
 ) -> Result<Vec<WormLockRecord>> {
     let mut active = Vec::new();
     for shard in shards {
-        if shard.is_fenced() || shard.is_draining() {
-            continue;
-        }
         active.extend(shard.list_worm_locks()?.into_iter().filter(|lock| {
             !lock.can_expire_at(now_ms) && lock.sealed_by != SCHEDULED_SNAPSHOT_SEALED_BY
         }));

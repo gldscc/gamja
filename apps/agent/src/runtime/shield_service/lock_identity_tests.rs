@@ -153,7 +153,7 @@ fn ilm_keeps_protecting_both_targets_of_a_same_id_lock_on_two_shards() -> Result
     agent.seal_on_shard(0, "dataset-10")?;
     agent.seal_on_shard(1, "dataset-20")?;
 
-    let active = collect_active_worm_locks(&agent.router.healthy_shards(), NOW_MS)?;
+    let active = collect_active_worm_locks(&agent.router.shards(), NOW_MS)?;
     assert_eq!(
         active.len(),
         2,

@@ -18,7 +18,8 @@ pub(super) const MAX_WORM_CAS_RETRIES: usize = 8;
 /// serialize multi-step staging and prefix cleanup for the same lock without false contention
 /// across unrelated lock IDs.
 ///
-/// Lock ordering: always acquired BEFORE `crate::branch::lock_catalog()` / `lock_overlay()`.
+/// Lock ordering: always acquired AFTER the seal side of [`super::fence`] and BEFORE
+/// `crate::branch::lock_catalog()` / `lock_overlay()`.
 pub(super) fn lock_worm_id(lock_id: &str) -> MutexGuard<'static, ()> {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in lock_id.as_bytes() {

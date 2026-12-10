@@ -1,0 +1,340 @@
+//! Regression tests for #1013: ILM expiration must approve each delete against the retention
+//! state current at execution time, never the stale decision captured during evaluation.
+
+use super::super::{AgentIlmRuntime, IlmTickReport};
+use crate::{catalog::Catalog, lifecycle::dataset::ResolvedDataset};
+use contracts::{
+    ObjectService,
+    containers::{Create, Directory, Kind, UploadActivity},
+    object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
+    ops::{IlmAction, IlmPolicy, IlmRule},
+    security_shield::WormLockTarget,
+};
+use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
+use parking_lot::Mutex;
+use pool::{IlmPlannedAction, MicroStoreRouter, SealWormSnapshotReq, approval::Owner};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const BUCKET: &str = "vault";
+const KEY: &str = "logs/old.bin";
+const DAY_SECS: u64 = 86_400;
+const LEGAL_HOLD: (&str, &str) = ("x-amz-object-lock-legal-hold", "ON");
+
+type Hook = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// Runs a one-shot retention mutation right after ILM evaluation lists the batch, i.e. after the
+/// plan's retention decision is fixed and before its deletes are approved.
+struct AfterListing {
+    inner: Arc<dyn ObjectService>,
+    hook: Mutex<Option<Hook>>,
+}
+
+impl ObjectService for AfterListing {
+    contracts::delegate_object_service!(
+        self => self.inner;
+        head_object, put_object, get_range, delete_object, rename_object,
+    );
+
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let page = self.inner.list_objects(dataset, prefix, after, limit)?;
+        if let Some(hook) = self.hook.lock().take() {
+            hook()?;
+        }
+        Ok(page)
+    }
+}
+
+struct NoUploads;
+
+impl UploadActivity for NoUploads {
+    fn has_pending(&self, _: DatasetId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+struct Node {
+    owner: Arc<Owner>,
+    router: Arc<MicroStoreRouter>,
+    catalog: Arc<Catalog>,
+    objects: Arc<dyn ObjectService>,
+}
+
+impl Node {
+    fn open(image: &Path) -> Result<Self> {
+        let owner = Arc::new(Owner::open_for_serving(
+            &[image.to_path_buf()],
+            volume::Limits::default(),
+        )?);
+        let router = Arc::new(MicroStoreRouter::for_primary_owner(owner.clone())?);
+        let catalog = Catalog::open(
+            owner.clone(),
+            Arc::clone(&router),
+            &toml::from_str("devices = []").unwrap(),
+            None,
+            Arc::new(NoUploads),
+        )?;
+        let objects = owner.pool().offline_user_objects();
+        Ok(Self {
+            owner,
+            router,
+            catalog,
+            objects,
+        })
+    }
+
+    fn ilm(&self, objects: Arc<dyn ObjectService>) -> Result<AgentIlmRuntime> {
+        let runtime = AgentIlmRuntime::new(
+            Arc::clone(&self.router),
+            self.owner.runtime().clone(),
+            self.catalog.clone(),
+            objects,
+            16,
+        );
+        runtime.sync_policies(&[expire_policy()])?;
+        Ok(runtime)
+    }
+
+    fn ilm_with_hook(&self, hook: Hook) -> Result<AgentIlmRuntime> {
+        self.ilm(Arc::new(AfterListing {
+            inner: self.objects.clone(),
+            hook: Mutex::new(Some(hook)),
+        }))
+    }
+
+    fn dataset(&self) -> Result<ResolvedDataset> {
+        let created = self.catalog.create(Create {
+            kind: Kind::Bucket,
+            name: BUCKET.into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        let dataset_id = DatasetId(created.dataset);
+        Ok(ResolvedDataset {
+            name: BUCKET.into(),
+            dataset_id,
+        })
+    }
+
+    fn seal(&self, lock_id: &str, now_ms: u64) -> Result<()> {
+        seal_on(&self.router, lock_id, now_ms)
+    }
+}
+
+fn seal_on(router: &MicroStoreRouter, lock_id: &str, now_ms: u64) -> Result<()> {
+    router
+        .primary_shard()
+        .worm_lock_store()
+        .seal_worm_snapshot(&SealWormSnapshotReq {
+            lock_id: lock_id.into(),
+            target: WormLockTarget {
+                scope: format!("bucket:{BUCKET}"),
+                snapshot_id: format!("snap-{lock_id}"),
+                branch_id: None,
+                base_generation: 1,
+                principal_id: "user:alice".into(),
+                reason: "retention published between ILM eval and execute".into(),
+            },
+            sealed_at_ms: now_ms,
+            retain_secs: 3600,
+            sealed_by: "controller".into(),
+            objects: Vec::new(),
+            pinned_receipts: Vec::new(),
+        })
+        .map(|_| ())
+}
+
+fn expire_policy() -> IlmPolicy {
+    IlmPolicy {
+        policy_id: "expire-vault".into(),
+        dataset: BUCKET.into(),
+        rules: vec![IlmRule {
+            id: "expire-old".into(),
+            prefix: "logs/".into(),
+            action: IlmAction::Expire { after_days: 30 },
+            enabled: true,
+        }],
+        updated_at_ms: 1_700_000_000_000,
+    }
+}
+
+fn meta(modified_secs: u64, extra: &[(&str, &str)]) -> Vec<u8> {
+    object_meta::encode(&ObjectMeta {
+        checksums: BTreeMap::new(),
+        content_encoding: None,
+        content_type: "application/octet-stream".into(),
+        etag: format!("etag-{modified_secs}"),
+        metadata: extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        modified: modified_secs,
+        sse_kms: None,
+        version: S3_METADATA_VERSION,
+    })
+    .unwrap()
+}
+
+/// Write one expirable object and return it with a tick time 40 days past its creation.
+fn put_expirable(node: &Node, dataset: &ResolvedDataset) -> Result<(ObjectInfo, u64)> {
+    let created_secs = model::time::now_secs();
+    let info = node.objects.put_object_bytes(
+        dataset.dataset_id,
+        KEY,
+        b"protected-body",
+        ObjectCondition::Missing,
+        &meta(created_secs, &[]),
+    )?;
+    Ok((info, (created_secs + 40 * DAY_SECS) * 1000))
+}
+
+fn image(dir: &Path) -> Result<PathBuf> {
+    let image = dir.join("ilm-retention.img");
+    drop(pool::Pool::create_image(
+        &image,
+        32 << 20,
+        volume::Limits::default(),
+    )?);
+    Ok(image)
+}
+
+fn has_legal_hold(info: &ObjectInfo) -> bool {
+    object_meta::decode(&info.application_metadata)
+        .ok()
+        .flatten()
+        .is_some_and(|m| {
+            m.metadata
+                .iter()
+                .any(|(k, v)| k == LEGAL_HOLD.0 && v == LEGAL_HOLD.1)
+        })
+}
+
+#[test]
+fn worm_lock_sealed_after_evaluation_keeps_the_live_entry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = Node::open(&image(dir.path())?)?;
+    let dataset = node.dataset()?;
+    let (before, now_ms) = put_expirable(&node, &dataset)?;
+
+    let router = Arc::clone(&node.router);
+    let ilm = node.ilm_with_hook(Box::new(move || {
+        seal_on(&router, "worm-after-eval", now_ms)
+    }))?;
+    let report = ilm.tick_at(now_ms, None)?;
+
+    assert_eq!(report.skipped_worm, 1, "{report:?}");
+    assert_eq!(report.expired_objects, 0, "{report:?}");
+    let live = node.objects.head_object(dataset.dataset_id, KEY)?;
+    assert_eq!(live.version, before.version);
+    Ok(())
+}
+
+#[test]
+fn legal_hold_published_after_evaluation_conflicts_the_stale_delete() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = Node::open(&image(dir.path())?)?;
+    let dataset = node.dataset()?;
+    let (before, now_ms) = put_expirable(&node, &dataset)?;
+
+    let objects = node.objects.clone();
+    let dataset_id = dataset.dataset_id;
+    let ilm = node.ilm_with_hook(Box::new(move || {
+        objects
+            .put_object_bytes(
+                dataset_id,
+                KEY,
+                b"protected-body",
+                ObjectCondition::Version(before.version),
+                &meta(model::time::now_secs(), &[LEGAL_HOLD]),
+            )
+            .map(|_| ())
+    }))?;
+    let report = ilm.tick_at(now_ms, None)?;
+
+    assert_eq!(report.skipped_conflict, 1, "{report:?}");
+    assert_eq!(report.expired_objects, 0, "{report:?}");
+    let live = node.objects.head_object(dataset.dataset_id, KEY)?;
+    assert_ne!(live.version, before.version);
+    assert!(has_legal_hold(&live));
+
+    // The next sweep evaluates the current hold and leaves the entry live.
+    let report = ilm.tick_at(now_ms, None)?;
+    assert_eq!(report.skipped_worm, 1, "{report:?}");
+    assert!(has_legal_hold(
+        &node.objects.head_object(dataset.dataset_id, KEY)?
+    ));
+    Ok(())
+}
+
+#[test]
+fn expiry_approved_before_a_seal_stays_deleted_and_the_seal_still_commits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = Node::open(&image(dir.path())?)?;
+    let dataset = node.dataset()?;
+    let (_, now_ms) = put_expirable(&node, &dataset)?;
+
+    let report = node.ilm(node.objects.clone())?.tick_at(now_ms, None)?;
+    assert_eq!(report.expired_objects, 1, "{report:?}");
+    node.seal("worm-after-expiry", now_ms)?;
+
+    assert!(matches!(
+        node.objects.head_object(dataset.dataset_id, KEY),
+        Err(Error::NotFound)
+    ));
+    let locks = node.router.primary_shard().list_worm_locks()?;
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].lock_id, "worm-after-expiry");
+    Ok(())
+}
+
+#[test]
+fn stale_plan_executed_after_restart_rechecks_the_durable_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = image(dir.path())?;
+    let (dataset, before, now_ms) = {
+        let node = Node::open(&image)?;
+        let dataset = node.dataset()?;
+        let (before, now_ms) = put_expirable(&node, &dataset)?;
+        node.seal("worm-before-restart", now_ms)?;
+        (dataset, before, now_ms)
+    };
+
+    // The plan was decided before the lock existed; it is executed by the restarted node.
+    let node = Node::open(&image)?;
+    let ilm = node.ilm(node.objects.clone())?;
+    let mut report = IlmTickReport::default();
+    ilm.execute_expirations(
+        &expire_policy(),
+        &dataset,
+        &[IlmPlannedAction {
+            dataset_id: dataset.dataset_id.0,
+            key: KEY.into(),
+            rule_id: "expire-old".into(),
+            age_days: 40,
+            size_bytes: before.size,
+        }],
+        &BTreeMap::from([(KEY.to_owned(), before.version)]),
+        now_ms,
+        &mut report,
+    )?;
+
+    assert_eq!(report.skipped_worm, 1, "{report:?}");
+    assert_eq!(report.expired_objects, 0, "{report:?}");
+    assert_eq!(
+        node.objects.head_object(dataset.dataset_id, KEY)?.version,
+        before.version
+    );
+    Ok(())
+}
