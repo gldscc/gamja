@@ -55,13 +55,6 @@ impl PrepareJob {
     }
 }
 
-struct AbortJob {
-    table_id: TableId,
-    tx_id: TransactId,
-    partition_id: PartitionId,
-    port: Arc<dyn TablePort>,
-}
-
 pub enum PrepareFailure {
     Cancel(Tx2pcCancelKind, String),
     Request(model::Error),
@@ -158,10 +151,12 @@ pub(super) fn prepare_parallel(
         match model::exec::global_fanout_pool().map(jobs, run_prepare_job) {
             Ok(slots) => slots,
             Err(_) => {
-                let _ = abort_all(&attempted);
-                return Err(Tx2pcError::OutcomeUnknown(
-                    "2PC prepare fan-out failed; attempted participants aborted".to_owned(),
-                ));
+                let msg = if abort_all(&attempted) {
+                    "2PC prepare fan-out failed; attempted participants aborted"
+                } else {
+                    "2PC prepare fan-out failed and participant abort was not confirmed; item locks may persist"
+                };
+                return Err(Tx2pcError::OutcomeUnknown(msg.to_owned()));
             }
         }
     };
@@ -213,13 +208,8 @@ pub(super) fn prepare_parallel(
         || request_failure.is_some()
         || panicked
     {
-        let _ = abort_all(&prepared);
-        if !abort_all(&indeterminate) {
-            return Err(Tx2pcError::OutcomeUnknown(
-                "2PC prepare outcome unknown and its abort failed; item locks may persist"
-                    .to_owned(),
-            ));
-        }
+        prepared.extend(indeterminate);
+        abort_all_confirmed(&prepared)?;
         if !moved_tables.is_empty() {
             return Err(Tx2pcError::PartitionMoved(
                 moved_tables.into_iter().collect(),
@@ -310,41 +300,40 @@ fn commit_entry_with_retry(entry: &PreparedEntry) -> std::result::Result<(), mod
     }
 }
 
+/// Aborts every participant that may hold a prepared lock through one canonical path;
+/// returns `OutcomeUnknown` whenever any abort is not confirmed so callers never treat
+/// an incomplete rollback as a clean cancel or retry after a partition move.
+fn abort_all_confirmed(entries: &[PreparedEntry]) -> std::result::Result<(), Tx2pcError> {
+    if abort_all(entries) {
+        Ok(())
+    } else {
+        Err(Tx2pcError::OutcomeUnknown(
+            "2PC prepare failed and participant abort was not confirmed; item locks may persist"
+                .to_owned(),
+        ))
+    }
+}
+
+fn abort_entry(entry: &PreparedEntry) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        entry.port.abort_transact(&AbortTransactReq {
+            table_id: entry.table_id,
+            tx_id: entry.tx_id,
+            partition_id: entry.partition_id,
+        })
+    }))
+    .is_ok_and(|res| res.is_ok())
+}
+
 /// Abort every entry in parallel; returns `true` only when every abort was confirmed.
 fn abort_all(entries: &[PreparedEntry]) -> bool {
-    let abort = |entry: &PreparedEntry| {
-        entry
-            .port
-            .abort_transact(&AbortTransactReq {
-                table_id: entry.table_id,
-                tx_id: entry.tx_id,
-                partition_id: entry.partition_id,
-            })
-            .is_ok()
-    };
     match entries {
         [] => true,
-        [entry] => abort(entry),
+        [entry] => abort_entry(entry),
         _ => {
-            let jobs: Vec<AbortJob> = entries
-                .iter()
-                .map(|entry| AbortJob {
-                    table_id: entry.table_id,
-                    tx_id: entry.tx_id,
-                    partition_id: entry.partition_id,
-                    port: Arc::clone(&entry.port),
-                })
-                .collect();
+            let jobs: Vec<PreparedEntry> = entries.to_vec();
             model::exec::global_fanout_pool()
-                .map(jobs, |job| {
-                    job.port
-                        .abort_transact(&AbortTransactReq {
-                            table_id: job.table_id,
-                            tx_id: job.tx_id,
-                            partition_id: job.partition_id,
-                        })
-                        .is_ok()
-                })
+                .map(jobs, |entry| abort_entry(&entry))
                 .is_ok_and(|results| results.into_iter().all(|ok| ok))
         }
     }

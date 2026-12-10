@@ -8,6 +8,8 @@
 //!   and bounded-retry parallel Phase-2 commit.
 
 mod phases;
+#[cfg(test)]
+mod tests;
 
 pub use phases::PrepareFailure;
 
@@ -76,7 +78,7 @@ pub enum Tx2pcError {
     },
     /// Request-level non-cancellation error (e.g. `NotFound`, `Unauthorized`, `IdempotencyMismatch`).
     Request(Error),
-    /// Phase-1 or Phase-2 outcome is unknown (indeterminate abort failed, fan-out failed, or commit failed).
+    /// Phase-1 or Phase-2 outcome is unknown (participant abort failed, fan-out failed, or commit failed).
     OutcomeUnknown(String),
     /// Internal coordinator or participant worker panic after cleanup.
     Internal(String),

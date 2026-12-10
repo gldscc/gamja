@@ -797,8 +797,19 @@ fn abort_transport_failure_still_rolls_back_healthy_participants() {
                 .collect(),
         })
         .unwrap_err();
-    assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
+    assert_eq!(err.code, DynamoErrorCode::InternalServerError);
+    assert!(err.cancellation_reasons.is_empty());
 
+    // Partition 1's abort failed with an I/O error before applying, so its prepared lock persists.
+    {
+        let p1 = cluster.port(PartitionId(1));
+        let st = p1.st.lock().unwrap();
+        assert_eq!((st.commit_calls, st.abort_calls), (0, 1));
+        assert!(
+            !st.prepared.is_empty() && !st.row_locks.is_empty(),
+            "failed abort on prepared participant p1 must leave its residual lock observable"
+        );
+    }
     // Partition 2 is healthy and MUST still be aborted and have its lock released despite p1 abort I/O failure.
     {
         let p2 = cluster.port(PartitionId(2));
