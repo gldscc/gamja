@@ -1,6 +1,7 @@
 // Test-only fixtures loaded exclusively under `#[cfg(test)] mod orphan_gc_tests`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod harness;
+mod reverse_scrub;
 
 use self::harness::{
     ReplicatedNode, cluster_targets, count_raw_pending_delete_kv_keys, has_shard,

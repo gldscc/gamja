@@ -363,8 +363,8 @@ impl OrphanShardGc {
     ///
     /// Executes in two strict phases:
     /// - **Phase 1 (Read-Only Classification)**: verifies EVERY local shard against local
-    ///   `StripeDir` (or owner's `describe_slab` for peer-created slabs). If ANY peer reference
-    ///   lookup fails, returns `Err` immediately and deletes **NOTHING**.
+    ///   `StripeDir` (or the owner's `describe_slab` for peer-created slabs). An ownership
+    ///   header read or peer lookup failure returns `Err` before any deletion.
     /// - **Phase 2 (Deletion)**: deletes ONLY shards that are BOTH unreferenced AND older than
     ///   `config.grace_window_ms` (`now_ms >= modified_ms + grace_window_ms`).
     pub fn reverse_scrub_local(
@@ -396,28 +396,26 @@ impl OrphanShardGc {
                         .is_some_and(|s| s.replica == entry.replica.0);
                 } else if (entry.slab_id.0 >> 32) as u32 != local_prefix {
                     // Shard may belong to a peer-owned slab whose `StripeDir` lives on its primary.
-                    // Fail closed if we cannot read the header or reach the primary peer!
-                    if let Ok(seg_hdr) = local.read_local_segment_header(
+                    let seg_hdr = local.read_local_segment_header(
                         entry.replica,
                         entry.slab_id,
                         entry.shard_index,
-                    ) {
-                        let primary = ReplicaId(seg_hdr.location.primary_replica);
-                        if primary != entry.replica {
-                            let peer_loc = match peer_loc_cache.entry((primary, entry.slab_id)) {
-                                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                                std::collections::btree_map::Entry::Vacant(v) => {
-                                    let payload =
-                                        fabric.transport().describe_slab(primary, entry.slab_id)?;
-                                    v.insert(payload.map(|p| p.location))
-                                }
-                            };
-                            referenced = peer_loc.as_ref().is_some_and(|loc| {
-                                loc.shards
-                                    .get(usize::from(entry.shard_index))
-                                    .is_some_and(|s| s.replica == entry.replica.0)
-                            });
-                        }
+                    )?;
+                    let primary = ReplicaId(seg_hdr.location.primary_replica);
+                    if primary != entry.replica {
+                        let peer_loc = match peer_loc_cache.entry((primary, entry.slab_id)) {
+                            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(v) => {
+                                let payload =
+                                    fabric.transport().describe_slab(primary, entry.slab_id)?;
+                                v.insert(payload.map(|p| p.location))
+                            }
+                        };
+                        referenced = peer_loc.as_ref().is_some_and(|loc| {
+                            loc.shards
+                                .get(usize::from(entry.shard_index))
+                                .is_some_and(|s| s.replica == entry.replica.0)
+                        });
                     }
                 }
 
