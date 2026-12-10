@@ -1417,13 +1417,21 @@ mod tests {
             .unwrap();
         assert_eq!(signed_clamped.credentials.expiration, now + 1800);
 
-        // Shared validation errors match across service, signed-caller, and web-identity paths.
-        struct InvalidCase {
-            role_arn: &'static str,
-            session_name: &'static str,
+        let expected_bad_policy_msg =
+            match contracts::authz::compile_policy("{bad", contracts::authz::PolicyKind::Session) {
+                Err(Error::InvalidArgument(msg)) => msg,
+                other => panic!("expected InvalidArgument from compile_policy, got {other:?}"),
+            };
+
+        // Shared field validation and path-specific error/precedence contracts across
+        // service, signed-caller, and web-identity entry points.
+        struct InvalidCase<'a> {
+            role_arn: &'a str,
+            session_name: &'a str,
             duration_seconds: Option<u64>,
-            policy_json: Option<&'static str>,
-            expected_msg: &'static str,
+            policy_json: Option<&'a str>,
+            assume_expected_msg: &'a str,
+            web_expected_msg: &'a str,
         }
         let cases = [
             InvalidCase {
@@ -1431,35 +1439,90 @@ mod tests {
                 session_name: "valid-sess",
                 duration_seconds: Some(900),
                 policy_json: None,
-                expected_msg: "invalid STS RoleArn",
+                assume_expected_msg: "invalid STS RoleArn",
+                web_expected_msg: "ARN must begin with 'arn:'",
+            },
+            InvalidCase {
+                role_arn: "arn:gamja:s3:::not-a-role",
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                policy_json: None,
+                assume_expected_msg: "invalid STS RoleArn",
+                web_expected_msg: "expected IAM role ARN",
+            },
+            InvalidCase {
+                role_arn: "arn:gamja:iam::root:user/alice",
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                policy_json: None,
+                assume_expected_msg: "invalid STS RoleArn",
+                web_expected_msg: "unsupported IAM ARN resource",
+            },
+            InvalidCase {
+                role_arn: "arn:gamja:iam::root:policy/read-only",
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                policy_json: None,
+                assume_expected_msg: "invalid STS RoleArn",
+                web_expected_msg: "expected IAM role/<name> ARN",
             },
             InvalidCase {
                 role_arn: capped_arn,
                 session_name: "x",
                 duration_seconds: Some(900),
                 policy_json: None,
-                expected_msg: "invalid STS duration or role session name",
+                assume_expected_msg: "invalid STS duration or role session name",
+                web_expected_msg: "invalid STS duration or role session name",
             },
             InvalidCase {
                 role_arn: capped_arn,
                 session_name: "valid-sess",
                 duration_seconds: Some(crate::authz::MIN_SESSION_SECS - 1),
                 policy_json: None,
-                expected_msg: "invalid STS duration or role session name",
+                assume_expected_msg: "invalid STS duration or role session name",
+                web_expected_msg: "invalid STS duration or role session name",
             },
             InvalidCase {
                 role_arn: capped_arn,
                 session_name: "valid-sess",
                 duration_seconds: Some(crate::authz::MAX_SESSION_SECS + 1),
                 policy_json: None,
-                expected_msg: "invalid STS duration or role session name",
+                assume_expected_msg: "invalid STS duration or role session name",
+                web_expected_msg: "invalid STS duration or role session name",
             },
             InvalidCase {
                 role_arn: capped_arn,
                 session_name: "valid-sess",
                 duration_seconds: Some(900),
                 policy_json: Some("{bad"),
-                expected_msg: "",
+                assume_expected_msg: &expected_bad_policy_msg,
+                web_expected_msg: &expected_bad_policy_msg,
+            },
+            // Multi-invalid-field precedence: AssumeRole validates ARN first, whereas
+            // web-identity validates session name -> session policy -> ARN.
+            InvalidCase {
+                role_arn: "not-a-role",
+                session_name: "x",
+                duration_seconds: Some(900),
+                policy_json: Some("{bad"),
+                assume_expected_msg: "invalid STS RoleArn",
+                web_expected_msg: "invalid STS duration or role session name",
+            },
+            InvalidCase {
+                role_arn: "not-a-role",
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                policy_json: Some("{bad"),
+                assume_expected_msg: "invalid STS RoleArn",
+                web_expected_msg: &expected_bad_policy_msg,
+            },
+            InvalidCase {
+                role_arn: capped_arn,
+                session_name: "x",
+                duration_seconds: Some(900),
+                policy_json: Some("{bad"),
+                assume_expected_msg: "invalid STS duration or role session name",
+                web_expected_msg: "invalid STS duration or role session name",
             },
         ];
 
@@ -1468,7 +1531,8 @@ mod tests {
             session_name,
             duration_seconds,
             policy_json,
-            expected_msg,
+            assume_expected_msg,
+            web_expected_msg,
         } in cases
         {
             let svc_err = auth
@@ -1521,21 +1585,56 @@ mod tests {
                 .await
                 .unwrap_err();
 
-            for (label, err) in [
-                ("service", svc_err),
-                ("signed-caller", signed_err),
-                ("web-identity", web_err),
+            for (label, err, expected_msg) in [
+                ("service", svc_err, assume_expected_msg),
+                ("signed-caller", signed_err, assume_expected_msg),
+                ("web-identity", web_err, web_expected_msg),
             ] {
                 match err {
                     Error::InvalidArgument(msg) => {
-                        if !expected_msg.is_empty() {
-                            assert_eq!(msg, expected_msg, "{label} error message mismatch");
-                        }
+                        assert_eq!(msg, expected_msg, "{label} error message mismatch");
                     }
                     other => panic!("expected InvalidArgument for {label}, got {other:?}"),
                 }
             }
         }
+
+        // Policy validation precedes ExternalId validation for service and signed-caller paths.
+        let svc_policy_before_ext = auth
+            .assume_role_as_service_at(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: capped_arn,
+                    role_session_name: "valid-sess",
+                    policy_json: Some("{bad"),
+                    external_id: Some(""),
+                    ..AssumeRoleRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap_err();
+        let signed_policy_before_ext = auth
+            .assume_role_with_session_at(
+                &base.credentials.access_key_id,
+                &caller_session,
+                AssumeRoleRequest {
+                    role_arn: capped_arn,
+                    role_session_name: "valid-sess",
+                    policy_json: Some("{bad"),
+                    external_id: Some(""),
+                    ..AssumeRoleRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(svc_policy_before_ext, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
+        );
+        assert!(
+            matches!(signed_policy_before_ext, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
+        );
 
         // ExternalId validation parity between service and signed-caller paths.
         for bad_ext in ["", "bad\nid"] {
