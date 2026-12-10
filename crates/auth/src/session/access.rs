@@ -31,7 +31,7 @@ impl Authority {
         let action_owned = action.to_owned();
         let empty_tags = BTreeMap::new();
 
-        tokio::task::spawn_blocking(move || {
+        self.run_state_blocking("role lookup worker failed", move || {
             let mut ns_cursor = None;
             let mut ns_seen = 0usize;
             let mut selected: Option<RoleRecord> = None;
@@ -97,7 +97,6 @@ impl Authority {
             Ok(selected)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("role lookup worker failed".into()))?
     }
 
     pub(crate) async fn principal_access(
