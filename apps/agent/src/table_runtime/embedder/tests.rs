@@ -288,6 +288,7 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
 
     let l3 = TcpListener::bind("127.0.0.1:0")?;
     let a3 = l3.local_addr()?;
+    let (release_timeout_tx, release_timeout_rx) = std::sync::mpsc::channel::<()>();
     let s3 = std::thread::spawn(move || {
         for r in [
             "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/meta\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredirect".into(),
@@ -317,10 +318,12 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         }
         let (mut st, _) = l3.accept().unwrap();
         let _ = read_req(&mut st);
-        std::thread::sleep(Duration::from_millis(250));
+        let _ = release_timeout_rx.recv();
     });
-    let le = HttpChunkEmbedder::new(&ecfg(format!("http://{a3}/v1/embeddings"), None, 2), handle)?
-        .with_timeout(Duration::from_millis(80));
+    let le = HttpChunkEmbedder::new(
+        &ecfg(format!("http://{a3}/v1/embeddings"), None, 2),
+        handle.clone(),
+    )?;
     let r_err = le.embed_batch(&["r"]).unwrap_err();
     assert!(matches!(r_err, Error::Backend(_)) && r_err.to_string().contains("HTTP 302"));
     assert!(matches!(
@@ -339,7 +342,11 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         le.embed_batch(&["a", "b"]),
         Err(Error::InvalidArgument(_))
     ));
-    assert!(matches!(le.embed_batch(&["t"]), Err(Error::Backend(_))));
+    let te = HttpChunkEmbedder::new(&ecfg(format!("http://{a3}/v1/embeddings"), None, 2), handle)?
+        .with_timeout(Duration::from_millis(80));
+    let t_err = te.embed_batch(&["t"]).unwrap_err();
+    drop(release_timeout_tx);
+    assert!(matches!(t_err, Error::Backend(_)) && t_err.to_string().contains("timed out"));
     s3.join().unwrap();
     Ok(())
 }
