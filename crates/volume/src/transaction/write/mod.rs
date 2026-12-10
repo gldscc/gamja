@@ -67,6 +67,7 @@ pub struct Transaction<'a> {
     overlay: overlay::Overlay,
     operations: usize,
     logical_bytes: usize,
+    reserved: WriteCost,
     appended_bytes: usize,
     dirty: bool,
     failed: bool,
@@ -102,8 +103,8 @@ impl Transaction<'_> {
         let limit = self.limits().write_limit();
         let used = self.write_cost();
         let remaining = WriteCost {
-            operations: limit.operations - used.operations,
-            bytes: limit.bytes - used.bytes,
+            operations: limit.operations.saturating_sub(used.operations),
+            bytes: limit.bytes.saturating_sub(used.bytes),
         };
         if let Err(error) = (WriteCost {
             operations: 1,
@@ -148,13 +149,18 @@ impl Transaction<'_> {
     }
 
     pub fn operations(&self) -> usize {
-        self.operations
+        self.operations.saturating_add(self.reserved.operations)
     }
     pub fn write_cost(&self) -> WriteCost {
         WriteCost {
-            operations: self.operations,
-            bytes: self.logical_bytes,
+            operations: self.operations.saturating_add(self.reserved.operations),
+            bytes: self.logical_bytes.saturating_add(self.reserved.bytes),
         }
+    }
+    /// Reserve write-budget headroom for internal tail work (such as journal override
+    /// retirement) so caller-side budget checks and `run()` enforcement account for it.
+    pub(crate) fn set_reserved_write_cost(&mut self, reserved: WriteCost) {
+        self.reserved = reserved;
     }
     pub fn appended_bytes(&self) -> usize {
         self.appended_bytes

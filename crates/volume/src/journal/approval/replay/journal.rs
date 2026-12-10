@@ -3,11 +3,18 @@
 use super::{
     ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus,
     log::{durable_streams, log_end},
-    merge::{Replay, checkpoint_key, decode_checkpoint_cursor, merge},
+    merge::{
+        APPROVAL_CHECKPOINT_KEY_BYTES, Replay, checkpoint_key, decode_checkpoint_cursor, merge,
+    },
 };
-use crate::journal::{BUFFER_CHARGE, BarrierCounts, Record, SLOTS, Shard, format::Cursor};
+use crate::journal::{
+    BUFFER_CHARGE, BarrierCounts, Record, SLOTS, Shard,
+    format::{CHECKPOINT_KEY_BYTES, CURSOR_VALUE_BYTES, Cursor},
+    trim::head_delete_cost,
+};
 use crate::{
     Error, Result, Store, Transaction,
+    budget::WriteCost,
     fault::{WritePhase, must_fence},
 };
 #[allow(clippy::disallowed_types)]
@@ -18,6 +25,12 @@ use std::sync::{
 };
 
 static NEXT_JOURNAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Exact write cost of staging both lane cursors and the paired approval checkpoint cursor.
+const CHECKPOINT_TAIL_COST: WriteCost = WriteCost {
+    operations: 3,
+    bytes: 2 * (CHECKPOINT_KEY_BYTES + CURSOR_VALUE_BYTES) + APPROVAL_CHECKPOINT_KEY_BYTES + 16,
+};
 
 impl ApprovalJournal {
     /// Another checkpoint already holds the checkpoint lock (transient contention).
@@ -172,7 +185,10 @@ impl ApprovalJournal {
     ) -> Result<Checkpoint> {
         self.healthy()?;
         let store = &self.lanes[0].store;
-        if maximum == 0 || maximum.saturating_add(3) > store.limits().max_write_operations {
+        if maximum == 0
+            || maximum.saturating_add(CHECKPOINT_TAIL_COST.operations)
+                > store.limits().max_write_operations
+        {
             return Err(Error::InvalidArgument(
                 "approval checkpoint batch outside Store limits".into(),
             ));
@@ -204,16 +220,45 @@ impl ApprovalJournal {
         }
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
         let context = prepare(visible)?;
-        let mut writer = Some(store.begin_write()?);
+        let tx = store.begin_write()?;
+        let limit = store.limits().write_limit();
+        let mut pending_heads = [
+            self.lanes[0].pending_heads_through(&tx, visible[0])?,
+            self.lanes[1].pending_heads_through(&tx, visible[1])?,
+        ];
+        let mut writer = Some(tx);
         let (count, last_order, last_term, ends) =
-            merge(&mut streams, maximum, |lane, record, decision| {
-                if decision.is_barrier() {
-                    return Ok(true);
-                }
-                let tx = writer
+            merge(&mut streams, maximum, |payload, record, decision| {
+                let lane = payload.lane();
+                let seq = record.sequence();
+                let retire_count = pending_heads[lane]
+                    .iter()
+                    .take_while(|head| head.retire_at <= seq)
+                    .count();
+                let retire_cost = head_delete_cost(retire_count);
+                let mut tx = writer
                     .take()
                     .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
-                let (tx, applied) = apply(&context, tx, lane, record, decision)?;
+                if !(tx.write_cost() + retire_cost + CHECKPOINT_TAIL_COST).fits(limit) {
+                    writer = Some(tx);
+                    return Ok(false);
+                }
+                let (mut tx, applied) = if decision.is_barrier() {
+                    (tx, true)
+                } else {
+                    tx.set_reserved_write_cost(retire_cost);
+                    let (mut tx, applied) = apply(&context, tx, payload, record, decision)?;
+                    tx.set_reserved_write_cost(WriteCost::default());
+                    (tx, applied)
+                };
+                if applied {
+                    for _ in 0..retire_count {
+                        let head = pending_heads[lane].pop_front().ok_or_else(|| {
+                            Error::Corruption("missing planned batch-head override".into())
+                        })?;
+                        tx.delete(&head.key)?;
+                    }
+                }
                 writer = Some(tx);
                 Ok(applied)
             })?;
@@ -222,10 +267,22 @@ impl ApprovalJournal {
         }
         let mut tx = writer.ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
         for (index, shard) in self.lanes.iter().enumerate() {
-            shard.stage_checkpoint_cursor(&mut tx, starts[index], ends[index])?;
+            shard.stage_checkpoint_cursor_only(&mut tx, starts[index], ends[index])?;
+            debug_assert!(
+                ends[index].sequence == starts[index].sequence
+                    || shard
+                        .pending_heads_through(&tx, ends[index].sequence)?
+                        .is_empty()
+            );
         }
         let key = checkpoint_key(&self.lanes);
-        let (previous_order, previous_term) = decode_checkpoint_cursor(tx.get(&key)?.as_deref())?;
+        if tx.has_pending_prefix(&key) {
+            return Err(Error::corruption(
+                "approval checkpoint cursor modified during apply",
+            ));
+        }
+        let (previous_order, previous_term) =
+            decode_checkpoint_cursor(tx.get_committed(&key)?.as_deref())?;
         let new_order = previous_order.max(last_order);
         let new_term = previous_term.max(last_term);
         if new_term == 0 {
