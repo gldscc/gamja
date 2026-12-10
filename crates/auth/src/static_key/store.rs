@@ -16,6 +16,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -33,6 +34,43 @@ struct PersistStaticKeyInput {
     policy_json: Option<String>,
     expires_at: Option<u64>,
     created_at: u64,
+}
+
+struct ValidatedStaticKeyCreation {
+    name: String,
+    description: String,
+    namespace: String,
+    role_arn: Option<String>,
+    resolved_role_arn: Option<String>,
+    policy_json: Option<String>,
+    expires_at: Option<u64>,
+    created_at: u64,
+}
+
+impl ValidatedStaticKeyCreation {
+    fn into_persist_input(self, owner_identity: Identity) -> PersistStaticKeyInput {
+        PersistStaticKeyInput {
+            name: self.name,
+            description: self.description,
+            namespace: self.namespace,
+            owner_identity,
+            role_arn: self.role_arn,
+            policy_json: self.policy_json,
+            expires_at: self.expires_at,
+            created_at: self.created_at,
+        }
+    }
+}
+
+fn validate_expires_at(expires_at: Option<u64>, now: u64) -> Result<()> {
+    if let Some(exp) = expires_at
+        && exp <= now
+    {
+        return Err(Error::InvalidArgument(
+            "static access key expires_at must be in the future".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Authority {
@@ -118,6 +156,52 @@ impl Authority {
         ))
     }
 
+    fn validate_static_key_creation(
+        &self,
+        req: CreateStaticKeyRequest,
+        authorize_target: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<ValidatedStaticKeyCreation> {
+        let name = validate_name(&req.name)?;
+        let description = validate_description(&req.description)?;
+        let namespace = normalize_namespace(req.namespace.as_deref())?;
+        let created_at = crate::now()?;
+        validate_expires_at(req.expires_at, created_at)?;
+        if let Some(policy) = &req.policy_json {
+            compile_policy_json(policy)?;
+        }
+
+        let target_arn = match req.role_arn.as_deref() {
+            Some(role_arn) => Cow::Borrowed(role_arn),
+            None => Cow::Owned(format!("arn:gamja:iam::{namespace}:static/{name}")),
+        };
+        authorize_target(&target_arn)?;
+
+        let resolved_role_arn = if let Some(role_arn) = &req.role_arn {
+            if contracts::authz::canonical_role_key(role_arn).is_err() {
+                return Err(Error::InvalidArgument("invalid static key role_arn".into()));
+            }
+            let role = self
+                .authz_store
+                .resolve_role_by_arn(role_arn)?
+                .filter(|r| r.enabled)
+                .ok_or(Error::Unauthorized)?;
+            Some(role.arn())
+        } else {
+            None
+        };
+
+        Ok(ValidatedStaticKeyCreation {
+            name,
+            description,
+            namespace,
+            role_arn: req.role_arn,
+            resolved_role_arn,
+            policy_json: req.policy_json,
+            expires_at: req.expires_at,
+            created_at,
+        })
+    }
+
     /// Create an AWS-standard `AKIA...` static IAM access key (`POST /auth/v1/static-keys`).
     ///
     /// Returns the plaintext `secret_access_key` exactly once in [`StaticKeyCreated`].
@@ -131,58 +215,22 @@ impl Authority {
         let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
 
-        let name = validate_name(&req.name)?;
-        let description = validate_description(&req.description)?;
-        let namespace = normalize_namespace(req.namespace.as_deref())?;
-        let created_at = crate::now()?;
-        if let Some(exp) = req.expires_at
-            && exp <= created_at
+        let validated = self.validate_static_key_creation(req, |target_arn| {
+            if !access.allows("iam:CreateAccessKey", target_arn) {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        })?;
+        if let Some(role_arn) = &validated.resolved_role_arn
+            && !access.is_admin
+            && !access.allows(contracts::iam_actions::iam::PASS_ROLE, role_arn)
         {
-            return Err(Error::InvalidArgument(
-                "static access key expires_at must be in the future".into(),
-            ));
-        }
-        if let Some(policy) = &req.policy_json {
-            compile_policy_json(policy)?;
-        }
-
-        let target_arn = req
-            .role_arn
-            .as_deref()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("arn:gamja:iam::{namespace}:static/{name}"));
-        if !access.allows("iam:CreateAccessKey", &target_arn) {
             return Err(Error::Unauthorized);
         }
 
         let owner_identity = Self::static_key_owner_identity(&access, identity_opt);
-        if let Some(role_arn) = &req.role_arn {
-            if contracts::authz::canonical_role_key(role_arn).is_err() {
-                return Err(Error::InvalidArgument("invalid static key role_arn".into()));
-            }
-            let role = self
-                .authz_store
-                .resolve_role_by_arn(role_arn)?
-                .filter(|r| r.enabled)
-                .ok_or(Error::Unauthorized)?;
-            if !access.is_admin
-                && !access.allows(contracts::iam_actions::iam::PASS_ROLE, &role.arn())
-            {
-                return Err(Error::Unauthorized);
-            }
-        }
-
-        self.persist_static_key(PersistStaticKeyInput {
-            name,
-            description,
-            namespace,
-            owner_identity,
-            role_arn: req.role_arn,
-            policy_json: req.policy_json,
-            expires_at: req.expires_at,
-            created_at,
-        })
-        .await
+        self.persist_static_key(validated.into_persist_input(owner_identity))
+            .await
     }
 
     /// Create an AWS-standard `AKIA...` static IAM access key as root/system authority
@@ -192,47 +240,15 @@ impl Authority {
         req: CreateStaticKeyRequest,
     ) -> Result<StaticKeyCreated> {
         let _permit = self.enter()?;
-        let name = validate_name(&req.name)?;
-        let description = validate_description(&req.description)?;
-        let namespace = normalize_namespace(req.namespace.as_deref())?;
-        let created_at = crate::now()?;
-        if let Some(exp) = req.expires_at
-            && exp <= created_at
-        {
-            return Err(Error::InvalidArgument(
-                "static access key expires_at must be in the future".into(),
-            ));
-        }
-        if let Some(policy) = &req.policy_json {
-            compile_policy_json(policy)?;
-        }
-        if let Some(role_arn) = &req.role_arn {
-            if contracts::authz::canonical_role_key(role_arn).is_err() {
-                return Err(Error::InvalidArgument("invalid static key role_arn".into()));
-            }
-            let _ = self
-                .authz_store
-                .resolve_role_by_arn(role_arn)?
-                .filter(|r| r.enabled)
-                .ok_or(Error::Unauthorized)?;
-        }
+        let validated = self.validate_static_key_creation(req, |_| Ok(()))?;
         let owner_identity = Identity {
             provider: IdentityProvider::Local,
             issuer: "local".to_owned(),
-            subject: format!("root:{name}"),
+            subject: format!("root:{}", validated.name),
             ..Identity::default()
         };
-        self.persist_static_key(PersistStaticKeyInput {
-            name,
-            description,
-            namespace,
-            owner_identity,
-            role_arn: req.role_arn,
-            policy_json: req.policy_json,
-            expires_at: req.expires_at,
-            created_at,
-        })
-        .await
+        self.persist_static_key(validated.into_persist_input(owner_identity))
+            .await
     }
 
     async fn persist_static_key(&self, input: PersistStaticKeyInput) -> Result<StaticKeyCreated> {
@@ -352,13 +368,7 @@ impl Authority {
             compile_policy_json(policy)?;
         }
         let now = crate::now()?;
-        if let Some(Some(exp)) = req.expires_at
-            && exp <= now
-        {
-            return Err(Error::InvalidArgument(
-                "static access key expires_at must be in the future".into(),
-            ));
-        }
+        validate_expires_at(req.expires_at.flatten(), now)?;
 
         let key = static_storage_key(access_key)?;
         let summary = crate::cas::cas_mutate_authority(

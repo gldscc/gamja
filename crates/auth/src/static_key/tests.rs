@@ -284,3 +284,326 @@ async fn static_key_crud_policy_narrowing_quarantine_expiry_and_sts_assume() -> 
     let _ = sts_actions::ASSUME_ROLE;
     Ok(())
 }
+
+fn upsert_test_role(
+    auth: &Authority,
+    name: &str,
+    inline_policy_json: Option<String>,
+    enabled: bool,
+) -> Result<()> {
+    let actor = ActorAuthority::root();
+    let trust = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": ["sts:AssumeRoleWithWebIdentity", "sts:AssumeRole"]
+        }]
+    })
+    .to_string();
+    auth.authz_store().upsert_role(
+        &actor,
+        UpsertRoleInput {
+            namespace: "root".into(),
+            name: name.into(),
+            description: None,
+            trust_policy_json: trust,
+            attached_policies: vec![],
+            inline_policy_json,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled,
+        },
+    )?;
+    Ok(())
+}
+
+fn error_signature(err: &Error) -> (&'static str, String) {
+    match err {
+        Error::InvalidArgument(msg) => ("invalid_argument", msg.to_string()),
+        Error::Unauthorized => ("unauthorized", String::new()),
+        other => ("other", other.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn static_key_provisioning_entrypoints_share_validation_and_normalization() -> Result<()> {
+    let mut cfg = loopback_cfg();
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+    cfg.limits.max_static_keys = 32;
+    let auth = Authority::new(mem_tables(), cfg).await?;
+
+    let actor = ActorAuthority::root();
+    for ns in ["root", "finance"] {
+        auth.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: ns.into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+    }
+    upsert_test_role(&auth, "finance-reader", None, true)?;
+    upsert_test_role(&auth, "disabled-role", None, false)?;
+
+    let admin = auth.create_session(Principal::LocalAdmin).await?;
+    let now = crate::now()?;
+    let future_exp = now + 3600;
+    let valid_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance/*"}]}"#;
+
+    let valid_cases = [
+        (
+            "trimmed_defaults",
+            CreateStaticKeyRequest {
+                name: "  ci-deploy  ".into(),
+                description: "  nightly sync  ".into(),
+                namespace: Some("   ".into()),
+                role_arn: None,
+                policy_json: None,
+                expires_at: None,
+            },
+            ("ci-deploy", "nightly sync", "root"),
+        ),
+        (
+            "explicit_namespace_role_policy_and_expiry",
+            CreateStaticKeyRequest {
+                name: "  analytics  ".into(),
+                description: "  read reports  ".into(),
+                namespace: Some("  finance  ".into()),
+                role_arn: Some(ROLE.into()),
+                policy_json: Some(valid_policy.into()),
+                expires_at: Some(future_exp),
+            },
+            ("analytics", "read reports", "finance"),
+        ),
+    ];
+
+    for (case, req, (exp_name, exp_desc, exp_ns)) in valid_cases {
+        let via_console = auth
+            .create_static_key(&admin.cookie, &admin.csrf_token, req.clone())
+            .await?;
+        let via_root = auth.create_static_key_as_root(req).await?;
+
+        for created in [&via_console, &via_root] {
+            assert_eq!(created.name, exp_name, "case {case}");
+            assert_eq!(created.description, exp_desc, "case {case}");
+            assert_eq!(created.namespace, exp_ns, "case {case}");
+        }
+        assert_eq!(via_console.role_arn, via_root.role_arn, "case {case}");
+        assert_eq!(via_console.policy_json, via_root.policy_json, "case {case}");
+        assert_eq!(via_console.expires_at, via_root.expires_at, "case {case}");
+        assert_eq!(via_root.owner_subject, format!("root:{exp_name}"));
+    }
+
+    let invalid_cases = [
+        (
+            "empty_name",
+            CreateStaticKeyRequest {
+                name: "   ".into(),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "control_char_name",
+            CreateStaticKeyRequest {
+                name: "bad\nname".into(),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "overlong_name",
+            CreateStaticKeyRequest {
+                name: "a".repeat(MAX_STATIC_KEY_NAME_BYTES + 1),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "control_char_description",
+            CreateStaticKeyRequest {
+                name: "valid".into(),
+                description: "bad\0desc".into(),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "overlong_description",
+            CreateStaticKeyRequest {
+                name: "valid".into(),
+                description: "d".repeat(MAX_STATIC_KEY_DESCRIPTION_BYTES + 1),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "invalid_namespace",
+            CreateStaticKeyRequest {
+                name: "valid".into(),
+                namespace: Some("Bad Namespace!".into()),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "non_future_expires_at",
+            req_key("valid", None, None, Some(now)),
+            "invalid_argument",
+        ),
+        (
+            "malformed_policy_json",
+            req_key("valid", None, Some("{not-json"), None),
+            "invalid_argument",
+        ),
+        (
+            "malformed_role_arn",
+            req_key("valid", Some("not-a-role-arn"), None, None),
+            "invalid_argument",
+        ),
+        (
+            "missing_role_arn",
+            req_key(
+                "valid",
+                Some("arn:gamja:iam::root:role/does-not-exist"),
+                None,
+                None,
+            ),
+            "unauthorized",
+        ),
+        (
+            "disabled_role_arn",
+            req_key(
+                "valid",
+                Some("arn:gamja:iam::root:role/disabled-role"),
+                None,
+                None,
+            ),
+            "unauthorized",
+        ),
+    ];
+
+    for (case, req, expected_kind) in invalid_cases {
+        let console_err = auth
+            .create_static_key(&admin.cookie, &admin.csrf_token, req.clone())
+            .await
+            .expect_err(case);
+        let root_err = auth.create_static_key_as_root(req).await.expect_err(case);
+
+        let console_sig = error_signature(&console_err);
+        let root_sig = error_signature(&root_err);
+        assert_eq!(console_sig.0, expected_kind, "case {case}");
+        assert_eq!(console_sig, root_sig, "case {case}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_key_console_provisioning_enforces_create_and_pass_role_permissions() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let mut cfg = loopback_cfg();
+    cfg.providers.oidc = Some(idp.oidc_config());
+    let auth = Authority::new(mem_tables(), cfg).await?;
+
+    let actor = ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &actor,
+        UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    upsert_test_role(&auth, "finance-reader", None, true)?;
+    upsert_test_role(&auth, "no-create-perms", None, true)?;
+    upsert_test_role(
+        &auth,
+        "create-only",
+        Some(
+            json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": "iam:CreateAccessKey",
+                    "Resource": ROLE
+                }]
+            })
+            .to_string(),
+        ),
+        true,
+    )?;
+    upsert_test_role(
+        &auth,
+        "create-and-pass",
+        Some(
+            json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["iam:CreateAccessKey", contracts::iam_actions::iam::PASS_ROLE],
+                    "Resource": ROLE
+                }]
+            })
+            .to_string(),
+        ),
+        true,
+    )?;
+
+    let mk_session = |subject: &str, role_name: &str| {
+        let identity = Identity {
+            provider: IdentityProvider::Oidc,
+            issuer: idp.issuer.clone(),
+            subject: subject.into(),
+            ..Identity::default()
+        };
+        auth.create_session(Principal::External {
+            identity: Box::new(identity),
+            role_arn: format!("arn:gamja:iam::root:role/{role_name}"),
+        })
+    };
+
+    // Without iam:CreateAccessKey, unauthorized fails before role_arn syntax validation.
+    let denied = mk_session("denied", "no-create-perms").await?;
+    let err = auth
+        .create_static_key(
+            &denied.cookie,
+            &denied.csrf_token,
+            req_key("denied", Some("not-a-role-arn"), None, None),
+        )
+        .await
+        .expect_err("missing iam:CreateAccessKey must return Unauthorized");
+    assert!(matches!(err, Error::Unauthorized));
+
+    // With iam:CreateAccessKey but without iam:PassRole, binding a role is rejected.
+    let create_only = mk_session("create-only", "create-only").await?;
+    let err = auth
+        .create_static_key(
+            &create_only.cookie,
+            &create_only.csrf_token,
+            req_key("needs-pass", Some(ROLE), None, None),
+        )
+        .await
+        .expect_err("missing iam:PassRole must return Unauthorized");
+    assert!(matches!(err, Error::Unauthorized));
+
+    // With both iam:CreateAccessKey and iam:PassRole on an enabled role, creation succeeds.
+    let allowed = mk_session("allowed", "create-and-pass").await?;
+    let created = auth
+        .create_static_key(
+            &allowed.cookie,
+            &allowed.csrf_token,
+            req_key("  delegated  ", Some(ROLE), None, None),
+        )
+        .await?;
+    assert_eq!(created.name, "delegated");
+    assert_eq!(created.role_arn.as_deref(), Some(ROLE));
+
+    Ok(())
+}
