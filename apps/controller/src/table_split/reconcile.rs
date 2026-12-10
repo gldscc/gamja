@@ -14,7 +14,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{collections::BTreeSet, fmt, sync::LazyLock};
 use transport::{TableClient, TableSplitPort};
 
 static IN_FLIGHT_SPLITS: LazyLock<Mutex<BTreeSet<TableId>>> =
@@ -225,21 +225,182 @@ pub fn reconcile_table_split(
     Ok(true)
 }
 
+/// Aggregate failure returned by [`reconcile_all_table_splits`] when one or more
+/// independent table split operations fail during a sweep.
+#[derive(Debug)]
+pub struct TableSplitReconcileSweepError {
+    pub reconciled: usize,
+    pub failures: Vec<(TableId, Error)>,
+}
+
+impl fmt::Display for TableSplitReconcileSweepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "table split reconcile sweep failed for {} table(s) (reconciled {}): ",
+            self.failures.len(),
+            self.reconciled
+        )?;
+        for (idx, (table_id, err)) in self.failures.iter().enumerate() {
+            if idx > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "table {table_id}: {err}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for TableSplitReconcileSweepError {}
+
+fn run_reconcile_sweep<F>(
+    table_ids: impl IntoIterator<Item = TableId>,
+    mut reconcile_one: F,
+) -> std::result::Result<usize, ProposeError>
+where
+    F: FnMut(TableId) -> std::result::Result<bool, ProposeError>,
+{
+    let mut reconciled = 0usize;
+    let mut failures: Vec<(TableId, Error)> = Vec::new();
+    for table_id in table_ids {
+        let Ok(_guard) = InFlightSplitGuard::try_acquire(table_id) else {
+            continue;
+        };
+        match reconcile_one(table_id) {
+            Ok(true) => reconciled += 1,
+            Ok(false) => {}
+            Err(err @ (ProposeError::NotLeader(_) | ProposeError::NoQuorum(_))) => {
+                return Err(err);
+            }
+            Err(ProposeError::Other(err)) => {
+                failures.push((table_id, err));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(reconciled)
+    } else {
+        Err(ProposeError::Other(Error::backend(
+            TableSplitReconcileSweepError {
+                reconciled,
+                failures,
+            },
+        )))
+    }
+}
+
 /// Deterministically reconcile all persisted in-flight [`TableSplitOp`] records on the leader
 /// that are not actively driven by this controller process.
+///
+/// Each table is reconciled independently: per-table failures are retained for retry and
+/// collected into a [`TableSplitReconcileSweepError`] instead of aborting the sweep, while
+/// leadership or quorum loss stops advancing further operations immediately.
 pub fn reconcile_all_table_splits(
     consensus: &ConsensusEngine,
 ) -> std::result::Result<usize, ProposeError> {
     let _ = consensus.require_leader()?;
     let ops = consensus.store().list_table_split_ops();
-    let mut reconciled = 0usize;
-    for op in ops {
-        let Ok(_guard) = InFlightSplitGuard::try_acquire(op.table_id) else {
-            continue;
+    run_reconcile_sweep(ops.into_iter().map(|op| op.table_id), |table_id| {
+        reconcile_table_split(consensus, table_id)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::controller::LeaderRedirect;
+
+    #[test]
+    fn sweep_continues_past_per_table_failures_and_aggregates_all_failed_tables() {
+        let t1 = TableId(90_001);
+        let t2 = TableId(90_002);
+        let t3 = TableId(90_003);
+        let t4 = TableId(90_004);
+        let mut visited = Vec::new();
+
+        let err = run_reconcile_sweep([t1, t2, t3, t4], |table_id| {
+            visited.push(table_id);
+            match table_id {
+                id if id == t1 => Err(ProposeError::Other(Error::NotFound)),
+                id if id == t2 => Ok(true),
+                id if id == t3 => Err(ProposeError::Other(Error::conflict("source unreachable"))),
+                id if id == t4 => Ok(true),
+                _ => Ok(false),
+            }
+        })
+        .expect_err("sweep with per-table failures must return an aggregate error");
+
+        assert_eq!(visited, vec![t1, t2, t3, t4]);
+        let ProposeError::Other(Error::Backend(inner)) = err else {
+            panic!("expected ProposeError::Other(Error::Backend(..)), got {err:?}");
         };
-        if reconcile_table_split(consensus, op.table_id)? {
-            reconciled += 1;
-        }
+        let sweep_err = inner
+            .downcast_ref::<TableSplitReconcileSweepError>()
+            .expect("aggregate error must be TableSplitReconcileSweepError");
+        assert_eq!(sweep_err.reconciled, 2);
+        assert_eq!(sweep_err.failures.len(), 2);
+        assert_eq!(sweep_err.failures[0].0, t1);
+        assert_eq!(sweep_err.failures[1].0, t3);
+
+        let rendered = sweep_err.to_string();
+        assert!(rendered.contains(&format!("table {t1}")), "{rendered}");
+        assert!(rendered.contains(&format!("table {t3}")), "{rendered}");
+        assert!(rendered.contains("source unreachable"), "{rendered}");
+        assert!(rendered.contains("reconciled 2"), "{rendered}");
     }
-    Ok(reconciled)
+
+    #[test]
+    fn sweep_stops_immediately_on_leadership_or_quorum_loss() {
+        let t1 = TableId(90_011);
+        let t2 = TableId(90_012);
+        let t3 = TableId(90_013);
+
+        let mut visited = Vec::new();
+        let err = run_reconcile_sweep([t1, t2, t3], |table_id| {
+            visited.push(table_id);
+            if table_id == t2 {
+                Err(ProposeError::NotLeader(LeaderRedirect {
+                    leader_id: None,
+                    leader_addr: None,
+                    term: contracts::replication::AuthorityTerm(2),
+                    message: "stepped down".into(),
+                }))
+            } else {
+                Ok(true)
+            }
+        })
+        .expect_err("NotLeader must abort the sweep");
+        assert_eq!(visited, vec![t1, t2]);
+        assert!(matches!(err, ProposeError::NotLeader(_)));
+
+        let mut visited_quorum = Vec::new();
+        let err = run_reconcile_sweep([t1, t2, t3], |table_id| {
+            visited_quorum.push(table_id);
+            if table_id == t1 {
+                Err(ProposeError::NoQuorum("quorum lost".into()))
+            } else {
+                Ok(true)
+            }
+        })
+        .expect_err("NoQuorum must abort the sweep");
+        assert_eq!(visited_quorum, vec![t1]);
+        assert!(matches!(err, ProposeError::NoQuorum(_)));
+    }
+
+    #[test]
+    fn sweep_skips_in_flight_guarded_table_without_failing_others() {
+        let t_busy = TableId(90_021);
+        let t_ready = TableId(90_022);
+        let _guard = InFlightSplitGuard::try_acquire(t_busy).expect("acquire in-flight guard");
+        let mut visited = Vec::new();
+
+        let reconciled = run_reconcile_sweep([t_busy, t_ready], |table_id| {
+            visited.push(table_id);
+            Ok(true)
+        })
+        .expect("healthy non-guarded table should reconcile");
+
+        assert_eq!(visited, vec![t_ready]);
+        assert_eq!(reconciled, 1);
+    }
 }

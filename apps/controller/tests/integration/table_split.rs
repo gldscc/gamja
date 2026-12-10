@@ -1010,3 +1010,183 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     let _ = (srv1.shutdown(), srv2.shutdown());
     node.shutdown()
 }
+
+#[test]
+fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Result<()> {
+    use gamja_controller::{
+        consensus::ProposeError,
+        store::{ControllerCommand, TableSplitOp, TableSplitPhase},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "reconcile-independent")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (r1, r2, r3) = (replica_id(1), replica_id(2), replica_id(3));
+    let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
+    let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
+    let (m3, srv3) = spawn_table_agent(&admin, &seeds, "agent-3", r3)?;
+
+    reserve_id_floor(&node, 617)?;
+    let t_a = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("reconcile_failing_first"),
+        initial_partitions: 1,
+    })?;
+    let t_b = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("reconcile_healthy_second"),
+        initial_partitions: 1,
+    })?;
+    let tid_a = t_a.schema.id;
+    let tid_b = t_b.schema.id;
+    assert!(
+        tid_a < tid_b,
+        "failing table must be visited before healthy table"
+    );
+
+    let part_a = t_a.directory.partitions[0].clone();
+    let part_b = t_b.directory.partitions[0].clone();
+    let target_grp_a = contracts::controller::ReplicaGroupRecord {
+        group_id: node.store().allocate_replica_group_id()?,
+        leader_replica: r3,
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![r3],
+        erasure: None,
+        last_promotion_ms: 1000,
+        sub_quorum_fail_closed: false,
+    };
+    let target_grp_b = contracts::controller::ReplicaGroupRecord {
+        group_id: node.store().allocate_replica_group_id()?,
+        leader_replica: r3,
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![r3],
+        erasure: None,
+        last_promotion_ms: 1000,
+        sub_quorum_fail_closed: false,
+    };
+
+    // Table A (visited first): Preparing split whose source agent (m1) persistently fails seal RPCs.
+    let op_a = TableSplitOp {
+        op_id: 901,
+        owner_token: 901,
+        table_id: tid_a,
+        expected_epoch: 1,
+        source_partition: part_a.clone(),
+        source_group_id: part_a.group_id,
+        source_leader_replica: r1,
+        split_key: b"m".to_vec(),
+        new_partition_id: node.store().allocate_partition_id(),
+        target_group: target_grp_a,
+        phase: TableSplitPhase::Preparing,
+        started_at_ms: 1000,
+    };
+    node.consensus()
+        .propose(ControllerCommand::BeginTableSplit { op: Box::new(op_a) })
+        .unwrap()
+        .into_result()?;
+    m1.seal_split_range(
+        &SplitSealReq::conditional(tid_a, vec![], Some(b"m".to_vec()), 0, 901).with_op_id(901),
+    )?;
+    m1.0.lock().fail_on_seal = true;
+
+    // Table B (visited second): Committed Purging split on independent healthy agents (m2 -> m3).
+    let op_b = TableSplitOp {
+        op_id: 902,
+        owner_token: 902,
+        table_id: tid_b,
+        expected_epoch: 1,
+        source_partition: part_b.clone(),
+        source_group_id: part_b.group_id,
+        source_leader_replica: r2,
+        split_key: b"m".to_vec(),
+        new_partition_id: node.store().allocate_partition_id(),
+        target_group: target_grp_b.clone(),
+        phase: TableSplitPhase::Preparing,
+        started_at_ms: 1000,
+    };
+    node.consensus()
+        .propose(ControllerCommand::BeginTableSplit {
+            op: Box::new(op_b.clone()),
+        })
+        .unwrap()
+        .into_result()?;
+    m2.seal_split_range(
+        &SplitSealReq::conditional(tid_b, vec![], Some(b"m".to_vec()), 0, 902).with_op_id(902),
+    )?;
+    m3.0.lock().synced.push(tid_b);
+    m3.import_range_snapshot(b"MOCKSNAP", 902)?;
+    let flipped_dir_b = PartitionDirectorySnapshot {
+        table_id: tid_b,
+        epoch: 2,
+        partitions: vec![
+            PartitionRange {
+                id: part_b.id,
+                table_id: tid_b,
+                start_key: vec![],
+                end_key: Some(b"m".to_vec()),
+                group_id: part_b.group_id,
+                epoch: 2,
+            },
+            PartitionRange {
+                id: op_b.new_partition_id,
+                table_id: tid_b,
+                start_key: b"m".to_vec(),
+                end_key: None,
+                group_id: target_grp_b.group_id,
+                epoch: 2,
+            },
+        ],
+    };
+    node.consensus()
+        .propose(ControllerCommand::FlipPartitionDirectory {
+            table_id: tid_b,
+            expected_epoch: 1,
+            op_id: std::num::NonZeroU64::new(902),
+            directory: Box::new(flipped_dir_b),
+            replica_groups: vec![target_grp_b].into_boxed_slice(),
+            audit: None,
+        })
+        .unwrap()
+        .into_result()?;
+
+    // Sweep must reconcile Table B despite Table A failing, retain Table A's durable op,
+    // and return an aggregate error naming Table A and its error.
+    let err = node
+        .reconcile_table_splits()
+        .expect_err("sweep must report Table A's failure");
+    let ProposeError::Other(err) = err else {
+        panic!("expected ProposeError::Other(..), got {err:?}");
+    };
+    let rendered = err.to_string();
+    assert!(rendered.contains(&format!("table {tid_a}")), "{rendered}");
+    assert!(rendered.contains("simulated seal failure"), "{rendered}");
+    assert!(rendered.contains("reconciled 1"), "{rendered}");
+
+    // Table B finished completely in the same sweep.
+    assert!(node.store().get_table_split_op(tid_b).is_none());
+    assert_eq!(m2.0.lock().owner_token, 0);
+    assert_eq!(
+        m2.0.lock().current_range,
+        Some((vec![], Some(b"m".to_vec())))
+    );
+    assert_eq!(m3.0.lock().current_range, Some((b"m".to_vec(), None)));
+
+    // Table A retained its durable state for retry.
+    assert_eq!(
+        node.store()
+            .get_table_split_op(tid_a)
+            .expect("failed op must remain durable for retry")
+            .phase,
+        TableSplitPhase::Aborting
+    );
+
+    // Once Table A's source recovers, a subsequent sweep finishes it cleanly.
+    m1.0.lock().fail_on_seal = false;
+    assert_eq!(node.reconcile_table_splits().unwrap(), 1);
+    assert!(node.store().get_table_split_op(tid_a).is_none());
+    assert_eq!(m1.0.lock().owner_token, 0);
+    assert_eq!(m1.0.lock().current_range, Some((vec![], None)));
+
+    let _ = (srv1.shutdown(), srv2.shutdown(), srv3.shutdown());
+    node.shutdown()
+}
