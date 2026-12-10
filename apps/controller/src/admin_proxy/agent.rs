@@ -413,9 +413,12 @@ mod tests {
     -> Result<()> {
         use crate::{
             config::{
-                ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-                DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
-                DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+                ControllerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+                DEFAULT_STATE_CAPACITY_BYTES,
+            },
+            election_timing::{
+                DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+                DEFAULT_HEARTBEAT_INTERVAL_MS,
             },
             store::ControllerStore,
         };

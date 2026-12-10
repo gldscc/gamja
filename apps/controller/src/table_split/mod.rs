@@ -572,9 +572,12 @@ fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
 mod tests {
     use super::*;
     use crate::config::{
-        ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-        DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
-        DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+        ControllerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+        DEFAULT_STATE_CAPACITY_BYTES,
+    };
+    use crate::election_timing::{
+        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS,
     };
     use contracts::replication::ReplicaGroupId;
     use pki::{

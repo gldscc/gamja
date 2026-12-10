@@ -5,9 +5,12 @@ use super::{
 use crate::{
     ca::CaRootRecord,
     config::{
-        ControllerConfig, ControllerPeerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+        ControllerConfig, ControllerPeerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_STATE_CAPACITY_BYTES,
+    },
+    election_timing::{
+        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS,
     },
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };

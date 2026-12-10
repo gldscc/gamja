@@ -1,6 +1,12 @@
 //! `gamja-controller` configuration and 1-node / 3-node cluster PKI bootstrap helpers.
 
-use crate::ca::CaRootRecord;
+use crate::{
+    ca::CaRootRecord,
+    election_timing::{
+        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS,
+    },
+};
 use contracts::{
     controller::{PeerRole, validate_cluster_id, validate_node_id},
     replication::{ReplicaGroupId, ReplicaId, quorum_size},
@@ -15,9 +21,6 @@ use std::{
 };
 use transport::bootstrap::write_pki_files_atomic;
 
-pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 300;
-pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 1_200;
-pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 2_400;
 pub const DEFAULT_FAILOVER_GRACE_MS: u64 = 15_000;
 pub const DEFAULT_FAILOVER_CHECK_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_STATE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
@@ -177,14 +180,7 @@ impl ControllerConfig {
             ip.parse::<IpAddr>()
                 .map_err(|e| Error::invalid_input("invalid IP in cert_ip_addrs", e))?;
         }
-        if self.heartbeat_interval_ms == 0
-            || self.election_timeout_min_ms <= self.heartbeat_interval_ms
-            || self.election_timeout_max_ms <= self.election_timeout_min_ms
-        {
-            return Err(Error::InvalidArgument(
-                "invalid controller heartbeat/election timeout bounds".into(),
-            ));
-        }
+        crate::election_timing::validate(self)?;
         if (self.failover_grace_ms != 0 && !(200..=600_000).contains(&self.failover_grace_ms))
             || !(50..=60_000).contains(&self.failover_check_interval_ms)
         {

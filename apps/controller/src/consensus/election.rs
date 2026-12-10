@@ -3,7 +3,10 @@ use super::{
     peers::{CatchUpTask, LeaderEnvelope, repair_from},
     types::{ConsensusRole, random_election_timeout},
 };
-use crate::store::ControllerCommand;
+use crate::{
+    election_timing::{ELECTION_TICK, VOTE_ROUND_TIMEOUT, own_split_vote_retry},
+    store::ControllerCommand,
+};
 use contracts::{
     controller::{ConsensusHeartbeat, VoteRequest},
     replication::AuthorityTerm,
@@ -23,7 +26,7 @@ impl ConsensusEngine {
     // -----------------------------------------------------------------------
 
     pub(super) fn background_loop(self: Arc<Self>, signal: &ShutdownSignal) {
-        let tick = Duration::from_millis(25);
+        let tick = ELECTION_TICK;
         let heartbeat_period = Duration::from_millis(self.config.heartbeat_interval_ms);
         let mut last_hb_sent = Instant::now() - heartbeat_period;
 
@@ -99,7 +102,7 @@ impl ConsensusEngine {
         };
 
         let total_peers = self.peers.len();
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let deadline = Instant::now() + VOTE_ROUND_TIMEOUT;
         let rx = self.dispatcher.dispatch_vote(vote_req, deadline);
 
         let mut tally = VoteTally::new(AuthorityTerm(new_term), 1 + total_peers);
@@ -143,11 +146,12 @@ impl ConsensusEngine {
             }
         }
 
-        // Split vote or unreachable peers: pick quick retry backoff if another peer is alive.
+        // Split or rejected vote with a live peer: rank-ordered deterministic retry so the
+        // next round cannot split again; otherwise wait a full randomized election timeout.
         let mut st = self.state.lock();
         if st.role == ConsensusRole::Candidate && st.current_term == new_term {
             let retry = if any_responded {
-                replication::random_election_timeout(150, 450)
+                own_split_vote_retry(&self.config)
             } else {
                 random_election_timeout(&self.config)
             };
