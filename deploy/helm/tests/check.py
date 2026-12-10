@@ -34,7 +34,7 @@ def clean_gamja_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("GAMJA_")}
 
 
-def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="storage"):
+def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="storage", seccomp_chart=None):
     with tempfile.TemporaryDirectory(prefix="gamja-helm-") as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(values or {}))
@@ -52,7 +52,7 @@ def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="stora
             assert result.returncode, f"invalid values unexpectedly rendered: {values}"
             return result.stderr
         docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=result.stdout).stdout)
-        check_seccomp(docs, chart, values or {})
+        check_seccomp(docs, seccomp_chart or chart, values or {})
         return docs
 
 
@@ -522,6 +522,40 @@ def check_app_version_image_tags():
     csi_override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in csi_override}
     csi_override_img = csi_override_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
     assert csi_override_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi", csi_override_img
+
+    # 4. Packaged release chart propagates non-0.2.0 --app-version to vendored csi subchart pods,
+    #    while an explicit csi.image.tag override still wins.
+    release_ver = "9.8.7"
+    assert release_ver != helm_app_ver and release_ver != csi_app_ver
+    package_script = DEPLOY.parent / "scripts" / "ci" / "package-helm.sh"
+    with tempfile.TemporaryDirectory(prefix="gamja-pkg-") as pkg_dir:
+        run(["bash", str(package_script), release_ver, pkg_dir])
+        helm_tgz = Path(pkg_dir) / f"gamja-{release_ver}.tgz"
+        ctrl_tgz = Path(pkg_dir) / f"gamja-controller-{release_ver}.tgz"
+        assert helm_tgz.is_file() and ctrl_tgz.is_file(), list(Path(pkg_dir).iterdir())
+
+        pkg_values = {"csi": {"enabled": True, **csi_base}}
+        pkg_docs = render(pkg_values, chart=helm_tgz, seccomp_chart=HELM_CHART)
+        pkg_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_docs}
+        pkg_agent_img = pkg_by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        pkg_csi_ctrl_img = pkg_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        pkg_csi_node_img = pkg_by_id[("DaemonSet", "test-block-node")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert pkg_agent_img == f"ghcr.io/gldscc/gamja-agent:{release_ver}", pkg_agent_img
+        assert pkg_csi_ctrl_img == f"ghcr.io/gldscc/gamja-csi:{release_ver}", pkg_csi_ctrl_img
+        assert pkg_csi_node_img == f"ghcr.io/gldscc/gamja-csi:{release_ver}", pkg_csi_node_img
+
+        pkg_override_values = {"csi": {"enabled": True, **csi_base, "image": {"tag": "v9.9.9-csi-override"}}}
+        pkg_override_docs = render(pkg_override_values, chart=helm_tgz, seccomp_chart=HELM_CHART)
+        pkg_override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_override_docs}
+        pkg_override_ctrl_img = pkg_override_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        pkg_override_node_img = pkg_override_by_id[("DaemonSet", "test-block-node")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert pkg_override_ctrl_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi-override", pkg_override_ctrl_img
+        assert pkg_override_node_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi-override", pkg_override_node_img
+
+        pkg_ctrl_docs = render(ctrl_base, chart=ctrl_tgz, namespace="gamja-control", seccomp_chart=CTRL_CHART)
+        pkg_ctrl_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_ctrl_docs}
+        pkg_ctrl_img = pkg_ctrl_by_id[("StatefulSet", "test-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert pkg_ctrl_img == f"ghcr.io/gldscc/gamja-controller:{release_ver}", pkg_ctrl_img
 
 
 def check_agent_gateway_sqs_rdb_parity():

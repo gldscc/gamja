@@ -235,7 +235,8 @@ def check_component_manifest():
             raise SystemExit(f"Caddyfile missing SSOT upstream {upstream} for component {cid}")
 
     check_release_workflow()
-    print(f"Component SSOT ({COMPONENTS_MANIFEST.relative_to(ROOT)}): all {len(MANIFEST['components'])} images, tags, release workflow, and internal ports verified")
+    check_run_sh_manifest_smoke()
+    print(f"Component SSOT ({COMPONENTS_MANIFEST.relative_to(ROOT)}): all {len(MANIFEST['components'])} images, tags, release workflow, run.sh, and internal ports verified")
 
 
 def check_release_workflow():
@@ -336,6 +337,86 @@ def check_release_workflow():
         raise SystemExit(f"{release_path}: merge-manifests must use image names from COMPONENTS_JSON, not gamja-${{comp}}")
     if 'image="ghcr.io/${OWNER}/${image_name}"' not in merge_run or "[.id, .image]" not in merge_run:
         raise SystemExit(f"{release_path}: merge-manifests must iterate (.id, .image) from COMPONENTS_JSON")
+
+    # 4. publish-charts must package via scripts/ci/package-helm.sh so charts/csi appVersion stays synced with SEMVER.
+    charts_job = jobs.get("publish-charts") or {}
+    pkg_step = next(
+        (s for s in (charts_job.get("steps") or []) if "helm push" in str(s.get("run") or "")),
+        None,
+    )
+    if not pkg_step:
+        raise SystemExit(f"{release_path}: publish-charts missing helm push step")
+    pkg_run = str(pkg_step.get("run") or "")
+    if 'bash scripts/ci/package-helm.sh "${SEMVER}"' not in pkg_run:
+        raise SystemExit(
+            f"{release_path}: publish-charts must package via scripts/ci/package-helm.sh so charts/csi receives SEMVER"
+        )
+
+
+def check_run_sh_manifest_smoke():
+    """Verify scripts/ci/run.sh manifest queries, build_msa_bins, docker_image_tag, and build_docker work with ROOT unset."""
+    env = {k: v for k, v in os.environ.items() if k != "ROOT"}
+    smoke = r"""
+set -euo pipefail
+source scripts/ci/run.sh
+
+pkgs="$(msa_manifest_query packages)"
+ids="$(msa_manifest_query ids)"
+tag_default="$(docker_image_tag controller)"
+tag_override="$(GAMJA_CONTROLLER_IMAGE=custom/ctrl:v1 docker_image_tag controller)"
+
+ensure_console_web_dist() { :; }
+cargo() { printf 'CARGO:%s\n' "$*"; }
+bins_cmd="$(build_msa_bins)"
+
+docker() { printf 'DOCKER:%s\n' "$*"; }
+docker_cmd="$(build_docker controller)"
+
+printf 'PKGS=%s\nIDS=%s\nTAG_DEFAULT=%s\nTAG_OVERRIDE=%s\nBINS=%s\nDOCKER=%s\n' \
+  "$(printf '%s' "$pkgs" | tr '\n' ',')" \
+  "$(printf '%s' "$ids" | tr '\n' ',')" \
+  "$tag_default" \
+  "$tag_override" \
+  "$bins_cmd" \
+  "$docker_cmd"
+"""
+    proc = subprocess.run(
+        ["bash", "-c", smoke],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(f"scripts/ci/run.sh ROOT-unset smoke failed:\n{proc.stderr}\n{proc.stdout}")
+
+    parsed = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines() if "=" in line)
+    expected_pkgs = [c["package"] for c in MANIFEST["components"]]
+    expected_ids = [c["id"] for c in MANIFEST["components"]]
+    if parsed.get("PKGS", "").rstrip(",").split(",") != expected_pkgs:
+        raise SystemExit(f"scripts/ci/run.sh packages mismatch: {parsed.get('PKGS')!r} != {expected_pkgs}")
+    if parsed.get("IDS", "").rstrip(",").split(",") != expected_ids:
+        raise SystemExit(f"scripts/ci/run.sh ids mismatch: {parsed.get('IDS')!r} != {expected_ids}")
+    if parsed.get("TAG_DEFAULT") != "gamja-controller:local":
+        raise SystemExit(f"scripts/ci/run.sh default controller tag mismatch: {parsed.get('TAG_DEFAULT')!r}")
+    if parsed.get("TAG_OVERRIDE") != "custom/ctrl:v1":
+        raise SystemExit(f"scripts/ci/run.sh override controller tag mismatch: {parsed.get('TAG_OVERRIDE')!r}")
+    bins_line = parsed.get("BINS", "")
+    for pkg in expected_pkgs:
+        if f"-p {pkg}" not in bins_line:
+            raise SystemExit(f"scripts/ci/run.sh build_msa_bins missing '-p {pkg}': {bins_line!r}")
+    if parsed.get("DOCKER") != "DOCKER:build -f deploy/docker/controller/Dockerfile -t gamja-controller:local .":
+        raise SystemExit(f"scripts/ci/run.sh build_docker mismatch: {parsed.get('DOCKER')!r}")
+
+    help_proc = subprocess.run(
+        ["bash", "scripts/ci/run.sh", "--help"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if help_proc.returncode != 0:
+        raise SystemExit(f"scripts/ci/run.sh --help failed with ROOT unset:\n{help_proc.stderr}")
 
 
 def check_compose_internal_ports(label: str, services: dict):

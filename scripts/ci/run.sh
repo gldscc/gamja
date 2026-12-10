@@ -114,7 +114,7 @@ ensure_console_web_dist() {
 }
 
 msa_manifest_query() {
-  python3 - "$ROOT/deploy/components.json" "$@" <<'PY'
+  python3 - "${REPO_ROOT}/deploy/components.json" "$@" <<'PY'
 import json
 import sys
 
@@ -348,27 +348,29 @@ dispatch_check() {
   esac
 }
 
-verb="${1-}"
-case "${verb}" in
-  ""|-h|--help|help)
-    usage
-    exit 0
-    ;;
-  build)
-    shift
-    dispatch_build ${1+"$@"}
-    ;;
-  test)
-    shift
-    dispatch_test ${1+"$@"}
-    ;;
-  check)
-    shift
-    dispatch_check ${1+"$@"}
-    ;;
-  *)
-    echo "error: unknown verb '${verb}' (expected: build, test, check)" >&2
-    usage >&2
-    exit 2
-    ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  verb="${1-}"
+  case "${verb}" in
+    ""|-h|--help|help)
+      usage
+      exit 0
+      ;;
+    build)
+      shift
+      dispatch_build ${1+"$@"}
+      ;;
+    test)
+      shift
+      dispatch_test ${1+"$@"}
+      ;;
+    check)
+      shift
+      dispatch_check ${1+"$@"}
+      ;;
+    *)
+      echo "error: unknown verb '${verb}' (expected: build, test, check)" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+fi

@@ -259,14 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           chart_out="${RUNNER_TEMP}/charts"
-          mkdir -p "${chart_out}"
-
-          helm lint --strict deploy/controller
-          helm lint --strict deploy/helm
-          helm lint --strict deploy/helm/charts/csi
-
-          helm package deploy/controller --version "${SEMVER}" --app-version "${SEMVER}" -d "${chart_out}"
-          helm package deploy/helm --version "${SEMVER}" --app-version "${SEMVER}" -d "${chart_out}"
+          bash scripts/ci/package-helm.sh "${SEMVER}" "${chart_out}"
 
           helm push "${chart_out}/gamja-controller-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
           helm push "${chart_out}/gamja-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
