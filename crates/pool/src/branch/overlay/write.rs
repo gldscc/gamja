@@ -70,7 +70,9 @@ impl BranchOverlayView {
 
     /// Atomically apply a batch of puts (`Some(bytes)`) and deletes (`None`) into this branch's overlay.
     pub fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.begin_mutation().write_batch(ops)
+        self.begin_mutation()
+            .write_batch_inner(ops.iter().copied(), BatchMode::Atomic, |_| Ok(()))
+            .map(|_| ())
     }
 
     /// Preflight a replayable batch of distinct user keys before materializing any entries.
@@ -106,17 +108,25 @@ pub(crate) struct OverlayMutation<'v> {
 }
 
 impl OverlayMutation<'_> {
-    /// Atomically publish a batch of puts (`Some(bytes)`) and deletes (`None`) under this section.
-    pub(crate) fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.write_batch_inner(ops.iter().copied(), BatchMode::Atomic, |_| Ok(()))
-            .map(|_| ())
+    /// Atomically publish a batch of [`KvOp`] puts and deletes under this section.
+    pub(crate) fn write_batch(&self, ops: &[KvOp<'_>]) -> Result<()> {
+        self.write_batch_inner(
+            ops.iter().copied().map(kv_op_parts),
+            BatchMode::Atomic,
+            |_| Ok(()),
+        )
+        .map(|_| ())
     }
 
     /// Commit the largest nonempty prefix of distinct keys that fits the encoded write budget.
     /// A single key that cannot fit fails before publication.
-    pub(crate) fn write_batch_prefix(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<usize> {
-        self.write_batch_inner(ops.iter().copied(), BatchMode::Prefix, |_| Ok(()))
-            .map(|outcome| outcome.accepted)
+    pub(crate) fn write_batch_prefix(&self, ops: &[KvOp<'_>]) -> Result<usize> {
+        self.write_batch_inner(
+            ops.iter().copied().map(kv_op_parts),
+            BatchMode::Prefix,
+            |_| Ok(()),
+        )
+        .map(|outcome| outcome.accepted)
     }
 
     /// Commit fixed namespace operations and as much cleanup as fits. If cleanup must continue,
@@ -124,16 +134,16 @@ impl OverlayMutation<'_> {
     /// Every key, including the deferred key, must be distinct.
     pub(crate) fn write_batch_with_deferred<'a>(
         &self,
-        ops: &[(&'a [u8], Option<&'a [u8]>)],
+        ops: &[KvOp<'a>],
         required: usize,
-        deferred: (&'a [u8], Option<&'a [u8]>),
+        deferred: KvOp<'a>,
         more: bool,
     ) -> Result<bool> {
         self.write_batch_inner(
-            ops.iter().copied(),
+            ops.iter().copied().map(kv_op_parts),
             BatchMode::Deferred {
                 required,
-                deferred,
+                deferred: kv_op_parts(deferred),
                 more,
             },
             |_| Ok(()),
@@ -277,6 +287,13 @@ impl OverlayMutation<'_> {
             deferred: deferred.is_some(),
             inspected: Some(inspected),
         })
+    }
+}
+
+fn kv_op_parts(op: KvOp<'_>) -> (&[u8], Option<&[u8]>) {
+    match op {
+        KvOp::Put(key, value) => (key, Some(value)),
+        KvOp::Delete(key) => (key, None),
     }
 }
 

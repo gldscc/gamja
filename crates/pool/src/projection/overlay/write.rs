@@ -22,7 +22,7 @@ use contracts::{
 };
 use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result};
 use std::{collections::HashSet, io::Cursor, sync::Arc};
-use volume::Store;
+use volume::{KvOp, Store};
 
 /// Borrowed store and durability dependencies for projection overlay metadata mutations.
 #[derive(Clone, Copy)]
@@ -88,7 +88,10 @@ pub(in crate::projection) fn write_file_overlay(
         keys::proj_overlay_receipt_key(&record.projection_id, inode_id, receipt.operation_id.0);
     let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
     let live = live_receipt_operations(Some(&inode))?;
-    let fixed: [OverlayOp<'_>; 2] = [(&ikey, Some(&encoded_inode)), (&rkey, Some(&rpayload))];
+    let fixed = [
+        KvOp::Put(&ikey, &encoded_inode),
+        KvOp::Put(&rkey, &rpayload),
+    ];
     if previous_live.is_subset(&live) {
         // Appends and partial writes that preserve every previous receipt require no
         // retirement scan or intent, even for an inode with many receipt pages.
@@ -154,9 +157,9 @@ pub(in crate::projection) fn create_entry_overlay(
     let next_bytes = next_after.to_be_bytes();
     let ikey = keys::proj_inode_key(&record.projection_id, new_inode_id);
     mutation.write_batch(&[
-        (&ikey, Some(&encoded_inode)),
-        (&dkey, Some(&id_bytes)),
-        (&nkey, Some(&next_bytes)),
+        KvOp::Put(&ikey, &encoded_inode),
+        KvOp::Put(&dkey, &id_bytes),
+        KvOp::Put(&nkey, &next_bytes),
     ])?;
     Ok(inode)
 }
@@ -195,7 +198,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
         &record.projection_id,
         child_id,
         &HashSet::new(),
-        &[(&dkey, None), (&ikey, None)],
+        &[KvOp::Delete(&dkey), KvOp::Delete(&ikey)],
     )?;
     Ok(())
 }
@@ -274,12 +277,12 @@ pub(in crate::projection) fn rename_entry_overlay(
 
     let encoded_src = keys::encode_inode(&src_inode)?;
     let src_id_bytes = src_id.to_be_bytes();
-    let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(4);
-    ops.push((&src_dkey, None));
-    ops.push((&dst_dkey, Some(&src_id_bytes)));
-    ops.push((&src_ikey, Some(&encoded_src)));
+    let mut ops = Vec::with_capacity(4);
+    ops.push(KvOp::Delete(&src_dkey));
+    ops.push(KvOp::Put(&dst_dkey, &src_id_bytes));
+    ops.push(KvOp::Put(&src_ikey, &encoded_src));
     if let Some(ref rip) = replaced_ikey {
-        ops.push((rip.as_slice(), None));
+        ops.push(KvOp::Delete(rip.as_slice()));
     }
     if let Some(inode_id) = replaced_id {
         publish_with_retirement(
@@ -399,8 +402,6 @@ pub(super) fn splice_spans(
     Ok(out)
 }
 
-type OverlayOp<'a> = (&'a [u8], Option<&'a [u8]>);
-
 /// Inode reachability is also the GC authority, so every committed namespace mutation
 /// retires roots immediately, even if physical index cleanup is interrupted.
 fn live_receipt_operations(inode: Option<&ProjectedInode>) -> Result<HashSet<u128>> {
@@ -449,17 +450,17 @@ fn publish_with_retirement(
     projection_id: &ProjectionId,
     inode_id: u64,
     live: &HashSet<u128>,
-    fixed: &[OverlayOp<'_>],
+    fixed: &[KvOp<'_>],
 ) -> Result<()> {
     let prefix = keys::proj_overlay_receipt_prefix(projection_id, inode_id);
     let page = retirement_page(view, &prefix, live, None)?;
     let intent = keys::proj_retirement_key(projection_id, inode_id);
     let mut ops = fixed.to_vec();
-    ops.extend(page.retired.iter().map(|key| (key.as_slice(), None)));
+    ops.extend(page.retired.iter().map(|key| KvOp::Delete(key.as_slice())));
     let deferred = mutation.write_batch_with_deferred(
         &ops,
         fixed.len(),
-        (&intent, Some(&[])),
+        KvOp::Put(&intent, &[]),
         page.next.is_some(),
     )?;
     if deferred {
@@ -488,10 +489,10 @@ fn drain_retirement(
     let mut after = None;
     loop {
         let page = retirement_page(view, &prefix, &live, after.as_deref())?;
-        let ops: Vec<OverlayOp<'_>> = page
+        let ops: Vec<KvOp<'_>> = page
             .retired
             .iter()
-            .map(|key| (key.as_slice(), None))
+            .map(|key| KvOp::Delete(key.as_slice()))
             .collect();
         let mut remaining = ops.as_slice();
         while !remaining.is_empty() {
@@ -502,7 +503,7 @@ fn drain_retirement(
         after = Some(next);
     }
     let intent = keys::proj_retirement_key(projection_id, inode_id);
-    mutation.write_batch_prefix(&[(&intent, None)])?;
+    mutation.write_batch_prefix(&[KvOp::Delete(&intent)])?;
     Ok(())
 }
 
