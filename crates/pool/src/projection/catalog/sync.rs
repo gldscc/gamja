@@ -5,10 +5,9 @@ use super::super::{
     tree_builder::{BuiltTree, MAX_STAGED_KV_BATCH_BYTES, TreeKvBatchEncoder, build_virtual_tree},
 };
 use super::state::ProjectionStore;
-use crate::{SCAN_PAGE, WRITE_WAIT, branch::BranchStore};
+use crate::{Pool, SCAN_PAGE, branch::BranchStore};
 use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
-    storage::{KvBatchOp, encode_tkv1_ops},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
         ProjectionMode, ProjectionRef,
@@ -42,40 +41,8 @@ enum PublishFailure {
 }
 
 impl ProjectionStore {
-    fn commit_durable_kv_ops(&self, ops: &[KvOp<'_>]) -> std::result::Result<(), KvCommitFailure> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        self.durability
-            .before_write(0)
-            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        let encoded = encode_tkv1_ops(
-            ops.iter().map(|op| match *op {
-                KvOp::Put(k, v) => KvBatchOp::Put(k, v),
-                KvOp::Delete(k) => KvBatchOp::Delete(k),
-            }),
-            ops.len() * 64,
-        )
-        .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        let replicated = self
-            .durability
-            .commit_kv_ops(0, &encoded)
-            .map_err(KvCommitFailure::MayBeDurable)?;
-        if !replicated {
-            let overlay_guard = self
-                .store
-                .begin_overlay_write_wait(WRITE_WAIT)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            overlay_guard.commit_kv_ops(ops, WRITE_WAIT)?;
-        }
-        self.store
-            .generation()
-            .and_then(|generation| self.durability.after_commit(0, generation))
-            .map_err(KvCommitFailure::MayBeDurable)
-    }
-
     fn commit_kv(&self, ops: &[KvOp<'_>]) -> Result<()> {
-        self.commit_durable_kv_ops(ops)
+        Pool::commit_pure_kv_ops(&self.store, self.durability.as_ref(), ops)
             .map_err(KvCommitFailure::into_error)
     }
 
@@ -262,7 +229,7 @@ impl ProjectionStore {
                 Some((catalog_guard, overlay_guard))
             }
         };
-        self.commit_durable_kv_ops(ops).map_err(|failure| {
+        Pool::commit_pure_kv_ops(&self.store, self.durability.as_ref(), ops).map_err(|failure| {
             if failure.may_be_durable() {
                 PublishFailure::Uncertain(failure.into_error())
             } else {

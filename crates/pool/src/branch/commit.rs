@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
-//! Atomic `TKV1` / `Store` commit SSOT for COW branches over [`contracts::storage::KvDurabilityPort`].
+//! Atomic `TKV1` / `Store` commit SSOT for branch and projection metadata over
+//! [`contracts::storage::KvDurabilityPort`], and branch lifecycle locks.
 
-use crate::{WRITE_WAIT, approval::is_allowed_tkv1_kv_key};
+use crate::{Pool, WRITE_WAIT, approval::is_allowed_tkv1_kv_key};
 use contracts::{
     branch::BranchId,
     storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
 };
 use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard};
-use volume::{KvOp, Store};
+use std::borrow::Cow;
+use volume::{KvCommitFailure, KvOp, Store};
 
 const OVERLAY_LOCK_SHARDS: usize = 64;
 static BRANCH_CATALOG_LOCK: Mutex<()> = Mutex::new(());
@@ -83,22 +85,78 @@ fn encode_kv_ops_batch(ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
     )
 }
 
-fn apply_local_kv_ops(store: &Store, ops: &[KvOp<'_>], needs_cow: bool) -> Result<()> {
+fn apply_local_kv_ops(
+    store: &Store,
+    ops: &[KvOp<'_>],
+    needs_cow: bool,
+) -> std::result::Result<(), KvCommitFailure> {
     if !needs_cow {
-        let overlay_guard = store.begin_overlay_write_wait(WRITE_WAIT)?;
-        return overlay_guard
-            .commit_kv_ops(ops, WRITE_WAIT)
-            .map_err(volume::KvCommitFailure::into_error);
+        let overlay_guard = store
+            .begin_overlay_write_wait(WRITE_WAIT)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        return overlay_guard.commit_kv_ops(ops, WRITE_WAIT);
     }
-    store.transaction_wait(WRITE_WAIT, |tx| {
-        for op in ops {
-            match op {
-                KvOp::Put(k, v) => tx.put(k, v)?,
-                KvOp::Delete(k) => tx.delete(k)?,
+    store
+        .transaction_wait(WRITE_WAIT, |tx| {
+            for op in ops {
+                match op {
+                    KvOp::Put(k, v) => tx.put(k, v)?,
+                    KvOp::Delete(k) => tx.delete(k)?,
+                }
             }
-        }
-        Ok(())
-    })
+            Ok(())
+        })
+        .map_err(KvCommitFailure::MayBeDurable)
+}
+
+/// Order admission, optional TKV1 approval, local durability, and post-commit notification.
+/// Only an explicit unbridged result (or caller-selected local-only policy) permits a
+/// local write; errors from the approval commit or notification may already be durable.
+fn commit_routed_kv_ops<'a>(
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    op_count: usize,
+    needs_cow: bool,
+    prepare: impl FnOnce() -> (Cow<'a, [KvOp<'a>]>, bool),
+) -> std::result::Result<(), KvCommitFailure> {
+    if op_count == 0 {
+        return Ok(());
+    }
+    durability
+        .before_write(0)
+        .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+    // Prepare borrowed descriptors and evaluate the caller's namespace policy only after
+    // admission, without allocating a second batch for callers that already borrow their ops.
+    let (ops, tkv1_eligible) = prepare();
+    let replicated = if tkv1_eligible {
+        let encoded =
+            encode_kv_ops_batch(&ops).map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        durability
+            .commit_kv_ops(0, &encoded)
+            .map_err(KvCommitFailure::MayBeDurable)?
+    } else {
+        false
+    };
+    if !replicated {
+        apply_local_kv_ops(store, &ops, needs_cow)?;
+    }
+    store
+        .generation()
+        .and_then(|generation| durability.after_commit(0, generation))
+        .map_err(KvCommitFailure::MayBeDurable)
+}
+
+impl Pool {
+    /// Shared shard-local pure-KV route for branch overlays and projection catalog batches.
+    pub(crate) fn commit_pure_kv_ops(
+        store: &Store,
+        durability: &dyn KvDurabilityPort,
+        ops: &[KvOp<'_>],
+    ) -> std::result::Result<(), KvCommitFailure> {
+        commit_routed_kv_ops(store, durability, ops.len(), false, || {
+            (Cow::Borrowed(ops), true)
+        })
+    }
 }
 
 /// Commit pure-KV branch overlay operations through `durability`, falling back to `Store` WAL when unbridged.
@@ -107,15 +165,7 @@ pub(super) fn commit_kv_ops(
     durability: &dyn KvDurabilityPort,
     ops: &[KvOp<'_>],
 ) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-    durability.before_write(0)?;
-    let encoded = encode_kv_ops_batch(ops)?;
-    if !durability.commit_kv_ops(0, &encoded)? {
-        apply_local_kv_ops(store, ops, false)?;
-    }
-    durability.after_commit(0, store.generation()?)
+    Pool::commit_pure_kv_ops(store, durability, ops).map_err(KvCommitFailure::into_error)
 }
 
 /// Commit owned branch catalog/pre-image/merge operations through `durability` (with `TKV1` quorum replication
@@ -126,19 +176,10 @@ pub(super) fn commit_branch_ops(
     ops: &[OwnedKvOp],
     needs_cow: bool,
 ) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-    durability.before_write(0)?;
-    let kv_ops: Vec<KvOp<'_>> = ops.iter().map(OwnedKvOp::as_kv_op).collect();
-    let tkv1_eligible = ops.iter().all(|op| is_allowed_tkv1_kv_key(op.key()));
-    if tkv1_eligible {
-        let encoded = encode_kv_ops_batch(&kv_ops)?;
-        if !durability.commit_kv_ops(0, &encoded)? {
-            apply_local_kv_ops(store, &kv_ops, needs_cow)?;
-        }
-    } else {
-        apply_local_kv_ops(store, &kv_ops, needs_cow)?;
-    }
-    durability.after_commit(0, store.generation()?)
+    commit_routed_kv_ops(store, durability, ops.len(), needs_cow, || {
+        let kv_ops = ops.iter().map(OwnedKvOp::as_kv_op).collect();
+        let tkv1_eligible = ops.iter().all(|op| is_allowed_tkv1_kv_key(op.key()));
+        (Cow::Owned(kv_ops), tkv1_eligible)
+    })
+    .map_err(KvCommitFailure::into_error)
 }
