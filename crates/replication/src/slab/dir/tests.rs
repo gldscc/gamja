@@ -103,3 +103,41 @@ fn slab_listing_candidate_work_scales_with_number_of_pages() {
         "4x more slabs visited {small} vs {large} candidates"
     );
 }
+
+#[test]
+fn stripe_pages_seek_by_offset_and_detect_exact_end_across_shards() {
+    let dir = StripeDir::new();
+    let active = SlabId(2);
+    let last = SlabId(u64::MAX);
+    for (id, offset) in [
+        (last, 0),
+        (SlabId(17), 0),
+        (active, 0),
+        (SlabId(1), 8192),
+        (SlabId(1), 0),
+    ] {
+        let mut record = stripe(id);
+        record.header.logical_offset = offset;
+        dir.insert(record);
+    }
+
+    let (page, has_more) = dir.page_stripes(None, active, 2);
+    let keys: Vec<_> = page.iter().map(|record| record.cursor()).collect();
+    assert_eq!(keys, [(SlabId(1), 0), (SlabId(1), 8192)]);
+    assert!(has_more);
+
+    // Offset order resumes within a slab even when the cursor is not a live record.
+    let (page, has_more) = dir.page_stripes(Some((SlabId(1), 1)), active, 1);
+    assert_eq!(page[0].cursor(), (SlabId(1), 8192));
+    assert!(has_more);
+
+    assert!(dir.remove_slab(SlabId(1)).is_some());
+    let (page, has_more) = dir.page_stripes(keys.last().copied(), active, 2);
+    let keys: Vec<_> = page.iter().map(|record| record.cursor()).collect();
+    assert_eq!(keys, [(SlabId(17), 0), (last, 0)]);
+    assert!(!has_more);
+    assert_eq!(
+        dir.page_stripes(keys.last().copied(), active, 2),
+        (Vec::new(), false)
+    );
+}
