@@ -13,12 +13,24 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
 }
 
 mod function;
+mod sqs;
+
+/// Canonical `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
+pub const IDP_DIRECTORY_TABLE: &str = "_gamja.idp.directory";
+pub const IDP_OIDC_TABLE: &str = "_gamja.idp.oidc";
+pub const IDP_TOKENS_TABLE: &str = "_gamja.idp.tokens";
+pub const VAULT_SECRETS_TABLE: &str = "_gamja.vault.secrets";
+pub const VAULT_KMS_AUDIT_TABLE: &str = "_gamja.vault.kms_audit";
 
 pub use function::{
     ESM_BY_POLL_STATE_INDEX, function_aliases_spec, function_event_invoke_configs_spec,
     function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
     function_functions_spec, function_platform_table_specs, function_policies_spec,
     function_versions_spec,
+};
+pub use sqs::{
+    SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, sqs_move_tasks_spec, sqs_platform_table_specs,
+    sqs_queues_spec,
 };
 
 fn spec(
@@ -485,7 +497,7 @@ fn idp_gsi(name: &str, pk_name: &str, sk_name: &str) -> GlobalSecondaryIndex {
 pub fn idp_directory_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Idp,
-        "_gamja.idp.directory",
+        IDP_DIRECTORY_TABLE,
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
         vec![
@@ -502,7 +514,7 @@ pub fn idp_directory_spec() -> EnsurePlatformTableSpec {
 pub fn idp_oidc_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Idp,
-        "_gamja.idp.oidc",
+        IDP_OIDC_TABLE,
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
         Vec::new(),
@@ -514,7 +526,7 @@ pub fn idp_oidc_spec() -> EnsurePlatformTableSpec {
 pub fn idp_tokens_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Idp,
-        "_gamja.idp.tokens",
+        IDP_TOKENS_TABLE,
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
         vec![idp_gsi("gsi_family_id", "gsi_family_id_pk", "sk")],
@@ -526,7 +538,7 @@ pub fn idp_tokens_spec() -> EnsurePlatformTableSpec {
 pub fn vault_secrets_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Vault,
-        "_gamja.vault.secrets",
+        VAULT_SECRETS_TABLE,
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
         vec![idp_gsi(
@@ -542,7 +554,7 @@ pub fn vault_secrets_spec() -> EnsurePlatformTableSpec {
 pub fn vault_kms_audit_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Vault,
-        "_gamja.vault.kms_audit",
+        VAULT_KMS_AUDIT_TABLE,
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
         Vec::new(),
@@ -560,59 +572,4 @@ pub fn console_owners_spec() -> EnsurePlatformTableSpec {
         Vec::new(),
         None,
     )
-}
-
-/// Canonical SQS queue catalog table (`_gamja.sqs.queues`) keyed by `(namespace, queue_name)`
-/// so `ListQueues` executes as a tenant-scoped `O(log N + K)` `QueryReq`.
-pub fn sqs_queues_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Sqs,
-        "_gamja.sqs.queues",
-        ("namespace", AttributeType::String),
-        Some(("queue_name", AttributeType::String)),
-        vec![
-            GlobalSecondaryIndex {
-                name: "by_arn".to_owned(),
-                key_schema: KeySchema {
-                    partition_key: key_attr("queue_arn", AttributeType::String),
-                    sort_key: None,
-                },
-                projection: Projection::All,
-            },
-            GlobalSecondaryIndex {
-                name: "by_dlq_target".to_owned(),
-                key_schema: KeySchema {
-                    partition_key: key_attr("dlq_target_arn", AttributeType::String),
-                    sort_key: Some(key_attr("pk", AttributeType::String)),
-                },
-                projection: Projection::All,
-            },
-        ],
-        None,
-    )
-}
-
-/// Canonical SQS DLQ message move tasks table (`_gamja.sqs.move_tasks`) keyed by
-/// `(source_arn, task_handle)`.
-pub fn sqs_move_tasks_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Sqs,
-        "_gamja.sqs.move_tasks",
-        ("source_arn", AttributeType::String),
-        Some(("task_handle", AttributeType::String)),
-        vec![GlobalSecondaryIndex {
-            name: "by_handle".to_owned(),
-            key_schema: KeySchema {
-                partition_key: key_attr("task_handle", AttributeType::String),
-                sort_key: None,
-            },
-            projection: Projection::All,
-        }],
-        None,
-    )
-}
-
-/// Complete ordered set of `_gamja.sqs.*` platform table specifications.
-pub fn sqs_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
-    vec![sqs_queues_spec(), sqs_move_tasks_spec()]
 }

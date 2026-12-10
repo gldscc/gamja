@@ -1192,13 +1192,13 @@ fn microstore_router_migrates_legacy_sqs_platform_tables_across_four_shards() ->
     use crate::runtime::sqs::MicroStoreSqsRouter;
     use contracts::{
         sqs::{
-            GetQueueUrlReq, ListMessageMoveTasksReq, ListQueuesReq, SQS_MOVE_TASKS_TABLE,
-            SQS_QUEUES_TABLE, SqsPort, platform_table_specs,
+            GetQueueUrlReq, ListMessageMoveTasksReq, ListQueuesReq, SqsPort, platform_table_specs,
         },
         table::{
             AttributeType, AttributeValue, EnsurePlatformTableSpec, GlobalSecondaryIndex,
             KeyAttribute, KeySchema, PlatformService, Projection, PutItemReq, ReturnValues,
             TableId,
+            platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
         },
     };
     use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};

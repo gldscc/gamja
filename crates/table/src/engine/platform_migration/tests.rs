@@ -5,12 +5,10 @@ use contracts::{
         AttributeType, AttributeValue, EnsurePlatformTablesRequest, GetItemReq,
         GlobalSecondaryIndex, KeyAttribute, KeyCondition, KeyScalar, KeySchema, PlatformService,
         PlatformTableEnsurePort, Projection, PutItemReq, QueryReq, ReturnValues, TableName,
-        TablePort, platform_specs::sqs_platform_table_specs,
+        TablePort,
+        platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, sqs_platform_table_specs},
     },
 };
-
-const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
-const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
 
 fn platform_table_specs() -> EnsurePlatformTablesRequest {
     EnsurePlatformTablesRequest {

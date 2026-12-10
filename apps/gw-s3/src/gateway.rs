@@ -221,33 +221,15 @@ impl S3GatewayNode {
 
         let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
-        let sync_pool = pool.clone();
         let quarantine_state = Arc::clone(&pipeline.quarantine);
-        let sync_authority = Arc::clone(&authority);
-        let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
+        let sync_task = gateway_kit::security::spawn_authority_security_sync(
             COMPONENT,
-            "security-sync",
-            gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
-            move || {
-                let (_status, res) = gateway_kit::security::sync_security_state_tracked(
-                    &sync_tracker,
-                    &sync_pool,
-                    |records| {
-                        apply_quarantine_targets(
-                            &quarantine_state,
-                            Some(sync_authority.as_ref()),
-                            records,
-                        )
-                    },
-                    || sync_authority.sync_revocation_epoch().map(|_| ()),
-                    || {
-                        sync_authority.sync_authz_epoch()?;
-                        sync_authority.authorizer().record_security_sync();
-                        Ok(())
-                    },
-                );
-                res
+            sync_tracker,
+            pool.clone(),
+            Arc::clone(&authority),
+            move |authority, records| {
+                apply_quarantine_targets(&quarantine_state, Some(authority), records)
             },
         );
         let task = spawn_s3_listener_task(gateway.clone(), listener, stopping, exited_tx);

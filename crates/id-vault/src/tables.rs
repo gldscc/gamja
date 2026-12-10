@@ -10,19 +10,15 @@ use contracts::table::{
     PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
     TablePort,
     platform_specs::{
-        idp_directory_spec, idp_oidc_spec, idp_tokens_spec, vault_kms_audit_spec,
-        vault_secrets_spec,
+        IDP_DIRECTORY_TABLE, IDP_OIDC_TABLE, IDP_TOKENS_TABLE, VAULT_KMS_AUDIT_TABLE,
+        VAULT_SECRETS_TABLE, idp_directory_spec, idp_oidc_spec, idp_tokens_spec,
+        vault_kms_audit_spec, vault_secrets_spec,
     },
 };
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const TABLE_IDP_DIRECTORY: &str = "_gamja.idp.directory";
-pub const TABLE_IDP_OIDC: &str = "_gamja.idp.oidc";
-pub const TABLE_IDP_TOKENS: &str = "_gamja.idp.tokens";
-pub const TABLE_VAULT_SECRETS: &str = "_gamja.vault.secrets";
-pub const TABLE_VAULT_KMS_AUDIT: &str = "_gamja.vault.kms_audit";
 pub const TTL_ATTR: &str = "expires_at_sec";
 /// Canonical internal system tenant identifier for IdP/PKI/SSH/JWKS/mail envelope DEKs.
 pub(crate) const SYSTEM_TENANT: &str = "__system__";
@@ -68,11 +64,11 @@ pub fn ensure_vault_tables(
         let schema = dir.get_table_schema_by_name(&tn)?;
         let _ = dir.get_directory(schema.id)?;
         match ensured.name.as_str() {
-            TABLE_IDP_DIRECTORY => idp_directory = Some(schema.id),
-            TABLE_IDP_OIDC => idp_oidc = Some(schema.id),
-            TABLE_IDP_TOKENS => idp_tokens = Some(schema.id),
-            TABLE_VAULT_SECRETS => vault_secrets = Some(schema.id),
-            TABLE_VAULT_KMS_AUDIT => vault_kms_audit = Some(schema.id),
+            IDP_DIRECTORY_TABLE => idp_directory = Some(schema.id),
+            IDP_OIDC_TABLE => idp_oidc = Some(schema.id),
+            IDP_TOKENS_TABLE => idp_tokens = Some(schema.id),
+            VAULT_SECRETS_TABLE => vault_secrets = Some(schema.id),
+            VAULT_KMS_AUDIT_TABLE => vault_kms_audit = Some(schema.id),
             _ => {}
         }
     }

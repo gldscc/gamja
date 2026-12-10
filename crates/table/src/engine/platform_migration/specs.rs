@@ -10,6 +10,7 @@ use contracts::{
     table::{
         AttributeType, AttributeValue, EnsurePlatformTableSpec, Item, KeyScalar, KeySchema,
         PlatformService, ProvisionedThroughput, TableId, TableKey, TableOwnership, TableSchema,
+        platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
     },
 };
 use model::{
@@ -128,9 +129,6 @@ impl MigrationRun {
         Ok(())
     }
 }
-
-const SQS_QUEUES_TABLE_NAME: &str = "_gamja.sqs.queues";
-const SQS_MOVE_TASKS_TABLE_NAME: &str = "_gamja.sqs.move_tasks";
 
 /// Explicit registry of supported persisted platform-table schema migrations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,7 +262,7 @@ pub(super) fn detect_migration(
     if spec.service == PlatformService::Sqs
         && is_plain_platform_schema(existing, PlatformService::Sqs)
     {
-        if spec.name == SQS_QUEUES_TABLE_NAME
+        if spec.name == SQS_QUEUES_TABLE
             && key_schema_is(&existing.key_schema, "pk", AttributeType::String, None)
             && key_schema_is(
                 &spec.key_schema,
@@ -275,7 +273,7 @@ pub(super) fn detect_migration(
         {
             return Some(MigrationKind::SqsQueuesV1ToV2);
         }
-        if spec.name == SQS_MOVE_TASKS_TABLE_NAME
+        if spec.name == SQS_MOVE_TASKS_TABLE
             && key_schema_is(
                 &existing.key_schema,
                 "source_arn",

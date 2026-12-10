@@ -257,9 +257,14 @@ async fn drain_get(gateway: &s3::Gateway, key: &str, expected_len: usize) -> boo
         return false;
     };
     let mut req = make_request(input, http::Method::GET, &format!("/{BUCKET}/{key}"));
-    if s3::authenticate_in_process(gateway, &mut req, BUCKET, "s3:GetObject")
-        .await
-        .is_err()
+    if s3::authenticate_in_process(
+        gateway,
+        &mut req,
+        BUCKET,
+        contracts::iam_actions::s3::GET_OBJECT,
+    )
+    .await
+    .is_err()
     {
         return false;
     }

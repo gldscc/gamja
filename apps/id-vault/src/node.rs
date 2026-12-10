@@ -12,7 +12,7 @@ use gateway_kit::{
     DEFAULT_SECURITY_SYNC_INTERVAL, GatewayDrainSpec, drain_async_gateway,
     http::{ClusterTlsReloader, ClusterTlsSlot, HttpServerConfig, serve_api_http},
     listener_exit_future,
-    security::{open_gateway_authority, sync_security_state_tracked},
+    security::{open_gateway_authority, sync_authority_security_state},
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -390,17 +390,9 @@ async fn converge_cluster_loop(
                 let a = Arc::clone(&authority);
                 let t = Arc::clone(&tracker);
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = sync_security_state_tracked(
-                        &t,
-                        &p,
-                        |records| a.replace_quarantine_list(records),
-                        || a.sync_revocation_epoch().map(|_| ()),
-                        || {
-                            let _ = a.sync_authz_epoch()?;
-                            a.authorizer().record_security_sync();
-                            Ok(())
-                        },
-                    );
+                    let _ = sync_authority_security_state(&t, &p, &a, |records| {
+                        a.replace_quarantine_list(records)
+                    });
                 })
                 .await;
             }

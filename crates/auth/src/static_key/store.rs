@@ -165,7 +165,9 @@ impl Authority {
                 .resolve_role_by_arn(role_arn)?
                 .filter(|r| r.enabled)
                 .ok_or(Error::Unauthorized)?;
-            if !access.is_admin && !access.allows("iam:PassRole", &role.arn()) {
+            if !access.is_admin
+                && !access.allows(contracts::iam_actions::iam::PASS_ROLE, &role.arn())
+            {
                 return Err(Error::Unauthorized);
             }
         }

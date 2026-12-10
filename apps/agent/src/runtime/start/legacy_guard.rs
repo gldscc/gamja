@@ -9,8 +9,11 @@
 use super::super::microstore_routing::MicroStoreObjectRouter;
 use contracts::{
     ObjectService,
-    sqs::{SQS_QUEUES_TABLE, SYSTEM_QUEUE_NAMESPACE},
-    table::{GetItemReq, KeyScalar, PartitionDirectoryPort, TableKey, TableName, TablePort},
+    sqs::SYSTEM_QUEUE_NAMESPACE,
+    table::{
+        GetItemReq, KeyScalar, PartitionDirectoryPort, TableKey, TableName, TablePort,
+        platform_specs::SQS_QUEUES_TABLE,
+    },
 };
 use model::{DatasetId, Error, Result};
 use pool::MicroStoreRouter;

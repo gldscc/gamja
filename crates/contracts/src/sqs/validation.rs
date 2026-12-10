@@ -6,8 +6,6 @@ use crate::{
     table::{EnsurePlatformTablesRequest, platform_specs::sqs_platform_table_specs},
 };
 
-pub const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
-pub const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
 /// Reserved SQS namespace for internal Gamja system queues.
 pub const SYSTEM_QUEUE_NAMESPACE: &str = "_gamja";
 /// Prefix reserved for internal Gamja system queues (never accessible to external SQS tenants).

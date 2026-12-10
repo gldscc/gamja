@@ -61,7 +61,11 @@ impl UserOpsService {
         .map_err(|_| Error::ResourceExhausted("bucket summary failed".into()))??;
 
         let full_read = self
-            .authorize_authz(auth, "s3:GetObject", &format!("arn:aws:s3:::{bucket}/*"))
+            .authorize_authz(
+                auth,
+                contracts::iam_actions::s3::GET_OBJECT,
+                &format!("arn:aws:s3:::{bucket}/*"),
+            )
             .await
             .unwrap_or(false);
         let (used_bytes, object_count) = match spaces.into_iter().next() {

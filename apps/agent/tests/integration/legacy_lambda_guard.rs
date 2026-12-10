@@ -4,11 +4,12 @@
 
 use super::k4_harness::K4AgentNode;
 use contracts::{
-    sqs::{SQS_QUEUES_TABLE, SYSTEM_QUEUE_NAMESPACE},
+    sqs::SYSTEM_QUEUE_NAMESPACE,
     storage::{KvBatchOp, encode_tkv1_ops},
     table::{
         AttributeValue, EnsurePlatformTablesRequest, PlatformTableEnsurePort, PutItemReq,
-        ReturnValues, TableId, TablePort, platform_specs::sqs_queues_spec,
+        ReturnValues, TableId, TablePort,
+        platform_specs::{SQS_QUEUES_TABLE, sqs_queues_spec},
     },
 };
 use model::{DatasetId, Error, ObjectCondition, Result};

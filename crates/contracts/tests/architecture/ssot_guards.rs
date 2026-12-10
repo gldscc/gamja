@@ -2223,6 +2223,85 @@ fn scan_wp3c_zero_trace_legacy_authz(rel: &str, content: &str) -> Vec<String> {
     violations
 }
 
+/// Gateways without an `auth::Authority` (quarantine-only) may call the tracked primitive directly.
+const QUARANTINE_ONLY_SECURITY_SYNC_ALLOWLIST: &[&str] = &["apps/gw-nfs/src/gateway.rs"];
+const IAM_ACTIONS_DIR_REL: &str = "crates/contracts/src/iam_actions/";
+const CANONICAL_IAM_ACTION_LITERALS: &[&str] = &["\"s3:GetObject\"", "\"iam:PassRole\""];
+
+/// #608: one gateway security-sync loop, one `record_security_sync` owner, and zero raw IAM
+/// action literals that have canonical `contracts::iam_actions` constants.
+fn scan_gateway_security_sync_and_iam_literals(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(masked.trim());
+        if rel.starts_with("apps/") && idents.contains(&"record_security_sync") {
+            violations.push(format!(
+                "{rel}:{line_no}: `record_security_sync` is owned by `Authority::sync_authz_epoch`"
+            ));
+        }
+        if rel.starts_with("apps/")
+            && idents.contains(&"sync_security_state_tracked")
+            && !QUARANTINE_ONLY_SECURITY_SYNC_ALLOWLIST.contains(&rel)
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: use `gateway_kit::security::{{spawn_authority_security_sync, sync_authority_security_state}}`"
+            ));
+        }
+        if !rel.starts_with(IAM_ACTIONS_DIR_REL) {
+            for &literal in CANONICAL_IAM_ACTION_LITERALS {
+                if code.contains(literal) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: raw IAM action literal {literal} (use `contracts::iam_actions`)"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn gateway_security_sync_and_iam_action_literals_use_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_gateway_security_sync_and_iam_literals(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "#608 gateway security-sync / IAM action SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    let synthetic = r#"
+        fn tick(a: &Authority) {
+            a.authorizer().record_security_sync();
+            let _ = sync_security_state_tracked(&t, &p, q, r, z);
+            let _ = allowed(&req, "s3:GetObject");
+            // record_security_sync "iam:PassRole"
+        }
+        #[cfg(test)]
+        mod tests {
+            fn t() { a.authorizer().record_security_sync(); let _ = "iam:PassRole"; }
+        }
+    "#;
+    let hits = scan_gateway_security_sync_and_iam_literals("apps/gw-x/src/gateway.rs", synthetic);
+    assert_eq!(hits.len(), 3, "unexpected synthetic hits: {hits:?}");
+    assert!(
+        scan_gateway_security_sync_and_iam_literals(
+            "crates/contracts/src/iam_actions/defs.rs",
+            r#"pub const PASS_ROLE: &str = "iam:PassRole";"#,
+        )
+        .is_empty()
+    );
+}
+
 #[test]
 fn wp3c_zero_trace_authz_purge_and_ssot_locks() {
     let root = workspace_root();

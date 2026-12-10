@@ -29,8 +29,13 @@ use std::{
 };
 use transport::AgentPool;
 
+#[cfg(feature = "authority")]
+mod authority;
+
 #[cfg(feature = "sigv4")]
 pub use auth::http::front_door::{FrontDoorTransport, TrustedProxy};
+#[cfg(feature = "authority")]
+pub use authority::{spawn_authority_security_sync, sync_authority_security_state};
 
 /// Default interval between stateless gateway security sync ticks (`1s`).
 pub const DEFAULT_SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);

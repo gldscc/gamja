@@ -10,10 +10,10 @@ pub use record::{QueueRecord, RedriveAllowPolicy, RedrivePolicy};
 use contracts::{
     sqs::{
         CreateQueueReq, CreateQueueResp, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS,
-        DEFAULT_VISIBILITY_TIMEOUT_SECS, SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, SqsError,
-        SqsErrorCode, SqsResult, format_queue_arn, parse_queue_arn, parse_queue_url_parts,
-        platform_table_specs, validate_queue_name,
+        DEFAULT_VISIBILITY_TIMEOUT_SECS, SqsError, SqsErrorCode, SqsResult, format_queue_arn,
+        parse_queue_arn, parse_queue_url_parts, platform_table_specs, validate_queue_name,
     },
+    table::platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
         PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TablePort,

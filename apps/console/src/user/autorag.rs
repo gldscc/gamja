@@ -57,7 +57,7 @@ impl UserOpsService {
         let obj_resource = format!("arn:aws:s3:::{source_bucket}/{trimmed_prefix}*");
         self.require_authz(
             auth,
-            "s3:GetObject",
+            contracts::iam_actions::s3::GET_OBJECT,
             &obj_resource,
             "Auto-RAG source object prefix access denied by IAM policy",
         )
