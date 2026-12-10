@@ -14,7 +14,7 @@
 //! refill never take a publish stripe.
 
 use super::{
-    CellShard, QueueRuntime, TentativePopGuard,
+    CellShard, MsgState, QueueRuntime, TentativePopGuard,
     codec::{CellKvRecord, StoredGroupHeadRecord, decode_cell_record},
     store::CellDurableStore,
 };
@@ -157,46 +157,61 @@ impl QueueRuntime {
         ))
     }
 
-    /// Withhold popped FIFO messages whose group still has an earlier durable message (written
-    /// by another runtime) that this runtime has not loaded, requeueing them at the lane front.
+    /// Withhold popped FIFO messages that sit above an earlier durable message of their group
+    /// (written by another runtime) that this runtime has not loaded, requeueing them in order.
+    ///
+    /// Every popped message of a floored group is checked, not just the first: a batch may pop
+    /// `[1, 3]` of an interleaved `A -> B -> A` group while the foreign `2` is still unknown here.
     pub(crate) fn gate_fifo_predecessors(
         &self,
         cell_idx: usize,
         popped: &mut Vec<(u64, u64, Option<String>)>,
         reservation: &mut TentativePopGuard<'_>,
     ) -> SqsResult<()> {
-        let gated: Vec<(String, u64, u64)> = {
+        // (group, foreign floor, highest popped seq of the group)
+        let floored: Vec<(String, u64, u64)> = {
             let shard = self.cells[cell_idx].lock();
             let mut out: Vec<(String, u64, u64)> = Vec::new();
             for (seq, _, group) in popped.iter() {
-                if let Some(g) = group
-                    && !out.iter().any(|(og, _, _)| og == g)
-                    && let Some(&floor) = shard.fifo_foreign_floor.get(g)
-                {
+                let Some(g) = group else { continue };
+                if let Some(entry) = out.iter_mut().find(|(og, _, _)| og == g) {
+                    entry.2 = entry.2.max(*seq);
+                } else if let Some(&floor) = shard.fifo_foreign_floor.get(g) {
                     out.push((g.clone(), floor, *seq));
                 }
             }
             out
         };
-        for (group, floor, first_seq) in gated {
-            let bound = floor.min(first_seq.saturating_sub(1));
-            if self.has_unknown_predecessor(cell_idx, &group, bound)? {
-                let (blocked, kept): (Vec<_>, Vec<_>) = std::mem::take(popped)
-                    .into_iter()
-                    .partition(|(_, _, g)| g.as_deref() == Some(group.as_str()));
-                *popped = kept;
-                self.requeue_gated(cell_idx, &blocked, reservation);
-            } else if bound == floor {
-                let mut shard = self.cells[cell_idx].lock();
-                if shard.fifo_foreign_floor.get(&group) == Some(&floor) {
-                    shard.fifo_foreign_floor.remove(&group);
+        for (group, floor, max_popped) in floored {
+            let bound = floor.min(max_popped.saturating_sub(1));
+            match self.lowest_unknown_predecessor(cell_idx, &group, bound)? {
+                Some(unknown) => {
+                    let (blocked, kept): (Vec<_>, Vec<_>) =
+                        std::mem::take(popped).into_iter().partition(|(seq, _, g)| {
+                            *seq > unknown && g.as_deref() == Some(group.as_str())
+                        });
+                    *popped = kept;
+                    self.requeue_gated(cell_idx, &blocked, reservation);
                 }
+                None if bound == floor => {
+                    let mut shard = self.cells[cell_idx].lock();
+                    if shard.fifo_foreign_floor.get(&group) == Some(&floor) {
+                        shard.fifo_foreign_floor.remove(&group);
+                    }
+                }
+                None => {}
             }
         }
         Ok(())
     }
 
-    fn has_unknown_predecessor(&self, cell_idx: usize, group: &str, bound: u64) -> SqsResult<bool> {
+    /// Lowest durable `seq <= bound` of `group` in this cell that is not loaded in the shard.
+    fn lowest_unknown_predecessor(
+        &self,
+        cell_idx: usize,
+        group: &str,
+        bound: u64,
+    ) -> SqsResult<Option<u64>> {
         let mut start = 0u64;
         loop {
             let (page, more) = self.durable.scan_cell_messages_from(
@@ -218,19 +233,20 @@ impl QueueRuntime {
             }
             if !candidates.is_empty() {
                 let shard = self.cells[cell_idx].lock();
-                if candidates.iter().any(|s| !shard.msgs.contains_key(s)) {
-                    return Ok(true);
+                // Pages ascend by `seq`, so the first unknown candidate is the lowest one.
+                if let Some(&unknown) = candidates.iter().find(|s| !shard.msgs.contains_key(s)) {
+                    return Ok(Some(unknown));
                 }
             }
             match page.last() {
                 Some(last) if !done => start = last.seq.saturating_add(1),
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
     }
 
-    /// Return gated messages to the front of their lane without waking long pollers: the group
-    /// stays blocked until the earlier message is resolved, so a wake-up would only spin.
+    /// Return gated messages to their lanes without waking long pollers: the group stays
+    /// blocked until the earlier message is resolved, so a wake-up would only spin.
     fn requeue_gated(
         &self,
         cell_idx: usize,
@@ -240,30 +256,35 @@ impl QueueRuntime {
         if items.is_empty() {
             return;
         }
-        let mut restored = 0usize;
-        {
+        let restored = {
             let mut shard = self.cells[cell_idx].lock();
             reservation.release_in_shard(&mut shard, items.len());
-            for (seq, _, group) in items.iter().rev() {
-                let Some(g) = group else { continue };
-                if let Some(idx) = shard.msgs.get_mut(seq) {
-                    idx.state = super::MsgState::Ready;
-                } else {
-                    continue;
-                }
-                let is_new = !shard.fifo_groups.contains_key(g);
-                let lane = shard.fifo_groups.entry(g.clone()).or_default();
-                lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                lane.ready.push_front(*seq);
-                if is_new {
-                    shard.fifo_group_order.push_back(g.clone());
-                }
-                restored += 1;
-            }
-        }
+            restore_gated_in_shard(&mut shard, items)
+        };
         self.inflight_count.fetch_sub(restored, Ordering::Relaxed);
         self.ready_count.fetch_add(restored, Ordering::Relaxed);
     }
+}
+
+/// Flip still-inflight gated messages back to ready and re-insert them at their sorted lane
+/// position. The shard lock was released during the predecessor scan, so a concurrent refill
+/// or delay promotion may already have inserted a lower `seq` that must stay ahead of them.
+/// Returns how many messages were restored.
+fn restore_gated_in_shard(shard: &mut CellShard, items: &[(u64, u64, Option<String>)]) -> usize {
+    let mut restored = 0usize;
+    for (seq, _, group) in items {
+        let Some(g) = group else { continue };
+        match shard.msgs.get_mut(seq) {
+            Some(idx) if idx.state == MsgState::Inflight => idx.state = MsgState::Ready,
+            _ => continue,
+        }
+        if let Some(lane) = shard.fifo_groups.get_mut(g.as_str()) {
+            lane.inflight_count = lane.inflight_count.saturating_sub(1);
+        }
+        enqueue_ready_in_shard(shard, true, *seq, Some(g));
+        restored += 1;
+    }
+    restored
 }
 
 /// Append a ready message to its lane. FIFO lanes stay sorted by `seq` (= SequenceNumber)
@@ -284,5 +305,104 @@ pub(crate) fn enqueue_ready_in_shard(
         }
     } else {
         shard.standard_ready.push_back(seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell::MsgIndex;
+
+    fn index(group: &str, state: MsgState) -> MsgIndex {
+        MsgIndex {
+            group_id: Some(group.to_owned()),
+            state,
+            receipt_gen: 0,
+            visibility_timer_id: None,
+            visible_at_ms: 0,
+        }
+    }
+
+    fn item(seq: u64, group: &str) -> (u64, u64, Option<String>) {
+        (seq, 0, Some(group.to_owned()))
+    }
+
+    #[test]
+    fn restore_keeps_lane_sorted_after_concurrent_refill_inserts_lower_seq() {
+        let mut shard = CellShard::default();
+        // Receive popped 5 and 7 (inflight) and is about to requeue them after its store scan.
+        shard.msgs.insert(5, index("a", MsgState::Inflight));
+        shard.msgs.insert(7, index("a", MsgState::Inflight));
+        shard
+            .fifo_groups
+            .entry("a".into())
+            .or_default()
+            .inflight_count = 2;
+        shard.fifo_group_order.push_back("a".into());
+        // While the shard lock was released, a refill loaded the lower foreign 3 and a delay
+        // promotion made 9 ready.
+        shard.msgs.insert(3, index("a", MsgState::Ready));
+        shard.msgs.insert(9, index("a", MsgState::Ready));
+        enqueue_ready_in_shard(&mut shard, true, 3, Some("a"));
+        enqueue_ready_in_shard(&mut shard, true, 9, Some("a"));
+
+        let restored = restore_gated_in_shard(&mut shard, &[item(7, "a"), item(5, "a")]);
+
+        assert_eq!(restored, 2);
+        let lane = &shard.fifo_groups["a"];
+        assert_eq!(lane.ready.iter().copied().collect::<Vec<_>>(), [3, 5, 7, 9]);
+        assert_eq!(lane.inflight_count, 0);
+        assert_eq!(shard.fifo_group_order.len(), 1);
+        assert!(
+            [5, 7]
+                .iter()
+                .all(|s| shard.msgs[s].state == MsgState::Ready)
+        );
+    }
+
+    #[test]
+    fn restore_skips_messages_no_longer_inflight() {
+        let mut shard = CellShard::default();
+        shard.msgs.insert(4, index("a", MsgState::Ready));
+        shard
+            .fifo_groups
+            .entry("a".into())
+            .or_default()
+            .ready
+            .push_back(4);
+        shard.fifo_group_order.push_back("a".into());
+
+        // 4 was already restored by another path; 6 was deleted meanwhile.
+        let restored = restore_gated_in_shard(&mut shard, &[item(4, "a"), item(6, "a")]);
+
+        assert_eq!(restored, 0);
+        assert_eq!(
+            shard.fifo_groups["a"]
+                .ready
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [4]
+        );
+    }
+
+    #[test]
+    fn restore_recreates_a_dropped_lane_once() {
+        let mut shard = CellShard::default();
+        shard.msgs.insert(2, index("b", MsgState::Inflight));
+        shard.msgs.insert(8, index("b", MsgState::Inflight));
+
+        let restored = restore_gated_in_shard(&mut shard, &[item(8, "b"), item(2, "b")]);
+
+        assert_eq!(restored, 2);
+        assert_eq!(
+            shard.fifo_groups["b"]
+                .ready
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [2, 8]
+        );
+        assert_eq!(shard.fifo_group_order, ["b"]);
     }
 }
