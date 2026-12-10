@@ -24,17 +24,22 @@ pub enum ShardProbeState {
     Unavailable,
 }
 
+enum ProbedShardSlot {
+    Verified(Vec<u8>),
+    HintSkipped,
+    Missing,
+}
+
 /// Verified shard inputs and per-shard probe outcomes for a single [`StripeRecord`].
 ///
 /// Constructed exclusively by [`SlabFabric::probe_stripe_shards`], guaranteeing that every
 /// retained buffer has exact `shard_bytes` length and matched `record.shard_digests` via
-/// constant-time BLAKE3 verification.
+/// constant-time BLAKE3 verification, and binding the probe to the exact verified [`StripeRecord`]
+/// metadata (header, erasure profile, locations, offsets, and shard digests).
 pub struct ProbedStripe {
-    slab_id: SlabId,
-    stripe_index: u32,
-    shard_len: usize,
+    record: StripeRecord,
     states: Vec<ShardProbeState>,
-    verified_shards: Vec<Option<Vec<u8>>>,
+    slots: Vec<ProbedShardSlot>,
 }
 
 impl ProbedStripe {
@@ -189,67 +194,116 @@ impl SlabFabric {
         let results = global_fanout_pool().map(jobs, move |(shard_idx, rep, off, expected)| {
             io::with_class(io_class, || {
                 let Some(offset) = off else {
-                    return (ShardProbeState::Unavailable, None);
+                    return (ShardProbeState::Unavailable, ProbedShardSlot::Missing);
                 };
                 if !tr.is_healthy(rep) {
-                    return (ShardProbeState::Unavailable, None);
+                    return (ShardProbeState::Unavailable, ProbedShardSlot::HintSkipped);
                 }
                 match tr.read_range(rep, slab_id, shard_idx, offset, shard_len) {
                     Ok(buf)
                         if buf.len() == shard_len
                             && ct_eq(&ChunkId::from_bytes(&buf).0, &expected.0) =>
                     {
-                        (ShardProbeState::Healthy, Some(buf))
+                        (ShardProbeState::Healthy, ProbedShardSlot::Verified(buf))
                     }
-                    Ok(_) | Err(Error::Corruption(_)) => (ShardProbeState::Corrupt, None),
-                    Err(_) => (ShardProbeState::Unavailable, None),
+                    Ok(_) | Err(Error::Corruption(_)) => {
+                        (ShardProbeState::Corrupt, ProbedShardSlot::Missing)
+                    }
+                    Err(_) => (ShardProbeState::Unavailable, ProbedShardSlot::Missing),
                 }
             })
         })?;
         let mut states = Vec::with_capacity(results.len());
-        let mut verified_shards = Vec::with_capacity(results.len());
-        for (state, buf) in results {
+        let mut slots = Vec::with_capacity(results.len());
+        for (state, slot) in results {
             states.push(state);
-            verified_shards.push(buf);
+            slots.push(slot);
         }
         Ok(ProbedStripe {
-            slab_id,
-            stripe_index: record.header.stripe_index,
-            shard_len,
+            record: record.clone(),
             states,
-            verified_shards,
+            slots,
         })
     }
 
     /// Reconstruct missing/corrupt shards of `record` from a [`ProbedStripe`] returned by
     /// [`Self::probe_stripe_shards`] without re-fetching or re-hashing verified candidate shards.
+    ///
+    /// If the already-verified shards are insufficient to satisfy the erasure recovery threshold,
+    /// performs a first verified read of any shards that were skipped during probing solely due to
+    /// a cached transport health hint (`!is_healthy`), without re-fetching verified inputs.
     pub fn reconstruct_probed_stripe(
         &self,
         record: &StripeRecord,
         probed: ProbedStripe,
     ) -> Result<ReconstructedStripe> {
-        let total = validate_stripe_record(record)?;
-        let shard_len = record.header.shard_bytes as usize;
-        if probed.slab_id != record.header.slab_id
-            || probed.stripe_index != record.header.stripe_index
-            || probed.shard_len != shard_len
-            || probed.verified_shards.len() != total
-        {
+        let total = record.validated_shards()?.len();
+        if probed.record != *record || probed.states.len() != total || probed.slots.len() != total {
             return Err(Error::InvalidArgument(
                 "probed stripe does not match target stripe record".into(),
             ));
         }
         let mut shards = Vec::with_capacity(total);
         let mut valid = Vec::with_capacity(total);
-        for maybe_buf in probed.verified_shards {
-            match maybe_buf {
-                Some(buf) => {
+        let mut hint_skipped_indices = Vec::new();
+        for (idx, slot) in probed.slots.into_iter().enumerate() {
+            match slot {
+                ProbedShardSlot::Verified(buf) => {
                     shards.push(buf);
                     valid.push(true);
                 }
-                None => {
+                ProbedShardSlot::HintSkipped => {
                     shards.push(Vec::new());
                     valid.push(false);
+                    hint_skipped_indices.push(idx);
+                }
+                ProbedShardSlot::Missing => {
+                    shards.push(Vec::new());
+                    valid.push(false);
+                }
+            }
+        }
+        if !hint_skipped_indices.is_empty() && !record.header.profile.is_recoverable(&valid)? {
+            let slab_id = record.header.slab_id;
+            let shard_len = record.header.shard_bytes as usize;
+            let tr = Arc::clone(&self.transport);
+            let jobs: Vec<_> = hint_skipped_indices
+                .into_iter()
+                .filter_map(|idx| {
+                    let off = record.shard_disk_offsets[idx]?;
+                    let loc = &record.location.shards[idx];
+                    Some((
+                        idx,
+                        loc.index,
+                        ReplicaId(loc.replica),
+                        off,
+                        record.shard_digests[idx],
+                    ))
+                })
+                .collect();
+            if !jobs.is_empty() {
+                let io_class = io::current();
+                let fetched = global_fanout_pool().map(
+                    jobs,
+                    move |(idx, shard_idx, rep, off, expected)| {
+                        io::with_class(io_class, || {
+                            match tr.read_range(rep, slab_id, shard_idx, off, shard_len) {
+                                Ok(buf)
+                                    if buf.len() == shard_len
+                                        && ct_eq(&ChunkId::from_bytes(&buf).0, &expected.0) =>
+                                {
+                                    (idx, Some(buf))
+                                }
+                                _ => (idx, None),
+                            }
+                        })
+                    },
+                )?;
+                for (idx, maybe_buf) in fetched {
+                    if let Some(buf) = maybe_buf {
+                        shards[idx] = buf;
+                        valid[idx] = true;
+                    }
                 }
             }
         }
