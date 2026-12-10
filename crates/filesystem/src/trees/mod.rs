@@ -2,9 +2,43 @@
 mod copy;
 mod retire;
 pub(crate) const ABORTED: u64 = 1 << 63;
+const OWNER_CLEANUP_BATCH: usize = 64;
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
 use kv::WriteTransaction;
+
+pub(crate) fn clear_tree_owners_in(tx: &WriteTransaction, root: u64) -> Result<()> {
+    let mut owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
+    let mut after = None;
+    let mut matches = Vec::with_capacity(OWNER_CLEANUP_BATCH);
+    loop {
+        matches.clear();
+        let mut scanned = 0usize;
+        let mut last = None;
+        let start = after.map_or(std::ops::Bound::Included(root), std::ops::Bound::Excluded);
+        for row in owners
+            .range((start, std::ops::Bound::Unbounded))
+            .map_err(backend)?
+            .take(OWNER_CLEANUP_BATCH)
+        {
+            let (key, value) = row.map_err(backend)?;
+            let inode = key.value();
+            scanned += 1;
+            last = Some(inode);
+            if value.value() == root {
+                matches.push(inode);
+            }
+        }
+        for inode in &matches {
+            owners.remove(*inode).map_err(backend)?;
+        }
+        if scanned < OWNER_CLEANUP_BATCH {
+            break;
+        }
+        after = last;
+    }
+    Ok(())
+}
 fn private(
     node: &Node,
     owner_at: impl Fn(u64) -> Result<Option<u64>>,
