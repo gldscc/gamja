@@ -11,7 +11,6 @@ use crate::gc::{
         },
         plan::MAX_CLOSED_SEGMENT_BATCH,
     },
-    trace::max_pinned_generation,
 };
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
 use model::{Error, Result};
@@ -145,7 +144,7 @@ impl OnlineGcEngine {
         marks: &mut OnlineMarks,
         params: DryRunParams<'_>,
     ) -> Result<OnlineGcReport> {
-        let max_branch_pin = max_pinned_generation(snap_mark)?;
+        let max_branch_pin = crate::roots::PinBounds::read(snap_mark)?.max_generation();
         let mut cursor = ClosedSegmentCursor::default();
         let mut batch = Vec::with_capacity(MAX_CLOSED_SEGMENT_BATCH);
         let mut retained = params.active_cursors.len() as u64;

@@ -1,7 +1,9 @@
-//! HTTP/1.1 listener accept loop, per-connection lifecycle, request admission, and middleware wiring.
+//! HTTP/2 (`h2`) + HTTP/1.1 cluster mTLS listener (gateway-kit [`serve_api_http`] with the
+//! bounded `Http2Tuning::streaming` preset), per-request/stream admission, and middleware wiring.
 
 use std::{future::Future, net::IpAddr, sync::Arc, time::Duration};
 
+use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
 use model::{
     Error, Result,
     io::{
@@ -14,9 +16,9 @@ use s3s::{
     service::{S3Service, S3ServiceBuilder},
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
-    task::{JoinHandle, JoinSet},
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinHandle,
 };
 
 use super::{
@@ -30,7 +32,6 @@ pub(crate) use auth::http::front_door::FrontDoorTransport as ClientTransportMeta
 struct HttpRuntime {
     service: S3Service,
     requests: Arc<Semaphore>,
-    reusable: Arc<Semaphore>,
     ingress: Option<Arc<Semaphore>>,
     credits: Option<Arc<contracts::admission::Credits>>,
     middleware: Option<Arc<dyn HttpMiddleware>>,
@@ -40,17 +41,25 @@ struct HttpRuntime {
 }
 
 impl Gateway {
+    /// Serve S3 until `shutdown` resolves; see [`Self::serve_with_middleware`].
     pub async fn serve(
         &self,
         listener: TcpListener,
+        tls: Option<ClusterTlsSlot>,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<()> {
-        self.serve_with_middleware(listener, shutdown, None).await
+        self.serve_with_middleware(listener, tls, shutdown, None)
+            .await
     }
 
+    /// Serve S3 as HTTP/2 (`h2`) + HTTP/1.1 over the hot-reloadable cluster mTLS slot
+    /// (`PeerRole::{Edge, GatewayFunction}` allowlist, bounded `Http2Tuning::streaming`
+    /// windows) until `shutdown` resolves. HTTP/2 `:authority` is normalized into `Host`
+    /// before SigV4. Without cluster PKI (`tls = None`) only loopback binds are served.
     pub async fn serve_with_middleware(
         &self,
         listener: TcpListener,
+        tls: Option<ClusterTlsSlot>,
         shutdown: impl Future<Output = ()> + Send,
         middleware: Option<Arc<dyn HttpMiddleware>>,
     ) -> Result<()> {
@@ -62,46 +71,51 @@ impl Gateway {
         if self.state.is_closing() {
             return Err(Error::Conflict("S3 gateway is quiescing".into()));
         }
-        let connections = Arc::new(Semaphore::new(self.state.config.limits.max_connections));
+        let limits = &self.state.config.limits;
+        // HTTP/1.1 idle reuse keeps the active-request capacity free for fresh clients: past
+        // the reserve a connection serves one request and closes, so its socket slot rotates
+        // under connection pressure. HTTP/2 multiplexes on its connection instead.
+        let http1_reuse_reserve = limits
+            .max_connections
+            .saturating_sub(limits.max_active_requests.min(limits.max_connections));
+        let server_cfg = HttpServerConfig::streaming(
+            limits.max_connections,
+            limits.request_timeout,
+            limits.request_timeout,
+        )
+        .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction])
+        .with_http1_reuse_reserve(http1_reuse_reserve);
         let runtime = Arc::new(build_http_runtime(self, middleware));
-        let mut tasks = JoinSet::new();
-        let (stopping, _) = watch::channel(false);
+        let (stop, stopping) = watch::channel(false);
+        let mut server = tokio::spawn(serve_api_http(
+            listener,
+            tls,
+            server_cfg,
+            stopping,
+            move |request, peer| {
+                handle_http_request(request, peer.map(|p| p.ip()), Arc::clone(&runtime))
+            },
+        ));
         tokio::pin!(shutdown);
         let mut cleanup = tokio::time::interval(Duration::from_secs(60));
         let mut maintenance: Option<JoinHandle<S3Result<usize>>> = None;
-        loop {
+        let served = loop {
             tokio::select! {
-                _ = &mut shutdown => break,
+                _ = &mut shutdown => break None,
+                res = &mut server => break Some(res),
                 _ = cleanup.tick() => {
                     tick_cleanup(&self.state, &mut maintenance).await;
                 }
-                _ = tasks.join_next(), if !tasks.is_empty() => {},
-                (socket, _) = streaming::net::accept_resilient(&listener),
-                    if tasks.len() < self.state.config.limits.max_connections =>
-                {
-                    let Ok(connection) = connections.clone().try_acquire_owned() else {
-                        drop(socket);
-                        continue;
-                    };
-                    spawn_connection(
-                        &mut tasks,
-                        socket,
-                        connection,
-                        runtime.clone(),
-                        stopping.subscribe(),
-                    );
-                }
             }
-        }
-        drop(listener);
-        drain_shutdown(
-            self.state.config.limits.request_timeout,
-            stopping,
-            &mut tasks,
-            maintenance,
-        )
-        .await;
-        Ok(())
+        };
+        // Idle connections close immediately; accepted streams finish within the drain window.
+        let _ = stop.send(true);
+        let served = match served {
+            Some(res) => res,
+            None => server.await,
+        };
+        drain_maintenance(limits.request_timeout, maintenance).await;
+        served.map_err(|_| Error::ResourceExhausted("S3 listener failed".into()))?
     }
 }
 
@@ -143,15 +157,6 @@ fn build_http_runtime(
                     .min(cfg.limits.max_active_requests),
             ))
         });
-    // Idle peers may reuse this many sockets; the existing active-request capacity remains
-    // available for fresh clients. Never evict an idle socket after its response was sent.
-    let reusable = Arc::new(Semaphore::new(
-        cfg.limits.max_connections.saturating_sub(
-            cfg.limits
-                .max_active_requests
-                .min(cfg.limits.max_connections),
-        ),
-    ));
     let trusted_proxy = auth::http::front_door::TrustedProxy::parse(
         cfg.security.trusted_proxy_ips.clone(),
         &cfg.security.trusted_proxy_cidrs,
@@ -166,7 +171,6 @@ fn build_http_runtime(
     HttpRuntime {
         service,
         requests,
-        reusable,
         ingress,
         credits: cfg.admission.node_credits.clone(),
         middleware,
@@ -176,86 +180,23 @@ fn build_http_runtime(
     }
 }
 
-fn spawn_connection(
-    tasks: &mut JoinSet<()>,
-    socket: TcpStream,
-    connection: OwnedSemaphorePermit,
-    runtime: Arc<HttpRuntime>,
-    mut stopping: watch::Receiver<bool>,
-) {
-    let reuse = runtime.reusable.clone().try_acquire_owned().ok();
-    let peer_ip = socket.peer_addr().ok().map(|addr| addr.ip());
-    tasks.spawn(async move {
-        let _connection = connection;
-        let rotating = reuse.is_none();
-        let _reuse = reuse;
-        let deadlines = deadline::Deadlines::new(runtime.timeout);
-        if rotating {
-            deadlines.retire();
-        }
-        let _lifetime = deadlines.connection_guard();
-        let request_deadlines = deadlines.clone();
-        let request_runtime = runtime.clone();
-        let handler =
-            hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-                handle_http_request(
-                    request,
-                    peer_ip,
-                    request_runtime.clone(),
-                    request_deadlines.clone(),
-                )
-            });
-        let io = hyper_util::rt::TokioIo::new(deadline::Io::new(socket, deadlines.clone()));
-        let mut http = hyper::server::conn::http1::Builder::new();
-        http.max_buf_size(64 * 1024)
-            .max_headers(64)
-            .timer(hyper_util::rt::TokioTimer::new())
-            .header_read_timeout(runtime.timeout);
-        let connection = http.serve_connection(io, handler);
-        tokio::pin!(connection);
-        tokio::select! {
-            result = &mut connection => { let _ = result; },
-            _ = deadlines.expired() => {},
-            _ = deadlines.retired() => {
-                connection.as_mut().graceful_shutdown();
-                tokio::select! {
-                    result = &mut connection => { let _ = result; },
-                    _ = deadlines.expired() => {},
-                }
-            },
-            _ = stopping.changed() => {
-                connection.as_mut().graceful_shutdown();
-                tokio::select! {
-                    result = &mut connection => { let _ = result; },
-                    _ = deadlines.expired() => {},
-                }
-            },
-        }
-    });
-}
-
 async fn handle_http_request(
     mut request: http::Request<hyper::body::Incoming>,
     peer_ip: Option<IpAddr>,
     runtime: Arc<HttpRuntime>,
-    request_deadlines: deadline::Deadlines,
-) -> std::result::Result<http::Response<deadline::ResponseBody>, s3s::HttpError> {
+) -> http::Response<deadline::ResponseBody> {
     let operation = match *request.method() {
         http::Method::PUT => Operation::Put,
         http::Method::GET | http::Method::HEAD => Operation::Get,
         _ => Operation::Other,
     };
     let trace = Trace::begin(Class::S3, operation);
-    let token = request_deadlines.begin(trace.clone());
+    let token = deadline::Token::begin(runtime.timeout, trace.clone());
     let decision = if let Some(mw) = &runtime.middleware {
         match mw.on_request(&RequestMeta::new(&request)) {
             Ok(decision) => decision,
             Err(err) => {
-                return Ok(deadline::ResponseBody::wrap(
-                    err.into_http_response(),
-                    token,
-                    None,
-                ));
+                return token.respond_generated(err.into_http_response());
             }
         }
     } else {
@@ -265,14 +206,8 @@ async fn handle_http_request(
     let permit =
         match tokio::time::timeout_at(token.at, runtime.requests.clone().acquire_owned()).await {
             Ok(Ok(permit)) if tokio::time::Instant::now() < token.at => permit,
-            Ok(Err(_)) => return Ok(deadline::ResponseBody::wrap(overload(), token, None)),
-            _ => {
-                return Ok(deadline::ResponseBody::wrap(
-                    timeout_response(),
-                    token,
-                    None,
-                ));
-            }
+            Ok(Err(_)) => return token.respond_generated(overload()),
+            _ => return token.respond_generated(timeout_response()),
         };
     if let Some(trace) = &trace {
         trace.mark(Stage::HttpAdmitted);
@@ -296,7 +231,7 @@ async fn handle_http_request(
     .await
     {
         Ok(io) => io,
-        Err(_) => return Ok(deadline::ResponseBody::wrap(overload(), token, None)),
+        Err(_) => return token.respond_generated(overload()),
     };
     if let Some(io) = &request_io {
         token.hold_io(io.clone());
@@ -327,22 +262,21 @@ async fn handle_http_request(
     .await
     {
         Ok(response) => response,
-        Err(_) => Ok(timeout_response()),
+        // The request deadline has passed: the generated timeout gets its own write budget.
+        Err(_) => return token.respond_generated(timeout_response()),
     };
-    response.map(|mut response| {
-        apply_response_headers(
-            &mut response,
-            response_headers,
-            request_deadlines.is_retiring(),
-        );
-        deadline::ResponseBody::wrap(response, token, Some(permit))
-    })
+    // An s3s transport-level failure fails only this request/stream, never the shared
+    // multiplexed connection.
+    let Ok(mut response) = response else {
+        return token.respond_generated(internal_error());
+    };
+    apply_response_headers(&mut response, response_headers);
+    token.respond(response, permit)
 }
 
 fn apply_response_headers(
     response: &mut http::Response<Body>,
     response_headers: Vec<(&'static str, String)>,
-    retiring: bool,
 ) {
     if !response_headers.is_empty()
         && (response.status().is_success() || response.status().is_redirection())
@@ -355,12 +289,6 @@ fn apply_response_headers(
                 response.headers_mut().insert(hn, hv);
             }
         }
-    }
-    if retiring {
-        response.headers_mut().insert(
-            http::header::CONNECTION,
-            http::HeaderValue::from_static("close"),
-        );
     }
 }
 
@@ -386,23 +314,7 @@ async fn tick_cleanup(state: &Arc<State>, maintenance: &mut Option<JoinHandle<S3
     }
 }
 
-async fn drain_shutdown(
-    timeout: Duration,
-    stopping: watch::Sender<bool>,
-    tasks: &mut JoinSet<()>,
-    maintenance: Option<JoinHandle<S3Result<usize>>>,
-) {
-    // Idle keep-alive connections close immediately; accepted requests finish their responses.
-    let _ = stopping.send(true);
-    if tokio::time::timeout(timeout, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
+async fn drain_maintenance(timeout: Duration, maintenance: Option<JoinHandle<S3Result<usize>>>) {
     if let Some(mut task) = maintenance {
         match tokio::time::timeout(timeout, &mut task).await {
             Ok(result) => report_cleanup(result),
@@ -438,10 +350,6 @@ fn static_xml_error(status: http::StatusCode, body: &'static str) -> http::Respo
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/xml"),
     );
-    response.headers_mut().insert(
-        http::header::CONNECTION,
-        http::HeaderValue::from_static("close"),
-    );
     response
 }
 
@@ -449,6 +357,13 @@ fn overload() -> http::Response<Body> {
     static_xml_error(
         http::StatusCode::SERVICE_UNAVAILABLE,
         "<Error><Code>SlowDown</Code><Message>Request capacity exceeded</Message></Error>",
+    )
+}
+
+fn internal_error() -> http::Response<Body> {
+    static_xml_error(
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        "<Error><Code>InternalError</Code></Error>",
     )
 }
 

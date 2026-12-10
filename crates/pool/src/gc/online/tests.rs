@@ -119,7 +119,7 @@ fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_exte
         pool.raw_store().transaction(|tx| {
             let gen_num = tx.generation();
             let encoded = crate::blob::format::Block::encode_extents(gen_num, slice)?;
-            tx.put(&blob_keys::manifest(ds, op, offset), &encoded)
+            tx.put(&blob_keys::manifest_key(ds, op, offset), &encoded)
         })?;
         offset += slice.iter().map(|p| u64::from(p.raw_len)).sum::<u64>();
     }
@@ -223,7 +223,7 @@ fn online_gc_closed_segment_reclaim_bounds_scratch_memory_and_classifies_live_vs
     let store = pool.raw_store();
 
     // Allocate 4 closed data segments + live KV rows, then pin them with a COW branch so
-    // `max_pinned_generation` retains all 4 closed segments while post-branch segments stay eligible.
+    // `PinBounds::max_generation` retains all 4 closed segments while post-branch segments stay eligible.
     let mut live_keys = Vec::new();
     for i in 0..4u8 {
         let key = format!("live-key-{i}").into_bytes();

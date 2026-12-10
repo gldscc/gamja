@@ -9,6 +9,8 @@ pub mod router;
 pub mod security;
 pub mod tcp_config;
 pub mod tcp_frontdoor;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod tls;
 pub mod upstream_tls;
 
@@ -44,6 +46,7 @@ Usage:
   gamja-edge serve --role <control|data> [config.toml]
   gamja-edge check-config --role <control|data> [config.toml]
   gamja-edge probe <http://host:port/livez|readyz>
+  gamja-edge control-paths
   gamja-edge --help";
 
 #[derive(Debug)]
@@ -59,6 +62,7 @@ enum CliCommand {
     Probe {
         url: String,
     },
+    ControlPaths,
     Help,
 }
 
@@ -80,6 +84,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         CliCommand::Probe { url } => run_probe(&url),
+        CliCommand::ControlPaths => {
+            print!("{}", router::render_control_paths());
+            Ok(())
+        }
         CliCommand::Serve { role, config_path } => {
             let cfg = load_config(role, config_path.as_deref())?;
             serve(cfg)
@@ -102,6 +110,7 @@ fn parse_cli(args: &[OsString]) -> Result<CliCommand> {
     };
     match cmd {
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
+        "control-paths" => Ok(CliCommand::ControlPaths),
         "probe" => {
             let url = it.next().and_then(|s| s.to_str()).ok_or_else(|| {
                 Error::InvalidArgument(format!("missing probe URL\n{USAGE}").into())

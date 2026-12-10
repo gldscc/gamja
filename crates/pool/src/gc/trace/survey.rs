@@ -52,13 +52,3 @@ pub(crate) fn survey_snapshot(source: &Snapshot, check: &dyn Fn() -> Result<()>)
     }
     Ok(survey)
 }
-
-/// Return the highest generation pinned by active COW branches or WORM locks.
-pub(crate) fn max_pinned_generation(source: &Snapshot) -> Result<Option<u64>> {
-    let branch_pin = crate::branch::max_active_pin_generation(source)?;
-    let worm_pin = crate::backup::max_worm_pin_generation(source)?;
-    Ok(match (branch_pin, worm_pin) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    })
-}

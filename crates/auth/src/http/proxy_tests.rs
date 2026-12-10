@@ -5,6 +5,25 @@ use http_body_util::{BodyExt, Full};
 use std::net::{IpAddr, Ipv4Addr};
 
 #[test]
+fn dav_dispatch_and_deadline_match_the_mount_segment() {
+    for (path, is_dav, seconds) in [
+        ("/", false, 10),
+        ("/dav", true, 600),
+        ("/dav/", true, 600),
+        ("/dav/file", true, 600),
+        ("/dav-other", false, 10),
+        ("/dav2", false, 10),
+    ] {
+        assert_eq!(super::is_dav_path(path), is_dav, "{path}");
+        assert_eq!(
+            Authority::request_timeout(path),
+            std::time::Duration::from_secs(seconds),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn proxy_networks_are_explicit_and_still_require_forwarded_https() {
     let mut config = Config::new("https://storage.example.com").unwrap();
     let ingress = "10.244.4.19".parse().unwrap();

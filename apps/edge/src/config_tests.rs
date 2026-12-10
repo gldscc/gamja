@@ -75,12 +75,14 @@ fn env_override_parses_cidrs_and_plaintext_mode() {
     cfg.apply_env(|k| match k {
         "GAMJA_EDGE_TLS_MODE" => Some("plaintext".into()),
         "GAMJA_EDGE_CONTROL_ALLOWED_CIDRS" => Some("10.0.0.0/8, 192.168.1.0/24".into()),
+        "GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS" => Some("10.9.0.0/16".into()),
         "GAMJA_EDGE_TRUSTED_OUTER_CIDRS" => Some("10.42.0.0/16".into()),
         _ => None,
     })
     .expect("apply_env");
     assert_eq!(cfg.downstream_tls, DownstreamTlsMode::Plaintext);
     assert_eq!(cfg.control_allowed_cidrs.len(), 2);
+    assert_eq!(cfg.id_vault_admin_cidrs.len(), 1);
     assert_eq!(cfg.trusted_outer_cidrs.len(), 1);
 }
 

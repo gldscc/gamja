@@ -134,6 +134,17 @@ impl ProjectionReader {
     }
 }
 
+/// Prove that `mode`'s read path opens (for `CowBranchOverlay`: the branch view resolves).
+///
+/// The catalog publishes a projection only after this succeeds, so every visible projection
+/// opens through the exact reader every lookup, `readdir`, and range read uses.
+pub(in crate::projection) fn verify_readable(
+    store: &Arc<Store>,
+    mode: &ProjectionMode,
+) -> Result<()> {
+    ProjectionReader::open(store, mode).map(drop)
+}
+
 pub(in crate::projection) fn load_inode(
     store: &Arc<Store>,
     record: &ProjectionRef,

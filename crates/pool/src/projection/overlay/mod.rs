@@ -7,7 +7,7 @@ mod write;
 use branch::MAX_MERGED_SCAN;
 use model::{Error, Result};
 
-pub(super) use read::{list_dir, list_dir_page, load_inode, lookup_child};
+pub(super) use read::{list_dir, list_dir_page, load_inode, lookup_child, verify_readable};
 pub(super) use write::{
     OverlayRename, OverlayStoreContext, OverlayWriteContext, create_entry_overlay,
     rename_entry_overlay, unlink_entry_overlay, write_file_overlay,

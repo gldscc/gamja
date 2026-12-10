@@ -40,8 +40,13 @@ impl ClusterTestPki {
         }
     }
 
-    /// A [`ClusterTlsSlot`] (listener acceptor + client connector) presenting a `role` leaf.
-    pub fn slot(&self, role: PeerRole, node_id: &str) -> ClusterTlsSlot {
+    /// The cluster CA certificate (PEM).
+    pub fn ca_pem(&self) -> &str {
+        &self.ca_pem
+    }
+
+    /// Issue a `role` leaf `(cert_pem, key_pem)` with `localhost` / `127.0.0.1` SANs.
+    pub fn leaf(&self, role: PeerRole, node_id: &str) -> (String, String) {
         let kp = generate_keypair_and_pop(|_| b"gateway-kit-test-pop".to_vec()).unwrap();
         let leaf = self
             .ca
@@ -56,14 +61,59 @@ impl ClusterTestPki {
                 now_unix_secs: model::time::now_secs(),
             })
             .unwrap();
+        (leaf.cert_pem, kp.key_pem.to_string())
+    }
+
+    /// A [`ClusterTlsSlot`] (listener acceptor + client connector) presenting a `role` leaf.
+    pub fn slot(&self, role: PeerRole, node_id: &str) -> ClusterTlsSlot {
+        let (cert, key) = self.leaf(role, node_id);
         super::ClusterTlsReloader::new()
-            .install_material(
-                leaf.cert_pem.as_bytes(),
-                kp.key_pem.as_bytes(),
-                self.ca_pem.as_bytes(),
-            )
+            .install_material(cert.as_bytes(), key.as_bytes(), self.ca_pem.as_bytes())
             .unwrap()
     }
+}
+
+/// An HTTP/1.1 [`HttpClient`](transport::http_client::HttpClient) presenting the cluster leaf
+/// `cert_pem`/`key_pem` and verifying servers against `ca_pem` under the cluster peer policy
+/// (CA chain + SAN), for tests that drive a bootstrapped gateway's `serve_api_http` listener
+/// as a cluster peer (typically `PeerRole::Edge`) via `https://127.0.0.1:<port>` URLs.
+/// ALPN is pinned to `http/1.1` because the transport client speaks HTTP/1.1 only.
+pub fn cluster_peer_http_client(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    ca_pem: &[u8],
+) -> transport::http_client::HttpClient {
+    let strict = pki::tls::client_http_mtls_config(cert_pem, key_pem, ca_pem).unwrap();
+    let mut cfg = (*strict).clone();
+    cfg.alpn_protocols = vec![pki::tls::ALPN_HTTP11.to_vec()];
+    transport::http_client::HttpClient::new(transport::http_client::HttpClientConfig {
+        tls: transport::http_client::TlsMode::Custom(Arc::new(cfg)),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// Dial one HTTP/2 mTLS connection with `client` (SNI `localhost`, ALPN `h2` asserted).
+/// The returned sender is cloneable: every clone multiplexes streams on the same connection.
+pub async fn h2_connect<B>(
+    client: &ClusterTlsSlot,
+    addr: SocketAddr,
+) -> hyper::client::conn::http2::SendRequest<B>
+where
+    B: hyper::body::Body + Unpin + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = pki::tls::parse_server_name("localhost").unwrap();
+    let tls = client.load().connector.connect(name, tcp).await.unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(pki::tls::ALPN_H2));
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    sender
 }
 
 /// Send `req` over a fresh HTTP/2 mTLS connection dialed with `client` (SNI `localhost`).
@@ -73,15 +123,7 @@ pub async fn h2_send(
     addr: SocketAddr,
     req: Request<Full<Bytes>>,
 ) -> Response<Bytes> {
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let name = pki::tls::parse_server_name("localhost").unwrap();
-    let tls = client.load().connector.connect(name, tcp).await.unwrap();
-    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(pki::tls::ALPN_H2));
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-            .await
-            .unwrap();
-    tokio::spawn(conn);
+    let mut sender = h2_connect(client, addr).await;
     let resp = sender.send_request(req).await.unwrap();
     let (parts, body) = resp.into_parts();
     let body = body

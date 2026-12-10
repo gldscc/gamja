@@ -86,7 +86,7 @@ fn cached_locator_still_checks_each_manifest_item_length() {
     drop(cursor);
 
     let ptrs = store
-        .get(&keys::manifest(dataset, operation, 0))
+        .get(&keys::manifest_key(dataset, operation, 0))
         .unwrap()
         .map(|b| Block::decode(&b).unwrap().ptrs)
         .unwrap();
@@ -110,7 +110,7 @@ fn cached_locator_still_checks_each_manifest_item_length() {
         .transaction(|tx| {
             tx.put(&keys::stage(dataset, operation), &stage.encode())?;
             tx.put(
-                &keys::manifest(dataset, operation, 0),
+                &keys::manifest_key(dataset, operation, 0),
                 &Block::encode_extents(1, &corrupt_ptrs)?,
             )
         })

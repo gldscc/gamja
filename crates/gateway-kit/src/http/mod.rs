@@ -7,6 +7,7 @@ mod budget;
 mod client;
 #[cfg(feature = "http-mtls")]
 mod cluster_tls;
+mod deadline;
 mod h2;
 mod server;
 #[cfg(feature = "test-support")]
@@ -25,6 +26,7 @@ pub use client::{
 pub use cluster_tls::{
     ClusterTlsReloader, ClusterTlsSlot, VerifiedPeer, serve_api_http, verified_peer,
 };
+pub use deadline::{DeadlineBody, DeadlineLease, GENERATED_ERROR_WRITE_BUDGET, PermitLease};
 pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};
 #[cfg(feature = "http-mtls")]
 pub use pki::{PeerPrincipal, PeerRole};
