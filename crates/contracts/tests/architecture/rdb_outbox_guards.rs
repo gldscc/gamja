@@ -9,11 +9,14 @@ use super::{
 
 const DELIVERY_OWNER: &str = "crates/rdb/src/mvcc/outbox/delivery.rs";
 const OUTBOX_CODEC_OWNER: &str = "crates/rdb/src/mvcc/outbox/mod.rs";
+const AUTOCOMMIT_OWNER: &str = "crates/rdb/src/exec/query/mod.rs";
 
-/// `(token, owners)`: tokens only the delivery authority (and its module re-export) may use in
+/// `(token, owners)`: tokens only the delivery authority (and its declared co-owners) may use in
 /// `crates/rdb` production code.
 const DELIVERY_ONLY_TOKENS: &[(&str, &[&str])] = &[
     (".send_message(", &[DELIVERY_OWNER]),
+    (".send_message_batch(", &[DELIVERY_OWNER]),
+    (".send_autocommit(", &[DELIVERY_OWNER, AUTOCOMMIT_OWNER]),
     (
         "RDB_OUTBOX_CLAIM_PREFIX",
         &[DELIVERY_OWNER, OUTBOX_CODEC_OWNER],
@@ -106,6 +109,8 @@ fn rdb_outbox_guard_detector_catches_synthetic_dispatch_and_ignores_tests() {
 async fn commit(&self, sqs: &dyn SqsPort, msg: &RdbOutboxMessage) {
     // sqs.send_message(&req) in a comment is fine
     let _ = sqs.send_message(&req).await;
+    let _ = sqs.send_message_batch(&req).await;
+    let _ = delivery.send_autocommit(msg).await;
     let _ = dispatch_outbox_message(sqs, msg).await;
     let _ = delivery.claim_and_dispatch(&store, d, &keys).await;
     let k = encode_outbox_key(1, 2, 3);
@@ -117,10 +122,14 @@ mod tests {
 }
 "#;
     let hits = scan_rdb_outbox_dispatch("crates/rdb/src/exec/demo.rs", sample);
-    assert_eq!(hits.len(), 4, "{hits:#?}");
+    assert_eq!(hits.len(), 6, "{hits:#?}");
     assert!(hits.iter().all(|hit| !hit.contains(":3:")));
-    let owner = "async fn send(&self) { self.sqs.send_message(&req).await }";
+    assert!(hits.iter().any(|hit| hit.contains(".send_autocommit(")));
+    assert!(hits.iter().any(|hit| hit.contains(".send_message_batch(")));
+    let owner = "async fn send(&self) { self.sqs.send_message(&req).await; self.sqs.send_message_batch(&req).await }";
     assert!(scan_rdb_outbox_dispatch(DELIVERY_OWNER, owner).is_empty());
+    let autocommit_owner = "async fn run(&self) { self.delivery.send_autocommit(msg).await }";
+    assert!(scan_rdb_outbox_dispatch(AUTOCOMMIT_OWNER, autocommit_owner).is_empty());
     let other_crate = "fn f() { sqs.send_message(&req); }";
     assert!(scan_rdb_outbox_dispatch("crates/sqs/src/engine/mod.rs", other_crate).is_empty());
 }
