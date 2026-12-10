@@ -181,7 +181,7 @@ impl Authorizer for IdentityAuthorizer {
             .authorizer()
             .authorize(&session.principal, &req)?;
         if decision.is_allow() {
-            return Ok(Some(session.principal_id));
+            return Ok(Some(session.principal_id.clone()));
         }
         Err(Error::Unauthorized)
     }
