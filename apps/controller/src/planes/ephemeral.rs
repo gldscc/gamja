@@ -214,6 +214,9 @@ pub trait EphemeralControlPlane: Send + Sync {
     /// Whether this leader is currently inside its post-election re-heartbeat grace window.
     fn in_leader_grace_window(&self) -> bool;
 
+    /// Deterministic grace-window check evaluated at an explicit `now_ms` timestamp.
+    fn in_leader_grace_window_at(&self, now_ms: u64) -> bool;
+
     /// Absorb a steady-state agent heartbeat strictly in RAM (0 Raft WAL fsyncs, 0 revision bumps).
     fn record_heartbeat(
         &self,
@@ -356,6 +359,10 @@ impl EphemeralControlPlane for EphemeralRuntime {
 
     fn in_leader_grace_window(&self) -> bool {
         self.liveness.in_leader_grace_window()
+    }
+
+    fn in_leader_grace_window_at(&self, now_ms: u64) -> bool {
+        self.liveness.in_leader_grace_window_at(now_ms)
     }
 
     fn record_heartbeat(

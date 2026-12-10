@@ -9,8 +9,11 @@ use contracts::{
     replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaRole},
 };
 use gamja_controller::{
-    ControllerNode, config::DEFAULT_STATE_CAPACITY_BYTES, failover::reconcile_once,
-    store::ControllerCommand as Cmd, svc::autopilot::isolate_gray_failure_candidates,
+    ControllerNode,
+    config::DEFAULT_STATE_CAPACITY_BYTES,
+    failover::{ReconcileOutcome, reconcile_once, reconcile_once_at},
+    store::ControllerCommand as Cmd,
+    svc::autopilot::isolate_gray_failure_candidates,
 };
 use model::{Error, Result};
 use pki::now_ms;
@@ -89,6 +92,80 @@ fn seed_agents(
     Ok(())
 }
 
+fn deliver_heartbeats(
+    phase: &str,
+    agents: &mut [(transport::ControllerClient, contracts::agent::AgentStatus)],
+) -> String {
+    let mut outcomes = Vec::with_capacity(agents.len());
+    let mut first_err: Option<(String, String)> = None;
+    for (cli, status) in agents.iter_mut() {
+        status.uptime_secs += 1;
+        match cli.heartbeat(&sample_heartbeat(status.clone())) {
+            Ok(reply) => outcomes.push(format!(
+                "{}=ok(rev={},server_ms={})",
+                status.node_id, reply.revision, reply.server_time_ms
+            )),
+            Err(err) => {
+                let msg = format!("{err:?}");
+                outcomes.push(format!("{}=err({msg})", status.node_id));
+                if first_err.is_none() {
+                    first_err = Some((status.node_id.clone(), msg));
+                }
+            }
+        }
+    }
+    let summary = outcomes.join(", ");
+    if let Some((agent, err)) = first_err {
+        panic!("phase={phase}: heartbeat delivery failed for {agent}: {err}; outcomes=[{summary}]");
+    }
+    summary
+}
+
+fn assert_grace_phase(
+    phase: &str,
+    leader: &ControllerNode,
+    admin: &transport::ControllerClient,
+    expected_agents: &[(contracts::replication::ReplicaId, &str, NodeState)],
+    expected_term: AuthorityTerm,
+    expected_epoch: u64,
+    hb_summary: &str,
+) -> Result<()> {
+    let snap = admin.cluster_snapshot()?;
+    assert_eq!(
+        snap.agents.len(),
+        expected_agents.len(),
+        "phase={phase}: unexpected agent count; heartbeats=[{hb_summary}]"
+    );
+    for &(rid, name, expected_state) in expected_agents {
+        let actual = snap
+            .agents
+            .iter()
+            .find(|a| a.replica_id == rid)
+            .unwrap_or_else(|| {
+                panic!("phase={phase}: missing agent {name} ({rid}); heartbeats=[{hb_summary}]")
+            });
+        assert_eq!(
+            actual.node_state, expected_state,
+            "phase={phase}: agent {name} ({rid}) state mismatch; heartbeats=[{hb_summary}]"
+        );
+    }
+    assert_eq!(
+        snap.replica_groups.len(),
+        1,
+        "phase={phase}: expected 1 replica group; heartbeats=[{hb_summary}]"
+    );
+    assert_eq!(
+        snap.replica_groups[0].term, expected_term,
+        "phase={phase}: group term mismatch; heartbeats=[{hb_summary}]"
+    );
+    let actual_epoch = leader.store().raft_meta().cluster_epoch;
+    assert_eq!(
+        actual_epoch, expected_epoch,
+        "phase={phase}: cluster_epoch mismatch; heartbeats=[{hb_summary}]"
+    );
+    Ok(())
+}
+
 #[test]
 fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -99,7 +176,7 @@ fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result
             c.heartbeat_interval_ms,
             c.failover_grace_ms,
             c.failover_check_interval_ms,
-        ) = (300, 500, 100);
+        ) = (300, 5_000, 60_000);
     }
     let (mut nodes, ldr, seeds, _) = start_three_nodes(&configs, listeners)?;
     let admin = mk_admin(seeds.clone(), &init)?;
@@ -119,45 +196,258 @@ fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result
             },
             NodeState::Active,
         );
-        cli.heartbeat(&sample_heartbeat(st.clone()))?;
         agents.push((cli, st));
     }
-    let pulse = |ag: &mut Vec<(transport::ControllerClient, contracts::agent::AgentStatus)>,
-                 n: usize,
-                 ms: u64| {
-        for _ in 0..n {
-            for (c, s) in ag.iter_mut() {
-                s.uptime_secs += 1;
-                let _ = c.heartbeat(&sample_heartbeat(s.clone()));
-            }
-            thread::sleep(Duration::from_millis(ms));
-        }
-    };
-    pulse(&mut agents, 7, 110);
-    drop(nodes[ldr].take().unwrap());
-    let nl = wait_for_leader(&nodes, Duration::from_secs(4)).expect("new leader");
-    pulse(&mut agents, 6, 120);
-    let snap = admin.cluster_snapshot()?;
-    assert!(
-        nl != ldr
-            && snap.agents.len() == 3
-            && snap
-                .agents
-                .iter()
-                .all(|a| a.node_state == NodeState::Active)
-            && snap.replica_groups[0].term == AuthorityTerm(1)
-            && nodes[nl]
-                .as_ref()
-                .unwrap()
-                .store()
-                .raft_meta()
-                .cluster_epoch
-                == 1
+    let expected_active = [
+        (replica_id(1), "grace-agent-1", NodeState::Active),
+        (replica_id(2), "grace-agent-2", NodeState::Active),
+        (replica_id(3), "grace-agent-3", NodeState::Active),
+    ];
+
+    // Phase 1: Before handoff — deliver acknowledged heartbeats and verify a post-grace scan.
+    let pre_hb = deliver_heartbeats("before-handoff", &mut agents);
+    let old_leader = nodes[ldr].as_ref().unwrap();
+    assert_eq!(
+        old_leader.ephemeral().lease_count(),
+        3,
+        "phase=before-handoff: expected 3 volatile leases on initial leader; heartbeats=[{pre_hb}]"
     );
+    let pre_elected = old_leader.ephemeral().leader_elected_at_ms();
+    let grace_win = old_leader.ephemeral().leader_grace_window_ms();
+    let pre_max_hb = agents
+        .iter()
+        .map(|(_, s)| {
+            old_leader
+                .ephemeral()
+                .effective_heartbeat_ms(s.replica_id, 0)
+        })
+        .max()
+        .unwrap();
+    let pre_outcome = reconcile_once_at(
+        old_leader.consensus(),
+        pre_max_hb.max(pre_elected + grace_win),
+    )?;
+    assert_eq!(
+        pre_outcome,
+        ReconcileOutcome::ScannedHealthy { agents_scanned: 3 },
+        "phase=before-handoff: expected healthy post-grace reconcile; heartbeats=[{pre_hb}]"
+    );
+    assert_grace_phase(
+        "before-handoff",
+        old_leader,
+        &admin,
+        &expected_active,
+        AuthorityTerm(1),
+        1,
+        &pre_hb,
+    )?;
+
+    // Leader handoff: drop current leader and wait for a replacement leader.
+    drop(nodes[ldr].take().unwrap());
+    let nl = wait_for_leader(&nodes, Duration::from_secs(5))
+        .expect("phase=handoff: replacement leader must be elected");
+    assert_ne!(
+        nl, ldr,
+        "phase=handoff: new leader index must differ from stopped leader"
+    );
+    let new_leader = nodes[nl].as_ref().unwrap();
+    let post_elected = new_leader.ephemeral().leader_elected_at_ms();
+    let post_grace_win = new_leader.ephemeral().leader_grace_window_ms();
+    assert!(
+        post_elected > 0 && post_grace_win == 600,
+        "phase=during-grace: unexpected leader grace metadata elected_ms={post_elected} grace_win={post_grace_win}"
+    );
+
+    // Phase 2: During grace — before re-heartbeats arrive, reconciliation MUST be suppressed.
+    assert_eq!(
+        new_leader.ephemeral().lease_count(),
+        0,
+        "phase=during-grace: new leader volatile leases must start empty before re-heartbeats"
+    );
+    let grace_outcome =
+        reconcile_once_at(new_leader.consensus(), post_elected + post_grace_win / 2)?;
+    assert_eq!(
+        grace_outcome,
+        ReconcileOutcome::SkippedInLeaderGraceWindow,
+        "phase=during-grace: reconcile_once_at must skip while inside leader grace window"
+    );
+    assert_grace_phase(
+        "during-grace",
+        new_leader,
+        &admin,
+        &expected_active,
+        AuthorityTerm(1),
+        1,
+        "none (pre-reheartbeat grace window)",
+    )?;
+
+    // Phase 3: Post-grace — deliver acknowledged heartbeats and verify an observed post-grace scan.
+    let post_hb = deliver_heartbeats("post-grace", &mut agents);
+    assert_eq!(
+        new_leader.ephemeral().lease_count(),
+        3,
+        "phase=post-grace: expected all 3 agents to rebuild volatile leases on new leader; heartbeats=[{post_hb}]"
+    );
+    let post_max_hb = agents
+        .iter()
+        .map(|(_, s)| {
+            new_leader
+                .ephemeral()
+                .effective_heartbeat_ms(s.replica_id, 0)
+        })
+        .max()
+        .unwrap();
+    let t_post_grace = post_max_hb.max(post_elected + post_grace_win);
+    let post_outcome = reconcile_once_at(new_leader.consensus(), t_post_grace)?;
+    assert_eq!(
+        post_outcome,
+        ReconcileOutcome::ScannedHealthy { agents_scanned: 3 },
+        "phase=post-grace: expected healthy post-grace reconcile at t={t_post_grace} (elected={post_elected}, grace={post_grace_win}); heartbeats=[{post_hb}]"
+    );
+    assert_grace_phase(
+        "post-grace",
+        new_leader,
+        &admin,
+        &expected_active,
+        AuthorityTerm(1),
+        1,
+        &post_hb,
+    )?;
+
     for n in nodes.into_iter().flatten() {
         n.shutdown()?;
     }
     Ok(())
+}
+
+#[test]
+fn leader_grace_window_suppresses_expired_lease_during_grace_and_fences_after_grace() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (mut cfg, init) = build_single_node_cluster(dir.path(), "grace-window-controlled")?;
+    (
+        cfg.heartbeat_interval_ms,
+        cfg.failover_grace_ms,
+        cfg.failover_check_interval_ms,
+    ) = (300, 200, 60_000);
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds, &init)?;
+
+    let (r1, r2, r3) = (replica_id(1), replica_id(2), replica_id(3));
+    let mut cmds = vec![
+        Cmd::UpsertAgent {
+            record: Box::new(mk_agent_record(
+                r1,
+                "ctrl-grace-agent-1",
+                "rack-1",
+                22_001,
+                ReplicaRole::Primary,
+                None,
+            )),
+        },
+        Cmd::UpsertAgent {
+            record: Box::new(mk_agent_record(
+                r2,
+                "ctrl-grace-agent-2",
+                "rack-2",
+                22_002,
+                ReplicaRole::Follower,
+                None,
+            )),
+        },
+        Cmd::UpsertAgent {
+            record: Box::new(mk_agent_record(
+                r3,
+                "ctrl-grace-agent-3",
+                "rack-3",
+                22_003,
+                ReplicaRole::Follower,
+                None,
+            )),
+        },
+    ];
+    cmds.push(Cmd::UpsertReplicaGroup {
+        record: Box::new(mk_group(group_id(1), r1, vec![r1, r2, r3])),
+    });
+    propose_ok(&node, Cmd::Batch { commands: cmds })?;
+
+    let elected = node.ephemeral().leader_elected_at_ms();
+    let grace_win = node.ephemeral().leader_grace_window_ms();
+    assert_eq!(
+        grace_win, 600,
+        "phase=setup: leader_grace_window_ms = 2 * heartbeat_interval_ms"
+    );
+
+    // Keep r2 and r3 fresh across the boundary; r1 gets no heartbeat so its effective timestamp
+    // stays clamped at `elected` (expired once elapsed > failover_grace_ms = 200ms).
+    let t_during_mid = elected + 300;
+    let t_during_edge = elected + grace_win - 1;
+    let t_after_grace = elected + grace_win;
+    node.ephemeral()
+        .record_alive(r2, "ctrl-grace-agent-2", t_after_grace);
+    node.ephemeral()
+        .record_alive(r3, "ctrl-grace-agent-3", t_after_grace);
+
+    let all_active = [
+        (r1, "ctrl-grace-agent-1", NodeState::Active),
+        (r2, "ctrl-grace-agent-2", NodeState::Active),
+        (r3, "ctrl-grace-agent-3", NodeState::Active),
+    ];
+
+    // During grace: r1's lease age (300ms and 599ms) exceeds failover_grace_ms (200ms),
+    // yet leader_grace_window (600ms) MUST suppress failover.
+    for (phase, eval_ms) in [
+        ("during-grace-mid", t_during_mid),
+        ("during-grace-edge", t_during_edge),
+    ] {
+        let outcome = reconcile_once_at(node.consensus(), eval_ms)?;
+        assert_eq!(
+            outcome,
+            ReconcileOutcome::SkippedInLeaderGraceWindow,
+            "phase={phase}: expired lease must be suppressed inside leader grace window (eval_ms={eval_ms}, elected={elected}, grace={grace_win})"
+        );
+        assert_grace_phase(
+            phase,
+            &node,
+            &admin,
+            &all_active,
+            AuthorityTerm(1),
+            1,
+            "r1=expired(no-hb), r2=fresh, r3=fresh",
+        )?;
+    }
+
+    // Exact post-grace boundary (elapsed == 600ms): r1 MUST qualify and be fenced,
+    // advancing epoch 1 -> 2 and group term 1 -> 2 while r2 and r3 stay Active.
+    let after_outcome = reconcile_once_at(node.consensus(), t_after_grace)?;
+    assert_eq!(
+        after_outcome,
+        ReconcileOutcome::AdvancedEpoch {
+            failed_agents: vec![r1],
+        },
+        "phase=after-grace: expired lease must qualify immediately once leader grace window ends"
+    );
+    let r1_fenced = [
+        (r1, "ctrl-grace-agent-1", NodeState::Fenced),
+        (r2, "ctrl-grace-agent-2", NodeState::Active),
+        (r3, "ctrl-grace-agent-3", NodeState::Active),
+    ];
+    assert_grace_phase(
+        "after-grace",
+        &node,
+        &admin,
+        &r1_fenced,
+        AuthorityTerm(2),
+        2,
+        "r1=expired(no-hb), r2=fresh, r3=fresh",
+    )?;
+    assert!(
+        !admin.cluster_snapshot()?.replica_groups[0].sub_quorum_fail_closed,
+        "phase=after-grace: surviving 2/3 followers retain quorum and must not fail closed"
+    );
+
+    node.shutdown()
 }
 
 #[test]

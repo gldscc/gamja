@@ -95,32 +95,67 @@ impl Drop for FailoverReconciler {
     }
 }
 
+/// Observable outcome of a single 1-commit `ClusterMapEpoch` failover reconciliation pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    SkippedNotLeaderOrNoQuorum,
+    SkippedDisabled,
+    SkippedInLeaderGraceWindow,
+    ScannedHealthy { agents_scanned: usize },
+    AdvancedEpoch { failed_agents: Vec<ReplicaId> },
+}
+
 /// Run one 1-commit `ClusterMapEpoch` (`E -> E+1`) failover detection pass.
 /// No-op when not leader, inside `leader_grace_window`, or when `failover_grace_ms == 0`.
 pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
+    let _ = reconcile_once_inner(
+        consensus,
+        now_ms(),
+        consensus.ephemeral().in_leader_grace_window(),
+    )?;
+    Ok(())
+}
+
+/// Deterministic variant of [`reconcile_once`] evaluated at an explicit `eval_now_ms`
+/// timestamp, returning the exact [`ReconcileOutcome`] for phase-level verification.
+pub fn reconcile_once_at(
+    consensus: &ConsensusEngine,
+    eval_now_ms: u64,
+) -> Result<ReconcileOutcome> {
+    reconcile_once_inner(
+        consensus,
+        eval_now_ms,
+        consensus.ephemeral().in_leader_grace_window_at(eval_now_ms),
+    )
+}
+
+fn reconcile_once_inner(
+    consensus: &ConsensusEngine,
+    eval_now_ms: u64,
+    in_leader_grace_window: bool,
+) -> Result<ReconcileOutcome> {
     if !consensus.is_leader() || !consensus.has_active_quorum() {
-        return Ok(());
+        return Ok(ReconcileOutcome::SkippedNotLeaderOrNoQuorum);
     }
     if !consensus.store().list_table_split_ops().is_empty() {
         let _ = crate::table_split::reconcile_all_table_splits(consensus);
     }
     let grace_ms = consensus.config().failover_grace_ms;
     if grace_ms == 0 {
-        return Ok(());
+        return Ok(ReconcileOutcome::SkippedDisabled);
     }
     // Enforce leader_grace_window (2 * heartbeat_interval) so newly elected leaders rebuild
     // volatile liveness leases from re-heartbeats with 0 false failovers.
-    if consensus.ephemeral().in_leader_grace_window() {
-        return Ok(());
+    if in_leader_grace_window {
+        return Ok(ReconcileOutcome::SkippedInLeaderGraceWindow);
     }
 
     let store = consensus.store();
     let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     if agents.is_empty() {
-        return Ok(());
+        return Ok(ReconcileOutcome::ScannedHealthy { agents_scanned: 0 });
     }
 
-    let now_ms = now_ms();
     let mut failed_agents: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
@@ -128,7 +163,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
             let eff_hb = consensus
                 .ephemeral()
                 .effective_heartbeat_ms(a.replica_id, a.last_heartbeat_ms);
-            now_ms.saturating_sub(eff_hb) > grace_ms
+            eval_now_ms.saturating_sub(eff_hb) > grace_ms
         })
         .map(|a| a.replica_id)
         .collect();
@@ -137,7 +172,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
 
     if !failed_agents.is_empty() {
         let audit = AuditInput {
-            timestamp_ms: now_ms,
+            timestamp_ms: eval_now_ms,
             actor: consensus.config().node_id.clone(),
             actor_role: PeerRole::Controller,
             action: "cluster_epoch_advance".into(),
@@ -148,9 +183,9 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         };
         let commit = consensus.propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
             AdvanceClusterEpochCmd {
-                failed_agents,
+                failed_agents: failed_agents.clone(),
                 reason: format!("heartbeat timeout > {grace_ms}ms"),
-                now_ms,
+                now_ms: eval_now_ms,
                 audit,
             },
         )));
@@ -158,10 +193,12 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
             Ok(outcome) => {
                 let _ = outcome.into_result()?;
             }
-            Err(ProposeError::NotLeader(_) | ProposeError::NoQuorum(_)) => return Ok(()),
+            Err(ProposeError::NotLeader(_) | ProposeError::NoQuorum(_)) => {
+                return Ok(ReconcileOutcome::SkippedNotLeaderOrNoQuorum);
+            }
             Err(ProposeError::Other(e)) => return Err(e),
         }
-        return Ok(());
+        return Ok(ReconcileOutcome::AdvancedEpoch { failed_agents });
     }
 
     // Check if any previously sub-quorum fail-closed group now has >= quorum healthy members.
@@ -170,11 +207,13 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         &groups,
         &agents,
         &consensus.config().node_id,
-        now_ms,
+        eval_now_ms,
         &QUORUM_RESTORE_PROPOSE_ERRORS,
         |cmd| consensus.propose(cmd),
     )?;
-    Ok(())
+    Ok(ReconcileOutcome::ScannedHealthy {
+        agents_scanned: agents.len(),
+    })
 }
 
 fn restore_recovered_quorum_groups(

@@ -123,6 +123,14 @@ impl LivenessLeaseTable {
             })
     }
 
+    /// Returns `true` if `now_ms` falls within `leader_grace_window_ms` of `leader_elected_at_ms`.
+    /// Used by deterministic time-controlled reconciliation; production wall-clock checks
+    /// continue using monotonic [`Self::in_leader_grace_window`].
+    pub fn in_leader_grace_window_at(&self, now_ms: u64) -> bool {
+        let elected_ms = self.leader_elected_at_ms.load(Ordering::Acquire);
+        elected_ms != 0 && now_ms.saturating_sub(elected_ms) < self.leader_grace_window_ms
+    }
+
     /// Record a steady-state heartbeat in RAM only (0 Raft fsyncs, 0 revision bumps).
     pub fn record_heartbeat(
         &self,
@@ -346,7 +354,11 @@ mod tests {
         assert!(!table.in_leader_grace_window() && table.lease_count() == 0);
         table.on_become_leader(1_000);
         assert!(
-            table.in_leader_grace_window() && table.effective_heartbeat_ms(mk_rep(1), 500) == 1_000
+            table.in_leader_grace_window()
+                && table.in_leader_grace_window_at(1_000)
+                && table.in_leader_grace_window_at(5_999)
+                && !table.in_leader_grace_window_at(6_000)
+                && table.effective_heartbeat_ms(mk_rep(1), 500) == 1_000
         );
 
         std::thread::scope(|s| {
@@ -383,6 +395,7 @@ mod tests {
         table.on_step_down();
         assert!(
             !table.in_leader_grace_window()
+                && !table.in_leader_grace_window_at(1_000)
                 && table.leader_elected_at_ms() == 0
                 && table.lease_count() == 0
         );
