@@ -136,74 +136,119 @@ pub(super) fn build_string_to_sign(
     service: &str,
     payload_hash: &str,
 ) -> Result<String, SigV4Error> {
-    let mut header_entries: Vec<(String, String)> = Vec::with_capacity(signed_headers.len());
-    for h_name in signed_headers {
-        let lower = h_name.to_ascii_lowercase();
-        let mut joined_val = String::new();
-        let mut found = false;
-        for v in request.headers.get_all(lower.as_str()) {
-            let s = v.to_str().map_err(|_| {
-                SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
-            })?;
-            if found {
-                joined_val.push(',');
+    Ok(
+        CanonicalRequestPrefix::new(request, signed_headers)?.string_to_sign(
+            amz_date,
+            date,
+            region,
+            service,
+            payload_hash,
+        ),
+    )
+}
+
+/// SHA-256 state after canonicalizing the request fields common to all payload hashes.
+#[derive(Clone)]
+pub(super) struct CanonicalRequestPrefix(Sha256);
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn prefix_build_count() -> usize {
+    PREFIX_BUILDS.get()
+}
+
+impl CanonicalRequestPrefix {
+    pub(super) fn new(
+        request: SigV4Request<'_>,
+        signed_headers: &[&str],
+    ) -> Result<Self, SigV4Error> {
+        #[cfg(test)]
+        PREFIX_BUILDS.set(PREFIX_BUILDS.get() + 1);
+
+        let mut header_entries: Vec<(String, String)> = Vec::with_capacity(signed_headers.len());
+        for h_name in signed_headers {
+            let lower = h_name.to_ascii_lowercase();
+            let mut joined_val = String::new();
+            let mut found = false;
+            for v in request.headers.get_all(lower.as_str()) {
+                let s = v.to_str().map_err(|_| {
+                    SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
+                })?;
+                if found {
+                    joined_val.push(',');
+                }
+                push_normalized_header_value(s, &mut joined_val);
+                found = true;
             }
-            push_normalized_header_value(s, &mut joined_val);
-            found = true;
+            if !found {
+                return Err(SigV4Error::new(
+                    SigV4ErrorKind::MissingSignedHeader,
+                    format!("missing signed header '{h_name}'"),
+                ));
+            }
+            header_entries.push((lower, joined_val));
         }
-        if !found {
-            return Err(SigV4Error::new(
-                SigV4ErrorKind::MissingSignedHeader,
-                format!("missing signed header '{h_name}'"),
-            ));
-        }
-        header_entries.push((lower, joined_val));
-    }
 
-    header_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for pair in header_entries.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(SigV4Error::new(
-                SigV4ErrorKind::MalformedAuthorization,
-                format!("duplicate signed header '{}'", pair[0].0),
-            ));
+        header_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for pair in header_entries.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(SigV4Error::new(
+                    SigV4ErrorKind::MalformedAuthorization,
+                    format!("duplicate signed header '{}'", pair[0].0),
+                ));
+            }
         }
-    }
 
-    let mut hasher = Sha256::new();
-    hasher.update(request.method.as_bytes());
-    hasher.update(b"\n");
-    if request.path.is_empty() || request.path == "/" {
-        hasher.update(b"/");
-    } else {
-        hasher.update(canonical_uri(request.path).as_bytes());
-    }
-    hasher.update(b"\n");
-    if !request.query.is_empty() {
-        hasher.update(canonical_query(request.query).as_bytes());
-    }
-    hasher.update(b"\n");
-    for (name, val) in &header_entries {
-        hasher.update(name.as_bytes());
-        hasher.update(b":");
-        hasher.update(val.as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(request.method.as_bytes());
         hasher.update(b"\n");
-    }
-    hasher.update(b"\n");
-    for (idx, (name, _)) in header_entries.iter().enumerate() {
-        if idx > 0 {
-            hasher.update(b";");
+        if request.path.is_empty() || request.path == "/" {
+            hasher.update(b"/");
+        } else {
+            hasher.update(canonical_uri(request.path).as_bytes());
         }
-        hasher.update(name.as_bytes());
+        hasher.update(b"\n");
+        if !request.query.is_empty() {
+            hasher.update(canonical_query(request.query).as_bytes());
+        }
+        hasher.update(b"\n");
+        for (name, val) in &header_entries {
+            hasher.update(name.as_bytes());
+            hasher.update(b":");
+            hasher.update(val.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.update(b"\n");
+        for (idx, (name, _)) in header_entries.iter().enumerate() {
+            if idx > 0 {
+                hasher.update(b";");
+            }
+            hasher.update(name.as_bytes());
+        }
+        hasher.update(b"\n");
+        Ok(Self(hasher))
     }
-    hasher.update(b"\n");
-    hasher.update(payload_hash.as_bytes());
 
-    let digest: [u8; 32] = hasher.finalize().into();
-    let canonical_hash = hex_encode_lower(&digest);
-    Ok(format!(
-        "{SIGV4_ALGORITHM}\n{amz_date}\n{date}/{region}/{service}/aws4_request\n{canonical_hash}"
-    ))
+    pub(super) fn string_to_sign(
+        self,
+        amz_date: &str,
+        date: &str,
+        region: &str,
+        service: &str,
+        payload_hash: &str,
+    ) -> String {
+        let mut hasher = self.0;
+        hasher.update(payload_hash.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        let canonical_hash = hex_encode_lower(&digest);
+        format!(
+            "{SIGV4_ALGORITHM}\n{amz_date}\n{date}/{region}/{service}/aws4_request\n{canonical_hash}"
+        )
+    }
 }
 
 /// Canonicalize request URI path segments per AWS SigV4 (preserving `/` separators).
