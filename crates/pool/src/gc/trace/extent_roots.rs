@@ -3,13 +3,12 @@
 
 use super::super::*;
 use crate::{
-    filesystem::{CATALOGUE, namespace, read_registration},
     roots::{RootReason, RootReference},
     scan_prefix_paged,
 };
 use branch::keys::{self as bkeys, OverlayEntry, OverlayHistoryEntry};
 use contracts::slab::{ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, TracedExtentRoot};
-use model::{DatasetId, Error, OperationId, Result};
+use model::{DatasetId, OperationId, Result};
 use std::sync::Arc;
 use volume::{Snapshot, Store};
 
@@ -107,53 +106,9 @@ pub fn visit_objects_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSi
 
 /// Trace all live `ExtentPtr`s owned by POSIX/WebDAV `Files` datasets.
 pub fn visit_files_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
-    if !source.may_contain_prefix(CATALOGUE) {
-        return Ok(());
-    }
-    let mut cursor = source.retain_bytes(CATALOGUE)?;
-    loop {
-        let page = source.scan(Some(cursor.as_slice()), 128)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, value) in &page.entries {
-            if !key.starts_with(CATALOGUE) {
-                return Ok(());
-            }
-            if key.len() != CATALOGUE.len() + 8 {
-                return Err(Error::Corruption(
-                    "invalid filesystem catalogue record".into(),
-                ));
-            }
-            read_registration(Some(value.as_slice()))?;
-            let dataset = DatasetId(model::binary::read_u64_be(&key[CATALOGUE.len()..])?);
-            let tx = kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
-            filesystem::roots::visit_snapshot_receipts(&tx, dataset, &mut |root| {
-                emit_receipt_extents(
-                    source,
-                    ExtentRootDomain::Files,
-                    RootReference {
-                        receipt: root.receipt,
-                        reason: match root.reason {
-                            filesystem::roots::ReceiptReason::Live => RootReason::Live,
-                            filesystem::roots::ReceiptReason::DecisionReplay => {
-                                RootReason::DecisionReplay
-                            }
-                        },
-                    },
-                    sink,
-                )
-            })?;
-        }
-        let Some(last) = page.entries.last() else {
-            break;
-        };
-        cursor = source.retain_bytes(&last.0)?;
-        if page.next_cursor.is_none() {
-            break;
-        }
-    }
-    Ok(())
+    crate::roots::visit_filesystem_live_receipts(source, &mut |root| {
+        emit_receipt_extents(source, ExtentRootDomain::Files, root, sink)
+    })
 }
 
 /// Trace all live cold-tier `ExtentPtr`s owned by `Block` volumes.

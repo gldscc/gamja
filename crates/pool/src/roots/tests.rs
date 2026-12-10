@@ -267,3 +267,281 @@ fn root_visitor_stops_on_callback_error_and_fails_closed_on_corrupt_nodes_or_cat
         Err(Error::Corruption(_))
     ));
 }
+
+#[test]
+fn shared_catalogue_validation_agrees_across_gc_roots_and_extent_audit_and_stays_conservative() {
+    use crate::filesystem::catalogue_key;
+    use crate::gc::{
+        FilesExtentRootVisitor, OnlineGcConfig, OnlineGcEngine, trace_snapshot_extent_roots,
+    };
+    use contracts::agent::OnlineGcRequest;
+    use contracts::slab::{ExtentRootDomain, ExtentRootVisitor, TracedExtentRoot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::create_image(
+        dir.path().join("pool.img"),
+        256 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+
+    // Boundary valid datasets (0, >1 scan page at 1..=129, and u64::MAX - 1) with live bodies.
+    let boundary_payload_lo = vec![b'L'; 128 * 1024];
+    let boundary_payload_hi = vec![b'H'; 128 * 1024];
+    let paged_payload = vec![b'P'; 128 * 1024];
+
+    let fs_lo = pool.filesystem(DatasetId(0), true).unwrap();
+    let (attrs_lo, hash_lo) = fs_lo
+        .replace_object(
+            1,
+            "lo.bin",
+            &mut Cursor::new(&boundary_payload_lo),
+            contracts::files::EntryCondition::Missing,
+            &[],
+        )
+        .unwrap();
+
+    for ds in 1..=129u64 {
+        let fs = pool.filesystem(DatasetId(ds), true).unwrap();
+        if ds == 129 {
+            fs.replace_object(
+                1,
+                "paged.bin",
+                &mut Cursor::new(&paged_payload),
+                contracts::files::EntryCondition::Missing,
+                &[],
+            )
+            .unwrap();
+        }
+    }
+
+    let max_valid_dataset = DatasetId(u64::MAX - 1);
+    let fs_hi = pool.filesystem(max_valid_dataset, true).unwrap();
+    let (attrs_hi, hash_hi) = fs_hi
+        .replace_object(
+            1,
+            "hi.bin",
+            &mut Cursor::new(&boundary_payload_hi),
+            contracts::files::EntryCondition::Missing,
+            &[],
+        )
+        .unwrap();
+
+    let snap = pool.raw_store().snapshot().unwrap();
+    let roots = collect(&snap);
+    assert!(roots.iter().any(|r| {
+        r.reason == RootReason::Live
+            && r.receipt.dataset_id == DatasetId(0)
+            && r.receipt.content_hash == hash_lo
+    }));
+    assert!(
+        roots
+            .iter()
+            .any(|r| { r.reason == RootReason::Live && r.receipt.dataset_id == DatasetId(129) })
+    );
+    assert!(roots.iter().any(|r| {
+        r.reason == RootReason::Live
+            && r.receipt.dataset_id == max_valid_dataset
+            && r.receipt.content_hash == hash_hi
+    }));
+
+    let files_visitor = FilesExtentRootVisitor::new(pool.raw_store());
+    let mut file_extents = Vec::new();
+    files_visitor
+        .visit_extent_roots(None, &mut |root: TracedExtentRoot| {
+            assert_eq!(root.domain, ExtentRootDomain::Files);
+            file_extents.push(root.ptr);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        file_extents.len() >= 3,
+        "expected extents traced across boundary and second-page datasets, got {}",
+        file_extents.len()
+    );
+    drop(snap);
+
+    // Malformed & reserved catalogue entries must produce identical fail-closed Corruption errors
+    // across GC roots, extent roots, and snapshot-wide extent auditing.
+    let mut short_7 = CATALOGUE.to_vec();
+    short_7.extend_from_slice(&[0u8; 7]);
+    let mut long_9 = CATALOGUE.to_vec();
+    long_9.extend_from_slice(&[0u8; 9]);
+    let reserved = catalogue_key(crate::SYSTEM_DATASET).to_vec();
+    let valid_key = catalogue_key(DatasetId(500)).to_vec();
+
+    let cases: [(&str, Vec<u8>, &[u8], &str); 6] = [
+        (
+            "bare exact prefix",
+            CATALOGUE.to_vec(),
+            b"v1",
+            "filesystem catalogue key lacks dataset identity",
+        ),
+        (
+            "short 7-byte suffix",
+            short_7,
+            b"v1",
+            "invalid filesystem catalogue record",
+        ),
+        (
+            "long 9-byte suffix",
+            long_9,
+            b"v1",
+            "invalid filesystem catalogue record",
+        ),
+        (
+            "reserved SYSTEM_DATASET",
+            reserved.clone(),
+            b"v1",
+            "filesystem catalogue uses reserved protocol dataset",
+        ),
+        (
+            "empty registration value",
+            valid_key.clone(),
+            b"",
+            "invalid filesystem catalogue record",
+        ),
+        (
+            "unknown registration version",
+            valid_key,
+            b"v2",
+            "invalid filesystem catalogue record",
+        ),
+    ];
+
+    for (label, key, value, expected_msg) in cases {
+        pool.raw_store()
+            .transaction(|tx| tx.put(&key, value))
+            .unwrap();
+        let corrupt_snap = pool.raw_store().snapshot().unwrap();
+
+        let roots_err = visit_live_receipts(&corrupt_snap, &mut |_| Ok(())).unwrap_err();
+        let files_extent_err = files_visitor
+            .visit_extent_roots(None, &mut |_| Ok(()))
+            .unwrap_err();
+        let audit_err =
+            trace_snapshot_extent_roots(&corrupt_snap, &[], &|| Ok(()), &mut |_| Ok(()))
+                .unwrap_err();
+
+        for (caller, err) in [
+            ("visit_live_receipts", roots_err),
+            ("visit_files_extent_roots", files_extent_err),
+            ("trace_snapshot_extent_roots", audit_err),
+        ] {
+            match err {
+                Error::Corruption(msg) => {
+                    assert_eq!(msg, expected_msg, "case {label} / {caller} mismatch")
+                }
+                other => panic!("case {label} / {caller}: expected Corruption, got {other:?}"),
+            }
+        }
+        drop(corrupt_snap);
+        pool.raw_store().transaction(|tx| tx.delete(&key)).unwrap();
+    }
+
+    // GC must remain conservative: on a catalogue validation error, OnlineGcEngine fails closed
+    // and never collects any live filesystem extent.
+    pool.raw_store()
+        .transaction(|tx| tx.put(&reserved, b"v1"))
+        .unwrap();
+    let gc = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default()).unwrap();
+    let gc_err = gc.run_once(OnlineGcRequest::default()).unwrap_err();
+    assert!(
+        matches!(gc_err, Error::Corruption(ref m) if m == "filesystem catalogue uses reserved protocol dataset"),
+        "expected conservative GC fail-closed corruption, got {gc_err:?}"
+    );
+    pool.raw_store()
+        .transaction(|tx| tx.delete(&reserved))
+        .unwrap();
+
+    // Live boundary files remain intact and readable after the failed GC attempt.
+    let mut read_lo = vec![0u8; boundary_payload_lo.len()];
+    let n_lo = fs_lo.read(attrs_lo.inode, 0, &mut read_lo).unwrap();
+    assert_eq!(n_lo, boundary_payload_lo.len());
+    assert_eq!(read_lo, boundary_payload_lo);
+    let mut read_hi = vec![0u8; boundary_payload_hi.len()];
+    let n_hi = fs_hi.read(attrs_hi.inode, 0, &mut read_hi).unwrap();
+    assert_eq!(n_hi, boundary_payload_hi.len());
+    assert_eq!(read_hi, boundary_payload_hi);
+}
+
+#[test]
+fn catalogue_prefix_scan_avoids_unrelated_out_of_prefix_reads() {
+    use crate::gc::FilesExtentRootVisitor;
+    use contracts::slab::ExtentRootVisitor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::create_image(
+        dir.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+
+    // Adjacent out-of-prefix keys immediately after `\x80pool/filesystem/` (`/` is 0x2f, `0` is 0x30).
+    let adjacent_key = b"\x80pool/filesystem0";
+    let unrelated_payload = vec![0xAB; 64 * 1024];
+    pool.raw_store()
+        .transaction(|tx| tx.put(adjacent_key, &unrelated_payload))
+        .unwrap();
+    // Flush to disk so any read of the unrelated key would be observable in store read telemetry.
+    pool.raw_store().checkpoint().unwrap();
+
+    // Case 1: no registered filesystems — bounded prefix scan short-circuits with zero reads.
+    let empty_snap = pool.raw_store().snapshot().unwrap();
+    let reads_before = pool.raw_store().telemetry().reads;
+    let mut visited_receipts = 0usize;
+    visit_filesystem_live_receipts(&empty_snap, &mut |_| {
+        visited_receipts += 1;
+        Ok(())
+    })
+    .unwrap();
+    let files_visitor = FilesExtentRootVisitor::new(pool.raw_store());
+    let mut visited_extents = 0usize;
+    files_visitor
+        .visit_extent_roots(None, &mut |_| {
+            visited_extents += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(visited_receipts, 0);
+    assert_eq!(visited_extents, 0);
+    assert_eq!(
+        pool.raw_store().telemetry().reads,
+        reads_before,
+        "empty catalogue walk must not read adjacent out-of-prefix keys"
+    );
+    drop(empty_snap);
+
+    // Case 2: valid filesystem present alongside adjacent out-of-prefix key — both walkers
+    // succeed and preserve live output without tripping on or decoding the out-of-prefix entry.
+    let fs = pool.filesystem(DatasetId(7), true).unwrap();
+    let body = vec![b'x'; 128 * 1024];
+    let (_, hash) = fs
+        .replace_object(
+            1,
+            "ok.bin",
+            &mut Cursor::new(&body),
+            contracts::files::EntryCondition::Missing,
+            &[],
+        )
+        .unwrap();
+
+    let snap = pool.raw_store().snapshot().unwrap();
+    let mut receipts = Vec::new();
+    visit_filesystem_live_receipts(&snap, &mut |r| {
+        receipts.push(r);
+        Ok(())
+    })
+    .unwrap();
+    assert!(receipts.iter().any(|r| r.receipt.content_hash == hash));
+
+    let mut extents = Vec::new();
+    files_visitor
+        .visit_extent_roots(None, &mut |e| {
+            extents.push(e);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!extents.is_empty());
+}
