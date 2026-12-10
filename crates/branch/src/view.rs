@@ -512,15 +512,23 @@ pub struct OverlaySnapshot<'a> {
 }
 
 impl OverlaySnapshot<'static> {
-    /// Open one pinned Store snapshot and resolve `branch_id` (optionally at `as_of`) against it.
-    pub fn open(store: &Store, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
-        let snapshot = store.snapshot()?;
+    /// Resolve `branch_id` (optionally at `as_of`) against an already-pinned Store snapshot.
+    pub fn from_snapshot(
+        snapshot: Snapshot,
+        branch_id: &BranchId,
+        as_of: Option<AsOfPoint>,
+    ) -> Result<Self> {
         let resolved = View::open_branch(&snapshot, branch_id, as_of)?;
         Ok(Self {
             resolved: Cow::Owned(resolved),
             base_snapshot: None,
             snapshot,
         })
+    }
+
+    /// Open one pinned Store snapshot and resolve `branch_id` (optionally at `as_of`) against it.
+    pub fn open(store: &Store, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
+        Self::from_snapshot(store.snapshot()?, branch_id, as_of)
     }
 }
 

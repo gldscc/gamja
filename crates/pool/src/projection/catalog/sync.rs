@@ -285,27 +285,33 @@ impl ProjectionStore {
     }
 
     /// Resume a deletion on first access after reopen, using the configured durability port.
+    /// Returns `true` when a pending deletion finalized and removed its catalog marker.
     /// Do not block readers behind an active deletion or fail a hidden lookup on a fenced
     /// replica: the marker stays durable and a later access or explicit delete can retry.
-    pub(super) fn try_resume_deletion(&self, projection_id: &ProjectionId) {
+    pub(super) fn try_resume_deletion(&self, projection_id: &ProjectionId) -> bool {
         let Some(_guard) = catalog_lock(projection_id).try_write() else {
-            return;
+            return false;
         };
-        let result: Result<()> = (|| {
+        let result: Result<bool> = (|| {
             if self.catalog_state(projection_id)? == Some(CatalogState::Deleting) {
                 self.finish_deletion(projection_id)?;
+                return Ok(true);
             }
-            Ok(())
+            Ok(false)
         })();
-        if let Err(err) = result {
-            model::log::warn(
-                "gamja-pool",
-                "failed to resume projection deletion",
-                &[
-                    model::log::Field::display("projection_id", projection_id),
-                    model::log::Field::display("error", &err),
-                ],
-            );
+        match result {
+            Ok(completed) => completed,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-pool",
+                    "failed to resume projection deletion",
+                    &[
+                        model::log::Field::display("projection_id", projection_id),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                false
+            }
         }
     }
 

@@ -28,11 +28,11 @@ struct DentryScanBatch {
 }
 
 impl ProjectionReader {
-    fn open(store: &Arc<Store>, mode: &ProjectionMode) -> Result<Self> {
+    fn from_snapshot(snapshot: volume::Snapshot, mode: &ProjectionMode) -> Result<Self> {
         match mode {
-            ProjectionMode::ReadOnly => Ok(Self::ReadOnly(store.snapshot()?)),
+            ProjectionMode::ReadOnly => Ok(Self::ReadOnly(snapshot)),
             ProjectionMode::CowBranchOverlay { branch_id } => Ok(Self::CowBranch(
-                OverlaySnapshot::open(store, branch_id, None)?,
+                OverlaySnapshot::from_snapshot(snapshot, branch_id, None)?,
             )),
         }
     }
@@ -214,26 +214,26 @@ pub(in crate::projection) fn verify_readable(
     store: &Arc<Store>,
     mode: &ProjectionMode,
 ) -> Result<()> {
-    ProjectionReader::open(store, mode).map(drop)
+    ProjectionReader::from_snapshot(store.snapshot()?, mode).map(drop)
 }
 
 pub(in crate::projection) fn load_inode(
-    store: &Arc<Store>,
+    snapshot: volume::Snapshot,
     record: &ProjectionRef,
     inode: u64,
 ) -> Result<ProjectedInode> {
-    let reader = ProjectionReader::open(store, &record.mode)?;
+    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
     reader.load_inode(&record.projection_id, inode)
 }
 
 pub(in crate::projection) fn lookup_child(
-    store: &Arc<Store>,
+    snapshot: volume::Snapshot,
     record: &ProjectionRef,
     parent_inode: u64,
     name: &str,
 ) -> Result<ProjectedInode> {
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
-    let reader = ProjectionReader::open(store, &record.mode)?;
+    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
     let parent = reader.load_inode(&record.projection_id, parent_inode)?;
     if parent.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
@@ -244,11 +244,11 @@ pub(in crate::projection) fn lookup_child(
 }
 
 pub(in crate::projection) fn list_dir(
-    store: &Arc<Store>,
+    snapshot: volume::Snapshot,
     record: &ProjectionRef,
     dir_inode: u64,
 ) -> Result<Vec<ProjectedInode>> {
-    let reader = ProjectionReader::open(store, &record.mode)?;
+    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
     let dir = reader.load_inode(&record.projection_id, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
@@ -263,7 +263,7 @@ pub(in crate::projection) fn list_dir(
 }
 
 pub(in crate::projection) fn list_dir_page(
-    store: &Arc<Store>,
+    snapshot: volume::Snapshot,
     record: &ProjectionRef,
     dir_inode: u64,
     after: Option<&str>,
@@ -278,7 +278,7 @@ pub(in crate::projection) fn list_dir_page(
     let after_key = after
         .map(|name| keys::proj_dentry_key(&record.projection_id, dir_inode, name))
         .transpose()?;
-    let reader = ProjectionReader::open(store, &record.mode)?;
+    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
     let dir = reader.load_inode(&record.projection_id, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
@@ -411,7 +411,7 @@ mod tests {
         )?;
 
         // 1. Lookup interleaving: open reader, resolve dentry, then unlink & rename before inode load.
-        let lookup_reader = ProjectionReader::open(&store, &record.mode)?;
+        let lookup_reader = ProjectionReader::from_snapshot(store.snapshot()?, &record.mode)?;
         assert_eq!(store.activity().read_views, 1);
         let alpha_dkey = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "alpha.txt")?;
         let beta_dkey = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "beta.txt")?;
@@ -419,7 +419,7 @@ mod tests {
         let beta_id = decode_inode_id(&lookup_reader.get(&beta_dkey)?.ok_or(Error::NotFound)?)?;
 
         // 2. Listing interleaving: open a second pinned reader and scan dentries BEFORE mutations.
-        let list_reader = ProjectionReader::open(&store, &record.mode)?;
+        let list_reader = ProjectionReader::from_snapshot(store.snapshot()?, &record.mode)?;
         assert_eq!(store.activity().read_views, 2);
         let prefix = keys::proj_dentry_prefix(&record.projection_id, ROOT_INODE);
         let scanned_all = collect_dentries(&list_reader, &prefix)?;
@@ -483,21 +483,21 @@ mod tests {
 
         // Fresh lookups and listings observe the coherent post-mutation state.
         assert!(matches!(
-            lookup_child(&store, &record, ROOT_INODE, "alpha.txt"),
+            lookup_child(store.snapshot()?, &record, ROOT_INODE, "alpha.txt"),
             Err(Error::NotFound)
         ));
         assert!(matches!(
-            lookup_child(&store, &record, ROOT_INODE, "beta.txt"),
+            lookup_child(store.snapshot()?, &record, ROOT_INODE, "beta.txt"),
             Err(Error::NotFound)
         ));
-        let delta = lookup_child(&store, &record, ROOT_INODE, "delta.txt")?;
+        let delta = lookup_child(store.snapshot()?, &record, ROOT_INODE, "delta.txt")?;
         assert_eq!(delta.name, "delta.txt");
-        let post_names: Vec<String> = list_dir(&store, &record, ROOT_INODE)?
+        let post_names: Vec<String> = list_dir(store.snapshot()?, &record, ROOT_INODE)?
             .into_iter()
             .map(|e| e.name)
             .collect();
         assert_eq!(post_names, vec!["delta.txt", "gamma.txt"]);
-        let post_page = list_dir_page(&store, &record, ROOT_INODE, None, 10)?;
+        let post_page = list_dir_page(store.snapshot()?, &record, ROOT_INODE, None, 10)?;
         assert!(post_page.eof);
         assert_eq!(
             post_page
@@ -758,14 +758,14 @@ mod tests {
         let reader_result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             while !writer.is_finished() {
                 for target in ["ephemeral-a.txt", "ephemeral-b.txt", "stable.txt"] {
-                    match lookup_child(&store, &record, ROOT_INODE, target) {
+                    match lookup_child(store.snapshot()?, &record, ROOT_INODE, target) {
                         Ok(inode) => assert_eq!(inode.name, target),
                         Err(Error::NotFound) if target != "stable.txt" => {}
                         Err(err) => return Err(err),
                     }
                 }
 
-                let entries = list_dir(&store, &record, ROOT_INODE)?;
+                let entries = list_dir(store.snapshot()?, &record, ROOT_INODE)?;
                 let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
                 assert!(names.contains("stable.txt"));
                 assert_eq!(names.len(), entries.len());
@@ -774,7 +774,7 @@ mod tests {
                     "torn rename visible in list_dir: {names:?}"
                 );
 
-                let page = list_dir_page(&store, &record, ROOT_INODE, None, 10)?;
+                let page = list_dir_page(store.snapshot()?, &record, ROOT_INODE, None, 10)?;
                 assert!(page.eof);
                 let page_names: HashSet<&str> =
                     page.entries.iter().map(|e| e.name.as_str()).collect();

@@ -91,9 +91,9 @@ mod tests {
         };
         let ro_ref =
             proj.create_projection(&spec("ro-reader-test", "/ro", ProjectionMode::ReadOnly)?)?;
-        let ro_dir = lookup_child(&store, &ro_ref, 1, "dir")?;
+        let ro_dir = lookup_child(store.snapshot()?, &ro_ref, 1, "dir")?;
         assert_eq!(ro_dir.kind, ProjectedInodeKind::Directory);
-        let all_ro = list_dir(&store, &ro_ref, ro_dir.inode)?;
+        let all_ro = list_dir(store.snapshot()?, &ro_ref, ro_dir.inode)?;
         assert_eq!(
             (
                 all_ro.len(),
@@ -106,9 +106,9 @@ mod tests {
                 format!("file-{:04}.txt", total_files - 1).as_str()
             )
         );
-        let p1 = list_dir_page(&store, &ro_ref, ro_dir.inode, None, 100)?;
+        let p1 = list_dir_page(store.snapshot()?, &ro_ref, ro_dir.inode, None, 100)?;
         let p2 = list_dir_page(
-            &store,
+            store.snapshot()?,
             &ro_ref,
             ro_dir.inode,
             Some(&p1.entries[99].name),
@@ -132,7 +132,7 @@ mod tests {
                 branch_id: BranchId::parse("proj-overlay-b1")?,
             },
         )?)?;
-        let cow_dir = lookup_child(&store, &cow_ref, 1, "dir")?;
+        let cow_dir = lookup_child(store.snapshot()?, &cow_ref, 1, "dir")?;
         let durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort> =
             std::sync::Arc::new(contracts::storage::NoopKvDurabilityPort);
         let created = create_entry_overlay(
@@ -148,17 +148,23 @@ mod tests {
             100,
         )?;
         assert_eq!(
-            lookup_child(&store, &cow_ref, cow_dir.inode, "zzz-extra.txt")?.inode,
+            lookup_child(store.snapshot()?, &cow_ref, cow_dir.inode, "zzz-extra.txt")?.inode,
             created.inode
         );
-        let all_cow = list_dir(&store, &cow_ref, cow_dir.inode)?;
+        let all_cow = list_dir(store.snapshot()?, &cow_ref, cow_dir.inode)?;
         assert_eq!(
             (all_cow.len(), all_cow[total_files].name.as_str()),
             (total_files + 1, "zzz-extra.txt")
         );
-        let exact = list_dir_page(&store, &cow_ref, cow_dir.inode, None, total_files)?;
+        let exact = list_dir_page(
+            store.snapshot()?,
+            &cow_ref,
+            cow_dir.inode,
+            None,
+            total_files,
+        )?;
         let tail = list_dir_page(
-            &store,
+            store.snapshot()?,
             &cow_ref,
             cow_dir.inode,
             Some(&exact.entries[total_files - 1].name),
@@ -208,7 +214,13 @@ mod tests {
                 .collect(),
         }))?;
 
-        let exact = list_dir_page(&store, &record, ROOT_INODE, None, MAX_MERGED_SCAN)?;
+        let exact = list_dir_page(
+            store.snapshot()?,
+            &record,
+            ROOT_INODE,
+            None,
+            MAX_MERGED_SCAN,
+        )?;
         assert!(exact.eof);
         assert!(
             exact
@@ -233,11 +245,17 @@ mod tests {
             100,
         )?;
 
-        let first = list_dir_page(&store, &record, ROOT_INODE, None, MAX_MERGED_SCAN)?;
+        let first = list_dir_page(
+            store.snapshot()?,
+            &record,
+            ROOT_INODE,
+            None,
+            MAX_MERGED_SCAN,
+        )?;
         assert_eq!(first.entries, exact.entries);
         assert!(!first.eof);
         let tail = list_dir_page(
-            &store,
+            store.snapshot()?,
             &record,
             ROOT_INODE,
             Some(&first.entries[MAX_MERGED_SCAN - 1].name),
@@ -246,7 +264,13 @@ mod tests {
         assert_eq!(tail.entries, vec![extra.clone()]);
         assert!(tail.eof);
 
-        let combined = list_dir_page(&store, &record, ROOT_INODE, None, MAX_MERGED_SCAN + 1)?;
+        let combined = list_dir_page(
+            store.snapshot()?,
+            &record,
+            ROOT_INODE,
+            None,
+            MAX_MERGED_SCAN + 1,
+        )?;
         assert_eq!(combined.entries.len(), MAX_MERGED_SCAN + 1);
         assert_eq!(combined.entries[..MAX_MERGED_SCAN], first.entries);
         assert_eq!(combined.entries[MAX_MERGED_SCAN], extra);

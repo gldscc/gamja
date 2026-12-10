@@ -124,19 +124,29 @@ impl ProjectionStore {
             })
     }
 
+    /// Returns whether any durable catalog row (mounted or deleting) exists for `projection_id`.
+    pub fn has_catalog_entry(&self, projection_id: &ProjectionId) -> Result<bool> {
+        Ok(self.catalog_state(projection_id)?.is_some())
+    }
+
     /// Fetch projection metadata by [`ProjectionId`].
     pub fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
         self.read_projection(projection_id)
-            .map(|(_, record)| record)
+            .map(|(_, record, _)| record)
     }
 
-    /// Pin the mounted lifetime for the complete inode/overlay operation. A reader that
-    /// started before deletion finishes before the deleting marker can commit; a reader
-    /// arriving after that marker sees NotFound, even while cleanup is in flight.
+    /// Pin the mounted lifetime and one consistent `volume::Snapshot` for the complete
+    /// inode/overlay read. A local reader that started before deletion finishes before the
+    /// deleting marker can commit; on a readable follower, sharing the admitted snapshot
+    /// keeps catalog admission and inode traversal atomic across replicated apply.
     pub(super) fn read_projection(
         &self,
         projection_id: &ProjectionId,
-    ) -> Result<(RwLockReadGuard<'static, ()>, ProjectionRef)> {
+    ) -> Result<(
+        RwLockReadGuard<'static, ()>,
+        ProjectionRef,
+        volume::Snapshot,
+    )> {
         let lock = catalog_lock(projection_id);
         let guard = match lock.try_read() {
             Some(guard) => guard,
@@ -153,13 +163,15 @@ impl ProjectionStore {
                 }
             }
         };
-        let entry = self.store.snapshot()?.get_with(
+        let snapshot = self.store.snapshot()?;
+        let entry = snapshot.get_with(
             &keys::proj_meta_key(projection_id),
             CatalogState::decode_mounted,
         )?;
         let record = match entry {
             Some(Some(record)) => record,
             Some(None) => {
+                drop(snapshot);
                 drop(guard);
                 self.try_resume_deletion(projection_id);
                 return Err(Error::NotFound);
@@ -175,27 +187,47 @@ impl ProjectionStore {
             },
             &record,
         );
-        Ok((guard, record))
+        Ok((guard, record, snapshot))
     }
 
     /// List mounted projections ordered by `projection_id`, omitting deletion intents.
     pub fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
-        let snap = self.store.snapshot()?;
+        self.list_projections_with_reclaimed()
+            .map(|(mounted, _)| mounted)
+    }
+
+    /// List mounted projections and return any `projection_id`s whose pending deletions
+    /// finalized during this scan so routed callers can reconcile their route pins.
+    pub fn list_projections_with_reclaimed(
+        &self,
+    ) -> Result<(Vec<ProjectionRef>, Vec<ProjectionId>)> {
         let mut out = Vec::new();
-        crate::scan_prefix_paged(&snap, keys::PROJ_PREFIX).visit(|key, val| {
-            if let Some(record) = CatalogState::decode_mounted(val)? {
-                out.push(record);
-            } else {
-                let id = key
-                    .strip_prefix(keys::PROJ_PREFIX)
-                    .and_then(|suffix| std::str::from_utf8(suffix).ok())
-                    .and_then(|id| ProjectionId::parse(id).ok())
-                    .ok_or_else(|| Error::Corruption("invalid deleting projection key".into()))?;
-                self.try_resume_deletion(&id);
+        let mut pending = Vec::new();
+        {
+            let snap = self.store.snapshot()?;
+            crate::scan_prefix_paged(&snap, keys::PROJ_PREFIX).visit(|key, val| {
+                if let Some(record) = CatalogState::decode_mounted(val)? {
+                    out.push(record);
+                } else {
+                    let id = key
+                        .strip_prefix(keys::PROJ_PREFIX)
+                        .and_then(|suffix| std::str::from_utf8(suffix).ok())
+                        .and_then(|id| ProjectionId::parse(id).ok())
+                        .ok_or_else(|| {
+                            Error::Corruption("invalid deleting projection key".into())
+                        })?;
+                    pending.push(id);
+                }
+                Ok(())
+            })?;
+        }
+        let mut reclaimed = Vec::new();
+        for id in pending {
+            if self.try_resume_deletion(&id) {
+                reclaimed.push(id);
             }
-            Ok(())
-        })?;
-        Ok(out)
+        }
+        Ok((out, reclaimed))
     }
 
     /// Stream `[offset .. offset + length)` of a projected file into a zero-copy [`FrameSink`].
@@ -208,9 +240,9 @@ impl ProjectionStore {
         actor: ProjectionActor<'_>,
         sink: &mut dyn FrameSink,
     ) -> Result<u64> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
         record.rbac.authorize(actor.principal, actor.roles, false)?;
-        let node = overlay::load_inode(&self.store, &record, inode)?;
+        let node = overlay::load_inode(snapshot, &record, inode)?;
         if node.kind != ProjectedInodeKind::File {
             return Err(FilesError::IsDirectory.into());
         }
@@ -249,9 +281,9 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedInode> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
         record.rbac.authorize(principal, roles, false)?;
-        overlay::load_inode(&self.store, &record, inode)
+        overlay::load_inode(snapshot, &record, inode)
     }
 
     fn lookup(
@@ -262,9 +294,9 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedInode> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
         record.rbac.authorize(principal, roles, false)?;
-        overlay::lookup_child(&self.store, &record, parent_inode, name)
+        overlay::lookup_child(snapshot, &record, parent_inode, name)
     }
 
     fn readdir(
@@ -274,9 +306,9 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<Vec<ProjectedInode>> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
         record.rbac.authorize(principal, roles, false)?;
-        overlay::list_dir(&self.store, &record, dir_inode)
+        overlay::list_dir(snapshot, &record, dir_inode)
     }
 
     fn readdir_page(
@@ -288,9 +320,9 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedDirPage> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
         record.rbac.authorize(principal, roles, false)?;
-        overlay::list_dir_page(&self.store, &record, dir_inode, after, limit)
+        overlay::list_dir_page(snapshot, &record, dir_inode, after, limit)
     }
 
     fn read_range(
@@ -302,9 +334,9 @@ impl ProjectionPort for ProjectionStore {
         actor: ProjectionActor<'_>,
         output: &mut dyn Write,
     ) -> Result<u64> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
         record.rbac.authorize(actor.principal, actor.roles, false)?;
-        let node = overlay::load_inode(&self.store, &record, inode)?;
+        let node = overlay::load_inode(snapshot, &record, inode)?;
         if node.kind != ProjectedInodeKind::File {
             return Err(FilesError::IsDirectory.into());
         }
@@ -326,7 +358,8 @@ impl ProjectionPort for ProjectionStore {
         data: &[u8],
         actor: ProjectionActor<'_>,
     ) -> Result<u64> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
+        drop(snapshot);
         record.rbac.authorize(actor.principal, actor.roles, true)?;
         overlay::write_file_overlay(
             overlay::OverlayWriteContext {
@@ -352,7 +385,8 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedInode> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
+        drop(snapshot);
         record.rbac.authorize(principal, roles, true)?;
         overlay::create_entry_overlay(
             overlay::OverlayStoreContext {
@@ -377,7 +411,8 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedInode> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
+        drop(snapshot);
         record.rbac.authorize(principal, roles, true)?;
         overlay::create_entry_overlay(
             overlay::OverlayStoreContext {
@@ -401,7 +436,8 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<()> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
+        drop(snapshot);
         record.rbac.authorize(principal, roles, true)?;
         overlay::unlink_entry_overlay(
             overlay::OverlayStoreContext {
@@ -423,7 +459,8 @@ impl ProjectionPort for ProjectionStore {
         target_name: &str,
         actor: ProjectionActor<'_>,
     ) -> Result<()> {
-        let (_catalog_guard, record) = self.read_projection(projection_id)?;
+        let (_catalog_guard, record, snapshot) = self.read_projection(projection_id)?;
+        drop(snapshot);
         record.rbac.authorize(actor.principal, actor.roles, true)?;
         overlay::rename_entry_overlay(
             overlay::OverlayStoreContext {

@@ -500,3 +500,107 @@ fn range_read_pins_mounted_lifetime_until_stream_completion() -> Result<()> {
     assert_eq!(source, payload);
     Ok(())
 }
+
+/// On a readable follower, `ReplicaApplier` projects committed hide + inode-deletion batches
+/// directly into `volume::Store` without taking `catalog_lock`. Catalog admission and inode
+/// traversal must share one pinned snapshot so an admitted read never sees missing children
+/// or a partial directory across the replicated hide/cleanup boundary.
+#[test]
+fn replicated_hide_and_inode_delete_cannot_tear_admitted_read() -> Result<()> {
+    use contracts::branch::BranchId;
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("replicated-hide-read.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+    let proj = pool.projection_store();
+    let files = store.limits().max_write_operations + 64;
+
+    let cases = [
+        ("repl-hide-ro", ProjectionMode::ReadOnly),
+        (
+            "repl-hide-cow",
+            ProjectionMode::CowBranchOverlay {
+                branch_id: BranchId::parse("repl-hide-cow-b1")?,
+            },
+        ),
+    ];
+
+    for (name, mode) in cases {
+        let mut req = mount(name, files);
+        req.spec.mode = mode;
+        let id = req.spec.projection_id.clone();
+        proj.create_projection(&req)?;
+
+        // Admit mounted reads before replicated deletion arrives (one snapshot per operation).
+        let (g_dir, rec_dir, snap_dir) = proj.read_projection(&id)?;
+        let (g_page, rec_page, snap_page) = proj.read_projection(&id)?;
+        let (g_lookup, rec_lookup, snap_lookup) = proj.read_projection(&id)?;
+        let (g_inode, rec_inode, snap_inode) = proj.read_projection(&id)?;
+
+        // Simulate follower ReplicaApplier applying hide + all inode deletion batches +
+        // final catalog delete directly to `volume::Store` without acquiring `catalog_lock`.
+        let meta_key = keys::proj_meta_key(&id);
+        store.commit_kv_ops(
+            &[KvOp::Put(&meta_key, DELETING_VALUE)],
+            Duration::from_secs(5),
+        )?;
+        let prefix = keys::proj_inode_prefix(&id);
+        let batch_limit = store
+            .limits()
+            .max_write_operations
+            .saturating_sub(2)
+            .clamp(1, SCAN_PAGE);
+        loop {
+            let snap = store.snapshot()?;
+            let page = snap.scan_prefix(&prefix, None, batch_limit)?;
+            let keys_to_delete: Vec<Vec<u8>> = page
+                .entries
+                .iter()
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, _)| k.clone())
+                .collect();
+            drop(snap);
+            if keys_to_delete.is_empty() {
+                break;
+            }
+            let ops: Vec<KvOp<'_>> = keys_to_delete
+                .iter()
+                .map(|k| KvOp::Delete(k.as_slice()))
+                .collect();
+            store.commit_kv_ops(&ops, Duration::from_secs(5))?;
+        }
+        store.commit_kv_ops(&[KvOp::Delete(&meta_key)], Duration::from_secs(5))?;
+
+        // Latest store state has zero catalog and inode rows; new reads see NotFound.
+        assert_eq!(inode_rows(&store, &id)?, 0);
+        assert_eq!(proj.catalog_state(&id)?, None);
+        assert!(matches!(
+            proj.readdir(&id, 1, "alice", &[]),
+            Err(Error::NotFound)
+        ));
+
+        // Every read admitted before the replicated hide still traverses the complete tree.
+        let entries = overlay::list_dir(snap_dir, &rec_dir, 1)?;
+        assert_eq!(entries.len(), files);
+        let first_page = overlay::list_dir_page(snap_page, &rec_page, 1, None, 32)?;
+        assert_eq!(first_page.entries.len(), 32);
+        assert!(!first_page.eof);
+        let child = overlay::lookup_child(
+            snap_lookup,
+            &rec_lookup,
+            1,
+            &format!("f{:05}.bin", files - 1),
+        )?;
+        assert_eq!(child.name, format!("f{:05}.bin", files - 1));
+        let root = overlay::load_inode(snap_inode, &rec_inode, 1)?;
+        assert_eq!(root.inode, 1);
+
+        drop((g_dir, g_page, g_lookup, g_inode));
+    }
+    assert_eq!(store.activity().read_views, 0);
+    Ok(())
+}
