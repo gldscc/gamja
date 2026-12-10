@@ -161,9 +161,17 @@ impl FunctionRuntime for V8FunctionRuntime {
             &session_name,
             req.timeout_secs,
         );
+        // The invocation deadline is the only bound on credential acquisition: the handler never
+        // started, so running out of time here is the same retriable failure as an unavailable
+        // credential source, never a completed invocation with a function timeout.
         let credentials = match tokio::time::timeout_at(req.deadline.into(), assumption).await {
             Ok(result) => result?,
-            Err(_) => return Ok(finish(req, Err(ExecutionError::timeout()), None)),
+            Err(_) => {
+                return Err(FunctionError::TooManyRequests(
+                    "execution-role credentials were not acquired before the invocation deadline"
+                        .into(),
+                ));
+            }
         };
         let invocation = Invocation {
             request_id: req.request_id.clone(),

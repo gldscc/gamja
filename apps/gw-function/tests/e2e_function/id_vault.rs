@@ -41,6 +41,8 @@ pub struct IdVaultLog {
     pub peer_roles: Mutex<Vec<PeerRole>>,
     /// Report every newly minted session as about to expire.
     pub near_expiry: AtomicBool,
+    /// Accept the mTLS request, then never answer a mint (a stalled peer).
+    pub stall_mint: AtomicBool,
 }
 
 struct AuthorityIdVault {
@@ -55,6 +57,9 @@ impl IdVaultRpcHandler for AuthorityIdVault {
         service_principal: &'static str,
         request: AssumeRoleAsServiceRequest,
     ) -> Result<ServiceStsCredentials> {
+        if self.log.stall_mint.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
         let mut minted: ServiceStsCredentials = self
             .authority
             .assume_role_as_service(service_principal, (&request).into())

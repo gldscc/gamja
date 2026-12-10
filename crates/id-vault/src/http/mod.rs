@@ -6,7 +6,9 @@ pub mod idp;
 mod idp_oauth;
 mod peer_rpc;
 
-pub use peer_rpc::{FRONT_DOOR_PEER_ROLES, listener_peer_roles};
+pub use peer_rpc::{
+    FRONT_DOOR_PEER_ROLES, listener_peer_roles, serve_unavailable as serve_peer_rpc_unavailable,
+};
 
 use crate::IdVaultService;
 use auth::http::front_door::{FrontDoorTransport, TrustedProxy};

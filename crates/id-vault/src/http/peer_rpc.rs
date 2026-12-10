@@ -49,19 +49,12 @@ where
     B: Body + Unpin,
     B::Data: Buf,
 {
-    if parts.method != Method::POST {
-        return error(&Error::InvalidArgument(
-            "id-vault peer RPC requires POST".into(),
-        ));
-    }
-    let authorized = match id_vault_rpc::authorize(parts.uri.path(), principal) {
+    let authorized = match admit(&parts.method, parts.uri.path(), principal) {
         Ok(authorized) => authorized,
         Err(err) => return error(&err),
     };
     if !svc.ready_flag.load(Ordering::Acquire) || svc.keys.is_sealed() {
-        return error(&Error::ResourceExhausted(
-            "id-vault is bootstrapping or sealed".into(),
-        ));
+        return error(&unavailable());
     }
     let collected = match collect_budgeted_body(
         body,
@@ -88,6 +81,40 @@ where
         id_vault_rpc::dispatch(svc.sts.as_ref(), &authorized, &collected.clone_bytes()).await;
     drop(collected);
     reply(status, body)
+}
+
+/// Peer RPC response while the node has no installed [`IdVaultService`] yet (bootstrap): the
+/// same pre-body admission as [`serve`], then the typed retriable `ResourceExhausted` envelope.
+/// `None` when `path` is outside the peer RPC router.
+pub fn serve_unavailable(
+    method: &Method,
+    path: &str,
+    principal: Option<&PeerPrincipal>,
+) -> Option<Response<Full<Bytes>>> {
+    if !id_vault_rpc::is_rpc_path(path) {
+        return None;
+    }
+    Some(match admit(method, path, principal) {
+        Ok(_) => error(&unavailable()),
+        Err(err) => error(&err),
+    })
+}
+
+fn admit(
+    method: &Method,
+    path: &str,
+    principal: Option<&PeerPrincipal>,
+) -> model::Result<id_vault_rpc::AuthorizedIdVaultRpc> {
+    if method != Method::POST {
+        return Err(Error::InvalidArgument(
+            "id-vault peer RPC requires POST".into(),
+        ));
+    }
+    id_vault_rpc::authorize(path, principal)
+}
+
+fn unavailable() -> Error {
+    Error::ResourceExhausted("id-vault is bootstrapping or sealed".into())
 }
 
 fn error(err: &Error) -> Response<Full<Bytes>> {

@@ -244,4 +244,6 @@ mod tests_security;
 #[cfg(test)]
 mod tests_security_round2;
 #[cfg(test)]
+mod tests_sts_replicas;
+#[cfg(test)]
 mod tests_verify_email;

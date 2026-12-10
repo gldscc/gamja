@@ -22,7 +22,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::id_vault_rpc::{AssumeRoleAsServiceRequest, IdVaultRpc, LAMBDA_SERVICE_PRINCIPAL};
 
-const EXEC_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
+pub(crate) const EXEC_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
 
 struct Listener {
     _vault: TestVaultHandle,
@@ -38,42 +38,7 @@ impl Listener {
             .await
             .unwrap();
         vault.svc.bootstrap_auto_unseal().unwrap();
-        let authority = &vault.svc.authority;
-        let store = authority.authz_store();
-        store
-            .upsert_namespace(
-                &ActorAuthority::root(),
-                UpsertNamespaceInput {
-                    namespace: "root".into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
-        store
-            .upsert_role(
-                &ActorAuthority::root(),
-                UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: "lambda-exec".into(),
-                    description: None,
-                    trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
-                        "Effect":"Allow",
-                        "Principal":{"Service":LAMBDA_SERVICE_PRINCIPAL},
-                        "Action":"sts:AssumeRole",
-                    }]})
-                    .to_string(),
-                    attached_policies: vec![],
-                    inline_policy_json: None,
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
-        let _ = authority.sync_authz_epoch().unwrap();
+        seed_lambda_exec_role(&vault.svc.authority);
         let pki = ClusterTestPki::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -138,7 +103,46 @@ impl Listener {
     }
 }
 
-fn assume_request() -> AssumeRoleAsServiceRequest {
+/// Seed the `root` namespace and the `lambda-exec` role trusted by the Lambda service principal.
+pub(crate) fn seed_lambda_exec_role(authority: &auth::Authority) {
+    let store = authority.authz_store();
+    store
+        .upsert_namespace(
+            &ActorAuthority::root(),
+            UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_role(
+            &ActorAuthority::root(),
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: "lambda-exec".into(),
+                description: None,
+                trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
+                    "Effect":"Allow",
+                    "Principal":{"Service":LAMBDA_SERVICE_PRINCIPAL},
+                    "Action":"sts:AssumeRole",
+                }]})
+                .to_string(),
+                attached_policies: vec![],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    let _ = authority.sync_authz_epoch().unwrap();
+}
+
+pub(crate) fn assume_request() -> AssumeRoleAsServiceRequest {
     AssumeRoleAsServiceRequest {
         role_arn: EXEC_ROLE.into(),
         role_session_name: "function-orders".into(),

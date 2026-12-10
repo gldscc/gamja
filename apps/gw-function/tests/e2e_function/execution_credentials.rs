@@ -1,11 +1,11 @@
 //! Execution-role STS sessions are minted, refreshed and revoked only by id-vault.
 
 use crate::support::{FUNCTIONS, Fixture, PassRole, ROLE, assert_status, json_body};
-use function::{FunctionError, runtime::RoleAssumer};
+use function::{FunctionError, aws::wire::X_AMZN_ERROR_TYPE, runtime::RoleAssumer};
 use gamja_gw_function::gateway::IdVaultRoleAssumer;
-use gateway_kit::http::{PeerRole, test_support::ClusterTestPki};
+use gateway_kit::http::{ID_VAULT_REQUEST_TIMEOUT, PeerRole, test_support::ClusterTestPki};
 use http::{Method, StatusCode};
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Instant};
 
 const ACCESS_KEY_HANDLER: &str = "exports.handler = () => process.env.AWS_ACCESS_KEY_ID;";
 
@@ -102,4 +102,38 @@ async fn unavailable_id_vault_fails_retriably_without_local_mint() {
         Err(FunctionError::TooManyRequests(_))
     ));
     assert!(IdVaultRoleAssumer::new(Some("https://localhost:1"), None).is_err());
+}
+
+#[tokio::test]
+async fn stalled_id_vault_fails_the_invocation_retriably_within_its_deadline() {
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    let log = &fixture.id_vault.log;
+    log.stall_mint.store(true, Ordering::Release);
+    let created = fixture
+        .create("stalled", ROLE, 1, &[("index.js", ACCESS_KEY_HANDLER)])
+        .await;
+    assert_status(&created, StatusCode::CREATED);
+
+    let started = Instant::now();
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("{FUNCTIONS}/stalled/invocations"),
+            None,
+            &[],
+        )
+        .await;
+    // The 1 s function deadline, not the id-vault RPC timeout, ends credential acquisition, and
+    // it surfaces as TooManyRequestsException rather than a completed, timed-out invocation.
+    assert!(started.elapsed() < ID_VAULT_REQUEST_TIMEOUT);
+    assert_status(&response, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response.headers[X_AMZN_ERROR_TYPE],
+        "TooManyRequestsException"
+    );
+    assert!(
+        response.headers.get("x-amz-function-error").is_none(),
+        "the handler never ran"
+    );
+    assert!(log.minted.lock().is_empty());
 }

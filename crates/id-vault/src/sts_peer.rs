@@ -19,11 +19,9 @@ impl IdVaultRpcHandler for StsService {
         service_principal: &'static str,
         request: AssumeRoleAsServiceRequest,
     ) -> Result<ServiceStsCredentials> {
-        let assumed = self
-            .iam
-            .authority
-            .assume_role_as_service(service_principal, (&request).into())
-            .await?;
+        // The audit record is the durable intent and commits BEFORE the session exists: a failed
+        // audit append mints nothing and charges no quota, and the mint is the last fallible step,
+        // so no failure can leave a live, quota-charged session the caller never received.
         let tenant = self
             .iam
             .get_role_by_arn(&request.role_arn)?
@@ -33,8 +31,13 @@ impl IdVaultRpcHandler for StsService {
             actor: &peer_actor(caller),
             action: sts_act::ASSUME_ROLE,
             target: &request.role_arn,
-            outcome: "ok",
+            outcome: ISSUE_INTENT,
         })?;
+        let assumed = self
+            .iam
+            .authority
+            .assume_role_as_service(service_principal, (&request).into())
+            .await?;
         Ok(assumed.into())
     }
 
@@ -58,6 +61,9 @@ impl IdVaultRpcHandler for StsService {
         Ok(())
     }
 }
+
+/// Audit outcome of a service-session mint: recorded before the credential becomes live.
+const ISSUE_INTENT: &str = "intent";
 
 fn peer_actor(caller: &PeerPrincipal) -> String {
     format!("arn:gamja:peer:::{}/{}", caller.role, caller.node_id)
