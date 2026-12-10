@@ -1,7 +1,7 @@
 //! #631 E2E: ECR SigV4 JSON 1.1 + `GetAuthorizationToken` -> OCI v2 `Basic AWS:<token>`
 //! bridge over a live `gamja-gw-registry` with a real `auth::Authority`.
 
-use super::{MemObjects, mount_tables, test_mtls};
+use super::{MemObjects, mount_tables, seed_credential_authority, test_mtls};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
@@ -84,6 +84,7 @@ impl Harness {
             cert_dns: Vec::new(),
             cert_ips: Vec::new(),
         });
+        seed_credential_authority(&mem).await?;
         let gw = RegistryGatewayNode::start(cfg).await?;
         Ok(Self {
             gw,
@@ -98,9 +99,8 @@ impl Harness {
     async fn key(&self, name: &str, statements: Value) -> Key {
         let policy = json!({"Version": "2012-10-17", "Statement": statements});
         let created = self
-            .gw
-            .authority()
-            .unwrap()
+            .writer()
+            .await
             .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
                 name: name.into(),
                 description: "ecr e2e".into(),

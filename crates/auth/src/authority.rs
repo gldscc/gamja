@@ -77,12 +77,40 @@ pub struct Authority {
 }
 
 impl Authority {
-    pub async fn new(tables: PlatformTableClient, mut config: Config) -> Result<Arc<Self>> {
+    /// Credential-authority boot (id-vault, console, function runtime, webdav front door): may
+    /// create the auth master secret on first start and run configured bootstrap seeding.
+    pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
+        let master = records::initialize(records.clone()).await?;
+        Self::assemble(tables, config, records, master).await
+    }
+
+    /// Stateless-gateway verifier boot: never writes `_gamja.auth.sessions` (no master/counter
+    /// creation, no bootstrap admin or workload-issuer seeding) and fails closed until the
+    /// credential authority has initialized the auth state.
+    pub async fn open_readonly(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
+        config.validate()?;
+        if config.providers.bootstrap_admin_password.is_some()
+            || !config.providers.seed_workload_oidc_issuers.is_empty()
+        {
+            return Err(Error::InvalidArgument(
+                "read-only gateway authority cannot seed auth state".into(),
+            ));
+        }
+        let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
+        let master = records::load_master(records.clone()).await?;
+        Self::assemble(tables, config, records, master).await
+    }
+
+    async fn assemble(
+        tables: PlatformTableClient,
+        mut config: Config,
+        records: AuthTable,
+        master: [u8; 32],
+    ) -> Result<Arc<Self>> {
         let idp_oidc = Arc::new(oidc::IdpOidcStore::new(tables.clone()));
         let idp_directory = Arc::new(scim::IdpDirectoryStore::new(tables.clone()));
-        let master = records::initialize(records.clone()).await?;
         let password = config.providers.bootstrap_admin_password.take();
         let seed_workload_oidc = std::mem::take(&mut config.providers.seed_workload_oidc_issuers);
         let bootstrap_file = config.authz.bootstrap_file.take();
@@ -591,6 +619,29 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn open_readonly_never_initializes_auth_state_and_fails_closed_until_seeded() {
+        let tables = crate::test_support::mem_tables();
+        let cfg = crate::test_support::loopback_cfg;
+        for _ in 0..2 {
+            let Err(err) = Authority::open_readonly(tables.clone(), cfg()).await else {
+                panic!("read-only boot must not create the auth master secret");
+            };
+            assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
+        }
+        let mut seeding = cfg();
+        seeding.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("correct horse battery".into()));
+        assert!(matches!(
+            Authority::open_readonly(tables.clone(), seeding).await,
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let writer = Authority::new(tables.clone(), cfg()).await.unwrap();
+        let reader = Authority::open_readonly(tables, cfg()).await.unwrap();
+        assert_eq!(*writer.master, *reader.master);
+    }
 
     #[test]
     fn sharded_attempts_rate_limit_padding_and_isolation() {

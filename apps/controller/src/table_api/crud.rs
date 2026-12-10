@@ -1,7 +1,7 @@
 //! Table lifecycle, directory lookup, and vector compaction endpoint handlers.
 
 use super::{
-    platform::authorize_table_schema_peer,
+    platform::{authorize_table_schema_peer, require_table_schema_peer},
     platform_ids::MAX_ALLOCATION_ATTEMPTS,
     rpc::{
         drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
@@ -176,8 +176,8 @@ pub(super) fn handle_describe_table(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
-    if let Err(err) = authorize_table_schema_peer(peer_role, &schema, false) {
-        return error_response(err);
+    if let Err(resp) = require_table_schema_peer(peer_role, &schema, false) {
+        return resp;
     }
     let directory = match consensus.store().get_partition_directory(schema.id) {
         Ok(Some(d)) => d,
@@ -206,6 +206,7 @@ pub(super) fn handle_list_tables(
         req.exclusive_start_table_name.as_deref(),
         req.limit,
         scope,
+        |table| authorize_table_schema_peer(peer_role, table, false).is_ok(),
     ) {
         Ok(p) => p,
         Err(err) => return error_response(err),
@@ -288,8 +289,8 @@ pub(super) fn handle_table_directory(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
-    if let Err(err) = authorize_table_schema_peer(peer_role, &schema, false) {
-        return error_response(err);
+    if let Err(resp) = require_table_schema_peer(peer_role, &schema, false) {
+        return resp;
     }
     match consensus.store().get_partition_directory(schema.id) {
         Ok(Some(dir)) => ok_json(&dir),
@@ -300,6 +301,7 @@ pub(super) fn handle_table_directory(
 
 pub(super) fn handle_compact_vectors(
     consensus: &ConsensusEngine,
+    peer_role: PeerRole,
     req: CompactVectorsReq,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_leader() {
@@ -314,6 +316,9 @@ pub(super) fn handle_compact_vectors(
         Ok(None) => return error_response(Error::NotFound),
         Err(err) => return error_response(err),
     };
+    if let Err(resp) = require_table_schema_peer(peer_role, &schema, true) {
+        return resp;
+    }
     if !schema
         .vector_indexes
         .iter()

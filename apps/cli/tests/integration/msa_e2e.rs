@@ -1084,12 +1084,12 @@ fn msa_auto_join_token_mtls_bootstrap() {
         });
         assert!(matches!(ControllerClient::enroll_with_token(std::slice::from_ref(&co), &JoinToken::parse(&t_ag).unwrap(), "rogue", vec![], vec!["127.0.0.1".into()]), Err(model::Error::Unauthorized) | Err(model::Error::Conflict(_))));
 
-        let s3p = spawn_s3(dir.path(), "1", a[4], a[5], &cauth(&co, &t_s3, &dir.path().join("pki-s3")), &logs);
         let nfsp = spawn_nfs(a[6], a[7], &cauth(&co, &t_nfs, &dir.path().join("pki-nfs")), &logs);
         let idp = MockIdp::start();
         let (reg_o, reg_c) = (format!("http://{}", a[8]), dir.path().join("reg.toml"));
         let con_o = format!("http://{}", a[12]);
         let conp = spawn_console("gamja-console-admin", dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
+        let s3p = spawn_s3(dir.path(), "1", a[4], a[5], &cauth(&co, &t_s3, &dir.path().join("pki-s3")), &logs);
         let http = HttpClient::new(Default::default()).unwrap();
         let (cc, ccs) = login_admin(&http, &con_o).await;
         for (path, body) in [
@@ -1212,9 +1212,9 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let da_s3 = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], s3_tls.display());
         let da_nfs = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], nfs_tls.display());
         let da_con = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], con_tls.display());
-        let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da_s3, &logs);
         let nfsp = spawn_nfs(a[4], a[5], &da_nfs, &logs);
         let mut conp = spawn_console("gamja-console-admin", dir.path(), "v1", a[6], a[7], &da_con, &logs);
+        let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da_s3, &logs);
         let http = HttpClient::new(HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() }).unwrap();
         let con_o = format!("http://{}", a[6]);
 
@@ -1345,8 +1345,8 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
         let (grp, rids) = (id_group(61), [id_replica(11), id_replica(12), id_replica(13)]);
         let (rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
-        let mut s3p = spawn_s3(dir.path(), "t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
         let mut conp = spawn_console("gamja-console-admin", dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
+        let mut s3p = spawn_s3(dir.path(), "t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
         let (http, con_o) = (HttpClient::new(Default::default()).unwrap(), format!("http://{}", a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
@@ -1442,8 +1442,8 @@ fn msa_sf25_sf27_three_node_slab_failover_rpo0_degrades_to_rs11() {
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
         let (grp, rids) = (id_group(62), [id_replica(21), id_replica(22), id_replica(23)]);
         let (_rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
-        let mut s3p = spawn_s3(dir.path(), "sf25", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-sf25"), &dir.path().join("pki-s3")), &logs);
         let mut conp = spawn_console("gamja-console-admin", dir.path(), "sf25", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-sf25"), &dir.path().join("pki-con")), &logs);
+        let mut s3p = spawn_s3(dir.path(), "sf25", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-sf25"), &dir.path().join("pki-s3")), &logs);
         let (http, con_o) = (HttpClient::new(Default::default()).unwrap(), format!("http://{}", a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;

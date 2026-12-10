@@ -66,7 +66,7 @@ impl RegistryGatewayNode {
         let (authority, sync_tracker) = open_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |auth_tables| async move { auth::Authority::new(auth_tables, auth_cfg).await },
+            |auth_tables| async move { auth::Authority::open_readonly(auth_tables, auth_cfg).await },
         )
         .await?;
         let identity = Arc::new(IdentityAuthorizer::new(

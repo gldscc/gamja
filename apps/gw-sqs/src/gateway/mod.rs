@@ -62,7 +62,7 @@ impl SqsGatewayNode {
         let (authority, sync_tracker) = open_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |tables| async move { auth::Authority::new(tables, auth_cfg).await },
+            |tables| async move { auth::Authority::open_readonly(tables, auth_cfg).await },
         )
         .await?;
 

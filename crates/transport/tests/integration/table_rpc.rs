@@ -413,11 +413,12 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     let certs = TestCerts::new("table-rpc-test")?;
     let (srv_c, gw_c, ctrl_c, con_c, csi_c) = (
         certs.issue(PeerRole::Agent, "a1")?,
-        certs.issue(PeerRole::GatewayS3, "gw1")?,
+        certs.issue(PeerRole::GatewayTable, "gw1")?,
         certs.issue(PeerRole::Controller, "c1")?,
         certs.issue(PeerRole::Console, "con1")?,
         certs.issue(PeerRole::CsiNode, "csi1")?,
     );
+    let s3_c = certs.issue(PeerRole::GatewayS3, "s3gw1")?;
     let (be, hits, deny) = (
         Arc::new(MockTable::new(
             TableId(1),
@@ -449,11 +450,12 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         ),
     )?;
     let a = srv.address();
-    let (gw, ctrl, console, csi, tid) = (
+    let (gw, ctrl, console, csi, s3gw, tid) = (
         gw_c.table(a)?,
         ctrl_c.table(a)?,
         con_c.table(a)?,
         csi_c.table(a)?,
+        s3_c.table(a)?,
         TableId(1),
     );
 
@@ -699,6 +701,15 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         csi.get_item(&get_req(tid, "pk-1", "sk-1", false)),
         Err(Error::Unauthorized)
     ));
+    // Least privilege (#797): only GatewayTable among gateways owns user table ops.
+    assert!(matches!(
+        s3gw.get_item(&get_req(tid, "pk-1", "sk-1", false)),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        s3gw.put_item(&put_req(tid, "pk-1", "sk-1", "x", ReturnValues::None)),
+        Err(Error::Unauthorized)
+    ));
 
     assert_eq!(console.compact_vectors(&creq)?.compacted_vectors, 42);
     ctrl.sync_table_schema(&sch)?;
@@ -775,7 +786,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         certs.issue(PeerRole::Agent, "a1")?,
         certs.issue(PeerRole::Agent, "a2")?,
         certs.issue(PeerRole::Controller, "c1")?,
-        certs.issue(PeerRole::GatewayS3, "gw1")?,
+        certs.issue(PeerRole::GatewayTable, "gw1")?,
     );
     let (g1, g2, r1, r2, tid) = (
         ReplicaGroupId([1; 16]),
