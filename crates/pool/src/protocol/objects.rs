@@ -111,6 +111,7 @@ impl ScopedObjects {
             reference: source.reference.clone(),
             application_metadata: metadata.to_vec(),
             modified_unix_seconds: source.modified_unix_seconds,
+            mutation: source.mutation,
         })
     }
     /// Validate the full identity of a descriptor returned for `scoped_key` before exposing it.
