@@ -624,7 +624,7 @@ def check_pgwire_tls_credentials():
     admin_host = "admin.gamja.example.invalid"
     rdb = {"enabled": True, "pgwireTlsSecretName": tls_secret}
     ingress = {"enabled": True, "className": "nginx", "tlsSecretName": ingress_secret, "adminConsoleHost": admin_host}
-    combined = {"ingress": ingress, "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]}}
+    combined = {"ingress": {**ingress, "trustedOuterCIDRs": ["10.240.10.0/24"]}}
     network_policy = {"enabled": True}
 
     docs = render({**combined, "rdb": rdb, "networkPolicy": network_policy})
