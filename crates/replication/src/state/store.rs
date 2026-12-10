@@ -125,7 +125,7 @@ impl ReplState {
         group.validate()?;
         replica.validate()?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
-            let mut meta = match tx.get(META_KEY)? {
+            let (mut meta, fresh) = match tx.get(META_KEY)? {
                 Some(raw) => {
                     let existing = decode_meta(&raw)?;
                     if existing.group != group || existing.replica != replica {
@@ -134,19 +134,21 @@ impl ReplState {
                                 .into(),
                         ));
                     }
-                    existing
+                    (existing, false)
                 }
-                None => ReplMeta {
-                    version: ReplMeta::VERSION,
-                    group,
-                    replica,
-                    current_term: min_term,
-                    committed_order: 0,
-                    committed_term: AuthorityTerm::ZERO,
-                    voted_for: None,
-                },
+                None => (
+                    ReplMeta {
+                        version: ReplMeta::VERSION,
+                        group,
+                        replica,
+                        current_term: min_term,
+                        committed_order: 0,
+                        committed_term: AuthorityTerm::ZERO,
+                        voted_for: None,
+                    },
+                    true,
+                ),
             };
-            let fresh = tx.get(META_KEY)?.is_none();
             let changed = meta.observe_term(min_term) || fresh;
             meta.validate()?;
             if changed {

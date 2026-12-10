@@ -1,8 +1,58 @@
 use super::{codec::*, *};
-use crate::test_support::rep_id;
+use crate::test_support::{grp_id, rep_id};
 use contracts::slab::SlabId;
 use model::binary::{BLAKE3_TRAILER_LEN, seal_blake3_frame};
 use std::sync::Arc;
+
+#[test]
+fn ensure_meta_initializes_verifies_and_advances_term() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "ensure-meta.img",
+        32 << 20,
+        volume::Limits::default(),
+    )?;
+    let state = ReplState::new(store);
+    let group = grp_id(1);
+    let replica = rep_id(1);
+    let initial_term = AuthorityTerm(2);
+    let next_term = AuthorityTerm(3);
+
+    assert_eq!(state.load_meta()?, None);
+    let initial = ReplMeta {
+        version: ReplMeta::VERSION,
+        group,
+        replica,
+        current_term: initial_term,
+        committed_order: 0,
+        committed_term: AuthorityTerm::ZERO,
+        voted_for: None,
+    };
+    assert_eq!(state.ensure_meta(group, replica, initial_term)?, initial);
+    assert_eq!(state.load_meta()?, Some(initial));
+
+    let (voted, granted) = state.cast_vote(initial_term, replica, true)?;
+    assert!(granted);
+    assert_eq!(voted.voted_for, Some(replica));
+    assert_eq!(state.ensure_meta(group, replica, initial_term)?, voted);
+    assert_eq!(state.ensure_meta(group, replica, AuthorityTerm(1))?, voted);
+    for (wrong_group, wrong_replica) in [(grp_id(2), replica), (group, rep_id(2))] {
+        assert!(matches!(
+            state.ensure_meta(wrong_group, wrong_replica, next_term),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert_eq!(state.load_meta()?, Some(voted));
+
+    let advanced = ReplMeta {
+        current_term: next_term,
+        ..initial
+    };
+    assert_eq!(state.ensure_meta(group, replica, next_term)?, advanced);
+    assert_eq!(state.load_meta()?, Some(advanced));
+    Ok(())
+}
 
 fn reseal_with_patch(frame: &[u8], magic: &[u8], off: usize, patch: &[u8]) -> Vec<u8> {
     let mut body = frame[magic.len()..frame.len() - BLAKE3_TRAILER_LEN].to_vec();
