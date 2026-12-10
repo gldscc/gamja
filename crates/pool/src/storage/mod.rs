@@ -11,6 +11,7 @@ mod recovery;
 pub use recovery::{PublicationRetry, PublicationRetryAttempt, PublicationRetryProgress};
 mod upload;
 mod validation;
+pub(crate) use validation::check_condition;
 
 use contracts::{BlobPort, MetadataPort};
 use model::{

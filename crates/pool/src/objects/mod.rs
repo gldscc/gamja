@@ -42,19 +42,7 @@ impl SmallObjects {
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        match condition {
-            ObjectCondition::Missing if current.is_some() => {
-                Err(Error::Conflict("object exists".into()))
-            }
-            ObjectCondition::Version(version)
-                if current
-                    .as_ref()
-                    .is_none_or(|object| object.version != version) =>
-            {
-                Err(Error::Conflict("object version changed".into()))
-            }
-            _ => Ok(()),
-        }
+        crate::storage::check_condition(condition, current.as_ref())
     }
 
     fn check_put(

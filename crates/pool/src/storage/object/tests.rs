@@ -1,11 +1,14 @@
 use crate::{
     Pool,
     blob::{StageKind, format::Stage, keys},
+    storage::{ObjectCommitParams, check_condition},
 };
-use contracts::{BlobPort, MetadataPort, NamespacePublication, ObjectPublication, ObjectService};
+use contracts::{
+    BlobPort, MetadataPort, NamespacePort, NamespacePublication, ObjectPublication, ObjectService,
+};
 use model::{
-    ChunkId, DatasetId, Error, ObjectCondition, OperationDecision, OperationId, PublicationRequest,
-    PutOutcome, Result,
+    ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectCondition, OperationDecision, OperationId,
+    PublicationRequest, PutOutcome, Result,
 };
 use std::{
     cell::Cell,
@@ -359,5 +362,219 @@ fn uncertain_or_transient_publication_failure_remains_pending_and_resumable() ->
         .objects
         .put_object_once(&req_busy, &mut body.as_slice())?;
     assert!(matches!(committed_busy, PutOutcome::Committed { .. }));
+    Ok(())
+}
+
+struct TrackingReader {
+    reads: Cell<usize>,
+}
+
+impl TrackingReader {
+    fn new() -> Self {
+        Self {
+            reads: Cell::new(0),
+        }
+    }
+}
+
+impl Read for TrackingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        self.reads.set(self.reads.get() + 1);
+        Ok(0)
+    }
+}
+
+#[test]
+fn check_condition_matches_storage_and_journal_boundaries() -> Result<()> {
+    let (_dir, pool) = test_pool()?;
+    let ds = DatasetId(15);
+    let existing = pool
+        .objects
+        .put_object(
+            ds,
+            "cond/existing",
+            &mut &b"v1"[..],
+            ObjectCondition::Missing,
+            b"meta-v1",
+        )?
+        .into_info();
+    let other = pool
+        .objects
+        .put_object(
+            ds,
+            "cond/other",
+            &mut &b"v2"[..],
+            ObjectCondition::Missing,
+            b"meta-v2",
+        )?
+        .into_info();
+    assert_ne!(existing.version, other.version);
+
+    assert!(check_condition(ObjectCondition::Any, None).is_ok());
+    assert!(check_condition(ObjectCondition::Any, Some(&existing)).is_ok());
+    assert!(check_condition(ObjectCondition::Missing, None).is_ok());
+    assert!(matches!(
+        check_condition(ObjectCondition::Missing, Some(&existing)),
+        Err(Error::Conflict(msg)) if msg == "object exists"
+    ));
+    assert!(check_condition(ObjectCondition::Version(existing.version), Some(&existing)).is_ok());
+    assert!(matches!(
+        check_condition(ObjectCondition::Version(other.version), Some(&existing)),
+        Err(Error::Conflict(msg)) if msg == "object version changed"
+    ));
+    assert!(matches!(
+        check_condition(ObjectCondition::Version(existing.version), None),
+        Err(Error::Conflict(msg)) if msg == "object version changed"
+    ));
+    Ok(())
+}
+
+#[test]
+fn put_object_and_committing_preserve_rejection_timing_and_commit_authority() -> Result<()> {
+    let (_dir, pool) = test_pool()?;
+    let ds = DatasetId(16);
+    let key = "cond/timing";
+    let existing = pool
+        .objects
+        .put_object(
+            ds,
+            key,
+            &mut &b"initial"[..],
+            ObjectCondition::Missing,
+            b"meta-1",
+        )?
+        .into_info();
+    let other_version = pool
+        .objects
+        .put_object(
+            ds,
+            "cond/other-version",
+            &mut &b"other"[..],
+            ObjectCondition::Missing,
+            b"meta-other",
+        )?
+        .into_info()
+        .version;
+
+    // 1. Metadata validation rejects before condition checks, reading input, or commit hooks.
+    let oversized_meta = vec![b'x'; MAX_META_BYTES + 1];
+    let mut corrupt_s3_meta = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
+    corrupt_s3_meta.extend_from_slice(b"{not-json");
+
+    let mut reader = TrackingReader::new();
+    let err = pool
+        .objects
+        .put_object(
+            ds,
+            key,
+            &mut reader,
+            ObjectCondition::Missing,
+            &oversized_meta,
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)));
+    assert_eq!(reader.reads.get(), 0);
+
+    let err = pool
+        .objects
+        .put_object_committing(
+            ObjectCommitParams {
+                dataset: ds,
+                key,
+                condition: ObjectCondition::Missing,
+                metadata: &oversized_meta,
+                current: Some(&existing),
+            },
+            &mut reader,
+            |_, _, _| panic!("commit hook must not run on invalid metadata"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)));
+    assert_eq!(reader.reads.get(), 0);
+
+    for corrupt_err in [
+        pool.objects
+            .put_object(ds, key, &mut reader, ObjectCondition::Any, &corrupt_s3_meta)
+            .unwrap_err(),
+        pool.objects
+            .put_object_committing(
+                ObjectCommitParams {
+                    dataset: ds,
+                    key,
+                    condition: ObjectCondition::Any,
+                    metadata: &corrupt_s3_meta,
+                    current: Some(&existing),
+                },
+                &mut reader,
+                |_, _, _| panic!("commit hook must not run on corrupt metadata"),
+            )
+            .unwrap_err(),
+    ] {
+        assert!(matches!(corrupt_err, Error::Corruption(_)));
+        assert_eq!(reader.reads.get(), 0);
+    }
+
+    // 2. Condition rejections happen before reading input or invoking commit hooks.
+    let missing_err = pool
+        .objects
+        .put_object(ds, key, &mut reader, ObjectCondition::Missing, b"meta-2")
+        .unwrap_err();
+    assert!(matches!(missing_err, Error::Conflict(ref msg) if msg == "object exists"));
+    assert_eq!(reader.reads.get(), 0);
+
+    let version_err = pool
+        .objects
+        .put_object(
+            ds,
+            key,
+            &mut reader,
+            ObjectCondition::Version(other_version),
+            b"meta-2",
+        )
+        .unwrap_err();
+    assert!(matches!(version_err, Error::Conflict(ref msg) if msg == "object version changed"));
+    assert_eq!(reader.reads.get(), 0);
+
+    let absent_version_err = pool
+        .objects
+        .put_object(
+            ds,
+            "cond/absent",
+            &mut reader,
+            ObjectCondition::Version(existing.version),
+            b"meta-2",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(absent_version_err, Error::Conflict(ref msg) if msg == "object version changed")
+    );
+    assert_eq!(reader.reads.get(), 0);
+
+    // 3. Commit-time authority still rejects stale caller snapshots and aborts private staging.
+    let attempted_op = Cell::new(None);
+    let stale_err = pool
+        .objects
+        .put_object_committing(
+            ObjectCommitParams {
+                dataset: ds,
+                key,
+                condition: ObjectCondition::Missing,
+                metadata: b"stale-meta",
+                current: None,
+            },
+            &mut &b"stale-body"[..],
+            |namespace, request, receipt| {
+                attempted_op.set(Some(request.operation_id));
+                namespace.commit_object(request, receipt, ObjectCondition::Missing, b"stale-meta")
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(stale_err, Error::Conflict(_)));
+    let op = attempted_op
+        .get()
+        .expect("commit hook must run for stale snapshot");
+    assert_eq!(stage_kind(&pool, ds, op)?, Some(StageKind::Aborted));
+    assert_eq!(manifest_entry_count(&pool, ds, op)?, 0);
+    assert_eq!(pool.objects.head_object(ds, key)?.version, existing.version);
     Ok(())
 }
