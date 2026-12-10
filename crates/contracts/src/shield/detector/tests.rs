@@ -79,8 +79,8 @@ fn slot_write_event_lookup_mode_and_counter_updates() {
     };
     assert_eq!(ransom_note.lookup_mode(), SlotLookupMode::LocateOrClaim);
 
-    let slot = AtomicSlot::new();
-    let t1 = record_slot_write(&slot, overwrite);
+    let mut slot = SlotState::empty();
+    let t1 = record_slot_write(&mut slot, overwrite);
     assert_eq!(
         t1,
         SlotWriteTotals {
@@ -94,7 +94,7 @@ fn slot_write_event_lookup_mode_and_counter_updates() {
         AlertSeverity::Suspected
     );
 
-    let t2 = record_slot_write(&slot, create_ext);
+    let t2 = record_slot_write(&mut slot, create_ext);
     assert_eq!(
         t2,
         SlotWriteTotals {
@@ -109,7 +109,7 @@ fn slot_write_event_lookup_mode_and_counter_updates() {
     assert!(!signals.ransom_note_detected);
     assert_eq!(signals.alert_severity(), AlertSeverity::Definite);
 
-    let _ = record_slot_write(&slot, ransom_note);
+    let _ = record_slot_write(&mut slot, ransom_note);
     let final_signals = read_slot_signals(&slot);
     assert!(final_signals.ransom_note_detected);
     assert_eq!(final_signals.extension_mutated_ops, 2);
@@ -117,9 +117,9 @@ fn slot_write_event_lookup_mode_and_counter_updates() {
 
 #[test]
 fn alert_claim_allows_in_window_escalation_from_suspected_to_definite() {
-    let slot = AtomicSlot::new();
+    let mut slot = SlotState::empty();
     assert!(try_claim_alert_window(
-        &slot,
+        &mut slot,
         AlertClaimRequest {
             now_ms: 1_000,
             window_ms: 10_000,
@@ -127,7 +127,7 @@ fn alert_claim_allows_in_window_escalation_from_suspected_to_definite() {
         }
     ));
     assert!(!try_claim_alert_window(
-        &slot,
+        &mut slot,
         AlertClaimRequest {
             now_ms: 2_000,
             window_ms: 10_000,
@@ -135,7 +135,7 @@ fn alert_claim_allows_in_window_escalation_from_suspected_to_definite() {
         }
     ));
     assert!(try_claim_alert_window(
-        &slot,
+        &mut slot,
         AlertClaimRequest {
             now_ms: 3_000,
             window_ms: 10_000,
@@ -143,7 +143,7 @@ fn alert_claim_allows_in_window_escalation_from_suspected_to_definite() {
         }
     ));
     assert!(!try_claim_alert_window(
-        &slot,
+        &mut slot,
         AlertClaimRequest {
             now_ms: 4_000,
             window_ms: 10_000,
@@ -169,4 +169,414 @@ fn estimate_compressed_bytes_distinguishes_zero_short_compressible_and_high_entr
         high_entropy.push((state >> 56) as u8);
     }
     assert_eq!(estimate_compressed_bytes(10_000, &high_entropy), 10_000);
+}
+
+fn colliding_principals(target_base: usize, bucket: &str, count: usize) -> Vec<String> {
+    let mut found = Vec::with_capacity(count);
+    let mut candidate = 0u64;
+    while found.len() < count {
+        let principal = format!("user:collide-{candidate}");
+        let tag = hash_principal_bucket(&principal, bucket);
+        if ((tag as usize) & (SLOT_TABLE_LEN - 1)) == target_base {
+            found.push(principal);
+        }
+        candidate += 1;
+    }
+    found
+}
+
+fn test_policy(min_burst_ops: u32, min_burst_bytes: u64, window_secs: u64) -> ShieldPolicy {
+    ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops,
+        min_burst_bytes,
+        window_secs,
+        auto_worm_freeze: true,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: Vec::new(),
+        exempt_buckets: Vec::new(),
+    }
+}
+
+fn write_obs<'a>(
+    principal: &'a str,
+    bucket: &'a str,
+    key: &'a str,
+    raw_bytes: u64,
+    is_overwrite_or_delete: bool,
+    now_ms: u64,
+) -> WriteObservation<'a> {
+    WriteObservation {
+        principal,
+        bucket,
+        key,
+        magic: b"\xa7\x41\x99\x03",
+        raw_bytes,
+        compressed_bytes: raw_bytes,
+        is_overwrite_or_delete,
+        now_ms,
+    }
+}
+
+#[test]
+fn controlled_saturation_has_zero_cross_identity_contributions_and_reclaims_after_expiry() {
+    let bucket = "finance";
+    let chunk_bytes = 64 * 1024;
+    let detector = ShieldDetector::new(test_policy(5, 5 * chunk_bytes, 10)).unwrap();
+    let principals = colliding_principals(0, bucket, slots::PROBE_LEN + 2);
+
+    // Fill all PROBE_LEN slots sharing base index 0 with 4 active identities, each 1 op shy of alerting.
+    for p in &principals[..slots::PROBE_LEN] {
+        for i in 0..4u64 {
+            assert!(
+                detector
+                    .record_write(write_obs(
+                        p,
+                        bucket,
+                        &format!("docs/file-{i}.dat"),
+                        chunk_bytes,
+                        true,
+                        10_000 + i,
+                    ))
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(detector.active_slot_count(), slots::PROBE_LEN);
+    assert_eq!(detector.suspected_alerts_total(), 0);
+    assert_eq!(detector.unavailable_slot_observations_total(), 0);
+
+    // Saturated identities mapping to the same probe window must not alias active slots or alert.
+    let sat_a = &principals[slots::PROBE_LEN];
+    for i in 0..10u64 {
+        assert!(
+            detector
+                .record_write(write_obs(
+                    sat_a,
+                    bucket,
+                    &format!("evil-{i}.locked"),
+                    chunk_bytes,
+                    true,
+                    10_100 + i,
+                ))
+                .is_none()
+        );
+        detector.record_delete(sat_a, bucket, &format!("victim-{i}.pdf"), 10_200 + i);
+    }
+    assert!(
+        detector
+            .record_write(write_obs(
+                sat_a,
+                bucket,
+                "README_DECRYPT.txt",
+                chunk_bytes,
+                false,
+                10_300,
+            ))
+            .is_none()
+    );
+
+    let sat_b = &principals[slots::PROBE_LEN + 1];
+    for i in 0..5u64 {
+        assert!(
+            detector
+                .record_write(write_obs(
+                    sat_b,
+                    bucket,
+                    &format!("other-{i}.locked"),
+                    chunk_bytes,
+                    true,
+                    10_400 + i,
+                ))
+                .is_none()
+        );
+    }
+
+    assert_eq!(detector.suspected_alerts_total(), 0);
+    assert_eq!(detector.unavailable_slot_observations_total(), 26);
+
+    // Each active owner's 5th write must reflect only its own observations (zero leakage from sat_a/sat_b).
+    for p in &principals[..slots::PROBE_LEN] {
+        let alert = detector
+            .record_write(write_obs(
+                p,
+                bucket,
+                "docs/final.dat",
+                chunk_bytes,
+                true,
+                10_500,
+            ))
+            .expect("active identity should alert on its own 5th write");
+        assert_eq!(alert.principal_id, *p);
+        assert_eq!(alert.bucket, bucket);
+        assert_eq!(alert.burst_ops, 5);
+        assert_eq!(alert.burst_bytes, 5 * chunk_bytes);
+        assert_eq!(alert.overwrite_ops, 5);
+        assert_eq!(alert.delete_ops, 0);
+        assert_eq!(alert.extension_mutated_ops, 0);
+        assert!(!alert.ransom_note_detected);
+    }
+
+    // Once the active window expires, sat_a reclaims a stale slot with clean counters and no cooldown carryover.
+    let mut reclaimed_alert = None;
+    for i in 0..5u64 {
+        let res = detector.record_write(write_obs(
+            sat_a,
+            bucket,
+            &format!("fresh-{i}.dat"),
+            chunk_bytes,
+            true,
+            25_000 + i,
+        ));
+        if i < 4 {
+            assert!(
+                res.is_none(),
+                "reclaimed slot must start with zeroed counters"
+            );
+        } else {
+            reclaimed_alert = res;
+        }
+    }
+    let reclaimed = reclaimed_alert.expect("reclaimed slot must alert without stale cooldown");
+    assert_eq!(reclaimed.principal_id, *sat_a);
+    assert_eq!(reclaimed.burst_ops, 5);
+    assert_eq!(reclaimed.delete_ops, 0);
+    assert_eq!(reclaimed.extension_mutated_ops, 0);
+    assert!(!reclaimed.ransom_note_detected);
+}
+
+#[test]
+fn concurrent_rollover_and_reclaim_produce_zero_cross_identity_contributions() {
+    let bucket = "shared-bucket";
+    let chunk_bytes = 1024;
+    let detector = Arc::new(ShieldDetector::new(test_policy(4, 4 * chunk_bytes, 1)).unwrap());
+    let principals = colliding_principals(17, bucket, slots::PROBE_LEN + 2);
+    let epochs = 40u64;
+    let barrier = Barrier::new(principals.len());
+
+    thread::scope(|scope| {
+        for (idx, principal) in principals.iter().enumerate() {
+            let det = Arc::clone(&detector);
+            let b = &barrier;
+            let is_benign = idx >= slots::PROBE_LEN;
+            scope.spawn(move || {
+                for epoch in 0..epochs {
+                    b.wait();
+                    let base_ts = 10_000 + epoch * 1_500;
+                    if is_benign {
+                        // Strictly sub-threshold (2 < 4) plain overwrites; must never alert.
+                        for i in 0..2u64 {
+                            let alert = det.record_write(write_obs(
+                                principal,
+                                bucket,
+                                &format!("benign-{epoch}-{i}.bin"),
+                                chunk_bytes,
+                                true,
+                                base_ts + i,
+                            ));
+                            assert!(
+                                alert.is_none(),
+                                "benign sub-threshold identity {principal} received cross-identity alert: {alert:?}"
+                            );
+                        }
+                    } else {
+                        det.record_delete(
+                            principal,
+                            bucket,
+                            &format!("orig-{epoch}.pdf"),
+                            base_ts,
+                        );
+                        for i in 0..4u64 {
+                            if let Some(alert) = det.record_write(write_obs(
+                                principal,
+                                bucket,
+                                &format!("enc-{epoch}-{i}.locked"),
+                                chunk_bytes,
+                                true,
+                                base_ts + 1 + i,
+                            )) {
+                                assert_eq!(alert.principal_id, *principal);
+                                assert_eq!(alert.bucket, bucket);
+                                assert!(
+                                    alert.burst_ops <= 5,
+                                    "burst_ops {} exceeded single-window writes",
+                                    alert.burst_ops
+                                );
+                                assert!(
+                                    alert.delete_ops <= 1,
+                                    "delete_ops {} leaked from another identity or window",
+                                    alert.delete_ops
+                                );
+                            }
+                        }
+                        if let Some(alert) = det.record_write(write_obs(
+                            principal,
+                            bucket,
+                            "README_DECRYPT.txt",
+                            chunk_bytes,
+                            false,
+                            base_ts + 10,
+                        )) {
+                            assert_eq!(alert.principal_id, *principal);
+                            assert!(alert.burst_ops <= 5);
+                            assert!(alert.delete_ops <= 1);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn concurrent_same_identity_rollover_never_leaks_previous_window_counters() {
+    let bucket = "ledger";
+    let principal = "user:concurrent";
+    let chunk_bytes = 1024;
+    let detector = Arc::new(ShieldDetector::new(test_policy(4, 4 * chunk_bytes, 1)).unwrap());
+    let workers = 4usize;
+    let barrier = Barrier::new(workers);
+
+    thread::scope(|scope| {
+        for worker_id in 0..workers {
+            let det = Arc::clone(&detector);
+            let b = &barrier;
+            scope.spawn(move || {
+                for round in 0..30u64 {
+                    let seed_ts = 10_000 + round * 4_000;
+                    // Seed previous window with a single ransom-note observation (sub-threshold).
+                    b.wait();
+                    if worker_id == 0 {
+                        assert!(
+                            det.record_write(write_obs(
+                                principal,
+                                bucket,
+                                "README_DECRYPT.txt",
+                                chunk_bytes,
+                                false,
+                                seed_ts,
+                            ))
+                            .is_none()
+                        );
+                    }
+                    // Synchronize all 4 workers right at the expired window rollover boundary.
+                    b.wait();
+                    let rollover_ts = seed_ts + 2_000;
+                    if let Some(alert) = det.record_write(write_obs(
+                        principal,
+                        bucket,
+                        &format!("plain-{round}-{worker_id}.bin"),
+                        chunk_bytes,
+                        true,
+                        rollover_ts,
+                    )) {
+                        assert_eq!(alert.burst_ops, 4);
+                        assert_eq!(alert.burst_bytes, 4 * chunk_bytes);
+                        assert_eq!(alert.overwrite_ops, 4);
+                        assert!(
+                            !alert.ransom_note_detected,
+                            "previous window ransom note leaked across concurrent rollover"
+                        );
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(detector.suspected_alerts_total(), 30);
+}
+
+#[test]
+fn stale_out_of_order_and_zero_timestamp_observations_stay_window_coherent() {
+    let bucket = "vault";
+    let principal = "user:clock";
+    let chunk_bytes = 1024;
+    let detector = ShieldDetector::new(test_policy(3, 3 * chunk_bytes, 10)).unwrap();
+
+    // Window starting at now_ms == 0 must accumulate normally instead of resetting every op.
+    assert!(
+        detector
+            .record_write(write_obs(principal, bucket, "a.bin", chunk_bytes, true, 0))
+            .is_none()
+    );
+    assert!(
+        detector
+            .record_write(write_obs(principal, bucket, "b.bin", chunk_bytes, true, 1))
+            .is_none()
+    );
+    let zero_alert = detector
+        .record_write(write_obs(principal, bucket, "c.bin", chunk_bytes, true, 2))
+        .expect("window starting at timestamp 0 must alert on 3rd op");
+    assert_eq!(zero_alert.burst_ops, 3);
+
+    // Advance into a fresh window and verify stale observations from an expired window are ignored.
+    assert!(
+        detector
+            .record_write(write_obs(
+                principal,
+                bucket,
+                "w2-1.bin",
+                chunk_bytes,
+                true,
+                50_000,
+            ))
+            .is_none()
+    );
+    for i in 0..5u64 {
+        assert!(
+            detector
+                .record_write(write_obs(
+                    principal,
+                    bucket,
+                    &format!("stale-{i}.locked"),
+                    chunk_bytes,
+                    true,
+                    1_000 + i,
+                ))
+                .is_none()
+        );
+        detector.record_delete(principal, bucket, &format!("stale-del-{i}.pdf"), 1_000 + i);
+    }
+    assert!(
+        detector
+            .record_write(write_obs(
+                principal,
+                bucket,
+                "w2-2.bin",
+                chunk_bytes,
+                true,
+                50_010,
+            ))
+            .is_none()
+    );
+    let w2_alert = detector
+        .record_write(write_obs(
+            principal,
+            bucket,
+            "w2-3.bin",
+            chunk_bytes,
+            true,
+            50_020,
+        ))
+        .expect("3rd in-window write should alert");
+    assert_eq!(w2_alert.burst_ops, 3);
+    assert_eq!(w2_alert.delete_ops, 0);
+    assert_eq!(w2_alert.extension_mutated_ops, 0);
+
+    // Expired prior destructive activity must not authorize a later non-overwrite .locked create.
+    let other = "user:expired-delete";
+    detector.record_delete(other, bucket, "doc.pdf", 100_000);
+    assert!(
+        detector
+            .record_write(write_obs(
+                other,
+                bucket,
+                "doc.pdf.locked",
+                chunk_bytes,
+                false,
+                120_000,
+            ))
+            .is_none()
+    );
 }

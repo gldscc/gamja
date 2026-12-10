@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use model::Result;
 use parking_lot::Mutex;
 use signatures::{PPM_SCALE, ratio_to_ppm};
-use slots::{AtomicSlot, SLOT_TABLE_LEN, hash_principal_bucket};
+use slots::{ClaimOutcome, SLOT_TABLE_LEN, Slot, SlotState, hash_principal_bucket};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -27,7 +27,7 @@ use std::sync::{
 /// Consumes `(raw_bytes, compressed_bytes)` already produced by the FastCDC/Zstd pipeline
 /// with zero heap allocations and zero mutexes on the normal write path.
 pub struct ShieldDetector {
-    slots: Box<[AtomicSlot; SLOT_TABLE_LEN]>,
+    slots: Box<[Slot; SLOT_TABLE_LEN]>,
     policy: ArcSwap<ShieldPolicy>,
     policy_lock: Mutex<()>,
     enabled: AtomicBool,
@@ -39,6 +39,7 @@ pub struct ShieldDetector {
     window_ms: AtomicU64,
     pre_infection_generation: AtomicU64,
     suspected_alerts_total: AtomicU64,
+    unavailable_slot_observations_total: AtomicU64,
 }
 
 impl Default for ShieldDetector {
@@ -74,7 +75,7 @@ impl ShieldDetector {
         Self::from_parts(slots, policy)
     }
 
-    fn from_parts(slots: Box<[AtomicSlot; SLOT_TABLE_LEN]>, policy: ShieldPolicy) -> Self {
+    fn from_parts(slots: Box<[Slot; SLOT_TABLE_LEN]>, policy: ShieldPolicy) -> Self {
         let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
         let window_ms = policy.window_secs.saturating_mul(1000).max(1);
         let has_exemptions =
@@ -92,6 +93,7 @@ impl ShieldDetector {
             policy_lock: Mutex::new(()),
             pre_infection_generation: AtomicU64::new(0),
             suspected_alerts_total: AtomicU64::new(0),
+            unavailable_slot_observations_total: AtomicU64::new(0),
         }
     }
 
@@ -154,28 +156,36 @@ impl ShieldDetector {
         self.suspected_alerts_total.load(Ordering::Relaxed)
     }
 
+    /// Total number of observations dropped because all probe slots for their
+    /// `(principal, bucket)` were actively occupied by other identities.
+    pub fn unavailable_slot_observations_total(&self) -> u64 {
+        self.unavailable_slot_observations_total
+            .load(Ordering::Relaxed)
+    }
+
     /// Number of active `(principal, bucket)` sliding-window slots currently claimed.
     pub fn active_slot_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.tag.load(Ordering::Relaxed) != 0)
-            .count()
+        self.slots.iter().filter(|slot| slot.is_occupied()).count()
     }
 
     /// Record an object deletion in the `(principal, bucket)` sliding window.
     ///
-    /// Performs zero heap allocations and zero mutex acquisitions on normal paths.
+    /// Performs zero heap allocations.
     pub fn record_delete(&self, principal: &str, bucket: &str, _key: &str, now_ms: u64) {
         if !self.enabled.load(Ordering::Relaxed) || self.is_exempt(principal, bucket) {
             return;
         }
         let window_ms = self.window_ms.load(Ordering::Relaxed);
         let tag = hash_principal_bucket(principal, bucket);
-        let Some(slot) = slots::locate_or_claim_slot(&self.slots, tag, now_ms, window_ms) else {
-            return;
-        };
-        slots::roll_window_if_expired(slot, now_ms, window_ms);
-        slot.delete_ops.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            slots::with_claimed_slot(&self.slots, tag, now_ms, window_ms, |slot| {
+                slot.delete_ops = slot.delete_ops.saturating_add(1);
+            }),
+            ClaimOutcome::TableSaturated
+        ) {
+            self.unavailable_slot_observations_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record a write's pre-computed `(raw_bytes, compressed_bytes)` on the hot path.
@@ -209,6 +219,8 @@ impl ShieldDetector {
         }
 
         let window_ms = self.window_ms.load(Ordering::Relaxed);
+        let min_ops = self.min_burst_ops.load(Ordering::Relaxed);
+        let min_bytes = self.min_burst_bytes.load(Ordering::Relaxed);
         let event = SlotWriteEvent {
             raw_bytes: obs.raw_bytes,
             clamped_compressed_bytes: clamped_compressed,
@@ -216,57 +228,52 @@ impl ShieldDetector {
             extension: ExtensionMutation::from_matched(is_ext_mutated),
             ransom_note: RansomNoteMatch::from_matched(is_ransom_note),
         };
-        let slot = self.select_write_slot(SlotLookupRequest {
-            principal: obs.principal,
-            bucket: obs.bucket,
+        let eval = SlotWriteEvaluation {
+            event,
             now_ms: obs.now_ms,
             window_ms,
-            mode: event.lookup_mode(),
-        })?;
-        let totals = record_slot_write(slot, event);
-
-        let min_ops = self.min_burst_ops.load(Ordering::Relaxed);
-        let min_bytes = self.min_burst_bytes.load(Ordering::Relaxed);
-        if totals.ops < min_ops
-            || totals.total_raw_bytes < min_bytes
-            || totals.total_raw_bytes == 0
-            || u128::from(totals.total_compressed_bytes).saturating_mul(PPM_SCALE)
-                < u128::from(totals.total_raw_bytes).saturating_mul(floor_ppm)
-        {
-            return None;
-        }
-
-        let signals = read_slot_signals(slot);
-        let claim = AlertClaimRequest {
-            now_ms: obs.now_ms,
-            window_ms,
-            severity: signals.alert_severity(),
+            min_ops,
+            min_bytes,
+            floor_ppm,
         };
-        if !try_claim_alert_window(slot, claim) {
-            return None;
-        }
+        let (totals, signals) = self.apply_write_to_slot(obs.principal, obs.bucket, eval)?;
 
         self.suspected_alerts_total.fetch_add(1, Ordering::Relaxed);
         Some(self.build_alert_payload(&obs, totals, signals))
     }
 
-    fn select_write_slot(&self, req: SlotLookupRequest<'_>) -> Option<&AtomicSlot> {
-        let tag = hash_principal_bucket(req.principal, req.bucket);
-        match req.mode {
+    fn apply_write_to_slot(
+        &self,
+        principal: &str,
+        bucket: &str,
+        eval: SlotWriteEvaluation,
+    ) -> Option<(SlotWriteTotals, SlotSignals)> {
+        let tag = hash_principal_bucket(principal, bucket);
+        match eval.event.lookup_mode() {
             SlotLookupMode::RequirePriorDestructiveActivity => {
-                let slot = slots::find_active_slot(&self.slots, tag, req.now_ms, req.window_ms)?;
-                if slot.delete_ops.load(Ordering::Relaxed) == 0
-                    && slot.overwrite_ops.load(Ordering::Relaxed) == 0
-                {
-                    return None;
-                }
-                Some(slot)
+                slots::with_active_slot(&self.slots, tag, eval.now_ms, eval.window_ms, |slot| {
+                    if slot.delete_ops == 0 && slot.overwrite_ops == 0 {
+                        return None;
+                    }
+                    evaluate_slot_write(slot, eval)
+                })
             }
             SlotLookupMode::LocateOrClaim => {
-                let slot =
-                    slots::locate_or_claim_slot(&self.slots, tag, req.now_ms, req.window_ms)?;
-                slots::roll_window_if_expired(slot, req.now_ms, req.window_ms);
-                Some(slot)
+                match slots::with_claimed_slot(
+                    &self.slots,
+                    tag,
+                    eval.now_ms,
+                    eval.window_ms,
+                    |slot| evaluate_slot_write(slot, eval),
+                ) {
+                    ClaimOutcome::Applied(result) => result,
+                    ClaimOutcome::StaleObservation => None,
+                    ClaimOutcome::TableSaturated => {
+                        self.unavailable_slot_observations_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                }
             }
         }
     }
@@ -358,15 +365,16 @@ enum SlotLookupMode {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SlotLookupRequest<'a> {
-    principal: &'a str,
-    bucket: &'a str,
+struct SlotWriteEvaluation {
+    event: SlotWriteEvent,
     now_ms: u64,
     window_ms: u64,
-    mode: SlotLookupMode,
+    min_ops: u64,
+    min_bytes: u64,
+    floor_ppm: u128,
 }
 
-/// Classified write event recorded atomically into a sliding-window [`AtomicSlot`].
+/// Classified write event recorded atomically into a sliding-window [`SlotState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotWriteEvent {
     raw_bytes: u64,
@@ -426,76 +434,81 @@ impl SlotSignals {
     }
 }
 
-fn record_slot_write(slot: &AtomicSlot, event: SlotWriteEvent) -> SlotWriteTotals {
+fn evaluate_slot_write(
+    slot: &mut SlotState,
+    eval: SlotWriteEvaluation,
+) -> Option<(SlotWriteTotals, SlotSignals)> {
+    let totals = record_slot_write(slot, eval.event);
+    if totals.ops < eval.min_ops
+        || totals.total_raw_bytes < eval.min_bytes
+        || totals.total_raw_bytes == 0
+        || u128::from(totals.total_compressed_bytes).saturating_mul(PPM_SCALE)
+            < u128::from(totals.total_raw_bytes).saturating_mul(eval.floor_ppm)
+    {
+        return None;
+    }
+
+    let signals = read_slot_signals(slot);
+    let claim = AlertClaimRequest {
+        now_ms: eval.now_ms,
+        window_ms: eval.window_ms,
+        severity: signals.alert_severity(),
+    };
+    if !try_claim_alert_window(slot, claim) {
+        return None;
+    }
+    Some((totals, signals))
+}
+
+fn record_slot_write(slot: &mut SlotState, event: SlotWriteEvent) -> SlotWriteTotals {
     if event.mutation == WriteMutation::OverwriteOrDelete {
-        slot.overwrite_ops.fetch_add(1, Ordering::Relaxed);
+        slot.overwrite_ops = slot.overwrite_ops.saturating_add(1);
     }
     if event.extension == ExtensionMutation::RansomwareSuffix {
-        slot.extension_mutated_ops.fetch_add(1, Ordering::Relaxed);
+        slot.extension_mutated_ops = slot.extension_mutated_ops.saturating_add(1);
     }
     if event.ransom_note == RansomNoteMatch::Detected {
-        slot.ransom_note_detected.store(true, Ordering::Relaxed);
+        slot.ransom_note_detected = true;
     }
-    let ops = slot
-        .burst_ops
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
-    let total_raw_bytes = slot
-        .raw_bytes
-        .fetch_add(event.raw_bytes, Ordering::Relaxed)
-        .saturating_add(event.raw_bytes);
-    let total_compressed_bytes = slot
+    slot.burst_ops = slot.burst_ops.saturating_add(1);
+    slot.raw_bytes = slot.raw_bytes.saturating_add(event.raw_bytes);
+    slot.compressed_bytes = slot
         .compressed_bytes
-        .fetch_add(event.clamped_compressed_bytes, Ordering::Relaxed)
         .saturating_add(event.clamped_compressed_bytes);
     SlotWriteTotals {
-        ops,
-        total_raw_bytes,
-        total_compressed_bytes,
+        ops: slot.burst_ops,
+        total_raw_bytes: slot.raw_bytes,
+        total_compressed_bytes: slot.compressed_bytes,
     }
 }
 
-fn read_slot_signals(slot: &AtomicSlot) -> SlotSignals {
+fn read_slot_signals(slot: &SlotState) -> SlotSignals {
     SlotSignals {
-        overwrite_ops: u32::try_from(slot.overwrite_ops.load(Ordering::Relaxed))
-            .unwrap_or(u32::MAX),
-        delete_ops: u32::try_from(slot.delete_ops.load(Ordering::Relaxed)).unwrap_or(u32::MAX),
-        extension_mutated_ops: u32::try_from(slot.extension_mutated_ops.load(Ordering::Relaxed))
-            .unwrap_or(u32::MAX),
-        ransom_note_detected: slot.ransom_note_detected.load(Ordering::Relaxed),
+        overwrite_ops: u32::try_from(slot.overwrite_ops).unwrap_or(u32::MAX),
+        delete_ops: u32::try_from(slot.delete_ops).unwrap_or(u32::MAX),
+        extension_mutated_ops: u32::try_from(slot.extension_mutated_ops).unwrap_or(u32::MAX),
+        ransom_note_detected: slot.ransom_note_detected,
     }
 }
 
-fn try_claim_alert_window(slot: &AtomicSlot, claim: AlertClaimRequest) -> bool {
+fn try_claim_alert_window(slot: &mut SlotState, claim: AlertClaimRequest) -> bool {
     let is_definite = claim.severity == AlertSeverity::Definite;
-    let prev_alert = slot.last_alert_ms.load(Ordering::Relaxed);
-    if prev_alert == 0 || claim.now_ms.saturating_sub(prev_alert) >= claim.window_ms {
-        if slot
-            .last_alert_ms
-            .compare_exchange(
-                prev_alert,
-                claim.now_ms,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            return false;
+    match slot.last_alert_ms {
+        None => {
+            slot.last_alert_ms = Some(claim.now_ms);
+            slot.last_alert_definite = is_definite;
+            true
         }
-        slot.last_alert_definite
-            .store(is_definite, Ordering::Release);
-        true
-    } else if is_definite && !slot.last_alert_definite.load(Ordering::Acquire) {
-        if slot
-            .last_alert_definite
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
+        Some(prev_alert) if claim.now_ms.saturating_sub(prev_alert) >= claim.window_ms => {
+            slot.last_alert_ms = Some(claim.now_ms);
+            slot.last_alert_definite = is_definite;
+            true
         }
-        slot.last_alert_ms.store(claim.now_ms, Ordering::Release);
-        true
-    } else {
-        false
+        Some(_) if is_definite && !slot.last_alert_definite => {
+            slot.last_alert_definite = true;
+            slot.last_alert_ms = Some(claim.now_ms);
+            true
+        }
+        Some(_) => false,
     }
 }
