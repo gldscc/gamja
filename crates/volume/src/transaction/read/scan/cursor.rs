@@ -1,6 +1,6 @@
 //! Budget-leased row cursor stepping, scan lease accounting, and overlay range iterator helpers.
 
-use std::mem::size_of;
+use std::{mem::size_of, ops::Bound};
 
 use super::{ALLOCATION_OVERHEAD, Scan};
 use crate::{
@@ -13,12 +13,89 @@ use crate::{
 
 pub(super) struct PrefixScanState<'a> {
     pub(super) prefix: &'a [u8],
-    pub(super) after: Option<&'a [u8]>,
-    pub(super) end_exclusive: Option<&'a [u8]>,
+    pub(super) cursor: Option<&'a [u8]>,
+    pub(super) opposite: Bound<&'a [u8]>,
+    pub(super) reverse: bool,
     pub(super) limit: usize,
     pub(super) max_result_bytes: usize,
     pub(super) lease: &'a mut Lease,
     pub(super) entries: &'a mut Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+pub(in crate::transaction) fn is_bounded_range_empty(
+    prefix: &[u8],
+    cursor: Option<&[u8]>,
+    opposite: Bound<&[u8]>,
+    reverse: bool,
+) -> bool {
+    if reverse {
+        cursor.is_some_and(|b| b <= prefix)
+            || match opposite {
+                Bound::Unbounded => false,
+                Bound::Included(l) | Bound::Excluded(l) => {
+                    (l >= prefix && !l.starts_with(prefix)) || cursor.is_some_and(|b| b <= l)
+                }
+            }
+    } else {
+        cursor.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
+            || match opposite {
+                Bound::Unbounded => false,
+                Bound::Excluded(u) => u <= prefix || cursor.is_some_and(|a| a >= u),
+                Bound::Included(u) => u < prefix || cursor.is_some_and(|a| a >= u),
+            }
+    }
+}
+
+pub(in crate::transaction) fn bounded_overlay_bounds<'a>(
+    prefix: &'a [u8],
+    cursor: Option<&'a [u8]>,
+    opposite: Bound<&'a [u8]>,
+    reverse: bool,
+    prefix_succ: Option<&'a [u8]>,
+) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
+    if reverse {
+        let lower = match opposite {
+            Bound::Included(l) if l >= prefix => Bound::Included(l),
+            Bound::Excluded(l) if l >= prefix => Bound::Excluded(l),
+            _ => Bound::Included(prefix),
+        };
+        let upper = match (cursor, prefix_succ) {
+            (Some(b), Some(s)) => Bound::Excluded(if b <= s { b } else { s }),
+            (Some(b), None) => Bound::Excluded(b),
+            (None, Some(s)) => Bound::Excluded(s),
+            (None, None) => Bound::Unbounded,
+        };
+        (lower, upper)
+    } else {
+        let lower = match cursor {
+            Some(a) if a >= prefix => Bound::Excluded(a),
+            _ => Bound::Included(prefix),
+        };
+        let upper = match (opposite, prefix_succ) {
+            (Bound::Unbounded, Some(s)) => Bound::Excluded(s),
+            (Bound::Included(u), Some(s)) if u >= s => Bound::Excluded(s),
+            (Bound::Excluded(u), Some(s)) if u > s => Bound::Excluded(s),
+            (other, _) => other,
+        };
+        (lower, upper)
+    }
+}
+
+pub(in crate::transaction) fn materialize_candidate(
+    reader: &impl PageRead,
+    inner: &Inner,
+    candidate: tree::RowCandidate,
+) -> Result<Row> {
+    let charged = Row::charge(inner, candidate.key.len(), candidate.value_len())?;
+    let mut lease = inner.reserve(charged, Class::General)?;
+    let (key, value) = candidate.materialize(reader)?;
+    let actual = Row::charge(inner, key.capacity(), value.capacity())?;
+    if actual > lease.bytes() {
+        lease.merge(inner.reserve(actual - lease.bytes(), Class::General)?);
+    } else {
+        lease.resize(actual)?;
+    }
+    Ok(Row { key, value, lease })
 }
 
 pub(in crate::transaction) fn next_row(
@@ -114,13 +191,11 @@ pub(super) fn finalize_scan(
 pub(super) fn prefix_overlay_iter<'a>(
     overlay: &'a OverlaySnapshot,
     prefix: &[u8],
-    after: Option<&[u8]>,
+    cursor: Option<&[u8]>,
+    opposite: Bound<&[u8]>,
+    reverse: bool,
 ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
-    if let Some(a) = after
-        && a >= prefix
-    {
-        overlay.range_scan(Some(a), false)
-    } else {
-        overlay.range_scan_from(prefix)
-    }
+    let succ = tree::prefix_successor(prefix);
+    let bounds = bounded_overlay_bounds(prefix, cursor, opposite, reverse, succ.as_deref());
+    overlay.range_scan_bounded(bounds, reverse)
 }

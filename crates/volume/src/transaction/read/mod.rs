@@ -18,8 +18,9 @@ pub use batch::PhysicalRangeBatch;
 #[cfg(test)]
 pub(super) use batch::{BATCH_QUEUE_ENTRY_BYTES, MAX_BATCH_CHUNK_REQUESTS};
 pub(super) use scan::{
-    ALLOCATION_OVERHEAD, collect_scan, collect_scan_prefix, get_value, get_value_with,
-    next_row_where, read_payload, retain_row, retain_value,
+    ALLOCATION_OVERHEAD, bounded_overlay_bounds, collect_scan, collect_scan_prefix, get_value,
+    get_value_with, is_bounded_range_empty, materialize_candidate, read_payload, retain_row,
+    retain_value,
 };
 pub use scan::{Scan, Value};
 

@@ -13,13 +13,53 @@ impl Overlay {
         limit: usize,
         reverse: bool,
     ) -> Result<Scan> {
+        self.scan_bounded(
+            base,
+            reader,
+            inner,
+            &[],
+            after,
+            Bound::Unbounded,
+            limit,
+            reverse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_bounded(
+        &self,
+        base: &tree::Tree,
+        reader: &impl PageRead,
+        inner: &Inner,
+        prefix: &[u8],
+        cursor_key: Option<&[u8]>,
+        opposite: Bound<&[u8]>,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Scan> {
+        let opposite_key = match opposite {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key),
+            Bound::Unbounded => None,
+        };
         if limit == 0
             || limit > tree::MAX_SCAN
-            || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+            || prefix.len() > tree::MAX_KEY_BYTES
+            || cursor_key.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+            || opposite_key.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
         {
             return Err(crate::Error::InvalidArgument(
                 "invalid overlay scan bound/limit".into(),
             ));
+        }
+        if read::is_bounded_range_empty(prefix, cursor_key, opposite, reverse) {
+            let lease = inner.reserve(read::ALLOCATION_OVERHEAD, Class::General)?;
+            return Ok(Scan {
+                page: tree::ScanPage {
+                    entries: Vec::new(),
+                    next_cursor: None,
+                },
+                _lease: lease,
+            });
         }
         let base_charge = size_of::<tree::ScanPage>()
             + limit * size_of::<(Vec<u8>, Vec<u8>)>()
@@ -28,21 +68,13 @@ impl Overlay {
         let mut lease = inner.reserve(base_charge, Class::General)?;
         let mut entries = Vec::with_capacity(limit);
         let mut cursor = if reverse {
-            base.cursor_reverse(after)?
+            base.cursor_prefix_reverse(prefix, cursor_key)?
         } else {
-            base.cursor(after)?
+            base.cursor_prefix(prefix, cursor_key)?
         };
-        let bounds = if reverse {
-            (
-                Bound::Unbounded,
-                after.map_or(Bound::Unbounded, Bound::Excluded),
-            )
-        } else {
-            (
-                after.map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-            )
-        };
+        let succ = tree::prefix_successor(prefix);
+        let bounds =
+            read::bounded_overlay_bounds(prefix, cursor_key, opposite, reverse, succ.as_deref());
         let mut range = self.entries.range::<[u8], _>(bounds);
         let mut next_overlay = || loop {
             let row = if reverse {
@@ -57,27 +89,27 @@ impl Overlay {
             }
         };
         let mut overlay = next_overlay();
-        let mut stored = None;
+        let mut stored: Option<tree::RowCandidate> = None;
         while entries.len() < limit {
             if stored.is_none() {
-                stored = read::next_row_where(reader, inner, &mut cursor, |key| {
+                stored = cursor.next_bounded_candidate_where(reader, prefix, opposite, |key| {
                     !self.entries.contains_key(key)
                 })?;
             }
             let row = match (overlay, stored.take()) {
-                (Some((key, value)), Some(stored_row)) => {
+                (Some((key, value)), Some(stored_candidate)) => {
                     let take_overlay = if reverse {
-                        key.as_slice() > stored_row.key.as_slice()
+                        key.as_slice() > stored_candidate.key.as_slice()
                     } else {
-                        key.as_slice() < stored_row.key.as_slice()
+                        key.as_slice() < stored_candidate.key.as_slice()
                     };
                     if take_overlay {
-                        stored = Some(stored_row);
+                        stored = Some(stored_candidate);
                         let row = read::retain_row(inner, key, value)?;
                         overlay = next_overlay();
                         row
                     } else {
-                        stored_row
+                        read::materialize_candidate(reader, inner, stored_candidate)?
                     }
                 }
                 (Some((key, value)), None) => {
@@ -85,7 +117,9 @@ impl Overlay {
                     overlay = next_overlay();
                     row
                 }
-                (None, Some(stored_row)) => stored_row,
+                (None, Some(stored_candidate)) => {
+                    read::materialize_candidate(reader, inner, stored_candidate)?
+                }
                 (None, None) => break,
             };
             if lease
@@ -102,10 +136,11 @@ impl Overlay {
         let more = entries.len() == limit
             && (overlay.is_some()
                 || stored.is_some()
-                || read::next_row_where(reader, inner, &mut cursor, |key| {
-                    !self.entries.contains_key(key)
-                })?
-                .is_some());
+                || cursor
+                    .next_bounded_candidate_where(reader, prefix, opposite, |key| {
+                        !self.entries.contains_key(key)
+                    })?
+                    .is_some());
         let next_cursor = if more {
             entries.last().map(|(key, _)| key.clone())
         } else {

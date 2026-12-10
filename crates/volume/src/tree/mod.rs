@@ -33,7 +33,7 @@ mod simd;
 
 use crate::{Address, Error, Result, page::PageRead};
 pub use batch::Mutation;
-pub(crate) use read::CURSOR_WORKING_BYTES;
+pub(crate) use read::{CURSOR_WORKING_BYTES, prefix_successor};
 pub use read::{Cursor, PageCursor, PageVisit};
 
 /// A resolved key with its value still in the tree's leaf representation.

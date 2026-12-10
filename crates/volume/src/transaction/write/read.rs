@@ -89,6 +89,27 @@ impl Transaction<'_> {
             )
         })
     }
+    pub fn scan_prefix_bounded(
+        &mut self,
+        prefix: &[u8],
+        cursor: Option<&[u8]>,
+        opposite: std::ops::Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Scan> {
+        self.run(cursor.map_or(0, <[u8]>::len), |transaction| {
+            transaction.overlay.scan_bounded(
+                &transaction.tree,
+                &transaction.committed_reader()?,
+                transaction.inner,
+                prefix,
+                cursor,
+                opposite,
+                limit,
+                reverse,
+            )
+        })
+    }
 }
 
 #[cfg(test)]

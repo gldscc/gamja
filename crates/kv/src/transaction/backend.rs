@@ -5,7 +5,7 @@ use super::{
 use crate::{Error, Result};
 use std::{
     cell::Cell,
-    ops::{Deref, DerefMut},
+    ops::{Bound, Deref, DerefMut},
     sync::Arc,
 };
 use volume::budget::WriteCost;
@@ -42,7 +42,7 @@ impl RawKv for OverlayWriter<'_> {
     }
 
     fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let batch = OverlayWriter::scan(self, after.unwrap_or(&[]), false, limit)?;
+        let batch = OverlayWriter::scan(self, &[], after, Bound::Unbounded, false, limit)?;
         Ok(batch.entries().to_vec())
     }
 
@@ -84,7 +84,14 @@ impl RawKv for volume::Transaction<'_> {
 }
 
 pub(crate) trait KvWriteOps: RawKv {
-    fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch>;
+    fn scan(
+        &mut self,
+        prefix: &[u8],
+        cursor: &[u8],
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<ScanBatch>;
     fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value>;
     fn write_budget(&self) -> (WriteCost, WriteCost);
     fn read_registry(&mut self, key: &[u8]) -> Result<Option<crate::encoding::Registry>>;
@@ -93,8 +100,15 @@ pub(crate) trait KvWriteOps: RawKv {
 }
 
 impl KvWriteOps for OverlayWriter<'_> {
-    fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
-        OverlayWriter::scan(self, cursor, reverse, limit)
+    fn scan(
+        &mut self,
+        prefix: &[u8],
+        cursor: &[u8],
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<ScanBatch> {
+        OverlayWriter::scan(self, prefix, Some(cursor), opposite, reverse, limit)
     }
 
     fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value> {
@@ -119,12 +133,22 @@ impl KvWriteOps for OverlayWriter<'_> {
 }
 
 impl KvWriteOps for volume::Transaction<'_> {
-    fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
-        let scan = if reverse {
-            volume::Transaction::scan_reverse(self, Some(cursor), limit)?
-        } else {
-            volume::Transaction::scan(self, Some(cursor), limit)?
-        };
+    fn scan(
+        &mut self,
+        prefix: &[u8],
+        cursor: &[u8],
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<ScanBatch> {
+        let scan = volume::Transaction::scan_prefix_bounded(
+            self,
+            prefix,
+            Some(cursor),
+            opposite,
+            reverse,
+            limit,
+        )?;
         Ok(ScanBatch::Volume(Arc::new(scan)))
     }
 
@@ -235,11 +259,17 @@ impl Drop for CallbackGuard<'_> {
 #[cfg(test)]
 std::thread_local! {
     static SOURCE_SCAN_CALLS: Cell<usize> = const { Cell::new(0) };
+    static SOURCE_SCAN_ENTRIES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn source_scan_calls() -> usize {
     SOURCE_SCAN_CALLS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn source_scan_entries() -> usize {
+    SOURCE_SCAN_ENTRIES.with(Cell::get)
 }
 
 pub(crate) enum Source<'table, 'db> {
@@ -255,20 +285,34 @@ impl Source<'_, '_> {
         }
     }
 
-    pub fn scan(&self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
+    pub fn scan(
+        &self,
+        prefix: &[u8],
+        cursor: &[u8],
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<ScanBatch> {
         #[cfg(test)]
         SOURCE_SCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
-        match self {
+        let batch = match self {
             Self::Read(context) => {
-                let scan = if reverse {
-                    context.snapshot.scan_reverse(Some(cursor), limit)?
-                } else {
-                    context.snapshot.scan(Some(cursor), limit)?
-                };
-                Ok(ScanBatch::Volume(Arc::new(scan)))
+                let scan = context.snapshot.scan_prefix_bounded(
+                    prefix,
+                    Some(cursor),
+                    opposite,
+                    reverse,
+                    limit,
+                )?;
+                ScanBatch::Volume(Arc::new(scan))
             }
-            Self::Write(writer) => writer.transaction_ref()?.scan(cursor, reverse, limit),
-        }
+            Self::Write(writer) => writer
+                .transaction_ref()?
+                .scan(prefix, cursor, opposite, reverse, limit)?,
+        };
+        #[cfg(test)]
+        SOURCE_SCAN_ENTRIES.with(|entries| entries.set(entries.get() + batch.entries().len()));
+        Ok(batch)
     }
 
     pub fn retain(&self, bytes: &[u8]) -> Result<volume::Value> {

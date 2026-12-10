@@ -288,6 +288,11 @@ impl RawRange<'_, '_> {
         reverse: bool,
         cursor: &[u8],
     ) -> Result<Option<(ScanBatch, usize)>> {
+        let opposite = match if reverse { &self.lower } else { &self.upper } {
+            Bound::Included(key) => Bound::Included(key.as_slice()),
+            Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
         let (buf_slot, exhausted) = if reverse {
             (&mut self.back_buf, &mut self.back_exhausted)
         } else {
@@ -297,7 +302,13 @@ impl RawRange<'_, '_> {
             if *exhausted {
                 return Ok(None);
             }
-            let scan = self.source.scan(cursor, reverse, RANGE_PREFETCH_BATCH)?;
+            let scan = self.source.scan(
+                self.prefix.as_slice(),
+                cursor,
+                opposite,
+                reverse,
+                RANGE_PREFETCH_BATCH,
+            )?;
             if scan.entries().is_empty() {
                 *exhausted = true;
                 return Ok(None);
@@ -323,7 +334,10 @@ impl RawRange<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::RANGE_PREFETCH_BATCH;
-    use crate::{Database, TableDefinition, transaction::source_scan_calls};
+    use crate::{
+        Database, Error, TableDefinition,
+        transaction::{source_scan_calls, source_scan_entries},
+    };
     use std::{ops::Bound, sync::Arc};
     use volume::{Limits, Store, device::Group};
 
@@ -331,6 +345,10 @@ mod tests {
     const OTHER_BEFORE: TableDefinition<u64, u64> = TableDefinition::new("a_before");
     const OTHER_AFTER: TableDefinition<u64, u64> = TableDefinition::new("z_after");
     const BYTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bytes");
+    const EMPTY_MID: TableDefinition<u64, &[u8]> = TableDefinition::new("m_empty");
+    const BIG_BEFORE: TableDefinition<u64, &[u8]> = TableDefinition::new("a_big_before");
+    const BIG_ITEMS: TableDefinition<u64, &[u8]> = TableDefinition::new("m_big_items");
+    const BIG_AFTER: TableDefinition<u64, &[u8]> = TableDefinition::new("z_big_after");
 
     fn open_db(path: &std::path::Path) -> Database {
         let store = Arc::new(
@@ -616,20 +634,386 @@ mod tests {
             "expected <= 10 interleaved scans for 500 items, got {inter_scans}"
         );
 
-        // Single-batch tables as the last table do NOT issue a trailing empty EOF probe.
-        for count in [0u64, 1, 63, 64] {
-            let db = open_db(&dir.path().join(format!("eof-{count}.img")));
-            seed_items(&db, count, false);
+        // Single-batch tables (even with neighboring tables) do NOT issue a trailing empty EOF probe.
+        for with_neighbors in [false, true] {
+            for count in [0u64, 1, 63, 64] {
+                let db = open_db(&dir.path().join(format!("eof-{with_neighbors}-{count}.img")));
+                seed_items(&db, count, with_neighbors);
+                let rd = db.begin_read().unwrap();
+                let tbl = rd.open_table(ITEMS).unwrap();
+                let before = source_scan_calls();
+                let entries_before = source_scan_entries();
+                let mut iter = tbl.iter().unwrap();
+                let got: Vec<_> = iter.by_ref().map(|r| r.unwrap().0.value()).collect();
+                let scans = source_scan_calls() - before;
+                let scanned_entries = source_scan_entries() - entries_before;
+                assert_eq!(got.len(), count as usize);
+                assert_eq!(
+                    scans, 1,
+                    "expected 1 scan without EOF probe for count={count}, neighbors={with_neighbors}"
+                );
+                assert_eq!(
+                    scanned_entries, count as usize,
+                    "expected zero out-of-range rows materialized for count={count}, neighbors={with_neighbors}"
+                );
+                assert!(iter.next().is_none());
+                assert_eq!(source_scan_calls() - before, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_range_materializes_zero_out_of_range_rows_across_backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir.path().join("bounded-mat.img"));
+        let expected = seed_items(&db, 140, true);
+        // Ensure committed rows exist in both the B+Tree and delta overlay.
+        {
+            let tx = db.begin_native_write().unwrap();
+            {
+                let mut before = tx.open_table(OTHER_BEFORE).unwrap();
+                let mut after = tx.open_table(OTHER_AFTER).unwrap();
+                for i in 10..40u64 {
+                    before.insert(i, i + 10_000).unwrap();
+                    after.insert(i, i + 20_000).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        fn check_bounds<'r, 'd: 'r>(
+            mut range_fn: impl FnMut(Bound<u64>, Bound<u64>) -> super::Range<'r, 'd, u64, u64>,
+            expected_rows: &[(u64, u64)],
+            lo: u64,
+            hi: u64,
+            label: &str,
+        ) {
+            // Full table scan materializes zero adjacent-table rows.
+            let entries_before = source_scan_entries();
+            let fwd: Vec<_> = range_fn(Bound::Unbounded, Bound::Unbounded)
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    (k.value(), v.value())
+                })
+                .collect();
+            assert_eq!(fwd, expected_rows, "{label}: full forward mismatch");
+            assert_eq!(
+                source_scan_entries() - entries_before,
+                expected_rows.len(),
+                "{label}: full forward materialized out-of-range rows"
+            );
+
+            let entries_before = source_scan_entries();
+            let rev: Vec<_> = range_fn(Bound::Unbounded, Bound::Unbounded)
+                .rev()
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    (k.value(), v.value())
+                })
+                .collect();
+            let exp_rev: Vec<_> = expected_rows.iter().copied().rev().collect();
+            assert_eq!(rev, exp_rev, "{label}: full reverse mismatch");
+            assert_eq!(
+                source_scan_entries() - entries_before,
+                expected_rows.len(),
+                "{label}: full reverse materialized out-of-range rows"
+            );
+
+            // Narrow bounded ranges in forward, reverse, and interleaved order.
+            for lower in [Bound::Included(lo), Bound::Excluded(lo)] {
+                for upper in [Bound::Included(hi), Bound::Excluded(hi)] {
+                    let exp: Vec<_> = expected_rows
+                        .iter()
+                        .copied()
+                        .filter(|(k, _)| {
+                            (match lower {
+                                Bound::Included(l) => *k >= l,
+                                Bound::Excluded(l) => *k > l,
+                                Bound::Unbounded => true,
+                            }) && (match upper {
+                                Bound::Included(u) => *k <= u,
+                                Bound::Excluded(u) => *k < u,
+                                Bound::Unbounded => true,
+                            })
+                        })
+                        .collect();
+
+                    let entries_before = source_scan_entries();
+                    let fwd: Vec<_> = range_fn(lower, upper)
+                        .map(|r| {
+                            let (k, v) = r.unwrap();
+                            (k.value(), v.value())
+                        })
+                        .collect();
+                    let fwd_entries = source_scan_entries() - entries_before;
+                    assert_eq!(fwd, exp, "{label}: narrow fwd ({lower:?}, {upper:?})");
+                    assert!(
+                        fwd_entries <= exp.len(),
+                        "{label}: narrow fwd ({lower:?}, {upper:?}) materialized {fwd_entries} > {}",
+                        exp.len()
+                    );
+
+                    let entries_before = source_scan_entries();
+                    let rev: Vec<_> = range_fn(lower, upper)
+                        .rev()
+                        .map(|r| {
+                            let (k, v) = r.unwrap();
+                            (k.value(), v.value())
+                        })
+                        .collect();
+                    let rev_entries = source_scan_entries() - entries_before;
+                    let exp_r: Vec<_> = exp.iter().copied().rev().collect();
+                    assert_eq!(rev, exp_r, "{label}: narrow rev ({lower:?}, {upper:?})");
+                    assert!(
+                        rev_entries <= exp.len(),
+                        "{label}: narrow rev ({lower:?}, {upper:?}) materialized {rev_entries} > {}",
+                        exp.len()
+                    );
+
+                    let inter = drain_interleaved(range_fn(lower, upper));
+                    assert_eq!(inter, exp, "{label}: narrow inter ({lower:?}, {upper:?})");
+                }
+            }
+
+            // Empty gap between adjacent keys materializes zero rows.
+            let entries_before = source_scan_entries();
+            assert!(
+                range_fn(Bound::Excluded(lo), Bound::Excluded(lo + 2))
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                range_fn(Bound::Excluded(lo), Bound::Excluded(lo + 2))
+                    .next_back()
+                    .is_none()
+            );
+            assert_eq!(
+                source_scan_entries() - entries_before,
+                0,
+                "{label}: empty gap materialized rows"
+            );
+        }
+
+        let lo = expected[20].0;
+        let hi = expected[25].0;
+
+        // 1. ReadTransaction
+        {
             let rd = db.begin_read().unwrap();
             let tbl = rd.open_table(ITEMS).unwrap();
-            let before = source_scan_calls();
-            let mut iter = tbl.iter().unwrap();
-            let got: Vec<_> = iter.by_ref().map(|r| r.unwrap().0.value()).collect();
-            let scans = source_scan_calls() - before;
-            assert_eq!(got.len(), count as usize);
-            assert_eq!(scans, 1, "expected 1 scan without EOF probe for {count}");
-            assert!(iter.next().is_none());
-            assert_eq!(source_scan_calls() - before, 1);
+            check_bounds(
+                |l, u| tbl.range((l, u)).unwrap(),
+                &expected,
+                lo,
+                hi,
+                "read-tx",
+            );
+        }
+
+        // 2. WriteTransaction (overlay, clean)
+        {
+            let wr = db.begin_write().unwrap();
+            let tbl = wr.open_table(ITEMS).unwrap();
+            check_bounds(
+                |l, u| tbl.range((l, u)).unwrap(),
+                &expected,
+                lo,
+                hi,
+                "overlay-clean",
+            );
+        }
+
+        // 3. WriteTransaction (overlay, staged puts/updates/tombstones inside & outside range)
+        {
+            let wr = db.begin_write().unwrap();
+            let mut exp_dirty = expected.clone();
+            {
+                let mut before = wr.open_table(OTHER_BEFORE).unwrap();
+                before.insert(999, 1).unwrap();
+                let mut after = wr.open_table(OTHER_AFTER).unwrap();
+                after.insert(999, 2).unwrap();
+                let mut tbl = wr.open_table(ITEMS).unwrap();
+                // Tombstone an in-range key and an out-of-range key; insert a new in-range key.
+                tbl.remove(expected[22].0).unwrap();
+                exp_dirty.retain(|(k, _)| *k != expected[22].0);
+                tbl.insert(lo + 3, 777).unwrap();
+                exp_dirty.push((lo + 3, 777));
+                tbl.insert(hi + 100, 888).unwrap();
+                exp_dirty.retain(|(k, _)| *k != hi + 100);
+                exp_dirty.push((hi + 100, 888));
+                exp_dirty.sort_by_key(|(k, _)| *k);
+
+                check_bounds(
+                    |l, u| tbl.range((l, u)).unwrap(),
+                    &exp_dirty,
+                    lo,
+                    hi,
+                    "overlay-dirty",
+                );
+            }
+        }
+
+        // 4. WriteTransaction (native CoW, staged puts/updates/tombstones)
+        {
+            let wr = db.begin_native_write().unwrap();
+            let mut exp_dirty = expected.clone();
+            {
+                let mut before = wr.open_table(OTHER_BEFORE).unwrap();
+                before.insert(998, 1).unwrap();
+                let mut after = wr.open_table(OTHER_AFTER).unwrap();
+                after.insert(998, 2).unwrap();
+                let mut tbl = wr.open_table(ITEMS).unwrap();
+                tbl.remove(expected[23].0).unwrap();
+                exp_dirty.retain(|(k, _)| *k != expected[23].0);
+                tbl.insert(lo + 5, 999).unwrap();
+                exp_dirty.push((lo + 5, 999));
+                exp_dirty.sort_by_key(|(k, _)| *k);
+
+                check_bounds(
+                    |l, u| tbl.range((l, u)).unwrap(),
+                    &exp_dirty,
+                    lo,
+                    hi,
+                    "native-dirty",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_and_empty_ranges_ignore_oversized_neighbor_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("tight-budget.img");
+        let big_payload = vec![0xABu8; 40 * 1024];
+
+        // Seed oversized neighboring tables and out-of-range keys under default limits.
+        {
+            let db = open_db(&img);
+            let tx = db.begin_native_write().unwrap();
+            {
+                let mut before = tx.open_table(BIG_BEFORE).unwrap();
+                let mut after = tx.open_table(BIG_AFTER).unwrap();
+                let mut items = tx.open_table(BIG_ITEMS).unwrap();
+                let _empty = tx.open_table(EMPTY_MID).unwrap();
+                for i in 0..5u64 {
+                    before.insert(i, big_payload.as_slice()).unwrap();
+                    after.insert(i, big_payload.as_slice()).unwrap();
+                    items.insert(i, big_payload.as_slice()).unwrap();
+                    items.insert(200 + i, big_payload.as_slice()).unwrap();
+                }
+                for i in 100..105u64 {
+                    items.insert(i, &i.to_be_bytes()[..]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        // Reopen with max_result_bytes strictly smaller than any single 40 KiB neighbor payload.
+        let tight_store = Arc::new(
+            Store::new(
+                Group::open(std::slice::from_ref(&img)).unwrap(),
+                Limits {
+                    max_result_bytes: 16 * 1024,
+                    ..Limits::default()
+                },
+            )
+            .unwrap(),
+        );
+        let db = Database::raw(tight_store, b"range-test").unwrap();
+
+        // Confirm touching an oversized neighbor DOES fail with ResourceExhausted.
+        {
+            let rd = db.begin_read().unwrap();
+            let after = rd.open_table(BIG_AFTER).unwrap();
+            match after.iter().unwrap().next().unwrap() {
+                Err(Error::ResourceExhausted(_)) => {}
+                Ok(_) => panic!("expected ResourceExhausted on oversized neighbor, got Ok"),
+                Err(err) => panic!("expected ResourceExhausted on oversized neighbor, got {err:?}"),
+            }
+        }
+
+        let expected: Vec<(u64, Vec<u8>)> = (100..105u64)
+            .map(|i| (i, i.to_be_bytes().to_vec()))
+            .collect();
+        let expected_rev: Vec<_> = expected.iter().cloned().rev().collect();
+
+        // ReadTransaction: narrow in-range & empty ranges succeed despite 40 KiB neighbors.
+        {
+            let rd = db.begin_read().unwrap();
+            let items = rd.open_table(BIG_ITEMS).unwrap();
+            let empty = rd.open_table(EMPTY_MID).unwrap();
+
+            let fwd: Vec<_> = items
+                .range(100..=104)
+                .unwrap()
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    (k.value(), v.value().to_vec())
+                })
+                .collect();
+            assert_eq!(fwd, expected);
+
+            let rev: Vec<_> = items
+                .range(100..105)
+                .unwrap()
+                .rev()
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    (k.value(), v.value().to_vec())
+                })
+                .collect();
+            assert_eq!(rev, expected_rev);
+
+            let entries_before = source_scan_entries();
+            assert!(items.range(50..99).unwrap().next().is_none());
+            assert!(items.range(50..99).unwrap().next_back().is_none());
+            assert!(items.range(105..199).unwrap().next().is_none());
+            assert!(items.range(105..199).unwrap().next_back().is_none());
+            assert!(empty.iter().unwrap().next().is_none());
+            assert!(empty.iter().unwrap().next_back().is_none());
+            assert_eq!(source_scan_entries() - entries_before, 0);
+        }
+
+        // WriteTransaction (overlay with staged writes) & WriteTransaction (native CoW).
+        for native in [false, true] {
+            let wr = if native {
+                db.begin_native_write().unwrap()
+            } else {
+                db.begin_write().unwrap()
+            };
+            {
+                let mut items = wr.open_table(BIG_ITEMS).unwrap();
+                items.insert(102, &b"patched"[..]).unwrap();
+                let mut exp_patched = expected.clone();
+                exp_patched[2].1 = b"patched".to_vec();
+                let exp_patched_rev: Vec<_> = exp_patched.iter().cloned().rev().collect();
+
+                let fwd: Vec<_> = items
+                    .range(100..=104)
+                    .unwrap()
+                    .map(|r| {
+                        let (k, v) = r.unwrap();
+                        (k.value(), v.value().to_vec())
+                    })
+                    .collect();
+                assert_eq!(fwd, exp_patched, "native={native} fwd mismatch");
+
+                let rev: Vec<_> = items
+                    .range(100..=104)
+                    .unwrap()
+                    .rev()
+                    .map(|r| {
+                        let (k, v) = r.unwrap();
+                        (k.value(), v.value().to_vec())
+                    })
+                    .collect();
+                assert_eq!(rev, exp_patched_rev, "native={native} rev mismatch");
+
+                let entries_before = source_scan_entries();
+                assert!(items.range(50..99).unwrap().next().is_none());
+                assert!(items.range(105..199).unwrap().next_back().is_none());
+                assert_eq!(source_scan_entries() - entries_before, 0);
+            }
         }
     }
 }

@@ -96,48 +96,44 @@ impl Cursor {
         })();
         result.inspect_err(|_| self.finished = true)
     }
-    pub(crate) fn next_prefix_where<R: PageRead + ?Sized>(
+    pub(crate) fn next_bounded_candidate_where<R: PageRead + ?Sized>(
         &mut self,
         reader: &R,
         prefix: &[u8],
-        end_exclusive: Option<&[u8]>,
+        opposite: std::ops::Bound<&[u8]>,
         mut include: impl FnMut(&[u8]) -> bool,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    ) -> Result<Option<RowCandidate>> {
         let result = (|| {
-            while let Some(entry) = self.next_entry(reader)? {
-                match entry.key {
+            while let Some(Entry { key, value }) = self.next_entry(reader)? {
+                let key = match key {
                     Key::Inline(bytes) => {
                         let slice = bytes.as_slice();
-                        if !slice.starts_with(prefix)
-                            || end_exclusive.is_some_and(|end| slice >= end)
-                        {
+                        if !key_within_bounds(slice, prefix, opposite, self.reverse) {
                             self.finished = true;
                             return Ok(None);
                         }
-                        if include(slice) {
-                            return Ok(Some((bytes.into_vec(), entry.value.into_vec(reader)?)));
+                        if !include(slice) {
+                            continue;
                         }
+                        bytes.into_vec()
                     }
                     external => {
                         let key = external.read(reader)?;
-                        if !key.starts_with(prefix)
-                            || end_exclusive.is_some_and(|end| key.as_slice() >= end)
-                        {
+                        if !key_within_bounds(&key, prefix, opposite, self.reverse) {
                             self.finished = true;
                             return Ok(None);
                         }
-                        if include(&key) {
-                            return Ok(Some((key, entry.value.into_vec(reader)?)));
+                        if !include(&key) {
+                            continue;
                         }
+                        key
                     }
-                }
+                };
+                return Ok(Some(RowCandidate { key, value }));
             }
             Ok(None)
         })();
-        if result.is_err() {
-            self.finished = true;
-        }
-        result
+        result.inspect_err(|_| self.finished = true)
     }
     /// Visit matching leaf entries without loading their overflow values.
     pub(crate) fn visit_prefix_value_headers<R: PageRead + ?Sized>(
@@ -416,6 +412,31 @@ impl Cursor {
     }
 }
 
+fn key_within_bounds(
+    key: &[u8],
+    prefix: &[u8],
+    opposite: std::ops::Bound<&[u8]>,
+    reverse: bool,
+) -> bool {
+    if !key.starts_with(prefix) {
+        return false;
+    }
+    match (reverse, opposite) {
+        (_, std::ops::Bound::Unbounded) => true,
+        (false, std::ops::Bound::Included(hi)) => key <= hi,
+        (false, std::ops::Bound::Excluded(hi)) => key < hi,
+        (true, std::ops::Bound::Included(lo)) => key >= lo,
+        (true, std::ops::Bound::Excluded(lo)) => key > lo,
+    }
+}
+
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut next = prefix[..=last].to_vec();
+    next[last] += 1;
+    Some(next)
+}
+
 /// Returns `true` iff `bytes <= prefix_end(prefix)` without allocating.
 /// When `prefix` is all `0xFF` bytes (no finite exclusive end), returns `true`.
 fn le_prefix_end(bytes: &[u8], prefix: &[u8]) -> bool {
@@ -496,6 +517,19 @@ impl Tree {
             visit(&entry.key)?;
         }
         Ok(())
+    }
+    pub(crate) fn cursor_prefix_reverse(
+        &self,
+        prefix: &[u8],
+        before: Option<&[u8]>,
+    ) -> Result<Cursor> {
+        let succ = prefix_successor(prefix);
+        let effective_before = match (before, succ.as_deref()) {
+            (Some(b), Some(s)) => Some(if b <= s { b } else { s }),
+            (Some(b), None) => Some(b),
+            (None, s) => s,
+        };
+        Cursor::new(self.root, effective_before, true)
     }
     pub fn cursor_reverse(&self, before: Option<&[u8]>) -> Result<Cursor> {
         Cursor::new(self.root, before, true)

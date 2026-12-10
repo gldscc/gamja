@@ -9,9 +9,9 @@ use crate::{
 };
 pub use backend::RawKv;
 pub(crate) use backend::Source;
-#[cfg(test)]
-pub(crate) use backend::source_scan_calls;
 use backend::{CallbackGuard, KvWriteOps, WriterBackend};
+#[cfg(test)]
+pub(crate) use backend::{source_scan_calls, source_scan_entries};
 use overlay_tx::OverlayWriter;
 pub(crate) use overlay_tx::ScanBatch;
 use std::{
