@@ -10,7 +10,7 @@ use auth::{
 };
 use contracts::{
     QuarantineSet,
-    authz::{ContextNeeds, Principal},
+    authz::{ContextNeeds, Decision, DenyReason, Principal},
 };
 use http::HeaderMap;
 use model::{crypto::ct_eq, time::now_ms};
@@ -242,7 +242,7 @@ impl GatewaySigV4Authorizer {
         run_authorizer_blocking(
             Arc::clone(authority.authorizer()),
             principal,
-            input,
+            (input, &[]),
             (None, None),
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
         )
@@ -298,12 +298,17 @@ impl GatewaySigV4Authorizer {
     }
 
     /// Re-validate the live signing session behind a gateway-minted bearer token that was
-    /// bound to an earlier verified SigV4 request (e.g. ECR `GetAuthorizationToken`):
-    /// staleness, live session lookup (revocation/deletion), expiry, and quarantine are
-    /// enforced exactly as for a signed request; the caller verifies its own token binding.
+    /// bound to an earlier verified SigV4 request (e.g. ECR `GetAuthorizationToken`).
+    ///
+    /// One canonical order, mirroring a signed request: staleness, live session lookup
+    /// (revocation/deletion), then `token_binding` (the caller's MAC + session-binding proof
+    /// against the live secret), and only after the token is authenticated the session expiry
+    /// and quarantine checks. A forged token therefore never observes expiry or quarantine
+    /// state: it fails with [`GatewaySigV4Error::InvalidSecurityToken`].
     pub async fn resume_session_at(
         &self,
         access_key: &str,
+        token_binding: impl FnOnce(&SigningSession) -> bool,
         quarantine_mode: QuarantineMode,
         now_secs: u64,
     ) -> Result<VerifiedSigV4Session, GatewaySigV4Error> {
@@ -316,6 +321,9 @@ impl GatewaySigV4Authorizer {
             .await
             .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?
             .ok_or(GatewaySigV4Error::UnknownAccessKey)?;
+        if !token_binding(&session) {
+            return Err(GatewaySigV4Error::InvalidSecurityToken);
+        }
         if session
             .credential
             .expires_at
@@ -367,23 +375,68 @@ impl GatewaySigV4Authorizer {
     where
         F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
     {
+        Self::authorize_actions(verified, input, &[], tag_loader).await
+    }
+
+    /// Authorize an already-verified SigV4 session for a request that any of several
+    /// equivalent IAM actions may grant (`input.action` plus `equivalent_actions`, e.g. the
+    /// native `registry:Pull` and its `ecr:BatchGetImage` alias). The request is allowed when
+    /// at least one candidate is allowed and no candidate is explicitly denied: an explicit
+    /// `Deny` on any candidate (or a principal-wide credential/quarantine/staleness denial)
+    /// fails closed even when a sibling candidate is allowed.
+    pub async fn authorize_session_any_action(
+        &self,
+        verified: &VerifiedSigV4Session,
+        input: SigV4AuthzInput,
+        equivalent_actions: &'static [&'static str],
+    ) -> Result<(), GatewaySigV4Error> {
+        Self::authorize_actions(
+            verified,
+            input,
+            equivalent_actions,
+            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+        )
+        .await
+    }
+
+    async fn authorize_actions<F>(
+        verified: &VerifiedSigV4Session,
+        input: SigV4AuthzInput,
+        equivalent_actions: &'static [&'static str],
+        tag_loader: Option<F>,
+    ) -> Result<(), GatewaySigV4Error>
+    where
+        F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
+    {
         if let Some(principal) = verified.session.authz_principal().cloned() {
             let authorizer = Arc::clone(verified.authority.authorizer());
             let inline = verified.session.inline_policy_json().map(str::to_owned);
             let sess_pol = verified.session.session_policy_json().map(str::to_owned);
-            run_authorizer_blocking(authorizer, principal, input, (inline, sess_pol), tag_loader)
-                .await
+            run_authorizer_blocking(
+                authorizer,
+                principal,
+                (input, equivalent_actions),
+                (inline, sess_pol),
+                tag_loader,
+            )
+            .await
         } else {
-            let allowed = verified
-                .session
-                .allows(&input.action, &input.resource_arn)
-                .map_err(|e| GatewaySigV4Error::AccessDenied(e.to_string()))?;
-            if !allowed {
-                return Err(GatewaySigV4Error::AccessDenied(
-                    input.deny_message.to_owned(),
-                ));
+            // Sessions without a structured principal never carry policies, so no candidate
+            // can be explicitly denied; the canonical session check decides each candidate.
+            for action in
+                std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied())
+            {
+                let allowed = verified
+                    .session
+                    .allows(action, &input.resource_arn)
+                    .map_err(|e| GatewaySigV4Error::AccessDenied(e.to_string()))?;
+                if allowed {
+                    return Ok(());
+                }
             }
-            Ok(())
+            Err(GatewaySigV4Error::AccessDenied(
+                input.deny_message.to_owned(),
+            ))
         }
     }
 
@@ -401,7 +454,7 @@ impl GatewaySigV4Authorizer {
         run_authorizer_blocking(
             Arc::clone(authority.authorizer()),
             Principal::anonymous(),
-            input,
+            (input, &[]),
             (None, None),
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
         )
@@ -455,7 +508,7 @@ pub fn eval_authorizer_in_place<R>(run: impl FnOnce() -> R) -> R {
 async fn run_authorizer_blocking<F>(
     authorizer: Arc<Authorizer>,
     principal: Principal,
-    input: SigV4AuthzInput,
+    (input, equivalent_actions): (SigV4AuthzInput, &'static [&'static str]),
     policies: (Option<String>, Option<String>),
     tag_loader: Option<F>,
 ) -> Result<(), GatewaySigV4Error>
@@ -464,20 +517,42 @@ where
 {
     let deny_message = input.deny_message;
     let decision = tokio::task::spawn_blocking(move || {
-        let mut req = AuthzRequest::new(&input.action, &input.resource_arn);
-        req.source_ip = input.transport.source_ip;
-        req.source_arn = input.source_arn.as_deref();
-        req.source_account = input.source_account.as_deref();
-        req.secure_transport = input.transport.secure_transport;
-        req.passed_to_service = input.passed_to_service.as_deref();
-        req.inline_policy_json = policies.0.as_deref();
-        req.session_policy_json = policies.1.as_deref();
-        req.resource_policy_json = input.resource_policy_json.as_deref();
-        req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
-        if let Some(loader) = tag_loader.as_ref() {
-            req.tag_loader = Some(loader as LazyTagLoader<'_>);
+        let mut decision = Decision::Deny(DenyReason::ImplicitDeny);
+        let candidates =
+            std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
+        for action in candidates {
+            let mut req = AuthzRequest::new(action, &input.resource_arn);
+            req.source_ip = input.transport.source_ip;
+            req.source_arn = input.source_arn.as_deref();
+            req.source_account = input.source_account.as_deref();
+            req.secure_transport = input.transport.secure_transport;
+            req.passed_to_service = input.passed_to_service.as_deref();
+            req.inline_policy_json = policies.0.as_deref();
+            req.session_policy_json = policies.1.as_deref();
+            req.resource_policy_json = input.resource_policy_json.as_deref();
+            req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
+            if let Some(loader) = tag_loader.as_ref() {
+                req.tag_loader = Some(loader as LazyTagLoader<'_>);
+            }
+            match authorizer.authorize(&principal, &req)? {
+                Decision::Allow => decision = Decision::Allow,
+                // Candidate-specific "not granted" outcomes leave sibling candidates in play.
+                Decision::Deny(
+                    DenyReason::ImplicitDeny
+                    | DenyReason::AuthoringBoundary
+                    | DenyReason::PermissionBoundary
+                    | DenyReason::SessionPolicy,
+                ) => {}
+                // Explicit deny and principal-wide denials are terminal for every candidate.
+                denied @ Decision::Deny(
+                    DenyReason::ExplicitDeny
+                    | DenyReason::Credential
+                    | DenyReason::Quarantine
+                    | DenyReason::Staleness,
+                ) => return Ok(denied),
+            }
         }
-        authorizer.authorize(&principal, &req)
+        Ok::<_, model::Error>(decision)
     })
     .await
     .map_err(|_| GatewaySigV4Error::AccessDenied("authorization worker failed".to_owned()))?

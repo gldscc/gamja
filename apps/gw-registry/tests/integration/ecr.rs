@@ -3,7 +3,14 @@
 
 use super::{MemObjects, mount_tables, test_mtls};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use auth::{
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+    sts::assume::AssumeRoleRequest,
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use contracts::{
     headers::amz,
     security_shield::{QuarantineTarget, QuarantinedPrincipal},
@@ -27,10 +34,12 @@ const HOST: &str = "127.0.0.1:5000";
 const REGION: &str = "us-east-1";
 const TARGET: &str = "AmazonEC2ContainerRegistry_V20150921.";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const ADMIN_PW: &str = "Admin-Ecr-E2e-Pass-1234!";
 
 struct Key {
     access: String,
     secret: String,
+    session_token: Option<String>,
 }
 
 struct Harness {
@@ -105,7 +114,125 @@ impl Harness {
         Key {
             access: created.access_key,
             secret: created.secret_access_key.expose_secret().to_owned(),
+            session_token: None,
         }
+    }
+
+    /// Control-plane `Authority` over the same platform tables (the id-vault/Console writer):
+    /// the gateway's own `Authority` only reads IAM state and syncs it by epoch.
+    async fn writer(&self) -> Arc<auth::Authority> {
+        let mut cfg = auth::OriginAuthFileSettings {
+            allow_insecure_loopback: true,
+            ..Default::default()
+        }
+        .to_auth_config()
+        .unwrap();
+        cfg.providers.bootstrap_admin_password = Some(zeroize::Zeroizing::new(ADMIN_PW.into()));
+        let tables = PlatformTableClient::from_unified(Arc::clone(&self.mem));
+        auth::Authority::new(tables, cfg).await.unwrap()
+    }
+
+    /// Pull the writer's revocation and authz epochs into the gateway, as its periodic
+    /// `security-sync` task does.
+    fn sync_gateway_epochs(&self) {
+        let gw = self.gw.authority().unwrap();
+        gw.sync_revocation_epoch().unwrap();
+        gw.sync_authz_epoch().unwrap();
+    }
+
+    /// Mint real `ASIA...` STS credentials by assuming a role granted `statements`.
+    async fn sts_key(
+        &self,
+        authority: &auth::Authority,
+        role: &str,
+        statements: Value,
+    ) -> (Key, u64) {
+        let store = authority.authz_store();
+        let root = ActorAuthority::root();
+        let policy_name = format!("{role}-pol");
+        let policy = json!({"Version": "2012-10-17", "Statement": statements});
+        store
+            .upsert_namespace(
+                &root,
+                UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_policy(
+                &root,
+                UpsertPolicyInput {
+                    namespace: "root".into(),
+                    name: policy_name.clone(),
+                    description: None,
+                    policy_json: policy.to_string(),
+                },
+            )
+            .unwrap();
+        let trust = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "sts:AssumeRole"}]});
+        store
+            .upsert_role(
+                &root,
+                UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: role.into(),
+                    description: None,
+                    trust_policy_json: trust.to_string(),
+                    attached_policies: vec![policy_name],
+                    inline_policy_json: None,
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        authority.authorizer().invalidate_cache();
+        let role_arn = format!("arn:gamja:iam::root:role/{role}");
+        let caller_policy = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": role_arn}]});
+        let caller = authority
+            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+                name: format!("{role}-caller"),
+                description: "ecr e2e".into(),
+                namespace: Some("root".into()),
+                role_arn: None,
+                policy_json: Some(caller_policy.to_string()),
+                expires_at: None,
+            })
+            .await
+            .unwrap()
+            .access_key;
+        let caller_session = authority.signing_session(&caller).await.unwrap().unwrap();
+        let assumed = authority
+            .assume_role_with_session(
+                &caller,
+                &caller_session,
+                AssumeRoleRequest {
+                    role_arn: &role_arn,
+                    role_session_name: "ecr-e2e",
+                    duration_seconds: Some(900),
+                    policy_json: None,
+                    external_id: None,
+                    tags: &[],
+                    transitive_tag_keys: &[],
+                    source_identity: None,
+                },
+            )
+            .await
+            .unwrap();
+        let creds = assumed.credentials;
+        assert!(creds.access_key_id.starts_with("ASIA"));
+        let key = Key {
+            access: creds.access_key_id,
+            secret: creds.secret_access_key.expose_secret().to_owned(),
+            session_token: Some(creds.session_token),
+        };
+        self.sync_gateway_epochs();
+        (key, creds.expiration)
     }
 
     async fn ecr(&self, key: &Key, op: &str, payload: Value) -> (u16, Value) {
@@ -113,13 +240,16 @@ impl Harness {
         let date = model::time::format_amz_date(model::time::now_secs());
         let hash = sha256_hex(&body);
         let target = format!("{TARGET}{op}");
-        let headers = [
+        let mut headers = vec![
             ("content-type", "application/x-amz-json-1.1"),
             ("host", HOST),
             (amz::CONTENT_SHA256, hash.as_str()),
             (amz::DATE, date.as_str()),
             (amz::TARGET, target.as_str()),
         ];
+        if let Some(token) = key.session_token.as_deref() {
+            headers.push((amz::SECURITY_TOKEN, token));
+        }
         let creds = SigV4Credentials {
             access_key: &key.access,
             secret_key: &key.secret,
@@ -206,6 +336,17 @@ impl Harness {
 
 fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
+}
+
+/// Keep the genuine `gecr1.` claims (real access key) but replace the MAC.
+fn forge_mac(basic: &str) -> String {
+    let raw = STANDARD
+        .decode(basic.strip_prefix("Basic ").unwrap())
+        .unwrap();
+    let login = String::from_utf8(raw).unwrap();
+    let (body, _) = login.rsplit_once('.').unwrap();
+    let forged = format!("{body}.{}", URL_SAFE_NO_PAD.encode([0u8; 32]));
+    format!("Basic {}", STANDARD.encode(forged))
 }
 
 #[tokio::test]
@@ -301,6 +442,13 @@ async fn ecr_sigv4_login_token_drives_oci_push_pull_and_fails_closed_on_quaranti
         .oci("POST", "/team/app/blobs/uploads/", &basic, None)
         .await;
     assert_eq!(blocked.status, 403);
+    // A forged token naming the quarantined key is rejected as unauthenticated (401) before
+    // any quarantine state is observable: no quarantine-status oracle.
+    let forged = forge_mac(&basic);
+    let res = h
+        .oci("POST", "/team/app/blobs/uploads/", &forged, None)
+        .await;
+    assert_eq!(res.status, 401);
     let (status, body) = h.ecr(&key, "BatchDeleteImage", ids).await;
     assert_eq!(status, 400);
     assert_eq!(body["__type"], "AccessDeniedException");
@@ -370,5 +518,111 @@ async fn ecr_policies_in_aws_canonical_and_legacy_arn_forms_authorize_consistent
         .await
         .unwrap();
     assert_eq!(unsigned.status, 400);
+    h.gw.shutdown().await
+}
+
+#[tokio::test]
+async fn ecr_login_token_honours_explicit_deny_on_any_equivalent_action() -> Result<()> {
+    let h = Harness::start().await?;
+    let shapes = [
+        (
+            "deny-ecr-put",
+            json!([
+                {"Effect": "Allow", "Action": "ecr:*", "Resource": "*"},
+                {"Effect": "Deny", "Action": "ecr:PutImage", "Resource": "*"}
+            ]),
+        ),
+        (
+            "deny-registry-push",
+            json!([
+                {"Effect": "Allow", "Action": "ecr:*", "Resource": "*"},
+                {"Effect": "Deny", "Action": "registry:Push", "Resource": "*"}
+            ]),
+        ),
+    ];
+    for (name, statements) in shapes {
+        let key = h.key(name, statements).await;
+        let (basic, _) = h.login(&key).await;
+        // Sibling `ecr:GetAuthorizationToken` still grants discovery with the same token.
+        assert_eq!(h.oci("GET", "/", &basic, None).await.status, 200, "{name}");
+        // `ecr:UploadLayerPart` is allowed, but the explicit Deny on an equivalent push action
+        // must win over the sibling Allow.
+        let push = h
+            .oci("POST", "/team/app/blobs/uploads/", &basic, None)
+            .await;
+        assert_eq!(push.status, 403, "{name}");
+    }
+    h.gw.shutdown().await
+}
+
+#[tokio::test]
+async fn ecr_sts_login_token_is_bounded_by_session_and_dies_on_revocation() -> Result<()> {
+    let h = Harness::start().await?;
+    let writer = h.writer().await;
+    let (key, session_expires_at) = h
+        .sts_key(
+            &writer,
+            "ecr-sts",
+            json!([{"Effect": "Allow", "Action": "ecr:*", "Resource": "*"}]),
+        )
+        .await;
+
+    // GetAuthorizationToken signed with `x-amz-security-token` never outlives the STS session.
+    let (basic, data) = h.login(&key).await;
+    let expires = data["expiresAt"].as_u64().unwrap();
+    assert!(expires > model::time::now_secs());
+    assert!(
+        expires <= session_expires_at,
+        "{expires} > {session_expires_at}"
+    );
+
+    // The STS-bound token drives OCI v2 push.
+    let blob = b"gamja-ecr-sts-layer".to_vec();
+    let path = format!("/team/sts/blobs/uploads/?digest={}", digest(&blob));
+    let res = h
+        .oci(
+            "POST",
+            &path,
+            &basic,
+            Some(("application/octet-stream", blob)),
+        )
+        .await;
+    assert_eq!(res.status, 201);
+    assert_eq!(h.oci("GET", "/", &basic, None).await.status, 200);
+
+    // Revoking the STS session on the control plane invalidates the already-minted login
+    // token on `/v2/*` once the gateway syncs the bumped revocation epoch.
+    let admin = writer
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            ADMIN_PW.to_owned().into(),
+        )
+        .await?;
+    writer
+        .revoke(&admin.cookie, &admin.csrf_token, &key.access)
+        .await?;
+    h.sync_gateway_epochs();
+    assert_eq!(h.oci("GET", "/", &basic, None).await.status, 401);
+    let path = "/team/sts/blobs/uploads/";
+    assert_eq!(h.oci("POST", path, &basic, None).await.status, 401);
+    let (status, body) = h.ecr(&key, "DescribeRepositories", json!({})).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["__type"], "UnrecognizedClientException");
+
+    // Revoking a static IAM credential invalidates its minted login token the same way.
+    let static_key = h
+        .key(
+            "ecr-static",
+            json!([{"Effect": "Allow", "Action": "ecr:*", "Resource": "*"}]),
+        )
+        .await;
+    let (static_basic, _) = h.login(&static_key).await;
+    assert_eq!(h.oci("GET", "/", &static_basic, None).await.status, 200);
+    writer
+        .revoke_static_key(&admin.cookie, &admin.csrf_token, &static_key.access)
+        .await?;
+    h.sync_gateway_epochs();
+    assert_eq!(h.oci("GET", "/", &static_basic, None).await.status, 401);
     h.gw.shutdown().await
 }

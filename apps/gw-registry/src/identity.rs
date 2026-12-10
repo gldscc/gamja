@@ -140,20 +140,15 @@ impl IdentityAuthorizer {
         };
         let resource = registry_arn(&self.region, verified.namespace(), repository);
         let (native, ecr_actions) = oci_actions(action);
-        for iam_action in std::iter::once(native).chain(ecr_actions.iter().copied()) {
-            match self
-                .ecr
-                .allow(&verified, iam_action, resource.clone(), transport)
-                .await
-            {
-                Ok(()) => return Ok(Some(verified.principal_name().to_owned())),
-                Err(GatewaySigV4Error::Backend(msg)) => {
-                    return Err(Error::OutcomeUnknown(msg.into()));
-                }
-                Err(_) => {}
-            }
+        match self
+            .ecr
+            .allow_any(&verified, native, ecr_actions, resource, transport)
+            .await
+        {
+            Ok(()) => Ok(Some(verified.principal_name().to_owned())),
+            Err(GatewaySigV4Error::Backend(msg)) => Err(Error::OutcomeUnknown(msg.into())),
+            Err(_) => Err(Error::Unauthorized),
         }
-        Err(Error::Unauthorized)
     }
 }
 

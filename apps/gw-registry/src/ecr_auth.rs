@@ -220,6 +220,20 @@ impl EcrAuth {
         resource_arn: String,
         transport: FrontDoorTransport,
     ) -> std::result::Result<(), GatewaySigV4Error> {
+        self.allow_any(verified, action, &[], resource_arn, transport)
+            .await
+    }
+
+    /// Authorize `verified` when `action` or any `equivalent` alias is allowed and none of
+    /// them is explicitly denied (see [`GatewaySigV4Authorizer::authorize_session_any_action`]).
+    pub(crate) async fn allow_any(
+        &self,
+        verified: &VerifiedSigV4Session,
+        action: &str,
+        equivalent: &'static [&'static str],
+        resource_arn: String,
+        transport: FrontDoorTransport,
+    ) -> std::result::Result<(), GatewaySigV4Error> {
         let input = SigV4AuthzInput {
             action: action.to_owned(),
             resource_arn,
@@ -227,7 +241,9 @@ impl EcrAuth {
             deny_message: "caller policy denies requested ECR operation",
             ..SigV4AuthzInput::default()
         };
-        self.sigv4.authorize_session(verified, input).await
+        self.sigv4
+            .authorize_session_any_action(verified, input, equivalent)
+            .await
     }
 
     /// SigV4-authenticate and `ecr:*`-authorize one ECR JSON 1.1 operation.
@@ -264,6 +280,9 @@ impl EcrAuth {
     }
 
     /// Re-validate a `gecr1.` login token against the live signing session.
+    ///
+    /// The token MAC and session binding are proven against the live secret before any
+    /// expiry or quarantine state is consulted, so unauthenticated callers only see 401.
     pub(crate) async fn verify_login(
         &self,
         token: &str,
@@ -273,29 +292,25 @@ impl EcrAuth {
             return Ok(None);
         };
         let now = now_secs();
-        if claims.expires_at <= now {
-            return Ok(None);
-        }
+        let binding = |session: &auth::sts::SigningSession| {
+            let credential = &session.credential;
+            token_matches(
+                body,
+                &mac,
+                &claims,
+                credential.secret_key.expose_secret(),
+                credential.session_token.as_deref(),
+            ) && claims.expires_at > now
+        };
         let mode = QuarantineMode::WriteOrConfiguredReads { is_write };
-        let verified = match self
+        match self
             .sigv4
-            .resume_session_at(&claims.access_key, mode, now)
+            .resume_session_at(&claims.access_key, binding, mode, now)
             .await
         {
-            Ok(verified) => verified,
-            Err(err) => return unauthenticated(err),
-        };
-        let credential = &verified.session.credential;
-        if !token_matches(
-            body,
-            &mac,
-            &claims,
-            credential.secret_key.expose_secret(),
-            credential.session_token.as_deref(),
-        ) {
-            return Ok(None);
+            Ok(verified) => Ok(Some(verified)),
+            Err(err) => unauthenticated(err),
         }
-        Ok(Some(verified))
     }
 
     async fn mint(
