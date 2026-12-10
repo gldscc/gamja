@@ -10,11 +10,48 @@ use crate::store::{
 };
 use contracts::{
     agent::NodeState,
+    controller::ReplicaGroupRecord,
     events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use transport::control::GroupPromotionResult;
+
+const MAX_AUDIT_CHANGED_GROUP_IDS: usize = 16;
+
+fn format_epoch_advance_audit_detail(
+    prev_epoch: u64,
+    next_epoch: u64,
+    min_term: AuthorityTerm,
+    failed_agents: usize,
+    groups_scanned: usize,
+    changed_groups: &[ReplicaGroupRecord],
+) -> String {
+    let mut ids = String::new();
+    for (idx, grp) in changed_groups
+        .iter()
+        .take(MAX_AUDIT_CHANGED_GROUP_IDS)
+        .enumerate()
+    {
+        if idx > 0 {
+            ids.push(',');
+        }
+        ids.push_str(&grp.group_id.to_hex());
+    }
+    if changed_groups.len() > MAX_AUDIT_CHANGED_GROUP_IDS {
+        use std::fmt::Write;
+        let _ = write!(
+            ids,
+            ",+{} more",
+            changed_groups.len() - MAX_AUDIT_CHANGED_GROUP_IDS
+        );
+    }
+    format!(
+        "1-commit epoch advance E={prev_epoch}->{next_epoch} min_term={} failed_agents={failed_agents} groups_scanned={groups_scanned} affected_groups={} changed_groups=[{ids}]",
+        min_term.0,
+        changed_groups.len(),
+    )
+}
 
 pub(in crate::store::apply) fn apply_advance_cluster_epoch(
     tx: &kv::WriteTransaction<'_>,
@@ -22,11 +59,13 @@ pub(in crate::store::apply) fn apply_advance_cluster_epoch(
     failed_agents: Vec<ReplicaId>,
     reason: String,
     now_ms: u64,
-    audit: AuditInput,
+    mut audit: AuditInput,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
+    let prev_epoch = meta.cluster_epoch;
     meta.cluster_epoch = meta.cluster_epoch.saturating_add(1);
-    let min_term = AuthorityTerm(meta.cluster_epoch.max(1));
+    let next_epoch = meta.cluster_epoch;
+    let min_term = AuthorityTerm(next_epoch.max(1));
     let failed_set: BTreeSet<ReplicaId> = failed_agents.iter().copied().collect();
 
     // 1. Mark all newly failed agents Fenced in AGENTS in one pass, and build live unavailable set.
@@ -62,9 +101,11 @@ pub(in crate::store::apply) fn apply_advance_cluster_epoch(
 
     // 2. Scan ALL ReplicaGroupRecords in this single transaction, updating affected groups at min_term = E+1
     //    or marking sub-quorum groups fail-closed (0 serial probes, 1 Raft commit for 50+ groups).
+    let groups_scanned;
     {
         let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
         let groups = REPLICA_GROUPS_TABLE.scan(&grp_tbl)?;
+        groups_scanned = groups.len();
         for mut grp in groups {
             if grp.members.len() <= 1 {
                 continue;
@@ -124,6 +165,23 @@ pub(in crate::store::apply) fn apply_advance_cluster_epoch(
         })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, epoch_evt, now_ms)?;
+
+    if audit.target.is_empty() {
+        audit.target = format!("epoch:{prev_epoch}->{next_epoch}");
+    }
+    let summary = format_epoch_advance_audit_detail(
+        prev_epoch,
+        next_epoch,
+        min_term,
+        failed_agents.len(),
+        groups_scanned,
+        &delta.topology.replica_groups,
+    );
+    if audit.detail.is_empty() {
+        audit.detail = summary;
+    } else {
+        audit.detail = format!("{} | {summary}", audit.detail);
+    }
 
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(

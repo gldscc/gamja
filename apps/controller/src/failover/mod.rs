@@ -7,6 +7,8 @@
 //! unreachable beyond `failover_grace_ms`, and commits ONE `ControllerCommand::AdvanceClusterEpoch`
 //! to Raft so all affected surviving agents perform parallel RPO=0 quorum self-promotion.
 
+#[cfg(test)]
+mod epoch_audit_tests;
 mod force_recover;
 
 pub use force_recover::execute_force_recover;
@@ -113,7 +115,6 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     }
 
     let store = consensus.store();
-    let groups = store.list_replica_groups_arc()?;
     let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     if agents.is_empty() {
         return Ok(());
@@ -135,27 +136,19 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     failed_agents.dedup();
 
     if !failed_agents.is_empty() {
-        let prev_epoch = store.raft_meta().cluster_epoch.max(1);
         let audit = AuditInput {
             timestamp_ms: now_ms,
             actor: consensus.config().node_id.clone(),
             actor_role: PeerRole::Controller,
             action: "cluster_epoch_advance".into(),
-            target: format!("epoch:{}->{}", prev_epoch, prev_epoch + 1),
+            target: String::new(),
             confirmation_digest: None,
             outcome: "ok".into(),
-            detail: format!(
-                "1-commit epoch advance E={}->{} min_term={} failed_agents={} affected_groups={}",
-                prev_epoch,
-                prev_epoch + 1,
-                prev_epoch + 1,
-                failed_agents.len(),
-                groups.len()
-            ),
+            detail: String::new(),
         };
         let commit = consensus.propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
             AdvanceClusterEpochCmd {
-                failed_agents: failed_agents.clone(),
+                failed_agents,
                 reason: format!("heartbeat timeout > {grace_ms}ms"),
                 now_ms,
                 audit,
@@ -172,6 +165,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     }
 
     // Check if any previously sub-quorum fail-closed group now has >= quorum healthy members.
+    let groups = store.list_replica_groups_arc()?;
     restore_recovered_quorum_groups(
         &groups,
         &agents,
