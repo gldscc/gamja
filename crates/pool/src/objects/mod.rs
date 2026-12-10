@@ -65,11 +65,7 @@ impl SmallObjects {
         metadata: &[u8],
     ) -> Result<()> {
         contracts::object_meta::validate_application_metadata(metadata)?;
-        if key.is_empty() || key.len() > 4096 {
-            return Err(Error::InvalidArgument(
-                "key must contain 1..=4096 UTF-8 bytes".into(),
-            ));
-        }
+        validate_object_key_len(key)?;
         self.conditional(dataset, key, condition)
     }
     fn small_put(
@@ -178,7 +174,7 @@ impl ObjectService for SmallObjects {
             let mut memory = self
                 .blob
                 .store()
-                .reserve_memory(MAX_META_BYTES + 4 * 4096)?;
+                .reserve_memory(MAX_META_BYTES + 4 * MAX_OBJECT_KEY_BYTES)?;
             let snapshot = self.blob.store().snapshot()?;
             let (object, metadata, snapshot) = self.metadata.describe_at(snapshot, dataset, key)?;
             let object = ObjectInfo::from_blob(object, metadata)?;

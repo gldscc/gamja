@@ -10,7 +10,10 @@ use contracts::{
     shard::{ReadBody, ReadReply},
     slab::ExtentPtr,
 };
-use model::{DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectPage, ObjectReference, Result};
+use model::{
+    DatasetId, Error, MAX_META_BYTES, MAX_OBJECT_KEY_BYTES, ObjectInfo, ObjectPage,
+    ObjectReference, Result,
+};
 use std::{cmp::Ordering, io::Write, ops::Range, sync::Arc};
 use volume::{
     Snapshot, Store,
@@ -175,7 +178,9 @@ impl View {
             });
             return Ok(ReadReply { object, body });
         }
-        let mut memory = pool.store.reserve_memory(MAX_META_BYTES + 4 * 4096)?;
+        let mut memory = pool
+            .store
+            .reserve_memory(MAX_META_BYTES + 4 * MAX_OBJECT_KEY_BYTES)?;
         let (object, metadata, snapshot) = pool.metadata.describe_at(snapshot, dataset, key)?;
         let object = ObjectInfo::from_blob(object, metadata)?;
         let retained = object.key.capacity()

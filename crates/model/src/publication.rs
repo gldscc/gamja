@@ -13,7 +13,7 @@ pub struct PublicationRequest {
 }
 impl PublicationRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.key.is_empty() || self.key.len() > 4096 {
+        if !is_valid_object_key_len(self.key.len()) {
             return Err(Error::InvalidArgument("invalid publication key".into()));
         }
         validate_meta(&self.application_metadata)
@@ -56,7 +56,7 @@ impl PublicationRequest {
 /// Bounded versioned result encoding for receiver ledgers; it is not a root for body GC.
 pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
     validate_meta(&object.application_metadata)?;
-    if object.key.is_empty() || object.key.len() > 4096 {
+    if !is_valid_object_key_len(object.key.len()) {
         return Err(Error::InvalidArgument(
             "invalid publication result key".into(),
         ));
@@ -132,7 +132,7 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
     }
     let dataset_id = DatasetId(cursor.read_u64_be()?);
     let length = cursor.read_u16_be()? as usize;
-    if length == 0 || length > 4096 {
+    if !is_valid_object_key_len(length) {
         return Err(corrupt());
     }
     let key = cursor.read_str(length)?.to_owned();
