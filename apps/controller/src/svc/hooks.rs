@@ -4,9 +4,12 @@ use crate::{
     consensus::{ConsensusEngine, ProposeError},
     store::{ControllerCommand, ControllerStore},
 };
-use contracts::events::{
-    CloudEvent, EventSeverity, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
-    OutboxEventRecord,
+use contracts::{
+    events::{
+        CloudEvent, EventSeverity, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
+        OutboxEventRecord,
+    },
+    replication::AuthorityTerm,
 };
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use hooks::{HookDispatcherConfig, HookEngine};
@@ -169,9 +172,11 @@ impl ControllerHooks {
     pub async fn dispatch_outbox_records<R: std::borrow::Borrow<OutboxEventRecord>>(
         &self,
         consensus: &Arc<ConsensusEngine>,
+        authority: AuthorityTerm,
         records: &[R],
         target_hook_id: Option<&str>,
     ) -> Result<()> {
+        consensus.require_leader_term(authority)?;
         if records.is_empty() {
             return Ok(());
         }
@@ -185,8 +190,15 @@ impl ControllerHooks {
             return Ok(());
         }
 
-        for rec in records {
+        for (idx, rec) in records.iter().enumerate() {
             let rec = rec.borrow();
+            if idx > 0 {
+                // Earlier records already reached webhooks: a lost term is no
+                // longer a clean, replayable refusal.
+                consensus
+                    .require_leader_term(authority)
+                    .map_err(after_delivery)?;
+            }
             if let Some(hook_id) = target_hook_id {
                 let report = self.engine.send_test_event(hook_id, &rec.event).await?;
                 if let Some(entry) = report.dlq_entry {
@@ -243,10 +255,11 @@ impl OutboxDispatchDriver for ConsensusOutboxDriver {
     }
 
     async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
+        let authority = self.consensus.require_leader()?;
         self.consensus
             .ephemeral()
             .hooks()
-            .dispatch_outbox_records(&self.consensus, &[record], None)
+            .dispatch_outbox_records(&self.consensus, authority, &[record], None)
             .await
     }
 

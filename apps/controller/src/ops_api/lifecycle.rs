@@ -82,9 +82,19 @@ pub(super) async fn handle_events_routes(
             if let Err(err) = body.validate() {
                 return error_response(err);
             }
-            if let Err(err) = consensus.require_readable_quorum() {
-                return propose_error_response(err);
-            }
+            // A dispatching replay is a leader-only side effect: resolve the
+            // authorizing term up front so a follower redirects instead of
+            // reporting success without a delivery attempt.
+            let authority = match body.hook_id {
+                Some(_) => match consensus.require_leader() {
+                    Ok(term) => Some(term),
+                    Err(err) => return propose_error_response(err),
+                },
+                None => match consensus.require_readable_quorum() {
+                    Ok(_) => None,
+                    Err(err) => return propose_error_response(err),
+                },
+            };
             let records =
                 match consensus
                     .store()
@@ -93,12 +103,16 @@ pub(super) async fn handle_events_routes(
                     Ok(recs) => recs,
                     Err(err) => return error_response(err),
                 };
-            if body.hook_id.is_some()
-                && consensus.is_leader()
+            if let Some(authority) = authority
                 && let Err(err) = consensus
                     .ephemeral()
                     .hooks()
-                    .dispatch_outbox_records(consensus, &records, body.hook_id.as_deref())
+                    .dispatch_outbox_records(
+                        consensus,
+                        authority,
+                        &records,
+                        body.hook_id.as_deref(),
+                    )
                     .await
             {
                 return error_response(err);
