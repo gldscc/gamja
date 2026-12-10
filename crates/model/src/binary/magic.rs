@@ -283,6 +283,10 @@ define_magics! {
     /// CSI kernel block-map persistence header (`apps/csi/src/kernel_map.rs`).
     CsiBlockMap => b"GJBLKMAP",
 
+    // --- Placement (crates/placement) ---
+    /// Published owner witness sealed binary record (`crates/placement/src/publication.rs`).
+    PlacementOwnerWitness => b"GJPOW001",
+
     // --- Identity & Vault/KMS (crates/id-vault) ---
     /// Sealed AEAD envelope stored in `_gamja.vault.*` (`crates/id-vault/src/crypto.rs`).
     IdVaultSealedEnvelope => b"GJIVE01",
@@ -391,7 +395,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 112);
+        assert_eq!(Magic::ALL.len(), 113);
     }
 
     #[test]
