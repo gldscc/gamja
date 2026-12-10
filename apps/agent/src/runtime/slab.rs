@@ -6,13 +6,19 @@ pub use super::slab_backend::PeerTransport;
 use super::{slab_backend::LocalSlabBackend, slab_rpc::SlabRpcService};
 use crate::config::{AgentConfig, derive_replica_id, encode_hex};
 use arc_swap::ArcSwapOption;
-use contracts::{agent::NodeState, controller::AgentRecord, replication::ReplicaId};
+use contracts::{controller::AgentRecord, replication::ReplicaId};
 use model::Result;
 use parking_lot::Mutex;
-use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
+use placement::{
+    TierRole, default_primary_affinity,
+    replication::{
+        AgentTargetOptions, ReplicaTarget, claim_unique_target_pool, classify_node_state,
+        replica_target_from_agent,
+    },
+};
 use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::Duration,
@@ -101,7 +107,7 @@ impl SlabPlane {
             unavailable_bytes: 0,
             weight: 1,
             media_class: config.storage.media_class,
-            tier_role: config.storage.tier_role.unwrap_or(TierRole::Hot),
+            tier_role: config.storage.tier_role.unwrap_or_default(),
             labels: config.storage.labels.clone(),
             primary_affinity: config
                 .storage
@@ -130,7 +136,7 @@ impl SlabPlane {
                         unavailable_bytes: peer.unavailable_bytes,
                         weight: peer.weight,
                         media_class: local_target.media_class,
-                        tier_role: TierRole::Hot,
+                        tier_role: TierRole::default(),
                         labels: Default::default(),
                         primary_affinity: default_primary_affinity(),
                         draining: peer.draining,
@@ -305,7 +311,7 @@ impl SlabPlane {
                 last.last_unavailable = unavail.iter().copied().collect();
             } else if revision > prev_rev {
                 for agent in agents {
-                    if !matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance) {
+                    if !classify_node_state(agent.node_state).unhealthy {
                         last.last_unavailable.remove(&agent.replica_id);
                     }
                 }
@@ -317,7 +323,7 @@ impl SlabPlane {
                 .iter()
                 .filter(|a| {
                     a.replica_id != self.local_target.replica
-                        && !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance)
+                        && !classify_node_state(a.node_state).unhealthy
                         && !unavailable_set.contains(&a.replica_id)
                 })
                 .map(|a| a.replica_id)
@@ -326,27 +332,43 @@ impl SlabPlane {
         }
 
         let mut peers = HashMap::new();
+        let mut seen_pools = BTreeSet::new();
         let mut targets = Vec::with_capacity(agents.len());
         let mut saw_local = false;
-        let local_cap = self.local_target.capacity_bytes;
         for agent in agents {
             let is_local = agent.replica_id == self.local_target.replica;
-            let draining = agent.node_state == NodeState::Draining;
-            let unhealthy = matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance)
-                || unavailable_set.contains(&agent.replica_id);
+            let force_unhealthy = unavailable_set.contains(&agent.replica_id);
             if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
                 peers.insert(agent.replica_id, addr);
             }
             if is_local {
                 saw_local = true;
                 let mut local = self.local_target.clone();
-                local.draining = draining;
-                local.unhealthy = unhealthy;
-                targets.push(local);
+                let availability = classify_node_state(agent.node_state);
+                local.draining = availability.draining;
+                local.unhealthy = availability.unhealthy || force_unhealthy;
+                if claim_unique_target_pool(&mut local, &mut seen_pools) {
+                    targets.push(local);
+                }
             } else {
-                targets.push(agent_record_to_target(
-                    agent, draining, unhealthy, local_cap,
-                ));
+                match replica_target_from_agent(agent, AgentTargetOptions { force_unhealthy }) {
+                    Ok(mut target) => {
+                        if claim_unique_target_pool(&mut target, &mut seen_pools) {
+                            targets.push(target);
+                        }
+                    }
+                    Err(err) => {
+                        model::log::warn(
+                            "gamja-agent",
+                            "skipping peer agent record with invalid placement metadata",
+                            &[
+                                model::log::Field::str("replica_id", &agent.replica_id.to_hex()),
+                                model::log::Field::str("node_id", &agent.node_id),
+                                model::log::Field::str("error", &err.to_string()),
+                            ],
+                        );
+                    }
+                }
             }
         }
         if !saw_local {
@@ -382,71 +404,10 @@ impl SlabPlane {
     }
 }
 
-fn agent_record_to_target(
-    agent: &AgentRecord,
-    draining: bool,
-    unhealthy: bool,
-    local_capacity_bytes: u64,
-) -> ReplicaTarget {
-    let media_class = agent
-        .media_class
-        .as_deref()
-        .map(|s| {
-            if s.eq_ignore_ascii_case("hdd") {
-                MediaClass::Hdd
-            } else if s.eq_ignore_ascii_case("ssd") {
-                MediaClass::Ssd
-            } else {
-                MediaClass::Nvme
-            }
-        })
-        .unwrap_or(MediaClass::Nvme);
-    let tier_role = agent
-        .tier_role
-        .as_deref()
-        .map(|s| {
-            if s.eq_ignore_ascii_case("cold") {
-                TierRole::Cold
-            } else if s.eq_ignore_ascii_case("hybrid") {
-                TierRole::Hybrid
-            } else {
-                TierRole::Hot
-            }
-        })
-        .unwrap_or(TierRole::Hot);
-    let (raw_capacity, unavailable_bytes) = agent.last_status.as_ref().map_or((0, 0), |st| {
-        (st.disk.capacity_bytes, st.disk.committed_bytes)
-    });
-    let capacity_bytes = if raw_capacity == 0 {
-        local_capacity_bytes.max(1)
-    } else {
-        raw_capacity
-    };
-    ReplicaTarget {
-        replica: agent.replica_id,
-        pool: agent.pool_id.clone(),
-        node: agent.node_id.clone(),
-        zone: agent.zone.clone(),
-        rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
-        backing_devices: Vec::new(),
-        capacity_bytes,
-        unavailable_bytes,
-        weight: 1,
-        media_class,
-        tier_role,
-        labels: agent.labels.clone(),
-        primary_affinity: agent
-            .primary_affinity
-            .unwrap_or_else(default_primary_affinity),
-        draining,
-        unhealthy,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::slab::SlabPort;
+    use contracts::{agent::NodeState, slab::SlabPort};
     use pki::{
         CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
     };
@@ -882,6 +843,147 @@ mod tests {
         // Verify writes succeed again against all 3 nodes.
         let ptr2 = plane.fabric.put(&vec![0xCD; 16 * 1024])?;
         assert_eq!(plane.fabric.get(&ptr2)?.as_ref(), &[0xCD; 16 * 1024]);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_from_agents_matches_canonical_placement_translator_across_states_and_metadata()
+    -> Result<()> {
+        use placement::replication::UNKNOWN_AGENT_CAPACITY_BYTES;
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new()?;
+        let local_id = ReplicaId([1; 16]);
+        let local = embedded_local_backend(&dir, "local", local_id)?;
+        let mut local_target = test_target(1, 100);
+        local_target.capacity_bytes = 64 << 20;
+
+        let transport = Arc::new(PeerTransport::from_backend(
+            Arc::clone(&local),
+            HashMap::new(),
+            Arc::new(DirectPeerPool::new_plaintext()),
+            Duration::from_secs(5),
+        ));
+        let mut cfg = SlabConfig::new(vec![local_target.clone()]);
+        cfg.primary_hint = Some(local_id);
+        cfg.fault_tolerance = 0;
+        cfg.cache_budget_bytes = 0;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn ShardTransport>,
+        )?);
+        let plane = SlabPlane {
+            fabric,
+            local: Arc::clone(&local),
+            transport,
+            rpc_handler: Arc::new(SlabRpcService::new(local as Arc<dyn ShardTransport>)),
+            primary_slab_region: std::sync::Weak::new(),
+            local_target: local_target.clone(),
+            extra_local_targets: Mutex::new(HashMap::new()),
+            router_hook: Arc::new(ArcSwapOption::empty()),
+            last_synced: Mutex::new(SyncedTopology {
+                peers: HashMap::new(),
+                targets: vec![local_target],
+                last_unavailable: HashSet::new(),
+                last_revision: 0,
+            }),
+        };
+
+        let mk_agent = |id: u8,
+                        node_state: NodeState,
+                        media_class: Option<&str>,
+                        tier_role: Option<&str>| AgentRecord {
+            replica_id: ReplicaId([id; 16]),
+            pool_id: format!("{id:032x}"),
+            node_id: format!("node-{id}"),
+            rack: if id == 2 {
+                String::new()
+            } else {
+                format!("rack-{id}")
+            },
+            rpc_addr: format!("127.0.0.1:{}", 27000 + u16::from(id)),
+            metrics_addr: None,
+            role: contracts::replication::ReplicaRole::Follower,
+            node_state,
+            last_heartbeat_ms: 1_000,
+            last_status: None,
+            zone: (id != 2).then(|| "az-1".into()),
+            media_class: media_class.map(str::to_owned),
+            tier_role: tier_role.map(str::to_owned),
+            labels: BTreeMap::from([("tier".into(), "gold".into())]),
+            primary_affinity: (id != 2).then_some(75),
+        };
+
+        let local_rec = mk_agent(1, NodeState::Cordoned, Some("nvme"), Some("hot"));
+        let missing_rec = mk_agent(2, NodeState::Cordoned, None, None);
+        let degraded_rec = mk_agent(3, NodeState::Degraded, Some("HDD"), Some("Cold"));
+        let active_rec = mk_agent(4, NodeState::Active, Some("NVMe"), Some("HoT"));
+        let invalid_rec = mk_agent(5, NodeState::Active, Some("tape"), Some("hot"));
+
+        plane.sync_from_agents(
+            &[
+                local_rec,
+                missing_rec.clone(),
+                degraded_rec.clone(),
+                active_rec.clone(),
+                invalid_rec,
+            ],
+            Some(&[active_rec.replica_id]),
+            1,
+        );
+
+        let synced = plane.last_synced.lock();
+        assert_eq!(synced.targets.len(), 4, "invalid peer must be skipped");
+
+        let by_id = |id: ReplicaId| {
+            synced
+                .targets
+                .iter()
+                .find(|t| t.replica == id)
+                .expect("target present")
+                .clone()
+        };
+
+        // Local target inherits canonical Cordoned availability (`draining=true, unhealthy=false`).
+        let t_local = by_id(local_id);
+        assert!(t_local.draining);
+        assert!(!t_local.unhealthy);
+
+        // Remote peer with missing metadata & missing status matches canonical translator
+        // (Ssd/Hybrid/UNKNOWN_AGENT_CAPACITY_BYTES, NOT Nvme/Hot or local 64 MiB fallback).
+        let t_missing = by_id(missing_rec.replica_id);
+        assert_eq!(
+            t_missing,
+            replica_target_from_agent(&missing_rec, AgentTargetOptions::default())?
+        );
+        assert_eq!(t_missing.media_class, MediaClass::Ssd);
+        assert_eq!(t_missing.tier_role, TierRole::Hybrid);
+        assert_eq!(t_missing.capacity_bytes, UNKNOWN_AGENT_CAPACITY_BYTES);
+        assert!(t_missing.draining);
+        assert!(!t_missing.unhealthy);
+
+        // Remote peer in Degraded state matches canonical translator (`unhealthy=true`).
+        let t_degraded = by_id(degraded_rec.replica_id);
+        assert_eq!(
+            t_degraded,
+            replica_target_from_agent(&degraded_rec, AgentTargetOptions::default())?
+        );
+        assert!(!t_degraded.draining);
+        assert!(t_degraded.unhealthy);
+
+        // Remote peer forced unhealthy via ClusterMapEpoch unavailable list matches canonical options.
+        let t_active = by_id(active_rec.replica_id);
+        assert_eq!(
+            t_active,
+            replica_target_from_agent(
+                &active_rec,
+                AgentTargetOptions {
+                    force_unhealthy: true,
+                },
+            )?
+        );
+        assert!(!t_active.draining);
+        assert!(t_active.unhealthy);
         Ok(())
     }
 }
