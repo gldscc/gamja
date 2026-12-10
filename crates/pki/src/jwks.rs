@@ -11,6 +11,19 @@ use serde::{Deserialize, de::DeserializeOwned};
 /// Maximum number of JWK entries accepted in a single JWKS document.
 pub const MAX_JWKS_KEYS: usize = 16;
 
+/// Maximum serialized JWKS document size in bytes (64 KiB).
+pub const MAX_JWKS_BYTES: usize = 64 * 1024;
+
+/// All asymmetric JWT signature algorithms supported by [`parse_jwks`].
+pub const SUPPORTED_JWKS_ALGORITHMS: &[Algorithm] = &[
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+    Algorithm::EdDSA,
+];
+
 /// Flexible JWT `aud` claim accepting either a single string, an array of strings, or absent/null.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
@@ -39,32 +52,73 @@ impl AudClaim {
 
 /// Raw JSON Web Key entry (RFC 7517) supporting RSA, EC (`P-256`, `P-384`), and OKP (`Ed25519`).
 #[derive(Clone, Debug, Deserialize)]
-pub struct JwkEntry {
-    pub kty: String,
+struct JwkEntry {
+    kty: String,
     #[serde(default)]
-    pub kid: Option<String>,
+    kid: Option<String>,
     #[serde(default)]
-    pub alg: Option<String>,
+    alg: Option<String>,
     #[serde(rename = "use", default)]
-    pub usage: Option<String>,
+    usage: Option<String>,
     #[serde(default)]
-    pub key_ops: Option<Vec<String>>,
+    key_ops: Option<Vec<String>>,
     #[serde(default)]
-    pub n: Option<String>,
+    n: Option<String>,
     #[serde(default)]
-    pub e: Option<String>,
+    e: Option<String>,
     #[serde(default)]
-    pub crv: Option<String>,
+    crv: Option<String>,
     #[serde(default)]
-    pub x: Option<String>,
+    x: Option<String>,
     #[serde(default)]
-    pub y: Option<String>,
+    y: Option<String>,
+}
+
+fn deserialize_bounded_keys<'de, D>(deserializer: D) -> std::result::Result<Vec<JwkEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedKeysVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoundedKeysVisitor {
+        type Value = Vec<JwkEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "a JWKS keys array with at most {MAX_JWKS_KEYS} entries"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let capacity = seq.size_hint().unwrap_or(0).min(MAX_JWKS_KEYS);
+            let mut keys = Vec::with_capacity(capacity);
+            while keys.len() < MAX_JWKS_KEYS {
+                match seq.next_element::<JwkEntry>()? {
+                    Some(entry) => keys.push(entry),
+                    None => return Ok(keys),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(
+                    "JWKS exceeds maximum allowed key count",
+                ));
+            }
+            Ok(keys)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedKeysVisitor)
 }
 
 /// Raw JSON Web Key Set document (RFC 7517 Section 5).
 #[derive(Clone, Debug, Deserialize)]
-pub struct JwksDoc {
-    pub keys: Vec<JwkEntry>,
+struct JwksDoc {
+    #[serde(deserialize_with = "deserialize_bounded_keys")]
+    keys: Vec<JwkEntry>,
 }
 
 /// Validated cryptographic key family decoded from a JWK.
@@ -147,77 +201,15 @@ fn validate_ed25519_component(x: &str) -> Result<DecodingKey> {
     DecodingKey::from_ed_components(x).map_err(|_| Error::Unauthorized)
 }
 
-/// Convert a single [`JwkEntry`] into a validated [`DecodingKey`] for `alg`.
+/// Parse and strictly validate a JWKS JSON document against `allowed_algorithms`.
 ///
-/// Enforces key-type/algorithm binding, RSA 2048–4096-bit modulus bounds, EC curve/coordinate
-/// lengths, and non-weak Ed25519 keys.
-pub fn jwk_to_decoding_key(jwk: &JwkEntry, alg: Algorithm) -> Result<DecodingKey> {
-    if jwk.usage.as_deref().is_some_and(|u| u != "sig")
-        || jwk
-            .key_ops
-            .as_ref()
-            .is_some_and(|ops| ops.len() > 8 || !ops.iter().any(|op| op == "verify"))
-    {
+/// Enforces [`MAX_JWKS_BYTES`], [`MAX_JWKS_KEYS`] during JSON deserialization, non-empty bounded
+/// `kid` values with duplicate rejection, key-type/algorithm binding, RSA 2048–4096-bit modulus
+/// bounds, EC curve/coordinate lengths, and non-weak Ed25519 keys.
+pub fn parse_jwks(bytes: &[u8], allowed_algorithms: &[Algorithm]) -> Result<Vec<DecodedJwk>> {
+    if bytes.len() > MAX_JWKS_BYTES {
         return Err(Error::Unauthorized);
     }
-    match (jwk.kty.as_str(), alg) {
-        ("RSA", Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512) => {
-            if let Some(pinned) = jwk.alg.as_deref() {
-                let expected = match alg {
-                    Algorithm::RS256 => "RS256",
-                    Algorithm::RS384 => "RS384",
-                    Algorithm::RS512 => "RS512",
-                    _ => unreachable!(),
-                };
-                if pinned != expected {
-                    return Err(Error::Unauthorized);
-                }
-            }
-            let (n, e) = (
-                jwk.n.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.e.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            validate_rsa_components(n, e)
-        }
-        ("EC", Algorithm::ES256) => {
-            if jwk.crv.as_deref().is_some_and(|c| c != "P-256")
-                || jwk.alg.as_deref().is_some_and(|a| a != "ES256")
-            {
-                return Err(Error::Unauthorized);
-            }
-            let (x, y) = (
-                jwk.x.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.y.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            validate_ec_components(x, y, 32)
-        }
-        ("EC", Algorithm::ES384) => {
-            if jwk.crv.as_deref().is_some_and(|c| c != "P-384")
-                || jwk.alg.as_deref().is_some_and(|a| a != "ES384")
-            {
-                return Err(Error::Unauthorized);
-            }
-            let (x, y) = (
-                jwk.x.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.y.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            validate_ec_components(x, y, 48)
-        }
-        ("OKP", Algorithm::EdDSA) => {
-            if jwk.crv.as_deref().is_some_and(|c| c != "Ed25519")
-                || jwk.alg.as_deref().is_some_and(|a| a != "EdDSA")
-            {
-                return Err(Error::Unauthorized);
-            }
-            let x = jwk.x.as_deref().ok_or(Error::Unauthorized)?;
-            validate_ed25519_component(x)
-        }
-        _ => Err(Error::Unauthorized),
-    }
-}
-
-/// Parse and strictly validate a JWKS JSON document against `allowed_algorithms`.
-pub fn parse_jwks(bytes: &[u8], allowed_algorithms: &[Algorithm]) -> Result<Vec<DecodedJwk>> {
     let doc: JwksDoc = serde_json::from_slice(bytes).map_err(|_| Error::Unauthorized)?;
     if doc.keys.is_empty() || doc.keys.len() > MAX_JWKS_KEYS {
         return Err(Error::Unauthorized);
@@ -308,23 +300,24 @@ pub fn parse_jwks(bytes: &[u8], allowed_algorithms: &[Algorithm]) -> Result<Vec<
     Ok(result)
 }
 
-/// Decode and verify a JWT using a [`JwksDoc`] keyed by the token header's `kid` and `alg`.
+/// Decode and verify a JWT using validated [`DecodedJwk`] keys produced by [`parse_jwks`].
 pub fn verify_jwt_with_jwks<T: DeserializeOwned>(
     token: &str,
-    jwks: &JwksDoc,
+    jwks: &[DecodedJwk],
     configure: impl FnOnce(&mut Validation),
 ) -> Result<T> {
+    if jwks.is_empty() || jwks.len() > MAX_JWKS_KEYS {
+        return Err(Error::Unauthorized);
+    }
     let hdr = decode_header(token).map_err(|_| Error::Unauthorized)?;
     let kid = hdr.kid.ok_or(Error::Unauthorized)?;
     let jwk = jwks
-        .keys
         .iter()
-        .find(|k| k.kid.as_deref() == Some(kid.as_str()))
+        .find(|k| k.matches(&kid, hdr.alg))
         .ok_or(Error::Unauthorized)?;
-    let dec_key = jwk_to_decoding_key(jwk, hdr.alg)?;
     let mut val = Validation::new(hdr.alg);
     configure(&mut val);
-    let data = decode::<T>(token, &dec_key, &val).map_err(|_| Error::Unauthorized)?;
+    let data = decode::<T>(token, &jwk.key, &val).map_err(|_| Error::Unauthorized)?;
     Ok(data.claims)
 }
 
@@ -333,6 +326,18 @@ mod tests {
     use super::*;
     use crate::generate_keypair_and_pop;
     use jsonwebtoken::{EncodingKey, Header, encode};
+
+    fn ec_jwk_json(kid: &str, pubkey_sec1: &[u8]) -> serde_json::Value {
+        let x = URL_SAFE_NO_PAD.encode(&pubkey_sec1[1..33]);
+        let y = URL_SAFE_NO_PAD.encode(&pubkey_sec1[33..65]);
+        serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": kid,
+            "x": x,
+            "y": y,
+        })
+    }
 
     #[test]
     fn aud_claim_deserializes_single_many_and_null() {
@@ -348,10 +353,8 @@ mod tests {
     #[test]
     fn parse_jwks_and_verify_jwt_es256_roundtrip() {
         let kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("keygen");
-        let x = URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[1..33]);
-        let y = URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[33..65]);
         let raw = serde_json::json!({
-            "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "x": x, "y": y }]
+            "keys": [ec_jwk_json("k1", &kp.pubkey_sec1)]
         })
         .to_string();
         let keys = parse_jwks(raw.as_bytes(), &[Algorithm::ES256]).expect("parse_jwks");
@@ -359,7 +362,6 @@ mod tests {
         assert!(keys[0].matches("k1", Algorithm::ES256));
         assert!(!keys[0].matches("k1", Algorithm::RS256));
 
-        let doc: JwksDoc = serde_json::from_str(&raw).expect("doc");
         let mut hdr = Header::new(Algorithm::ES256);
         hdr.kid = Some("k1".into());
         let claims = serde_json::json!({
@@ -369,39 +371,122 @@ mod tests {
         let jwt =
             encode(&hdr, &claims, &EncodingKey::from_ec_der(&kp.key_pkcs8_der)).expect("sign jwt");
         let verified: serde_json::Value =
-            verify_jwt_with_jwks(&jwt, &doc, |v| v.validate_aud = false).expect("verify");
+            verify_jwt_with_jwks(&jwt, &keys, |v| v.validate_aud = false).expect("verify");
         assert_eq!(verified["sub"], "alice");
     }
 
     #[test]
-    fn jwk_rejects_short_rsa_and_weak_ed25519() {
-        let short_rsa = JwkEntry {
-            kty: "RSA".into(),
-            kid: Some("r1".into()),
-            alg: Some("RS256".into()),
-            usage: Some("sig".into()),
-            key_ops: None,
-            n: Some(URL_SAFE_NO_PAD.encode([0x80u8; 128])),
-            e: Some(URL_SAFE_NO_PAD.encode([0x01, 0x00, 0x01])),
-            crv: None,
-            x: None,
-            y: None,
-        };
-        assert!(jwk_to_decoding_key(&short_rsa, Algorithm::RS256).is_err());
+    fn parse_jwks_and_verify_jwt_enforce_max_jwks_keys_and_bytes_bounds() {
+        let filler_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("filler keygen");
+        let signer_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("signer keygen");
+        let last_kid = format!("k{}", MAX_JWKS_KEYS - 1);
+
+        let at_limit_entries: Vec<_> = (0..MAX_JWKS_KEYS)
+            .map(|idx| {
+                let kp = if idx + 1 == MAX_JWKS_KEYS {
+                    &signer_kp
+                } else {
+                    &filler_kp
+                };
+                ec_jwk_json(&format!("k{idx}"), &kp.pubkey_sec1)
+            })
+            .collect();
+        let at_limit_raw = serde_json::json!({ "keys": at_limit_entries }).to_string();
+        let keys = parse_jwks(at_limit_raw.as_bytes(), SUPPORTED_JWKS_ALGORITHMS)
+            .expect("JWKS at MAX_JWKS_KEYS must parse");
+        assert_eq!(keys.len(), MAX_JWKS_KEYS);
+
+        let mut hdr = Header::new(Algorithm::ES256);
+        hdr.kid = Some(last_kid);
+        let claims = serde_json::json!({
+            "sub": "bob",
+            "exp": crate::now_secs() + 300,
+        });
+        let jwt = encode(
+            &hdr,
+            &claims,
+            &EncodingKey::from_ec_der(&signer_kp.key_pkcs8_der),
+        )
+        .expect("sign jwt");
+        let verified: serde_json::Value =
+            verify_jwt_with_jwks(&jwt, &keys, |v| v.validate_aud = false).expect("verify");
+        assert_eq!(verified["sub"], "bob");
+
+        // Limit + 1 must be rejected fail-closed during parsing.
+        let mut over_limit_entries = at_limit_entries;
+        over_limit_entries.push(ec_jwk_json("k-overflow", &filler_kp.pubkey_sec1));
+        let over_limit_raw = serde_json::json!({ "keys": over_limit_entries }).to_string();
+        assert!(matches!(
+            parse_jwks(over_limit_raw.as_bytes(), SUPPORTED_JWKS_ALGORITHMS),
+            Err(Error::Unauthorized)
+        ));
+
+        // Direct verify_jwt_with_jwks defense-in-depth on empty and oversized slices.
+        assert!(matches!(
+            verify_jwt_with_jwks::<serde_json::Value>(&jwt, &[], |v| v.validate_aud = false),
+            Err(Error::Unauthorized)
+        ));
+        let mut over_limit_keys = keys;
+        over_limit_keys.push(over_limit_keys[0].clone());
+        assert!(matches!(
+            verify_jwt_with_jwks::<serde_json::Value>(&jwt, &over_limit_keys, |v| {
+                v.validate_aud = false
+            }),
+            Err(Error::Unauthorized)
+        ));
+
+        // Duplicate kid and oversized byte payload are rejected.
+        let dup_raw = serde_json::json!({
+            "keys": [
+                ec_jwk_json("dup", &filler_kp.pubkey_sec1),
+                ec_jwk_json("dup", &signer_kp.pubkey_sec1),
+            ]
+        })
+        .to_string();
+        assert!(matches!(
+            parse_jwks(dup_raw.as_bytes(), SUPPORTED_JWKS_ALGORITHMS),
+            Err(Error::Unauthorized)
+        ));
+        let oversized = vec![b' '; MAX_JWKS_BYTES + 1];
+        assert!(matches!(
+            parse_jwks(&oversized, SUPPORTED_JWKS_ALGORITHMS),
+            Err(Error::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn parse_jwks_rejects_short_rsa_and_weak_ed25519() {
+        let short_rsa = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "r1",
+                "alg": "RS256",
+                "use": "sig",
+                "n": URL_SAFE_NO_PAD.encode([0x80u8; 128]),
+                "e": URL_SAFE_NO_PAD.encode([0x01, 0x00, 0x01]),
+            }]
+        })
+        .to_string();
+        assert!(matches!(
+            parse_jwks(short_rsa.as_bytes(), SUPPORTED_JWKS_ALGORITHMS),
+            Err(Error::Unauthorized)
+        ));
 
         // All-zero Ed25519 public key is a weak low-order point.
-        let weak_ed = JwkEntry {
-            kty: "OKP".into(),
-            kid: Some("e1".into()),
-            alg: Some("EdDSA".into()),
-            usage: Some("sig".into()),
-            key_ops: None,
-            n: None,
-            e: None,
-            crv: Some("Ed25519".into()),
-            x: Some(URL_SAFE_NO_PAD.encode([0u8; 32])),
-            y: None,
-        };
-        assert!(jwk_to_decoding_key(&weak_ed, Algorithm::EdDSA).is_err());
+        let weak_ed = serde_json::json!({
+            "keys": [{
+                "kty": "OKP",
+                "kid": "e1",
+                "alg": "EdDSA",
+                "use": "sig",
+                "crv": "Ed25519",
+                "x": URL_SAFE_NO_PAD.encode([0u8; 32]),
+            }]
+        })
+        .to_string();
+        assert!(matches!(
+            parse_jwks(weak_ed.as_bytes(), SUPPORTED_JWKS_ALGORITHMS),
+            Err(Error::Unauthorized)
+        ));
     }
 }
