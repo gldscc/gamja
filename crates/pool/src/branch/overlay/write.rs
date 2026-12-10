@@ -105,6 +105,17 @@ pub(crate) struct OverlayMutation<'v> {
 }
 
 impl OverlayMutation<'_> {
+    /// Maximum number of distinct user keys that fit in one [`Self::write_batch`] call under the
+    /// store's operation cap (accounting for branch metadata, state, and child history pre-images).
+    pub(crate) fn max_batch_user_keys(&self) -> Result<usize> {
+        let store = self.view.inner.store();
+        let snap = store.snapshot()?;
+        let has_children = has_active_child_branch_snap(&snap, self.view.inner.branch_id())?;
+        let available_ops = store.limits().write_limit().operations.saturating_sub(2);
+        let ops_per_key = 1 + usize::from(has_children);
+        Ok(available_ops / ops_per_key)
+    }
+
     /// Atomically publish a batch of puts (`Some(bytes)`) and deletes (`None`) under this section.
     pub(crate) fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
         self.write_batch_inner(ops.iter().copied(), false, |_| Ok(()))

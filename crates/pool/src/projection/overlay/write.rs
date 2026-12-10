@@ -7,7 +7,10 @@
 //! independent `ProjectionStore` handles of the same projection never act on stale decisions.
 
 use super::{MAX_MERGED_SCAN, decode_inode_id};
-use crate::{branch::BranchOverlayView, projection::keys};
+use crate::{
+    branch::{BranchOverlayView, OverlayMutation},
+    projection::keys,
+};
 use contracts::{
     BlobPort, OperationAllocator,
     files::FilesError,
@@ -18,7 +21,11 @@ use contracts::{
     },
 };
 use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result};
-use std::{io::Cursor, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    io::Cursor,
+    sync::Arc,
+};
 use volume::Store;
 
 /// Borrowed store and durability dependencies for projection overlay metadata mutations.
@@ -74,7 +81,15 @@ pub(in crate::projection) fn write_file_overlay(
 
     let receipt = prepare_and_commit_blob(ctx.blob, ctx.allocator, record, inode_id, data)?;
     let new_span = ProjectedChunkSpan::from_receipt(offset, write_len, &receipt);
-    inode.spans = splice_spans(&inode.spans, new_span)?;
+    let new_spans = splice_spans(&inode.spans, new_span)?;
+    let retired_receipts = collect_superseded_overlay_receipts(
+        &view,
+        &record.projection_id,
+        inode_id,
+        &inode.spans,
+        &new_spans,
+    )?;
+    inode.spans = new_spans;
     inode.size_bytes = inode.size_bytes.max(write_end);
     inode.mtime_secs = now_secs;
 
@@ -82,7 +97,18 @@ pub(in crate::projection) fn write_file_overlay(
     let rkey =
         keys::proj_overlay_receipt_key(&record.projection_id, inode_id, receipt.operation_id.0);
     let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
-    mutation.write_batch(&[(&ikey, Some(&encoded_inode)), (&rkey, Some(&rpayload))])?;
+    let max_batch = mutation.max_batch_user_keys()?;
+    let inline_count = retired_receipts.len().min(max_batch.saturating_sub(2));
+    let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(2 + inline_count);
+    ops.push((&ikey, Some(&encoded_inode)));
+    ops.push((&rkey, Some(&rpayload)));
+    for retired in &retired_receipts[..inline_count] {
+        ops.push((retired.as_slice(), None));
+    }
+    mutation.write_batch(&ops)?;
+    if inline_count < retired_receipts.len() {
+        retire_overlay_receipt_keys(&mutation, &retired_receipts[inline_count..], max_batch)?;
+    }
     Ok(write_len)
 }
 
@@ -169,15 +195,21 @@ pub(in crate::projection) fn unlink_entry_overlay(
         }
     }
 
+    let max_batch = mutation.max_batch_user_keys()?;
     let rprefix = keys::proj_overlay_receipt_prefix(&record.projection_id, child_id);
-    let receipt_rows = collect_all_overlay_keys(&view, &rprefix)?;
+    let (receipt_rows, maybe_more) =
+        scan_overlay_receipt_batch(&view, &rprefix, max_batch.saturating_sub(2))?;
     let mut ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(2 + receipt_rows.len());
     ops.push((&dkey, None));
     ops.push((&ikey, None));
     for rkey in &receipt_rows {
         ops.push((rkey.as_slice(), None));
     }
-    mutation.write_batch(&ops)
+    mutation.write_batch(&ops)?;
+    if maybe_more {
+        retire_overlay_receipt_prefix(&view, &mutation, &rprefix, max_batch)?;
+    }
+    Ok(())
 }
 
 pub(in crate::projection) fn rename_entry_overlay(
@@ -219,9 +251,12 @@ pub(in crate::projection) fn rename_entry_overlay(
         ));
     }
 
+    let max_batch = mutation.max_batch_user_keys()?;
     let dst_dkey = keys::proj_dentry_key(&record.projection_id, dst_parent, dst_name)?;
     let mut replaced_ikey: Option<Vec<u8>> = None;
+    let mut replaced_receipt_prefix: Option<Vec<u8>> = None;
     let mut replaced_receipts: Vec<Vec<u8>> = Vec::new();
+    let mut maybe_more_receipts = false;
     if let Some(existing_raw) = view.get(&dst_dkey)? {
         let existing_id = decode_inode_id(&existing_raw)?;
         let existing_ikey = keys::proj_inode_key(&record.projection_id, existing_id);
@@ -243,10 +278,12 @@ pub(in crate::projection) fn rename_entry_overlay(
                 return Err(FilesError::NotEmpty.into());
             }
         }
-        replaced_receipts = collect_all_overlay_keys(
-            &view,
-            &keys::proj_overlay_receipt_prefix(&record.projection_id, existing_id),
-        )?;
+        let rprefix = keys::proj_overlay_receipt_prefix(&record.projection_id, existing_id);
+        let (inline_receipts, maybe_more) =
+            scan_overlay_receipt_batch(&view, &rprefix, max_batch.saturating_sub(4))?;
+        replaced_receipts = inline_receipts;
+        maybe_more_receipts = maybe_more;
+        replaced_receipt_prefix = Some(rprefix);
         replaced_ikey = Some(existing_ikey);
     }
 
@@ -267,7 +304,11 @@ pub(in crate::projection) fn rename_entry_overlay(
     for rkey in &replaced_receipts {
         ops.push((rkey.as_slice(), None));
     }
-    mutation.write_batch(&ops)
+    mutation.write_batch(&ops)?;
+    if maybe_more_receipts && let Some(ref rprefix) = replaced_receipt_prefix {
+        retire_overlay_receipt_prefix(&view, &mutation, rprefix, max_batch)?;
+    }
+    Ok(())
 }
 
 fn require_cow_branch(mode: &ProjectionMode) -> Result<&contracts::BranchId> {
@@ -373,29 +414,88 @@ pub(super) fn splice_spans(
     Ok(out)
 }
 
-fn collect_all_overlay_keys(view: &BranchOverlayView, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let rows = view.scan_merged(prefix, after.as_deref(), MAX_MERGED_SCAN)?;
-        if rows.is_empty() {
-            break;
-        }
-        let count = rows.len();
-        if let Some((last_key, _)) = rows.last() {
-            after = Some(last_key.clone());
-        }
-        for (key, _) in rows {
-            if !key.starts_with(prefix) {
-                return Ok(out);
-            }
-            out.push(key);
-        }
-        if count < MAX_MERGED_SCAN {
-            break;
+fn collect_superseded_overlay_receipts(
+    view: &BranchOverlayView,
+    projection_id: &ProjectionId,
+    inode_id: u64,
+    old_spans: &[ProjectedChunkSpan],
+    new_spans: &[ProjectedChunkSpan],
+) -> Result<Vec<Vec<u8>>> {
+    let mut live_overlay_ops = HashSet::with_capacity(new_spans.len());
+    for span in new_spans {
+        let (receipt, _) = span.decode_receipt()?;
+        if receipt.dataset_id == model::DatasetId::SYSTEM {
+            live_overlay_ops.insert(receipt.operation_id.0);
         }
     }
-    Ok(out)
+    let mut superseded_ops = BTreeSet::new();
+    for span in old_spans {
+        let (receipt, _) = span.decode_receipt()?;
+        if receipt.dataset_id == model::DatasetId::SYSTEM
+            && !live_overlay_ops.contains(&receipt.operation_id.0)
+        {
+            superseded_ops.insert(receipt.operation_id.0);
+        }
+    }
+    let mut retired = Vec::with_capacity(superseded_ops.len());
+    for op_id in superseded_ops {
+        let rkey = keys::proj_overlay_receipt_key(projection_id, inode_id, op_id);
+        if view.get(&rkey)?.is_some() {
+            retired.push(rkey);
+        }
+    }
+    Ok(retired)
+}
+
+fn scan_overlay_receipt_batch(
+    view: &BranchOverlayView,
+    prefix: &[u8],
+    limit: usize,
+) -> Result<(Vec<Vec<u8>>, bool)> {
+    let page_limit = limit.min(MAX_MERGED_SCAN);
+    if page_limit == 0 {
+        return Ok((Vec::new(), true));
+    }
+    let rows = view.scan_merged(prefix, None, page_limit)?;
+    let keys: Vec<Vec<u8>> = rows
+        .into_iter()
+        .take_while(|(key, _)| key.starts_with(prefix))
+        .map(|(key, _)| key)
+        .collect();
+    let maybe_more = keys.len() == page_limit;
+    Ok((keys, maybe_more))
+}
+
+fn retire_overlay_receipt_keys(
+    mutation: &OverlayMutation<'_>,
+    receipt_keys: &[Vec<u8>],
+    max_batch: usize,
+) -> Result<()> {
+    let chunk_size = max_batch.max(1);
+    for chunk in receipt_keys.chunks(chunk_size) {
+        let ops: Vec<(&[u8], Option<&[u8]>)> =
+            chunk.iter().map(|key| (key.as_slice(), None)).collect();
+        mutation.write_batch(&ops)?;
+    }
+    Ok(())
+}
+
+fn retire_overlay_receipt_prefix(
+    view: &BranchOverlayView,
+    mutation: &OverlayMutation<'_>,
+    prefix: &[u8],
+    max_batch: usize,
+) -> Result<()> {
+    let page_limit = max_batch.clamp(1, MAX_MERGED_SCAN);
+    loop {
+        let (keys, _) = scan_overlay_receipt_batch(view, prefix, page_limit)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<(&[u8], Option<&[u8]>)> =
+            keys.iter().map(|key| (key.as_slice(), None)).collect();
+        mutation.write_batch(&ops)?;
+    }
 }
 
 fn is_descendant_of(
@@ -432,3 +532,7 @@ fn join_child_path(parent_path: &str, name: &str) -> String {
         format!("{parent_path}/{name}")
     }
 }
+
+#[cfg(test)]
+#[path = "write_tests.rs"]
+mod tests;
