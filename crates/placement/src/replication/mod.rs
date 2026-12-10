@@ -72,6 +72,27 @@ pub struct ReplicaTarget {
 }
 
 impl ReplicaTarget {
+    /// Construct a healthy, non-draining local NVMe/Hot replica target for a single-node pool.
+    pub fn local(replica: ReplicaId, pool_id: &[u8; 16], capacity_bytes: u64) -> Self {
+        Self {
+            replica,
+            pool: model::hex::encode(pool_id),
+            node: "local".into(),
+            zone: None,
+            rack: None,
+            backing_devices: Vec::new(),
+            capacity_bytes,
+            unavailable_bytes: 0,
+            weight: default_weight(),
+            media_class: MediaClass::Nvme,
+            tier_role: TierRole::Hot,
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
+            draining: false,
+            unhealthy: false,
+        }
+    }
+
     pub fn free_bytes(&self) -> u64 {
         self.capacity_bytes.saturating_sub(self.unavailable_bytes)
     }

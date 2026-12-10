@@ -190,3 +190,49 @@ fn shard_replacement_and_json_entrypoints() -> Result<()> {
     assert!(legacy.zone.is_none() && legacy.labels.is_empty());
     Ok(())
 }
+
+#[test]
+fn local_replica_target_sets_canonical_defaults_and_validates_boundaries() {
+    let rep = replica(7);
+    let pool_id = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc,
+        0xfe,
+    ];
+    let capacity_bytes = 64 << 20;
+
+    let local = ReplicaTarget::local(rep, &pool_id, capacity_bytes);
+    assert_eq!(local.replica, rep);
+    assert_eq!(local.pool, "0123456789abcdef1032547698badcfe");
+    assert_eq!(local.node, "local");
+    assert_eq!(local.zone, None);
+    assert_eq!(local.rack, None);
+    assert!(local.backing_devices.is_empty());
+    assert_eq!(local.capacity_bytes, capacity_bytes);
+    assert_eq!(local.unavailable_bytes, 0);
+    assert_eq!(local.weight, 1);
+    assert_eq!(local.media_class, MediaClass::Nvme);
+    assert_eq!(local.tier_role, TierRole::Hot);
+    assert!(local.labels.is_empty());
+    assert_eq!(local.primary_affinity, default_primary_affinity());
+    assert!(!local.draining);
+    assert!(!local.unhealthy);
+    assert_eq!(local.free_bytes(), capacity_bytes);
+    assert!(local.validate().is_ok());
+
+    // Minimum positive capacity boundary passes validation.
+    assert!(ReplicaTarget::local(rep, &pool_id, 1).validate().is_ok());
+
+    // Failure paths: zero capacity, zero pool ID, and zero replica ID are rejected.
+    assert!(matches!(
+        ReplicaTarget::local(rep, &pool_id, 0).validate(),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ReplicaTarget::local(rep, &[0u8; 16], capacity_bytes).validate(),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ReplicaTarget::local(ReplicaId([0u8; 16]), &pool_id, capacity_bytes).validate(),
+        Err(Error::InvalidArgument(_))
+    ));
+}
