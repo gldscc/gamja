@@ -156,11 +156,14 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
     );
     let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
     let mut batch1 = group_commit::ArenaBatch::default();
-    batch1.push_ops(&[
-        KvOp::Put(b"zc/alpha", b"payload-alpha-zero-copy"),
-        KvOp::Put(b"zc/beta", b"payload-beta-zero-copy"),
-    ])?;
-    assert_eq!(batch1.slices.len(), 2);
+    batch1.push_ops(
+        &store.inner.budget,
+        &[
+            KvOp::Put(b"zc/alpha", b"payload-alpha-zero-copy"),
+            KvOp::Put(b"zc/beta", b"payload-beta-zero-copy"),
+        ],
+    )?;
+    assert_eq!(batch1.op_count(), 2);
     model.insert(
         b"zc/alpha".to_vec(),
         Some(b"payload-alpha-zero-copy".to_vec()),
@@ -197,10 +200,13 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
     }
 
     let mut batch2 = group_commit::ArenaBatch::default();
-    batch2.push_ops(&[
-        KvOp::Put(b"zc/alpha", b"updated-alpha"),
-        KvOp::Delete(b"zc/beta"),
-    ])?;
+    batch2.push_ops(
+        &store.inner.budget,
+        &[
+            KvOp::Put(b"zc/alpha", b"updated-alpha"),
+            KvOp::Delete(b"zc/beta"),
+        ],
+    )?;
     model.insert(b"zc/alpha".to_vec(), Some(b"updated-alpha".to_vec()));
     model.insert(b"zc/beta".to_vec(), None);
     let wal_bytes2 =
@@ -587,10 +593,13 @@ fn b9_post_wal_durability_never_returns_resource_exhausted_and_fences_lease_faul
         // post-WAL lease.resize failure must publish the committed overlay, fence
         // the Store, and return OutcomeUnknown (never retryable ResourceExhausted).
         let mut ops = group_commit::ArenaBatch::default();
-        ops.push_ops(&[
-            KvOp::Put(b"b9/owned/1", b"val-1"),
-            KvOp::Put(b"b9/owned/2", b"val-2"),
-        ])?;
+        ops.push_ops(
+            &store.inner.budget,
+            &[
+                KvOp::Put(b"b9/owned/1", b"val-1"),
+                KvOp::Put(b"b9/owned/2", b"val-2"),
+            ],
+        )?;
         let added = entry_charge(b"b9/owned/1".len(), Some(b"val-1"))
             + entry_charge(b"b9/owned/2".len(), Some(b"val-2"));
         let wal_bytes =

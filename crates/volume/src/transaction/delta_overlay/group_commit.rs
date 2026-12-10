@@ -7,20 +7,25 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use super::{KvCommitFailure, KvOp};
+use super::{KvCommitFailure, KvOp, state::OverlayLease};
 use crate::{
     Error, Limits, Result,
+    budget::{Budget, exhausted},
     transaction::{Inner, Store, fenced, lock_error, overlay_wal::MAX_WAL_FRAME_BODY},
 };
+
+type OpSlice = (u32, u32, bool);
 
 /// Contiguous byte-arena batch holding all coalesced `KvOp` payloads in a single
 /// `Vec<u8>` buffer alongside compact `(key_len, val_len, is_put)` slice descriptors (`SF-61`).
 #[derive(Default)]
 pub(super) struct ArenaBatch {
-    pub(super) arena: Vec<u8>,
-    pub(super) slices: Vec<(u32, u32, bool)>,
+    arena: Vec<u8>,
+    slices: Vec<OpSlice>,
     pub(super) pending_batches: usize,
     pub(super) has_control: bool,
+    // Declared after the buffers so their charge outlives their allocations.
+    lease: Option<OverlayLease>,
 }
 
 impl ArenaBatch {
@@ -32,29 +37,68 @@ impl ArenaBatch {
         self.slices.len()
     }
 
-    pub(super) fn push_ops(&mut self, ops: &[KvOp<'_>]) -> Result<()> {
-        self.slices.reserve(ops.len());
-        let additional: usize = ops
+    /// Append ops already validated at the Store entry point.
+    pub(super) fn push_ops(&mut self, budget: &Budget, ops: &[KvOp<'_>]) -> Result<()> {
+        let payload_bytes = ops
             .iter()
-            .map(|op| op.key().len() + op.value().map_or(0, <[u8]>::len))
-            .sum();
-        self.arena.reserve(additional);
+            .try_fold(0usize, |bytes, op| {
+                bytes
+                    .checked_add(op.key().len())?
+                    .checked_add(op.value().map_or(0, <[u8]>::len))
+            })
+            .ok_or_else(exhausted)?;
+        self.reserve(budget, payload_bytes, ops.len())?;
         for &op in ops {
             let key = op.key();
-            let key_len = u32::try_from(key.len())
-                .map_err(|_| Error::InvalidArgument("kv key exceeds u32".into()))?;
+            let key_len = key.len() as u32;
             self.arena.extend_from_slice(key);
             match op.value() {
                 Some(value) => {
-                    let val_len = u32::try_from(value.len())
-                        .map_err(|_| Error::InvalidArgument("kv value exceeds u32".into()))?;
                     self.arena.extend_from_slice(value);
-                    self.slices.push((key_len, val_len, true));
+                    self.slices.push((key_len, value.len() as u32, true));
                 }
                 None => self.slices.push((key_len, 0, false)),
             }
         }
-        self.pending_batches = self.pending_batches.saturating_add(1);
+        self.pending_batches += 1;
+        Ok(())
+    }
+
+    fn reserve(&mut self, budget: &Budget, payload_bytes: usize, op_count: usize) -> Result<()> {
+        let arena_capacity = growth_capacity(&self.arena, payload_bytes)?;
+        let slice_capacity = growth_capacity(&self.slices, op_count)?;
+        let slice_size = size_of::<OpSlice>();
+        let new_bytes = slice_capacity
+            .checked_mul(slice_size)
+            .and_then(|bytes| bytes.checked_add(arena_capacity))
+            .ok_or_else(exhausted)?;
+        if new_bytes == 0 {
+            return Ok(());
+        }
+
+        // Reserve both replacements while the old buffers are still charged.
+        // Allocation failure leaves the prior batch, its capacity and charge intact.
+        let mut growth_lease = OverlayLease::empty(budget)?;
+        growth_lease.resize(new_bytes)?;
+        let mut arena = allocate(arena_capacity)?;
+        let mut slices = allocate(slice_capacity)?;
+        let mut released = 0;
+        if arena_capacity != 0 {
+            arena.extend_from_slice(&self.arena);
+            released += self.arena.capacity();
+            self.arena = arena;
+        }
+        if slice_capacity != 0 {
+            slices.extend_from_slice(&self.slices);
+            released += self.slices.capacity() * slice_size;
+            self.slices = slices;
+        }
+        if let Some(lease) = &mut self.lease {
+            drop(lease.split(released));
+            lease.merge(growth_lease);
+        } else {
+            self.lease = Some(growth_lease);
+        }
         Ok(())
     }
 
@@ -74,6 +118,22 @@ impl ArenaBatch {
             }
         })
     }
+}
+
+fn growth_capacity<T>(buffer: &Vec<T>, additional: usize) -> Result<usize> {
+    let required = buffer.len().checked_add(additional).ok_or_else(exhausted)?;
+    if required <= buffer.capacity() {
+        return Ok(0);
+    }
+    Ok(required.max(buffer.capacity().checked_mul(2).ok_or_else(exhausted)?))
+}
+
+fn allocate<T>(capacity: usize) -> Result<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| exhausted())?;
+    Ok(buffer)
 }
 
 struct EpochSignal {
@@ -115,7 +175,7 @@ struct GroupQueue {
     pending_signal: Arc<EpochSignal>,
 }
 
-/// Leaf-locked group commit queue that coalesces concurrent `KvOp` writers into
+/// Group commit queue that coalesces concurrent `KvOp` writers into
 /// a single contiguous `OverlayWal` frame and single durable `sync_data` per epoch.
 pub(super) struct GroupCommitter {
     #[allow(clippy::disallowed_types)]
@@ -208,9 +268,11 @@ impl GroupCommitter {
         }
 
         let signal = Arc::clone(&queue.pending_signal);
+        // Budget reclamation only takes cache locks. All WAL/overlay state locks
+        // are acquired after releasing the group queue.
         queue
             .pending
-            .push_ops(ops)
+            .push_ops(&store.inner.budget, ops)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         queue.pending.has_control |= model::io::current() == model::io::Class::Control;
         queue.pending_added_bytes = queue.pending_added_bytes.saturating_add(added_bytes);
@@ -322,6 +384,164 @@ impl Drop for LeaderGuard<'_> {
 mod tests {
     use super::*;
     use model::ErrorKind;
+
+    use crate::{
+        budget::Class,
+        test_support::{create_store, open_store},
+    };
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn wait_for(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "group commit did not reach expected state"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn oversized_first_waiter_reserves_before_copy_and_commits_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::for_memory_budget(3 << 20)?;
+        let name = "group-commit-staging.img";
+        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+        store.set_overlay_flush_threshold_bytes(limits.memory_bytes)?;
+        store.inner.cache.clear();
+        let committer = &store.inner.delta_overlay.group_committer;
+        let budget = &store.inner.budget;
+        let key = b"ordered";
+        let second_key = b"atomic1";
+        let third_key = b"atomic2";
+        let value_len = committer.max_group_bytes / 3 - super::super::entry_charge(key.len(), None);
+        let staging = 3 * (key.len() + value_len + size_of::<OpSlice>()) + 1;
+
+        // The leader owns admission, but cannot reach its WAL append while state is locked.
+        let state = store.inner.delta_overlay.lock_state(&store.inner)?;
+        let leading_store = Arc::clone(&store);
+        let leader = thread::spawn(move || leading_store.put_kv(key, b"leader"));
+        wait_for(|| committer.is_leader_active());
+
+        let held = limits.memory_bytes - budget.stats().used_bytes - staging;
+        let mut pressure = budget.reserve(held + 1, Class::General)?;
+        let (sent, outcome) = mpsc::channel();
+        let rejected_store = Arc::clone(&store);
+        let rejected = thread::spawn(move || {
+            let value = vec![b'x'; value_len + 1];
+            let result = rejected_store
+                .begin_overlay_write_wait(TEST_TIMEOUT)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)
+                .and_then(|guard| {
+                    guard.commit_kv_ops(
+                        &[
+                            KvOp::Put(key, &value),
+                            KvOp::Put(second_key, &value[..value_len]),
+                            KvOp::Put(third_key, &value[..value_len]),
+                        ],
+                        TEST_TIMEOUT,
+                    )
+                });
+            sent.send(result).unwrap();
+        });
+        let error = outcome.recv_timeout(TEST_TIMEOUT).unwrap().unwrap_err();
+        rejected.join().unwrap();
+        assert!(!error.may_be_durable());
+        assert_eq!(error.error().kind(), ErrorKind::ResourceExhausted);
+        {
+            let queue = committer.lock_queue(&store.inner)?;
+            assert!(queue.leader_active);
+            assert_eq!(queue.pending.arena.capacity(), 0);
+            assert_eq!(queue.pending.slices.capacity(), 0);
+            assert_eq!(queue.pending_added_bytes, 0);
+            assert_eq!(queue.pending_wal_bytes, 0);
+        }
+
+        // At the exact staging budget the oversized waiter can enqueue the whole batch.
+        pressure.resize(held)?;
+        let accepted_store = Arc::clone(&store);
+        let oversized = thread::spawn(move || {
+            let value = vec![b'x'; value_len + 1];
+            accepted_store.commit_kv_ops(
+                &[
+                    KvOp::Put(key, &value),
+                    KvOp::Put(second_key, &value[..value_len]),
+                    KvOp::Put(third_key, &value[..value_len]),
+                ],
+                TEST_TIMEOUT,
+            )
+        });
+        wait_for(|| committer.pending_batches() == 1);
+        {
+            let queue = committer.lock_queue(&store.inner)?;
+            assert_eq!(queue.pending_added_bytes, committer.max_group_bytes + 1);
+            assert_eq!(queue.pending.lease.as_ref().unwrap().bytes(), staging);
+            assert_eq!(budget.stats().used_bytes, limits.memory_bytes);
+        }
+
+        let following_store = Arc::clone(&store);
+        let following = thread::spawn(move || following_store.put_kv(key, b"following"));
+        drop(pressure);
+        drop(state);
+        leader.join().unwrap()?;
+        oversized.join().unwrap()?;
+        following.join().unwrap()?;
+        assert_eq!(store.overlay_wal_sync_count()?, 3);
+        assert_eq!(store.get(key)?.as_deref(), Some(b"following".as_slice()));
+        let expected = vec![b'x'; value_len];
+        for key in [second_key, third_key] {
+            assert_eq!(store.get(key)?.as_deref(), Some(expected.as_slice()));
+        }
+
+        drop(store);
+        let reopened = open_store(dir.path(), name, limits);
+        assert_eq!(reopened.get(key)?.as_deref(), Some(b"following".as_slice()));
+        for key in [second_key, third_key] {
+            assert_eq!(reopened.get(key)?.as_deref(), Some(expected.as_slice()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_growth_preserves_existing_batch_and_its_charge() -> Result<()> {
+        let limits = Limits::for_memory_budget(3 << 20)?;
+        let budget = Budget::new(limits.clone())?;
+        let mut batch = ArenaBatch::default();
+        batch.push_ops(&budget, &[KvOp::Put(b"k", b"v")])?;
+        let initial_charge = 2 + size_of::<OpSlice>();
+        let replacement_charge = 2 * initial_charge;
+        let pressure = budget.reserve(
+            limits.memory_bytes - initial_charge - replacement_charge + 1,
+            Class::General,
+        )?;
+        assert_eq!(
+            batch
+                .push_ops(&budget, &[KvOp::Delete(b"k")])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ResourceExhausted
+        );
+        assert_eq!(batch.pending_batches, 1);
+        assert_eq!(batch.arena.as_slice(), b"kv");
+        assert_eq!(batch.op_count(), 1);
+        assert_eq!(batch.lease.as_ref().unwrap().bytes(), initial_charge);
+
+        drop(pressure);
+        batch.push_ops(&budget, &[KvOp::Delete(b"k")])?;
+        assert_eq!(batch.pending_batches, 2);
+        assert_eq!(batch.lease.as_ref().unwrap().bytes(), replacement_charge);
+        assert_eq!(budget.stats().used_bytes, replacement_charge);
+        drop(batch);
+        assert_eq!(budget.stats().used_bytes, 0);
+        Ok(())
+    }
 
     #[test]
     fn waiters_observe_exactly_the_leaders_failure() {
