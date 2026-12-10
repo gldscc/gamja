@@ -9,8 +9,10 @@ use std::{
 
 const RING_HEADER_MAGIC: &[u8; 8] = &model::binary::Magic::PoolTelemetryRingHeader.as_8();
 pub(super) const RING_HEADER_BYTES: usize = 64;
-pub(super) const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
+const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
 pub(super) const RECORD_HEADER_BYTES: usize = 56;
+/// Bytes retained between scan chunks so split magic values are not missed.
+pub(super) const RECORD_SCAN_OVERLAP_BYTES: usize = RECORD_MAGIC.len() - 1;
 
 pub(super) struct RingHeader {
     pub(super) capacity_bytes: u64,
@@ -22,7 +24,6 @@ pub(super) struct RingHeader {
 pub(super) struct ParsedRecordHeader {
     pub(super) seq: u64,
     pub(super) timestamp_ms: u64,
-    pub(super) payload_len: usize,
 }
 
 pub(super) fn validate_ring_payload(payload: &[u8], data_capacity: u64) -> Result<()> {
@@ -140,32 +141,163 @@ fn encode_record_header(
     hdr[4..12].copy_from_slice(&seq.to_le_bytes());
     hdr[12..20].copy_from_slice(&timestamp_ms.to_le_bytes());
     hdr[20..24].copy_from_slice(&payload_len.to_le_bytes());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&hdr[0..24]);
-    hasher.update(payload);
-    hdr[24..56].copy_from_slice(hasher.finalize().as_bytes());
+    let checksum = record_checksum(&hdr[..24], payload);
+    hdr[24..56].copy_from_slice(checksum.as_bytes());
     Ok(hdr)
 }
 
-pub(super) fn verify_record(hdr_bytes: &[u8], payload: &[u8]) -> Option<ParsedRecordHeader> {
-    if hdr_bytes.len() != RECORD_HEADER_BYTES || &hdr_bytes[0..4] != RECORD_MAGIC {
-        return None;
-    }
-    let seq = u64::from_le_bytes(hdr_bytes[4..12].try_into().ok()?);
-    let timestamp_ms = u64::from_le_bytes(hdr_bytes[12..20].try_into().ok()?);
-    let payload_len = u32::from_le_bytes(hdr_bytes[20..24].try_into().ok()?) as usize;
-    if seq == 0 || payload_len != payload.len() || payload_len > MAX_RING_RECORD_BYTES {
-        return None;
-    }
+fn record_checksum(prefix: &[u8], payload: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&hdr_bytes[0..24]);
+    hasher.update(prefix);
     hasher.update(payload);
-    if hasher.finalize().as_bytes() != &hdr_bytes[24..56] {
-        return None;
+    hasher.finalize()
+}
+
+pub(super) fn find_record_start(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(RECORD_MAGIC.len())
+        .position(|window| window == RECORD_MAGIC)
+}
+
+pub(super) struct RecordFrame<'a> {
+    pub(super) header: ParsedRecordHeader,
+    pub(super) payload: &'a [u8],
+    pub(super) end_abs: u64,
+}
+
+pub(super) enum RecordRead<'a> {
+    Valid(RecordFrame<'a>),
+    Corrupt,
+    // No later candidate can fit a complete header within this extent.
+    TruncatedHeader,
+}
+
+/// Reuses a single bounded payload buffer across candidate reads. A malformed
+/// frame within the scan extent is recoverable; actual file I/O errors propagate.
+pub(super) struct RecordReader {
+    payload: Vec<u8>,
+}
+
+impl RecordReader {
+    pub(super) fn new() -> Self {
+        Self {
+            payload: vec![0; MAX_RING_RECORD_BYTES],
+        }
     }
-    Some(ParsedRecordHeader {
-        seq,
-        timestamp_ms,
-        payload_len,
-    })
+
+    pub(super) fn read_at(
+        &mut self,
+        file: &mut File,
+        start: u64,
+        effective_len: u64,
+    ) -> Result<RecordRead<'_>> {
+        let remaining = effective_len.saturating_sub(start);
+        if remaining < RECORD_HEADER_BYTES as u64 {
+            return Ok(RecordRead::TruncatedHeader);
+        }
+
+        let mut hdr = [0u8; RECORD_HEADER_BYTES];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut hdr)?;
+        if &hdr[..4] != RECORD_MAGIC {
+            return Ok(RecordRead::Corrupt);
+        }
+        let seq = model::binary::read_u64_le(&hdr[4..12])?;
+        let timestamp_ms = model::binary::read_u64_le(&hdr[12..20])?;
+        let payload_len = model::binary::read_u32_le(&hdr[20..24])? as usize;
+        let frame_len = RECORD_HEADER_BYTES as u64 + payload_len as u64;
+        if seq == 0 || payload_len > MAX_RING_RECORD_BYTES || frame_len > remaining {
+            return Ok(RecordRead::Corrupt);
+        }
+
+        let payload = &mut self.payload[..payload_len];
+        file.read_exact(payload)?;
+        if record_checksum(&hdr[..24], payload).as_bytes() != &hdr[24..56] {
+            return Ok(RecordRead::Corrupt);
+        }
+
+        Ok(RecordRead::Valid(RecordFrame {
+            header: ParsedRecordHeader { seq, timestamp_ms },
+            payload,
+            end_abs: start + frame_len,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_reader_preserves_format_and_rejects_each_truncation_and_bit_flip() {
+        let payload = b"legacy telemetry";
+        let header = encode_record_header(7, 1234, payload).unwrap();
+        // Pin the pre-existing on-disk layout independently of the decoder.
+        assert_eq!(
+            &header[..24],
+            b"TR01\x07\0\0\0\0\0\0\0\xd2\x04\0\0\0\0\0\0\x10\0\0\0"
+        );
+        let mut checksum_input = header[..24].to_vec();
+        checksum_input.extend_from_slice(payload);
+        assert_eq!(&header[24..], blake3::hash(&checksum_input).as_bytes());
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(payload);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let mut reader = RecordReader::new();
+        let end = bytes.len() as u64;
+        {
+            let RecordRead::Valid(frame) = reader.read_at(&mut file, 0, end).unwrap() else {
+                panic!("existing frame failed to decode");
+            };
+            assert_eq!(frame.header.seq, 7);
+            assert_eq!(frame.header.timestamp_ms, 1234);
+            assert_eq!(frame.payload, payload);
+            assert_eq!(frame.end_abs, end);
+        }
+        for limit in 0..end {
+            assert!(
+                matches!(
+                    reader.read_at(&mut file, 0, limit).unwrap(),
+                    RecordRead::TruncatedHeader | RecordRead::Corrupt
+                ),
+                "truncation at {limit}"
+            );
+        }
+        for idx in 0..bytes.len() {
+            bytes[idx] ^= 1;
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(&bytes).unwrap();
+            assert!(
+                matches!(
+                    reader.read_at(&mut file, 0, end).unwrap(),
+                    RecordRead::Corrupt
+                ),
+                "corruption at {idx}"
+            );
+            bytes[idx] ^= 1;
+        }
+    }
+
+    #[test]
+    fn record_reader_rejects_invalid_sequence_and_oversized_declared_payload() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut reader = RecordReader::new();
+        let invalid_records = [
+            encode_record_header(0, 1234, &[]).unwrap(),
+            encode_record_header(1, 1234, &vec![0; MAX_RING_RECORD_BYTES + 1]).unwrap(),
+        ];
+        for header in invalid_records {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(&header).unwrap();
+            // An extent large enough to contain the declared frame must not
+            // bypass the cap (or cause an attempted oversized payload read).
+            let end = (RECORD_HEADER_BYTES + MAX_RING_RECORD_BYTES + 1) as u64;
+            file.set_len(end).unwrap();
+            assert!(matches!(
+                reader.read_at(&mut file, 0, end).unwrap(),
+                RecordRead::Corrupt
+            ));
+        }
+    }
 }

@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 //! Isolated branch overlay mutations (`put`, `put_receipt`, `delete`, `write_batch`).
+//!
+//! [`OverlayMutation`] is the single serialization authority for a branch overlay: it holds the
+//! process-wide per-branch overlay lock, so every handle of the same branch (and every projection
+//! mounted on it) serializes its read-modify-write from lookup through publication.
 
 use super::BranchOverlayView;
 use crate::branch::{
@@ -17,6 +21,7 @@ use contracts::{
     storage::{check_tkv1_transfer, tkv1_put_batch_bytes},
 };
 use model::{Error, PreparedReceipt, Result};
+use parking_lot::MutexGuard;
 use std::{collections::HashSet, hash::Hash};
 use volume::{KvOp, Snapshot, budget::WriteCost};
 
@@ -44,7 +49,7 @@ impl BranchOverlayView {
 
     /// Atomically apply a batch of puts (`Some(bytes)`) and deletes (`None`) into this branch's overlay.
     pub fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.write_batch_inner(ops.iter().copied(), false)
+        self.begin_mutation().write_batch(ops)
     }
 
     /// Preflight a replayable batch of distinct user keys before materializing any entries.
@@ -53,7 +58,34 @@ impl BranchOverlayView {
         &self,
         ops: impl ExactSizeIterator<Item = ([u8; N], Option<&'a [u8]>)> + Clone,
     ) -> Result<()> {
-        self.write_batch_inner(ops, true)
+        self.begin_mutation().write_batch_inner(ops, true)
+    }
+
+    /// Enter the exclusive mutation section of this branch overlay.
+    ///
+    /// Callers that derive a write from overlay reads (ID counters, span lists, dentries) must
+    /// perform those reads after entering the section and publish through
+    /// [`OverlayMutation::write_batch`] before dropping it. Overlay reads on `self` always take a
+    /// fresh store snapshot, so they observe every batch published before the section began.
+    /// The section is not re-entrant: never call [`Self::write_batch`] while holding it.
+    pub(crate) fn begin_mutation(&self) -> OverlayMutation<'_> {
+        OverlayMutation {
+            view: self,
+            _guard: lock_overlay(self.inner.branch_id()),
+        }
+    }
+}
+
+/// Exclusive per-branch overlay mutation section; see [`BranchOverlayView::begin_mutation`].
+pub(crate) struct OverlayMutation<'v> {
+    view: &'v BranchOverlayView,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl OverlayMutation<'_> {
+    /// Atomically publish a batch of puts (`Some(bytes)`) and deletes (`None`) under this section.
+    pub(crate) fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
+        self.write_batch_inner(ops.iter().copied(), false)
     }
 
     fn write_batch_inner<'a, K: AsRef<[u8]> + Copy + Eq + Hash>(
@@ -61,7 +93,8 @@ impl BranchOverlayView {
         ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)> + Clone,
         check_distinct_budget: bool,
     ) -> Result<()> {
-        let branch_id = self.inner.branch_id();
+        let view = self.view;
+        let branch_id = view.inner.branch_id();
         if branch_id.is_main() {
             return Err(Error::InvalidArgument(
                 "cannot write branch overlay on reserved 'main' branch".into(),
@@ -76,8 +109,7 @@ impl BranchOverlayView {
             }
         }
         let branch_id = branch_id.clone();
-        let _branch_guard = lock_overlay(&branch_id);
-        let store = self.inner.store();
+        let store = view.inner.store();
         let snap = store.snapshot()?;
         let mut meta = get_branch_from_snapshot(&snap, &branch_id)?;
         if meta.status != BranchStatus::Active {
@@ -106,7 +138,7 @@ impl BranchOverlayView {
                 has_children,
                 catalog_bytes,
                 store.limits().write_limit(),
-                self.bridge.tkv1_transfer_limit(),
+                view.bridge.tkv1_transfer_limit(),
             )?;
         }
         let mut added_keys = 0u64;
@@ -160,7 +192,7 @@ impl BranchOverlayView {
         kv_ops.push(KvOp::Put(meta_key.as_slice(), encoded_meta.as_slice()));
         kv_ops.push(KvOp::Put(state_key.as_slice(), encoded_state.as_slice()));
 
-        commit_kv_ops(store, self.bridge.as_ref(), &kv_ops)
+        commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)
     }
 }
 

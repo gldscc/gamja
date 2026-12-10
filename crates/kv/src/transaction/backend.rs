@@ -211,14 +211,10 @@ impl WriterBackend<'_> {
         Err(Error::Conflict("native facade transaction failed".into()))
     }
 
-    pub(super) fn commit_backend(self) -> Result<u64> {
+    pub(super) fn commit_backend(self) -> Result<()> {
         match self {
-            Self::Overlay(overlay) => {
-                let cow_gen = overlay.generation();
-                overlay.commit()?;
-                Ok(cow_gen)
-            }
-            Self::Native(transaction) => transaction.commit(),
+            Self::Overlay(overlay) => overlay.commit().map(drop),
+            Self::Native(transaction) => transaction.commit().map(drop),
         }
     }
 }

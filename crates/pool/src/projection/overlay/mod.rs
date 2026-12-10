@@ -4,11 +4,10 @@
 mod read;
 mod write;
 
+use branch::MAX_MERGED_SCAN;
 use model::{Error, Result};
 
-pub(super) const MAX_MERGED_SCAN: usize = 4096;
-
-pub(super) use read::{list_dir, list_dir_page, load_inode, lookup_child};
+pub(super) use read::{list_dir, list_dir_page, load_inode, lookup_child, verify_readable};
 pub(super) use write::{
     OverlayRename, OverlayStoreContext, OverlayWriteContext, create_entry_overlay,
     rename_entry_overlay, unlink_entry_overlay, write_file_overlay,
@@ -26,6 +25,7 @@ mod tests {
     use contracts::{
         BlobPort,
         branch::BranchId,
+        files::ROOT_INODE,
         unified_view::{
             CreateProjectionReq, MountProjectionSpec, ProjectedChunkSpan, ProjectedInodeKind,
             ProjectedSourceObject, ProjectionId, ProjectionMode, ProjectionRbacScope,
@@ -175,6 +175,82 @@ mod tests {
             ),
             (total_files, false, 1, "zzz-extra.txt", true, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cow_directory_pages_at_branch_merged_scan_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = Pool::create_image(
+            dir.path().join("proj-merged-scan-limit.img"),
+            64 << 20,
+            Limits::default(),
+        )?;
+        let (proj, store) = (pool.projection_store(), pool.raw_store());
+        let file_name = |i| format!("file-{i:016x}.txt");
+        let record = proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: ProjectionId::parse("merged-scan-limit")?,
+            export_path: "/cow".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "b".into(),
+                prefix: "p/".into(),
+            },
+            mode: ProjectionMode::CowBranchOverlay {
+                branch_id: BranchId::parse("merged-scan-limit")?,
+            },
+            rbac: rbac(),
+            entries: (0..MAX_MERGED_SCAN)
+                .map(|i| ProjectedSourceObject {
+                    logical_path: file_name(i),
+                    size_bytes: 0,
+                    chunks: Vec::new(),
+                })
+                .collect(),
+        }))?;
+
+        let exact = list_dir_page(&store, &record, ROOT_INODE, None, MAX_MERGED_SCAN)?;
+        assert!(exact.eof);
+        assert!(
+            exact
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .eq((0..MAX_MERGED_SCAN).map(file_name))
+        );
+
+        let durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort> =
+            std::sync::Arc::new(contracts::storage::NoopKvDurabilityPort);
+        let extra = create_entry_overlay(
+            OverlayStoreContext {
+                store: &store,
+                durability: &durability,
+            },
+            &record,
+            ROOT_INODE,
+            "zzz-extra.txt",
+            ProjectedInodeKind::File,
+            0o644,
+            100,
+        )?;
+
+        let first = list_dir_page(&store, &record, ROOT_INODE, None, MAX_MERGED_SCAN)?;
+        assert_eq!(first.entries, exact.entries);
+        assert!(!first.eof);
+        let tail = list_dir_page(
+            &store,
+            &record,
+            ROOT_INODE,
+            Some(&first.entries[MAX_MERGED_SCAN - 1].name),
+            MAX_MERGED_SCAN,
+        )?;
+        assert_eq!(tail.entries, vec![extra.clone()]);
+        assert!(tail.eof);
+
+        let combined = list_dir_page(&store, &record, ROOT_INODE, None, MAX_MERGED_SCAN + 1)?;
+        assert_eq!(combined.entries.len(), MAX_MERGED_SCAN + 1);
+        assert_eq!(combined.entries[..MAX_MERGED_SCAN], first.entries);
+        assert_eq!(combined.entries[MAX_MERGED_SCAN], extra);
+        assert!(combined.eof);
         Ok(())
     }
 }

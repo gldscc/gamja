@@ -18,7 +18,7 @@ use volume::{Snapshot, Store};
 /// Maximum nested parent branch chain depth supported by branch overlay views.
 pub const MAX_BRANCH_DEPTH: usize = 16;
 
-/// Maximum number of entries returned by [`OverlayView::scan_merged`].
+/// Maximum page size accepted by [`OverlayView::scan_merged`].
 pub const MAX_MERGED_SCAN: usize = 4096;
 
 /// Returns `true` when `selector` targets the live `"main"` trunk (`0ns` fast path).
@@ -500,7 +500,7 @@ impl OverlayView {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if limit == 0 || limit > MAX_MERGED_SCAN {
             return Err(Error::InvalidArgument(
-                "scan_merged limit must be within 1..=4096".into(),
+                format!("scan_merged limit must be within 1..={MAX_MERGED_SCAN}").into(),
             ));
         }
         let snap = self.store.snapshot()?;

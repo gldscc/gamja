@@ -52,6 +52,7 @@ pub struct EdgeProxy {
     upstreams: UpstreamEndpoints,
     limits: RouteLimits,
     control_allowed_cidrs: CidrSet,
+    id_vault_admin_cidrs: CidrSet,
     trusted_outer_cidrs: CidrSet,
     control_rate_limiter: IpRateLimiter,
     upstream_identity: Option<UpstreamTls>,
@@ -72,6 +73,7 @@ impl EdgeProxy {
             upstreams: cfg.upstreams.clone(),
             limits: cfg.limits,
             control_allowed_cidrs: CidrSet::new(cfg.control_allowed_cidrs.clone()),
+            id_vault_admin_cidrs: CidrSet::new(cfg.id_vault_admin_cidrs.clone()),
             trusted_outer_cidrs: CidrSet::new(cfg.trusted_outer_cidrs.clone()),
             control_rate_limiter: IpRateLimiter::new(cfg.rate_limit_config()),
             upstream_identity: upstream_tls_slot.map(UpstreamTls::new),
@@ -205,10 +207,12 @@ impl ProxyHttp for EdgeProxy {
         // Control-plane IP allowlist (403 fail-closed) and bounded per-IP rate limiter (429).
         // Derive the effective end-client IP from the trusted proxy chain while keeping
         // `ctx.peer_ip` as the direct TCP peer for `X-Forwarded-*` trust sanitization.
+        let mut control_client = None;
         if self.role == EdgeRole::Control {
             let incoming_xff = header_str(session.req_header(), "x-forwarded-for");
             let effective_ip =
                 resolve_effective_client_ip(ctx.peer_ip, &self.trusted_outer_cidrs, incoming_xff);
+            control_client = effective_ip;
             if !self
                 .control_allowed_cidrs
                 .allows_control_client(effective_ip)
@@ -253,6 +257,18 @@ impl ProxyHttp for EdgeProxy {
             }
             RouteTarget::Redirect { status, location } => {
                 write_simple_response(session, status, "", Some(location)).await?;
+                Ok(true)
+            }
+            RouteTarget::Proxy(service)
+                if !admits_control_service(
+                    self.role,
+                    service,
+                    &self.id_vault_admin_cidrs,
+                    control_client,
+                ) =>
+            {
+                self.metrics.inc_denied();
+                write_simple_response(session, 403, "forbidden\n", None).await?;
                 Ok(true)
             }
             RouteTarget::Proxy(service) => {
@@ -397,6 +413,21 @@ impl ProxyHttp for EdgeProxy {
 
 fn header_str<'a>(req: &'a RequestHeader, name: &str) -> Option<&'a str> {
     req.headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// id-vault management (vault lifecycle, IdP directory/settings, IAM) is internal-only: a
+/// `--role control` edge dials gamja-id only for an effective client inside the non-empty
+/// `id_vault_admin_cidrs` restricted entry point, so the public ingress (whose clients are
+/// never in it) is rejected fail-closed even while it serves the Admin Console.
+pub(crate) fn admits_control_service(
+    role: EdgeRole,
+    service: UpstreamService,
+    id_vault_admin_cidrs: &CidrSet,
+    client: Option<IpAddr>,
+) -> bool {
+    role != EdgeRole::Control
+        || service != UpstreamService::IdVault
+        || id_vault_admin_cidrs.restricts_to(client)
 }
 
 fn extract_request_host(req: &RequestHeader) -> Option<&str> {

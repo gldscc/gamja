@@ -1,13 +1,22 @@
 use super::{
     MAX_SMALL_BYTES, NativeBlob, StreamChunkBatcher, WRITER_WAIT,
-    batch::{release_extents, write_manifest},
+    batch::write_manifest,
     format::{Block, ManifestId, SharedManifest, Stage, StageKind},
     keys, read, stream_fastcdc_with_sketch,
 };
-use contracts::{BlobPort, slab::ExtentPtr};
+use contracts::{
+    BlobPort,
+    slab::{ExtentPtr, release_intent::build_release_intent_entry},
+};
 use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::io::{Read, Write};
 use volume::{Snapshot, Transaction};
+
+/// Upper bound on manifest blocks one aborted-cleanup transaction may delete.
+pub(super) const MAX_CLEANUP_BLOCKS: usize = 16;
+
+/// Durable release-intent domain for extents referenced by aborted native manifests.
+const ABORT_RELEASE_DOMAIN: &[u8] = b"pool-blob-abort-cleanup";
 
 pub struct Cleanup {
     pub removed_blocks: usize,
@@ -139,8 +148,15 @@ impl NativeBlob {
         self.cleanup(dataset, operation, limit)
     }
 
+    /// Delete one bounded batch of aborted manifest blocks.
+    ///
+    /// The extent references those blocks held are persisted as a durable slab release intent in
+    /// the same transaction that deletes them, then every pending intent is replayed through
+    /// `SlabPort::release_idempotent_batch` before its key is deleted. A crash or slab failure
+    /// after the commit therefore leaves the intent behind for the next replay instead of leaking
+    /// references, and replaying an intent never double-releases a shared extent.
     fn cleanup(&self, dataset: DatasetId, operation: OperationId, limit: usize) -> Result<Cleanup> {
-        if limit == 0 || limit > 16 {
+        if limit == 0 || limit > MAX_CLEANUP_BLOCKS {
             return Err(Error::InvalidArgument(
                 "native cleanup limit must contain 1..=16 blocks".into(),
             ));
@@ -182,11 +198,21 @@ impl NativeBlob {
             keys.push(key.clone());
         }
         drop(page);
-        for key in &keys {
-            tx.delete(key)?;
+        if keys.is_empty() {
+            tx.abort()?;
+        } else {
+            for key in &keys {
+                tx.delete(key)?;
+            }
+            if let Some((intent_key, intent_value)) =
+                build_release_intent_entry(ABORT_RELEASE_DOMAIN, &keys[0], &released_ptrs)?
+            {
+                tx.put(&intent_key, &intent_value)?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
-        release_extents(self.inner.slab.as_ref(), &released_ptrs);
+        // Also replays intents a previous interrupted batch committed but never released.
+        crate::gc::drain_slab_release_intents(&self.inner.store, self.inner.slab.as_ref())?;
         Ok(Cleanup {
             removed_blocks: keys.len(),
             more,
@@ -347,7 +373,9 @@ impl NativeBlob {
             tx.put(&keys::stage(dataset, operation), &stage.encode())?;
         }
         tx.commit()?;
-        self.cleanup(dataset, operation, 16)?;
+        // The decision is acknowledged only after this returns, so the unacknowledged outbox
+        // entry plus the durable ABORTED stage are the continuation for every remaining batch.
+        while self.cleanup(dataset, operation, MAX_CLEANUP_BLOCKS)?.more {}
         Ok(())
     }
 

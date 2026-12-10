@@ -9,8 +9,7 @@ use crate::{
 };
 use contracts::{ObjectService, table::PlatformTableClient};
 use http_body_util::BodyExt;
-use hyper::{Request, body::Incoming, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{Request, body::Incoming};
 use locks::{KeyedLockGuard, KeyedLockTable};
 use model::{DatasetId, Result as DomainResult};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};

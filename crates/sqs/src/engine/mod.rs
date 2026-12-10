@@ -62,6 +62,23 @@ pub(crate) enum QueueLifecycle {
     Deleting,
 }
 
+/// Per-queue lifecycle gate: `delete_serial` serializes concurrent deletes while `state` is held
+/// only for the brief tombstone/detach transition so concurrent callers fail closed immediately
+/// instead of blocking behind `QueueRuntime::fence_and_purge`.
+pub(crate) struct QueueLifecycleGate {
+    delete_serial: Mutex<()>,
+    pub(crate) state: parking_lot::RwLock<QueueLifecycle>,
+}
+
+impl QueueLifecycleGate {
+    fn new_active() -> Self {
+        Self {
+            delete_serial: Mutex::new(()),
+            state: parking_lot::RwLock::new(QueueLifecycle::Active),
+        }
+    }
+}
+
 /// Complete Gamja SQS storage-side engine.
 pub struct SqsEngine {
     pub(crate) config: SqsConfig,
@@ -71,7 +88,7 @@ pub struct SqsEngine {
     pub(crate) wheel: Arc<Mutex<TimingWheel>>,
     pub(crate) wheel_wake: Arc<Notify>,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) queue_locks: Mutex<HashMap<String, Arc<parking_lot::RwLock<QueueLifecycle>>>>,
+    pub(crate) queue_locks: Mutex<HashMap<String, Arc<QueueLifecycleGate>>>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
     pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
@@ -176,25 +193,25 @@ impl SqsEngine {
         engine
     }
 
-    /// Gracefully stop the background timing-wheel driver and any move tasks.
+    /// Stop the wheel driver and join it (no detach): on return the caller owns the wheel.
     pub async fn shutdown(&self) {
         let _ = self.stop_tx.send(true);
         self.wheel_wake.notify_waiters();
         let handle = self.timer_task.lock().take();
-        if let Some(h) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        if let Some(h) = handle
+            && let Err(err) = h.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
         }
     }
 
-    pub(crate) fn queue_lifecycle_lock(
-        &self,
-        pk: &str,
-    ) -> Arc<parking_lot::RwLock<QueueLifecycle>> {
+    pub(crate) fn queue_lifecycle_lock(&self, pk: &str) -> Arc<QueueLifecycleGate> {
         let mut locks = self.queue_locks.lock();
         Arc::clone(
             locks
                 .entry(pk.to_owned())
-                .or_insert_with(|| Arc::new(parking_lot::RwLock::new(QueueLifecycle::Active))),
+                .or_insert_with(|| Arc::new(QueueLifecycleGate::new_active())),
         )
     }
 
@@ -204,7 +221,7 @@ impl SqsEngine {
         f: impl FnOnce() -> SqsResult<T>,
     ) -> SqsResult<T> {
         let lifecycle = self.queue_lifecycle_lock(pk);
-        let lc_guard = lifecycle.read();
+        let lc_guard = lifecycle.state.read();
         if *lc_guard == QueueLifecycle::Deleting {
             return Err(SqsError::non_existent_queue());
         }
@@ -221,7 +238,7 @@ impl SqsEngine {
             }
         }
         let lifecycle = self.queue_lifecycle_lock(&queue.pk);
-        let lc_guard = lifecycle.read();
+        let lc_guard = lifecycle.state.read();
         if *lc_guard == QueueLifecycle::Deleting {
             return Err(SqsError::non_existent_queue());
         }
@@ -285,17 +302,32 @@ impl SqsEngine {
         let (ns, name) = contracts::sqs::parse_queue_url_parts(queue_url, "root")?;
         let pk = SqsCatalog::queue_pk(&ns, &name);
         let lifecycle = self.queue_lifecycle_lock(&pk);
-        let mut lc_guard = lifecycle.write();
+        let _del_guard = lifecycle.delete_serial.lock();
 
-        // 1. Persist durable `deleting = true` tombstone first so restarts and concurrent opens
-        //    fail closed immediately; if a prior delete failed mid-way, this returns the tombstone
-        //    so cleanup is retryable.
-        let queue = self.catalog.mark_queue_deleting_by_url(queue_url, "root")?;
-        *lc_guard = QueueLifecycle::Deleting;
+        // 1. Persist durable `deleting = true` tombstone and detach/fence any resident runtime
+        //    under `state.write()`, then release `state.write()` before waiting for in-flight
+        //    writers to drain so concurrent callers immediately observe `Deleting` and fail closed.
+        let (queue, resident) = {
+            let mut lc_guard = lifecycle.state.write();
+            if !self
+                .queue_locks
+                .lock()
+                .get(&pk)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &lifecycle))
+            {
+                return Err(SqsError::non_existent_queue());
+            }
+            let queue = self.catalog.mark_queue_deleting_by_url(queue_url, "root")?;
+            *lc_guard = QueueLifecycle::Deleting;
+            let resident = self.runtimes.lock().remove(&queue.pk);
+            if let Some(ref rt) = resident {
+                rt.mark_fenced();
+            }
+            (queue, resident)
+        };
 
-        // 2. Detach any resident runtime, fence all further durable writes, drain in-flight
-        //    writers, and purge all persisted messages + dedup entries + slab payloads.
-        let resident = self.runtimes.lock().remove(&queue.pk);
+        // 2. Drain in-flight writers on the detached runtime and purge all persisted messages,
+        //    dedup entries, and slab payloads.
         if let Some(rt) = resident {
             rt.fence_and_purge()?;
         } else {
@@ -317,10 +349,10 @@ impl SqsEngine {
         self.catalog
             .delete_queue_tombstone(&queue.pk, queue.generation)?;
 
-        // Detach the lifecycle lock entry while leaving `*lc_guard == Deleting` on this Arc so
-        // any concurrent opener waiting on the old Arc wakes up to `Deleting` and fails closed.
+        // Detach the lifecycle gate entry while leaving `*lifecycle.state == Deleting` on this Arc
+        // so any concurrent opener waiting on the old Arc wakes up to `Deleting` and fails closed.
         self.queue_locks.lock().remove(&queue.pk);
-        drop(lc_guard);
+        drop(_del_guard);
         Ok(())
     }
 
@@ -342,7 +374,8 @@ impl SqsEngine {
         Ok((queue, rt))
     }
 
-    pub(crate) fn drive_wheel_once(&self) {
+    /// Synchronously advance the timing wheel to the current clock and execute any due timer/redrive work.
+    pub fn drive_wheel_once(&self) {
         let due = self.wheel.lock().advance(self.clock.now_ms());
         if due.is_empty() {
             return;
@@ -558,7 +591,7 @@ impl Drop for SqsEngine {
 
 async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::Receiver<bool>) {
     loop {
-        let Some(engine) = weak.upgrade() else {
+        let Some(engine) = weak.upgrade().filter(|_| !*stop_rx.borrow_and_update()) else {
             return;
         };
         engine.drive_wheel_once();

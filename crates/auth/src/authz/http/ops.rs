@@ -1,8 +1,9 @@
 //! Authn/authz guards and mutation/explain/capabilities executors for `/auth/v1/authz/*`.
 
 use super::types::{
-    HttpCapabilitiesBody, HttpExplainBody, HttpNamespaceBody, HttpResourcePolicyBody, HttpRoleBody,
-    QueryOpts, validation_error_response,
+    HttpBoundaryBody, HttpCapabilitiesBody, HttpExplainBody, HttpNamespaceBody,
+    HttpResourcePolicyBody, HttpRoleBody, QueryOpts, dry_run_entity_reply, dry_run_namespace_reply,
+    validate_policy_or_lint_error,
 };
 use crate::{
     Authority,
@@ -10,7 +11,7 @@ use crate::{
         bootstrap::PolicyDocInput,
         types::{
             ActorAuthority, AuthzRequest, MutateReply, UpsertNamespaceInput, UpsertPolicyInput,
-            UpsertResourcePolicyInput, UpsertRoleInput, validate_policy_doc_and_lint,
+            UpsertResourcePolicyInput, UpsertRoleInput,
         },
     },
     http::wire,
@@ -18,7 +19,7 @@ use crate::{
 use bytes::Bytes;
 use contracts::authz::{
     AuthMethod, AuthenticatedPrincipalSpec, Decision, PolicyKind, Principal, PrincipalKind,
-    canonical_role_key, format_assumed_role_user_arn, lint_policy, parse_arn,
+    canonical_role_key, format_assumed_role_user_arn, parse_arn, validate_namespace,
 };
 use http::Response;
 use http_body_util::Full;
@@ -126,22 +127,15 @@ impl Authority {
             .map(PolicyDocInput::into_json_string)
             .transpose()?;
         let lint = if let Some(ref json_str) = boundary_json {
-            match validate_policy_doc_and_lint(json_str, PolicyKind::Boundary, opts.validate) {
+            match validate_policy_or_lint_error(json_str, PolicyKind::Boundary, opts.validate)? {
                 Ok(l) => l,
-                Err(_) if opts.validate => {
-                    return validation_error_response(lint_policy(json_str, PolicyKind::Boundary));
-                }
-                Err(e) => return Err(e),
+                Err(resp) => return Ok(resp),
             }
         } else {
             None
         };
         if opts.dry_run {
-            return wire::json(&serde_json::json!({
-                "dry_run": true,
-                "namespace": namespace,
-                "lint": lint,
-            }));
+            return dry_run_namespace_reply(&namespace, lint);
         }
         let store = self.authz_store().clone();
         let (item, epoch) = self
@@ -160,6 +154,36 @@ impl Authority {
         wire::json(&MutateReply { item, epoch, lint })
     }
 
+    pub(super) async fn exec_put_namespace_boundary(
+        &self,
+        actor: ActorAuthority,
+        namespace: String,
+        body: HttpBoundaryBody,
+        opts: &QueryOpts,
+    ) -> Result<Response<Full<Bytes>>> {
+        if !actor.is_root_admin {
+            return Err(Error::Unauthorized);
+        }
+        validate_namespace(&namespace)?;
+        let policy_json = body.policy_json.into_json_string()?;
+        let lint =
+            match validate_policy_or_lint_error(&policy_json, PolicyKind::Boundary, opts.validate)?
+            {
+                Ok(l) => l,
+                Err(resp) => return Ok(resp),
+            };
+        if opts.dry_run {
+            return dry_run_namespace_reply(&namespace, lint);
+        }
+        let store = self.authz_store().clone();
+        let (item, epoch) = self
+            .run_authz_blocking(move || {
+                store.set_namespace_boundary(&actor, &namespace, Some(policy_json))
+            })
+            .await?;
+        wire::json(&MutateReply { item, epoch, lint })
+    }
+
     pub(super) async fn exec_upsert_policy(
         &self,
         actor: ActorAuthority,
@@ -170,24 +194,16 @@ impl Authority {
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
         let policy_json = policy.into_json_string()?;
-        let lint =
-            match validate_policy_doc_and_lint(&policy_json, PolicyKind::Managed, opts.validate) {
-                Ok(l) => l,
-                Err(_) if opts.validate => {
-                    return validation_error_response(lint_policy(
-                        &policy_json,
-                        PolicyKind::Managed,
-                    ));
-                }
-                Err(e) => return Err(e),
-            };
+        let lint = match validate_policy_or_lint_error(
+            &policy_json,
+            PolicyKind::Managed,
+            opts.validate,
+        )? {
+            Ok(l) => l,
+            Err(resp) => return Ok(resp),
+        };
         if opts.dry_run {
-            return wire::json(&serde_json::json!({
-                "dry_run": true,
-                "namespace": namespace,
-                "name": name,
-                "lint": lint,
-            }));
+            return dry_run_entity_reply(&namespace, &name, lint);
         }
         let store = self.authz_store().clone();
         let (item, epoch) = self
@@ -220,32 +236,19 @@ impl Authority {
             .map(PolicyDocInput::into_json_string)
             .transpose()?;
         let lint =
-            match validate_policy_doc_and_lint(&trust_json, PolicyKind::RoleTrust, opts.validate) {
+            match validate_policy_or_lint_error(&trust_json, PolicyKind::RoleTrust, opts.validate)?
+            {
                 Ok(l) => l,
-                Err(_) if opts.validate => {
-                    return validation_error_response(lint_policy(
-                        &trust_json,
-                        PolicyKind::RoleTrust,
-                    ));
-                }
-                Err(e) => return Err(e),
+                Err(resp) => return Ok(resp),
             };
         if let Some(ref inline_str) = inline_json
-            && let Err(e) =
-                validate_policy_doc_and_lint(inline_str, PolicyKind::Inline, opts.validate)
+            && let Err(resp) =
+                validate_policy_or_lint_error(inline_str, PolicyKind::Inline, opts.validate)?
         {
-            if opts.validate {
-                return validation_error_response(lint_policy(inline_str, PolicyKind::Inline));
-            }
-            return Err(e);
+            return Ok(resp);
         }
         if opts.dry_run {
-            return wire::json(&serde_json::json!({
-                "dry_run": true,
-                "namespace": namespace,
-                "name": name,
-                "lint": lint,
-            }));
+            return dry_run_entity_reply(&namespace, &name, lint);
         }
         let store = self.authz_store().clone();
         let (item, epoch) = self
@@ -287,15 +290,10 @@ impl Authority {
     ) -> Result<Response<Full<Bytes>>> {
         let policy_json = body.policy_json.into_json_string()?;
         let lint =
-            match validate_policy_doc_and_lint(&policy_json, PolicyKind::Resource, opts.validate) {
+            match validate_policy_or_lint_error(&policy_json, PolicyKind::Resource, opts.validate)?
+            {
                 Ok(l) => l,
-                Err(_) if opts.validate => {
-                    return validation_error_response(lint_policy(
-                        &policy_json,
-                        PolicyKind::Resource,
-                    ));
-                }
-                Err(e) => return Err(e),
+                Err(resp) => return Ok(resp),
             };
         if opts.dry_run {
             return wire::json(&serde_json::json!({
