@@ -392,15 +392,6 @@ impl CellDurableStore {
         )
     }
 
-    pub fn update_message(&self, qhash: &[u8; 8], msg: &StoredMessageRecord) -> SqsResult<()> {
-        self.put_message(qhash, msg)
-    }
-
-    pub fn delete_message(&self, qhash: &[u8; 8], cell: u16, seq: u64) -> SqsResult<()> {
-        let mkey = msg_key(qhash, cell, seq);
-        self.commit_durable_kv_ops(u64::from_be_bytes(*qhash), &[KvOp::Delete(&mkey)])
-    }
-
     pub fn get_message(
         &self,
         qhash: &[u8; 8],

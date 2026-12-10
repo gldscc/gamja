@@ -4,7 +4,6 @@
 //! a retry with the same receipt re-attempts the durable operation.
 
 use super::super::{MsgState, NUM_CELLS, QueueRuntime, enqueue_ready_in_shard, wheel::TimerKind};
-use super::decode_receipt_handle;
 use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
 use std::sync::atomic::Ordering;
@@ -25,6 +24,7 @@ impl QueueRuntime {
         let _write_guard = self.acquire_write_guard()?;
         let (cell, seq, receipt_gen) = self.decode_own_receipt(receipt_handle)?;
         let cell_idx = (cell as usize) % NUM_CELLS;
+        let _op_guard = self.msg_ops.lock(cell_idx, seq);
         for _ in 0..MAX_GUARDED_ATTEMPTS {
             match self.check_receipt(cell_idx, seq, receipt_gen, false)? {
                 ReceiptCheck::Absent => return Ok(()),
@@ -63,6 +63,7 @@ impl QueueRuntime {
         }
         let (cell, seq, receipt_gen) = self.decode_own_receipt(receipt_handle)?;
         let cell_idx = (cell as usize) % NUM_CELLS;
+        let _op_guard = self.msg_ops.lock(cell_idx, seq);
         let new_deadline = self
             .clock
             .now_ms()
@@ -111,7 +112,9 @@ impl QueueRuntime {
         let Some(idx) = shard.msgs.get(&seq) else {
             return Ok(ReceiptCheck::Absent);
         };
-        if require_inflight && idx.state != MsgState::Inflight {
+        if require_inflight
+            && (idx.state != MsgState::Inflight || idx.visibility_timer_id.is_none())
+        {
             return Err(not_inflight());
         }
         if idx.receipt_gen != receipt_gen {
@@ -126,7 +129,13 @@ impl QueueRuntime {
 
     /// Publish a committed durable delete: drop the index and its timer. When the index moved
     /// to a newer receipt generation meanwhile, its owner reconciles on the durable miss.
-    fn forget_deleted(&self, queue: &QueueRecord, cell_idx: usize, seq: u64, receipt_gen: u64) {
+    pub(in crate::cell) fn forget_deleted(
+        &self,
+        queue: &QueueRecord,
+        cell_idx: usize,
+        seq: u64,
+        receipt_gen: u64,
+    ) {
         let mut shard = self.cells[cell_idx].lock();
         if shard
             .msgs
@@ -180,11 +189,15 @@ impl QueueRuntime {
         let Some(idx) = shard.msgs.get_mut(&seq) else {
             return Err(not_inflight());
         };
-        if idx.state != MsgState::Inflight || idx.receipt_gen != receipt_gen {
+        if idx.state != MsgState::Inflight
+            || idx.receipt_gen != receipt_gen
+            || idx.visibility_timer_id.is_none()
+        {
             // The prior visibility timeout already expired while the update was committing.
             return Err(not_inflight());
         }
         let old_timer = idx.visibility_timer_id.take();
+        idx.visible_at_ms = new_deadline;
         if visibility_timeout > 0 {
             let mut wheel = self.wheel.lock();
             idx.visibility_timer_id = Some(wheel.schedule(
@@ -228,4 +241,33 @@ fn not_inflight() -> SqsError {
         SqsErrorCode::MessageNotInflight,
         "The message referred to is not in flight",
     )
+}
+
+fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
+    let mut parts = handle.split(':');
+    let (Some(pk_hex), Some(cell_s), Some(seq_s), Some(gen_s), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(SqsError::receipt_invalid(
+            "The input receipt handle is invalid.",
+        ));
+    };
+    let pk_bytes = model::hex::decode_vec(pk_hex)
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let pk = String::from_utf8(pk_bytes)
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let cell = cell_s
+        .parse::<u16>()
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let seq = seq_s
+        .parse::<u64>()
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let receipt_gen = gen_s
+        .parse::<u64>()
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    Ok((pk, cell, seq, receipt_gen))
 }

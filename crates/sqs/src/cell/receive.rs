@@ -99,11 +99,30 @@ impl QueueRuntime {
                 );
             }
             for (idx_pos, (seq, mut receipt_gen, group_id)) in popped.iter().cloned().enumerate() {
+                let op_guard = self.msg_ops.lock(cell_idx, seq);
+                // Confirm the popped entry was not deleted before we entered the op gate
+                // (possible only for a prior VisibilityTimeout=0 receipt sharing `receipt_gen`).
+                {
+                    let mut shard = self.cells[cell_idx].lock();
+                    let still_ours = shard.msgs.get(&seq).is_some_and(|idx| {
+                        idx.state == MsgState::Inflight
+                            && idx.receipt_gen == receipt_gen
+                            && idx.visibility_timer_id.is_none()
+                    });
+                    if !still_ours {
+                        reservation.release_in_shard(&mut shard, 1);
+                        continue;
+                    }
+                }
                 // Every failure before this message's durable commit releases it and all later
                 // popped messages back to Ready untouched (`abort_uncommitted`).
-                let stored = match self.durable.get_message(&self.qhash, cell_idx as u16, seq) {
+                let stored = match self
+                    .durable
+                    .get_message_raw(&self.qhash, cell_idx as u16, seq)
+                {
                     Ok(stored) => stored,
                     Err(err) => {
+                        drop(op_guard);
                         let rest = &popped[idx_pos..];
                         return self.abort_uncommitted(
                             cell_idx,
@@ -115,53 +134,54 @@ impl QueueRuntime {
                         );
                     }
                 };
-                let Some(mut stored) = stored else {
-                    let mut shard = self.cells[cell_idx].lock();
-                    shard.msgs.remove(&seq);
-                    if queue.fifo
-                        && let Some(ref g) = group_id
-                        && let Some(lane) = shard.fifo_groups.get_mut(g)
-                    {
-                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                    }
-                    reservation.release_in_shard(&mut shard, 1);
-                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                let Some((mut stored, raw)) = stored else {
+                    self.drop_missing_inflight(
+                        cell_idx,
+                        queue.fifo,
+                        seq,
+                        group_id.as_deref(),
+                        &mut reservation,
+                    );
                     continue;
                 };
                 if stored.sent_ts_ms.saturating_add(retention_ms) <= now {
-                    if let Err(err) = self
-                        .durable
-                        .delete_message(&self.qhash, cell_idx as u16, seq)
-                    {
-                        // Preserve retry state without releasing the slab payload.
-                        let rest = &popped[idx_pos..];
-                        return self.abort_uncommitted(
-                            cell_idx,
-                            queue.fifo,
-                            rest,
-                            reservation,
-                            out,
-                            err,
-                        );
-                    }
-                    self.durable.release_payload(&stored.payload);
-                    {
-                        let mut shard = self.cells[cell_idx].lock();
-                        shard.msgs.remove(&seq);
-                        if queue.fifo
-                            && let Some(ref g) = group_id
-                            && let Some(lane) = shard.fifo_groups.get_mut(g)
-                        {
-                            lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                    let deleted = match self.durable.delete_message_if_eq(
+                        &self.qhash,
+                        cell_idx as u16,
+                        seq,
+                        &raw,
+                    ) {
+                        Ok(deleted) => deleted,
+                        Err(err) => {
+                            // Preserve retry state without releasing the slab payload.
+                            drop(op_guard);
+                            let rest = &popped[idx_pos..];
+                            return self.abort_uncommitted(
+                                cell_idx,
+                                queue.fifo,
+                                rest,
+                                reservation,
+                                out,
+                                err,
+                            );
                         }
-                        reservation.release_in_shard(&mut shard, 1);
+                    };
+                    if deleted {
+                        self.durable.release_payload(&stored.payload);
                     }
-                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    self.drop_missing_inflight(
+                        cell_idx,
+                        queue.fifo,
+                        seq,
+                        group_id.as_deref(),
+                        &mut reservation,
+                    );
                     continue;
                 }
                 let body = match self.durable.load_payload(&stored.payload) {
                     Ok(body) => body,
                     Err(err) => {
+                        drop(op_guard);
                         let rest = &popped[idx_pos..];
                         return self.abort_uncommitted(
                             cell_idx,
@@ -211,41 +231,93 @@ impl QueueRuntime {
                     .try_admit(&candidate)
                     .map_err(SqsError::from_model_error);
                 let committed = match admitted {
-                    Ok(true) => self.durable.update_message(&self.qhash, &stored),
+                    Ok(true) => self
+                        .durable
+                        .update_message_if_eq(&self.qhash, &stored, &raw),
                     Ok(false) => Err(SqsError::over_limit(
                         "SQS message exceeds ReceiveMessage RPC response memory/wire budget",
                     )),
                     Err(err) => Err(err),
                 };
-                if let Err(err) = committed {
-                    let rest = &popped[idx_pos..];
-                    return self.abort_uncommitted(
-                        cell_idx,
-                        queue.fifo,
-                        rest,
-                        reservation,
-                        out,
-                        err,
-                    );
+                match committed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Record disappeared or changed beneath us (e.g. external writer);
+                        // never resurrect a deleted record.
+                        match self
+                            .durable
+                            .get_message_raw(&self.qhash, cell_idx as u16, seq)
+                        {
+                            Ok(None) => {
+                                self.drop_missing_inflight(
+                                    cell_idx,
+                                    queue.fifo,
+                                    seq,
+                                    group_id.as_deref(),
+                                    &mut reservation,
+                                );
+                                continue;
+                            }
+                            Ok(Some(_)) => {
+                                drop(op_guard);
+                                let rest = &popped[idx_pos..];
+                                return self.abort_uncommitted(
+                                    cell_idx,
+                                    queue.fifo,
+                                    rest,
+                                    reservation,
+                                    out,
+                                    SqsError::internal(
+                                        "ReceiveMessage lost guarded commit to concurrent record rewrite",
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                drop(op_guard);
+                                let rest = &popped[idx_pos..];
+                                return self.abort_uncommitted(
+                                    cell_idx,
+                                    queue.fifo,
+                                    rest,
+                                    reservation,
+                                    out,
+                                    err,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        drop(op_guard);
+                        let rest = &popped[idx_pos..];
+                        return self.abort_uncommitted(
+                            cell_idx,
+                            queue.fifo,
+                            rest,
+                            reservation,
+                            out,
+                            err,
+                        );
+                    }
                 }
 
                 // Durable commit point: publish the receive to the runtime (timer or Ready lane).
-
                 if vis_timeout == 0 {
                     let mut shard = self.cells[cell_idx].lock();
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
                         idx.receipt_gen = idx.receipt_gen.saturating_add(1);
                         receipt_gen = idx.receipt_gen;
                         idx.state = MsgState::Ready;
+                        idx.visible_at_ms = vis_deadline;
                         if queue.fifo
                             && let Some(ref g) = group_id
                             && let Some(lane) = shard.fifo_groups.get_mut(g)
                         {
                             lane.inflight_count = lane.inflight_count.saturating_sub(1);
                         }
+                        enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
                     }
-                    enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
                     reservation.release_in_shard(&mut shard, 1);
+                    drop(shard);
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     self.ready_count.fetch_add(1, Ordering::Relaxed);
                     self.waiters.notify_waiters();
@@ -254,28 +326,66 @@ impl QueueRuntime {
                             encode_receipt_handle(&self.pk, cell_idx as u16, seq, receipt_gen);
                     }
                 } else {
-                    let mut w = self.wheel.lock();
-                    let tid = w.schedule(
-                        vis_deadline,
-                        self.pk.clone(),
-                        cell_idx as u16,
-                        seq,
-                        receipt_gen,
-                        TimerKind::VisibilityExpire,
-                    );
-                    drop(w);
                     let mut shard = self.cells[cell_idx].lock();
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
+                        let tid = self.wheel.lock().schedule(
+                            vis_deadline,
+                            self.pk.clone(),
+                            cell_idx as u16,
+                            seq,
+                            receipt_gen,
+                            TimerKind::VisibilityExpire,
+                        );
                         idx.visibility_timer_id = Some(tid);
+                        idx.visible_at_ms = vis_deadline;
                     }
                     reservation.release_in_shard(&mut shard, 1);
+                    drop(shard);
                     self.wheel_wake.notify_one();
                 }
 
+                drop(op_guard);
                 out.push(candidate);
             }
         }
         Ok(out)
+    }
+
+    fn drop_missing_inflight(
+        &self,
+        cell_idx: usize,
+        fifo: bool,
+        seq: u64,
+        group_id: Option<&str>,
+        reservation: &mut TentativePopGuard<'_>,
+    ) {
+        let mut notify_fifo = false;
+        let removed = {
+            let mut shard = self.cells[cell_idx].lock();
+            let existed = shard.msgs.remove(&seq).is_some();
+            if existed
+                && fifo
+                && let Some(g) = group_id
+                && let Some(lane) = shard.fifo_groups.get_mut(g)
+            {
+                lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                if lane.inflight_count == 0
+                    && (!lane.ready.is_empty()
+                        || shard.spill_cursor_seq.is_some()
+                        || shard.delayed_retry_seq.is_some())
+                {
+                    notify_fifo = true;
+                }
+            }
+            reservation.release_in_shard(&mut shard, 1);
+            existed
+        };
+        if removed {
+            self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        if notify_fifo {
+            self.waiters.notify_waiters();
+        }
     }
 
     /// Single failure exit of `try_receive`: release every popped-but-uncommitted message back to
@@ -412,35 +522,6 @@ fn encode_receipt_handle(pk: &str, cell: u16, seq: u64, receipt_gen: u64) -> Str
         seq,
         receipt_gen
     )
-}
-
-fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
-    let mut parts = handle.split(':');
-    let (Some(pk_hex), Some(cell_s), Some(seq_s), Some(gen_s), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return Err(SqsError::receipt_invalid(
-            "The input receipt handle is invalid.",
-        ));
-    };
-    let pk_bytes = model::hex::decode_vec(pk_hex)
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let pk = String::from_utf8(pk_bytes)
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let cell = cell_s
-        .parse::<u16>()
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let seq = seq_s
-        .parse::<u64>()
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let receipt_gen = gen_s
-        .parse::<u64>()
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    Ok((pk, cell, seq, receipt_gen))
 }
 
 fn build_system_attributes(msg: &StoredMessageRecord, fifo: bool) -> BTreeMap<String, String> {
