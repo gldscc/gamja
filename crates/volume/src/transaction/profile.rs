@@ -115,15 +115,22 @@ impl Store {
         profile: &StoreRuntimeProfile,
     ) -> Result<Self> {
         profile.validate()?;
-        let store = Self::new(group, limits)?;
-        store.apply_runtime_profile(profile)?;
+        let store =
+            Self::new_with_overlay_threshold(group, limits, profile.per_shard_memtable_budget)?;
+        store.apply_non_memtable_profile_settings(profile)?;
         Ok(store)
     }
 
-    /// Apply a canonical [`StoreRuntimeProfile`] to a newly opened [`Store`] before serving.
+    /// Configure an already constructed [`Store`] for serving.
+    ///
+    /// Use [`Self::new_with_profile`] or [`Self::open_with_profile`] to configure recovery.
     pub fn apply_runtime_profile(&self, profile: &StoreRuntimeProfile) -> Result<()> {
         profile.validate()?;
         self.set_overlay_flush_threshold_bytes(profile.per_shard_memtable_budget)?;
+        self.apply_non_memtable_profile_settings(profile)
+    }
+
+    fn apply_non_memtable_profile_settings(&self, profile: &StoreRuntimeProfile) -> Result<()> {
         self.set_wal_group_commit_max(profile.wal_group_commit_max)?;
         if let Some(admission) = &profile.node_journal_admission {
             self.attach_node_journal_admission(Arc::clone(admission))?;
