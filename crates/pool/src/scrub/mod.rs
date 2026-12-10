@@ -275,17 +275,25 @@ impl BitRotScrubber {
     /// Run one bounded `P2` scrub pass over Tier 2 `SlabFabric` shards, verifying BLAKE3
     /// digests against `StripeRecord.shard_digests` (`ct_eq`) and repairing silently bit-rotted
     /// shards via `crates/erasure` reconstruction + `ShardTransport::repair_range`.
-    pub fn scrub_tier2_stripes(&self, fabric: &SlabFabric) -> Result<ScrubReport> {
+    /// The caller supplies the scope's live admission predicate, evaluated only
+    /// after acquiring the Tier 2 progress lock.
+    pub fn scrub_tier2_stripes(
+        &self,
+        fabric: &SlabFabric,
+        eligible: impl FnOnce() -> bool,
+    ) -> Result<ScrubReport> {
         io::with_class(io::Class::Background, || {
-            self.scrub_tier2_stripes_inner(fabric)
+            self.scrub_tier2_stripes_inner(fabric, eligible)
         })
     }
 
-    /// Run both local extent scrubbing and (when provided) Tier 2 `SlabFabric` scrubbing in one tick.
+    /// Run both local extent scrubbing and (when provided) standalone Tier 2
+    /// `SlabFabric` scrubbing in one tick. Node-wide callers supply their own
+    /// admission predicate to `scrub_tier2_stripes` instead.
     pub fn scrub_once(&self, fabric: Option<&SlabFabric>) -> Result<ScrubReport> {
         let mut combined = self.scrub_extents()?;
         if let Some(fabric) = fabric {
-            combined.merge(self.scrub_tier2_stripes(fabric)?);
+            combined.merge(self.scrub_tier2_stripes(fabric, || true)?);
         }
         Ok(combined)
     }

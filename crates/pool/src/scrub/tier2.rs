@@ -38,11 +38,17 @@ impl Tier2Counts {
 }
 
 impl BitRotScrubber {
-    pub(super) fn scrub_tier2_stripes_inner(&self, fabric: &SlabFabric) -> Result<ScrubReport> {
+    pub(super) fn scrub_tier2_stripes_inner(
+        &self,
+        fabric: &SlabFabric,
+        eligible: impl FnOnce() -> bool,
+    ) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
         // Serialize Tier 2 ticks so each stripe contributes to the pass exactly once.
+        // This scope belongs to the fabric, not the local Store: individual shard
+        // availability is checked by the fabric transport.
         let mut progress = self.tier2_progress.lock();
-        if self.store.is_fenced() || self.store.is_draining() {
+        if !eligible() {
             return Ok(report);
         }
 
