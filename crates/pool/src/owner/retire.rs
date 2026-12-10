@@ -32,9 +32,26 @@ impl Pool {
         self.metadata.evict_dataset(dataset);
     }
 
+    fn ensure_outbox_drained(&self, dataset: DatasetId) -> Result<()> {
+        if self.metadata.has_dataset_outbox_entries(dataset)? {
+            return Err(model::Error::Conflict(
+                "cannot discard dataset blob state while deferred decision notifications remain in outbox"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Purge up to `limit` deferred decision notifications in `OUTBOX` for `dataset` before
+    /// discarding any objects, blobs, or operation history.
+    pub fn purge_dataset_outbox_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+        self.metadata.purge_dataset_outbox_batch(dataset, limit)
+    }
+
     /// Drain up to `limit` live objects from `dataset` and synchronously reclaim their blob
     /// manifests and slab `ExtentPtr`s.
     pub fn drain_dataset_objects_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+        self.ensure_outbox_drained(dataset)?;
         let limit = limit.clamp(1, 64);
         let page = self.metadata.list_objects(dataset, "", None, limit)?;
         let mut drained = 0usize;
@@ -62,6 +79,7 @@ impl Pool {
     /// Purge up to `limit` remaining `NativeBlob` manifest/stage/retired entries for `dataset`,
     /// releasing any referenced slab `ExtentPtr`s.
     pub fn purge_dataset_blobs_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+        self.ensure_outbox_drained(dataset)?;
         self.blob.purge_dataset_batch(dataset, limit)
     }
 
@@ -184,5 +202,53 @@ mod tests {
             0,
             "all slab refcounts must drop to 0 immediately on final close"
         );
+    }
+
+    #[test]
+    fn blob_purge_and_object_drain_refuse_pending_outbox_until_drained() -> Result<()> {
+        use contracts::{DecisionOutbox, MetadataPort};
+        use model::UploadRequest;
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("retire-outbox-guard.img");
+        let pool = Pool::create_image(&img, 32 << 20, volume::Limits::default())?;
+        let (meta, blob) = (pool.metadata(), pool.blob());
+        let (retiring_ds, live_ds) = (DatasetId(10), DatasetId(20));
+
+        for ds in [retiring_ds, live_ds] {
+            let req = UploadRequest {
+                dataset_id: ds,
+                operation_id: meta.allocate_operation(ds)?,
+                key: "obj".into(),
+                expected_generation: 0,
+            };
+            meta.begin_upload(&req)?;
+            let receipt = blob.prepare(ds, req.operation_id, &mut Cursor::new(b"payload"))?;
+            meta.commit_upload(&req, &receipt)?;
+        }
+
+        // Guard fails closed while deferred outbox notifications still reference `retiring_ds`.
+        assert!(matches!(
+            pool.drain_dataset_objects_batch(retiring_ds, 16),
+            Err(model::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            pool.purge_dataset_blobs_batch(retiring_ds, 16),
+            Err(model::Error::Conflict(_))
+        ));
+        assert!(blob.dataset_key_count(retiring_ds)? > 0);
+
+        // Purging only `retiring_ds`'s outbox unblocks retirement without touching `live_ds`.
+        assert_eq!(pool.purge_dataset_outbox_batch(retiring_ds, 16)?, 1);
+        assert_eq!(pool.purge_dataset_outbox_batch(retiring_ds, 16)?, 0);
+        assert!(meta.has_dataset_outbox_entries(live_ds)?);
+        assert_eq!(meta.scan_outbox(None, 16)?.len(), 1);
+
+        assert_eq!(pool.drain_dataset_objects_batch(retiring_ds, 16)?, 1);
+        assert_eq!(pool.purge_dataset_blobs_batch(retiring_ds, 16)?, 0);
+        assert_eq!(blob.dataset_key_count(retiring_ds)?, 0);
+        assert!(meta.has_dataset_outbox_entries(live_ds)?);
+        Ok(())
     }
 }

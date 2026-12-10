@@ -75,6 +75,11 @@ impl Catalog {
 
         match retired.phase {
             RetirePhase::DrainPayload => {
+                let outbox_purged = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
+                if outbox_purged > 0 {
+                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                    return Ok(true);
+                }
                 if retired.kind == RetireKind::Share {
                     if pool.contains_filesystem(ds)? {
                         let fs = if self.root_nfs_dataset == Some(ds.0) {
@@ -112,6 +117,11 @@ impl Catalog {
                 }
             }
             RetirePhase::PurgeMetadata => {
+                let outbox_deleted = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
+                if outbox_deleted > 0 {
+                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                    return Ok(true);
+                }
                 let blob_deleted = pool.purge_dataset_blobs_batch(ds, RETIRE_KV_BATCH)?;
                 let meta_deleted = pool.purge_dataset_metadata_batch(ds, RETIRE_KV_BATCH)?;
                 if blob_deleted == 0 && meta_deleted == 0 {
@@ -340,6 +350,205 @@ mod tests {
             creation_token: None,
         })?;
         assert_ne!(recreated.dataset, bucket.dataset);
+        Ok(())
+    }
+
+    fn enqueue_deferred_commit(
+        owner: &pool::approval::Owner,
+        dataset: DatasetId,
+        key: &str,
+        body: &[u8],
+    ) -> Result<(model::OperationId, model::PreparedReceipt)> {
+        use contracts::{BlobPort, MetadataPort, NamespacePort};
+        let meta = owner.pool().metadata();
+        let blob = owner.pool().blob();
+        let req = model::UploadRequest {
+            dataset_id: dataset,
+            operation_id: meta.allocate_operation(dataset)?,
+            key: key.into(),
+            expected_generation: 0,
+        };
+        meta.begin_upload(&req)?;
+        let receipt = blob.prepare(dataset, req.operation_id, &mut std::io::Cursor::new(body))?;
+        meta.commit_upload(&req, &receipt)?;
+        Ok((req.operation_id, receipt))
+    }
+
+    fn enqueue_deferred_abort(
+        owner: &pool::approval::Owner,
+        dataset: DatasetId,
+        key: &str,
+        body: &[u8],
+    ) -> Result<model::OperationId> {
+        use contracts::{BlobPort, MetadataPort, NamespacePort};
+        let meta = owner.pool().metadata();
+        let blob = owner.pool().blob();
+        let req = model::UploadRequest {
+            dataset_id: dataset,
+            operation_id: meta.allocate_operation(dataset)?,
+            key: key.into(),
+            expected_generation: 0,
+        };
+        meta.begin_upload(&req)?;
+        blob.prepare(dataset, req.operation_id, &mut std::io::Cursor::new(body))?;
+        meta.abort_upload(dataset, req.operation_id)?;
+        Ok(req.operation_id)
+    }
+
+    #[test]
+    fn retirement_with_deferred_decisions_reopens_at_every_boundary_and_replays_unrelated()
+    -> Result<()> {
+        use contracts::DecisionOutbox;
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("retire-deferred-replay.img");
+        drop(pool::Pool::create_image(
+            &img,
+            32 << 20,
+            volume::Limits::default(),
+        )?);
+        let (mut owner, mut approval, mut catalog) = open_catalog(&img)?;
+
+        // 1. Live unrelated bucket that receives fresh deferred decisions at every boundary.
+        let live_bucket = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "live-bucket".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        let live_ds = DatasetId(live_bucket.dataset);
+
+        // 2. Retiring bucket: deferred commit (object deleted before bucket delete) + deferred abort.
+        let retiring_bucket = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "retiring-bucket".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        let b_ds = DatasetId(retiring_bucket.dataset);
+        enqueue_deferred_commit(&owner, b_ds, "deleted-after-deferred", b"bucket-body")?;
+        owner.user_objects().delete_object(
+            b_ds,
+            "deleted-after-deferred",
+            model::ObjectCondition::Any,
+        )?;
+        enqueue_deferred_abort(&owner, b_ds, "aborted-upload", b"aborted-body")?;
+        catalog.delete(Kind::Bucket, "retiring-bucket", retiring_bucket.revision)?;
+
+        // 3. Retiring registry dataset: multi-batch (> RETIRE_KV_BATCH) deferred commits + abort.
+        let reg_ds = DatasetId(8888);
+        for i in 0..(RETIRE_KV_BATCH + 2) {
+            enqueue_deferred_commit(&owner, reg_ds, &format!("blob-{i}"), b"reg-body")?;
+        }
+        enqueue_deferred_abort(&owner, reg_ds, "reg-abort", b"reg-abort-body")?;
+        catalog.retire_registry_dataset(reg_ds)?;
+
+        // Step through every retirement boundary, injecting a deferred decision on `live_ds`
+        // before each crash/reopen and verifying reopen succeeds and replays `live_ds`.
+        let mut step = 0usize;
+        loop {
+            let live_key = format!("live-step-{step}");
+            let (live_op, _) = enqueue_deferred_commit(&owner, live_ds, &live_key, b"live-data")?;
+
+            let advanced = catalog.retire_step_once()?;
+            drop(catalog);
+            drop(approval);
+            drop(owner);
+
+            let (next_owner, next_approval, next_catalog) = open_catalog(&img)?;
+            owner = next_owner;
+            approval = next_approval;
+            catalog = next_catalog;
+
+            // Unrelated live dataset decision MUST have replayed and cleared outbox on reopen.
+            assert!(
+                owner.pool().metadata().scan_outbox(None, 128)?.is_empty(),
+                "outbox must be drained after reopen at boundary {step}"
+            );
+            let mut cursor = None;
+            let mut found_kind = None;
+            loop {
+                let page = owner.pool().blob().scan_stages(cursor, 128)?;
+                if let Some(stage) = page
+                    .stages
+                    .iter()
+                    .find(|s| s.dataset_id == live_ds && s.operation_id == live_op)
+                {
+                    found_kind = Some(stage.kind);
+                    break;
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(found_kind, Some(pool::blob::StageKind::Committed));
+
+            if !advanced {
+                break;
+            }
+            step += 1;
+            assert!(step < 64, "retirement did not converge within 64 steps");
+        }
+
+        assert!(step >= 4, "expected multiple retirement boundaries");
+        for ds in [b_ds, reg_ds] {
+            let counts = owner.pool().dataset_residual_counts(ds)?;
+            assert!(
+                counts.is_zero(),
+                "retiring dataset {ds:?} leaked residuals: {counts:?}"
+            );
+        }
+        assert!(catalog.records.list("retire/", None, 10)?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_still_fails_closed_for_unexplained_missing_live_blob_state() -> Result<()> {
+        use contracts::BlobPort;
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("missing-live-blob.img");
+        drop(pool::Pool::create_image(
+            &img,
+            32 << 20,
+            volume::Limits::default(),
+        )?);
+        let (owner, approval, catalog) = open_catalog(&img)?;
+
+        let live_bucket = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "corrupt-live".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        let live_ds = DatasetId(live_bucket.dataset);
+        let (_, receipt) = enqueue_deferred_commit(&owner, live_ds, "k", b"live-missing-stage")?;
+
+        // Simulate unexplained missing blob state on a live (non-retiring) dataset.
+        owner.pool().blob().reclaim_receipt(&receipt)?;
+        drop(catalog);
+        drop(approval);
+        drop(owner);
+
+        let reopened = pool::approval::Owner::open_for_serving(&[img], volume::Limits::default());
+        assert!(
+            matches!(reopened, Err(Error::NotFound)),
+            "expected NotFound for unexplained missing live blob state, got {}",
+            match reopened {
+                Ok(_) => "Ok".to_string(),
+                Err(e) => format!("{e:?}"),
+            }
+        );
         Ok(())
     }
 }
