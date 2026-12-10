@@ -349,7 +349,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
     );
 
     let (tid, p1, g1, g2) = (
-        store.allocate_table_id(),
+        store.allocate_table_id().unwrap(),
         store.allocate_partition_id(),
         ReplicaGroupId([0x21; 16]).to_hex(),
         ReplicaGroupId([0x22; 16]).to_hex(),
@@ -395,7 +395,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
     assert!(
         store.get_table_by_name("users").unwrap().is_none()
             && store.get_partition_directory(tid).unwrap().is_none()
-            && store.allocate_table_id() == TableId(2)
+            && store.allocate_table_id().unwrap() == TableId(2)
             && store.allocate_partition_id() == PartitionId(3)
     );
     assert_parity(&store);

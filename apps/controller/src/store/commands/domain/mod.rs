@@ -19,7 +19,7 @@ use contracts::{
     events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
-    table::{PartitionDirectorySnapshot, TableId, TableSchema},
+    table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema},
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -222,6 +222,13 @@ pub enum ControllerCommand {
     /// Atomically delete a table schema and its partition directory snapshot.
     DeleteTable {
         table_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
+    /// Bind platform-managed table names to catalog-allocated or adopted `TableId`s (#889).
+    /// All-or-nothing: idempotent for identical bindings; any `TableIdConflict` rejects the batch.
+    ReservePlatformTableIds {
+        records: Vec<PlatformTableIdRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },

@@ -1,10 +1,13 @@
-//! HTTP/1.1 JSON-over-mTLS `:7443` handlers for `/v1/ctrl/tables/{create,describe,list,delete,directory,split,compact}`.
+//! HTTP/1.1 JSON-over-mTLS `:7443` handlers for `/v1/ctrl/tables/{create,describe,list,delete,directory,split,compact}`
+//! and the platform-table `TableId` catalog routes `/v1/ctrl/tables/platform/{ensure,adopt}`.
 
 mod crud;
 mod platform;
+mod platform_ids;
 mod rpc;
 
 pub(crate) use platform::authorize_table_schema_peer;
+pub(crate) use platform_ids::table_id_conflicts_total;
 
 use crate::{
     api::{
@@ -138,6 +141,26 @@ pub(crate) async fn handle_request(
                 TABLE_ADMIN_ROLES,
                 "table compact worker failed",
                 crud::handle_compact_vectors,
+            )
+            .await
+        }
+        transport::ENSURE_PLATFORM_TABLE_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                platform_ids::PLATFORM_TABLE_ID_ROLES,
+                "platform table ensure worker failed",
+                platform_ids::handle_ensure_platform_table,
+            )
+            .await
+        }
+        transport::ADOPT_PLATFORM_TABLES_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                platform_ids::PLATFORM_TABLE_ID_ROLES,
+                "platform table adopt worker failed",
+                platform_ids::handle_adopt_platform_tables,
             )
             .await
         }

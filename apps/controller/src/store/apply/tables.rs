@@ -1,8 +1,11 @@
-use super::{ApplyError, ApplyRejection, ApplyResult};
+use super::{
+    ApplyError, ApplyRejection, ApplyResult,
+    platform_ids::{TableIdOwners, apply_reserve_platform_table_ids},
+};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE,
-    TABLE_SPLIT_OPS_TABLE,
+    AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, PLATFORM_TABLE_IDS_TABLE,
+    REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE, TABLE_SPLIT_OPS_TABLE,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, TableSplitOp, TableSplitPhase},
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
@@ -10,7 +13,7 @@ use contracts::{
     controller::ReplicaGroupRecord,
     table::{
         PartitionDirectorySnapshot, TableId, TableSchema, directory_epoch_mismatch_message,
-        table_id_exists_message, table_name_exists_message,
+        table_id_conflict, table_id_exists_message, table_name_exists_message,
     },
 };
 
@@ -42,10 +45,27 @@ pub(super) fn apply_create_table(
         return Err(ApplyRejection::resource_exhausted("table_catalog limit reached").into());
     }
 
-    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let dir_key = schema.id.get().to_be_bytes();
-    if dir_tbl.get(dir_key.as_slice())?.is_some() {
-        return Err(ApplyRejection::conflict(table_id_exists_message(schema.id)).into());
+    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+    let holder = {
+        let platform = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
+        TableIdOwners {
+            catalog: &tbl,
+            directories: &dir_tbl,
+            platform: &platform,
+        }
+        .holder(schema.id)?
+    };
+    match holder {
+        None => {}
+        Some(holder) if holder.starts_with(contracts::table::PLATFORM_TABLE_PREFIX) => {
+            let err = table_id_conflict(schema.id, &schema.name, &holder);
+            let message = err.message().unwrap_or_default().to_owned();
+            return Err(ApplyRejection::conflict(message).into());
+        }
+        Some(_) => {
+            return Err(ApplyRejection::conflict(table_id_exists_message(schema.id)).into());
+        }
     }
 
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
@@ -508,6 +528,9 @@ pub(super) fn apply_tables_command(
         ),
         ControllerCommand::DeleteTable { table_name, audit } => {
             apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
+        }
+        ControllerCommand::ReservePlatformTableIds { records, audit } => {
+            apply_reserve_platform_table_ids(tx, meta, records, audit.map(|a| *a))
         }
         ControllerCommand::BeginTableSplit { op } => apply_begin_table_split(tx, meta, *op),
         ControllerCommand::AbortTableSplit { table_id, op_id } => {

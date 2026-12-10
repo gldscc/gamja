@@ -131,6 +131,9 @@ impl ControllerCommand {
                 Ok(())
             }
             Self::DeleteTable { .. } => Ok(()),
+            Self::ReservePlatformTableIds { records, .. } => {
+                validate_platform_table_id_batch(records).map_err(map_invalid_arg)
+            }
             _ => Err(invalid_domain_arg("unexpected non-tables command")),
         }
     }
@@ -196,4 +199,30 @@ fn invalid_domain_arg(message: impl Into<String>) -> (RejectedKind, String) {
 
 fn map_invalid_arg(err: impl fmt::Display) -> (RejectedKind, String) {
     (RejectedKind::InvalidArgument, err.to_string())
+}
+
+/// Bounded, duplicate-free batch of individually valid platform-table id bindings.
+fn validate_platform_table_id_batch(
+    records: &[contracts::table::PlatformTableIdRecord],
+) -> model::Result<()> {
+    use contracts::table::MAX_ENSURE_PLATFORM_TABLES;
+    if records.is_empty() || records.len() > MAX_ENSURE_PLATFORM_TABLES {
+        return Err(model::Error::InvalidArgument(
+            format!(
+                "platform table id batch must contain 1..={MAX_ENSURE_PLATFORM_TABLES} entries"
+            )
+            .into(),
+        ));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for record in records {
+        record.validate()?;
+        if !names.insert(record.name()) || !ids.insert(record.table_id()) {
+            return Err(model::Error::InvalidArgument(
+                format!("duplicate platform table '{}' in id batch", record.name()).into(),
+            ));
+        }
+    }
+    Ok(())
 }

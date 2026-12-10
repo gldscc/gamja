@@ -1,6 +1,6 @@
 use super::PersistentMap;
 use crate::store::TableSplitOp;
-use contracts::table::{PartitionDirectorySnapshot, TableId, TableSchema};
+use contracts::table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema};
 use std::sync::Arc;
 
 /// Wait-free read projection of all quorum-committed table schemas.
@@ -16,12 +16,28 @@ pub struct PartitionDirectory {
     pub partitions: PersistentMap<TableId, Arc<PartitionDirectorySnapshot>>,
 }
 
+/// Wait-free read projection of committed platform-table name -> `TableId` bindings (#889).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlatformTableIds {
+    pub by_name: PersistentMap<Arc<str>, Arc<PlatformTableIdRecord>>,
+    pub by_id: PersistentMap<TableId, Arc<str>>,
+}
+
+impl PlatformTableIds {
+    pub(in crate::store) fn insert(&mut self, record: PlatformTableIdRecord) {
+        let name: Arc<str> = Arc::from(record.name());
+        self.by_id.insert(record.table_id(), Arc::clone(&name));
+        self.by_name.insert(name, Arc::new(record));
+    }
+}
+
 /// Table schemas, ID mappings, partition directories, and in-flight split operations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct CatalogSnapshot {
     pub(in crate::store) table_catalog: Arc<TableCatalog>,
     pub(in crate::store) partition_directory: Arc<PartitionDirectory>,
     pub(in crate::store) split_ops: PersistentMap<TableId, Arc<TableSplitOp>>,
+    pub(in crate::store) platform_table_ids: Arc<PlatformTableIds>,
 }
 
 /// Incremental table catalog, partition directory, and split-op mutations from a transaction.
@@ -33,6 +49,7 @@ pub(in crate::store) struct CatalogSnapshotDelta {
     pub(in crate::store) delete_directories: Vec<TableId>,
     pub(in crate::store) upsert_split_ops: Vec<TableSplitOp>,
     pub(in crate::store) delete_split_ops: Vec<TableId>,
+    pub(in crate::store) upsert_platform_table_ids: Vec<PlatformTableIdRecord>,
 }
 
 impl CatalogSnapshotDelta {
@@ -43,6 +60,8 @@ impl CatalogSnapshotDelta {
         self.delete_directories.extend(other.delete_directories);
         self.upsert_split_ops.extend(other.upsert_split_ops);
         self.delete_split_ops.extend(other.delete_split_ops);
+        self.upsert_platform_table_ids
+            .extend(other.upsert_platform_table_ids);
     }
 }
 
@@ -74,6 +93,12 @@ impl CatalogSnapshot {
         }
         for op in delta.upsert_split_ops {
             self.split_ops.insert(op.table_id, Arc::new(op));
+        }
+        if !delta.upsert_platform_table_ids.is_empty() {
+            let ids = Arc::make_mut(&mut self.platform_table_ids);
+            for record in delta.upsert_platform_table_ids {
+                ids.insert(record);
+            }
         }
     }
 }
