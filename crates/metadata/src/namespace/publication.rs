@@ -167,14 +167,22 @@ impl NamespacePublication for MetadataStore {
         let tx = self.database.begin_write_for(request.dataset_id.0)?;
         let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
         record.check_request(upload)?;
-        let committed = self.commit_object_record_in(
+        match self.commit_object_record_in(
             &tx,
             upload,
             receipt,
             request.condition,
             &request.application_metadata,
-        )?;
-        tx.commit()?;
-        Ok(committed)
+            crate::operation::PreconditionRejectionPolicy::AbortPending,
+        )? {
+            crate::operation::CommitRecordOutcome::Committed(committed) => {
+                tx.commit()?;
+                Ok(committed)
+            }
+            crate::operation::CommitRecordOutcome::Rejected(rejection) => {
+                tx.commit()?;
+                Err(rejection)
+            }
+        }
     }
 }

@@ -96,6 +96,48 @@ impl MetadataPort for MetadataStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreconditionRejectionPolicy {
+    /// Leave the operation `Pending` on namespace precondition/generation conflict.
+    KeepPending,
+    /// Atomically transition the `Pending` operation to `Aborted` and enqueue the
+    /// terminal decision in the outbox before returning the rejection error.
+    AbortPending,
+}
+
+pub(crate) enum CommitRecordOutcome {
+    Committed(ObjectCommit),
+    Rejected(Error),
+}
+
+fn check_namespace_precondition(
+    current: Option<&CommittedObject>,
+    condition: ObjectCondition,
+    expected_generation: u64,
+) -> Result<u64> {
+    match condition {
+        ObjectCondition::Any => {}
+        ObjectCondition::Missing => {
+            if current.is_some() {
+                return Err(Error::conflict("object exists"));
+            }
+        }
+        ObjectCondition::Version(expected) => {
+            let current = current.ok_or_else(|| Error::conflict("object no longer exists"))?;
+            if ObjectInfo::from_blob(current.clone(), Vec::new())?.version != expected {
+                return Err(Error::conflict("object version changed"));
+            }
+        }
+    }
+    let current_generation = current.map_or(0, |object| object.generation);
+    if current_generation != expected_generation {
+        return Err(Error::conflict("namespace generation changed"));
+    }
+    current_generation
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("namespace generation exhausted"))
+}
+
 impl MetadataStore {
     pub(crate) fn commit_object_record(
         &self,
@@ -105,14 +147,29 @@ impl MetadataStore {
         metadata: &[u8],
     ) -> Result<ObjectCommit> {
         let transaction = self.database.begin_write_for(request.dataset_id.0)?;
-        let committed =
-            self.commit_object_record_in(&transaction, request, receipt, condition, metadata)?;
+        let CommitRecordOutcome::Committed(committed) = self.commit_object_record_in(
+            &transaction,
+            request,
+            receipt,
+            condition,
+            metadata,
+            PreconditionRejectionPolicy::KeepPending,
+        )?
+        else {
+            unreachable!("KeepPending returns precondition rejections directly as Err");
+        };
         transaction.commit()?;
         Ok(committed)
     }
 
     /// Commit `request` inside `transaction`, reporting this call's own outcome: an operation
     /// that an earlier or concurrent call already committed is [`ObjectMutation::Replayed`].
+    ///
+    /// When `policy` is [`PreconditionRejectionPolicy::AbortPending`], a definitive namespace
+    /// precondition or generation conflict transitions the `Pending` operation to `Aborted`
+    /// and enqueues the terminal decision inside `transaction`, returning
+    /// [`CommitRecordOutcome::Rejected`] so the caller commits that terminal transition before
+    /// surfacing the conflict.
     pub(crate) fn commit_object_record_in(
         &self,
         transaction: &kv::WriteTransaction<'_>,
@@ -120,7 +177,8 @@ impl MetadataStore {
         receipt: &PreparedReceipt,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectCommit> {
+        policy: PreconditionRejectionPolicy,
+    ) -> Result<CommitRecordOutcome> {
         request.validate()?;
         validate_meta(metadata)?;
         if receipt.dataset_id != request.dataset_id || receipt.operation_id != request.operation_id
@@ -148,7 +206,9 @@ impl MetadataStore {
                 }
                 let object = record.committed_object()?;
                 crate::outbox::enqueue(&self.outbox_len, transaction, &record)?;
-                return Ok(ObjectCommit::replayed(object));
+                return Ok(CommitRecordOutcome::Committed(ObjectCommit::replayed(
+                    object,
+                )));
             }
             Outcome::Aborted => return Err(Error::conflict("operation was already aborted")),
             Outcome::Pending => {}
@@ -158,29 +218,23 @@ impl MetadataStore {
             .get(namespace_key.as_slice())?
             .map(|value| decode_object(value.value(), request.dataset_id, &request.key))
             .transpose()?;
-        match condition {
-            ObjectCondition::Any => {}
-            ObjectCondition::Missing => {
-                if current.is_some() {
-                    return Err(Error::conflict("object exists"));
-                }
+        let generation = match check_namespace_precondition(
+            current.as_ref(),
+            condition,
+            request.expected_generation,
+        ) {
+            Ok(generation) => generation,
+            Err(rejection @ Error::Conflict(_))
+                if policy == PreconditionRejectionPolicy::AbortPending =>
+            {
+                record.outcome = Outcome::Aborted;
+                crate::outbox::enqueue(&self.outbox_len, transaction, &record)?;
+                let bytes = record.encode()?;
+                operations.insert(key.as_slice(), bytes.as_slice())?;
+                return Ok(CommitRecordOutcome::Rejected(rejection));
             }
-            ObjectCondition::Version(expected) => {
-                let current = current
-                    .as_ref()
-                    .ok_or_else(|| Error::conflict("object no longer exists"))?;
-                if ObjectInfo::from_blob(current.clone(), Vec::new())?.version != expected {
-                    return Err(Error::conflict("object version changed"));
-                }
-            }
-        }
-        let current_generation = current.map_or(0, |object| object.generation);
-        if current_generation != request.expected_generation {
-            return Err(Error::conflict("namespace generation changed"));
-        }
-        let generation = current_generation
-            .checked_add(1)
-            .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
+            Err(error) => return Err(error),
+        };
         record.outcome = Outcome::Committed {
             generation,
             receipt: receipt.clone(),
@@ -190,6 +244,9 @@ impl MetadataStore {
         let bytes = record.encode()?;
         objects.insert(namespace_key.as_slice(), bytes.as_slice())?;
         operations.insert(key.as_slice(), bytes.as_slice())?;
-        record.committed_object().map(ObjectCommit::applied)
+        record
+            .committed_object()
+            .map(ObjectCommit::applied)
+            .map(CommitRecordOutcome::Committed)
     }
 }

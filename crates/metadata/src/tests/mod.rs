@@ -1,4 +1,5 @@
 mod native_publication;
+mod publication_rejection;
 
 use crate::{MetadataStore, format::*};
 use contracts::*;
