@@ -176,8 +176,6 @@ impl UserOpsService {
 mod tests {
     use super::*;
     use crate::{
-        ops_proxy::OpsProxyService,
-        provider::ClusterProvider,
         shared::{error_mapper::UserApiError, tests::test_tables},
         user_ops::{UserEndpointsResponse, UserOpsParams},
         user_storage::{RemoteBucketStorage, new_file_share_storage},
@@ -335,14 +333,9 @@ mod tests {
         let cat = Arc::new(pool.pooled_catalog());
         let ops = UserOpsService::new(UserOpsParams {
             authority: authority.clone(),
-            ops: Arc::new(
-                OpsProxyService::new(
-                    Arc::new(ClusterProvider::new(pool.clone(), None)),
-                    None,
-                    true,
-                )
-                .unwrap(),
-            ),
+            pool: pool.clone(),
+            controller: None,
+            hooks: Arc::new(crate::shared::hooks_client::HooksClient::new(None, true).unwrap()),
             bucket_storage: Arc::new(RemoteBucketStorage::new(
                 cat as _,
                 Arc::new(pool.pooled_objects(None, Some("user")).unwrap()),

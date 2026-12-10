@@ -26,7 +26,10 @@ use contracts::replication::{
 use log::{Inner, OwnedEncodedFrame, SegmentAppendTarget, ensure_dir, load_segments_from_dir};
 use model::{Error, Result};
 use parking_lot::Mutex;
-use retention::{read_batch_at, segment_target_bytes, truncate_segments_from, validate_max_bytes};
+use retention::{
+    PendingDeletions, evict_excess_segments, read_batch_at, segment_target_bytes,
+    truncate_segments_from, validate_max_bytes,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -106,7 +109,7 @@ impl CatchupLog {
         validate_max_bytes(max_bytes)?;
         ensure_dir(&dir)?;
         let segment_target_bytes = segment_target_bytes(max_bytes);
-        let (segments, total_bytes, active_file) = load_segments_from_dir(&dir, &store)?;
+        let (segments, retained_bytes, active_file) = load_segments_from_dir(&dir, &store)?;
         let earliest_retained_order = segments.front().map_or(0, |s| s.first_order);
         let last_order = segments.back().map_or(0, |s| s.last_order);
 
@@ -119,7 +122,8 @@ impl CatchupLog {
             inner: Mutex::new(Inner {
                 segments,
                 active_file,
-                total_bytes,
+                retained_bytes,
+                pending_deletes: PendingDeletions::default(),
                 earliest_retained_order,
                 last_order,
             }),
@@ -181,7 +185,50 @@ impl CatchupLog {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.inner.lock().total_bytes
+        self.inner.lock().total_bytes()
+    }
+
+    /// Bytes of evicted segments whose unlink or directory sync has not yet durably completed.
+    pub fn pending_delete_bytes(&self) -> u64 {
+        self.inner.lock().pending_delete_bytes()
+    }
+
+    /// Number of evicted segments awaiting unlink retry or durable directory sync.
+    pub fn pending_delete_count(&self) -> usize {
+        self.inner.lock().pending_delete_count()
+    }
+
+    /// Retry any pending catch-up segment deletions or directory syncs left behind
+    /// by an earlier filesystem error.
+    pub fn retry_pending_deletes(&self) -> Result<()> {
+        let _barrier = self.combiner.acquire_exclusive();
+        let max_evictable_order = {
+            let inner = self.inner.lock();
+            if !inner.pending_deletes.needs_dir_sync && !inner.has_pending_unlinks() {
+                return Ok(());
+            }
+            inner.pending_deletes.retry_evictable_order
+        };
+        evict_excess_segments(&self.dir, &self.inner, self.max_bytes, max_evictable_order)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_unlink_failures(&self, count: usize) {
+        self.inner.lock().pending_deletes.faults.fail_next_unlinks = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_dir_sync_failures(&self, count: usize) {
+        self.inner.lock().pending_deletes.faults.fail_next_dir_syncs = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retention_fault_attempts(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        (
+            inner.pending_deletes.faults.unlink_attempts,
+            inner.pending_deletes.faults.dir_sync_attempts,
+        )
     }
 
     /// Creation term of the archived entry at `order`, if a retained frame holds it.
@@ -820,6 +867,247 @@ mod tests {
         let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
         assert_eq!(reopened.last_cursor(), Some((4, AuthorityTerm(2))));
         assert_eq!(reopened.get_batch(4)?.unwrap().entry_term, AuthorityTerm(2));
+        Ok(())
+    }
+
+    fn disk_segment_bytes(dir: &std::path::Path) -> Result<u64> {
+        let mut total = 0u64;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("seg-") && name.ends_with(".clog") {
+                total = total.saturating_add(entry.metadata()?.len());
+            }
+        }
+        Ok(total)
+    }
+
+    #[test]
+    fn failed_unlink_keeps_segment_in_accounting_cursor_and_recovers_on_retry_and_reopen()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-failed-unlink");
+        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+
+        // MIN_CATCHUP_BYTES = 64 KiB -> segment_target_bytes = 32 KiB.
+        // Orders 1..=2 fill seg-1 (~40 KiB, rotated), order 3 opens seg-2 (~20 KiB, total ~60 KiB <= 64 KiB).
+        for order in 1..=3u64 {
+            log.append(&test_batch(order, 20 * 1024))?;
+        }
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
+        assert_eq!(log.earliest_retained_order(), 1);
+        assert_eq!(log.total_bytes(), disk_segment_bytes(&clog_dir)?);
+        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
+        assert_eq!(log.pending_delete_bytes(), 0);
+
+        let seg1_path = clog_dir.join("seg-00000000000000000001.clog");
+        let seg1_len = fs::metadata(&seg1_path)?.len();
+
+        // Inject unlink failure on the append that pushes total_bytes past 64 KiB.
+        log.inject_next_unlink_failures(1);
+        log.append(&test_batch(4, 20 * 1024))?;
+
+        // Already-synced append must succeed, while failed deletion stays visible to accounting,
+        // live cursor, readers, and reopen.
+        let disk_after_fail = disk_segment_bytes(&clog_dir)?;
+        assert_eq!(log.last_order(), 4);
+        assert!(seg1_path.exists());
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
+        assert_eq!(log.earliest_retained_order(), 1);
+        assert_eq!(log.total_bytes(), disk_after_fail);
+        assert!(log.total_bytes() > MIN_CATCHUP_BYTES);
+        assert_eq!(log.pending_delete_bytes(), seg1_len);
+        assert_eq!(log.pending_delete_count(), 1);
+
+        let slice_before_retry = log.fetch(0, 16, 1 << 20)?;
+        assert_eq!(slice_before_retry.earliest_retained_order, 1);
+        assert_eq!(
+            slice_before_retry
+                .batches
+                .iter()
+                .map(|b| b.first_order())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+
+        let reopened_before_retry =
+            CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened_before_retry.earliest_retained_order(), 1);
+        assert_eq!(reopened_before_retry.last_order(), 4);
+        assert_eq!(reopened_before_retry.total_bytes(), log.total_bytes());
+        assert_eq!(reopened_before_retry.total_bytes(), disk_after_fail);
+        drop(reopened_before_retry);
+
+        // Retry while another unlink failure is still active: must surface Err and keep state intact.
+        log.inject_next_unlink_failures(1);
+        assert!(matches!(log.retry_pending_deletes(), Err(Error::Io(_))));
+        assert!(seg1_path.exists());
+        assert_eq!(log.earliest_retained_order(), 1);
+        assert_eq!(log.total_bytes(), disk_after_fail);
+        assert_eq!(log.pending_delete_bytes(), seg1_len);
+        assert_eq!(log.pending_delete_count(), 1);
+
+        // Now allow retry to succeed and verify cursor, accounting, disk, and reopen all converge.
+        log.retry_pending_deletes()?;
+        let disk_after_retry = disk_segment_bytes(&clog_dir)?;
+        assert!(!seg1_path.exists());
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![3]);
+        assert_eq!(log.earliest_retained_order(), 3);
+        assert_eq!(log.last_order(), 4);
+        assert_eq!(log.total_bytes(), disk_after_retry);
+        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
+        assert_eq!(log.pending_delete_bytes(), 0);
+        assert_eq!(log.pending_delete_count(), 0);
+        assert!(matches!(
+            log.fetch(0, 16, 1 << 20),
+            Err(ref err) if CatchupLog::is_cursor_pruned(err)
+        ));
+        let slice_after_retry = log.fetch(2, 16, 1 << 20)?;
+        assert_eq!(slice_after_retry.earliest_retained_order, 3);
+        assert_eq!(
+            slice_after_retry
+                .batches
+                .iter()
+                .map(|b| b.first_order())
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+
+        let reopened_after_retry = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened_after_retry.earliest_retained_order(), 3);
+        assert_eq!(reopened_after_retry.last_order(), 4);
+        assert_eq!(reopened_after_retry.total_bytes(), disk_after_retry);
+        assert_eq!(reopened_after_retry.total_bytes(), log.total_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_unlink_retries_automatically_on_next_append_without_creating_log_holes() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-auto-retry");
+        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+
+        for order in 1..=3u64 {
+            log.append(&test_batch(order, 20 * 1024))?;
+        }
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
+
+        // Fail unlink across two rotations so seg-1, seg-3, and seg-5 all coexist without any hole.
+        log.inject_next_unlink_failures(2);
+        log.append(&test_batch(4, 20 * 1024))?;
+        log.append(&test_batch(5, 20 * 1024))?;
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3, 5]);
+        assert_eq!(log.earliest_retained_order(), 1);
+        assert_eq!(log.total_bytes(), disk_segment_bytes(&clog_dir)?);
+        assert_eq!(log.pending_delete_count(), 1);
+
+        // Next append clears the backlog automatically (evicting seg-1 and seg-3 in order).
+        log.append(&test_batch(6, 20 * 1024))?;
+        let disk_bytes = disk_segment_bytes(&clog_dir)?;
+        let orders_on_disk = segment_orders_on_disk(&clog_dir)?;
+        assert_eq!(orders_on_disk, vec![5]);
+        assert_eq!(log.earliest_retained_order(), 5);
+        assert_eq!(log.last_order(), 6);
+        assert_eq!(log.total_bytes(), disk_bytes);
+        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
+        assert_eq!(log.pending_delete_bytes(), 0);
+        assert_eq!(log.pending_delete_count(), 0);
+
+        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened.earliest_retained_order(), 5);
+        assert_eq!(reopened.last_order(), 6);
+        assert_eq!(reopened.total_bytes(), disk_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_dir_sync_keeps_unlinked_bytes_accounted_until_durable_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-failed-dir-sync");
+        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+
+        for order in 1..=3u64 {
+            log.append(&test_batch(order, 20 * 1024))?;
+        }
+        let seg1_path = clog_dir.join("seg-00000000000000000001.clog");
+        let seg1_len = fs::metadata(&seg1_path)?.len();
+
+        // Allow unlink of seg-1 to succeed, then fail the trailing directory sync.
+        log.inject_next_dir_sync_failures(1);
+        log.append(&test_batch(4, 20 * 1024))?;
+
+        let disk_after_unlink = disk_segment_bytes(&clog_dir)?;
+        assert!(!seg1_path.exists());
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![3]);
+        assert_eq!(log.earliest_retained_order(), 3);
+        assert_eq!(log.pending_delete_bytes(), seg1_len);
+        assert_eq!(log.pending_delete_count(), 1);
+        assert_eq!(log.total_bytes(), disk_after_unlink + seg1_len);
+        let (unlink_attempts_before, dir_sync_attempts_before) = log.retention_fault_attempts();
+        assert_eq!(unlink_attempts_before, 1);
+        assert_eq!(dir_sync_attempts_before, 1);
+
+        // Retrying finishes sync_dir durably without over-evicting seg-3.
+        log.retry_pending_deletes()?;
+        let (unlink_attempts_after, dir_sync_attempts_after) = log.retention_fault_attempts();
+        assert_eq!(unlink_attempts_after, 1);
+        assert_eq!(dir_sync_attempts_after, 2);
+        assert_eq!(log.earliest_retained_order(), 3);
+        assert_eq!(log.pending_delete_bytes(), 0);
+        assert_eq!(log.pending_delete_count(), 0);
+        assert_eq!(log.total_bytes(), disk_after_unlink);
+        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
+
+        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened.earliest_retained_order(), 3);
+        assert_eq!(reopened.last_order(), 4);
+        assert_eq!(reopened.total_bytes(), disk_after_unlink);
+        Ok(())
+    }
+
+    #[test]
+    fn truncate_from_fails_closed_on_unlink_error_and_preserves_disk_accounting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-truncate-unlink-fail");
+        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+
+        for order in 1..=4u64 {
+            log.append_with_commit_floor(&test_batch(order, 20 * 1024), 1)?;
+        }
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
+        let disk_before = disk_segment_bytes(&clog_dir)?;
+        assert_eq!(log.total_bytes(), disk_before);
+
+        log.inject_next_unlink_failures(1);
+        assert!(matches!(log.truncate_from(3, 1), Err(Error::Io(_))));
+        assert_eq!(log.last_order(), 4);
+        assert_eq!(log.total_bytes(), disk_before);
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
+
+        let reopened_after_fail =
+            CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened_after_fail.last_order(), 4);
+        assert_eq!(reopened_after_fail.total_bytes(), disk_before);
+        drop(reopened_after_fail);
+
+        log.truncate_from(3, 1)?;
+        let disk_after = disk_segment_bytes(&clog_dir)?;
+        assert_eq!(log.last_order(), 2);
+        assert_eq!(log.total_bytes(), disk_after);
+        assert_eq!(log.pending_delete_bytes(), 0);
+        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1]);
+
+        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened.last_order(), 2);
+        assert_eq!(reopened.total_bytes(), disk_after);
         Ok(())
     }
 }

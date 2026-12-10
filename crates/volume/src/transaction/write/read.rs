@@ -35,6 +35,19 @@ impl Transaction<'_> {
         read::get_value(&self.tree, &self.committed_reader()?, self.inner, key)
     }
 
+    /// Scan committed and pending keys under this writer's existing lease without charging
+    /// transaction operation or byte write budget.
+    pub(crate) fn scan_unbudgeted(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.overlay.scan(
+            &self.tree,
+            &self.committed_reader()?,
+            self.inner,
+            after,
+            limit,
+            false,
+        )
+    }
+
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
         self.run(key.len(), |transaction| {
             if key.len() > tree::MAX_KEY_BYTES {

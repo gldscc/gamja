@@ -357,6 +357,7 @@ impl Store {
             overlay: super::overlay::Overlay::new(&self.inner)?,
             operations: 0,
             logical_bytes: 0,
+            reserved: crate::budget::WriteCost::default(),
             appended_bytes: 0,
             dirty: false,
             failed: false,

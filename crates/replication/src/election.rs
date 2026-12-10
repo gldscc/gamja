@@ -17,7 +17,9 @@
 //!    verified coordinator ([`ReplicaApplier::assume_leadership`]). Non-winners catch up from the
 //!    winner via `FetchLog` and stay followers at `term`.
 //!
-//! On every failure path the local replica has durably adopted at least `term` before the error
+//! Peer membership ([`QuorumConfig::validate_membership`]) and the local identity are validated
+//! before any RPC is issued; such argument errors leave durable term and vote state untouched.
+//! On every other failure path the local replica has durably adopted at least `term` before the error
 //! is returned, so the caller only needs to demote its role to the replica's current term.
 
 use crate::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
@@ -225,7 +227,9 @@ pub fn run_election(
     peers: Vec<QuorumPeer>,
     ineligible: &BTreeSet<ReplicaId>,
 ) -> Result<ElectionOutcome> {
-    config.validate()?;
+    // Every peer entry is counted as an independent probe/vote, so membership is validated before
+    // any RPC or durable term/vote change: a repeated, local, or misbound peer never counts.
+    config.validate_membership(&peers)?;
     if config.group != applier.group() || config.replica != applier.replica_id() {
         return Err(Error::InvalidArgument(
             "election config does not match the local replica".into(),

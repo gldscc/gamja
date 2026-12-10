@@ -155,7 +155,9 @@ pub(super) fn derive_operation_id(incarnation: [u8; 16], sequence: u64, part: u8
     u128::from_be_bytes(first16) >> 1
 }
 
-pub(super) fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; 32] {
+pub(super) const APPROVAL_CHECKPOINT_KEY_BYTES: usize = 32;
+
+pub(super) fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; APPROVAL_CHECKPOINT_KEY_BYTES] {
     let mut key = *b"\x80volume/approval-checkpoint/\x00\x00\x00\x00";
     let mut ids = lanes.each_ref().map(|lane| lane.identity.shard);
     ids.sort_unstable();

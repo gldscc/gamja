@@ -1,6 +1,7 @@
 //! Failover cluster-epoch advancement and promotion audit apply handlers.
 
 use super::super::{ApplyResult, ops::append_outbox_event_in_tx};
+use super::promotion::{PromotionRejection, validate_promotion_batch};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AGENTS_TABLE, AUDIT_LOG, REPLICA_GROUPS_TABLE,
@@ -209,33 +210,18 @@ pub(in crate::store::apply) fn apply_record_promotion_audit(
     reported_at_ms: u64,
     audit: AuditInput,
 ) -> ApplyResult {
-    let _ = epoch;
     let mut delta = SnapshotDelta::default();
+    let groups = match validate_promotion_batch(tx, meta, epoch, &promotions, &audit)? {
+        Ok(groups) => groups,
+        Err(PromotionRejection { kind, message }) => {
+            return Ok((ApplyOutcome::Rejected { kind, message }, delta));
+        }
+    };
     let mut agent_roles: BTreeMap<ReplicaId, (ReplicaRole, AuthorityTerm, u64)> = BTreeMap::new();
 
     {
         let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
-        for promo in promotions {
-            let Some(mut grp) =
-                REPLICA_GROUPS_TABLE.get_from(&grp_tbl, promo.group_id.as_bytes().as_slice())?
-            else {
-                continue;
-            };
-            if !grp.members.contains(&promo.new_leader) {
-                continue;
-            }
-            if promo.term < grp.term {
-                // Monotonic term guard: never regress term.
-                continue;
-            }
-            let quorum = quorum_size(grp.members.len());
-            if grp.members.len() > 1
-                && !promo.surviving_members.is_empty()
-                && promo.surviving_members.len() < quorum
-            {
-                // Sub-quorum promotion audit cannot override fail-closed quorum invariant.
-                continue;
-            }
+        for (promo, mut grp) in promotions.into_iter().zip(groups) {
             grp.leader_replica = promo.new_leader;
             grp.term = promo.term;
             grp.last_promotion_ms = reported_at_ms.max(grp.last_promotion_ms).max(1);

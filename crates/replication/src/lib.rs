@@ -36,6 +36,8 @@ mod state;
 #[cfg(all(test, feature = "tier2-slab"))]
 mod behavior_tests;
 #[cfg(test)]
+mod election_membership_tests;
+#[cfg(test)]
 mod election_tests;
 #[cfg(test)]
 mod log_archive_tests;
