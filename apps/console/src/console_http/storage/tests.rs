@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tests_discovery.rs"]
+mod discovery;
 use crate::{console_http::ConsoleHttpHandler, shared::tests::test_tables};
 use auth::{
     Authority, Config, OidcConfig,
@@ -37,6 +39,7 @@ struct StoredFile {
 
 struct MemFileStorage {
     shares: Vec<String>,
+    fail_shares: Mutex<Option<&'static str>>,
     files: Mutex<BTreeMap<(String, String), StoredFile>>,
     move_calls: AtomicUsize,
 }
@@ -45,6 +48,7 @@ impl MemFileStorage {
     fn new(shares: &[&str]) -> Self {
         Self {
             shares: shares.iter().map(|s| (*s).to_owned()).collect(),
+            fail_shares: Mutex::new(None),
             files: Mutex::new(BTreeMap::new()),
             move_calls: AtomicUsize::new(0),
         }
@@ -76,8 +80,12 @@ impl MemFileStorage {
 }
 
 impl Storage for MemFileStorage {
-    fn shares(&self) -> Vec<Share> {
-        self.shares
+    fn shares(&self) -> Result<Vec<Share>> {
+        if let Some(msg) = *self.fail_shares.lock() {
+            return Err(Error::backend_message(msg));
+        }
+        Ok(self
+            .shares
             .iter()
             .map(|id| Share {
                 id: id.clone(),
@@ -87,7 +95,7 @@ impl Storage for MemFileStorage {
                 read_only: false,
                 export_path: format!("/{id}"),
             })
-            .collect()
+            .collect())
     }
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
         Err(Error::NotFound)

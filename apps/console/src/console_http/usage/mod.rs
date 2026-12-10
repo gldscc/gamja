@@ -46,23 +46,20 @@ impl ConsoleHttpHandler {
                     .collect()
             })
             .unwrap_or_default();
-        let share_read_only: BTreeMap<String, bool> = self
-            .user_files
-            .as_ref()
-            .map(|files| {
-                files
-                    .shares()
-                    .into_iter()
-                    .filter(|s| access.allows_share("share", &s.id, ""))
-                    .map(|s| {
-                        let ro = s.read_only
-                            || (!access.allows_share("put", &s.id, "")
-                                && !access.allows_share("delete", &s.id, ""));
-                        (s.id, ro)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let share_read_only: BTreeMap<String, bool> = match self.user_files.as_ref() {
+            Some(files) => files
+                .shares()?
+                .into_iter()
+                .filter(|s| access.allows_share("share", &s.id, ""))
+                .map(|s| {
+                    let ro = s.read_only
+                        || (!access.allows_share("put", &s.id, "")
+                            && !access.allows_share("delete", &s.id, ""));
+                    (s.id, ro)
+                })
+                .collect(),
+            None => BTreeMap::new(),
+        };
 
         let can_catalog_registry = if let Some(reg) = &self.user_registry {
             let role_allows = access.registry_only || access.allows_registry("catalog", "*");

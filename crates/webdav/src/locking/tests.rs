@@ -27,8 +27,8 @@ macro_rules! stubs {
 }
 struct Unused;
 impl Storage for Unused {
-    fn shares(&self) -> Vec<Share> {
-        vec![]
+    fn shares(&self) -> Result<Vec<Share>> {
+        Ok(vec![])
     }
     stubs! {
         fn list(&str, &str, Option<&str>, usize) -> Result<Directory>;

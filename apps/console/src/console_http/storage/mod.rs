@@ -67,7 +67,7 @@ impl ConsoleHttpHandler {
             .await?;
         let files = self.storage_port(space)?;
         let share_config = files
-            .shares()
+            .shares()?
             .into_iter()
             .find(|s| s.id == q.share)
             .ok_or(Error::NotFound)?;
@@ -82,10 +82,10 @@ impl ConsoleHttpHandler {
 
     async fn file_shares_response(&self, cookie: &str) -> Result<Response<Full<Bytes>>> {
         let access = self.authority.resolve_session_access(cookie, None).await?;
-        let mut shares = self
-            .user_files
-            .as_ref()
-            .map_or_else(Vec::new, |f| f.shares());
+        let mut shares = match self.user_files.as_ref() {
+            Some(f) => f.shares()?,
+            None => Vec::new(),
+        };
         if shares.len() > 128
             || shares
                 .iter()

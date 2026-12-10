@@ -603,11 +603,12 @@ fn mk_share(id: &str, ro: bool) -> Share {
     }
 }
 impl Storage for Tree {
-    fn shares(&self) -> Vec<Share> {
-        self.ids
+    fn shares(&self) -> Result<Vec<Share>> {
+        Ok(self
+            .ids
             .iter()
             .map(|id| mk_share(id, self.ro.load(Ordering::SeqCst)))
-            .collect()
+            .collect())
     }
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
         self.calls.fetch_add(1, Ordering::SeqCst);

@@ -258,7 +258,7 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         })
     }
 
-    fn shares(&self) -> Vec<Share> {
+    fn shares(&self) -> Result<Vec<Share>> {
         self.shares_cache
             .get_or_load(self.catalog.as_ref())
             .map(|(shares, _)| {
@@ -278,7 +278,6 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
                     })
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn list(

@@ -44,7 +44,7 @@ pub trait Storage: Send + Sync {
         None
     }
     fn bind(&self, share: &str) -> Result<Binding> {
-        if !Self::shares(self).iter().any(|s| s.id == share) {
+        if !Self::shares(self)?.iter().any(|s| s.id == share) {
             return Err(Error::NotFound);
         }
         Ok(Binding {
@@ -89,7 +89,7 @@ pub trait Storage: Send + Sync {
         }
         Self::move_item(self, s, p, v, s, to, cancel)
     }
-    fn shares(&self) -> Vec<Share>;
+    fn shares(&self) -> Result<Vec<Share>>;
     fn supports_mkdir(&self, _: &str) -> bool {
         true
     }

@@ -41,7 +41,7 @@ pub(crate) async fn handle(
     }
     let config = state
         .files
-        .shares()
+        .shares()?
         .into_iter()
         .find(|s| s.id == share)
         .ok_or(Error::NotFound)?;

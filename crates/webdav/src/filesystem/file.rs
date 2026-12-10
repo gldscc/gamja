@@ -530,15 +530,15 @@ mod tests {
         fn as_collection(&self) -> Option<&dyn CollectionStorage> {
             Some(self)
         }
-        fn shares(&self) -> Vec<Share> {
-            vec![Share {
+        fn shares(&self) -> Result<Vec<Share>> {
+            Ok(vec![Share {
                 id: "test".into(),
                 name: "test".into(),
                 host: "127.0.0.1".into(),
                 port: 2049,
                 read_only: false,
                 export_path: "/".into(),
-            }]
+            }])
         }
         fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
             Ok(Directory {

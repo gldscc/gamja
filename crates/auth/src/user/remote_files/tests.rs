@@ -52,6 +52,7 @@ struct CountingCatalog {
     pause: PauseOnce,
     shares: RwLock<Vec<Container>>,
     conflicts: RwLock<Vec<u64>>,
+    fail_containers: RwLock<Option<&'static str>>,
     calls: AtomicUsize,
 }
 
@@ -61,6 +62,7 @@ impl CountingCatalog {
             pause: PauseOnce::default(),
             shares: RwLock::new(s),
             conflicts: RwLock::new(vec![]),
+            fail_containers: RwLock::new(None),
             calls: 0.into(),
         }
     }
@@ -73,6 +75,9 @@ impl CountingCatalog {
 impl CatalogDirectory for CountingCatalog {
     fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
         self.calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(msg) = *self.fail_containers.read() {
+            return Err(Error::backend_message(msg));
+        }
         let shares = if kind == ContainerKind::Share {
             self.shares.read().clone()
         } else {
@@ -287,7 +292,7 @@ fn share_and_export_info_caches_ttl_invalidation_and_retry() {
         2049,
         false,
     );
-    assert_eq!(st.shares().len(), 2);
+    assert_eq!(st.shares().unwrap().len(), 2);
     let _b = st.bind("docs").unwrap();
     assert!(
         st.stat("docs", "").unwrap().kind == "directory"
@@ -305,7 +310,7 @@ fn share_and_export_info_caches_ttl_invalidation_and_retry() {
         ("directory", 2, 1)
     );
     st.set_cache_ttl(Duration::ZERO);
-    assert_eq!(st.shares().len(), 2);
+    assert_eq!(st.shares().unwrap().len(), 2);
     st.set_cache_ttl(SHARE_CACHE_TTL);
     assert_eq!(
         (
@@ -358,7 +363,7 @@ fn policy_enforces_read_only_max_file_bytes_and_conditional_overwrite() {
         2049,
         true,
     );
-    assert!(ro.shares()[0].read_only);
+    assert!(ro.shares().unwrap()[0].read_only);
     assert!(matches!(ro.mkdir("docs", "sub"), Err(Error::Unauthorized)));
 
     let c30_b = f30.clone();
@@ -485,4 +490,29 @@ fn removed_export_stays_cold_after_detached_response() {
         read();
         assert_eq!(files.exports.load(Ordering::Acquire), 2);
     });
+}
+
+#[test]
+fn shares_propagates_catalog_failures_distinct_from_empty_catalog() {
+    let cat = Arc::new(CountingCatalog::new(vec![]));
+    let f10 = CountingFiles::new(10, 1);
+    let st = RemoteFilesStorage::new(
+        cat.clone(),
+        Arc::new(move |_| f10.clone()),
+        "localhost".into(),
+        2049,
+        false,
+    );
+
+    assert!(st.shares().unwrap().is_empty());
+    assert!(matches!(st.bind("missing"), Err(Error::NotFound)));
+
+    st.invalidate_cache();
+    *cat.fail_containers.write() = Some("catalog unavailable");
+    assert!(matches!(st.shares(), Err(Error::Backend(_))));
+    assert!(matches!(st.bind("missing"), Err(Error::Backend(_))));
+
+    *cat.fail_containers.write() = None;
+    cat.shares.write().push(share("docs", 10, 1));
+    assert_eq!(st.shares().unwrap().len(), 1);
 }
