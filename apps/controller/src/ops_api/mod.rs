@@ -103,20 +103,14 @@ async fn require_readable(
     require_read(consensus, ReadConsistency::Linearizable).await
 }
 
-/// ReadIndex can block on peer RPCs and applied progress, so do not occupy
-/// the async I/O runtime that also serves the incoming heartbeat requests.
+/// Gate ops reads through the canonical [`ConsensusEngine`] admission and read-index path.
 async fn require_read(
     consensus: &Arc<ConsensusEngine>,
     consistency: ReadConsistency,
 ) -> Result<(), ControllerHttpResponse> {
-    let consensus = Arc::clone(consensus);
-    tokio::task::spawn_blocking(move || consensus.require_read(consistency))
+    consensus
+        .require_read_async(consistency)
         .await
-        .map_err(|_| {
-            error_response(model::Error::resource_exhausted(
-                "controller read worker failed",
-            ))
-        })?
         .map(|_| ())
         .map_err(propose_error_response)
 }

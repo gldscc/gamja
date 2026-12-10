@@ -1,4 +1,7 @@
-use super::{ConsensusEngine, ConsensusRole, ProposeError, election::HEARTBEAT_ROUND_TIMEOUT};
+use super::{
+    ConsensusEngine, ConsensusRole, ProposeError, election::HEARTBEAT_ROUND_TIMEOUT,
+    exec::LinearizableReadPermit,
+};
 use contracts::{
     controller::{ReadIndexReply, ReadIndexRequest},
     replication::{AuthorityTerm, ReplicaId},
@@ -47,6 +50,27 @@ impl ConsensusEngine {
         }
     }
 
+    /// Async read gate used by async HTTP handlers: lease reads run inline without touching
+    /// Tokio's blocking pool, while linearizable reads check the canonical admission bound
+    /// before enqueueing a blocking wait.
+    pub(crate) async fn require_read_async(
+        self: &Arc<Self>,
+        consistency: ReadConsistency,
+    ) -> ReadResult<ReadLeader> {
+        match consistency {
+            ReadConsistency::Lease => self.require_lease_read(),
+            ReadConsistency::Linearizable => {
+                let permit = self.executor.try_acquire_linearizable_read()?;
+                let engine = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    engine.require_linearizable_read_admitted(permit)
+                })
+                .await
+                .map_err(|_| ProposeError::NoQuorum("controller read worker failed".into()))?
+            }
+        }
+    }
+
     fn read_budget(&self) -> Duration {
         // The controller transport does not carry an external absolute deadline.
         // Use the existing maximum election window as a bounded server-side budget.
@@ -54,6 +78,14 @@ impl ConsensusEngine {
     }
 
     fn require_linearizable_read(&self) -> ReadResult<ReadLeader> {
+        let permit = self.executor.try_acquire_linearizable_read()?;
+        self.require_linearizable_read_admitted(permit)
+    }
+
+    fn require_linearizable_read_admitted(
+        &self,
+        _permit: LinearizableReadPermit,
+    ) -> ReadResult<ReadLeader> {
         let deadline = Instant::now() + self.read_budget();
         let (role, leader_id) = {
             let st = self.state.lock();
@@ -115,11 +147,40 @@ impl ConsensusEngine {
     }
 
     /// This handler never forwards recursively: a follower must redirect the requesting peer.
+    #[cfg(test)]
     pub(crate) fn handle_read_index(&self, req: ReadIndexRequest) -> ReadResult<ReadIndexReply> {
+        self.validate_read_index_request(&req)?;
+        let permit = self.executor.try_acquire_linearizable_read()?;
+        self.handle_read_index_admitted(req, permit)
+    }
+
+    /// Async entry point for `/v1/ctrl/consensus/read-index`: validates the request and
+    /// checks the linearizable-read admission bound before occupying a blocking worker.
+    pub(crate) async fn handle_read_index_async(
+        self: &Arc<Self>,
+        req: ReadIndexRequest,
+    ) -> ReadResult<ReadIndexReply> {
+        self.validate_read_index_request(&req)?;
+        let permit = self.executor.try_acquire_linearizable_read()?;
+        let engine = Arc::clone(self);
+        tokio::task::spawn_blocking(move || engine.handle_read_index_admitted(req, permit))
+            .await
+            .map_err(|_| ProposeError::NoQuorum("consensus ReadIndex worker failed".into()))?
+    }
+
+    fn validate_read_index_request(&self, req: &ReadIndexRequest) -> ReadResult<()> {
         req.validate()?;
         if req.group != self.config.group_id {
             return Err(model::Error::InvalidArgument("ReadIndex group mismatch".into()).into());
         }
+        Ok(())
+    }
+
+    fn handle_read_index_admitted(
+        &self,
+        req: ReadIndexRequest,
+        _permit: LinearizableReadPermit,
+    ) -> ReadResult<ReadIndexReply> {
         let budget = self
             .read_budget()
             .min(Duration::from_millis(req.timeout_ms));

@@ -474,3 +474,260 @@ fn lease_is_round_free_and_linearizable_reads_batch_into_two_rounds() {
     assert_eq!(transport.rounds.load(Ordering::SeqCst), 3);
     leader.shutdown();
 }
+
+#[test]
+fn linearizable_read_admission_bound_rejects_excess_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ControllerStore::open(dir.path(), GID, rid(1)).unwrap());
+    let transport = Arc::new(RoundCounter::default());
+    let leader = ConsensusEngine::with_test_transport_and_read_limit(
+        test_config(dir.path(), GID, rid(1), vec![peer_cfg(2), peer_cfg(3)]),
+        store,
+        transport.clone(),
+        2,
+    )
+    .unwrap();
+    force_leader_for_test(&leader, 1);
+    let b = leader
+        .store()
+        .stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Noop)
+        .unwrap();
+    leader
+        .store()
+        .apply_committed_up_to(b.last_order())
+        .unwrap();
+    leader.state.lock().barrier_committed_term = Some(1);
+
+    *transport.gate.lock() = false;
+    thread::scope(|scope| {
+        let first = scope.spawn(|| leader.require_read(ReadConsistency::Linearizable));
+        wait_until(|| transport.rounds.load(Ordering::SeqCst) == 1);
+        let second = scope.spawn(|| leader.require_read(ReadConsistency::Linearizable));
+        wait_until(|| leader.executor.active_linearizable_reads() == 2);
+
+        // Excess linearizable reads fail fast with canonical 503 unavailable without waiting.
+        let started = Instant::now();
+        let excess = leader.require_read(ReadConsistency::Linearizable);
+        assert!(
+            matches!(excess, Err(ProposeError::NoQuorum(ref msg)) if msg.contains("admission limit")),
+            "expected admission-limit refusal, got {excess:?}"
+        );
+        let excess_rpc = leader.handle_read_index(ReadIndexRequest {
+            group: GID,
+            timeout_ms: 1_000,
+        });
+        assert!(
+            matches!(excess_rpc, Err(ProposeError::NoQuorum(ref msg)) if msg.contains("admission limit")),
+            "expected RPC admission-limit refusal, got {excess_rpc:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "admission rejection must fail fast without waiting for deadline"
+        );
+        // Lease reads remain unaffected by linearizable read admission saturation.
+        leader.require_read(ReadConsistency::Lease).unwrap();
+
+        *transport.gate.lock() = true;
+        transport.wake.notify_all();
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+    });
+    assert_eq!(leader.executor.active_linearizable_reads(), 0);
+    leader.require_read(ReadConsistency::Linearizable).unwrap();
+    leader.shutdown();
+}
+
+struct FixedReadIndexTransport {
+    reply: ReadIndexReply,
+}
+
+impl PeerRpcTransport for FixedReadIndexTransport {
+    fn request_vote(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &VoteRequest,
+        _: Duration,
+    ) -> Result<VoteReply> {
+        Err(unreachable_peer())
+    }
+
+    fn heartbeat(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ConsensusHeartbeat,
+        _: Duration,
+    ) -> Result<ConsensusHeartbeatReply> {
+        Err(unreachable_peer())
+    }
+
+    fn replicate_batch(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReplicatedBatch,
+        _: Duration,
+    ) -> Result<ReplicateReply> {
+        Err(unreachable_peer())
+    }
+
+    fn read_index(
+        &self,
+        _: &ControllerPeerConfig,
+        _: &ReadIndexRequest,
+        _: Duration,
+    ) -> Result<ReadIndexReply> {
+        Ok(self.reply)
+    }
+}
+
+#[test]
+fn real_transport_server_consensus_progress_not_starved_by_concurrent_linearizable_reads() {
+    use crate::{api, config::init_cluster};
+    use transport::{
+        ConsensusPeerClient, ControllerClient, MultiplexServices, PreboundListener, ServerConfig,
+        start_controller_tls,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = PreboundListener::bind_loopback_ephemeral(false).unwrap();
+    let bind = listener.addr();
+    let mut pki_cfg = test_config(dir.path(), GID, rid(2), vec![]);
+    pki_cfg.node_id = "ctrl-2".into();
+    pki_cfg.bind = bind;
+    pki_cfg.advertise_addr = format!("https://{bind}");
+    let init = init_cluster(std::slice::from_ref(&pki_cfg)).unwrap();
+
+    let mut cfg = pki_cfg;
+    cfg.peers = vec![peer_cfg(1), peer_cfg(3)];
+    cfg.election_timeout_min_ms = 2_000;
+    cfg.election_timeout_max_ms = 3_000;
+
+    // Stage a real leader batch at order 1 so we can ship it to the follower over mTLS.
+    let leader_dir = tempfile::tempdir().unwrap();
+    let leader_store = ControllerStore::open(leader_dir.path(), GID, rid(1)).unwrap();
+    let batch = leader_store
+        .stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Noop)
+        .unwrap();
+    assert_eq!(batch.last_order(), 1);
+
+    let follower_store = Arc::new(ControllerStore::open(&cfg.state_dir, GID, rid(2)).unwrap());
+    // Follower's ReadIndex RPC returns order 1, so linearizable reads block waiting for
+    // inbound replicate + heartbeat commit to advance local `applied_order` to 1.
+    let follower = ConsensusEngine::with_test_transport_and_read_limit(
+        cfg.clone(),
+        follower_store,
+        Arc::new(FixedReadIndexTransport {
+            reply: ReadIndexReply {
+                term: AuthorityTerm(1),
+                read_index: 1,
+            },
+        }),
+        4,
+    )
+    .unwrap();
+    // Establish leader term 1 on the follower without committing order 1 yet.
+    follower
+        .handle_heartbeat(ConsensusHeartbeat {
+            group: GID,
+            term: AuthorityTerm(1),
+            leader: rid(1),
+            leader_addr: "https://127.0.0.1:17441".into(),
+            leader_commit: 0,
+            leader_commit_term: AuthorityTerm::ZERO,
+        })
+        .unwrap();
+
+    // Mount the real HTTP/mTLS transport server with only 4 Tokio blocking workers so
+    // 4 waiting linearizable reads saturate 100% of the server's blocking pool.
+    let pki_dir = cfg.pki_dir();
+    let ca_pem = model::fs::read_bounded(&pki_dir.join("ca.crt"), 64 * 1024).unwrap();
+    let cert_pem = model::fs::read_bounded(&pki_dir.join("tls.crt"), 64 * 1024).unwrap();
+    let key_pem = model::fs::read_bounded(&pki_dir.join("tls.key"), 64 * 1024).unwrap();
+    let mut server_cfg = ServerConfig::mtls(bind);
+    server_cfg.prebound_listener = Some(listener);
+    server_cfg.max_connections = 64;
+    server_cfg.max_workers = 4;
+    server_cfg.request_timeout = Duration::from_secs(10);
+    let services = MultiplexServices::default()
+        .with_quorum(follower.clone())
+        .with_controller_api(api::build_handler(follower.clone()));
+    let server = start_controller_tls(server_cfg, services, &cert_pem, &key_pem, &ca_pem).unwrap();
+
+    let origin = format!("https://{bind}");
+    let admin = ControllerClient::connect_mtls(
+        vec![origin.clone()],
+        init.ca_cert_pem.as_bytes(),
+        init.admin_cert_pem.as_bytes(),
+        init.admin_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let peer_client = ConsensusPeerClient::new(&ca_pem, &cert_pem, &key_pem).unwrap();
+
+    thread::scope(|scope| {
+        // Saturate all 4 Tokio blocking workers + all 4 linearizable read permits.
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let c = admin.clone();
+                scope.spawn(move || c.cluster_snapshot())
+            })
+            .collect();
+        wait_until(|| follower.executor.active_linearizable_reads() == 4);
+
+        // Excess linearizable read via async gate (/v1/ctrl/consensus/read-index) is
+        // rejected immediately with canonical ResourceExhausted even while all 4 blocking
+        // workers are occupied.
+        let excess_start = Instant::now();
+        let excess = peer_client.read_index(
+            &origin,
+            &ReadIndexRequest {
+                group: GID,
+                timeout_ms: 1_000,
+            },
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(excess, Err(Error::ResourceExhausted(_))),
+            "expected ResourceExhausted when admission limit is hit, got {excess:?}"
+        );
+        assert!(excess_start.elapsed() < Duration::from_millis(500));
+
+        // Now send real mTLS replicate + heartbeat RPCs through the same transport server.
+        // Without dedicated consensus execution capacity, these would queue behind the 4
+        // blocked readers and deadlock until timeout.
+        let consensus_start = Instant::now();
+        let repl = peer_client
+            .replicate_batch(&origin, &batch, Duration::from_secs(2))
+            .expect("replicate_batch must not be starved by waiting linearizable reads");
+        assert!(matches!(repl, ReplicateReply::Accepted { .. }));
+
+        let hb = peer_client
+            .consensus_heartbeat(
+                &origin,
+                &ConsensusHeartbeat {
+                    group: GID,
+                    term: AuthorityTerm(1),
+                    leader: rid(1),
+                    leader_addr: "https://127.0.0.1:17441".into(),
+                    leader_commit: 1,
+                    leader_commit_term: AuthorityTerm(1),
+                },
+                Duration::from_secs(2),
+            )
+            .expect("heartbeat must not be starved by waiting linearizable reads");
+        assert_eq!(hb.durable_order, 1);
+        assert!(
+            consensus_start.elapsed() < Duration::from_millis(500),
+            "consensus progress should complete promptly, took {:?}",
+            consensus_start.elapsed()
+        );
+        assert!(follower.store().raft_meta().applied_order >= 1);
+
+        // Unblocked by the heartbeat's log application, all 4 waiting reads succeed.
+        for reader in readers {
+            reader.join().unwrap().unwrap();
+        }
+    });
+
+    assert_eq!(follower.executor.active_linearizable_reads(), 0);
+    server.shutdown().unwrap();
+    follower.shutdown();
+}
