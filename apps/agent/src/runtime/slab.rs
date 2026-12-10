@@ -10,10 +10,10 @@ use contracts::{controller::AgentRecord, replication::ReplicaId};
 use model::Result;
 use parking_lot::Mutex;
 use placement::{
-    TierRole, default_primary_affinity,
+    MediaClass, TierRole, default_primary_affinity,
     replication::{
-        AgentTargetOptions, ReplicaTarget, claim_unique_target_pool, classify_node_state,
-        replica_target_from_agent,
+        AgentTargetOptions, ReplicaTarget, UNKNOWN_AGENT_CAPACITY_BYTES, canonical_agent_pool_id,
+        claim_unique_target_pool, classify_node_state, replica_target_from_agent,
     },
 };
 use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
@@ -279,13 +279,19 @@ impl SlabPlane {
         }
         let extra = self.extra_local_targets.lock();
         for (rep, extra_tgt) in extra.iter() {
-            let mut updated = extra_tgt.clone();
-            if self.local.is_disk_fenced(*rep) {
-                updated.unhealthy = true;
-            }
+            let local_fenced = extra_tgt.unhealthy || self.local.is_disk_fenced(*rep);
             if let Some(pos) = targets.iter().position(|t| t.replica == *rep) {
-                targets[pos] = updated;
+                // Preserve canonical attributes and availability from `AgentRecord`;
+                // only OR local disk fencing into `unhealthy`.
+                if local_fenced {
+                    targets[pos].unhealthy = true;
+                }
             } else {
+                // Bootstrap-only / unregistered local replica not present in `agents`.
+                let mut updated = extra_tgt.clone();
+                if local_fenced {
+                    updated.unhealthy = true;
+                }
                 targets.push(updated);
             }
         }
@@ -337,42 +343,42 @@ impl SlabPlane {
         let mut saw_local = false;
         for agent in agents {
             let is_local = agent.replica_id == self.local_target.replica;
+            if is_local {
+                saw_local = true;
+            }
             let force_unhealthy = unavailable_set.contains(&agent.replica_id);
             if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
                 peers.insert(agent.replica_id, addr);
             }
-            if is_local {
-                saw_local = true;
-                let mut local = self.local_target.clone();
-                let availability = classify_node_state(agent.node_state);
-                local.draining = availability.draining;
-                local.unhealthy = availability.unhealthy || force_unhealthy;
-                if claim_unique_target_pool(&mut local, &mut seen_pools) {
-                    targets.push(local);
-                }
-            } else {
-                match replica_target_from_agent(agent, AgentTargetOptions { force_unhealthy }) {
-                    Ok(mut target) => {
-                        if claim_unique_target_pool(&mut target, &mut seen_pools) {
-                            targets.push(target);
-                        }
+            match replica_target_from_agent(agent, AgentTargetOptions { force_unhealthy }) {
+                Ok(mut target) => {
+                    if claim_unique_target_pool(&mut target, &mut seen_pools) {
+                        targets.push(target);
                     }
-                    Err(err) => {
-                        model::log::warn(
-                            "gamja-agent",
-                            "skipping peer agent record with invalid placement metadata",
-                            &[
-                                model::log::Field::str("replica_id", &agent.replica_id.to_hex()),
-                                model::log::Field::str("node_id", &agent.node_id),
-                                model::log::Field::str("error", &err.to_string()),
-                            ],
-                        );
+                }
+                Err(err) => {
+                    model::log::warn(
+                        "gamja-agent",
+                        "quarantining agent record with invalid placement metadata as unhealthy",
+                        &[
+                            model::log::Field::str("replica_id", &agent.replica_id.to_hex()),
+                            model::log::Field::str("node_id", &agent.node_id),
+                            model::log::Field::str("error", &err.to_string()),
+                        ],
+                    );
+                    if let Some(mut quarantined) = quarantined_topology_target(agent)
+                        && claim_unique_target_pool(&mut quarantined, &mut seen_pools)
+                    {
+                        targets.push(quarantined);
                     }
                 }
             }
         }
         if !saw_local {
-            targets.push(self.local_target.clone());
+            let mut bootstrap_local = self.local_target.clone();
+            if claim_unique_target_pool(&mut bootstrap_local, &mut seen_pools) {
+                targets.push(bootstrap_local);
+            }
         }
         self.merge_local_targets(&mut targets);
         targets.sort_by_key(|t| t.replica);
@@ -404,6 +410,41 @@ impl SlabPlane {
     }
 }
 
+/// Build an unhealthy topology placeholder for an `AgentRecord` whose placement
+/// metadata failed canonical validation. Keeping the node in the topology as
+/// `unhealthy = true` excludes it from placement without shrinking the cluster
+/// target count or disabling multi-node fault-tolerance (`SF-35`) guards.
+fn quarantined_topology_target(agent: &AgentRecord) -> Option<ReplicaTarget> {
+    let node = if !agent.node_id.is_empty() {
+        agent.node_id.clone()
+    } else {
+        agent.replica_id.to_hex()
+    };
+    let mut target = ReplicaTarget {
+        replica: agent.replica_id,
+        pool: canonical_agent_pool_id(agent),
+        node,
+        zone: None,
+        rack: None,
+        backing_devices: Vec::new(),
+        capacity_bytes: UNKNOWN_AGENT_CAPACITY_BYTES,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: MediaClass::default(),
+        tier_role: TierRole::default(),
+        labels: Default::default(),
+        primary_affinity: default_primary_affinity(),
+        draining: false,
+        unhealthy: true,
+    };
+    if target.validate().is_ok() {
+        Some(target)
+    } else {
+        target.node = agent.replica_id.to_hex();
+        target.validate().ok().map(|()| target)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,7 +452,6 @@ mod tests {
     use pki::{
         CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
     };
-    use placement::MediaClass;
     use std::net::{IpAddr, Ipv4Addr};
     use tempfile::TempDir;
     use transport::{ExtensionRbacPolicy, MultiplexServices, ServerConfig, start_multiplex_tls};
@@ -919,21 +959,37 @@ mod tests {
         let degraded_rec = mk_agent(3, NodeState::Degraded, Some("HDD"), Some("Cold"));
         let active_rec = mk_agent(4, NodeState::Active, Some("NVMe"), Some("HoT"));
         let invalid_rec = mk_agent(5, NodeState::Active, Some("tape"), Some("hot"));
+        let extra_local_id = ReplicaId([6; 16]);
+        let extra_local_rec = mk_agent(6, NodeState::Draining, Some("hdd"), Some("cold"));
+        let bootstrap_extra_id = ReplicaId([7; 16]);
+
+        // Seed two extra local targets: one registered in `agents` (must use canonical record,
+        // not the local clone) and one bootstrap-only (not in `agents`, must be preserved).
+        {
+            let mut extra = plane.extra_local_targets.lock();
+            extra.insert(extra_local_id, test_target(6, 100));
+            extra.insert(bootstrap_extra_id, test_target(7, 100));
+        }
 
         plane.sync_from_agents(
             &[
-                local_rec,
+                local_rec.clone(),
                 missing_rec.clone(),
                 degraded_rec.clone(),
                 active_rec.clone(),
-                invalid_rec,
+                invalid_rec.clone(),
+                extra_local_rec.clone(),
             ],
             Some(&[active_rec.replica_id]),
             1,
         );
 
         let synced = plane.last_synced.lock();
-        assert_eq!(synced.targets.len(), 4, "invalid peer must be skipped");
+        assert_eq!(
+            synced.targets.len(),
+            7,
+            "all 6 agent records (including quarantined invalid peer) plus 1 bootstrap extra target"
+        );
 
         let by_id = |id: ReplicaId| {
             synced
@@ -944,10 +1000,31 @@ mod tests {
                 .clone()
         };
 
-        // Local target inherits canonical Cordoned availability (`draining=true, unhealthy=false`).
+        // Registered local target matches canonical translator across ALL attributes
+        // (zone, rack, labels, affinity, capacity, media, tier, availability).
         let t_local = by_id(local_id);
+        assert_eq!(
+            t_local,
+            replica_target_from_agent(&local_rec, AgentTargetOptions::default())?
+        );
+        assert_eq!(t_local.zone.as_deref(), Some("az-1"));
+        assert_eq!(t_local.primary_affinity, 75);
+        assert_eq!(t_local.capacity_bytes, UNKNOWN_AGENT_CAPACITY_BYTES);
         assert!(t_local.draining);
         assert!(!t_local.unhealthy);
+
+        // Registered extra local target matches canonical translator (not overwritten by local clone).
+        let t_extra_local = by_id(extra_local_id);
+        assert_eq!(
+            t_extra_local,
+            replica_target_from_agent(&extra_local_rec, AgentTargetOptions::default())?
+        );
+        assert!(t_extra_local.draining);
+        assert!(!t_extra_local.unhealthy);
+
+        // Bootstrap-only extra local target (absent from `agents`) is retained.
+        let t_bootstrap_extra = by_id(bootstrap_extra_id);
+        assert_eq!(t_bootstrap_extra, test_target(7, 100));
 
         // Remote peer with missing metadata & missing status matches canonical translator
         // (Ssd/Hybrid/UNKNOWN_AGENT_CAPACITY_BYTES, NOT Nvme/Hot or local 64 MiB fallback).
@@ -984,6 +1061,152 @@ mod tests {
         );
         assert!(!t_active.draining);
         assert!(t_active.unhealthy);
+
+        // Invalid-metadata peer is quarantined as unhealthy rather than dropped from topology.
+        let t_invalid = by_id(invalid_rec.replica_id);
+        assert!(t_invalid.unhealthy);
+        assert!(!t_invalid.draining);
+        assert_eq!(t_invalid.node, invalid_rec.node_id);
+        drop(synced);
+
+        // Local view of a missing-metadata record and an invalid-metadata record must match
+        // remote canonical semantics (cannot be overridden by startup `local_target` clone).
+        let local_missing = mk_agent(1, NodeState::Active, None, None);
+        plane.sync_from_agents(std::slice::from_ref(&local_missing), None, 2);
+        {
+            let synced = plane.last_synced.lock();
+            let t_local_missing = synced
+                .targets
+                .iter()
+                .find(|t| t.replica == local_id)
+                .expect("local target present");
+            assert_eq!(
+                *t_local_missing,
+                replica_target_from_agent(&local_missing, AgentTargetOptions::default())?
+            );
+        }
+
+        let local_invalid = mk_agent(1, NodeState::Active, Some("tape"), Some("hot"));
+        plane.sync_from_agents(&[local_invalid], None, 3);
+        {
+            let synced = plane.last_synced.lock();
+            let t_local_invalid = synced
+                .targets
+                .iter()
+                .find(|t| t.replica == local_id)
+                .expect("quarantined local target present");
+            assert!(
+                t_local_invalid.unhealthy,
+                "invalid local metadata must be quarantined unhealthy, not replaced by local clone"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_from_agents_invalid_peer_metadata_preserves_fault_tolerance_and_blocks_single_writes()
+    -> Result<()> {
+        let dir = TempDir::new()?;
+        let local_id = ReplicaId([1; 16]);
+        let peer_id = ReplicaId([2; 16]);
+        let local = embedded_local_backend(&dir, "local", local_id)?;
+        let local_target = test_target(1, 100);
+
+        let transport = Arc::new(PeerTransport::from_backend(
+            Arc::clone(&local),
+            HashMap::new(),
+            Arc::new(DirectPeerPool::new_plaintext()),
+            Duration::from_secs(5),
+        ));
+        let mut cfg = SlabConfig::new(vec![local_target.clone()]);
+        cfg.primary_hint = Some(local_id);
+        cfg.fault_tolerance = 0;
+        cfg.cache_budget_bytes = 0;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn ShardTransport>,
+        )?);
+        let plane = SlabPlane {
+            fabric: Arc::clone(&fabric),
+            local: Arc::clone(&local),
+            transport,
+            rpc_handler: Arc::new(SlabRpcService::new(local as Arc<dyn ShardTransport>)),
+            primary_slab_region: std::sync::Weak::new(),
+            local_target: local_target.clone(),
+            extra_local_targets: Mutex::new(HashMap::new()),
+            router_hook: Arc::new(ArcSwapOption::empty()),
+            last_synced: Mutex::new(SyncedTopology {
+                peers: HashMap::new(),
+                targets: vec![local_target],
+                last_unavailable: HashSet::new(),
+                last_revision: 0,
+            }),
+        };
+
+        let valid_local = AgentRecord {
+            replica_id: local_id,
+            pool_id: format!("{:032x}", 1u8),
+            node_id: "node-1".into(),
+            rack: "rack-1".into(),
+            rpc_addr: "127.0.0.1:27001".into(),
+            metrics_addr: None,
+            role: contracts::replication::ReplicaRole::Primary,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 1_000,
+            last_status: None,
+            zone: Some("az-1".into()),
+            media_class: Some("nvme".into()),
+            tier_role: Some("hot".into()),
+            labels: Default::default(),
+            primary_affinity: Some(100),
+        };
+        let invalid_peer = AgentRecord {
+            replica_id: peer_id,
+            pool_id: format!("{:032x}", 2u8),
+            node_id: "node-2".into(),
+            rack: "rack-2".into(),
+            rpc_addr: "127.0.0.1:27002".into(),
+            metrics_addr: None,
+            role: contracts::replication::ReplicaRole::Follower,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 1_000,
+            last_status: None,
+            zone: Some("az-2".into()),
+            media_class: Some("tape".into()),
+            tier_role: Some("hot".into()),
+            labels: Default::default(),
+            primary_affinity: Some(100),
+        };
+
+        plane.sync_from_agents(&[valid_local, invalid_peer], None, 1);
+
+        {
+            let synced = plane.last_synced.lock();
+            assert_eq!(
+                synced.targets.len(),
+                2,
+                "two-node topology must be preserved"
+            );
+            let peer_tgt = synced
+                .targets
+                .iter()
+                .find(|t| t.replica == peer_id)
+                .expect("invalid peer quarantined in topology");
+            assert!(peer_tgt.unhealthy);
+        }
+        assert!(
+            fabric.unhealthy_replicas_snapshot().contains(&peer_id),
+            "invalid peer must be tracked as unhealthy"
+        );
+
+        // Multi-node SF-35 guard must fail closed rather than allowing Single writes.
+        let write_err = fabric.put(b"sf35-must-not-downgrade-to-single").expect_err(
+            "invalid peer metadata must not enable Single writes in a two-node cluster",
+        );
+        assert!(
+            matches!(write_err, model::Error::ResourceExhausted(_)),
+            "expected ResourceExhausted fail-closed error, got {write_err:?}"
+        );
         Ok(())
     }
 }
