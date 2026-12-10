@@ -130,9 +130,21 @@ pub(in crate::transaction) fn next_row_where(
     }
 }
 
+#[cfg(any(test, feature = "test-fast-sync"))]
+std::thread_local! {
+    static OVERLAY_ROW_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub fn overlay_row_materializations() -> usize {
+    OVERLAY_ROW_MATERIALIZATIONS.with(std::cell::Cell::get)
+}
+
 pub(in crate::transaction) fn retain_row(inner: &Inner, key: &[u8], value: &[u8]) -> Result<Row> {
     let charged = Row::charge(inner, key.len(), value.len())?;
     let lease = inner.reserve(charged, Class::General)?;
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    OVERLAY_ROW_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
     Ok(Row {
         key: key.to_vec(),
         value: value.to_vec(),

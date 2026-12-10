@@ -1,6 +1,8 @@
 mod cursor;
 mod merge;
 
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub use cursor::overlay_row_materializations;
 pub(in crate::transaction) use cursor::{
     bounded_overlay_bounds, is_bounded_range_empty, materialize_candidate, reserve_raw_scan_row,
     retain_row,

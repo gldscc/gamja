@@ -51,7 +51,11 @@ impl Value {
     }
     pub fn into_vec<R: PageRead + ?Sized>(self, reader: &R) -> Result<Vec<u8>> {
         match self {
-            Self::Inline(bytes) => Ok(bytes.into_vec()),
+            Self::Inline(bytes) => {
+                #[cfg(any(test, feature = "test-fast-sync"))]
+                VALUE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+                Ok(bytes.into_vec())
+            }
             external => external.read(reader),
         }
     }
@@ -136,6 +140,8 @@ impl<T: AsRef<[u8]>> ValueData<T> {
         Ok(())
     }
     pub fn read<R: PageRead + ?Sized>(&self, reader: &R) -> Result<Vec<u8>> {
+        #[cfg(any(test, feature = "test-fast-sync"))]
+        VALUE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
         match self {
             Self::Inline(bytes) => {
                 #[cfg(test)]
@@ -145,9 +151,13 @@ impl<T: AsRef<[u8]>> ValueData<T> {
                 Ok(bytes.as_ref().to_vec())
             }
             Self::External { length, first } => {
+                #[cfg(any(test, feature = "test-fast-sync"))]
+                OVERFLOW_VALUE_READS.with(|count| count.set(count.get() + 1));
                 overflow::read(reader, *first, *length, codec::VALUE_BLOB)
             }
             Self::Packed { page, digest } => {
+                #[cfg(any(test, feature = "test-fast-sync"))]
+                OVERFLOW_VALUE_READS.with(|count| count.set(count.get() + 1));
                 read_packed(reader, *page, digest).map(|data| data.to_vec())
             }
         }
@@ -199,6 +209,21 @@ pub(in crate::tree) fn read_packed<R: PageRead + ?Sized>(
 }
 #[cfg(test)]
 std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+#[cfg(any(test, feature = "test-fast-sync"))]
+std::thread_local! {
+    static VALUE_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OVERFLOW_VALUE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub fn value_materializations() -> usize {
+    VALUE_MATERIALIZATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub fn overflow_value_reads() -> usize {
+    OVERFLOW_VALUE_READS.with(std::cell::Cell::get)
+}
 
 #[cfg(test)]
 mod tests {

@@ -55,7 +55,8 @@ impl Overlay {
                 "invalid overlay scan bound/limit".into(),
             ));
         }
-        if read::is_bounded_range_empty(prefix, cursor_key, opposite, reverse) {
+        let is_raw = prefix.is_empty() && matches!(opposite, Bound::Unbounded);
+        if !is_raw && read::is_bounded_range_empty(prefix, cursor_key, opposite, reverse) {
             let lease = inner.reserve(read::ALLOCATION_OVERHEAD, Class::General)?;
             return Ok(Scan {
                 page: tree::ScanPage {
@@ -98,7 +99,7 @@ impl Overlay {
             // Keep the established raw scan admission contract: an unrestricted scan
             // reserves a worst-case row before probing, even at EOF. Bounded scans
             // admit only selected rows; neither probe materializes an unused value.
-            let _raw_probe = if prefix.is_empty() && matches!(opposite, Bound::Unbounded) {
+            let _raw_probe = if is_raw {
                 Some(read::reserve_raw_scan_row(inner)?)
             } else {
                 None

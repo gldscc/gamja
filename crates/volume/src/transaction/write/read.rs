@@ -196,6 +196,160 @@ mod tests {
             assert!(matches!(raw, Err(crate::Error::ResourceExhausted(_))));
             tx.abort().unwrap();
         }
+
+        // Unrestricted reverse scan before the empty key must still enforce raw row
+        // admission even at EOF, while bounded reverse scans stay on selected-row admission.
+        {
+            let mut tx = store.begin_write().unwrap();
+            let stats = store.budget_stats();
+            assert_eq!(stats.cache_bytes, 0);
+            let available = store.limits().memory_bytes - stats.used_bytes;
+            let _held = store.reserve_memory(available - (32 << 10)).unwrap();
+
+            let bounded_empty = tx
+                .scan_prefix_bounded(b"prefix:", Some(b""), super::Bound::Unbounded, true, 1)
+                .unwrap();
+            assert!(bounded_empty.entries.is_empty());
+            assert!(bounded_empty.next_cursor.is_none());
+            drop(bounded_empty);
+
+            assert!(matches!(
+                tx.scan_reverse(Some(b""), 1),
+                Err(crate::Error::ResourceExhausted(_))
+            ));
+            tx.abort().unwrap();
+        }
+    }
+
+    #[test]
+    fn bounded_scan_materializes_zero_out_of_range_or_lookahead_values() {
+        use std::ops::Bound;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory.path().join("bounded-mat"), 2 << 20);
+        let overflow = vec![0xCDu8; 40 * 1024];
+
+        // Seed B+Tree with oversized overflow neighbors and small inline in-range rows.
+        store
+            .transaction(|tx| {
+                tx.put(b"a:0", &overflow)?;
+                tx.put(b"m:000", &overflow)?;
+                for i in 1..=4u8 {
+                    let key = format!("m:00{i}");
+                    tx.put(key.as_bytes(), &[i; 8])?;
+                }
+                tx.put(b"m:005", &overflow)?;
+                tx.put(b"z:0", &overflow)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mat_total = || {
+            crate::tree::value_materializations()
+                + crate::transaction::overlay_row_materializations()
+        };
+
+        // 1. Tree-only Snapshot: full-page lookahead onto an in-range overflow value (m:005 / m:000)
+        //    and bounded scans next to overflow neighbors must perform zero overflow reads.
+        {
+            let snap = store.snapshot().unwrap();
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let fwd = snap
+                .scan_prefix_bounded(b"m:", Some(b"m:000"), Bound::Included(b"m:005"), false, 4)
+                .unwrap();
+            assert_eq!(fwd.entries.len(), 4);
+            assert!(fwd.next_cursor.is_some());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let rev = snap
+                .scan_prefix_bounded(b"m:", Some(b"m:005"), Bound::Included(b"m:000"), true, 4)
+                .unwrap();
+            assert_eq!(rev.entries.len(), 4);
+            assert!(rev.next_cursor.is_some());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let bounded_fwd = snap
+                .scan_prefix_bounded(b"m:", Some(b"m:000"), Bound::Excluded(b"m:005"), false, 4)
+                .unwrap();
+            assert_eq!(bounded_fwd.entries.len(), 4);
+            assert!(bounded_fwd.next_cursor.is_none());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+        }
+
+        // 2. Native writer with staged puts/updates/tombstones: lookahead & shadowed keys
+        //    must not materialize unused B+Tree or overflow values.
+        {
+            let mut tx = store.begin_write().unwrap();
+            tx.put(b"m:002", b"updated!").unwrap();
+            tx.delete(b"m:003").unwrap();
+            tx.put(b"m:0025", b"inserted").unwrap();
+            tx.put(b"a:1", &overflow).unwrap();
+            tx.put(b"z:1", &overflow).unwrap();
+
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let fwd = tx
+                .scan_prefix_bounded(b"m:", Some(b"m:000"), Bound::Included(b"m:005"), false, 4)
+                .unwrap();
+            assert_eq!(fwd.entries.len(), 4);
+            assert!(fwd.next_cursor.is_some());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let rev = tx
+                .scan_prefix_bounded(b"m:", Some(b"m:005"), Bound::Included(b"m:000"), true, 4)
+                .unwrap();
+            assert_eq!(rev.entries.len(), 4);
+            assert!(rev.next_cursor.is_some());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+            tx.abort().unwrap();
+        }
+
+        // 3. Committed delta overlay + B+Tree merge: lookahead onto in-range overflow value
+        //    must perform zero overflow reads and zero discarded materializations.
+        {
+            store
+                .commit_kv_ops(
+                    &[
+                        crate::KvOp::Put(b"m:002", b"wal_upd!"),
+                        crate::KvOp::Delete(b"m:003"),
+                        crate::KvOp::Put(b"m:0025", b"wal_ins!"),
+                    ],
+                    crate::DEFAULT_KV_COMMIT_TIMEOUT,
+                )
+                .unwrap();
+            let snap = store.snapshot().unwrap();
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let fwd = snap
+                .scan_prefix_bounded(b"m:", Some(b"m:000"), Bound::Included(b"m:005"), false, 4)
+                .unwrap();
+            assert_eq!(fwd.entries.len(), 4);
+            assert!(fwd.next_cursor.is_some());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+
+            let ov_before = crate::tree::overflow_value_reads();
+            let mat_before = mat_total();
+            let rev = snap
+                .scan_prefix_bounded(b"m:", Some(b"m:005"), Bound::Included(b"m:000"), true, 4)
+                .unwrap();
+            assert_eq!(rev.entries.len(), 4);
+            assert!(rev.next_cursor.is_some());
+            assert_eq!(crate::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(mat_total() - mat_before, 4);
+        }
     }
 
     #[test]

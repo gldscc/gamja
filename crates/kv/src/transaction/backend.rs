@@ -259,17 +259,11 @@ impl Drop for CallbackGuard<'_> {
 #[cfg(test)]
 std::thread_local! {
     static SOURCE_SCAN_CALLS: Cell<usize> = const { Cell::new(0) };
-    static SOURCE_SCAN_ENTRIES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn source_scan_calls() -> usize {
     SOURCE_SCAN_CALLS.with(Cell::get)
-}
-
-#[cfg(test)]
-pub(crate) fn source_scan_entries() -> usize {
-    SOURCE_SCAN_ENTRIES.with(Cell::get)
 }
 
 pub(crate) enum Source<'table, 'db> {
@@ -310,8 +304,6 @@ impl Source<'_, '_> {
                 .transaction_ref()?
                 .scan(prefix, cursor, opposite, reverse, limit)?,
         };
-        #[cfg(test)]
-        SOURCE_SCAN_ENTRIES.with(|entries| entries.set(entries.get() + batch.entries().len()));
         Ok(batch)
     }
 

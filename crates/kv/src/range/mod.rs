@@ -334,12 +334,13 @@ impl RawRange<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::RANGE_PREFETCH_BATCH;
-    use crate::{
-        Database, Error, TableDefinition,
-        transaction::{source_scan_calls, source_scan_entries},
-    };
+    use crate::{Database, Error, TableDefinition, transaction::source_scan_calls};
     use std::{ops::Bound, sync::Arc};
     use volume::{Limits, Store, device::Group};
+
+    fn native_value_materializations() -> usize {
+        volume::tree::value_materializations() + volume::transaction::overlay_row_materializations()
+    }
 
     const ITEMS: TableDefinition<u64, u64> = TableDefinition::new("items");
     const OTHER_BEFORE: TableDefinition<u64, u64> = TableDefinition::new("a_before");
@@ -642,19 +643,19 @@ mod tests {
                 let rd = db.begin_read().unwrap();
                 let tbl = rd.open_table(ITEMS).unwrap();
                 let before = source_scan_calls();
-                let entries_before = source_scan_entries();
+                let mat_before = native_value_materializations();
                 let mut iter = tbl.iter().unwrap();
                 let got: Vec<_> = iter.by_ref().map(|r| r.unwrap().0.value()).collect();
                 let scans = source_scan_calls() - before;
-                let scanned_entries = source_scan_entries() - entries_before;
+                let materialized = native_value_materializations() - mat_before;
                 assert_eq!(got.len(), count as usize);
                 assert_eq!(
                     scans, 1,
                     "expected 1 scan without EOF probe for count={count}, neighbors={with_neighbors}"
                 );
                 assert_eq!(
-                    scanned_entries, count as usize,
-                    "expected zero out-of-range rows materialized for count={count}, neighbors={with_neighbors}"
+                    materialized, count as usize,
+                    "expected zero out-of-range or lookahead rows materialized for count={count}, neighbors={with_neighbors}"
                 );
                 assert!(iter.next().is_none());
                 assert_eq!(source_scan_calls() - before, 1);
@@ -684,26 +685,31 @@ mod tests {
         fn check_bounds<'r, 'd: 'r>(
             mut range_fn: impl FnMut(Bound<u64>, Bound<u64>) -> super::Range<'r, 'd, u64, u64>,
             expected_rows: &[(u64, u64)],
+            committed_rows: &[(u64, u64)],
+            exact_full_mat: bool,
             lo: u64,
             hi: u64,
             label: &str,
         ) {
-            // Full table scan materializes zero adjacent-table rows.
-            let entries_before = source_scan_entries();
+            // Full table scan materializes zero adjacent-table or lookahead rows.
+            let mat_before = native_value_materializations();
             let fwd: Vec<_> = range_fn(Bound::Unbounded, Bound::Unbounded)
                 .map(|r| {
                     let (k, v) = r.unwrap();
                     (k.value(), v.value())
                 })
                 .collect();
+            let fwd_mat = native_value_materializations() - mat_before;
             assert_eq!(fwd, expected_rows, "{label}: full forward mismatch");
-            assert_eq!(
-                source_scan_entries() - entries_before,
-                expected_rows.len(),
-                "{label}: full forward materialized out-of-range rows"
-            );
+            if exact_full_mat {
+                assert_eq!(
+                    fwd_mat,
+                    expected_rows.len(),
+                    "{label}: full forward materialized out-of-range or lookahead rows"
+                );
+            }
 
-            let entries_before = source_scan_entries();
+            let mat_before = native_value_materializations();
             let rev: Vec<_> = range_fn(Bound::Unbounded, Bound::Unbounded)
                 .rev()
                 .map(|r| {
@@ -711,49 +717,54 @@ mod tests {
                     (k.value(), v.value())
                 })
                 .collect();
+            let rev_mat = native_value_materializations() - mat_before;
             let exp_rev: Vec<_> = expected_rows.iter().copied().rev().collect();
             assert_eq!(rev, exp_rev, "{label}: full reverse mismatch");
-            assert_eq!(
-                source_scan_entries() - entries_before,
-                expected_rows.len(),
-                "{label}: full reverse materialized out-of-range rows"
-            );
+            if exact_full_mat {
+                assert_eq!(
+                    rev_mat,
+                    expected_rows.len(),
+                    "{label}: full reverse materialized out-of-range or lookahead rows"
+                );
+            }
 
             // Narrow bounded ranges in forward, reverse, and interleaved order.
             for lower in [Bound::Included(lo), Bound::Excluded(lo)] {
                 for upper in [Bound::Included(hi), Bound::Excluded(hi)] {
-                    let exp: Vec<_> = expected_rows
-                        .iter()
-                        .copied()
-                        .filter(|(k, _)| {
-                            (match lower {
-                                Bound::Included(l) => *k >= l,
-                                Bound::Excluded(l) => *k > l,
-                                Bound::Unbounded => true,
-                            }) && (match upper {
-                                Bound::Included(u) => *k <= u,
-                                Bound::Excluded(u) => *k < u,
-                                Bound::Unbounded => true,
-                            })
+                    let in_bounds = |(k, _): &&(u64, u64)| {
+                        (match lower {
+                            Bound::Included(l) => *k >= l,
+                            Bound::Excluded(l) => *k > l,
+                            Bound::Unbounded => true,
+                        }) && (match upper {
+                            Bound::Included(u) => *k <= u,
+                            Bound::Excluded(u) => *k < u,
+                            Bound::Unbounded => true,
                         })
-                        .collect();
+                    };
+                    let exp: Vec<_> = expected_rows.iter().filter(in_bounds).copied().collect();
+                    let committed_in_range = committed_rows.iter().filter(in_bounds).count();
+                    let expected_mat = if exact_full_mat {
+                        exp.len()
+                    } else {
+                        committed_in_range
+                    };
 
-                    let entries_before = source_scan_entries();
+                    let mat_before = native_value_materializations();
                     let fwd: Vec<_> = range_fn(lower, upper)
                         .map(|r| {
                             let (k, v) = r.unwrap();
                             (k.value(), v.value())
                         })
                         .collect();
-                    let fwd_entries = source_scan_entries() - entries_before;
+                    let fwd_mat = native_value_materializations() - mat_before;
                     assert_eq!(fwd, exp, "{label}: narrow fwd ({lower:?}, {upper:?})");
-                    assert!(
-                        fwd_entries <= exp.len(),
-                        "{label}: narrow fwd ({lower:?}, {upper:?}) materialized {fwd_entries} > {}",
-                        exp.len()
+                    assert_eq!(
+                        fwd_mat, expected_mat,
+                        "{label}: narrow fwd ({lower:?}, {upper:?}) materialized {fwd_mat} != {expected_mat}"
                     );
 
-                    let entries_before = source_scan_entries();
+                    let mat_before = native_value_materializations();
                     let rev: Vec<_> = range_fn(lower, upper)
                         .rev()
                         .map(|r| {
@@ -761,13 +772,12 @@ mod tests {
                             (k.value(), v.value())
                         })
                         .collect();
-                    let rev_entries = source_scan_entries() - entries_before;
+                    let rev_mat = native_value_materializations() - mat_before;
                     let exp_r: Vec<_> = exp.iter().copied().rev().collect();
                     assert_eq!(rev, exp_r, "{label}: narrow rev ({lower:?}, {upper:?})");
-                    assert!(
-                        rev_entries <= exp.len(),
-                        "{label}: narrow rev ({lower:?}, {upper:?}) materialized {rev_entries} > {}",
-                        exp.len()
+                    assert_eq!(
+                        rev_mat, expected_mat,
+                        "{label}: narrow rev ({lower:?}, {upper:?}) materialized {rev_mat} != {expected_mat}"
                     );
 
                     let inter = drain_interleaved(range_fn(lower, upper));
@@ -776,7 +786,7 @@ mod tests {
             }
 
             // Empty gap between adjacent keys materializes zero rows.
-            let entries_before = source_scan_entries();
+            let mat_before = native_value_materializations();
             assert!(
                 range_fn(Bound::Excluded(lo), Bound::Excluded(lo + 2))
                     .next()
@@ -788,7 +798,7 @@ mod tests {
                     .is_none()
             );
             assert_eq!(
-                source_scan_entries() - entries_before,
+                native_value_materializations() - mat_before,
                 0,
                 "{label}: empty gap materialized rows"
             );
@@ -804,6 +814,8 @@ mod tests {
             check_bounds(
                 |l, u| tbl.range((l, u)).unwrap(),
                 &expected,
+                &expected,
+                true,
                 lo,
                 hi,
                 "read-tx",
@@ -817,6 +829,8 @@ mod tests {
             check_bounds(
                 |l, u| tbl.range((l, u)).unwrap(),
                 &expected,
+                &expected,
+                true,
                 lo,
                 hi,
                 "overlay-clean",
@@ -846,6 +860,8 @@ mod tests {
                 check_bounds(
                     |l, u| tbl.range((l, u)).unwrap(),
                     &exp_dirty,
+                    &expected,
+                    false,
                     lo,
                     hi,
                     "overlay-dirty",
@@ -872,6 +888,8 @@ mod tests {
                 check_bounds(
                     |l, u| tbl.range((l, u)).unwrap(),
                     &exp_dirty,
+                    &expected,
+                    true,
                     lo,
                     hi,
                     "native-dirty",
@@ -943,6 +961,8 @@ mod tests {
             let items = rd.open_table(BIG_ITEMS).unwrap();
             let empty = rd.open_table(EMPTY_MID).unwrap();
 
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
             let fwd: Vec<_> = items
                 .range(100..=104)
                 .unwrap()
@@ -952,7 +972,11 @@ mod tests {
                 })
                 .collect();
             assert_eq!(fwd, expected);
+            assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(native_value_materializations() - mat_before, expected.len());
 
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
             let rev: Vec<_> = items
                 .range(100..105)
                 .unwrap()
@@ -963,15 +987,19 @@ mod tests {
                 })
                 .collect();
             assert_eq!(rev, expected_rev);
+            assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(native_value_materializations() - mat_before, expected.len());
 
-            let entries_before = source_scan_entries();
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
             assert!(items.range(50..99).unwrap().next().is_none());
             assert!(items.range(50..99).unwrap().next_back().is_none());
             assert!(items.range(105..199).unwrap().next().is_none());
             assert!(items.range(105..199).unwrap().next_back().is_none());
             assert!(empty.iter().unwrap().next().is_none());
             assert!(empty.iter().unwrap().next_back().is_none());
-            assert_eq!(source_scan_entries() - entries_before, 0);
+            assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(native_value_materializations() - mat_before, 0);
         }
 
         // WriteTransaction (overlay with staged writes) & WriteTransaction (native CoW).
@@ -988,6 +1016,8 @@ mod tests {
                 exp_patched[2].1 = b"patched".to_vec();
                 let exp_patched_rev: Vec<_> = exp_patched.iter().cloned().rev().collect();
 
+                let ov_before = volume::tree::overflow_value_reads();
+                let mat_before = native_value_materializations();
                 let fwd: Vec<_> = items
                     .range(100..=104)
                     .unwrap()
@@ -997,7 +1027,11 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(fwd, exp_patched, "native={native} fwd mismatch");
+                assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+                assert_eq!(native_value_materializations() - mat_before, expected.len());
 
+                let ov_before = volume::tree::overflow_value_reads();
+                let mat_before = native_value_materializations();
                 let rev: Vec<_> = items
                     .range(100..=104)
                     .unwrap()
@@ -1008,12 +1042,183 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(rev, exp_patched_rev, "native={native} rev mismatch");
+                assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+                assert_eq!(native_value_materializations() - mat_before, expected.len());
 
-                let entries_before = source_scan_entries();
+                let ov_before = volume::tree::overflow_value_reads();
+                let mat_before = native_value_materializations();
                 assert!(items.range(50..99).unwrap().next().is_none());
                 assert!(items.range(105..199).unwrap().next_back().is_none());
-                assert_eq!(source_scan_entries() - entries_before, 0);
+                assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+                assert_eq!(native_value_materializations() - mat_before, 0);
             }
+        }
+    }
+
+    #[test]
+    fn full_page_lookahead_materializes_zero_overflow_or_extra_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir.path().join("full-page-lookahead.img"));
+        let big_payload = vec![0xEFu8; 40 * 1024];
+        let page = RANGE_PREFETCH_BATCH as u64;
+
+        {
+            let tx = db.begin_native_write().unwrap();
+            {
+                let mut items = tx.open_table(BIG_ITEMS).unwrap();
+                items.insert(0, big_payload.as_slice()).unwrap();
+                for i in 1..=page {
+                    items.insert(i, &i.to_be_bytes()[..]).unwrap();
+                }
+                items.insert(page + 1, big_payload.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        fn check_page<'r, 'd: 'r>(
+            label: &str,
+            page: u64,
+            mut range_fn: impl FnMut(Bound<u64>, Bound<u64>) -> super::Range<'r, 'd, u64, &'static [u8]>,
+        ) {
+            // In-range 65th row is a 40 KiB overflow value: excluding the boundary key starts a
+            // full 64-entry batch on 1..=64 so full-page lookahead (more=true) probes key 65
+            // (fwd) or key 0 (rev) without materializing its 40 KiB overflow value.
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
+            let fwd: Vec<u64> = range_fn(Bound::Excluded(0), Bound::Included(page + 1))
+                .take(RANGE_PREFETCH_BATCH)
+                .map(|r| r.unwrap().0.value())
+                .collect();
+            assert_eq!(fwd.len(), RANGE_PREFETCH_BATCH, "{label}: fwd len");
+            assert_eq!(
+                volume::tree::overflow_value_reads() - ov_before,
+                0,
+                "{label}: fwd lookahead read overflow value"
+            );
+            assert_eq!(
+                native_value_materializations() - mat_before,
+                RANGE_PREFETCH_BATCH,
+                "{label}: fwd lookahead materialized extra row"
+            );
+
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
+            let rev: Vec<u64> = range_fn(Bound::Included(0), Bound::Excluded(page + 1))
+                .rev()
+                .take(RANGE_PREFETCH_BATCH)
+                .map(|r| r.unwrap().0.value())
+                .collect();
+            assert_eq!(rev.len(), RANGE_PREFETCH_BATCH, "{label}: rev len");
+            assert_eq!(
+                volume::tree::overflow_value_reads() - ov_before,
+                0,
+                "{label}: rev lookahead read overflow value"
+            );
+            assert_eq!(
+                native_value_materializations() - mat_before,
+                RANGE_PREFETCH_BATCH,
+                "{label}: rev lookahead materialized extra row"
+            );
+
+            // Exact-page bounded scan right next to the 40 KiB overflow keys 0 and 65.
+            let ov_before = volume::tree::overflow_value_reads();
+            let mat_before = native_value_materializations();
+            let exact: Vec<u64> = range_fn(Bound::Excluded(0), Bound::Included(page))
+                .map(|r| r.unwrap().0.value())
+                .collect();
+            assert_eq!(exact.len(), RANGE_PREFETCH_BATCH, "{label}: exact fwd len");
+            assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
+            assert_eq!(
+                native_value_materializations() - mat_before,
+                RANGE_PREFETCH_BATCH
+            );
+        }
+
+        // 1. ReadTransaction
+        {
+            let rd = db.begin_read().unwrap();
+            let tbl = rd.open_table(BIG_ITEMS).unwrap();
+            check_page("read-tx", page, |l, u| tbl.range((l, u)).unwrap());
+        }
+        // 2. WriteTransaction (overlay, clean)
+        {
+            let wr = db.begin_write().unwrap();
+            let tbl = wr.open_table(BIG_ITEMS).unwrap();
+            check_page("overlay-clean", page, |l, u| tbl.range((l, u)).unwrap());
+        }
+        // 3. WriteTransaction (overlay, staged update in-range)
+        {
+            let wr = db.begin_write().unwrap();
+            let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
+            tbl.insert(32, &b"staged32"[..]).unwrap();
+            check_page("overlay-dirty", page, |l, u| tbl.range((l, u)).unwrap());
+        }
+        // 4. WriteTransaction (native CoW, staged update in-range)
+        {
+            let wr = db.begin_native_write().unwrap();
+            let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
+            tbl.insert(32, &b"native32"[..]).unwrap();
+            check_page("native-dirty", page, |l, u| tbl.range((l, u)).unwrap());
+        }
+    }
+
+    #[test]
+    fn wal_raw_writer_preserves_row_admission_for_clean_and_staged_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            cache_bytes: 0,
+            ..Limits::for_memory_budget(4 << 20).unwrap()
+        };
+        let store = Arc::new(
+            Store::new(
+                Group::create_image(dir.path().join("wal-raw-admission.img"), 32 << 20).unwrap(),
+                limits,
+            )
+            .unwrap(),
+        );
+        let db = Database::raw(store.clone(), b"range-test").unwrap();
+        {
+            let tx = db.begin_native_write().unwrap();
+            {
+                let mut items = tx.open_table(ITEMS).unwrap();
+                items.insert(1, 42).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        for staged in [false, true] {
+            let wr = db.begin_write().unwrap();
+            if staged {
+                wr.with_raw_kv(|raw| raw.put(b"staged:key", b"small"))
+                    .unwrap();
+            }
+            let tbl = wr.open_table(ITEMS).unwrap();
+            let stats = store.budget_stats();
+            assert_eq!(stats.cache_bytes, 0);
+            let available = store.limits().memory_bytes - stats.used_bytes;
+            // Enough for cursor/page + small selected row, not the raw scan's max-row reservation.
+            let _held = store.reserve_memory(available - (224 << 10)).unwrap();
+
+            // Bounded typed scan still succeeds under the tight budget.
+            {
+                let got: Vec<_> = tbl
+                    .iter()
+                    .unwrap()
+                    .map(|r| {
+                        let (k, v) = r.unwrap();
+                        (k.value(), v.value())
+                    })
+                    .collect();
+                assert_eq!(got, vec![(1, 42)], "staged={staged}: bounded scan failed");
+            }
+            drop(tbl);
+
+            // Unrestricted raw WAL writer scan must preserve max-row admission.
+            let raw = wr.with_raw_kv(|raw| raw.scan_raw(None, 1));
+            assert!(
+                matches!(raw, Err(Error::ResourceExhausted(_))),
+                "staged={staged}: expected ResourceExhausted for raw WAL scan, got {raw:?}"
+            );
         }
     }
 }

@@ -202,7 +202,7 @@ impl<'db> OverlayWriter<'db> {
         self.run(cursor.map_or(0, <[u8]>::len), |writer| {
             if writer.staged.is_empty() {
                 let snap = writer.snapshot_ref()?;
-                let scan = snap.scan_prefix_bounded(prefix, cursor, opposite, reverse, limit)?;
+                let scan = scan_snapshot(snap, prefix, cursor, opposite, reverse, limit)?;
                 return Ok(ScanBatch::Volume(Arc::new(scan)));
             }
             writer.scan_merged(prefix, cursor, opposite, reverse, limit)
@@ -309,7 +309,8 @@ impl<'db> OverlayWriter<'db> {
             ));
         }
         let snap = self.snapshot_ref()?;
-        if is_bounded_range_empty(prefix, cursor, opposite, reverse) {
+        let is_raw = prefix.is_empty() && matches!(opposite, Bound::Unbounded);
+        if !is_raw && is_bounded_range_empty(prefix, cursor, opposite, reverse) {
             let lease = snap.reserve_memory(MIN_SCAN_LEASE_BYTES)?;
             return Ok(ScanBatch::Overlay(Arc::new(OverlayScan {
                 entries: Vec::new(),
@@ -321,11 +322,14 @@ impl<'db> OverlayWriter<'db> {
         let mut snap_cursor =
             SnapshotCursor::new(snap, &self.staged, prefix, cursor, opposite, reverse, limit);
         let mut staged_next = staged_iter.next();
-        let mut snap_next = snap_cursor.next_entry()?;
+        let mut snap_next: Option<(Vec<u8>, Vec<u8>)> = None;
         let mut entries = Vec::with_capacity(limit);
         let mut accounted_bytes = 0usize;
 
         while entries.len() < limit {
+            if snap_next.is_none() {
+                snap_next = snap_cursor.next_entry()?;
+            }
             let entry = match (staged_next, snap_next.take()) {
                 (Some((sk, sv)), Some((bk, bv))) => {
                     let take_staged = if reverse {
@@ -338,7 +342,6 @@ impl<'db> OverlayWriter<'db> {
                         staged_next = staged_iter.next();
                         (sk.to_vec(), sv.to_vec())
                     } else {
-                        snap_next = snap_cursor.next_entry()?;
                         (bk, bv)
                     }
                 }
@@ -346,10 +349,7 @@ impl<'db> OverlayWriter<'db> {
                     staged_next = staged_iter.next();
                     (sk.to_vec(), sv.to_vec())
                 }
-                (None, Some(entry)) => {
-                    snap_next = snap_cursor.next_entry()?;
-                    entry
-                }
+                (None, Some(entry)) => entry,
                 (None, None) => break,
             };
             let entry_bytes = entry
@@ -366,7 +366,8 @@ impl<'db> OverlayWriter<'db> {
             entries.push(entry);
         }
 
-        let has_more = entries.len() == limit && (staged_next.is_some() || snap_next.is_some());
+        let has_more = entries.len() == limit
+            && (staged_next.is_some() || snap_next.is_some() || snap_cursor.has_more());
         let lease = self
             .snapshot_ref()?
             .reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
@@ -375,6 +376,25 @@ impl<'db> OverlayWriter<'db> {
             has_more,
             _lease: lease,
         })))
+    }
+}
+
+fn scan_snapshot(
+    snapshot: &Snapshot,
+    prefix: &[u8],
+    cursor: Option<&[u8]>,
+    opposite: Bound<&[u8]>,
+    reverse: bool,
+    limit: usize,
+) -> Result<volume::Scan> {
+    if prefix.is_empty() && matches!(opposite, Bound::Unbounded) {
+        if reverse {
+            snapshot.scan_reverse(cursor, limit)
+        } else {
+            snapshot.scan(cursor, limit)
+        }
+    } else {
+        snapshot.scan_prefix_bounded(prefix, cursor, opposite, reverse, limit)
     }
 }
 
@@ -530,7 +550,8 @@ impl<'a> SnapshotCursor<'a> {
                 if self.exhausted {
                     return Ok(None);
                 }
-                let scan = self.snapshot.scan_prefix_bounded(
+                let scan = scan_snapshot(
+                    self.snapshot,
                     self.prefix,
                     self.cursor.as_deref(),
                     self.opposite,
@@ -560,5 +581,16 @@ impl<'a> SnapshotCursor<'a> {
             }
             self.page = None;
         }
+    }
+
+    fn has_more(&self) -> bool {
+        if let Some(page) = self.page.as_ref()
+            && page.entries[self.index..]
+                .iter()
+                .any(|(key, _)| !self.staged.contains_key(key.as_slice()))
+        {
+            return true;
+        }
+        !self.exhausted
     }
 }

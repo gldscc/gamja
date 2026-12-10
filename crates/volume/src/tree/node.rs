@@ -21,6 +21,8 @@ pub(crate) use inline_bytes::InlineBytes;
 pub(super) use key::verify_key_order;
 pub(super) use key::{Key, KeyData, KeyRef};
 pub(super) use value::{Value, ValueRef, read_packed};
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub use value::{overflow_value_reads, value_materializations};
 #[cfg(test)]
 pub(crate) fn inline_value_read_copies() -> usize {
     Value::inline_read_copies()
