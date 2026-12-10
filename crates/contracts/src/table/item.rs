@@ -281,11 +281,7 @@ pub fn validate_item(item: &Item) -> Result<()> {
 
 /// Validate all attribute names, nesting depths, values, and an explicit item byte ceiling.
 pub fn validate_item_with_limit(item: &Item, max_bytes: usize) -> Result<()> {
-    if item.len() > MAX_COLLECTION_LEN {
-        return Err(Error::InvalidArgument(
-            "item attribute count exceeds 16384".into(),
-        ));
-    }
+    check_item_len(item.len())?;
     let mut total_bytes = 0usize;
     for (name, val) in item {
         validate_item_attr_name(name)?;
@@ -295,7 +291,16 @@ pub fn validate_item_with_limit(item: &Item, max_bytes: usize) -> Result<()> {
     Ok(())
 }
 
-fn add_bytes(total: &mut usize, delta: usize, max_bytes: usize) -> Result<()> {
+pub(super) fn check_item_len(len: usize) -> Result<()> {
+    if len > MAX_COLLECTION_LEN {
+        return Err(Error::InvalidArgument(
+            format!("item attribute count exceeds {MAX_COLLECTION_LEN}").into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn add_bytes(total: &mut usize, delta: usize, max_bytes: usize) -> Result<()> {
     *total = total
         .checked_add(delta)
         .filter(|&sum| sum <= max_bytes)
@@ -309,10 +314,10 @@ fn add_bytes(total: &mut usize, delta: usize, max_bytes: usize) -> Result<()> {
     Ok(())
 }
 
-fn check_collection_len(len: usize) -> Result<()> {
+pub(super) fn check_collection_len(len: usize) -> Result<()> {
     if len > MAX_COLLECTION_LEN {
         return Err(Error::InvalidArgument(
-            "attribute collection exceeds 16384 elements".into(),
+            format!("attribute collection exceeds {MAX_COLLECTION_LEN} elements").into(),
         ));
     }
     Ok(())
