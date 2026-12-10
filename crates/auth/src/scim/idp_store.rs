@@ -23,6 +23,9 @@ use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::OnceLock};
 
+#[cfg(any(feature = "scim-admin", test))]
+mod creation;
+
 const SCIM_TENANT: &str = "root";
 const SK_META: &str = "META";
 const PK_SCIM_TOKEN: &str = "SCIM_TOKEN";
@@ -221,47 +224,14 @@ impl IdpDirectoryStore {
     }
 
     pub(crate) fn get_user(&self, id: &str) -> Result<Option<(ScimUserRecord, Option<Vec<u8>>)>> {
-        let Some((row, rev)) = self.get_user_row(id)? else {
+        let Some((row, rev)) = self.get_row::<IdpUserRow>(KIND_USER, id)? else {
             return Ok(None);
         };
         Ok(Some((row.into_scim(), rev)))
     }
 
-    fn get_user_row(&self, id: &str) -> Result<Option<(IdpUserRow, Option<Vec<u8>>)>> {
-        let Some(tid) = self.resolve_table_id_for_read()? else {
-            return Ok(None);
-        };
-        let pk = format!("USER#{SCIM_TENANT}#{id}");
-        let Some(item) = self.get_item(tid, &pk, SK_META)? else {
-            return Ok(None);
-        };
-        let row: IdpUserRow = decode_payload(&item)?;
-        Ok(Some((row, extract_rev(&item))))
-    }
-
     pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
-        let Some(tid) = self.resolve_table_id_for_read()? else {
-            return Ok(Vec::new());
-        };
-        let items = self.query_kind(tid, KIND_USER, max_items)?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let row: IdpUserRow = decode_payload(&item)?;
-            out.push(row.into_scim());
-        }
-        Ok(out)
-    }
-
-    #[cfg(any(feature = "scim-admin", test))]
-    pub(crate) fn create_user(&self, user: &ScimUserRecord, max_users: u64) -> Result<()> {
-        let current = self.list_users(max_users.saturating_add(1) as usize)?;
-        if current.len() as u64 >= max_users {
-            return Err(Error::ResourceExhausted(
-                "authority record quota reached".into(),
-            ));
-        }
-        let row = IdpUserRow::from_scim(user, None);
-        self.put_user_row(&row, Some(absent_condition()))
+        self.list_kind(KIND_USER, max_items, IdpUserRow::into_scim)
     }
 
     pub(crate) fn update_user(
@@ -269,7 +239,7 @@ impl IdpDirectoryStore {
         user: &ScimUserRecord,
         expected_rev: Option<&[u8]>,
     ) -> Result<()> {
-        let existing = self.get_user_row(&user.id)?.map(|(r, _)| r);
+        let existing = self.get_row(KIND_USER, &user.id)?.map(|(r, _)| r);
         let row = IdpUserRow::from_scim(user, existing);
         self.put_user_row(&row, expected_rev.map(rev_condition))
     }
@@ -315,48 +285,14 @@ impl IdpDirectoryStore {
 
     #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn get_group(&self, id: &str) -> Result<Option<(ScimGroupRecord, Option<Vec<u8>>)>> {
-        let Some((row, rev)) = self.get_group_row(id)? else {
+        let Some((row, rev)) = self.get_row::<IdpGroupRow>(KIND_GROUP, id)? else {
             return Ok(None);
         };
         Ok(Some((row.into_scim(), rev)))
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
-    fn get_group_row(&self, id: &str) -> Result<Option<(IdpGroupRow, Option<Vec<u8>>)>> {
-        let Some(tid) = self.resolve_table_id_for_read()? else {
-            return Ok(None);
-        };
-        let pk = format!("GROUP#{SCIM_TENANT}#{id}");
-        let Some(item) = self.get_item(tid, &pk, SK_META)? else {
-            return Ok(None);
-        };
-        let row: IdpGroupRow = decode_payload(&item)?;
-        Ok(Some((row, extract_rev(&item))))
-    }
-
     pub(crate) fn list_groups(&self, max_items: usize) -> Result<Vec<ScimGroupRecord>> {
-        let Some(tid) = self.resolve_table_id_for_read()? else {
-            return Ok(Vec::new());
-        };
-        let items = self.query_kind(tid, KIND_GROUP, max_items)?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let row: IdpGroupRow = decode_payload(&item)?;
-            out.push(row.into_scim());
-        }
-        Ok(out)
-    }
-
-    #[cfg(any(feature = "scim-admin", test))]
-    pub(crate) fn create_group(&self, group: &ScimGroupRecord, max_groups: u64) -> Result<()> {
-        let current = self.list_groups(max_groups.saturating_add(1) as usize)?;
-        if current.len() as u64 >= max_groups {
-            return Err(Error::ResourceExhausted(
-                "authority record quota reached".into(),
-            ));
-        }
-        let row = IdpGroupRow::from_scim(group, None);
-        self.put_group_row(&group.id, &row, Some(absent_condition()))
+        self.list_kind(KIND_GROUP, max_items, IdpGroupRow::into_scim)
     }
 
     #[cfg(any(feature = "scim-admin", test))]
@@ -365,7 +301,7 @@ impl IdpDirectoryStore {
         group: &ScimGroupRecord,
         expected_rev: Option<&[u8]>,
     ) -> Result<()> {
-        let existing = self.get_group_row(&group.id)?.map(|(r, _)| r);
+        let existing = self.get_row(KIND_GROUP, &group.id)?.map(|(r, _)| r);
         let row = IdpGroupRow::from_scim(group, existing);
         self.put_group_row(&group.id, &row, expected_rev.map(rev_condition))
     }
@@ -488,6 +424,21 @@ impl IdpDirectoryStore {
         self.put_item(tid, item, condition)
     }
 
+    fn get_row<R: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<(R, Option<Vec<u8>>)>> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return Ok(None);
+        };
+        let pk = format!("{kind}#{SCIM_TENANT}#{id}");
+        let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+            return Ok(None);
+        };
+        Ok(Some((decode_payload(&item)?, extract_rev(&item))))
+    }
+
     fn get_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<Option<Item>> {
         Ok(self
             .tables
@@ -542,12 +493,20 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
-    fn query_kind(&self, table_id: TableId, kind: &str, max_items: usize) -> Result<Vec<Item>> {
+    fn list_kind<R: serde::de::DeserializeOwned, T>(
+        &self,
+        kind: &str,
+        max_items: usize,
+        into_record: impl Fn(R) -> T,
+    ) -> Result<Vec<T>> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::new();
         let mut cursor = None;
         loop {
             let resp = self.tables.tables().query(&QueryReq {
-                table_id,
+                table_id: tid,
                 index_name: Some(GSI_KIND.to_owned()),
                 key_condition: KeyCondition {
                     expression: "#gpk = :v".to_owned(),
@@ -568,7 +527,9 @@ impl IdpDirectoryStore {
                 limit: max_items.saturating_sub(out.len()).clamp(1, 256),
                 exclusive_start_key: cursor,
             })?;
-            out.extend(resp.items);
+            for item in resp.items {
+                out.push(into_record(decode_payload(&item)?));
+            }
             if resp.last_evaluated_key.is_none() || out.len() >= max_items {
                 break;
             }
@@ -613,3 +574,5 @@ fn rev_condition(rev: &[u8]) -> ConditionExpr {
         )]),
     }
 }
+#[cfg(test)]
+mod tests;
