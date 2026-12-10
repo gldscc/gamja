@@ -18,8 +18,14 @@ pub const MAX_DIR_PAGE_LIMIT: usize = 128;
 /// Maximum atomic writes submitted in one `write_group` request.
 pub const MAX_WRITE_GROUP_OPS: usize = 16;
 
-/// Maximum property mutations submitted in one `properties_patch` request.
+/// Maximum properties stored on an inode or mutations in one `properties_patch` request.
 pub const MAX_PROPERTY_CHANGES: usize = 64;
+
+/// Maximum UTF-8 byte length of a file property name.
+pub const MAX_PROPERTY_NAME_BYTES: usize = 255;
+
+/// Maximum UTF-8 byte length of a file property namespace.
+pub const MAX_PROPERTY_NAMESPACE_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

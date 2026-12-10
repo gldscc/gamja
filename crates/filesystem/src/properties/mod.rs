@@ -1,11 +1,14 @@
 //! Bounded inode-owned properties: rename/hard links retain them; inode reclamation removes them.
 use crate::{FileSystem, directory::common::*, format::*, model::*};
-use contracts::files::{EntryCondition, FileAttributes, FileKind};
+use contracts::files::{
+    EntryCondition, FileAttributes, FileKind, MAX_PROPERTY_CHANGES, MAX_PROPERTY_NAME_BYTES,
+    MAX_PROPERTY_NAMESPACE_BYTES,
+};
 use contracts::{BlobPort, FileProperty, NamespacePort};
 use kv::WriteTransaction;
 use std::collections::BTreeMap;
 pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
-    if properties.len() > 64 {
+    if properties.len() > MAX_PROPERTY_CHANGES {
         return Err(Error::Resource);
     }
     let prop_count = u16::try_from(properties.len()).map_err(|_| Error::Resource)?;
@@ -13,8 +16,8 @@ pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
     out.extend(prop_count.to_be_bytes());
     for p in properties {
         if p.name.is_empty()
-            || p.name.len() > 255
-            || p.namespace.len() > 2048
+            || p.name.len() > MAX_PROPERTY_NAME_BYTES
+            || p.namespace.len() > MAX_PROPERTY_NAMESPACE_BYTES
             || p.name.contains('\0')
             || p.namespace.contains('\0')
             || p.value.len() > 16 * 1024
@@ -42,8 +45,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<FileProperty>> {
     }
     let mut cursor = ::model::binary::ByteCursor::new(&bytes[1..]);
     let count = cursor.read_u16_be()? as usize;
-    if count > 64 {
-        return Err(corrupt("property count exceeds64"));
+    if count > MAX_PROPERTY_CHANGES {
+        return Err(corrupt("property count exceeds limit"));
     }
     fn take(cursor: &mut ::model::binary::ByteCursor<'_>) -> Result<Vec<u8>> {
         let n = cursor
@@ -121,7 +124,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         condition: EntryCondition,
         changes: &[(bool, FileProperty)],
     ) -> Result<FileAttributes> {
-        if changes.len() > 64 {
+        if changes.len() > MAX_PROPERTY_CHANGES {
             return Err(Error::Resource);
         }
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
@@ -209,5 +212,131 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             tx.commit().map_err(uncertain)?;
             Ok(dst.attrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn property(namespace: &str, name: &str) -> FileProperty {
+        FileProperty {
+            namespace: namespace.into(),
+            name: name.into(),
+            value: Vec::new(),
+        }
+    }
+
+    // Construct a stored record without calling encode so invalid persisted data
+    // exercises the decoder independently of the writer's validation.
+    fn stored_record(properties: &[FileProperty]) -> Vec<u8> {
+        let mut bytes = vec![1];
+        bytes.extend(u16::try_from(properties.len()).unwrap().to_be_bytes());
+        for p in properties {
+            for field in [p.namespace.as_bytes(), p.name.as_bytes(), &p.value] {
+                bytes.extend(u32::try_from(field.len()).unwrap().to_be_bytes());
+                bytes.extend(field);
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn property_name_and_namespace_byte_boundaries() {
+        let text_bytes = |n| format!("{}{}", "é".repeat(n / 2), "x".repeat(n % 2));
+        let name = text_bytes(MAX_PROPERTY_NAME_BYTES);
+        let namespace = text_bytes(MAX_PROPERTY_NAMESPACE_BYTES);
+        assert_eq!(name.len(), MAX_PROPERTY_NAME_BYTES);
+        assert_eq!(namespace.len(), MAX_PROPERTY_NAMESPACE_BYTES);
+        let valid = [property(&namespace, &name)];
+        assert_eq!(decode(&encode(&valid).unwrap()).unwrap(), valid);
+
+        for invalid in [
+            property(&namespace, &format!("{name}x")),
+            property(&format!("{namespace}x"), &name),
+            property("", ""),
+            property("", "name\0"),
+            property("namespace\0", "name"),
+        ] {
+            let props = [invalid];
+            assert!(matches!(encode(&props), Err(Error::Invalid)));
+            assert!(matches!(
+                decode(&stored_record(&props)),
+                Err(Error::Invalid)
+            ));
+        }
+        let no_namespace = [property("", "name")];
+        assert_eq!(
+            decode(&encode(&no_namespace).unwrap()).unwrap(),
+            no_namespace
+        );
+    }
+
+    #[test]
+    fn property_count_boundary_in_stored_records() {
+        let mut props: Vec<_> = (0..MAX_PROPERTY_CHANGES)
+            .map(|i| property("", &format!("p{i}")))
+            .collect();
+        assert_eq!(decode(&encode(&props).unwrap()).unwrap(), props);
+        props.push(property("", "extra"));
+        assert!(matches!(encode(&props), Err(Error::Resource)));
+        assert!(matches!(
+            decode(&stored_record(&props)),
+            Err(Error::Storage(::model::Error::Corruption(_)))
+        ));
+    }
+
+    #[test]
+    fn property_value_and_aggregate_storage_bounds_remain_enforced() {
+        let mut p = property("", "a");
+        p.value = vec![0; 16 * 1024];
+        let mut props = vec![p];
+        assert_eq!(decode(&encode(&props).unwrap()).unwrap(), props);
+        props[0].value.push(0);
+        assert!(matches!(encode(&props), Err(Error::Invalid)));
+        assert!(matches!(
+            decode(&stored_record(&props)),
+            Err(Error::Invalid)
+        ));
+
+        props[0].value.pop();
+        props.push(property("", "b"));
+        // Size the second value to reach the exact record limit, including framing.
+        props[1].value = vec![0; 32 * 1024 - encode(&props).unwrap().len()];
+        let encoded = encode(&props).unwrap();
+        assert_eq!(encoded.len(), 32 * 1024);
+        assert_eq!(decode(&encoded).unwrap(), props);
+        props[1].value.push(0);
+        assert!(matches!(encode(&props), Err(Error::Resource)));
+        assert!(matches!(
+            decode(&stored_record(&props)),
+            Err(Error::Storage(::model::Error::Corruption(_)))
+        ));
+    }
+
+    #[test]
+    fn property_patch_count_rejects_oversized_batch_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::tests::setup(dir.path());
+        let inode = fs
+            .create_node(fs.root(), "file", FileKind::File, &Default::default(), None)
+            .unwrap();
+        let prop = property("", "name");
+        let changes = vec![(true, prop.clone()); MAX_PROPERTY_CHANGES];
+        let attrs = fs
+            .patch_file_properties(fs.root(), "file", EntryCondition::Any, &changes)
+            .unwrap();
+
+        let mut replacement = prop.clone();
+        replacement.value = b"replacement".to_vec();
+        // Even when every operation targets the same property, the patch-count
+        // bound applies before the changes can collapse into one stored property.
+        let rejected = vec![(true, replacement); MAX_PROPERTY_CHANGES + 1];
+        assert!(matches!(
+            fs.patch_file_properties(fs.root(), "file", EntryCondition::Any, &rejected),
+            Err(Error::Resource)
+        ));
+        assert_eq!(fs.file_properties(inode).unwrap(), vec![prop]);
+        assert_eq!(fs.getattr(inode).unwrap(), attrs);
     }
 }
