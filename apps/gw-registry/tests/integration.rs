@@ -23,6 +23,8 @@ use std::{
 };
 #[path = "integration/ecr.rs"]
 mod ecr;
+#[path = "integration/h2_multiplex.rs"]
+mod h2_multiplex;
 
 use transport::{
     MultiplexServices, ObjectServices, ServerConfig, TableServices,
@@ -34,7 +36,27 @@ struct TestMtls {
     ca: Vec<u8>,
     srv_cert: Vec<u8>,
     srv_key: Vec<u8>,
+    edge_cert: Vec<u8>,
+    edge_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
+}
+
+impl TestMtls {
+    /// `PeerRole::Edge` client for the gateway's cluster mTLS `:5000` listener.
+    fn edge_client(&self) -> transport::http_client::HttpClient {
+        gateway_kit::http::test_support::cluster_peer_http_client(
+            &self.edge_cert,
+            &self.edge_key,
+            &self.ca,
+        )
+    }
+
+    /// `PeerRole::Edge` cluster TLS slot for raw HTTP/2 connections to the listener.
+    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
+        gateway_kit::http::ClusterTlsReloader::new()
+            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
+            .unwrap()
+    }
 }
 
 fn test_mtls() -> Result<TestMtls> {
@@ -60,6 +82,7 @@ fn test_mtls() -> Result<TestMtls> {
     };
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayRegistry, "gw-registry-1")?;
+    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
     let client_tls_dir = dir.path().join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
@@ -67,6 +90,8 @@ fn test_mtls() -> Result<TestMtls> {
         ca,
         srv_cert,
         srv_key,
+        edge_cert,
+        edge_key,
         client_tls_dir,
     })
 }
@@ -312,9 +337,9 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
     probe.read_to_string(&mut raw)?;
     assert!(raw.starts_with("HTTP/1.1 200"));
 
-    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
-    let base = format!("http://{}/v2", gw.registry_addr());
-    let base_b = format!("http://{}/v2", gw_b.registry_addr());
+    let client = mtls.edge_client();
+    let base = format!("https://{}/v2", gw.registry_addr());
+    let base_b = format!("https://{}/v2", gw_b.registry_addr());
     assert_eq!(
         client
             .send(transport::http_client::HttpRequest::get(format!("{base}/")))
@@ -323,6 +348,7 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
             .status,
         200
     );
+    h2_multiplex::assert_concurrent_h2_streams(&mtls, gw.registry_addr()).await;
     let empty = format!("sha256:{}", sha256_hex(b""));
     assert_eq!(
         client
@@ -752,8 +778,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         "k1",
     );
     let basic = format!("Basic {}", STANDARD.encode(format!("builder:{jwt}")));
-    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
-    let base = format!("http://{}/v2", gw.registry_addr());
+    let client = mtls.edge_client();
+    let base = format!("https://{}/v2", gw.registry_addr());
     let empty = format!("sha256:{}", sha256_hex(b""));
 
     // 1. Before quarantine: push succeeds with 201 Created.

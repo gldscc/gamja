@@ -11,6 +11,8 @@ mod bounded_threads;
 mod cloning;
 #[path = "integration/commits.rs"]
 mod commits;
+#[path = "integration/deadline_h2.rs"]
+mod deadline_h2;
 #[path = "integration/ecr.rs"]
 mod ecr;
 #[path = "integration/fastcdc_range_projection.rs"]

@@ -14,10 +14,10 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deploy_edge import (  # noqa: E402
-    check_caddy_edge_data_routes,
+    check_caddy_edge_routes,
     check_edge_compose_argv,
     check_edge_data_only_ingress,
-    check_edge_data_service,
+    check_edge_services,
     check_helm_edge_data,
 )
 from seccomp_profile import check_compose_seccomp  # noqa: E402
@@ -480,6 +480,7 @@ def check_compose_host_port_overrides(compose: list[str]):
         "GAMJA_HTTPS_PORT": "18443",
         "GAMJA_NFS_PORT": "12049",
         "GAMJA_EDGE_DATA_HTTPS_PORT": "18444",
+        "GAMJA_EDGE_CONTROL_HTTPS_PORT": "18445",
     })
     rendered = json.loads(
         run(
@@ -507,6 +508,9 @@ def check_compose_host_port_overrides(compose: list[str]):
     edge_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-data"].get("ports") or []]
     if edge_ports != [("18444", 8443)]:
         raise SystemExit(f"Compose direct host-port override: expected gamja-edge-data 18444->8443, got {edge_ports}")
+    control_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-control"].get("ports") or []]
+    if control_ports != [("18445", 8443)]:
+        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-control 18445->8443, got {control_ports}")
     check_compose_internal_ports("direct-host-port-override", direct["services"])
     print("Compose host-port overrides: published host ports override cleanly without mutating internal listener ports")
 
@@ -516,21 +520,12 @@ def check_docker(bin_dir: Path):
     check_component_manifest()
     check_controller_configs(bin_dir)
 
-    caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text()
-    check_caddy_edge_data_routes(caddy)
-    for forbidden in ("@table_vec", "/v1/tables/*", "header X-Amz-Target *"):
-        if forbidden in caddy:
-            raise SystemExit(f"Caddyfile must NOT contain purged legacy route rule: {forbidden}")
-    if caddy.index("@id_vault_target") >= caddy.index("@table_target"):
-        raise SystemExit("Caddyfile must route @id_vault_target (KMS/SecretsManager) BEFORE @table_target")
-    for line in caddy.splitlines():
-        if line.strip().startswith("@console ") and "/sts" in line:
-            raise SystemExit(f"Caddyfile @console must NOT route /sts (gamja-id owns POST /sts): {line}")
+    check_caddy_edge_routes((DOCKER_DIR / "proxy" / "Caddyfile").read_text(), bin_dir)
 
     compose = compose_command()
     profiles = [
-        ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-proxy"}),
-        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-autopilot", "gamja-gw-s3", "gamja-proxy"}),
+        ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-proxy", "gamja-edge-data", "gamja-edge-control"}),
+        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-autopilot", "gamja-gw-s3", "gamja-proxy", "gamja-edge-data", "gamja-edge-control"}),
         ("init", ["-f", "compose.yaml", "--profile", "init"], set(), {"init-storage", "init-controller"}),
         ("nfs", ["-f", "compose.yaml", "--profile", "nfs"], {"gamja-gw-nfs"}, {"gamja-gw-nfs"}),
         ("registry", ["-f", "compose.yaml", "--profile", "registry"], set(), {"gamja-gw-registry"}),
@@ -541,7 +536,7 @@ def check_docker(bin_dir: Path):
         ("rdb", ["-f", "compose.yaml", "--profile", "rdb"], set(), {"gamja-gw-rdb"}),
         ("id-vault", ["-f", "compose.yaml", "--profile", "id-vault"], set(), {"gamja-id"}),
         ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "id-vault"],
-         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "gamja-proxy"}),
+         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "gamja-edge-data", "gamja-edge-control"}),
         ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "id-vault"],
          {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "init-ha-controllers"}),
     ]
@@ -562,8 +557,8 @@ def check_docker(bin_dir: Path):
         missing_svcs = expected_services - set(services)
         if missing_svcs:
             raise SystemExit(f"Compose {label}: missing expected services: {sorted(missing_svcs)}")
-        if label == "direct" and "gamja-controller" in services:
-            raise SystemExit("Compose direct: gamja-controller must NOT be active in direct bypass mode")
+        if label == "direct" and {"gamja-controller", "gamja-proxy"} & set(services):
+            raise SystemExit("Compose direct: gamja-controller and gamja-proxy must NOT be active in direct bypass mode")
 
         # 2. Verify strict 4-Port exposure: ONLY gamja-proxy (:443 -> 8443) and optional gamja-gw-nfs (:2049 -> 2049) publish host ports.
         for svc_name, svc in services.items():
@@ -575,8 +570,8 @@ def check_docker(bin_dir: Path):
                 svc_nets = set((svc.get("networks") or {}).keys())
                 if "gamja-internal" in svc_nets:
                     raise SystemExit(f"Compose {label}: gamja-proxy must NEVER attach to gamja-internal")
-            elif svc_name == "gamja-edge-data":
-                pass  # checked by check_edge_data_service
+            elif svc_name in ("gamja-edge-data", "gamja-edge-control"):
+                pass  # checked by check_edge_services
             elif svc_name == "gamja-gw-nfs" and svc_name in nfs_enabled:
                 published = [(str(p.get("published")), int(p["target"])) for p in ports]
                 if published != [("2049", 2049)]:
@@ -596,7 +591,7 @@ def check_docker(bin_dir: Path):
 
         check_compose_internal_ports(label, services)
         check_compose_agent_gateway_parity(label, services)
-        check_edge_data_service(label, services)
+        check_edge_services(label, services)
         check_edge_compose_argv(bin_dir, label, services)
         check_compose_seccomp(label, services)
 
@@ -640,6 +635,7 @@ def check_helm_autopilot(bin_dir: Path):
         "--set", "ingress.enabled=true",
         "--set", "ingress.className=nginx",
         "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
         "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
     )
@@ -729,6 +725,7 @@ def check_helm_id_vault(bin_dir: Path):
         "--set", "ingress.enabled=true",
         "--set", "ingress.className=nginx",
         "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "ingress.idVaultHost=id.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
         "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
@@ -835,6 +832,7 @@ def check_helm_function(bin_dir: Path):
         "--set", "ingress.enabled=true",
         "--set", "ingress.className=nginx",
         "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "ingress.functionHost=function.gamja.example.invalid",
         "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
     )

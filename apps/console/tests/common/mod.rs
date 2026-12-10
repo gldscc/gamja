@@ -20,11 +20,11 @@ use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
 };
+use gateway_kit::http::test_support::{ClusterTestPki, cluster_peer_http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Response, service::service_fn};
 use hyper_util::rt::TokioIo;
 use model::{DatasetId, Error, Result};
-use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1610,7 +1610,7 @@ pub async fn start_mock_oidc_idp(
                 }
                 "/token" => {
                     let _ = req.into_body().collect().await;
-                    let (now, s) = (now_secs(), mode.lock().unwrap());
+                    let (now, s) = (pki::now_secs(), mode.lock().unwrap());
                     let claims = format!(r#"{{"iss":"{iss}","sub":"{}","aud":"console-client","iat":{},"exp":{},"nonce":"{}","gamja_role":"{}","email":"{}@example.com"}}"#, s.sub, now - 1, now + 600, s.nonce.as_deref().unwrap_or(""), s.gamja_role, s.sub);
                     json_http(200, format!(r#"{{"id_token":"{}"}}"#, rs256::sign_jwt(&claims, "rsa-test-1")))
                 }
@@ -1633,8 +1633,9 @@ pub struct Session {
     pub session_token: Option<String>,
 }
 impl Session {
+    /// Fresh unauthenticated `PeerRole::Edge` client (the console listener only admits edge).
     pub fn anon() -> transport::http_client::HttpClient {
-        transport::http_client::HttpClient::new(Default::default()).unwrap()
+        edge_client()
     }
     fn from_info(
         client: transport::http_client::HttpClient,
@@ -1862,6 +1863,32 @@ impl Session {
     }
 }
 
+/// Process-wide cluster PKI shared by every harness: console, agent, controller and autopilot
+/// leaves plus the `PeerRole::Edge` client that drives the console's cluster mTLS listener.
+static CLUSTER_PKI: std::sync::LazyLock<ClusterTestPki> =
+    std::sync::LazyLock::new(ClusterTestPki::new);
+
+pub fn cluster_ca_pem() -> Vec<u8> {
+    CLUSTER_PKI.ca_pem().as_bytes().to_vec()
+}
+
+/// Issue a cluster `role` leaf `(cert_pem, key_pem)` (`localhost` / `127.0.0.1` SANs).
+pub fn cluster_leaf(role: PeerRole, node_id: &str) -> (Vec<u8>, Vec<u8>) {
+    let (cert, key) = CLUSTER_PKI.leaf(role, node_id);
+    (cert.into_bytes(), key.into_bytes())
+}
+
+/// HTTP/1.1 `PeerRole::Edge` mTLS client for the console listener (`https://` origins).
+pub fn edge_client() -> transport::http_client::HttpClient {
+    let (cert, key) = cluster_leaf(PeerRole::Edge, "edge-test");
+    cluster_peer_http_client(&cert, &key, &cluster_ca_pem())
+}
+
+/// `PeerRole::Edge` cluster TLS slot for raw HTTP/2 connections to the console listener.
+pub fn edge_slot() -> gateway_kit::http::ClusterTlsSlot {
+    CLUSTER_PKI.slot(PeerRole::Edge, "edge-h2-test")
+}
+
 /// User-portal node address per public origin: both console binaries share one public origin
 /// (as behind the production ingress) and [`route_url`] sends User Portal paths to the user node.
 static USER_NODES: std::sync::LazyLock<Mutex<BTreeMap<String, SocketAddr>>> =
@@ -1878,7 +1905,7 @@ pub fn route_url(origin: &str, path: &str) -> String {
     if is_user_portal_path(path)
         && let Some(addr) = USER_NODES.lock().unwrap().get(origin)
     {
-        return format!("http://{addr}{path}");
+        return format!("https://{addr}{path}");
     }
     format!("{origin}{path}")
 }
@@ -1899,7 +1926,7 @@ impl ConsoleNodes {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        let origin = format!("http://{}", self.admin.http_addr());
+        let origin = format!("https://{}", self.admin.http_addr());
         USER_NODES.lock().unwrap().remove(&origin);
         let user = self.user.shutdown().await;
         self.admin.shutdown().await?;
@@ -1916,7 +1943,7 @@ async fn start_console(
     bootstrap: BootstrapSettings,
 ) -> (ConsoleNodes, String) {
     let bind = free_addr();
-    let origin = format!("http://{bind}");
+    let origin = format!("https://{bind}");
     let ep = |s: &str| with_ep.then(|| format!("https://{s}.wave25.test"));
     let cfg = ConsoleConfig {
         bind,
@@ -1971,28 +1998,9 @@ impl DirectHarness {
             tempfile::tempdir()?,
             Arc::new(MockAgent::with_table_telemetry(None, table_telemetry)),
         );
-        let now = pki::now_secs();
-        let (mat, ca) = pki::CaAuthority::generate("console-direct-test", now)?;
-        let ca_pem = mat.cert_pem.into_bytes();
-        let dns = ["localhost".to_owned()];
-        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let issue =
-            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-                let signed = ca.sign_leaf(&pki::LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    now_unix_secs: now,
-                    ttl_secs: 3600,
-                })?;
-                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-            };
-        let (ac, ak) = issue(10, pki::PeerRole::Agent, "direct-agent-1")?;
-        let (cc, ck) = issue(11, pki::PeerRole::Console, "console-test")?;
+        let ca_pem = cluster_ca_pem();
+        let (ac, ak) = cluster_leaf(pki::PeerRole::Agent, "direct-agent-1");
+        let (cc, ck) = cluster_leaf(pki::PeerRole::Console, "console-test");
         let tls_dir = dir.path().join("direct-tls");
         write_pki_files_atomic(&tls_dir, &ca_pem, &cc, &ck)?;
         let mut sc = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
@@ -2025,7 +2033,7 @@ impl DirectHarness {
             ..Default::default()
         };
         let (ap_addr, ap_handle) = if let Some(cap) = ap_cap {
-            let (apc, apk) = issue(12, pki::PeerRole::Autopilot, "autopilot-direct-test")?;
+            let (apc, apk) = cluster_leaf(pki::PeerRole::Autopilot, "autopilot-direct-test");
             let (addr, h) = start_mock_autopilot_mtls_server(&ca_pem, &apc, &apk, cap).await;
             (Some(addr), Some(h))
         } else {
@@ -2063,6 +2071,8 @@ pub struct TlsClusterHarness {
     pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
+    /// Controller transactional outbox served on `/v1/ctrl/events/outbox` (Console SSE source).
+    pub outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>>,
     pub ap_handle: Option<tokio::task::JoinHandle<()>>,
 }
 impl TlsClusterHarness {
@@ -2077,30 +2087,11 @@ impl TlsClusterHarness {
         ap_cap: Option<CapturedApRequests>,
     ) -> Result<Self> {
         let dir = tempfile::tempdir().unwrap();
-        let (ca_mat, ca) = CaAuthority::generate("test-ca", now_secs())?;
-        let (ca_pem, mut serial) = (ca_mat.cert_pem.into_bytes(), 100u64);
-        let mut sign = |role, node_id| -> Result<(Vec<u8>, Vec<u8>)> {
-            let kp = generate_keypair_and_pop(|_| b"pop".to_vec())?;
-            serial += 1;
-            let spec = LeafCertSpec {
-                serial,
-                role,
-                node_id,
-                dns_names: &["localhost".into()],
-                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                pubkey_sec1: &kp.pubkey_sec1,
-                now_unix_secs: now_secs(),
-                ttl_secs: 3600,
-            };
-            Ok((
-                ca.sign_leaf(&spec)?.cert_pem.into_bytes(),
-                kp.key_pem.as_bytes().to_vec(),
-            ))
-        };
+        let ca_pem = cluster_ca_pem();
         let ((cc, ck), (ac, ak), (nc, nk)) = (
-            sign(PeerRole::Controller, "ctrl-1")?,
-            sign(PeerRole::Agent, "agent-1")?,
-            sign(PeerRole::Console, "console-tls")?,
+            cluster_leaf(PeerRole::Controller, "ctrl-1"),
+            cluster_leaf(PeerRole::Agent, "agent-1"),
+            cluster_leaf(PeerRole::Console, "console-tls"),
         );
         let pki_dir = dir.path().join("pki");
         write_pki_files_atomic(&pki_dir, &ca_pem, &nc, &nk)?;
@@ -2207,8 +2198,11 @@ impl TlsClusterHarness {
                 .ensure_table(&contracts::table::platform_specs::shield_quarantine_spec())?;
         let quarantine_table = Arc::clone(&platform_tables);
         let dlq_c = dlq.clone();
+        let outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>> = Arc::default();
+        let outbox_c = Arc::clone(&outbox);
         let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
             let quarantine_table = Arc::clone(&quarantine_table);
+            let outbox = Arc::clone(&outbox_c);
             let (agents, groups, ts, hooks, dlq, auth_cfg, shield) = (
                 agents_list.clone(),
                 groups_list.clone(),
@@ -2243,6 +2237,7 @@ impl TlsClusterHarness {
                 let z32 = [0u8; 32];
                 match req.path.as_str() {
                     "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &agents, &groups).unwrap()),
+                    "/v1/ctrl/events/outbox" => { let p: transport::control::OutboxListRequest = js(&req.body); ok(&outbox.lock().unwrap().iter().filter(|r| r.seq > p.since_seq).take(p.limit).cloned().collect::<Vec<_>>()) }
                     "/v1/ctrl/cluster/snapshot" => ok(&json!({"cluster_id":"tls-cluster","revision":1,"term":1,"committed_order":1,"applied_order":1,"leader_id":rep1,"leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":agents,"replica_groups":groups,"ca_sha256_pin":z32,"active_join_tokens":0,"issued_certs_count":3,"audit_head_seq":1,"audit_head_hash":z32,"captured_at_ms":1700000000000u64})),
                     "/v1/ctrl/tables/create" => { let p: CreateTableRequest = js(&req.body); let mut g = ts.lock().unwrap(); let tid = TableId(g.next_id); g.next_id += 1; let schema = p.spec.into_schema(tid); g.by_name.insert(schema.name.clone(), schema.clone()); g.by_id.insert(tid.0, schema.clone()); ok(&json!({"schema": schema, "directory": mk_dir(tid)})) }
                     "/v1/ctrl/tables/describe" => { let p: DescribeTableRequest = js(&req.body); let g = ts.lock().unwrap(); p.table_id.and_then(|id| g.by_id.get(&id.0).cloned()).or_else(|| p.table_name.as_deref().and_then(|n| g.by_name.get(n).cloned())).map_or_else(nf, |s| ok(&json!({"directory": mk_dir(s.id), "schema": s}))) }
@@ -2369,7 +2364,7 @@ impl TlsClusterHarness {
             ..Default::default()
         };
         let (ap_addr, ap_handle) = if let Some(cap) = ap_cap {
-            let (apc, apk) = sign(PeerRole::Autopilot, "autopilot-tls")?;
+            let (apc, apk) = cluster_leaf(PeerRole::Autopilot, "autopilot-tls");
             let (addr, h) = start_mock_autopilot_mtls_server(&ca_pem, &apc, &apk, cap).await;
             (Some(addr), Some(h))
         } else {
@@ -2387,6 +2382,7 @@ impl TlsClusterHarness {
             branch_state,
             files,
             dlq,
+            outbox,
             ap_handle,
         })
     }

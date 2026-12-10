@@ -68,6 +68,7 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
+            {{- include "gamja.certDnsEnv" (list . "gw-registry") | nindent 12 }}
             {{- range .Values.extraEnv }}
             - name: {{ .name }}
               value: {{ .value | quote }}
