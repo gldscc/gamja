@@ -2,7 +2,7 @@
 
 mod counters;
 
-pub(crate) use counters::CounterStripeUpdate;
+pub(crate) use counters::{CounterStripeState, CounterStripeUpdate};
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, EnsurePlatformTableSpec,

@@ -10,42 +10,78 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const COUNTER_SK: &str = "v1";
 const COUNTER_ATTR: &str = "cnt";
+const LIMIT_ATTR: &str = "lim";
+const DRAINING_ATTR: &str = "draining";
 
-/// Atomic conditional delta against a single striped counter row (`pk`, `sk = "v1"`).
+/// Durable per-stripe counter and quota-transition state stored on `(pk, sk = "v1")`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CounterStripeState {
+    pub count: u64,
+    pub limit: u64,
+    pub draining: bool,
+}
+
+impl CounterStripeState {
+    fn draining_num(self) -> &'static str {
+        if self.draining { "1" } else { "0" }
+    }
+}
+
+/// Atomic conditional update against a single striped counter row (`pk`, `sk = "v1"`).
 ///
 /// Counter rows omit `key_bucket`/`full_key` so stripe updates never write-amplify
 /// the `by_key` GSI partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CounterStripeUpdate {
-    pub pk: String,
-    pub delta: i64,
-    /// Upper bound on pre-update `cnt` when `delta > 0` (`attribute_not_exists(cnt) OR cnt <= max_pre`).
-    /// Ignored when `delta < 0`, which always enforces `cnt >= -delta`.
-    pub max_pre: Option<u64>,
+pub(crate) enum CounterStripeUpdate {
+    /// Fresh-boot creation of a stripe row (`attribute_not_exists(pk)`).
+    Init { pk: String, limit: u64 },
+    /// Fast-path / slow-path admission increment:
+    /// `ADD cnt 1` conditioned on `cnt <= max_pre AND lim = limit AND draining = 0`.
+    Increment {
+        pk: String,
+        max_pre: u64,
+        limit: u64,
+    },
+    /// Release decrement: `ADD cnt -1` conditioned on `cnt >= 1`.
+    Decrement { pk: String },
+    /// Exact CAS transition for quota reconciliation across all stripes of a kind.
+    /// Unchanged stripes emit a `ConditionCheck` verifying exact `(cnt, lim, draining)`.
+    Reconcile {
+        pk: String,
+        expected: CounterStripeState,
+        target: CounterStripeState,
+    },
 }
 
 impl CounterStripeUpdate {
-    pub(crate) fn increment(pk: impl Into<String>, max_pre: u64) -> Self {
-        Self {
+    pub(crate) fn init(pk: impl Into<String>, limit: u64) -> Self {
+        Self::Init {
             pk: pk.into(),
-            delta: 1,
-            max_pre: Some(max_pre),
+            limit,
+        }
+    }
+
+    pub(crate) fn increment(pk: impl Into<String>, max_pre: u64, limit: u64) -> Self {
+        Self::Increment {
+            pk: pk.into(),
+            max_pre,
+            limit,
         }
     }
 
     pub(crate) fn decrement(pk: impl Into<String>) -> Self {
-        Self {
-            pk: pk.into(),
-            delta: -1,
-            max_pre: None,
-        }
+        Self::Decrement { pk: pk.into() }
     }
 
-    pub(crate) fn adjust(pk: impl Into<String>, delta: i64, max_pre: Option<u64>) -> Self {
-        Self {
+    pub(crate) fn reconcile(
+        pk: impl Into<String>,
+        expected: CounterStripeState,
+        target: CounterStripeState,
+    ) -> Self {
+        Self::Reconcile {
             pk: pk.into(),
-            delta,
-            max_pre,
+            expected,
+            target,
         }
     }
 }
@@ -62,47 +98,126 @@ impl AuthTable {
         &self,
         table_id: contracts::table::TableId,
         update: &CounterStripeUpdate,
-    ) -> Result<TransactWriteAction> {
-        if update.delta == 0 {
-            return Err(Error::InvalidArgument(
-                "counter stripe delta must be non-zero".into(),
-            ));
-        }
-        let delta_i128 = i128::from(update.delta);
-        let condition = if delta_i128 > 0 {
-            update.max_pre.map(|bound| ConditionExpr {
-                expression: format!(
-                    "(attribute_not_exists({COUNTER_ATTR}) OR {COUNTER_ATTR} <= :max)"
-                ),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":max".to_owned(),
-                    AttributeValue::N(bound.to_string()),
-                )]),
-            })
-        } else {
-            Some(ConditionExpr {
-                expression: format!("{COUNTER_ATTR} >= :min"),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":min".to_owned(),
-                    AttributeValue::N((-delta_i128).to_string()),
-                )]),
-            })
-        };
-        Ok(TransactWriteAction::Update {
-            table_id,
-            key: Self::counter_key(&update.pk),
-            update: UpdateExpr {
-                expression: format!("ADD {COUNTER_ATTR} :delta"),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":delta".to_owned(),
-                    AttributeValue::N(delta_i128.to_string()),
-                )]),
+    ) -> TransactWriteAction {
+        match update {
+            CounterStripeUpdate::Init { pk, limit } => TransactWriteAction::Put {
+                table_id,
+                item: BTreeMap::from([
+                    ("pk".to_owned(), AttributeValue::S(pk.clone())),
+                    ("sk".to_owned(), AttributeValue::S(COUNTER_SK.to_owned())),
+                    (COUNTER_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
+                    (LIMIT_ATTR.to_owned(), AttributeValue::N(limit.to_string())),
+                    (DRAINING_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
+                ]),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(pk)".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                }),
             },
-            condition,
-        })
+            CounterStripeUpdate::Increment { pk, max_pre, limit } => TransactWriteAction::Update {
+                table_id,
+                key: Self::counter_key(pk),
+                update: UpdateExpr {
+                    expression: format!("ADD {COUNTER_ATTR} :delta"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":delta".to_owned(),
+                        AttributeValue::N("1".to_owned()),
+                    )]),
+                },
+                condition: Some(ConditionExpr {
+                    expression: format!(
+                        "{COUNTER_ATTR} <= :max AND {LIMIT_ATTR} = :lim AND {DRAINING_ATTR} = :zero"
+                    ),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (":max".to_owned(), AttributeValue::N(max_pre.to_string())),
+                        (":lim".to_owned(), AttributeValue::N(limit.to_string())),
+                        (":zero".to_owned(), AttributeValue::N("0".to_owned())),
+                    ]),
+                }),
+            },
+            CounterStripeUpdate::Decrement { pk } => TransactWriteAction::Update {
+                table_id,
+                key: Self::counter_key(pk),
+                update: UpdateExpr {
+                    expression: format!("ADD {COUNTER_ATTR} :delta"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":delta".to_owned(),
+                        AttributeValue::N("-1".to_owned()),
+                    )]),
+                },
+                condition: Some(ConditionExpr {
+                    expression: format!("{COUNTER_ATTR} >= :min"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":min".to_owned(),
+                        AttributeValue::N("1".to_owned()),
+                    )]),
+                }),
+            },
+            CounterStripeUpdate::Reconcile {
+                pk,
+                expected,
+                target,
+            } => {
+                let condition = ConditionExpr {
+                    expression: format!(
+                        "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain"
+                    ),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (
+                            ":exp_cnt".to_owned(),
+                            AttributeValue::N(expected.count.to_string()),
+                        ),
+                        (
+                            ":exp_lim".to_owned(),
+                            AttributeValue::N(expected.limit.to_string()),
+                        ),
+                        (
+                            ":exp_drain".to_owned(),
+                            AttributeValue::N(expected.draining_num().to_owned()),
+                        ),
+                    ]),
+                };
+                if expected == target {
+                    TransactWriteAction::ConditionCheck {
+                        table_id,
+                        key: Self::counter_key(pk),
+                        condition,
+                    }
+                } else {
+                    TransactWriteAction::Update {
+                        table_id,
+                        key: Self::counter_key(pk),
+                        update: UpdateExpr {
+                            expression: format!(
+                                "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain"
+                            ),
+                            expr_attr_names: BTreeMap::new(),
+                            expr_attr_values: BTreeMap::from([
+                                (
+                                    ":cnt".to_owned(),
+                                    AttributeValue::N(target.count.to_string()),
+                                ),
+                                (
+                                    ":lim".to_owned(),
+                                    AttributeValue::N(target.limit.to_string()),
+                                ),
+                                (
+                                    ":drain".to_owned(),
+                                    AttributeValue::N(target.draining_num().to_owned()),
+                                ),
+                            ]),
+                        },
+                        condition: Some(condition),
+                    }
+                }
+            }
+        }
     }
 
     /// Atomically apply counter stripe updates and record mutations in one `TransactWriteReq`.
@@ -117,7 +232,7 @@ impl AuthTable {
         let table_id = self.ensure_rw()?;
         let mut actions = Vec::with_capacity(counters.len() + changes.len());
         for counter in counters {
-            actions.push(self.build_counter_action(table_id, counter)?);
+            actions.push(self.build_counter_action(table_id, counter));
         }
         for change in changes {
             let condition = self.build_condition(&change.condition);
@@ -142,11 +257,14 @@ impl AuthTable {
         Ok(())
     }
 
-    /// Fetch counter stripe values via strongly-consistent `BatchGet` chunks.
+    /// Fetch counter stripe state via strongly-consistent `BatchGet` chunks.
     ///
-    /// Missing stripes are omitted from the returned map (callers treat missing as `0`).
-    /// Fails closed on unprocessed keys or malformed/negative `cnt` values.
-    pub(crate) fn load_counter_stripes(&self, pks: &[String]) -> Result<BTreeMap<String, u64>> {
+    /// Missing stripes are omitted from the returned map so callers can enforce layout completeness.
+    /// Fails closed on unprocessed keys or missing/malformed `cnt`, `lim`, or `draining` values.
+    pub(crate) fn load_counter_stripes(
+        &self,
+        pks: &[String],
+    ) -> Result<BTreeMap<String, CounterStripeState>> {
         if pks.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -171,7 +289,9 @@ impl AuthTable {
                         table_id,
                         keys: pending,
                         consistent_read: true,
-                        projection_expr: Some(format!("pk, {COUNTER_ATTR}")),
+                        projection_expr: Some(format!(
+                            "pk, {COUNTER_ATTR}, {LIMIT_ATTR}, {DRAINING_ATTR}"
+                        )),
                         expr_attr_names: BTreeMap::new(),
                     }],
                 })?;
@@ -183,8 +303,8 @@ impl AuthTable {
                         ));
                     }
                     for item in table.items {
-                        let (pk, count) = Self::take_counter_row(item)?;
-                        out.insert(pk, count);
+                        let (pk, state) = Self::take_counter_row(item)?;
+                        out.insert(pk, state);
                     }
                     next_pending.extend(table.unprocessed_keys);
                 }
@@ -203,7 +323,7 @@ impl AuthTable {
         Ok(out)
     }
 
-    fn take_counter_row(mut item: Item) -> Result<(String, u64)> {
+    fn take_counter_row(mut item: Item) -> Result<(String, CounterStripeState)> {
         let pk = match item.remove("pk") {
             Some(AttributeValue::S(pk)) => pk,
             _ => {
@@ -212,17 +332,37 @@ impl AuthTable {
                 ));
             }
         };
-        let count = match item.remove(COUNTER_ATTR) {
-            None => 0,
-            Some(AttributeValue::N(raw)) => raw.parse::<u64>().map_err(|_| {
-                Error::Corruption("auth counter stripe has invalid numeric 'cnt'".into())
-            })?,
+        let count = Self::take_u64_attr(&mut item, COUNTER_ATTR)?;
+        let limit = Self::take_u64_attr(&mut item, LIMIT_ATTR)?;
+        let draining = match Self::take_u64_attr(&mut item, DRAINING_ATTR)? {
+            0 => false,
+            1 => true,
             _ => {
                 return Err(Error::Corruption(
-                    "auth counter stripe has non-numeric 'cnt'".into(),
+                    "auth counter stripe has invalid 'draining' state".into(),
                 ));
             }
         };
-        Ok((pk, count))
+        Ok((
+            pk,
+            CounterStripeState {
+                count,
+                limit,
+                draining,
+            },
+        ))
+    }
+
+    fn take_u64_attr(item: &mut Item, attr: &str) -> Result<u64> {
+        match item.remove(attr) {
+            Some(AttributeValue::N(raw)) => raw.parse::<u64>().map_err(|_| {
+                Error::Corruption(
+                    format!("auth counter stripe has invalid numeric '{attr}'").into(),
+                )
+            }),
+            _ => Err(Error::Corruption(
+                format!("auth counter stripe missing numeric '{attr}'").into(),
+            )),
+        }
     }
 }

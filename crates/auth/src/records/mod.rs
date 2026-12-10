@@ -1,6 +1,8 @@
 use crate::{
     AuthSessionLimits, Authority,
-    table_store::{AuthRecordMutation, AuthTable, CounterStripeUpdate, RecordCondition},
+    table_store::{
+        AuthRecordMutation, AuthTable, CounterStripeState, CounterStripeUpdate, RecordCondition,
+    },
 };
 use model::{ChunkId, Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -9,8 +11,8 @@ pub(crate) const PREFIX: &str = "auth/v1/";
 pub(crate) const MASTER: &str = "auth/v1/master";
 pub(crate) const MAX_RECORD: usize = 60 * 1024;
 pub(crate) const COUNTER_STRIPES: usize = 16;
-const MAX_COUNTER_RETRIES: usize = 12;
-const MAX_RECONCILE_RETRIES: usize = 4;
+const MAX_COUNTER_RETRIES: usize = 16;
+const MAX_RECONCILE_RETRIES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -90,56 +92,81 @@ fn all_stripe_pks(kind: Kind) -> Vec<String> {
         .collect()
 }
 
-fn load_kind_stripes(store: &AuthTable, kind: Kind) -> Result<[u64; COUNTER_STRIPES]> {
-    let pks = all_stripe_pks(kind);
-    let map = store.load_counter_stripes(&pks)?;
-    let mut out = [0u64; COUNTER_STRIPES];
-    for (idx, pk) in pks.iter().enumerate() {
-        out[idx] = map.get(pk).copied().unwrap_or(0);
+fn extract_kind_stripes(
+    map: &std::collections::BTreeMap<String, CounterStripeState>,
+    kind: Kind,
+) -> Result<[CounterStripeState; COUNTER_STRIPES]> {
+    let mut out = [CounterStripeState {
+        count: 0,
+        limit: 0,
+        draining: false,
+    }; COUNTER_STRIPES];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let pk = stripe_pk(kind, idx);
+        *slot = map.get(&pk).copied().ok_or_else(|| {
+            Error::Corruption(
+                "incompatible or incomplete auth counter stripe layout; fresh auth state is required"
+                    .into(),
+            )
+        })?;
     }
     Ok(out)
 }
 
-fn sum_stripes(stripes: &[u64; COUNTER_STRIPES]) -> Result<u64> {
-    stripes.iter().try_fold(0u64, |acc, &value| {
-        acc.checked_add(value)
+fn load_kind_stripes(
+    store: &AuthTable,
+    kind: Kind,
+) -> Result<[CounterStripeState; COUNTER_STRIPES]> {
+    let pks = all_stripe_pks(kind);
+    let map = store.load_counter_stripes(&pks)?;
+    extract_kind_stripes(&map, kind)
+}
+
+fn sum_stripes(stripes: &[CounterStripeState; COUNTER_STRIPES]) -> Result<u64> {
+    stripes.iter().try_fold(0u64, |acc, stripe| {
+        acc.checked_add(stripe.count)
             .ok_or_else(|| Error::Corruption("authority count overflow".into()))
     })
 }
 
-fn plan_rebalance(
+fn is_valid_for_limit(
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
+    limit: u64,
+    total: u64,
+) -> bool {
+    let active = active_stripes(limit);
+    if total <= limit {
+        stripes.iter().all(|s| s.limit == limit && !s.draining)
+            && (0..active).all(|s| stripes[s].count <= stripe_cap(limit, active, s))
+            && (active..COUNTER_STRIPES).all(|s| stripes[s].count == 0)
+    } else {
+        stripes.iter().all(|s| s.limit == limit && s.draining)
+    }
+}
+
+fn plan_reconcile(
     kind: Kind,
-    stripes: &[u64; COUNTER_STRIPES],
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
     limit: u64,
 ) -> Result<Vec<CounterStripeUpdate>> {
     let total = sum_stripes(stripes)?;
+    if is_valid_for_limit(stripes, limit, total) {
+        return Ok(Vec::new());
+    }
+
     let active = active_stripes(limit);
-    if total == 0 || active == 0 {
-        return Ok(Vec::new());
-    }
-
-    let valid = if total <= limit {
-        (0..active).all(|s| stripes[s] <= stripe_cap(limit, active, s))
-            && (active..COUNTER_STRIPES).all(|s| stripes[s] == 0)
-    } else {
-        (0..active).all(|s| stripes[s] >= stripe_cap(limit, active, s))
-    };
-    if valid {
-        return Ok(Vec::new());
-    }
-
     let mut target = *stripes;
     if total <= limit {
         let mut excess = 0u64;
         for slot in &mut target[active..] {
-            excess = excess.saturating_add(*slot);
-            *slot = 0;
+            excess = excess.saturating_add(slot.count);
+            slot.count = 0;
         }
         for (s, slot) in target.iter_mut().enumerate().take(active) {
             let cap = stripe_cap(limit, active, s);
-            if *slot > cap {
-                excess = excess.saturating_add(*slot - cap);
-                *slot = cap;
+            if slot.count > cap {
+                excess = excess.saturating_add(slot.count - cap);
+                slot.count = cap;
             }
         }
         for (s, slot) in target.iter_mut().enumerate().take(active) {
@@ -147,117 +174,111 @@ fn plan_rebalance(
                 break;
             }
             let cap = stripe_cap(limit, active, s);
-            let room = cap.saturating_sub(*slot);
+            let room = cap.saturating_sub(slot.count);
             let take = room.min(excess);
-            *slot += take;
+            slot.count += take;
             excess -= take;
         }
+        debug_assert_eq!(excess, 0);
+        for slot in &mut target {
+            slot.limit = limit;
+            slot.draining = false;
+        }
     } else {
-        let mut needed = 0u64;
-        for (s, slot) in target.iter_mut().enumerate().take(active) {
-            let cap = stripe_cap(limit, active, s);
-            if *slot < cap {
-                needed = needed.saturating_add(cap - *slot);
-                *slot = cap;
-            }
-        }
-        for slot in &mut target[active..] {
-            if needed == 0 {
-                break;
-            }
-            let take = (*slot).min(needed);
-            *slot -= take;
-            needed -= take;
-        }
-        for (s, slot) in target.iter_mut().enumerate().take(active) {
-            if needed == 0 {
-                break;
-            }
-            let cap = stripe_cap(limit, active, s);
-            let surplus = slot.saturating_sub(cap);
-            let take = surplus.min(needed);
-            *slot -= take;
-            needed -= take;
+        // Aggregate exceeds new limit: keep exact per-stripe counts and mark ALL stripes
+        // draining so fast-path creates remain fail-closed until total drains below `limit`.
+        for slot in &mut target {
+            slot.limit = limit;
+            slot.draining = true;
         }
     }
 
-    let mut updates = Vec::new();
-    for s in 0..COUNTER_STRIPES {
-        if target[s] < stripes[s] {
-            let dec = i64::try_from(stripes[s] - target[s])
-                .map_err(|_| Error::Corruption("authority count overflow".into()))?;
-            updates.push(CounterStripeUpdate::adjust(stripe_pk(kind, s), -dec, None));
-        } else if target[s] > stripes[s] {
-            let inc = target[s] - stripes[s];
-            let inc_i64 = i64::try_from(inc)
-                .map_err(|_| Error::Corruption("authority count overflow".into()))?;
-            let max_pre = (total <= limit).then(|| stripe_cap(limit, active, s) - inc);
-            updates.push(CounterStripeUpdate::adjust(
-                stripe_pk(kind, s),
-                inc_i64,
-                max_pre,
-            ));
+    // Verify exact observed `(cnt, lim, draining)` across ALL 16 stripes in one atomic tx
+    // so concurrent creates, deletes, or overlapping startups cannot slip past this snapshot.
+    Ok((0..COUNTER_STRIPES)
+        .map(|s| CounterStripeUpdate::reconcile(stripe_pk(kind, s), stripes[s], target[s]))
+        .collect())
+}
+
+fn reconcile_kind(
+    store: &AuthTable,
+    kind: Kind,
+    limit: u64,
+    mut initial: Option<[CounterStripeState; COUNTER_STRIPES]>,
+) -> Result<()> {
+    for attempt in 0..MAX_RECONCILE_RETRIES {
+        let stripes = match initial.take() {
+            Some(arr) => arr,
+            None => load_kind_stripes(store, kind)?,
+        };
+        let updates = plan_reconcile(kind, &stripes, limit)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        match store.apply_with_counters(&updates, &[]) {
+            Ok(()) => return Ok(()),
+            Err(Error::Conflict(_)) if attempt + 1 < MAX_RECONCILE_RETRIES => continue,
+            Err(error) => return Err(error),
         }
     }
-    Ok(updates)
+    Err(Error::ResourceExhausted(
+        "authority counter reconciliation contention".into(),
+    ))
 }
 
 fn reconcile_limits(store: &AuthTable, limits: &AuthSessionLimits) -> Result<()> {
     let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
     let initial = store.load_counter_stripes(&all_pks)?;
-    if initial.is_empty() {
-        return Ok(());
+    if initial.len() != all_pks.len() {
+        return Err(Error::Corruption(
+            "incompatible or incomplete auth counter stripe layout; fresh auth state is required"
+                .into(),
+        ));
     }
 
     for kind in Kind::ALL {
-        let limit = kind.limit(limits);
-        for attempt in 0..MAX_RECONCILE_RETRIES {
-            let stripes = if attempt == 0 {
-                let mut arr = [0u64; COUNTER_STRIPES];
-                for (s, slot) in arr.iter_mut().enumerate() {
-                    *slot = initial.get(&stripe_pk(kind, s)).copied().unwrap_or(0);
-                }
-                arr
-            } else {
-                load_kind_stripes(store, kind)?
-            };
-            let updates = plan_rebalance(kind, &stripes, limit)?;
-            if updates.is_empty() {
-                break;
-            }
-            match store.apply_with_counters(&updates, &[]) {
-                Ok(()) => break,
-                Err(Error::Conflict(_)) if attempt + 1 < MAX_RECONCILE_RETRIES => continue,
-                Err(error) => return Err(error),
-            }
-        }
+        let stripes = extract_kind_stripes(&initial, kind)?;
+        reconcile_kind(store, kind, kind.limit(limits), Some(stripes))?;
     }
     Ok(())
 }
 
-/// Credential-authority boot: create the master secret on first start, reconcile striped
-/// counter limits across restarts/failovers, then load the master key.
+/// Credential-authority boot: atomically create the master secret and all striped counter rows
+/// on first start, or verify the current layout and reconcile quota limits across restarts/failovers.
 pub(crate) async fn initialize(store: AuthTable, limits: AuthSessionLimits) -> Result<[u8; 32]> {
     tokio::task::spawn_blocking(move || {
+        let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
         if store.load(MASTER)?.is_none() {
             if !store.list(PREFIX, None, 1)?.keys.is_empty() && store.load(MASTER)?.is_none() {
                 return Err(Error::Corruption(
                     "authority master key missing from existing state".into(),
                 ));
             }
+            if !store.load_counter_stripes(&all_pks)?.is_empty() && store.load(MASTER)?.is_none() {
+                return Err(Error::Corruption(
+                    "authority counter stripes present without master key".into(),
+                ));
+            }
             let mut key = [0; 32];
             getrandom::fill(&mut key).map_err(Error::backend)?;
             let mut record = model::binary::Magic::AuthMasterKey.as_bytes().to_vec();
             record.extend_from_slice(&key);
+            let mut init_stripes = Vec::with_capacity(Kind::ALL.len() * COUNTER_STRIPES);
+            for kind in Kind::ALL {
+                let limit = kind.limit(&limits);
+                for stripe in 0..COUNTER_STRIPES {
+                    init_stripes.push(CounterStripeUpdate::init(stripe_pk(kind, stripe), limit));
+                }
+            }
             let changes = [AuthRecordMutation::put(
                 MASTER,
                 RecordCondition::Missing,
                 record,
             )];
-            if let Err(error) = store.apply(&changes)
-                && !matches!(error, Error::Conflict(_))
-            {
-                return Err(error);
+            match store.apply_with_counters(&init_stripes, &changes) {
+                Ok(()) => return Ok(key),
+                Err(Error::Conflict(_)) => {}
+                Err(error) => return Err(error),
             }
         }
         let master = read_master(&store)?
@@ -344,7 +365,7 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
 
-    async fn load_stripes(&self, kind: Kind) -> Result<[u64; COUNTER_STRIPES]> {
+    async fn load_stripes(&self, kind: Kind) -> Result<[CounterStripeState; COUNTER_STRIPES]> {
         let permit = self
             .state_slots
             .clone()
@@ -357,6 +378,19 @@ impl Authority {
         })
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
+    }
+
+    async fn reconcile_kind_once(
+        &self,
+        kind: Kind,
+        stripes: [CounterStripeState; COUNTER_STRIPES],
+        limit: u64,
+    ) -> Result<()> {
+        let updates = plan_reconcile(kind, &stripes, limit)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.apply_with_counters(updates, Vec::new()).await
     }
 
     pub(crate) async fn create_counted<T: Serialize>(
@@ -378,12 +412,14 @@ impl Authority {
         let mut pruned_expired = false;
 
         // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
+        // Enforces `cnt <= fast_cap - 1 AND lim = limit AND draining = 0`.
         let fast_cap = stripe_cap(limit, active, preferred);
         match self
             .apply_with_counters(
                 vec![CounterStripeUpdate::increment(
                     stripe_pk(kind, preferred),
                     fast_cap - 1,
+                    limit,
                 )],
                 vec![AuthRecordMutation::put(
                     key.clone(),
@@ -408,8 +444,9 @@ impl Authority {
             Err(error) => return Err(error),
         }
 
-        // Slow/contention path: read all stripes for `kind` in one consistent BatchGet,
-        // enforce exact total capacity, prune expired records once if full, and charge a free stripe.
+        // Slow/contention/drain-exit path: read all stripes for `kind` in one consistent BatchGet,
+        // enforce exact total capacity, prune expired records once if full, atomically exit
+        // draining state once total < limit, and charge a free stripe.
         for attempt in 0..MAX_COUNTER_RETRIES {
             let stripes = self.load_stripes(kind).await?;
             let total = sum_stripes(&stripes)?;
@@ -424,9 +461,15 @@ impl Authority {
                     "authority record limit reached".into(),
                 ));
             }
+            if !is_valid_for_limit(&stripes, limit, total) {
+                match self.reconcile_kind_once(kind, stripes, limit).await {
+                    Ok(()) | Err(Error::Conflict(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
             let Some(chosen) = (0..active)
                 .map(|offset| (preferred + 1 + attempt + offset) % active)
-                .find(|&s| stripes[s] < stripe_cap(limit, active, s))
+                .find(|&s| stripes[s].count < stripe_cap(limit, active, s))
             else {
                 return Err(Error::ResourceExhausted(
                     "authority record limit reached".into(),
@@ -438,6 +481,7 @@ impl Authority {
                     vec![CounterStripeUpdate::increment(
                         stripe_pk(kind, chosen),
                         cap - 1,
+                        limit,
                     )],
                     vec![AuthRecordMutation::put(
                         key.clone(),
@@ -502,11 +546,11 @@ impl Authority {
         for attempt in 0..MAX_COUNTER_RETRIES {
             let stripes = self.load_stripes(kind).await?;
             let chosen = (active..COUNTER_STRIPES)
-                .find(|&s| stripes[s] > 0)
+                .find(|&s| stripes[s].count > 0)
                 .or_else(|| {
                     (0..active)
                         .map(|offset| (preferred + 1 + attempt + offset) % active)
-                        .find(|&s| stripes[s] > 0)
+                        .find(|&s| stripes[s].count > 0)
                 });
             let Some(chosen) = chosen else {
                 if self.load(key.into(), MAX_RECORD).await?.is_none() {
