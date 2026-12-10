@@ -244,9 +244,62 @@ pub fn candidate_role_arns(raw: &str, claim_ns: Option<&str>) -> Vec<String> {
 
 /// Domain-separated cache digest for `(role_arn, jwt)`.
 pub fn session_cache_digest(role_arn: &str, jwt: &str) -> ChunkId {
-    let mut buf = Vec::with_capacity(role_arn.len() + 1 + jwt.len());
-    buf.extend_from_slice(role_arn.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(jwt.as_bytes());
-    ChunkId::from_bytes(&buf)
+    ChunkId::from_parts([role_arn.as_bytes(), &[0], jwt.as_bytes()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_concatenated_digest(role_arn: &str, jwt: &str) -> ChunkId {
+        let mut buf = Vec::with_capacity(role_arn.len() + 1 + jwt.len());
+        buf.extend_from_slice(role_arn.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(jwt.as_bytes());
+        ChunkId::from_bytes(&buf)
+    }
+
+    #[test]
+    fn session_cache_digest_matches_concatenated_bytes() {
+        let large_jwt = format!(
+            "eyJhbGciOiJSUzI1NiJ9.{}.sig",
+            "A".repeat(MAX_JWT_BYTES - 25)
+        );
+        let cases = [
+            ("", ""),
+            ("arn:gamja:iam::root:role/reader", ""),
+            ("", "hdr.pay.sig"),
+            (
+                "arn:gamja:iam::tenant-a:role/analytics",
+                "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.signature",
+            ),
+            ("arn:gamja:iam::root:role/감자", "hdr.payload-utf8-감자.sig"),
+            ("arn:gamja:iam::root:role/max-jwt", large_jwt.as_str()),
+        ];
+
+        for (role_arn, jwt) in cases {
+            assert_eq!(
+                session_cache_digest(role_arn, jwt),
+                legacy_concatenated_digest(role_arn, jwt),
+                "digest mismatch for role_arn={role_arn:?} jwt_len={}",
+                jwt.len()
+            );
+        }
+    }
+
+    #[test]
+    fn session_cache_digest_domain_separator_prevents_boundary_collisions() {
+        assert_ne!(
+            session_cache_digest("ab", "c"),
+            session_cache_digest("a", "bc")
+        );
+        assert_ne!(
+            session_cache_digest("role", "jwt"),
+            session_cache_digest("role\0", "jwt")
+        );
+        assert_ne!(
+            session_cache_digest("role", "jwt"),
+            session_cache_digest("role", "\0jwt")
+        );
+    }
 }
