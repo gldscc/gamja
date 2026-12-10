@@ -468,9 +468,44 @@ fn describe_and_list_objects_at_snapshot_isolation() -> Result<()> {
         )
     );
 
+    // The port listing decodes attributes from the same namespace page as the snapshot listing,
+    // so it survives missing operation history and matches list_objects_at row for row.
+    let tx = s.database.begin_write()?;
+    let mut ops = tx.open_table(OPERATIONS)?;
+    for op in [1, 3, 6, 7] {
+        ops.remove(operation_key(DatasetId(7), OperationId(op)).as_slice())?;
+    }
+    drop(ops);
+    tx.commit()?;
+    let now = raw.snapshot()?;
+    let mut cursor = None;
+    let mut pages = Vec::new();
+    loop {
+        let page = s.list_objects(DatasetId(7), "a/", cursor.as_deref(), 1)?;
+        assert_eq!(
+            page,
+            s.list_objects_at(&now, DatasetId(7), "a/", cursor.as_deref(), 1)?
+        );
+        cursor = page.next_cursor.clone();
+        pages.push(page);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let listed: Vec<_> = pages.iter().flat_map(rows).collect();
+    assert_eq!(listed, rows(&upd));
+    assert_eq!(
+        pages.iter().map(|p| p.objects.len()).collect::<Vec<_>>(),
+        [1, 1, 1]
+    );
+
     for (cur, lim) in [(None, 0), (None, MAX_OBJECT_BATCH + 1), (Some(""), 1)] {
         assert!(matches!(
             s.list_objects_at(&before, DatasetId(7), "", cur, lim),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            s.list_objects(DatasetId(7), "", cur, lim),
             Err(Error::InvalidArgument(_))
         ));
     }

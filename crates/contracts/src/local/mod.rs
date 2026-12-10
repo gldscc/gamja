@@ -53,13 +53,7 @@ impl<T: NamespacePort + ?Sized> NamespacePort for Arc<T> {
     fn delete_object(&self, d: DatasetId, k: &str, g: ObjectCondition) -> Result<()> {
         (**self).delete_object(d, k, g)
     }
-    fn list_objects(
-        &self,
-        d: DatasetId,
-        p: &str,
-        a: Option<&str>,
-        n: usize,
-    ) -> Result<NamespacePage> {
+    fn list_objects(&self, d: DatasetId, p: &str, a: Option<&str>, n: usize) -> Result<ObjectPage> {
         (**self).list_objects(d, p, a, n)
     }
     fn rename_object(&self, d: DatasetId, s: &str, t: &str) -> Result<()> {

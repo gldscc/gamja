@@ -123,8 +123,8 @@ pub use unified_view::{
 
 #[cfg(feature = "object")]
 use model::{
-    CommittedObject, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, ObjectPage,
-    OperationCursor, OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
+    CommittedObject, DatasetId, ObjectCondition, ObjectInfo, ObjectPage, OperationCursor,
+    OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
 };
 
 #[cfg(feature = "object")]
@@ -223,6 +223,8 @@ pub trait ObjectService: Send + Sync {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()>;
+    /// One ordered namespace page whose keys, generations, and application attributes are all
+    /// decoded from the same snapshot; implementations must not read operation history per row.
     fn list_objects(
         &self,
         dataset: DatasetId,
@@ -342,7 +344,7 @@ pub trait NamespacePort: MetadataPort {
         prefix: &str,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<NamespacePage>;
+    ) -> Result<ObjectPage>;
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()>;
 }
 

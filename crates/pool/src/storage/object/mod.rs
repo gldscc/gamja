@@ -235,18 +235,7 @@ where
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let page = self.metadata.list_objects(dataset, prefix, after, limit)?;
-        let mut objects = Vec::with_capacity(page.objects.len());
-        for object in page.objects {
-            let metadata = self
-                .metadata
-                .object_metadata(dataset, object.receipt.operation_id)?;
-            objects.push(ObjectInfo::from_blob(object, metadata)?);
-        }
-        Ok(ObjectPage {
-            objects,
-            next_cursor: page.next_cursor,
-        })
+        self.metadata.list_objects(dataset, prefix, after, limit)
     }
     fn rename_object(&self, dataset: DatasetId, source: &str, target: &str) -> Result<()> {
         self.metadata.rename_object(dataset, source, target)
