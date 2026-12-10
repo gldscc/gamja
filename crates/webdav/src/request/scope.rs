@@ -15,6 +15,62 @@ pub(crate) struct Destination {
     pub(crate) existing: Option<Node>,
 }
 
+/// The request operation before its headers and storage context are resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OperationKind {
+    Read,
+    Inspect,
+    Put,
+    Mutate,
+    Delete,
+    Copy,
+    Move,
+    Lock,
+}
+
+impl OperationKind {
+    pub(super) fn is_write(self) -> bool {
+        !matches!(self, Self::Read | Self::Inspect)
+    }
+
+    pub(super) fn has_destination(self) -> bool {
+        matches!(self, Self::Copy | Self::Move)
+    }
+
+    pub(super) fn resolve(
+        self,
+        headers: &http::HeaderMap,
+        destination: Option<Destination>,
+        collection_epoch: Option<u64>,
+    ) -> Result<WebdavOperation> {
+        match self {
+            Self::Read => Ok(WebdavOperation::Read),
+            Self::Inspect => Ok(WebdavOperation::Inspect),
+            Self::Put => Ok(WebdavOperation::Put {
+                content_type: headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .into(),
+            }),
+            Self::Mutate => Ok(WebdavOperation::Mutate),
+            Self::Delete => Ok(WebdavOperation::Delete),
+            Self::Copy => Ok(WebdavOperation::Copy {
+                destination: destination
+                    .ok_or(Error::InvalidArgument("Destination required".into()))?,
+                collection_epoch,
+                recursive: headers.get("depth").is_none_or(|v| v != "0"),
+            }),
+            Self::Move => Ok(WebdavOperation::Move {
+                destination: destination
+                    .ok_or(Error::InvalidArgument("Destination required".into()))?,
+                collection_epoch,
+            }),
+            Self::Lock => Ok(WebdavOperation::Lock),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum WebdavOperation {
     Read,
