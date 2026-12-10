@@ -417,14 +417,18 @@ fn execute_coalesced_batch(
 mod tests {
     use super::*;
     use crate::{
-        catchup::{FRAME_HEADER_BYTES, codec::encode_frame_header, retention::MIN_CATCHUP_BYTES},
+        catchup::{FRAME_HEADER_BYTES, retention::MIN_CATCHUP_BYTES},
         test_support::{create_store, dummy_batch, grp_id},
     };
     use bytes::Bytes;
-    use contracts::replication::codec::encode_batch;
     use volume::Limits;
 
-    fn owned_frame(order: u64, fill: u8, payload_bytes: usize) -> Result<OwnedEncodedFrame> {
+    fn owned_frame(
+        log: &CatchupLog,
+        order: u64,
+        fill: u8,
+        payload_bytes: usize,
+    ) -> Result<OwnedEncodedFrame> {
         let batch = dummy_batch(
             grp_id(7),
             1,
@@ -432,22 +436,7 @@ mod tests {
             u64::from(order > 1),
             Bytes::from(vec![fill; payload_bytes]),
         );
-        let body = encode_batch(&batch)?;
-        let header = encode_frame_header(
-            batch.first_order(),
-            batch.last_order(),
-            batch.entry_term,
-            batch.batch_digest(),
-            &body,
-        )?;
-        Ok(OwnedEncodedFrame {
-            first_order: batch.first_order(),
-            last_order: batch.last_order(),
-            entry_term: batch.entry_term,
-            digest: batch.batch_digest(),
-            header,
-            body,
-        })
+        log.encode_frame(&batch)
     }
 
     #[test]
@@ -457,18 +446,18 @@ mod tests {
         let clog_dir = dir.path().join("clog-coalesce-mixed");
         let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
 
-        let f1 = owned_frame(1, 1, 20 * 1024)?;
+        let f1 = owned_frame(&log, 1, 1, 20 * 1024)?;
         let s1 = Arc::new(OpSlot::new());
         // Submitted out of order (3 before 2), plus duplicate of 2, conflict on 2, and gap 5.
-        let f3 = owned_frame(3, 3, 20 * 1024)?;
+        let f3 = owned_frame(&log, 3, 3, 20 * 1024)?;
         let s3 = Arc::new(OpSlot::new());
-        let f2 = owned_frame(2, 2, 20 * 1024)?;
+        let f2 = owned_frame(&log, 2, 2, 20 * 1024)?;
         let s2 = Arc::new(OpSlot::new());
-        let f2_dup = owned_frame(2, 2, 20 * 1024)?;
+        let f2_dup = owned_frame(&log, 2, 2, 20 * 1024)?;
         let s2_dup = Arc::new(OpSlot::new());
-        let f2_conflict = owned_frame(2, 99, 20 * 1024)?;
+        let f2_conflict = owned_frame(&log, 2, 99, 20 * 1024)?;
         let s2_conflict = Arc::new(OpSlot::new());
-        let f5_gap = owned_frame(5, 5, 1024)?;
+        let f5_gap = owned_frame(&log, 5, 5, 1024)?;
         let s5_gap = Arc::new(OpSlot::new());
 
         let batch = vec![
@@ -544,11 +533,11 @@ mod tests {
         // Remove the directory after opening so creating the first segment fails closed!
         std::fs::remove_dir_all(&clog_dir)?;
 
-        let f1 = owned_frame(1, 1, 1024)?;
+        let f1 = owned_frame(&log, 1, 1, 1024)?;
         let s1 = Arc::new(OpSlot::new());
-        let f1_dup = owned_frame(1, 1, 1024)?;
+        let f1_dup = owned_frame(&log, 1, 1, 1024)?;
         let s1_dup = Arc::new(OpSlot::new());
-        let f2 = owned_frame(2, 2, 1024)?;
+        let f2 = owned_frame(&log, 2, 2, 1024)?;
         let s2 = Arc::new(OpSlot::new());
 
         let batch = vec![
