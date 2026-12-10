@@ -12,7 +12,10 @@ mod execute;
 
 use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
-use contracts::{ObjectService, ops::IlmPolicy};
+use contracts::{
+    ObjectService,
+    ops::{ILM_COLD_MARKER_PREFIX, IlmPolicy},
+};
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, JitterSchedule, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
 use pool::MicroStoreRouter;
@@ -29,9 +32,6 @@ use transport::ControllerClient;
 /// Upper bound on tracked `(policy_id, dataset_id)` pagination cursors in [`AgentIlmRuntime`].
 pub(super) const MAX_ILM_CURSORS: usize = 4096;
 
-/// Internal KV prefix (under `OPS_KEY_PREFIX = b"\x82ops/"`) recording objects transitioned to
-/// cold storage class: `\x82ops/ilm/cold/<dataset_u64_be>/<key>` -> `[version:32][ts_ms:8]`.
-pub(super) const ILM_COLD_MARKER_PREFIX: &[u8] = b"\x82ops/ilm/cold/";
 pub(super) const COLD_MARKER_LEN: usize = 40;
 pub(super) const STORAGE_CLASS_META_KEY: &str = "x-gamja-storage-class";
 
