@@ -12,10 +12,121 @@ use contracts::{
 };
 use model::{DatasetId, Error};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::Read,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+const TREE_WALK_PAGE_LIMIT: usize = 64;
+const TREE_WALK_MAX_DEPTH: usize = 64;
+
+struct TreeSizeFrame {
+    inode: u64,
+    generation: u64,
+    change: u64,
+    after_cookie: u64,
+    pending_dirs: VecDeque<(u64, u64, u64)>,
+    eof: bool,
+}
+
+/// Compute the total regular-file bytes in the tree rooted at `root_inode` using a bounded
+/// iterative DFS walk (no full tree materialization in memory).
+///
+/// When `unlinked_only` is `true`, regular files with `nlink > 1` are excluded because removing
+/// the subtree will not release their storage while other links remain.
+pub(super) fn subtree_regular_file_bytes(
+    port: &dyn FilesPort,
+    root_inode: u64,
+    unlinked_only: bool,
+    cancel: &AtomicBool,
+) -> FilesResult<u64> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(FilesError::conflict("tree edit cancelled"));
+    }
+    let root_attrs = port.getattr(root_inode)?;
+    match root_attrs.kind {
+        FileKind::File => {
+            if !unlinked_only || root_attrs.nlink <= 1 {
+                return Ok(root_attrs.size);
+            }
+            return Ok(0);
+        }
+        FileKind::Symlink => return Ok(0),
+        FileKind::Directory => {}
+    }
+
+    let mut total_bytes = 0u64;
+    let mut stack = vec![TreeSizeFrame {
+        inode: root_attrs.inode,
+        generation: root_attrs.generation,
+        change: root_attrs.change,
+        after_cookie: 0,
+        pending_dirs: VecDeque::new(),
+        eof: false,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(FilesError::conflict("tree edit cancelled"));
+        }
+        if frame.pending_dirs.is_empty() {
+            if frame.eof {
+                stack.pop();
+                continue;
+            }
+            let dir_attrs = port.getattr(frame.inode)?;
+            if dir_attrs.generation != frame.generation || dir_attrs.change != frame.change {
+                return Err(FilesError::conflict("directory changed during tree walk"));
+            }
+            let page = port.readdir_plus(frame.inode, frame.after_cookie, TREE_WALK_PAGE_LIMIT)?;
+            if let Some(last) = page.entries.last() {
+                frame.after_cookie = last.cookie;
+                frame.eof = page.eof;
+            } else {
+                frame.eof = true;
+            }
+            for entry in page.entries {
+                let entry_attrs = match entry.attrs {
+                    Some(attrs) => attrs,
+                    None => port.getattr(entry.inode)?,
+                };
+                match entry_attrs.kind {
+                    FileKind::File => {
+                        if !unlinked_only || entry_attrs.nlink <= 1 {
+                            total_bytes = total_bytes.saturating_add(entry_attrs.size);
+                        }
+                    }
+                    FileKind::Directory => {
+                        frame.pending_dirs.push_back((
+                            entry_attrs.inode,
+                            entry_attrs.generation,
+                            entry_attrs.change,
+                        ));
+                    }
+                    FileKind::Symlink => {}
+                }
+            }
+        }
+        if let Some((inode, generation, change)) = frame.pending_dirs.pop_front() {
+            if stack.len() >= TREE_WALK_MAX_DEPTH {
+                return Err(FilesError::resource("tree depth limit exceeded"));
+            }
+            stack.push(TreeSizeFrame {
+                inode,
+                generation,
+                change,
+                after_cookie: 0,
+                pending_dirs: VecDeque::new(),
+                eof: false,
+            });
+        }
+    }
+
+    Ok(total_bytes)
+}
 
 /// [`FilesPort`] wrapper enforcing tenant/volume byte quotas and rate limits on live file writes,
 /// streaming replacements, extensions, and crediting freed bytes on truncations and unlinks.
@@ -35,23 +146,6 @@ impl QuotaFilesPort {
             dataset,
             inner,
             quota,
-        }
-    }
-
-    fn lookup_file_size(&self, directory: u64, name: &str, has_scopes: bool) -> u64 {
-        if !has_scopes && self.quota.tracked_dataset_bytes(self.dataset) == 0 {
-            return 0;
-        }
-        let Ok(inode) = self.inner.lookup(directory, name) else {
-            return 0;
-        };
-        let Ok(attrs) = self.inner.getattr(inode) else {
-            return 0;
-        };
-        if attrs.kind == FileKind::File {
-            attrs.size
-        } else {
-            0
         }
     }
 
@@ -399,32 +493,72 @@ impl FilesTreePort for QuotaFilesPort {
         request: &TreeEditRequest,
         cancel: &AtomicBool,
     ) -> FilesResult<FileAttributes> {
+        if matches!(request.kind, TreeEditKind::CopyDirectoryProperties) {
+            return self.inner.tree_edit(request, cancel);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(FilesError::conflict("tree edit cancelled"));
+        }
+
         let scopes = self.quota.resolve_scopes(self.dataset, true);
-        let prev_target = self.lookup_unlinked_file_size(
-            request.target.parent,
-            &request.target.name,
-            !scopes.is_empty(),
-        );
-        let copy_bytes = if matches!(request.kind, TreeEditKind::CopyTree) {
-            self.lookup_file_size(
-                request.source.parent,
-                &request.source.name,
-                !scopes.is_empty(),
-            )
-        } else {
-            0
+
+        // Verify the caller's tree epoch before walking so we measure under one stable version.
+        if self.inner.tree_epoch()? != request.epoch {
+            return Err(FilesError::conflict("tree epoch changed"));
+        }
+
+        let source_inode = match self
+            .inner
+            .lookup(request.source.parent, &request.source.name)
+        {
+            Ok(inode) => Some(inode),
+            Err(FilesError::NotFound) => None,
+            Err(err) => return Err(err),
         };
+        let target_inode = match self
+            .inner
+            .lookup(request.target.parent, &request.target.name)
+        {
+            Ok(inode) => Some(inode),
+            Err(FilesError::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+        let same_inode = source_inode.is_some() && source_inode == target_inode;
+
+        let copy_bytes = match (request.kind, source_inode) {
+            (TreeEditKind::CopyTree, Some(inode)) if request.recursive => {
+                subtree_regular_file_bytes(self.inner.as_ref(), inode, false, cancel)?
+            }
+            _ => 0,
+        };
+        let prev_target = match target_inode {
+            Some(inode) if !same_inode => {
+                subtree_regular_file_bytes(self.inner.as_ref(), inode, true, cancel)?
+            }
+            _ => 0,
+        };
+
+        // Re-verify tree_epoch after walking so any concurrent live mutation is rejected before
+        // admission; inner.tree_edit also checks epoch atomically at commit time.
+        if self.inner.tree_epoch()? != request.epoch {
+            return Err(FilesError::conflict("tree epoch changed"));
+        }
+
         let net_add = copy_bytes.saturating_sub(prev_target);
-        let warn = if matches!(request.kind, TreeEditKind::CopyTree) && !scopes.is_empty() {
+        let warn = if matches!(request.kind, TreeEditKind::CopyTree)
+            && source_inode.is_some()
+            && !scopes.is_empty()
+        {
             self.quota
                 .admit_known_write(self.dataset, &scopes, net_add, copy_bytes)
                 .map_err(Self::map_quota_err)?
         } else {
             false
         };
+
         let attrs = self.inner.tree_edit(request, cancel)?;
         let delta = match request.kind {
-            TreeEditKind::CopyTree => signed_delta(attrs.size, prev_target),
+            TreeEditKind::CopyTree => signed_delta(copy_bytes, prev_target),
             TreeEditKind::MoveTree => signed_delta(0, prev_target),
             TreeEditKind::CopyDirectoryProperties => 0,
         };

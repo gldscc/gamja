@@ -18,6 +18,8 @@ mod legacy_lambda_guard;
 mod lifecycle_workers;
 #[path = "integration/platform_tables.rs"]
 mod platform_tables;
+#[path = "integration/quota_copy_tree.rs"]
+mod quota_copy_tree;
 #[path = "integration/quota_enforcement.rs"]
 mod quota_enforcement;
 #[path = "integration/rdb_rpc.rs"]
