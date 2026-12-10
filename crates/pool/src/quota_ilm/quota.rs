@@ -69,6 +69,9 @@ struct ScopeEntry {
     rule: QuotaRule,
     logical_bytes: AtomicU64,
     physical_bytes: AtomicU64,
+    /// Bytes admitted to in-flight writes that have not yet been committed or released.
+    /// Shared across rule refreshes so outstanding [`QuotaReservation`]s stay visible.
+    reserved_bytes: Arc<AtomicU64>,
     iops_bucket: Option<Arc<AtomicTokenBucket>>,
     bw_bucket: Option<Arc<AtomicTokenBucket>>,
 }
@@ -127,18 +130,21 @@ impl QuotaEnforcer {
             .transpose()?;
 
         let mut map = self.scopes.write();
-        let (prev_logical, prev_physical) = map.get(&scope).map_or((0, 0), |entry| {
-            (
-                entry.logical_bytes.load(Ordering::Acquire),
-                entry.physical_bytes.load(Ordering::Acquire),
-            )
-        });
+        let (prev_logical, prev_physical, reserved_bytes) =
+            map.get(&scope).map_or((0, 0, Arc::default()), |entry| {
+                (
+                    entry.logical_bytes.load(Ordering::Acquire),
+                    entry.physical_bytes.load(Ordering::Acquire),
+                    Arc::clone(&entry.reserved_bytes),
+                )
+            });
         map.insert(
             scope,
             Arc::new(ScopeEntry {
                 rule,
                 logical_bytes: AtomicU64::new(prev_logical),
                 physical_bytes: AtomicU64::new(prev_physical),
+                reserved_bytes,
                 iops_bucket,
                 bw_bucket,
             }),
@@ -195,6 +201,7 @@ impl QuotaEnforcer {
                     rule,
                     logical_bytes: AtomicU64::new(prev.logical_bytes.load(Ordering::Acquire)),
                     physical_bytes: AtomicU64::new(prev.physical_bytes.load(Ordering::Acquire)),
+                    reserved_bytes: Arc::clone(&prev.reserved_bytes),
                     iops_bucket,
                     bw_bucket,
                 })
@@ -203,6 +210,7 @@ impl QuotaEnforcer {
                     rule,
                     logical_bytes: AtomicU64::new(0),
                     physical_bytes: AtomicU64::new(0),
+                    reserved_bytes: Arc::default(),
                     iops_bucket: fresh_iops,
                     bw_bucket: fresh_bw,
                 })
@@ -226,20 +234,6 @@ impl QuotaEnforcer {
             .physical_bytes
             .store(physical_bytes, Ordering::Release);
         true
-    }
-
-    /// Return the maximum payload bytes a write replacing `reclaim_bytes` can commit without
-    /// exceeding `hard_bytes` for `scope`, or `None` if `scope` has no hard byte cap.
-    pub fn headroom_bytes(&self, scope: &QuotaScope, reclaim_bytes: u64) -> Option<u64> {
-        let map = self.scopes.read();
-        let entry = map.get(scope)?;
-        let hard = entry.rule.hard_bytes?;
-        let current = entry
-            .logical_bytes
-            .load(Ordering::Acquire)
-            .max(entry.physical_bytes.load(Ordering::Acquire));
-        let effective = current.saturating_sub(reclaim_bytes);
-        Some(hard.saturating_sub(effective))
     }
 
     pub fn usage(&self, scope: &QuotaScope) -> Result<QuotaUsage> {
@@ -287,7 +281,16 @@ impl QuotaEnforcer {
         })
     }
 
+    /// Return the bytes currently held by outstanding [`QuotaReservation`]s against `scope`.
+    pub fn reserved_bytes(&self, scope: &QuotaScope) -> u64 {
+        self.scopes
+            .read()
+            .get(scope)
+            .map_or(0, |entry| entry.reserved_bytes.load(Ordering::Acquire))
+    }
+
     /// Evaluate capacity decision for a prospective write without mutating usage or rate buckets.
+    /// Bytes held by outstanding [`QuotaReservation`]s count as already used.
     pub fn check_capacity(
         &self,
         scope: &QuotaScope,
@@ -298,18 +301,84 @@ impl QuotaEnforcer {
         let Some(entry) = map.get(scope) else {
             return Ok(QuotaDecision::Allow);
         };
+        let reserved = entry.reserved_bytes.load(Ordering::Acquire);
         let proj_logical = entry
             .logical_bytes
             .load(Ordering::Acquire)
+            .saturating_add(reserved)
             .saturating_add(add_logical_bytes);
         let proj_physical = entry
             .physical_bytes
             .load(Ordering::Acquire)
+            .saturating_add(reserved)
             .saturating_add(add_physical_bytes);
         Ok(evaluate_capacity_decision(
             &entry.rule,
             proj_logical.max(proj_physical),
         ))
+    }
+
+    /// Atomically reserve `add_bytes` of pending growth against every installed scope in
+    /// `scopes`, all-or-nothing. Returns `None` (holding nothing) if any scope's committed usage
+    /// plus outstanding reservations plus `add_bytes` would exceed its hard cap.
+    ///
+    /// The returned [`QuotaReservation`] must outlive the write's publication: callers apply the
+    /// committed usage delta first and drop the reservation afterwards, so the scope is never
+    /// observed below its true pending usage. Dropping it on any failure path releases the hold.
+    pub fn try_reserve(&self, scopes: &[QuotaScope], add_bytes: u64) -> Option<QuotaReservation> {
+        let mut reservation = QuotaReservation {
+            scopes: scopes.to_vec(),
+            holds: Vec::new(),
+            bytes: 0,
+            warn: false,
+        };
+        self.try_grow(&mut reservation, add_bytes)
+            .then_some(reservation)
+    }
+
+    /// Grow `reservation` so it holds at least `target_bytes` against each of its scopes,
+    /// all-or-nothing. Returns `false` (leaving the reservation unchanged) on a hard-cap breach.
+    pub fn try_grow(&self, reservation: &mut QuotaReservation, target_bytes: u64) -> bool {
+        let add = target_bytes.saturating_sub(reservation.bytes);
+        let map = self.scopes.read();
+        let mut taken: Vec<Arc<AtomicU64>> = Vec::with_capacity(reservation.scopes.len());
+        let mut warn = false;
+        for scope in &reservation.scopes {
+            let Some(entry) = map.get(scope) else {
+                continue;
+            };
+            if taken
+                .iter()
+                .any(|held| Arc::ptr_eq(held, &entry.reserved_bytes))
+            {
+                continue;
+            }
+            match reserve_on_entry(entry, add) {
+                QuotaDecision::RejectHardLimit => {
+                    for held in &taken {
+                        release_counter(held, add);
+                    }
+                    return false;
+                }
+                QuotaDecision::WarnNearSoft => warn = true,
+                QuotaDecision::Allow => {}
+            }
+            taken.push(Arc::clone(&entry.reserved_bytes));
+        }
+        drop(map);
+        for counter in taken {
+            match reservation
+                .holds
+                .iter_mut()
+                .find(|(held, _)| Arc::ptr_eq(held, &counter))
+            {
+                Some((_, bytes)) => *bytes = bytes.saturating_add(add),
+                None => reservation.holds.push((counter, add)),
+            }
+        }
+        reservation.bytes = reservation.bytes.saturating_add(add);
+        reservation.warn |= warn;
+        true
     }
 
     /// Atomically consume IOPS and bandwidth tokens for `scope` at `now_ms`.
@@ -412,6 +481,73 @@ impl QuotaEnforcer {
             now_ms,
         )
     }
+}
+
+/// Pending hard-quota growth admitted to one in-flight write across all of its matched scopes.
+///
+/// Held bytes count against each scope's hard cap until the reservation is dropped. Reservations
+/// are process-local: a crash discards them together with the in-flight write, and restart
+/// re-seeds committed usage from the durable ledger, so no reservation can leak across restarts.
+#[derive(Default)]
+pub struct QuotaReservation {
+    scopes: Vec<QuotaScope>,
+    holds: Vec<(Arc<AtomicU64>, u64)>,
+    bytes: u64,
+    warn: bool,
+}
+
+impl QuotaReservation {
+    /// Total pending bytes held against each matched scope.
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether any reserve or grow step crossed a scope's soft warning threshold.
+    pub const fn warn(&self) -> bool {
+        self.warn
+    }
+}
+
+impl Drop for QuotaReservation {
+    fn drop(&mut self) {
+        for (counter, bytes) in self.holds.drain(..) {
+            release_counter(&counter, bytes);
+        }
+    }
+}
+
+/// Atomically admit `add` pending bytes on one scope; never reserves on a hard-cap breach.
+fn reserve_on_entry(entry: &ScopeEntry, add: u64) -> QuotaDecision {
+    let mut reserved = entry.reserved_bytes.load(Ordering::Acquire);
+    loop {
+        let committed = entry
+            .logical_bytes
+            .load(Ordering::Acquire)
+            .max(entry.physical_bytes.load(Ordering::Acquire));
+        let projected = committed.saturating_add(reserved).saturating_add(add);
+        let decision = evaluate_capacity_decision(&entry.rule, projected);
+        if add == 0 || matches!(decision, QuotaDecision::RejectHardLimit) {
+            return decision;
+        }
+        match entry.reserved_bytes.compare_exchange_weak(
+            reserved,
+            reserved.saturating_add(add),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return decision,
+            Err(observed) => reserved = observed,
+        }
+    }
+}
+
+fn release_counter(counter: &AtomicU64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
 }
 
 fn evaluate_capacity_decision(rule: &QuotaRule, projected_bytes: u64) -> QuotaDecision {

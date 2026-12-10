@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
 fn quota_enforcer_tracks_usage_decisions_and_token_buckets() -> Result<()> {
@@ -70,8 +71,10 @@ fn quota_enforcer_sync_rules_headroom_and_removal_preserve_counters() -> Result<
     assert!(enforcer.has_rules() && enforcer.has_scope(&s_bucket) && enforcer.has_scope(&s_tenant));
 
     enforcer.apply_usage_delta(&s_bucket, 700, 700)?;
-    assert_eq!(enforcer.headroom_bytes(&s_bucket, 0), Some(300));
-    assert_eq!(enforcer.headroom_bytes(&s_bucket, 200), Some(500));
+    assert!(enforcer.try_reserve(std::slice::from_ref(&s_bucket), 301).is_none());
+    let held = enforcer.try_reserve(std::slice::from_ref(&s_bucket), 300);
+    assert_eq!(enforcer.reserved_bytes(&s_bucket), 300);
+    drop(held);
 
     // Exhaust IOPS tokens on s_bucket; syncing the same max_iops must NOT reset the bucket.
     assert!(enforcer.admit_write(&s_bucket, 0, 0, 0, 0)?.is_allowed());
@@ -97,7 +100,9 @@ fn quota_enforcer_sync_rules_headroom_and_removal_preserve_counters() -> Result<
     };
     enforcer.sync_rules(&[(s_bucket.clone(), raised)], 0)?;
     assert_eq!(enforcer.usage(&s_bucket)?.logical_bytes, 700);
-    assert_eq!(enforcer.headroom_bytes(&s_bucket, 0), Some(1_300));
+    assert!(enforcer.try_reserve(std::slice::from_ref(&s_bucket), 1_301).is_none());
+    assert!(enforcer.try_reserve(std::slice::from_ref(&s_bucket), 1_300).is_some());
+    assert_eq!(enforcer.reserved_bytes(&s_bucket), 0);
     assert!(!enforcer.has_scope(&s_tenant));
     // Unchanged max_iops token bucket stays depleted at t=0 until time advances.
     assert!(!enforcer.admit_write(&s_bucket, 0, 0, 0, 0)?.is_allowed());
@@ -269,6 +274,130 @@ fn quota_and_ilm_operate_natively_over_microstore_router_and_shard_stores() -> R
         IlmEvaluator::evaluate_for_store(&shard0.store, &rules, &objects, 10 * MS_PER_DAY)?
             .to_expire
             .is_empty()
+    );
+    Ok(())
+}
+
+fn hard_rule(hard: u64) -> QuotaRule {
+    QuotaRule {
+        soft_bytes: None,
+        hard_bytes: Some(hard),
+        max_iops: None,
+        max_bandwidth_bps: None,
+        warn_at_pct: 80,
+    }
+}
+
+#[test]
+fn quota_reservations_never_over_admit_concurrent_writers_at_the_hard_cap() -> Result<()> {
+    const WRITERS: usize = 16;
+    const ROUNDS: usize = 64;
+    const CHUNK: u64 = 100;
+    const HARD: u64 = 1_000;
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::bucket("contended");
+    enforcer.set_rule(scope.clone(), hard_rule(HARD), 0)?;
+    let barrier = std::sync::Barrier::new(WRITERS);
+    let admitted = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..WRITERS {
+            s.spawn(|| {
+                barrier.wait();
+                for _ in 0..ROUNDS {
+                    let Some(held) = enforcer.try_reserve(std::slice::from_ref(&scope), CHUNK)
+                    else {
+                        continue;
+                    };
+                    // Committed usage plus every outstanding reservation stays within the cap.
+                    let committed = enforcer.usage(&scope).unwrap().logical_bytes;
+                    assert!(committed + enforcer.reserved_bytes(&scope) <= HARD);
+                    // Commit order: apply usage first, release the reservation afterwards.
+                    enforcer.apply_usage_delta(&scope, 100, 100).unwrap();
+                    admitted.fetch_add(CHUNK, Ordering::Relaxed);
+                    drop(held);
+                }
+            });
+        }
+    });
+    assert_eq!(admitted.load(Ordering::Relaxed), HARD);
+    assert_eq!(enforcer.usage(&scope)?.logical_bytes, HARD);
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+    Ok(())
+}
+
+#[test]
+fn quota_reservation_is_all_or_nothing_across_scopes_and_released_on_abort() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let bucket = QuotaScope::bucket("b");
+    let tenant = QuotaScope::tenant("t");
+    enforcer.set_rule(bucket.clone(), hard_rule(1_000), 0)?;
+    enforcer.set_rule(tenant.clone(), hard_rule(300), 0)?;
+    let scopes = [bucket.clone(), tenant.clone()];
+
+    // Exact boundary admits; one byte more is rejected without leaving a partial hold.
+    let first = enforcer
+        .try_reserve(&scopes, 300)
+        .ok_or(model::Error::NotFound)?;
+    assert_eq!(first.bytes(), 300);
+    assert!(enforcer.try_reserve(&scopes, 1).is_none());
+    assert_eq!(enforcer.reserved_bytes(&bucket), 300);
+    assert_eq!(
+        enforcer.check_capacity(&tenant, 1, 1)?,
+        QuotaDecision::RejectHardLimit
+    );
+
+    // A publish failure drops the reservation and returns every held byte.
+    drop(first);
+    assert_eq!(enforcer.reserved_bytes(&bucket), 0);
+    assert_eq!(enforcer.reserved_bytes(&tenant), 0);
+
+    // Incremental growth (streaming) is all-or-nothing and capped by the strictest scope.
+    let mut streaming = enforcer
+        .try_reserve(&scopes, 0)
+        .ok_or(model::Error::NotFound)?;
+    assert!(enforcer.try_grow(&mut streaming, 200));
+    assert!(!enforcer.try_grow(&mut streaming, 301));
+    assert_eq!(streaming.bytes(), 200);
+    assert_eq!(enforcer.reserved_bytes(&bucket), 200);
+    assert!(enforcer.try_grow(&mut streaming, 300));
+    assert!(streaming.warn());
+    Ok(())
+}
+
+#[test]
+fn quota_reservations_survive_rule_refresh_and_scope_removal() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::volume("v");
+    enforcer.sync_rules(&[(scope.clone(), hard_rule(500))], 0)?;
+    let held = enforcer
+        .try_reserve(std::slice::from_ref(&scope), 400)
+        .ok_or(model::Error::NotFound)?;
+
+    // A policy refresh keeps outstanding reservations visible to new admissions.
+    enforcer.sync_rules(&[(scope.clone(), hard_rule(600))], 0)?;
+    enforcer.set_rule(scope.clone(), hard_rule(600), 0)?;
+    assert_eq!(enforcer.reserved_bytes(&scope), 400);
+    assert!(
+        enforcer
+            .try_reserve(std::slice::from_ref(&scope), 201)
+            .is_none()
+    );
+    drop(held);
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+
+    // A reservation outliving its scope's removal releases into the retired counter only.
+    let orphan = enforcer
+        .try_reserve(std::slice::from_ref(&scope), 100)
+        .ok_or(model::Error::NotFound)?;
+    enforcer.sync_rules(&[], 0)?;
+    enforcer.sync_rules(&[(scope.clone(), hard_rule(600))], 0)?;
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+    drop(orphan);
+    assert_eq!(enforcer.reserved_bytes(&scope), 0);
+    assert!(
+        enforcer
+            .try_reserve(std::slice::from_ref(&scope), 600)
+            .is_some()
     );
     Ok(())
 }

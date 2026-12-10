@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 //! `ObjectService` decorator enforcing [`AgentQuotaRuntime`] hard limits and usage accounting.
 
-use super::{AgentQuotaRuntime, QUOTA_HARD_LIMIT_MSG, QuotaCountingReader, signed_delta};
+use super::{AgentQuotaRuntime, QuotaCountingReader, signed_delta};
 use contracts::{
     ObjectCloning, ObjectPublication, ObjectService,
     frames::VerifiedFrameSource,
     puts::{PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedBufferedPut, VerifiedPut},
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, PublicationRequest, Result};
-use pool::QuotaScope;
+use pool::{QuotaReservation, QuotaScope};
 use std::{io::Read, sync::Arc};
 
 struct QuotaPreparingPut {
@@ -17,18 +17,17 @@ struct QuotaPreparingPut {
     dataset: DatasetId,
     scopes: Vec<QuotaScope>,
     prev_size: u64,
-    max_bytes: Option<u64>,
+    /// Hard-quota growth held for this staged put; released on drop if it is never published.
+    reservation: QuotaReservation,
     fed_bytes: u64,
 }
 
 impl PreparingPut for QuotaPreparingPut {
     fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         let next = self.fed_bytes.saturating_add(bytes.len() as u64);
-        if let Some(limit) = self.max_bytes
-            && next > limit
-        {
-            self.quota.record_hard_rejection();
-            return Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
+        if !self.scopes.is_empty() {
+            self.quota
+                .grow_reservation(&mut self.reservation, next.saturating_sub(self.prev_size))?;
         }
         self.quota
             .check_stream_bandwidth(&self.scopes, bytes.len() as u64)?;
@@ -47,8 +46,8 @@ impl PreparingPut for QuotaPreparingPut {
             dataset,
             scopes,
             prev_size,
+            mut reservation,
             fed_bytes,
-            ..
         } = *self;
         Box::pin(async move {
             let effective_prev = if put.condition == ObjectCondition::Missing {
@@ -56,11 +55,15 @@ impl PreparingPut for QuotaPreparingPut {
             } else {
                 prev_size
             };
-            let net_add = fed_bytes.saturating_sub(effective_prev);
-            let warn = quota.check_capacity_for_scopes(dataset, &scopes, net_add)?;
+            if !scopes.is_empty() {
+                quota
+                    .grow_reservation(&mut reservation, fed_bytes.saturating_sub(effective_prev))?;
+            }
             let info = inner.publish(put, worker).await?;
             let delta = signed_delta(info.size, effective_prev);
-            quota.record_delta(dataset, &scopes, delta, warn);
+            // Commit usage before releasing the reservation so the growth is never uncounted.
+            quota.record_delta(dataset, &scopes, delta, reservation.warn());
+            drop(reservation);
             Ok(info)
         })
     }
@@ -108,13 +111,39 @@ impl QuotaObjectService {
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, condition, !scopes.is_empty());
         let net_add = new_bytes.saturating_sub(prev_size);
-        let warn = self
+        let reservation = self
             .quota
             .admit_known_write(dataset, &scopes, net_add, new_bytes)?;
         let info = commit()?;
         let delta = signed_delta(info.size, prev_size);
-        self.quota.record_delta(dataset, &scopes, delta, warn);
+        // Commit usage before releasing the reservation so the growth is never uncounted.
+        self.quota
+            .record_delta(dataset, &scopes, delta, reservation.warn());
+        drop(reservation);
         Ok(info)
+    }
+
+    /// Settle a streamed write: commit the published delta before releasing its reservation, or
+    /// surface the quota error that aborted the stream. Dropping `reservation` releases the hold.
+    fn commit_streamed(
+        &self,
+        dataset: DatasetId,
+        scopes: &[QuotaScope],
+        prev_size: u64,
+        reservation: QuotaReservation,
+        result: Result<ObjectInfo>,
+        exceeded: Option<Error>,
+    ) -> Result<ObjectInfo> {
+        match result {
+            Ok(info) => {
+                let delta = signed_delta(info.size, prev_size);
+                self.quota
+                    .record_delta(dataset, scopes, delta, reservation.warn());
+                drop(reservation);
+                Ok(info)
+            }
+            Err(err) => Err(exceeded.unwrap_or(err)),
+        }
     }
 }
 
@@ -148,26 +177,16 @@ impl ObjectService for QuotaObjectService {
                 .record_dataset_delta(dataset, signed_delta(info.size, prev_size));
             return Ok(info);
         }
-        let max_bytes = self
-            .quota
-            .begin_streaming_write(dataset, &scopes, prev_size)?;
-        let mut reader = QuotaCountingReader::new(input, &self.quota, &scopes, max_bytes);
-        let result = self
-            .inner
-            .put_object(dataset, key, &mut reader, condition, metadata);
-        match result {
-            Ok(info) => {
-                let delta = signed_delta(info.size, prev_size);
-                self.quota.record_delta(dataset, &scopes, delta, false);
-                Ok(info)
-            }
-            Err(err) => {
-                if let Some(quota_err) = reader.take_exceeded() {
-                    return Err(quota_err);
-                }
-                Err(err)
-            }
-        }
+        let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
+        let (result, exceeded) = {
+            let mut reader =
+                QuotaCountingReader::new(input, &self.quota, &scopes, &mut reservation, prev_size);
+            let result = self
+                .inner
+                .put_object(dataset, key, &mut reader, condition, metadata);
+            (result, reader.take_exceeded())
+        };
+        self.commit_streamed(dataset, &scopes, prev_size, reservation, result, exceeded)
     }
 
     fn prepare_put(
@@ -178,13 +197,8 @@ impl ObjectService for QuotaObjectService {
     ) -> Result<Option<PutPreparation>> {
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, ObjectCondition::Any, !scopes.is_empty());
-        let max_bytes = if scopes.is_empty() {
-            None
-        } else {
-            let net_add = (bytes as u64).saturating_sub(prev_size);
-            let _ = self.quota.admit_known_write(dataset, &scopes, net_add, 0)?;
-            self.quota.headroom_for_scopes(&scopes, prev_size)
-        };
+        let net_add = (bytes as u64).saturating_sub(prev_size);
+        let reservation = self.quota.admit_known_write(dataset, &scopes, net_add, 0)?;
         match self.inner.clone().prepare_put(dataset, key, bytes)? {
             Some(PutPreparation::Ingest(prep)) => {
                 Ok(Some(PutPreparation::Ingest(Box::new(QuotaPreparingPut {
@@ -193,7 +207,7 @@ impl ObjectService for QuotaObjectService {
                     dataset,
                     scopes,
                     prev_size,
-                    max_bytes,
+                    reservation,
                     fed_bytes: 0,
                 }))))
             }
@@ -368,23 +382,14 @@ impl ObjectPublication for QuotaObjectService {
                 .record_dataset_delta(dataset, signed_delta(info.size, prev_size));
             return Ok(info);
         }
-        let max_bytes = self
-            .quota
-            .begin_streaming_write(dataset, &scopes, prev_size)?;
-        let mut reader = QuotaCountingReader::new(input, &self.quota, &scopes, max_bytes);
-        match pub_svc.put_object_once(request, &mut reader) {
-            Ok(info) => {
-                let delta = signed_delta(info.size, prev_size);
-                self.quota.record_delta(dataset, &scopes, delta, false);
-                Ok(info)
-            }
-            Err(err) => {
-                if let Some(quota_err) = reader.take_exceeded() {
-                    return Err(quota_err);
-                }
-                Err(err)
-            }
-        }
+        let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
+        let (result, exceeded) = {
+            let mut reader =
+                QuotaCountingReader::new(input, &self.quota, &scopes, &mut reservation, prev_size);
+            let result = pub_svc.put_object_once(request, &mut reader);
+            (result, reader.take_exceeded())
+        };
+        self.commit_streamed(dataset, &scopes, prev_size, reservation, result, exceeded)
     }
 }
 

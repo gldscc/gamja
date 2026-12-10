@@ -4,7 +4,7 @@
 use super::{AgentQuotaRuntime, QUOTA_HARD_LIMIT_MSG, QUOTA_RATE_LIMIT_MSG};
 use crate::runtime::shield::current_principal;
 use model::{DatasetId, Error, Result, time::now_ms};
-use pool::{QuotaDecision, QuotaScope, RateLimitDecision};
+use pool::{QuotaDecision, QuotaReservation, QuotaScope, RateLimitDecision};
 use std::{
     io::{self, Read},
     sync::atomic::Ordering,
@@ -84,43 +84,36 @@ impl AgentQuotaRuntime {
             .collect()
     }
 
-    /// Admit a write whose net byte delta (`net_add_bytes`) and I/O transfer size (`io_bytes`)
-    /// are known upfront. Returns `Ok(true)` if any matched scope crossed its soft threshold.
+    /// Admit a write whose net byte growth (`net_add_bytes`) and I/O transfer size (`io_bytes`)
+    /// are known upfront by atomically reserving `net_add_bytes` against every matched scope's
+    /// hard cap, then consuming rate-limit tokens.
+    ///
+    /// The caller must keep the returned [`QuotaReservation`] alive until the write is published
+    /// and its committed delta recorded; dropping it on any failure path releases the hold.
+    /// [`QuotaReservation::warn`] reports whether a matched scope crossed its soft threshold.
     pub(super) fn admit_known_write(
         &self,
         dataset: DatasetId,
         scopes: &[QuotaScope],
         net_add_bytes: u64,
         io_bytes: u64,
-    ) -> Result<bool> {
+    ) -> Result<QuotaReservation> {
         if scopes.is_empty() {
-            return Ok(false);
+            return Ok(QuotaReservation::default());
         }
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        // Check capacity across every matching scope first so a hard-limit rejection on a later
-        // scope never drains rate-limit tokens on an earlier scope.
-        for scope in scopes {
-            if matches!(
-                self.enforcer
-                    .check_capacity(scope, net_add_bytes, net_add_bytes)?,
-                QuotaDecision::RejectHardLimit
-            ) {
-                self.record_hard_rejection();
-                return Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
-            }
-        }
+        // Reserve capacity across every matching scope first so a hard-limit rejection on a
+        // later scope never drains rate-limit tokens on an earlier scope.
+        let Some(reservation) = self.enforcer.try_reserve(scopes, net_add_bytes) else {
+            self.record_hard_rejection();
+            return Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
+        };
 
         let ts = now_ms();
-        let mut warn = false;
         for scope in scopes {
-            let adm = shard.admit_quota_write(
-                &self.enforcer,
-                scope,
-                net_add_bytes,
-                net_add_bytes,
-                io_bytes,
-                ts,
-            )?;
+            // The reservation already holds this write's growth, so only the store availability
+            // gate and the token buckets are evaluated here.
+            let adm = shard.admit_quota_write(&self.enforcer, scope, 0, 0, io_bytes, ts)?;
             if !adm.is_allowed() {
                 self.record_hard_rejection();
                 let msg = if matches!(adm.capacity, QuotaDecision::RejectHardLimit) {
@@ -130,76 +123,23 @@ impl AgentQuotaRuntime {
                 };
                 return Err(Error::ResourceExhausted(msg.into()));
             }
-            if matches!(adm.capacity, QuotaDecision::WarnNearSoft) {
-                warn = true;
-            }
         }
-        Ok(warn)
+        Ok(reservation)
     }
 
-    /// Verify capacity across all `scopes` without consuming rate-limit tokens.
-    /// Returns `Ok(true)` if any scope reaches or exceeds its soft threshold.
-    pub(super) fn check_capacity_for_scopes(
+    /// Grow `reservation` so it covers `target_bytes` of net growth, failing closed with a hard
+    /// quota rejection when any matched scope would exceed its cap.
+    pub(super) fn grow_reservation(
         &self,
-        dataset: DatasetId,
-        scopes: &[QuotaScope],
-        net_add_bytes: u64,
-    ) -> Result<bool> {
-        if scopes.is_empty() {
-            return Ok(false);
+        reservation: &mut QuotaReservation,
+        target_bytes: u64,
+    ) -> Result<()> {
+        if target_bytes <= reservation.bytes() || self.enforcer.try_grow(reservation, target_bytes)
+        {
+            return Ok(());
         }
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        if shard.is_fenced() || shard.is_draining() {
-            return Err(Error::ResourceExhausted(
-                "pool storage is fenced or draining".into(),
-            ));
-        }
-        let mut warn = false;
-        for scope in scopes {
-            match self
-                .enforcer
-                .check_capacity(scope, net_add_bytes, net_add_bytes)?
-            {
-                QuotaDecision::RejectHardLimit => {
-                    self.record_hard_rejection();
-                    return Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
-                }
-                QuotaDecision::WarnNearSoft => warn = true,
-                QuotaDecision::Allow => {}
-            }
-        }
-        Ok(warn)
-    }
-
-    /// Return the strictest remaining byte headroom across `scopes` for a write replacing
-    /// `reclaim_bytes` existing bytes.
-    pub(super) fn headroom_for_scopes(
-        &self,
-        scopes: &[QuotaScope],
-        reclaim_bytes: u64,
-    ) -> Option<u64> {
-        let mut limit: Option<u64> = None;
-        for scope in scopes {
-            if let Some(headroom) = self.enforcer.headroom_bytes(scope, reclaim_bytes) {
-                limit = Some(limit.map_or(headroom, |prev| prev.min(headroom)));
-            }
-        }
-        limit
-    }
-
-    /// Admit the start of a streaming write (verifying storage health, existing hard limit, and
-    /// IOPS budget) and return the strictest remaining byte headroom across `scopes`.
-    pub(super) fn begin_streaming_write(
-        &self,
-        dataset: DatasetId,
-        scopes: &[QuotaScope],
-        reclaim_bytes: u64,
-    ) -> Result<Option<u64>> {
-        if scopes.is_empty() {
-            return Ok(None);
-        }
-        let _ = self.admit_known_write(dataset, scopes, 0, 0)?;
-        Ok(self.headroom_for_scopes(scopes, reclaim_bytes))
+        self.record_hard_rejection();
+        Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()))
     }
 
     pub(super) fn check_stream_bandwidth(
@@ -226,13 +166,16 @@ impl AgentQuotaRuntime {
     }
 }
 
-/// Streaming [`Read`] wrapper enforcing hard byte headroom and bandwidth token buckets
-/// before an unbounded object or file upload can commit past a tenant's quota.
+/// Streaming [`Read`] wrapper that grows the write's hard-quota [`QuotaReservation`] chunk by
+/// chunk and enforces bandwidth token buckets before an unbounded object or file upload can
+/// publish past a tenant's quota. `reclaim_bytes` (the replaced entry's size) is consumed before
+/// any new growth is reserved.
 pub(super) struct QuotaCountingReader<'a> {
     inner: &'a mut dyn Read,
     quota: &'a AgentQuotaRuntime,
     scopes: &'a [QuotaScope],
-    max_bytes: Option<u64>,
+    reservation: &'a mut QuotaReservation,
+    reclaim_bytes: u64,
     read_bytes: u64,
     exceeded: Option<Error>,
 }
@@ -242,13 +185,15 @@ impl<'a> QuotaCountingReader<'a> {
         inner: &'a mut dyn Read,
         quota: &'a AgentQuotaRuntime,
         scopes: &'a [QuotaScope],
-        max_bytes: Option<u64>,
+        reservation: &'a mut QuotaReservation,
+        reclaim_bytes: u64,
     ) -> Self {
         Self {
             inner,
             quota,
             scopes,
-            max_bytes,
+            reservation,
+            reclaim_bytes,
             read_bytes: 0,
             exceeded: None,
         }
@@ -272,11 +217,9 @@ impl Read for QuotaCountingReader<'_> {
             return Ok(0);
         }
         let next = self.read_bytes.saturating_add(n as u64);
-        if let Some(limit) = self.max_bytes
-            && next > limit
-        {
-            self.quota.record_hard_rejection();
-            self.exceeded = Some(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
+        let growth = next.saturating_sub(self.reclaim_bytes);
+        if let Err(err) = self.quota.grow_reservation(self.reservation, growth) {
+            self.exceeded = Some(err);
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 QUOTA_HARD_LIMIT_MSG,

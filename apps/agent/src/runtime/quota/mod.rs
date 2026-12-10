@@ -9,6 +9,8 @@ mod files_port;
 mod ledger;
 mod object_service;
 mod policy;
+#[cfg(test)]
+mod reservation_tests;
 mod sync;
 #[cfg(test)]
 mod tests;

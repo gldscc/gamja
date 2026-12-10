@@ -11,6 +11,7 @@ use contracts::{
     },
 };
 use model::{DatasetId, Error};
+use pool::{QuotaReservation, QuotaScope};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Read,
@@ -173,6 +174,16 @@ impl QuotaFilesPort {
         self.inner.getattr(inode).map_or(0, |a| a.size)
     }
 
+    /// Record a published write's usage delta, then release its reservation. Recording first
+    /// keeps the admitted growth counted against every scope until it is committed.
+    fn commit_growth(&self, scopes: &[QuotaScope], delta: i64, reservation: QuotaReservation) {
+        let warn = reservation.warn();
+        if delta != 0 || warn {
+            self.quota.record_delta(self.dataset, scopes, delta, warn);
+        }
+        drop(reservation);
+    }
+
     fn map_quota_err(err: Error) -> FilesError {
         match err {
             Error::ResourceExhausted(_) => FilesError::NoSpace,
@@ -191,17 +202,14 @@ impl QuotaFilesPort {
         let old_size = self.current_inode_size(inode, !scopes.is_empty());
         let projected_end = offset.saturating_add(len as u64);
         let growth = projected_end.saturating_sub(old_size);
-        let warn = self
+        let reservation = self
             .quota
             .admit_known_write(self.dataset, &scopes, growth, len as u64)
             .map_err(Self::map_quota_err)?;
         let written = do_write()?;
         let actual_end = offset.saturating_add(written as u64);
         let actual_growth = actual_end.saturating_sub(old_size);
-        if actual_growth > 0 || warn {
-            self.quota
-                .record_delta(self.dataset, &scopes, signed_delta(actual_growth, 0), warn);
-        }
+        self.commit_growth(&scopes, signed_delta(actual_growth, 0), reservation);
         Ok(written)
     }
 }
@@ -223,17 +231,14 @@ impl FilesMetaPort for QuotaFilesPort {
     ) -> FilesResult<u64> {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
         let init_size = attributes.size.unwrap_or(0);
-        let warn = self
+        let reservation = self
             .quota
             .admit_known_write(self.dataset, &scopes, init_size, init_size)
             .map_err(Self::map_quota_err)?;
         let inode = self
             .inner
             .create(directory, name, kind, attributes, exclusive_verifier)?;
-        if init_size > 0 || warn {
-            self.quota
-                .record_delta(self.dataset, &scopes, signed_delta(init_size, 0), warn);
-        }
+        self.commit_growth(&scopes, signed_delta(init_size, 0), reservation);
         Ok(inode)
     }
 
@@ -323,18 +328,15 @@ impl FilesMetaPort for QuotaFilesPort {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
         let old_size = self.current_inode_size(inode, !scopes.is_empty());
         let growth = new_size.saturating_sub(old_size);
-        let warn = if growth > 0 {
+        let reservation = if growth > 0 {
             self.quota
                 .admit_known_write(self.dataset, &scopes, growth, growth)
                 .map_err(Self::map_quota_err)?
         } else {
-            false
+            QuotaReservation::default()
         };
         self.inner.setattr(inode, attributes)?;
-        let delta = signed_delta(new_size, old_size);
-        if delta != 0 || warn {
-            self.quota.record_delta(self.dataset, &scopes, delta, warn);
-        }
+        self.commit_growth(&scopes, signed_delta(new_size, old_size), reservation);
         Ok(())
     }
 }
@@ -389,30 +391,29 @@ impl FilesIoPort for QuotaFilesPort {
                 .record_dataset_delta(self.dataset, signed_delta(attrs.size, prev_size));
             return Ok(attrs);
         }
-        let max_bytes = self
+        let mut reservation = self
             .quota
-            .begin_streaming_write(self.dataset, &scopes, prev_size)
+            .admit_known_write(self.dataset, &scopes, 0, 0)
             .map_err(Self::map_quota_err)?;
-        let mut reader = QuotaCountingReader::new(input, &self.quota, &scopes, max_bytes);
-        match self.inner.replace_file(
-            parent,
-            name,
-            condition,
-            application_metadata,
-            properties,
-            &mut reader,
-        ) {
+        let (result, exceeded) = {
+            let mut reader =
+                QuotaCountingReader::new(input, &self.quota, &scopes, &mut reservation, prev_size);
+            let result = self.inner.replace_file(
+                parent,
+                name,
+                condition,
+                application_metadata,
+                properties,
+                &mut reader,
+            );
+            (result, reader.take_exceeded())
+        };
+        match result {
             Ok(attrs) => {
-                let delta = signed_delta(attrs.size, prev_size);
-                self.quota.record_delta(self.dataset, &scopes, delta, false);
+                self.commit_growth(&scopes, signed_delta(attrs.size, prev_size), reservation);
                 Ok(attrs)
             }
-            Err(err) => {
-                if let Some(quota_err) = reader.take_exceeded() {
-                    return Err(Self::map_quota_err(quota_err));
-                }
-                Err(err)
-            }
+            Err(err) => Err(exceeded.map_or(err, Self::map_quota_err)),
         }
     }
 
@@ -454,7 +455,7 @@ impl FilesIoPort for QuotaFilesPort {
             acc.saturating_add(end.saturating_sub(old))
         });
         let first_inode = ops.first().map_or(0, |op| op.inode);
-        let warn = self
+        let reservation = self
             .quota
             .admit_known_write(self.dataset, &scopes, projected_growth, total_io)
             .map_err(|err| WriteGroupError::rejected(first_inode, Self::map_quota_err(err)))?;
@@ -473,10 +474,7 @@ impl FilesIoPort for QuotaFilesPort {
             let old = base_sizes.get(inode).copied().unwrap_or(0);
             acc.saturating_add(end.saturating_sub(old))
         });
-        if actual_growth > 0 || warn {
-            self.quota
-                .record_delta(self.dataset, &scopes, signed_delta(actual_growth, 0), warn);
-        }
+        self.commit_growth(&scopes, signed_delta(actual_growth, 0), reservation);
         Ok(counts)
     }
 }
@@ -545,7 +543,7 @@ impl FilesTreePort for QuotaFilesPort {
         }
 
         let net_add = copy_bytes.saturating_sub(prev_target);
-        let warn = if matches!(request.kind, TreeEditKind::CopyTree)
+        let reservation = if matches!(request.kind, TreeEditKind::CopyTree)
             && source_inode.is_some()
             && !scopes.is_empty()
         {
@@ -553,7 +551,7 @@ impl FilesTreePort for QuotaFilesPort {
                 .admit_known_write(self.dataset, &scopes, net_add, copy_bytes)
                 .map_err(Self::map_quota_err)?
         } else {
-            false
+            QuotaReservation::default()
         };
 
         let attrs = self.inner.tree_edit(request, cancel)?;
@@ -562,9 +560,7 @@ impl FilesTreePort for QuotaFilesPort {
             TreeEditKind::MoveTree => signed_delta(0, prev_target),
             TreeEditKind::CopyDirectoryProperties => 0,
         };
-        if delta != 0 || warn {
-            self.quota.record_delta(self.dataset, &scopes, delta, warn);
-        }
+        self.commit_growth(&scopes, delta, reservation);
         Ok(attrs)
     }
 }
