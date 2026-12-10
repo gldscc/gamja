@@ -459,6 +459,12 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
+      - name: Download built dashboard UI assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          path: crates/dashboard/ui
+
       - name: Download nextest archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -473,7 +479,7 @@ jobs:
             python3 scripts/ci/pipeline.py run-shard \
               --archive "$RUNNER_TEMP/gamja-nextest.tar.zst" \
               --workspace "$GITHUB_WORKSPACE" \
-              --extract-dir "$RUNNER_TEMP/nextest-extract" \
+              --extract-dir "$GITHUB_WORKSPACE" \
               --config-file .config/nextest.toml \
               --profile fast \
               --shard "${{ matrix.shard }}" \
@@ -515,6 +521,12 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
+      - name: Download built dashboard UI assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dashboard-ui-dist-attempt-${{ github.run_attempt }}
+          path: crates/dashboard/ui
+
       - name: Download nextest archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -529,7 +541,7 @@ jobs:
             python3 scripts/ci/pipeline.py run-shard \
               --archive "$RUNNER_TEMP/gamja-nextest.tar.zst" \
               --workspace "$GITHUB_WORKSPACE" \
-              --extract-dir "$RUNNER_TEMP/nextest-extract" \
+              --extract-dir "$GITHUB_WORKSPACE" \
               --config-file .config/nextest.toml \
               --profile durability \
               --shard "${{ matrix.shard }}" \

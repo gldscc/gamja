@@ -114,14 +114,59 @@ STAGED_BINARIES: tuple[str, ...] = (
 )
 
 
-def workspace_packages(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
+def workspace_metadata(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
     out = subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=repo_root,
         text=True,
     )
-    meta = json.loads(out)
+    return json.loads(out)
+
+
+def workspace_packages(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
+    meta = workspace_metadata(repo_root)
     return {pkg["name"] for pkg in meta["packages"]}
+
+
+def workspace_binaries(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
+    meta = workspace_metadata(repo_root)
+    return {
+        target["name"]
+        for pkg in meta["packages"]
+        for target in pkg.get("targets", [])
+        if "bin" in target.get("kind", [])
+    }
+
+
+def validate_archive_includes(
+    actual_binaries: set[str],
+    nextest_toml_text: str,
+) -> list[str]:
+    errors: list[str] = []
+    block_match = re.search(
+        r"archive\.include\s*=\s*\[(.*?)\]",
+        nextest_toml_text,
+        re.DOTALL,
+    )
+    if not block_match:
+        return [".config/nextest.toml missing archive.include list"]
+    included = set(
+        re.findall(
+            r'path\s*=\s*"debug/([^"]+)"\s*,\s*relative-to\s*=\s*"target"',
+            block_match.group(1),
+        )
+    )
+    missing = sorted(actual_binaries - included)
+    extra = sorted(included - actual_binaries)
+    if missing:
+        errors.append(
+            f".config/nextest.toml archive.include missing workspace binaries: {', '.join(missing)}"
+        )
+    if extra:
+        errors.append(
+            f".config/nextest.toml archive.include has unknown binaries not in workspace: {', '.join(extra)}"
+        )
+    return errors
 
 
 def validate_clippy_groups(
@@ -195,6 +240,14 @@ def validate_workflow_ssot(
             )
     if f"--group {UI_CLIPPY_GROUP}" not in ci_yml_text:
         errors.append(f"ci.yml missing `--group {UI_CLIPPY_GROUP}` invocation for clippy-ui")
+
+    # Verify shard jobs extract into $GITHUB_WORKSPACE (so compile-time env!("CARGO_BIN_EXE_*")
+    # paths match the extracted target/debug/* binaries) and restore dashboard UI dist assets.
+    extract_ws_count = ci_yml_text.count('--extract-dir "$GITHUB_WORKSPACE"')
+    if extract_ws_count < 2:
+        errors.append(
+            f"ci.yml must pass `--extract-dir \"$GITHUB_WORKSPACE\"` in both test-fast and test-durability (found {extract_ws_count})"
+        )
 
     return errors
 
@@ -287,6 +340,8 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo_root).resolve()
     errors: list[str] = []
     errors.extend(validate_clippy_groups(workspace_packages(repo_root)))
+    nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
+    errors.extend(validate_archive_includes(workspace_binaries(repo_root), nextest_toml))
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     errors.extend(validate_workflow_ssot(ci_yml))
     if errors:

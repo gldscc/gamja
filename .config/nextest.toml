@@ -54,6 +54,8 @@ archive.include = [
   { path = "debug/gamja-id", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-edge", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-csi", relative-to = "target", on-missing = "error" },
+  { path = "debug/gamja-bench", relative-to = "target", on-missing = "error" },
+  { path = "debug/gamja-ci-metrics", relative-to = "target", on-missing = "error" },
 ]
 
 [[profile.default.overrides]]

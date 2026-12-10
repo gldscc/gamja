@@ -58,6 +58,23 @@ class TestPipelineHelpers(unittest.TestCase):
         ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual(pipeline.validate_workflow_ssot(ci_yml), [])
 
+    def test_validate_archive_includes_covers_workspace_binaries(self) -> None:
+        bins = pipeline.workspace_binaries()
+        nextest_toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
+        self.assertEqual(pipeline.validate_archive_includes(bins, nextest_toml), [])
+
+    def test_validate_archive_includes_detects_missing_and_unknown(self) -> None:
+        toml_text = (
+            'archive.include = [\n'
+            '  { path = "debug/a", relative-to = "target", on-missing = "error" },\n'
+            '  { path = "debug/ghost", relative-to = "target", on-missing = "error" },\n'
+            ']\n'
+        )
+        errors = pipeline.validate_archive_includes({"a", "b"}, toml_text)
+        joined = "\n".join(errors)
+        self.assertIn("missing workspace binaries: b", joined)
+        self.assertIn("unknown binaries not in workspace: ghost", joined)
+
     def test_run_shard_creates_extract_dir_and_reads_workspace_junit(self) -> None:
         import json
         from unittest import mock
