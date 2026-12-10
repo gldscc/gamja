@@ -579,3 +579,32 @@ fn settled_soft_warning_ignores_other_writers_pending_holds() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn failed_multiscope_shrink_never_admits_a_competing_hold() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    let scopes: Vec<_> = (0..32).map(|i| QuotaScope::bucket(i.to_string())).collect();
+    for scope in &scopes {
+        enforcer.set_rule(scope.clone(), hard_rule(100), 0)?;
+    }
+    let mut hold = enforcer.try_reserve(&scopes, 100).unwrap();
+    enforcer.set_rule(scopes.last().unwrap().clone(), hard_rule(40), 0)?;
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            start.wait();
+            for _ in 0..2048 {
+                assert!(enforcer.try_reserve(&scopes[..1], 1).is_none());
+            }
+        });
+        start.wait();
+        for _ in 0..128 {
+            assert!(!enforcer.try_grow(&mut hold, &scopes, 50));
+        }
+    });
+    assert_eq!(hold.bytes(), 100);
+    for scope in &scopes {
+        assert_eq!(enforcer.reserved_bytes(scope), 100);
+    }
+    Ok(())
+}

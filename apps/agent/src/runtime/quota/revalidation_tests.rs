@@ -319,3 +319,159 @@ fn soft_warning_ignores_a_pending_hold_that_later_aborts() -> Result<()> {
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 850);
     Ok(())
 }
+
+#[test]
+fn concurrent_idempotent_publications_settle_each_receipt_once() -> Result<()> {
+    let fx = fixture("receipts", "bucket:receipts")?;
+    let service = fx.quota.wrap_objects(fx.owner.user_objects());
+    let publisher = service.publication().unwrap();
+    let body = [42; 200];
+    let domain = service.cloning().unwrap().domain_id();
+    let scope = QuotaScope::bucket("receipts");
+    for (key, composed, expected) in [("stream", false, 200), ("compose", true, 400)] {
+        let request = model::PublicationRequest {
+            dataset_id: fx.dataset,
+            key: key.into(),
+            request_id: model::ChunkId::from_bytes(key.as_bytes()),
+            signature: model::ChunkId::from_bytes(&body),
+            condition: ObjectCondition::Missing,
+            application_metadata: Vec::new(),
+        };
+        let source = composed
+            .then(|| service.head_object(fx.dataset, "stream"))
+            .transpose()?;
+        let publish = || {
+            if let Some(ref source) = source {
+                publisher.put_composed_once(&request, domain, std::slice::from_ref(source))
+            } else {
+                publisher.put_object_once(&request, &mut body.as_slice())
+            }
+        };
+        let start = Barrier::new(8);
+        std::thread::scope(|threads| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    threads.spawn(|| {
+                        start.wait();
+                        publish()
+                    })
+                })
+                .collect();
+            let receipts = workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Result<Vec<_>>>()
+                .unwrap_or_else(|e| panic!("{key} publication: {e}"));
+            assert!(receipts.iter().all(|info| info == &receipts[0]));
+        });
+        assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, expected);
+        assert_eq!(fx.quota.tracked_dataset_bytes(fx.dataset), expected);
+        assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_prepare_put_and_principal_tenant_scope_enforce_quota() -> Result<()> {
+    use crate::runtime::with_shield_principal;
+
+    let fx = fixture("staged", "bucket:staged")?;
+    let quota = &fx.quota;
+    let ds = fx.dataset;
+    quota.sync_from_quotas(&[
+        TenantQuota {
+            tenant_id: "bucket:staged".into(),
+            limits: QuotaRule {
+                soft_bytes: 200_000,
+                hard_bytes: 300_000,
+                max_iops: 0,
+                max_bandwidth_bps: 0,
+                warn_at_pct: 80,
+            },
+        },
+        TenantQuota {
+            tenant_id: "acme".into(),
+            limits: QuotaRule {
+                soft_bytes: 150_000,
+                hard_bytes: 250_000,
+                max_iops: 0,
+                max_bandwidth_bps: 0,
+                warn_at_pct: 80,
+            },
+        },
+    ])?;
+
+    let raw_objects = fx.owner.user_objects();
+    let svc: Arc<dyn ObjectService> = quota.wrap_objects(raw_objects);
+
+    // Over-quota staged prepare_put rejected upfront before feeding any body bytes.
+    assert!(matches!(
+        svc.clone().prepare_put(ds, "too-big", 400_000),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // Staged ingest put under tenant principal "acme" (hard=250_000) succeeds for 200_000 bytes
+    // and updates BOTH bucket:staged and tenant:acme usage counters.
+    let prep = with_shield_principal("acme", || svc.clone().prepare_put(ds, "big1", 200_000))?;
+    if let Some(PutPreparation::Ingest(mut ingest)) = prep {
+        ingest.feed(&vec![b'z'; 200_000])?;
+        let info = publish(ingest, ObjectCondition::Missing)?;
+        assert_eq!(info.size, 200_000);
+    } else {
+        // Fallback buffered path if pool threshold returned None.
+        with_shield_principal("acme", || {
+            svc.put_object_bytes(
+                ds,
+                "big1",
+                &vec![b'z'; 200_000],
+                ObjectCondition::Missing,
+                b"",
+            )
+        })?;
+    }
+    assert_eq!(
+        quota
+            .enforcer()
+            .usage(&QuotaScope::bucket("staged"))?
+            .logical_bytes,
+        200_000
+    );
+    assert_eq!(
+        quota
+            .enforcer()
+            .usage(&QuotaScope::tenant("acme"))?
+            .logical_bytes,
+        200_000
+    );
+
+    // Second 60_000-byte write under principal "acme" exceeds acme's 250_000 hard limit
+    // even though bucket:staged still has 100_000 bytes of headroom!
+    assert!(matches!(
+        with_shield_principal("acme", || {
+            svc.put_object_bytes(
+                ds,
+                "big2",
+                &vec![b'y'; 60_000],
+                ObjectCondition::Missing,
+                b"",
+            )
+        }),
+        Err(Error::ResourceExhausted(_))
+    ));
+    // Without principal "acme", bucket:staged still accepts 60_000 bytes (260_000 <= 300_000).
+    svc.put_object_bytes(
+        ds,
+        "big2",
+        &vec![b'y'; 60_000],
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    assert_eq!(
+        quota
+            .enforcer()
+            .usage(&QuotaScope::bucket("staged"))?
+            .logical_bytes,
+        260_000
+    );
+    Ok(())
+}

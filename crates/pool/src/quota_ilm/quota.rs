@@ -372,15 +372,18 @@ impl QuotaEnforcer {
                 continue;
             }
             let prior = reservation.held_on(&entry.ledger);
-            if !rebind_hold(&entry.ledger, &entry.rule, prior, target_bytes) {
+            if !reserve_growth(&entry.ledger, &entry.rule, prior, target_bytes) {
                 for (ledger, prior) in &charged {
-                    rebind_unchecked(ledger, target_bytes, *prior);
+                    release_hold(ledger, target_bytes.saturating_sub(*prior));
                 }
                 return false;
             }
             charged.push((Arc::clone(&entry.ledger), prior));
         }
-        drop(map);
+        // Publish reductions only after every scope has accepted the target.
+        for (ledger, prior) in &charged {
+            release_hold(ledger, prior.saturating_sub(target_bytes));
+        }
         let stale = std::mem::replace(
             &mut reservation.holds,
             charged
@@ -394,7 +397,7 @@ impl QuotaEnforcer {
                 .iter()
                 .any(|(held, _)| Arc::ptr_eq(held, &ledger))
             {
-                rebind_unchecked(&ledger, bytes, 0);
+                release_hold(&ledger, bytes);
             }
         }
         reservation.bytes = target_bytes;
@@ -539,15 +542,14 @@ impl QuotaReservation {
 impl Drop for QuotaReservation {
     fn drop(&mut self) {
         for (ledger, bytes) in self.holds.drain(..) {
-            rebind_unchecked(&ledger, bytes, 0);
+            release_hold(&ledger, bytes);
         }
     }
 }
 
-/// Replace this write's `prior` hold on `ledger` with `target` bytes unless committed usage plus
-/// every other writer's holds plus `target` would exceed the hard cap. The check and the update
-/// run under the ledger lock that usage settlement takes as well.
-fn rebind_hold(ledger: &ScopeLedger, rule: &QuotaRule, prior: u64, target: u64) -> bool {
+/// Validate the requested size and reserve any growth. Keep the old hold on shrink until
+/// every scope validates, so rollback can only release capacity.
+fn reserve_growth(ledger: &ScopeLedger, rule: &QuotaRule, prior: u64, target: u64) -> bool {
     let mut state = ledger.lock();
     let others = state.reserved_bytes.saturating_sub(prior);
     let projected = state
@@ -560,18 +562,15 @@ fn rebind_hold(ledger: &ScopeLedger, rule: &QuotaRule, prior: u64, target: u64) 
     ) {
         return false;
     }
-    state.reserved_bytes = others.saturating_add(target);
+    state.reserved_bytes = others.saturating_add(prior.max(target));
     true
 }
 
-/// Swap a `from`-byte hold on `ledger` for a `to`-byte hold without a capacity check (rollback
-/// to a previously admitted size, or release when `to == 0`).
-fn rebind_unchecked(ledger: &ScopeLedger, from: u64, to: u64) {
-    if from == to {
-        return;
+fn release_hold(ledger: &ScopeLedger, bytes: u64) {
+    if bytes != 0 {
+        let mut state = ledger.lock();
+        state.reserved_bytes = state.reserved_bytes.saturating_sub(bytes);
     }
-    let mut state = ledger.lock();
-    state.reserved_bytes = state.reserved_bytes.saturating_sub(from).saturating_add(to);
 }
 
 fn apply_delta(state: &mut LedgerState, logical_delta: i64, physical_delta: i64) {
