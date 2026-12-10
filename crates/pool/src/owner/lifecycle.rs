@@ -360,7 +360,8 @@ fn open_pool_slab_fabric(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
         container.disk_id(),
     );
     let capacity_bytes = container.superblock().capacity.max(1);
-    let target = local_pool_replica_target(replica, &container.pool_id(), capacity_bytes);
+    let target =
+        placement::replication::ReplicaTarget::local(replica, &container.pool_id(), capacity_bytes);
     let mut cfg = SlabConfig::new(vec![target]);
     cfg.fault_tolerance = 0;
     cfg.primary_hint = Some(replica);
@@ -380,30 +381,6 @@ pub(crate) fn approve_store_backings(store: &Store) -> Result<()> {
         Error::Conflict("opened Store backing devices have unknown identities".into())
     })?;
     store.approve_backings(&backings)
-}
-
-fn local_pool_replica_target(
-    replica: ReplicaId,
-    pool_id: &[u8; 16],
-    capacity_bytes: u64,
-) -> placement::replication::ReplicaTarget {
-    placement::replication::ReplicaTarget {
-        replica,
-        pool: model::hex::encode(pool_id),
-        node: "local".into(),
-        zone: None,
-        rack: None,
-        backing_devices: Vec::new(),
-        capacity_bytes,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: placement::MediaClass::Nvme,
-        tier_role: placement::TierRole::Hot,
-        labels: Default::default(),
-        primary_affinity: placement::default_primary_affinity(),
-        draining: false,
-        unhealthy: false,
-    }
 }
 
 #[cfg(test)]
