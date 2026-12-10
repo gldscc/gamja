@@ -630,6 +630,7 @@ fn fallback_capture_bounds_aggregate_bytes_accounts_memory_budget_and_cleans_up_
                 }),
                 application_metadata: format!("meta:{key}").into_bytes(),
                 modified_unix_seconds: None,
+                mutation: None,
             }
         }
     }
@@ -965,6 +966,7 @@ fn fallback_capture_concurrent_workers_share_store_memory_budget_and_release_cle
                 }),
                 application_metadata: Vec::new(),
                 modified_unix_seconds: None,
+                mutation: None,
             };
             let mut budget = worm.default_capture_budget();
             b.wait();

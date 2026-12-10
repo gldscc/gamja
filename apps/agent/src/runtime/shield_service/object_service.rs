@@ -1,4 +1,7 @@
 //! `ObjectService` wrapper feeding committed FastCDC/Zstd sizes into [`pool::shield::ShieldDetector`].
+//!
+//! Destructive-activity classification uses the [`model::ObjectMutation`] stamped by the
+//! publication owner on each returned object, never the request condition.
 
 use super::super::shield::{AgentShieldRuntime, DEFAULT_AGENT_PRINCIPAL, current_principal};
 use contracts::{
@@ -75,17 +78,9 @@ impl PreparingPut for ShieldPreparingPut {
             magic,
             magic_len,
         } = *self;
-        let is_overwrite = put.condition != ObjectCondition::Missing;
         Box::pin(async move {
             let info = inner.publish(put, worker).await?;
-            shield.observe_put(
-                &principal,
-                dataset,
-                &key,
-                &magic[..magic_len],
-                &info,
-                is_overwrite,
-            );
+            shield.observe_put(&principal, dataset, &key, &magic[..magic_len], &info);
             Ok(info)
         })
     }
@@ -154,14 +149,8 @@ impl ObjectService for ShieldObjectService {
         let info = self
             .inner
             .put_object(dataset, key, &mut reader, condition, metadata)?;
-        self.shield.observe_put(
-            &principal,
-            dataset,
-            key,
-            reader.sample(),
-            &info,
-            condition != ObjectCondition::Missing,
-        );
+        self.shield
+            .observe_put(&principal, dataset, key, reader.sample(), &info);
         Ok(info)
     }
 
@@ -206,7 +195,6 @@ impl ObjectService for ShieldObjectService {
             key,
             &input[..input.len().min(1024)],
             &info,
-            condition != ObjectCondition::Missing,
         );
         Ok(info)
     }
@@ -227,14 +215,8 @@ impl ObjectService for ShieldObjectService {
         let info = self
             .inner
             .put_verified_buffered(dataset, key, input, condition, metadata)?;
-        self.shield.observe_put(
-            &principal,
-            dataset,
-            key,
-            &sample[..sample_len],
-            &info,
-            condition != ObjectCondition::Missing,
-        );
+        self.shield
+            .observe_put(&principal, dataset, key, &sample[..sample_len], &info);
         Ok(info)
     }
 
@@ -283,7 +265,6 @@ impl ObjectPublication for ShieldObjectService {
             &request.key,
             reader.sample(),
             &info,
-            request.condition != ObjectCondition::Missing,
         );
         Ok(info)
     }

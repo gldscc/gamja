@@ -111,6 +111,18 @@ pub struct CommittedObject {
     pub receipt: PreparedReceipt,
 }
 
+impl CommittedObject {
+    /// Namespace generations start at 1 for a key with no live object and advance by one on
+    /// every replacement, so generation 1 is exactly a creation.
+    pub fn mutation(&self) -> ObjectMutation {
+        if self.generation == 1 {
+            ObjectMutation::Created
+        } else {
+            ObjectMutation::Replaced
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperationDecision {
     Pending(UploadRequest),

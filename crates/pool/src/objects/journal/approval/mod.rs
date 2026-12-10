@@ -206,7 +206,7 @@ impl Mutation {
             logical_bytes: self.logical_bytes,
         };
         let memory = pool.store.reserve_memory(DESCRIPTOR_MEMORY)?;
-        let object = ObjectInfo::from_blob(
+        let object = ObjectInfo::committed(
             CommittedObject {
                 dataset_id: target.dataset,
                 key: key.to_owned(),

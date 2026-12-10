@@ -75,12 +75,15 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
                 return Err(error);
             }
         };
-        ObjectInfo::from_blob(outcome.object, metadata.to_vec())
+        ObjectInfo::committed(outcome.object, metadata.to_vec())
     }
 
     /// Idempotently publish an object with caller-supplied hooks around
     /// reservation and final publication commit, keeping streaming `blob.prepare`
     /// outside both hooks.
+    ///
+    /// The returned object carries its [`ObjectMutation`]: an already-published identity is
+    /// [`ObjectMutation::Replayed`], a fresh commit is classified from its namespace generation.
     pub fn put_object_once_committing(
         &self,
         request: &PublicationRequest,
@@ -94,17 +97,17 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
     ) -> Result<ObjectInfo> {
         let publication = self.metadata.publication_metadata();
         if let Some(object) = publication.lookup_publication(request)? {
-            return Ok(object);
+            return Ok(object.replayed());
         }
         let upload = reserve(publication)?;
         // Check again after reservation: another writer may already have completed this identity.
         if let Some(object) = publication.lookup_publication(request)? {
-            return Ok(object);
+            return Ok(object.replayed());
         }
         let outcome = self.upload_committing(&upload, input, |receipt| {
             commit(publication, &upload, receipt)
         })?;
-        ObjectInfo::from_blob(outcome.object, request.application_metadata.clone())
+        ObjectInfo::committed(outcome.object, request.application_metadata.clone())
     }
 }
 
