@@ -4,10 +4,10 @@
 //! commits a `BLAKE3`-chained audit record BEFORE returning. If the commit fails, the
 //! operation fails closed without releasing secret/token material.
 
-use crate::tables::{VaultStore, encode_json_item};
+use crate::tables::VaultStore;
 use contracts::{
     audit::{AuditHashBuilder, GENESIS_HASH, HashChain},
-    table::{AttributeValue, ConditionExpr, TransactWriteAction},
+    table::AttributeValue,
 };
 use model::{
     Error, Result,
@@ -16,11 +16,8 @@ use model::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 const PK_AUDIT_LOG: &str = "AUDIT_LOG";
-const PK_AUDIT_HEAD: &str = "AUDIT_HEAD";
-const SK_HEAD: &str = "HEAD";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -44,28 +41,14 @@ pub struct AuditInput<'a> {
     pub outcome: &'a str,
 }
 
-/// Chain-head pointer stored at `(PK_AUDIT_HEAD, SK_HEAD)`.
-///
-/// Advanced atomically alongside every `AUDIT_LOG` append so older binaries that bootstrap their
-/// sequence number from `AUDIT_HEAD` stay aligned across rolling upgrades and rollbacks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct AuditHead {
-    seq: u64,
-    head_hash: [u8; 32],
-}
-
 /// Upper bound on conditional appends lost to concurrent replicas within one [`AuditLog::record`].
 /// Each lost race re-reads the durable log tail, so a stale in-memory head never repeats.
 const MAX_APPEND_RACES: usize = 8;
 
 /// Fail-closed `BLAKE3` hash-chained audit writer and verifier.
 ///
-/// Replica-safe: the durable log tail (`AUDIT_LOG`, newest `seq`) is the authoritative chain head
-/// for new writers, and each append atomically advances both `AUDIT_LOG` and `AUDIT_HEAD` in one
-/// `TransactWrite` so older writers opening the store during rollout or rollback start from the
-/// latest committed sequence. The in-memory head is a cache that is dropped whenever an append
-/// conflicts (another writer appended first) or ends with an unknown outcome, and is re-read from
-/// the tail.
+/// Each writer discovers the durable log tail on its first append. A conditional insert
+/// fences competing writers at the next sequence. A conflict invalidates the cached head.
 pub struct AuditLog {
     store: VaultStore,
     head: Mutex<Option<HashChain>>,
@@ -81,9 +64,6 @@ impl AuditLog {
 
     /// Commit a `BLAKE3`-linked audit record into `_gamja.vault.kms_audit`.
     ///
-    /// Atomically inserts the next `AUDIT_LOG` entry (conditional on absence) and advances
-    /// `AUDIT_HEAD` monotonically in one `TransactWrite`. Fails closed if the transaction fails,
-    /// or if concurrent writers win more than [`MAX_APPEND_RACES`] appends in a row.
     pub fn record(&self, input: AuditInput<'_>) -> Result<AuditEvent> {
         let mut head = self.head.lock();
         for _ in 0..MAX_APPEND_RACES {
@@ -107,45 +87,11 @@ impl AuditLog {
             };
             let sk = format!("{next_seq:020}");
             let tbl = self.store.ids.vault_kms_audit;
-            let seq_attr = AttributeValue::N(next_seq.to_string());
-            let log_item = encode_json_item(PK_AUDIT_LOG, &sk, &event, |item| {
-                item.insert("seq".to_owned(), seq_attr.clone());
-            })?;
-            let head_item = encode_json_item(
-                PK_AUDIT_HEAD,
-                SK_HEAD,
-                &AuditHead {
-                    seq: next_seq,
-                    head_hash: entry_hash,
-                },
-                |item| {
-                    item.insert("seq".to_owned(), seq_attr.clone());
-                },
-            )?;
-            let appended = self.store.transact_write(vec![
-                TransactWriteAction::Put {
-                    table_id: tbl,
-                    item: log_item,
-                    condition: Some(ConditionExpr {
-                        expression: "attribute_not_exists(pk)".to_owned(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::new(),
-                    }),
-                },
-                TransactWriteAction::Put {
-                    table_id: tbl,
-                    item: head_item,
-                    // Pre-upgrade writers omit the top-level `seq` attribute on `AUDIT_HEAD`, so
-                    // `attribute_not_exists(#seq)` permits adopting a fresh or legacy head row
-                    // while `AUDIT_LOG`'s `attribute_not_exists(pk)` guards against concurrent
-                    // appends at the same sequence; `#seq < :seq` forbids any backward regression.
-                    condition: Some(ConditionExpr {
-                        expression: "attribute_not_exists(#seq) OR #seq < :seq".to_owned(),
-                        expr_attr_names: BTreeMap::from([("#seq".to_owned(), "seq".to_owned())]),
-                        expr_attr_values: BTreeMap::from([(":seq".to_owned(), seq_attr)]),
-                    }),
-                },
-            ]);
+            let appended = self
+                .store
+                .put_json_if_absent(tbl, PK_AUDIT_LOG, &sk, &event, |item| {
+                    item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
+                });
             match appended {
                 Ok(()) => {
                     *head = Some(HashChain::from_head(next_seq, entry_hash));

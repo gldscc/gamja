@@ -71,9 +71,6 @@ impl TablePort for FailingTable {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        for action in &req.items {
-            self.check(action.table_id())?;
-        }
         self.inner.transact_write(req)
     }
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
@@ -205,7 +202,7 @@ impl LegacyAuditWriter {
         }
     }
 
-    fn record(&self, input: AuditInput<'_>) -> Result<AuditEvent> {
+    fn record(&self, input: AuditInput<'_>, after_insert: impl FnOnce()) -> Result<AuditEvent> {
         let mut guard = self.state.lock();
         if !guard.0 {
             if let Some(head) = self.store.get_json::<LegacyAuditHead>(
@@ -237,6 +234,7 @@ impl LegacyAuditWriter {
             .put_json_if_absent(tbl, "AUDIT_LOG", &sk, &event, |item| {
                 item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
             })?;
+        after_insert();
         self.store.put_json(
             tbl,
             "AUDIT_HEAD",
@@ -262,165 +260,94 @@ fn kms_encrypt_input(actor: &str) -> AuditInput<'_> {
     }
 }
 
-#[tokio::test]
-async fn fresh_store_new_writer_then_rolled_back_legacy_writer_appends_cleanly() {
-    let r = replicas(64).await;
-    let store = r.a.svc.store.clone();
-    let baseline = r.a.svc.audit.verify_chain().unwrap();
-
-    // Brand-new store where only the new writer has ever written (no pre-existing `AUDIT_HEAD`).
-    let first = r.a.svc.audit.record(kms_encrypt_input("new-v2")).unwrap();
-    assert_eq!(first.seq, baseline + 1);
-    let second = r.b.audit.record(kms_encrypt_input("new-v2-b")).unwrap();
-    assert_eq!(second.seq, baseline + 2);
-
-    // Rolled-back old binary opens the shared store after new writers have stopped and must read
-    // the advanced `AUDIT_HEAD` instead of colliding on sequence 1.
-    let rolled_back = LegacyAuditWriter::open(store);
-    let third = rolled_back
-        .record(kms_encrypt_input("rolled-back-v1"))
-        .unwrap();
-    assert_eq!(third.seq, baseline + 3);
-    let fourth = rolled_back
-        .record(kms_encrypt_input("rolled-back-v1"))
-        .unwrap();
-    assert_eq!(fourth.seq, baseline + 4);
-    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), baseline + 4);
-}
-
-#[tokio::test]
-async fn audit_head_preserves_appends_across_rollout_rollback_and_reupgrade() {
-    let r = replicas(64).await;
-    let store = r.a.svc.store.clone();
-    let baseline = r.a.svc.audit.verify_chain().unwrap();
-
-    // 1. Pre-upgrade legacy writer starts the chain and writes `AUDIT_HEAD` without a top-level
-    //    `seq` attribute.
-    let pre_upgrade = LegacyAuditWriter::open(store.clone());
-    let first = pre_upgrade.record(kms_encrypt_input("legacy-v1")).unwrap();
-    assert_eq!(first.seq, baseline + 1);
-    let second = pre_upgrade.record(kms_encrypt_input("legacy-v1")).unwrap();
-    assert_eq!(second.seq, baseline + 2);
-
-    // 2. Rolling upgrade: two new replicas interleave audited operations across the 9 -> 10 digit
-    //    boundary (proving numeric `#seq < :seq` comparison and replica conflict recovery).
-    for svc in [
-        &r.a.svc, &r.b, &r.a.svc, &r.b, &r.a.svc, &r.b, &r.a.svc, &r.b, &r.a.svc,
-    ] {
-        mint(svc).await.unwrap();
-    }
-    let after_new = baseline + 11;
-    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), after_new);
-
-    // 3. Rollback: a freshly opened old writer reads only `AUDIT_HEAD` on startup and must append
-    //    audited KMS Encrypt events without colliding on rows written by the new replicas.
-    let rolled_back = LegacyAuditWriter::open(store.clone());
-    let rb1 = rolled_back
-        .record(kms_encrypt_input("rolled-back-v1"))
-        .unwrap();
-    let rb2 = rolled_back
-        .record(kms_encrypt_input("rolled-back-v1"))
-        .unwrap();
-    assert_eq!(rb1.seq, after_new + 1);
-    assert_eq!(rb2.seq, after_new + 2);
-    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), after_new + 2);
-
-    // 4. Re-upgrade / mixed rollout: replica `a` still holds its stale pre-rollback cached head,
-    //    must recover from `AUDIT_LOG` conflict, and adopt the legacy `AUDIT_HEAD` (no `seq` attr).
-    mint(&r.a.svc).await.unwrap();
-    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), after_new + 3);
-
-    // 5. Second rollback after re-upgrade continues cleanly from the new replica's atomic head.
-    let rolled_back_again = LegacyAuditWriter::open(store);
-    let rb3 = rolled_back_again
-        .record(kms_encrypt_input("rolled-back-v2"))
-        .unwrap();
-    assert_eq!(rb3.seq, after_new + 4);
-    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), after_new + 4);
-}
-
-#[tokio::test]
-async fn audit_head_heals_lagging_legacy_head_and_stays_atomic_on_failure() {
-    let r = replicas(64).await;
-    let store = r.a.svc.store.clone();
-    let baseline = r.a.svc.audit.verify_chain().unwrap();
-
-    // Simulate a legacy writer that committed `AUDIT_LOG[baseline + 1]` and `AUDIT_HEAD`, then
-    // crashed after inserting `AUDIT_LOG[baseline + 2]` before updating `AUDIT_HEAD`.
-    let legacy = LegacyAuditWriter::open(store.clone());
-    let ev1 = legacy.record(kms_encrypt_input("legacy")).unwrap();
-    let prev_hash: [u8; 32] = model::hex::decode_array_lower(&ev1.entry_hash_hex, "hash").unwrap();
-    let orphan_seq = ev1.seq + 1;
-    let ts_ms = now_ms();
-    let orphan_input = kms_encrypt_input("legacy-crashed");
-    let orphan_hash = compute_entry_hash(&prev_hash, orphan_seq, ts_ms, &orphan_input);
-    let orphan_event = AuditEvent {
-        seq: orphan_seq,
-        timestamp_ms: ts_ms,
-        tenant: orphan_input.tenant.to_owned(),
-        actor: orphan_input.actor.to_owned(),
-        action: orphan_input.action.to_owned(),
-        target: orphan_input.target.to_owned(),
-        outcome: orphan_input.outcome.to_owned(),
-        prev_hash_hex: hex_encode(&prev_hash),
-        entry_hash_hex: hex_encode(&orphan_hash),
-    };
-    store
-        .put_json_if_absent(
-            store.ids.vault_kms_audit,
-            "AUDIT_LOG",
-            &format!("{orphan_seq:020}"),
-            &orphan_event,
-            |item| {
-                item.insert("seq".to_owned(), AttributeValue::N(orphan_seq.to_string()));
-            },
+/// Initialize the legacy pointer as it would exist after the fixture's setup operations.
+fn seed_legacy_head(r: &Replicas) -> u64 {
+    let tail = r.a.svc.audit.list(0, 1024).unwrap().pop();
+    let (seq, head_hash) = tail.map_or((0, contracts::audit::GENESIS_HASH), |event| {
+        (
+            event.seq,
+            model::hex::decode_array_lower(&event.entry_hash_hex, "hash").unwrap(),
         )
-        .unwrap();
-
-    // New writer reads the durable `AUDIT_LOG` tail and atomically heals `AUDIT_HEAD`.
-    let new_writer = AuditLog::new(store.clone());
-    let healed = new_writer.record(kms_encrypt_input("new-writer")).unwrap();
-    assert_eq!(healed.seq, baseline + 3);
-
-    // Inject a transaction failure on replica b: neither `AUDIT_LOG` nor `AUDIT_HEAD` moves.
-    r.b_table.fail.store(true, Ordering::Release);
-    let err = r.b.audit.record(kms_encrypt_input("failing")).unwrap_err();
-    assert!(matches!(err, Error::Backend(_)), "{err:?}");
-    r.b_table.fail.store(false, Ordering::Release);
-
-    // A fresh legacy writer now sees the healed `AUDIT_HEAD` at `baseline + 3` and appends cleanly.
-    let rolled_back = LegacyAuditWriter::open(store.clone());
-    let next = rolled_back
-        .record(kms_encrypt_input("rolled-back"))
-        .unwrap();
-    assert_eq!(next.seq, baseline + 4);
-    assert_eq!(new_writer.verify_chain().unwrap(), baseline + 4);
-
-    // If `AUDIT_HEAD` already records a higher numeric `seq`, a stale/lagging write fails closed
-    // instead of regressing `AUDIT_HEAD` backwards.
-    let ahead_seq = baseline + 100;
+    });
+    let store = &r.a.svc.store;
     store
         .put_json(
             store.ids.vault_kms_audit,
             "AUDIT_HEAD",
             "HEAD",
-            &LegacyAuditHead {
-                seq: ahead_seq,
-                head_hash: [0xeeu8; 32],
-            },
-            |item| {
-                item.insert("seq".to_owned(), AttributeValue::N(ahead_seq.to_string()));
-            },
+            &LegacyAuditHead { seq, head_hash },
+            |_| {},
         )
         .unwrap();
-    let err = new_writer
-        .record(kms_encrypt_input("must-not-regress-head"))
-        .unwrap_err();
-    assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
+    seq
+}
+
+#[tokio::test]
+async fn delayed_legacy_head_write_between_replica_appends_preserves_chain() {
+    let r = replicas(64).await;
+    let baseline = seed_legacy_head(&r);
+    let store = &r.a.svc.store;
+    let legacy = LegacyAuditWriter::open(store.clone());
+    let first = legacy
+        .record(kms_encrypt_input("legacy"), || {
+            let second = r.a.svc.audit.record(kms_encrypt_input("new-a")).unwrap();
+            assert_eq!(second.seq, baseline + 2);
+        })
+        .unwrap();
+    assert_eq!(first.seq, baseline + 1);
+    let third = r.b.audit.record(kms_encrypt_input("new-b")).unwrap();
+    let fourth = r.a.svc.audit.record(kms_encrypt_input("new-a")).unwrap();
+    assert_eq!((third.seq, fourth.seq), (baseline + 3, baseline + 4));
+    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), fourth.seq);
     let head: LegacyAuditHead = store
         .get_json(store.ids.vault_kms_audit, "AUDIT_HEAD", "HEAD")
         .unwrap()
         .unwrap();
-    assert_eq!(head.seq, ahead_seq);
-    assert_eq!(new_writer.verify_chain().unwrap(), baseline + 4);
+    assert_eq!(head.seq, first.seq);
+}
+
+#[tokio::test]
+async fn stale_cached_and_restarted_legacy_writers_fail_without_overwriting() {
+    let r = replicas(64).await;
+    seed_legacy_head(&r);
+    let store = &r.a.svc.store;
+    let legacy = LegacyAuditWriter::open(store.clone());
+    legacy.record(kms_encrypt_input("legacy"), || {}).unwrap();
+    let winner = r.b.audit.record(kms_encrypt_input("new")).unwrap();
+    let before = r.b.audit.list(0, 1024).unwrap();
+    for writer in [legacy, LegacyAuditWriter::open(store.clone())] {
+        let err = writer
+            .record(kms_encrypt_input("stale"), || {})
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    }
+    assert_eq!(r.b.audit.list(0, 1024).unwrap(), before);
+    assert_eq!(r.b.audit.verify_chain().unwrap(), winner.seq);
+}
+
+#[tokio::test]
+async fn new_writer_uses_log_tail_with_legacy_head_ahead_or_behind() {
+    let r = replicas(64).await;
+    let store = &r.a.svc.store;
+    let mut tail = r.a.svc.audit.record(kms_encrypt_input("first")).unwrap();
+    for seq in [tail.seq + 100, 0] {
+        store
+            .put_json(
+                store.ids.vault_kms_audit,
+                "AUDIT_HEAD",
+                "HEAD",
+                &LegacyAuditHead {
+                    seq,
+                    head_hash: [0xee; 32],
+                },
+                |_| {},
+            )
+            .unwrap();
+        let fresh = AuditLog::new(store.clone());
+        let next = fresh.record(kms_encrypt_input("fresh")).unwrap();
+        assert_eq!(next.seq, tail.seq + 1);
+        assert_eq!(next.prev_hash_hex, tail.entry_hash_hex);
+        assert_eq!(fresh.verify_chain().unwrap(), next.seq);
+        tail = next;
+    }
 }

@@ -8,7 +8,7 @@ use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
     KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
     PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
-    TablePort, TransactWriteAction, TransactWriteReq,
+    TablePort,
     platform_specs::{
         IDP_DIRECTORY_TABLE, IDP_OIDC_TABLE, IDP_TOKENS_TABLE, VAULT_KMS_AUDIT_TABLE,
         VAULT_SECRETS_TABLE, idp_directory_spec, idp_oidc_spec, idp_tokens_spec,
@@ -159,16 +159,6 @@ impl VaultStore {
         };
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         self.table.put_item(&req)?;
-        Ok(())
-    }
-
-    pub fn transact_write(&self, items: Vec<TransactWriteAction>) -> Result<()> {
-        let req = TransactWriteReq {
-            client_request_token: None,
-            items,
-        };
-        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        self.table.transact_write(&req)?;
         Ok(())
     }
 
@@ -362,7 +352,7 @@ impl VaultStore {
 }
 
 /// Encode a `(pk, sk, payload)` platform table [`Item`] with optional extra attributes.
-pub(crate) fn encode_json_item<T: Serialize>(
+fn encode_json_item<T: Serialize>(
     pk: &str,
     sk: &str,
     value: &T,
