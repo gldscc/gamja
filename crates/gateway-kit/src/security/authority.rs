@@ -62,7 +62,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        super::tests::{ToggleShieldTable, mount_shield_table, test_mtls_as},
+        super::tests::{ToggleShieldTable, mount_shield_table, test_mtls},
         *,
     };
     use std::{
@@ -82,10 +82,7 @@ mod tests {
 
     async fn setup_fixture() -> Result<AuthoritySyncFixture> {
         let shield_table = Arc::new(ToggleShieldTable::default());
-        // `Authority::new` is the credential-authority boot that initializes
-        // `_gamja.auth.sessions`; stateless gateways boot `open_readonly` and are denied that
-        // write (#968), so the fixture presents the Console peer role that owns this path.
-        let mtls = test_mtls_as(pki::PeerRole::Console, "console-1")?;
+        let mtls = test_mtls()?;
         let agent = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
@@ -96,13 +93,30 @@ mod tests {
             &mtls.srv_key,
             &mtls.ca,
         )?;
+        let make_cfg = || -> Result<auth::Config> {
+            let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
+            cfg.network.allow_insecure_loopback = true;
+            Ok(cfg)
+        };
+
+        // Seed `_gamja.auth.sessions` through the Console-owned credential-authority writer
+        // (`Authority::new`), then open the read-only gateway handle (`Authority::open_readonly`)
+        // under the `GatewayS3` peer cert—matching the production stateless-gateway contract (#968).
+        let (console_cert, console_key) =
+            mtls.issue_client(12, pki::PeerRole::Console, "console-1")?;
+        let console_pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::mtls(&mtls.ca, &console_cert, &console_key)?,
+        )?;
+        let seeder = Authority::new(console_pool.platform_tables(), make_cfg()?).await?;
+        drop(seeder);
+        drop(console_pool);
+
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
             AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
         )?;
-        let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
-        cfg.network.allow_insecure_loopback = true;
-        let authority = Authority::new(pool.platform_tables(), cfg).await?;
+        let authority = Authority::open_readonly(pool.platform_tables(), make_cfg()?).await?;
         Ok(AuthoritySyncFixture {
             _agent: agent,
             shield_table,
