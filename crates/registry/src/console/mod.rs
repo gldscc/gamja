@@ -257,9 +257,9 @@ mod tests {
             AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-            PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            KeyScalar, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
             PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, TableId,
+            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, TableId, TableKey,
             TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
             TransactWriteResp, UpdateItemReq, UpdateItemResp,
             platform_specs::{registry_manifests_spec, registry_tags_spec},
@@ -313,8 +313,9 @@ mod tests {
     enum BatchGetFault {
         #[default]
         None,
-        UnprocessedTrailing {
-            remaining: usize,
+        ScriptedUnprocessed {
+            trailing_attempts: usize,
+            final_keys: Option<Vec<TableKey>>,
         },
         AlwaysUnprocessed,
         UnexpectedTableId,
@@ -367,11 +368,24 @@ mod tests {
             let mut fault = self.batch_fault.lock();
             match &mut *fault {
                 BatchGetFault::None => self.inner.batch_get(req),
-                BatchGetFault::UnprocessedTrailing { remaining } => {
-                    if *remaining == 0 {
+                BatchGetFault::ScriptedUnprocessed {
+                    trailing_attempts,
+                    final_keys,
+                } => {
+                    if *trailing_attempts == 0 {
+                        if let Some(keys) = final_keys.take() {
+                            assert_eq!(req.tables.len(), 1);
+                            return Ok(BatchGetResp {
+                                tables: vec![contracts::table::BatchGetTableItems {
+                                    table_id: req.tables[0].table_id,
+                                    items: Vec::new(),
+                                    unprocessed_keys: keys,
+                                }],
+                            });
+                        }
                         return self.inner.batch_get(req);
                     }
-                    *remaining -= 1;
+                    *trailing_attempts -= 1;
                     let mut partial_req = req.clone();
                     let mut held = Vec::new();
                     for table in &mut partial_req.tables {
@@ -746,7 +760,10 @@ mod tests {
         }
 
         tables.reset_counts();
-        tables.set_batch_fault(BatchGetFault::UnprocessedTrailing { remaining: 2 });
+        tables.set_batch_fault(BatchGetFault::ScriptedUnprocessed {
+            trailing_attempts: 2,
+            final_keys: None,
+        });
         let page = console.images(repo, false, None, 10).unwrap();
         let refs: Vec<&str> = page.items.iter().map(|i| i.reference.as_str()).collect();
         assert_eq!(refs, vec!["v0", "v1", "v2"]);
@@ -783,6 +800,62 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(tables.batch_calls.lock().as_slice(), &[2, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn console_batch_rejects_inconsistent_unprocessed_key_identities() {
+        let tables = Arc::new(CountingTables::default());
+        let console = Console::new(
+            Arc::new(EmptyObjects),
+            tables.client(),
+            Config::stateless(DatasetId::SYSTEM),
+        )
+        .unwrap();
+        let repo = "team/invalid-retry";
+        console.create_repository(repo).unwrap();
+
+        let key = |repo: &str, i: usize| TableKey {
+            pk: KeyScalar::String(repo.to_owned()),
+            sk: Some(KeyScalar::String(storage::manifest_sk(&format!(
+                "sha256:{i:064x}"
+            )))),
+        };
+        for i in 0..3usize {
+            let digest = format!("sha256:{i:064x}");
+            seed_manifest_record(&tables, repo, &digest, "inc-1");
+            seed_tag_record(&tables, repo, &format!("v{i}"), &digest, "inc-1");
+        }
+
+        // All malformed responses fit within the requested key count. The
+        // later retry would otherwise succeed and silently omit requested tags.
+        for (case, trailing_attempts, final_keys, expected_calls) in [
+            ("different repo", 0, vec![key("team/other", 0)], &[3][..]),
+            ("unknown digest", 0, vec![key(repo, 3)], &[3][..]),
+            (
+                "duplicate key",
+                0,
+                vec![key(repo, 0), key(repo, 0)],
+                &[3][..],
+            ),
+            ("already processed", 1, vec![key(repo, 0)], &[3, 1][..]),
+        ] {
+            tables.reset_counts();
+            tables.set_batch_fault(BatchGetFault::ScriptedUnprocessed {
+                trailing_attempts,
+                final_keys: Some(final_keys),
+            });
+            let err = console
+                .images(repo, false, None, 10)
+                .err()
+                .unwrap_or_else(|| panic!("{case}: expected unprocessed key corruption error"));
+            assert_eq!(err.kind(), model::ErrorKind::Corruption, "{case}");
+            assert!(err.to_string().contains("unprocessed key"), "{case}: {err}");
+            assert_eq!(
+                tables.batch_calls.lock().as_slice(),
+                expected_calls,
+                "{case}"
+            );
+        }
     }
 
     #[test]

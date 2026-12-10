@@ -77,21 +77,26 @@ pub(crate) fn batch_get_manifests(
     for chunk in unique_keys.chunks(MAX_BATCH_GET_ITEMS) {
         let mut pending = chunk.to_vec();
         for _attempt in 0..=MAX_BATCH_GET_RETRIES {
-            let requested = pending.len();
+            let request = BatchGetReq {
+                tables: vec![BatchGetTableKeys {
+                    table_id: tid,
+                    keys: pending,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                }],
+            };
             let resp = state
                 .tables
                 .client
                 .tables()
-                .batch_get(&BatchGetReq {
-                    tables: vec![BatchGetTableKeys {
-                        table_id: tid,
-                        keys: pending,
-                        projection_expr: None,
-                        expr_attr_names: BTreeMap::new(),
-                        consistent_read: true,
-                    }],
-                })
+                .batch_get(&request)
                 .map_err(map_table_err)?;
+            let mut requested: HashSet<_> = request
+                .tables
+                .into_iter()
+                .flat_map(|table| table.keys)
+                .collect();
             let mut saw_table = false;
             let mut next_pending = Vec::new();
             for entry in resp.tables {
@@ -105,17 +110,20 @@ pub(crate) fn batch_get_manifests(
                     let (rec, _) = extract_val::<Record>(&item)?;
                     out.insert(rec.digest.clone(), rec);
                 }
-                next_pending.extend(entry.unprocessed_keys);
+                for key in entry.unprocessed_keys {
+                    // Each retry must contain only distinct keys from this attempt.
+                    if !requested.remove(&key) {
+                        return Err(map_table_err(model::Error::Corruption(
+                            "registry manifests batch_get returned an unexpected or duplicate unprocessed key"
+                                .into(),
+                        )));
+                    }
+                    next_pending.push(key);
+                }
             }
             if !saw_table {
                 return Err(map_table_err(model::Error::Corruption(
                     "registry manifests batch_get omitted requested table".into(),
-                )));
-            }
-            if next_pending.len() > requested {
-                return Err(map_table_err(model::Error::Corruption(
-                    "registry manifests batch_get returned more unprocessed keys than requested"
-                        .into(),
                 )));
             }
             if next_pending.is_empty() {
