@@ -12,6 +12,83 @@ use contracts::slab::ExtentPtr;
 use model::{ChunkId, Error, PreparedReceipt, Result, cdc::Sketch};
 use volume::{Transaction, budget::MemoryLease};
 
+const COMPOSE_SCRATCH_BYTES: usize = 4096;
+
+/// Owns the [`ExtentPtr`] batch pinned by [`NativeBlob::compose_receipts_kv`] together with the
+/// [`MemoryLease`] covering its backing allocation until namespace publication commits or rolls
+/// back.
+#[derive(Default)]
+pub struct ComposedPins {
+    // Field order is load-bearing: `ptrs` is dropped before `_memory` so the backing heap buffer
+    // is freed before its `MemoryLease` is returned to the store's `MemoryBudget`.
+    ptrs: Vec<ExtentPtr>,
+    _memory: Option<MemoryLease>,
+}
+
+impl ComposedPins {
+    pub fn is_empty(&self) -> bool {
+        self.ptrs.is_empty()
+    }
+
+    pub fn ptrs(&self) -> &[ExtentPtr] {
+        &self.ptrs
+    }
+
+    pub fn leased_bytes(&self) -> usize {
+        self._memory.as_ref().map_or(0, MemoryLease::bytes)
+    }
+
+    fn install(&mut self, ptrs: Vec<ExtentPtr>, memory: MemoryLease) {
+        self.ptrs = ptrs;
+        self._memory = Some(memory);
+    }
+
+    fn resize_lease(&mut self, bytes: usize) -> Result<()> {
+        if let Some(memory) = self._memory.as_mut() {
+            memory.resize(bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn extent_budget_bytes(count: usize, scratch_bytes: usize) -> Result<usize> {
+    count
+        .checked_mul(std::mem::size_of::<ExtentPtr>())
+        .and_then(|bytes| bytes.checked_add(scratch_bytes))
+        .ok_or_else(|| Error::ResourceExhausted("compose extent buffer size overflow".into()))
+}
+
+fn reserve_extent_vec(
+    ptrs: &mut Vec<ExtentPtr>,
+    needed: usize,
+    memory: &mut MemoryLease,
+    scratch_bytes: usize,
+) -> Result<()> {
+    if needed <= ptrs.capacity() {
+        return Ok(());
+    }
+    let doubled = ptrs.capacity().saturating_mul(2).max(needed);
+    let target_cap =
+        match extent_budget_bytes(doubled, scratch_bytes).and_then(|bytes| memory.resize(bytes)) {
+            Ok(()) => doubled,
+            Err(Error::ResourceExhausted(_)) if doubled > needed => {
+                let exact = extent_budget_bytes(needed, scratch_bytes)?;
+                memory.resize(exact)?;
+                needed
+            }
+            Err(error) => return Err(error),
+        };
+    ptrs.try_reserve_exact(target_cap - ptrs.len())
+        .map_err(|_| {
+            Error::ResourceExhausted("compose manifest buffer allocation failed".into())
+        })?;
+    let actual_bytes = extent_budget_bytes(ptrs.capacity(), scratch_bytes)?;
+    if actual_bytes > memory.bytes() {
+        memory.resize(actual_bytes)?;
+    }
+    Ok(())
+}
+
 enum ClonePlan {
     Inline(Vec<ExtentPtr>),
     Shared {
@@ -78,12 +155,21 @@ impl NativeBlob {
 
     /// Concatenate verified [`PreparedReceipt`] manifests in order via `pin_batch` +
     /// `write_manifest` without reading or recompressing any payload bytes (`SF-51` / `SF-64`).
+    ///
+    /// Transfers ownership of the `pin_batch` output and its backing [`MemoryLease`] into
+    /// `pinned_out` so callers keep the pins and their memory reservation alive through namespace
+    /// publication commit or rollback without copying into a second array.
     pub fn compose_receipts_kv(
         &self,
         tx: &mut dyn kv::RawKv,
         receipts: &[PreparedReceipt],
-        pinned_out: &mut Vec<ExtentPtr>,
+        pinned_out: &mut ComposedPins,
     ) -> Result<PreparedReceipt> {
+        if !pinned_out.is_empty() {
+            return Err(Error::InvalidArgument(
+                "compose rollback slot must be empty".into(),
+            ));
+        }
         if receipts.is_empty() {
             return Err(Error::InvalidArgument(
                 "compose requires at least one source receipt".into(),
@@ -96,7 +182,7 @@ impl NativeBlob {
         let _active = self.enter()?;
         let mut total_logical = 0u64;
         let mut ptrs = Vec::new();
-        let mut memory = self.store().reserve_memory(4096)?;
+        let mut memory = self.store().reserve_memory(COMPOSE_SCRATCH_BYTES)?;
         for source in receipts {
             if source.dataset_id != dataset {
                 return Err(Error::InvalidArgument(
@@ -110,9 +196,13 @@ impl NativeBlob {
             if stage.chunks == 0 {
                 continue;
             }
-            let extra = stage.chunks as usize * std::mem::size_of::<ExtentPtr>();
-            memory.resize(ptrs.len() * std::mem::size_of::<ExtentPtr>() + extra + 4096)?;
-            ptrs.reserve(stage.chunks as usize);
+            let chunks = usize::try_from(stage.chunks).map_err(|_| {
+                Error::ResourceExhausted("compose manifest chunk count overflow".into())
+            })?;
+            let needed = ptrs.len().checked_add(chunks).ok_or_else(|| {
+                Error::ResourceExhausted("compose manifest chunk count overflow".into())
+            })?;
+            reserve_extent_vec(&mut ptrs, needed, &mut memory, COMPOSE_SCRATCH_BYTES)?;
             collect_manifest_ptrs(tx, source, &stage, &mut ptrs)?;
         }
         if ptrs.is_empty() {
@@ -129,25 +219,49 @@ impl NativeBlob {
                 },
             );
         }
+        // Admit both the live `ptrs` capacity and the `pin_batch` output buffer before calling
+        // `pin_batch` so the concurrent peak of both extent vectors is budgeted up front.
+        let peak_elems = ptrs
+            .capacity()
+            .checked_add(ptrs.len())
+            .ok_or_else(|| Error::ResourceExhausted("compose pin buffer size overflow".into()))?;
+        memory.resize(extent_budget_bytes(peak_elems, COMPOSE_SCRATCH_BYTES)?)?;
+
         let pinned = self.inner.slab.pin_batch(&ptrs)?;
-        pinned_out.extend_from_slice(&pinned);
+        drop(ptrs);
+        // Transfer ownership directly into the caller's rollback slot before any fallible step so
+        // any subsequent failure releases the pinned extents while their lease is still alive.
+        let pinned_cap = pinned.capacity();
+        pinned_out.install(pinned, memory);
+        // Release the freed `ptrs` slice of the lease immediately, keeping `pinned`'s actual
+        // capacity plus manifest-write scratch budgeted while writing the manifest.
+        pinned_out.resize_lease(extent_budget_bytes(pinned_cap, COMPOSE_SCRATCH_BYTES)?)?;
+
         let mut next = identity::counter(tx)?;
         let operation = identity::choose(tx, dataset, &mut next)?;
-        write_manifest(tx, dataset, operation, 0, &pinned)?;
-        let hash =
-            merkle_digest_for_chunks(pinned.iter().map(|p| (ChunkId(p.content_id.0), p.raw_len)));
+        write_manifest(tx, dataset, operation, 0, pinned_out.ptrs())?;
+        let hash = merkle_digest_for_chunks(
+            pinned_out
+                .ptrs()
+                .iter()
+                .map(|p| (ChunkId(p.content_id.0), p.raw_len)),
+        );
         let stage = Stage {
             kind: StageKind::Committed,
             merkle_digest: true,
             epoch: 2,
             logical: total_logical,
-            chunks: pinned.len() as u64,
+            chunks: pinned_out.ptrs().len() as u64,
             hash,
             shared: None,
         };
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
         tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
-        stage.receipt(dataset, operation)
+        let receipt = stage.receipt(dataset, operation)?;
+        // Manifest-write scratch is no longer needed; keep `pinned`'s live capacity leased
+        // through namespace publication commit or rollback.
+        pinned_out.resize_lease(extent_budget_bytes(pinned_cap, 0)?)?;
+        Ok(receipt)
     }
 
     fn validate_clone_source(
@@ -294,3 +408,5 @@ fn commit_shared_clone(
 
 #[cfg(test)]
 mod cache_tests;
+#[cfg(test)]
+mod compose_budget_tests;
