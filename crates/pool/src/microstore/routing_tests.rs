@@ -684,3 +684,165 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
     assert!(matches!(forged, Err(Error::Corruption(_))));
     Ok(())
 }
+
+#[test]
+fn backfill_skips_confirmed_reclaimed_projections_even_with_zero_spare_capacity() -> Result<()> {
+    use contracts::unified_view::{
+        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
+        ProjectionMode, ProjectionRbacScope, ProjectionSource,
+    };
+    use std::collections::HashMap;
+
+    let dir = TempDir::new()?;
+    let make_disk = |idx: usize| DiskSpec {
+        disk_id: format!("disk-{idx}"),
+        control_path: dir.path().join(format!("disk-{idx}")),
+        devices: vec![],
+        media_class: MediaClass::Nvme,
+        shards_override: Some(1),
+    };
+    let router = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        (0..4).map(make_disk).collect(),
+        32 << 20,
+        None,
+    )?;
+
+    let make_req = |id: &str| {
+        CreateProjectionReq::new(MountProjectionSpec {
+            export_path: format!("/exports/{id}"),
+            projection_id: ProjectionId::parse(id).expect("valid projection id"),
+            source: ProjectionSource::OciRepositoryTag {
+                repository: "repo/app".into(),
+                reference: "v1".into(),
+            },
+            mode: ProjectionMode::ReadOnly,
+            rbac: ProjectionRbacScope {
+                owner_principal: "root".into(),
+                allowed_principals: Vec::new(),
+                allow_read_roles: Vec::new(),
+                allow_write_roles: Vec::new(),
+                read_only_for_non_owners: true,
+            },
+            entries: Vec::new(),
+        })
+    };
+
+    let owner = router.shard_by_id(2).expect("shard 2 mounted");
+    let proj_store = owner.projection_store();
+
+    // 1. Confirmed empty reclaimed marker: created, deleted (writes reclaimed marker, 0 inodes),
+    //    and route unpinned — simulating an interrupted marker release.
+    let reclaimed_empty = ProjectionId::parse("proj-reclaimed-empty")?;
+    let reclaimed_empty_rk = routing::projection_route_key(reclaimed_empty.as_bytes());
+    proj_store.create_projection(&make_req(reclaimed_empty.as_str()))?;
+    proj_store.delete_projection(&DeleteProjectionReq {
+        projection_id: reclaimed_empty.clone(),
+    })?;
+    assert!(proj_store.is_deletion_reclaimed(&reclaimed_empty)?);
+    assert!(!router.is_key_pinned(&reclaimed_empty_rk));
+
+    // Startup/backfill with ZERO spare route capacity (`total_pins == MAX_PINNED_ROUTES`) must
+    // still succeed when only a confirmed empty reclaimed marker is present.
+    let mut full_keys = HashMap::with_capacity(MAX_PINNED_ROUTES);
+    for i in 0..MAX_PINNED_ROUTES {
+        full_keys.insert(format!("pad-{i}").into_bytes(), 0);
+    }
+    let topo_full = RouterTopology::new(
+        router.shards().iter().cloned().collect(),
+        HashMap::new(),
+        full_keys,
+    );
+    let discovered = routing::discover_unpinned_routes(&topo_full)?;
+    assert!(
+        discovered.keys.is_empty(),
+        "confirmed empty reclaimed marker must not consume a route slot or fail startup"
+    );
+
+    // 2. Add mounted, deleting, and reclaimed-with-staging projections on the same shard.
+    let mounted = ProjectionId::parse("proj-mounted")?;
+    proj_store.create_projection(&make_req(mounted.as_str()))?;
+
+    let deleting = ProjectionId::parse("proj-deleting")?;
+    proj_store.create_projection(&make_req(deleting.as_str()))?;
+    owner.store.commit_kv_ops(
+        &[volume::KvOp::Put(
+            &crate::projection::keys::proj_meta_key(&deleting),
+            &[],
+        )],
+        routing::ROUTE_COMMIT_WAIT,
+    )?;
+
+    let reclaimed_staged = ProjectionId::parse("proj-reclaimed-staged")?;
+    proj_store.create_projection(&make_req(reclaimed_staged.as_str()))?;
+    proj_store.delete_projection(&DeleteProjectionReq {
+        projection_id: reclaimed_staged.clone(),
+    })?;
+    // Simulate an indeterminate create that staged an inode row over the reclaimed marker.
+    owner.store.commit_kv_ops(
+        &[volume::KvOp::Put(
+            &crate::projection::keys::proj_inode_key(&reclaimed_staged, 1),
+            b"staged-inode",
+        )],
+        routing::ROUTE_COMMIT_WAIT,
+    )?;
+    assert!(!proj_store.is_deletion_reclaimed(&reclaimed_staged)?);
+
+    // With budget == 3 (exact room for mounted, deleting, and staged, 0 spare for the confirmed
+    // empty reclaimed marker), discovery succeeds and pins only the 3 active/staged states.
+    let mut three_slot_keys = HashMap::with_capacity(MAX_PINNED_ROUTES - 3);
+    for i in 0..(MAX_PINNED_ROUTES - 3) {
+        three_slot_keys.insert(format!("pad-{i}").into_bytes(), 0);
+    }
+    let topo_three_slots = RouterTopology::new(
+        router.shards().iter().cloned().collect(),
+        HashMap::new(),
+        three_slot_keys.clone(),
+    );
+    let discovered = routing::discover_unpinned_routes(&topo_three_slots)?;
+    assert_eq!(discovered.keys.len(), 3);
+    for id in [&mounted, &deleting, &reclaimed_staged] {
+        assert_eq!(
+            discovered
+                .keys
+                .get(&routing::projection_route_key(id.as_bytes())),
+            Some(&owner.shard_id),
+            "{id} must be discovered and pinned"
+        );
+    }
+    assert!(
+        !discovered.keys.contains_key(&reclaimed_empty_rk),
+        "confirmed empty reclaimed marker must not be discovered"
+    );
+
+    // With budget == 2 (one short of the 3 active/staged states), discovery still fails closed.
+    three_slot_keys.insert(b"pad-extra".to_vec(), 0);
+    let topo_two_slots = RouterTopology::new(
+        router.shards().iter().cloned().collect(),
+        HashMap::new(),
+        three_slot_keys,
+    );
+    let err = routing::discover_unpinned_routes(&topo_two_slots)
+        .err()
+        .expect("mounted/deleting/staged projections must still enforce route capacity");
+    assert!(matches!(err, Error::ResourceExhausted(_)), "got {err:?}");
+
+    // Live disk expansion between unpin and marker release must pin the 3 active/staged states
+    // while leaving the confirmed empty reclaimed marker unpinned.
+    let added = router.add_disk(make_disk(4))?;
+    assert_eq!(added.len(), 1);
+    assert!(!router.is_key_pinned(&reclaimed_empty_rk));
+    for id in [&mounted, &deleting, &reclaimed_staged] {
+        let rk = routing::projection_route_key(id.as_bytes());
+        assert!(
+            router.is_key_pinned(&rk),
+            "{id} must be pinned by expansion"
+        );
+        assert_eq!(router.shard_for_key_healthy(&rk)?.shard_id, owner.shard_id);
+    }
+
+    // Releasing the confirmed empty reclaimed marker removes it cleanly with no pin left behind.
+    assert!(proj_store.release_reclaimed_projection(&reclaimed_empty)?);
+    assert!(!router.is_key_pinned(&reclaimed_empty_rk));
+    Ok(())
+}

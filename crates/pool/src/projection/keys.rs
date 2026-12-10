@@ -37,13 +37,18 @@ pub fn proj_meta_key(id: &ProjectionId) -> Vec<u8> {
     key
 }
 
-/// `\x82proj_inode/<projection_id>\0`
-pub fn proj_inode_prefix(id: &ProjectionId) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 1);
+/// `\x82proj_inode/<projection_id>\0` from raw projection ID bytes.
+pub(crate) fn proj_inode_prefix_bytes(id_bytes: &[u8]) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id_bytes.len() + 1);
     prefix.extend_from_slice(PROJ_INODE_PREFIX);
-    prefix.extend_from_slice(id.as_bytes());
+    prefix.extend_from_slice(id_bytes);
     prefix.push(0);
     prefix
+}
+
+/// `\x82proj_inode/<projection_id>\0`
+pub fn proj_inode_prefix(id: &ProjectionId) -> Vec<u8> {
+    proj_inode_prefix_bytes(id.as_bytes())
 }
 
 /// `\x82proj_inode/<projection_id>\0i<inode_u64_be>`

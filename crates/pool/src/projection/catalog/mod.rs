@@ -5,3 +5,4 @@ mod state;
 mod sync;
 
 pub use state::ProjectionStore;
+pub(crate) use state::is_confirmed_reclaimed_entry;

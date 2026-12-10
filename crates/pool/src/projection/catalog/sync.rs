@@ -4,7 +4,7 @@ use super::super::{
     keys, overlay,
     tree_builder::{BuiltTree, MAX_STAGED_KV_BATCH_BYTES, TreeKvBatchEncoder, build_virtual_tree},
 };
-use super::state::ProjectionStore;
+use super::state::{CatalogState, DELETING_VALUE, ProjectionStore, RECLAIMED_VALUE};
 use crate::{Pool, SCAN_PAGE, branch::BranchStore};
 use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
@@ -14,21 +14,23 @@ use contracts::{
     },
 };
 use model::{CachePadded, Error, Result};
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::sync::Arc;
 use volume::{KvCommitFailure, KvOp};
 
 const CATALOG_LOCK_SHARDS: usize = 64;
-static PROJECTION_CATALOG_LOCKS: [CachePadded<Mutex<()>>; CATALOG_LOCK_SHARDS] =
-    [const { CachePadded::new(Mutex::new(())) }; CATALOG_LOCK_SHARDS];
+static PROJECTION_CATALOG_LOCKS: [CachePadded<RwLock<()>>; CATALOG_LOCK_SHARDS] =
+    [const { CachePadded::new(RwLock::new(())) }; CATALOG_LOCK_SHARDS];
 
-fn catalog_lock_shard(projection_id: &ProjectionId) -> usize {
+/// Shared by catalog lifecycle writers and operations using a mounted inode tree.
+/// Order: projection catalog -> branch catalog -> branch overlay.
+pub(super) fn catalog_lock(projection_id: &ProjectionId) -> &'static RwLock<()> {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in projection_id.as_str().as_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    (hash as usize) & (CATALOG_LOCK_SHARDS - 1)
+    &PROJECTION_CATALOG_LOCKS[(hash as usize) & (CATALOG_LOCK_SHARDS - 1)]
 }
 
 /// Classified failure of a projection create, split at the catalog publish boundary.
@@ -54,8 +56,8 @@ impl ProjectionStore {
     /// while holding the branch catalog/overlay locks and re-verifying that the branch is still
     /// `Active` and readable. A visible projection therefore always has a usable branch and a
     /// complete tree at publication time. The catalog row is the single existence authority: any
-    /// visible row (identical spec or not) is a `Conflict`, while an unpublished attempt's
-    /// staging is reconciled and rebuilt.
+    /// mounted row (identical spec or not) is a `Conflict`, while an interrupted deletion or
+    /// unpublished attempt's staging is reconciled before rebuilding.
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
         self.create_validated_projection(req.spec.validated()?)
     }
@@ -67,8 +69,7 @@ impl ProjectionStore {
         validated: ValidatedMountProjectionSpec<'_>,
     ) -> Result<ProjectionRef> {
         let spec = validated.spec();
-        let _catalog_guard =
-            PROJECTION_CATALOG_LOCKS[catalog_lock_shard(&spec.projection_id)].lock();
+        let _catalog_guard = catalog_lock(&spec.projection_id).write();
         let now_ms = self.now_ms();
         let now_secs = now_ms / 1000;
         let built = build_virtual_tree(spec, now_secs)?;
@@ -87,21 +88,18 @@ impl ProjectionStore {
         };
 
         let meta_key = keys::proj_meta_key(&spec.projection_id);
-        if self
-            .store
-            .snapshot()?
-            .get_with(&meta_key, |_| Ok(()))?
-            .is_some()
-        {
-            return Err(Error::Conflict(
-                format!("projection '{}' already exists", spec.projection_id).into(),
-            ));
+        match self.catalog_state(&spec.projection_id)? {
+            Some(CatalogState::Mounted) => {
+                return Err(Error::Conflict(
+                    format!("projection '{}' already exists", spec.projection_id).into(),
+                ));
+            }
+            Some(CatalogState::Deleting) => self.finish_deletion(&spec.projection_id)?,
+            // With no mounted row, any inode rows are unpublished staging from a prior create.
+            // A reclaimed marker stays until publication overwrites it, so a failed create
+            // never erases the evidence that routed callers reconcile the route pin from.
+            Some(CatalogState::Reclaimed) | None => self.delete_inode_keys(&spec.projection_id)?,
         }
-
-        // No catalog row is visible, so any `\x82proj_inode/` rows under this id are staging
-        // from an interrupted or outcome-unknown prior attempt; reconcile them so the retry
-        // never inherits stale rows.
-        self.delete_inode_keys(&spec.projection_id)?;
         self.ensure_projection_branch(spec)?;
 
         let encoded_ref = keys::encode_projection_ref(&projection_ref)?;
@@ -270,27 +268,83 @@ impl ProjectionStore {
         }
     }
 
-    /// Unmount and delete a projection catalog and its `\x82proj_inode/` records.
+    /// Hide the projection durably before deleting any inode batches. The catalog's deleting
+    /// row retains the id (and its shard pin) until all inode keys have been reclaimed; the
+    /// row then becomes a reclaimed marker that the routed owner releases after unpinning.
+    ///
+    /// With no mounted or deleting row the result is `NotFound`, after discarding any
+    /// unpublished staging (an indeterminate create) so no inode rows outlive the request.
     pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
         req.validate()?;
-        let _catalog_guard =
-            PROJECTION_CATALOG_LOCKS[catalog_lock_shard(&req.projection_id)].lock();
-        self.delete_projection_locked(req)
+        let _catalog_guard = catalog_lock(&req.projection_id).write();
+        let meta_key = keys::proj_meta_key(&req.projection_id);
+        match self.catalog_state(&req.projection_id)? {
+            None | Some(CatalogState::Reclaimed) => {
+                self.delete_inode_keys(&req.projection_id)?;
+                return Err(Error::NotFound);
+            }
+            Some(CatalogState::Mounted) => {
+                // If this commit fails or its outcome is unknown, do not touch any inodes.
+                // A landed marker is replayed by the next access or delete retry.
+                self.commit_kv(&[KvOp::Put(&meta_key, DELETING_VALUE)])?;
+            }
+            Some(CatalogState::Deleting) => {}
+        }
+        self.finish_deletion(&req.projection_id)
     }
 
-    fn delete_projection_locked(&self, req: &DeleteProjectionReq) -> Result<()> {
-        let meta_key = keys::proj_meta_key(&req.projection_id);
-        if self
-            .store
-            .snapshot()?
-            .get_with(&meta_key, |_| Ok(()))?
-            .is_none()
-        {
-            return Err(Error::NotFound);
+    /// Remove a reclaimed marker once its route pin has been released. Returns `true` when
+    /// the marker was removed; anything other than a confirmed completed deletion (see
+    /// [`ProjectionStore::is_deletion_reclaimed`]) is left untouched.
+    pub fn release_reclaimed_projection(&self, projection_id: &ProjectionId) -> Result<bool> {
+        let _catalog_guard = catalog_lock(projection_id).write();
+        if !self.is_deletion_reclaimed(projection_id)? {
+            return Ok(false);
         }
-        self.delete_inode_keys(&req.projection_id)?;
-        self.commit_kv(&[KvOp::Delete(meta_key.as_slice())])?;
-        Ok(())
+        self.commit_kv(&[KvOp::Delete(&keys::proj_meta_key(projection_id))])?;
+        Ok(true)
+    }
+
+    /// Resume a deletion on first access after reopen, using the configured durability port.
+    /// Returns `true` when a pending deletion reached its reclaimed marker.
+    /// Do not block readers behind an active deletion or fail a hidden lookup on a fenced
+    /// replica: the marker stays durable and a later access or explicit delete can retry.
+    pub(super) fn try_resume_deletion(&self, projection_id: &ProjectionId) -> bool {
+        let Some(_guard) = catalog_lock(projection_id).try_write() else {
+            return false;
+        };
+        let result: Result<bool> = (|| {
+            if self.catalog_state(projection_id)? == Some(CatalogState::Deleting) {
+                self.finish_deletion(projection_id)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })();
+        match result {
+            Ok(completed) => completed,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-pool",
+                    "failed to resume projection deletion",
+                    &[
+                        model::log::Field::display("projection_id", projection_id),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                false
+            }
+        }
+    }
+
+    /// Caller holds the catalog write guard and has observed a durable deleting row.
+    /// The deleting marker is replaced last, so interrupted/unknown batches can always be
+    /// replayed; the reclaimed marker it becomes is the durable route-release evidence.
+    fn finish_deletion(&self, projection_id: &ProjectionId) -> Result<()> {
+        self.delete_inode_keys(projection_id)?;
+        self.commit_kv(&[KvOp::Put(
+            &keys::proj_meta_key(projection_id),
+            RECLAIMED_VALUE,
+        )])
     }
 
     fn delete_inode_keys(&self, projection_id: &ProjectionId) -> Result<()> {
@@ -325,3 +379,6 @@ impl ProjectionStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
