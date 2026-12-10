@@ -51,12 +51,14 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - name: Remove ready-for-review label
+      # A new head invalidates the CI signal and any reviewer verdict on the old head (#1037).
+      # The label set is pinned by `pipeline.py check-workflow` (REVIEW_RESET_LABELS).
+      - name: Remove review signal and verdict labels
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
-        run: gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "ready-for-review" || true
+        run: gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "ready-for-review,lgtm-ready,changes-requested" || true
 
 
   fmt:

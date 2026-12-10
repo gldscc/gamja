@@ -370,6 +370,56 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(errors), 2)
 
 
+class ReviewLabelTests(unittest.TestCase):
+    VERDICT_YML = (pipeline.REPO_ROOT / pipeline.VERDICT_WORKFLOW).read_text(encoding="utf-8")
+
+    def _errors(self, ci: str = CI_YML, verdict: str | None = None) -> str:
+        return "\n".join(pipeline.validate_review_labels(ci, self.VERDICT_YML if verdict is None else verdict))
+
+    def _mutate(self, old: str, new: str, ci: bool = False) -> str:
+        src = CI_YML if ci else self.VERDICT_YML
+        self.assertEqual(src.count(old), 1, old)
+        return src.replace(old, new)
+
+    def test_real_workflows_share_one_label_set(self) -> None:
+        self.assertEqual(pipeline.validate_review_labels(CI_YML, self.VERDICT_YML), [])
+        self.assertEqual(pipeline.REVIEW_RESET_LABELS, ("ready-for-review", "lgtm-ready", "changes-requested"))
+        self.assertEqual(pipeline.VERDICT_LABELS, ("lgtm-ready", "changes-requested"))
+
+    def test_reset_must_drop_exactly_the_three_labels(self) -> None:
+        full = '--remove-label "ready-for-review,lgtm-ready,changes-requested"'
+        for bad in ('--remove-label "ready-for-review"', '--remove-label "ready-for-review,lgtm-ready"',
+                    '--remove-label "ready-for-review,lgtm-ready,changes-requested,extra"'):
+            self.assertIn("review-signal-reset", self._errors(ci=self._mutate(full, bad, ci=True)), bad)
+
+    def test_verdict_label_names_are_pinned(self) -> None:
+        for old, new in (("'lgtm-ready';", "'lgtm';"), ("'changes-requested';", "'changes';")):
+            self.assertIn("must declare", self._errors(verdict=self._mutate(old, new)))
+
+    def test_trigger_permissions_and_guards_are_pinned(self) -> None:
+        cases = (
+            ("    types: [submitted]\n", "    types: [submitted]\n  pull_request_target:\n", "trigger only"),
+            ("permissions: {}\n", "permissions:\n  contents: read\n", "top-level"),
+            ("      pull-requests: write\n", "      pull-requests: write\n      issues: write\n", "only `pull-requests"),
+            ("github.event.review.commit_id == github.event.pull_request.head.sha", "true", "commit_id"),
+            ("github.event.pull_request.head.repo.full_name == github.repository", "true", "full_name"),
+            ('["sigee-min","nAhYUN22"]', '["sigee-min","someone"]', "user.login"),
+            ("cancel-in-progress: false", "cancel-in-progress: true", "serialize per PR"),
+            ("@3a2844b7e9c422d3c10d287c895573f7108da1b3", "@v9", "SHA-pinned"),
+        )
+        for old, new, needle in cases:
+            self.assertIn(needle, self._errors(verdict=self._mutate(old, new)), needle)
+
+    def test_review_text_never_reaches_a_shell_or_expression(self) -> None:
+        step = "      - name: Apply verdict label\n"
+        shell = self._mutate(step, '      - run: echo "${{ github.event.review.body }}"\n' + step)
+        errors = self._errors(verdict=shell)
+        self.assertIn("must not run shell steps", errors)
+        self.assertIn("only from `context.payload`", errors)
+        created = self._mutate("await github.rest.issues.addLabels", "await github.rest.issues.createLabel")
+        self.assertIn("must not create labels", self._errors(verdict=created))
+
+
 class ExecutionTests(unittest.TestCase):
     def test_parse_junit_by_package_sums_per_package(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

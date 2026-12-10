@@ -120,6 +120,18 @@ PR_JOBS: dict[str, str | None] = {
 }
 REQUIRED_GATES = ("fmt", "web", "lint", "test-and-deploy")
 
+# Review labels (#1037): the single name source the self-check pins both workflows against.
+# `review-verdict-label.yml` relays a trusted reviewer's verdict on the PR head to one of the
+# VERDICT_LABELS; ci.yml's `review-signal-reset` drops every REVIEW_RESET_LABELS entry on a new
+# head so no CI signal or verdict outlives the commit it was given for.
+READY_LABEL = "ready-for-review"
+LGTM_LABEL = "lgtm-ready"
+CHANGES_LABEL = "changes-requested"
+VERDICT_LABELS = (LGTM_LABEL, CHANGES_LABEL)
+REVIEW_RESET_LABELS = (READY_LABEL, *VERDICT_LABELS)
+VERDICT_WORKFLOW = ".github/workflows/review-verdict-label.yml"
+VERDICT_REVIEWERS = ("sigee-min", "nAhYUN22")
+
 # Fixed (non-package) units. `deploy`: deploy render, Helm and script smoke. `metrics`: CI
 # metrics hotpath, ci_metrics tests, collect/compare and the sticky comment. Both consume the
 # MSA binaries the `build` job staged into the archive (CI_BINS_DIR).
@@ -920,6 +932,54 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
     return errors
 
 
+def validate_review_labels(ci_yml_text: str, verdict_yml_text: str) -> list[str]:
+    """Pin the stale-verdict reset and the verdict relay to one label-name set (#1037)."""
+    errors: list[str] = []
+    reset = job_blocks(ci_yml_text).get("review-signal-reset", "")
+    removed = re.findall(r'--remove-label\s+"([^"]*)"', reset)
+    if len(removed) != 1 or tuple(removed[0].split(",")) != REVIEW_RESET_LABELS:
+        errors.append(
+            "ci.yml `review-signal-reset` must remove exactly "
+            f'`--remove-label "{",".join(REVIEW_RESET_LABELS)}"` in one step'
+        )
+
+    v = verdict_yml_text
+    for name, const in ((LGTM_LABEL, "LGTM_LABEL"), (CHANGES_LABEL, "CHANGES_LABEL")):
+        if v.count(f"const {const} = '{name}';") != 1:
+            errors.append(f"{VERDICT_WORKFLOW} must declare `const {const} = '{name}';` exactly once")
+    triggers = re.search(r"^on:\s*\n((?:[ #].*\n?)+)", v, re.MULTILINE)
+    events = re.findall(r"^  ([a-z_]+):", triggers.group(1), re.MULTILINE) if triggers else []
+    if events != ["pull_request_review"] or not re.search(r"^    types:\s*\[submitted\]\s*$", v, re.MULTILINE):
+        errors.append(f"{VERDICT_WORKFLOW} must trigger only on `pull_request_review: types: [submitted]`")
+    if not re.search(r"^permissions:\s*\{\}\s*$", v, re.MULTILINE):
+        errors.append(f"{VERDICT_WORKFLOW} must set top-level `permissions: {{}}`")
+    scopes = re.findall(r"^    permissions:\s*\n((?:      .*\n?)+)", v, re.MULTILINE)
+    if [s.split() for s in scopes] != [["pull-requests:", "write"]]:
+        errors.append(f"{VERDICT_WORKFLOW} job must hold only `pull-requests: write`")
+    reviewers = ",".join(f'"{r}"' for r in VERDICT_REVIEWERS)
+    for guard in (
+        f"contains(fromJSON('[{reviewers}]'), github.event.review.user.login)",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+        "github.event.review.commit_id == github.event.pull_request.head.sha",
+    ):
+        if guard not in v:
+            errors.append(f"{VERDICT_WORKFLOW} job must guard on `{guard}`")
+    if "group: review-verdict-${{ github.event.pull_request.number }}" not in v or not re.search(
+        r"^  cancel-in-progress:\s*false\s*$", v, re.MULTILINE
+    ):
+        errors.append(f"{VERDICT_WORKFLOW} must serialize per PR without cancelling (`review-verdict-<n>`)")
+    uses = re.findall(r"^\s*(?:- )?uses:\s*(\S+)", v, re.MULTILINE)
+    if len(uses) != 1 or not re.fullmatch(r"actions/github-script@[0-9a-f]{40}", uses[0]):
+        errors.append(f"{VERDICT_WORKFLOW} must run exactly one SHA-pinned `actions/github-script` step")
+    if re.search(r"^\s*(?:- )?run:", v, re.MULTILINE):
+        errors.append(f"{VERDICT_WORKFLOW} must not run shell steps (review text never reaches a shell)")
+    if re.search(r"\$\{\{[^}]*\.body", v):
+        errors.append(f"{VERDICT_WORKFLOW} must read the review body only from `context.payload`, never `${{{{ }}}}`")
+    if "createLabel" in v:
+        errors.append(f"{VERDICT_WORKFLOW} must not create labels (missing labels fail loudly)")
+    return errors
+
+
 def cmd_check_workflow(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo_root).resolve()
     packages = workspace_packages(repo_root)
@@ -940,6 +1000,9 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     errors.extend(validate_workflow_ssot(ci_yml))
     errors.extend(validate_smoke_isolation(ci_yml, smoke_edge))
     errors.extend(validate_archive_profile(cargo_toml))
+    errors.extend(
+        validate_review_labels(ci_yml, (repo_root / VERDICT_WORKFLOW).read_text(encoding="utf-8"))
+    )
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
