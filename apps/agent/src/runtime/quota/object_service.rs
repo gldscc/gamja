@@ -331,7 +331,7 @@ impl ObjectPublication for QuotaObjectService {
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication service unavailable".into()))?;
         if let Some(existing) = pub_svc.lookup_publication(request)? {
-            return Ok(existing);
+            return Ok(existing.replayed());
         }
         let total_size = sources
             .iter()
@@ -356,7 +356,7 @@ impl ObjectPublication for QuotaObjectService {
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication service unavailable".into()))?;
         if let Some(existing) = pub_svc.lookup_publication(request)? {
-            return Ok(existing);
+            return Ok(existing.replayed());
         }
         let dataset = request.dataset_id;
         let scopes = self.quota.resolve_scopes(dataset, false);

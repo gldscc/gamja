@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{ChunkId, CommittedObject, DatasetId, Error, PreparedReceipt, Result};
+use crate::{ChunkId, CommittedObject, DatasetId, Error, ObjectCommit, PreparedReceipt, Result};
 
 /// Maximum UTF-8 byte length of an object key.
 pub const MAX_OBJECT_KEY_BYTES: usize = 4096;
@@ -116,9 +116,9 @@ impl PartialEq for ObjectInfo {
 impl Eq for ObjectInfo {}
 
 impl ObjectInfo {
-    /// Describe a freshly committed namespace object, stamping its committed mutation outcome.
-    pub fn committed(object: CommittedObject, application_metadata: Vec<u8>) -> Result<Self> {
-        let mutation = object.mutation();
+    /// Describe the object of one namespace commit call, stamping that call's outcome.
+    pub fn committed(commit: ObjectCommit, application_metadata: Vec<u8>) -> Result<Self> {
+        let ObjectCommit { object, mutation } = commit;
         Ok(Self::from_blob(object, application_metadata)?.with_mutation(mutation))
     }
 
@@ -127,7 +127,8 @@ impl ObjectInfo {
         self.with_mutation(ObjectMutation::Replayed)
     }
 
-    fn with_mutation(mut self, mutation: ObjectMutation) -> Self {
+    /// Stamp the outcome reported by the publication owner that committed this object.
+    pub fn with_mutation(mut self, mutation: ObjectMutation) -> Self {
         self.mutation = Some(mutation);
         self
     }
@@ -288,22 +289,31 @@ mod tests {
 
     #[test]
     fn committed_mutation_is_classified_by_namespace_generation() {
-        assert_eq!(committed_at(1).mutation(), ObjectMutation::Created);
-        assert_eq!(committed_at(2).mutation(), ObjectMutation::Replaced);
-        assert_eq!(committed_at(u64::MAX).mutation(), ObjectMutation::Replaced);
-        let created = ObjectInfo::committed(committed_at(1), vec![]).unwrap();
+        let applied = |generation| ObjectCommit::applied(committed_at(generation)).mutation;
+        assert_eq!(applied(1), ObjectMutation::Created);
+        assert_eq!(applied(2), ObjectMutation::Replaced);
+        assert_eq!(applied(u64::MAX), ObjectMutation::Replaced);
+        // A replay of a first-generation commit is still a replay, never a creation.
+        let replay = ObjectCommit::replayed(committed_at(1));
+        assert_eq!(replay.mutation, ObjectMutation::Replayed);
+        let replayed = ObjectInfo::committed(replay, vec![]).unwrap();
+        assert_eq!(replayed.mutation, Some(ObjectMutation::Replayed));
+        let created =
+            ObjectInfo::committed(ObjectCommit::applied(committed_at(1)), vec![]).unwrap();
         assert_eq!(created.mutation, Some(ObjectMutation::Created));
-        let replaced = ObjectInfo::committed(committed_at(2), vec![]).unwrap();
+        let replaced =
+            ObjectInfo::committed(ObjectCommit::applied(committed_at(2)), vec![]).unwrap();
         assert_eq!(replaced.mutation, Some(ObjectMutation::Replaced));
         assert_eq!(replaced.replayed().mutation, Some(ObjectMutation::Replayed));
-        assert!(ObjectInfo::committed(committed_at(0), vec![]).is_err());
+        assert!(ObjectInfo::committed(ObjectCommit::applied(committed_at(0)), vec![]).is_err());
     }
 
     #[test]
     fn described_objects_carry_no_mutation_and_equality_ignores_it() {
         let described = ObjectInfo::from_blob(committed_at(2), vec![]).unwrap();
         assert_eq!(described.mutation, None);
-        let committed = ObjectInfo::committed(committed_at(2), vec![]).unwrap();
+        let committed =
+            ObjectInfo::committed(ObjectCommit::applied(committed_at(2)), vec![]).unwrap();
         assert_eq!(described, committed);
         assert_eq!(committed.clone().replayed(), committed);
         assert_ne!(

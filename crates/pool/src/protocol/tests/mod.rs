@@ -105,6 +105,7 @@ fn object_info(dataset_id: DatasetId, key: String, size: u64, metadata: Vec<u8>)
         }),
         application_metadata: metadata,
         modified_unix_seconds: None,
+        mutation: None,
     }
 }
 

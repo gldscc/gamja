@@ -9,7 +9,7 @@ use contracts::{
     branch::{AsOfPoint, BranchId, BranchSelector},
     object_condition::{ETagCondition, ObjectCondition as HttpPrecondition, PreconditionError},
 };
-use model::{DatasetId, Error, ObjectCondition, PreparedReceipt, Result};
+use model::{DatasetId, Error, ObjectCondition, ObjectMutation, PreparedReceipt, Result};
 use std::sync::Arc;
 
 use super::branch_codec::dataset_obj_key;
@@ -23,7 +23,14 @@ pub trait ObjectBranchView: Send + Sync {
     fn as_of_generation(&self) -> u64;
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()>;
-    fn put_receipt(&self, key: &[u8], receipt: &PreparedReceipt, app_meta: &[u8]) -> Result<()>;
+    /// Commit a receipt-tracked live value, reporting whether it created `key` in this branch's
+    /// merged view or replaced a live value there.
+    fn put_receipt(
+        &self,
+        key: &[u8],
+        receipt: &PreparedReceipt,
+        app_meta: &[u8],
+    ) -> Result<ObjectMutation>;
     fn delete(&self, key: &[u8]) -> Result<()>;
     fn scan_prefix(
         &self,

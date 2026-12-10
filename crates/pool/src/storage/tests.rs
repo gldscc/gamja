@@ -7,8 +7,8 @@ use std::{
 use super::{validation::decision_cursor, *};
 use contracts::{DecisionOutbox, MAX_DECISION_BATCH, NamespacePort, NamespacePublication};
 use model::{
-    ChunkId, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, OperationId, PreparedReceipt,
-    PublicationRequest, Result, UploadRequest,
+    ChunkId, DatasetId, NamespacePage, ObjectCommit, ObjectCondition, ObjectInfo, ObjectMutation,
+    OperationId, PreparedReceipt, PublicationRequest, Result, UploadRequest,
 };
 
 #[derive(Default)]
@@ -54,7 +54,7 @@ impl MetadataPort for Metadata {
         &self,
         req: &UploadRequest,
         receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         let mut s = self.0.lock().unwrap();
         s.events.push("commit");
         if let Some(err) = s.commit_error.take() {
@@ -74,7 +74,7 @@ impl MetadataPort for Metadata {
         if s.commit_reply_lost {
             return Err(Error::OutcomeUnknown("commit reply lost".into()));
         }
-        Ok(obj)
+        Ok(ObjectCommit::applied(obj))
     }
     fn abort_upload(&self, _: DatasetId, _: OperationId) -> Result<OperationDecision> {
         let mut s = self.0.lock().unwrap();
@@ -160,11 +160,11 @@ impl NamespacePublication for Metadata {
         req: &PublicationRequest,
         upload: &UploadRequest,
         receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         let committed = self.commit_upload(upload, receipt)?;
         let mut s = self.0.lock().unwrap();
         s.publication = Some(ObjectInfo::from_blob(
-            committed.clone(),
+            committed.object.clone(),
             req.application_metadata.clone(),
         )?);
         Ok(committed)
@@ -181,7 +181,7 @@ impl NamespacePort for Metadata {
         receipt: &PreparedReceipt,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         self.commit_upload(req, receipt)
     }
     fn object_metadata(&self, _: DatasetId, _: OperationId) -> Result<Vec<u8>> {
@@ -463,6 +463,7 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
         )
         .unwrap();
     assert_eq!(committed.generation, 5);
+    assert_eq!(committed.mutation, Some(ObjectMutation::Replaced));
     assert_eq!(
         s.lock().unwrap().events,
         [
@@ -508,6 +509,8 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
         )
         .unwrap();
     assert_eq!(resolved.generation, 1);
+    // The durable decision alone cannot attribute the commit to this call: outcome unknown.
+    assert_eq!(resolved.mutation, None);
 
     // Idempotent publication keeps prepare outside hooks and replays on retry.
     let (st, s) = setup();
@@ -534,6 +537,7 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
         )
         .unwrap();
     assert_eq!(created.size, 13);
+    assert_eq!(created.mutation, Some(ObjectMutation::Created));
     s.lock().unwrap().events.clear();
     let replayed = st
         .put_object_once_committing(
@@ -544,5 +548,23 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
         )
         .unwrap();
     assert_eq!(replayed, created);
+    assert_eq!(replayed.mutation, Some(ObjectMutation::Replayed));
     assert_eq!(s.lock().unwrap().events, ["lookup_publication"]);
+
+    // A concurrent caller can miss both lookups and still lose the publication transaction:
+    // the outcome is the one the transactional commit owner reports, never a fresh mutation.
+    let (st, _s) = setup();
+    let raced = st
+        .put_object_once_committing(
+            &pub_req,
+            &mut &b"streamed-body"[..],
+            |l| l.reserve_publication(&pub_req),
+            |l, u, r| {
+                let winner = l.commit_publication(&pub_req, u, r)?;
+                assert_eq!(winner.mutation, ObjectMutation::Created);
+                Ok(ObjectCommit::replayed(winner.object))
+            },
+        )
+        .unwrap();
+    assert_eq!(raced.mutation, Some(ObjectMutation::Replayed));
 }

@@ -38,7 +38,7 @@ impl MetadataPort for MetadataStore {
         &self,
         request: &UploadRequest,
         receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         self.commit_object_record(request, receipt, ObjectCondition::Any, &[])
     }
 
@@ -103,7 +103,7 @@ impl MetadataStore {
         receipt: &PreparedReceipt,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         let transaction = self.database.begin_write_for(request.dataset_id.0)?;
         let committed =
             self.commit_object_record_in(&transaction, request, receipt, condition, metadata)?;
@@ -111,6 +111,8 @@ impl MetadataStore {
         Ok(committed)
     }
 
+    /// Commit `request` inside `transaction`, reporting this call's own outcome: an operation
+    /// that an earlier or concurrent call already committed is [`ObjectMutation::Replayed`].
     pub(crate) fn commit_object_record_in(
         &self,
         transaction: &kv::WriteTransaction<'_>,
@@ -118,7 +120,7 @@ impl MetadataStore {
         receipt: &PreparedReceipt,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         request.validate()?;
         validate_meta(metadata)?;
         if receipt.dataset_id != request.dataset_id || receipt.operation_id != request.operation_id
@@ -146,7 +148,7 @@ impl MetadataStore {
                 }
                 let object = record.committed_object()?;
                 crate::outbox::enqueue(&self.outbox_len, transaction, &record)?;
-                return Ok(object);
+                return Ok(ObjectCommit::replayed(object));
             }
             Outcome::Aborted => return Err(Error::conflict("operation was already aborted")),
             Outcome::Pending => {}
@@ -188,6 +190,6 @@ impl MetadataStore {
         let bytes = record.encode()?;
         objects.insert(namespace_key.as_slice(), bytes.as_slice())?;
         operations.insert(key.as_slice(), bytes.as_slice())?;
-        record.committed_object()
+        record.committed_object().map(ObjectCommit::applied)
     }
 }

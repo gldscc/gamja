@@ -162,7 +162,7 @@ impl NamespacePublication for MetadataStore {
         request: &PublicationRequest,
         upload: &UploadRequest,
         receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         let fingerprint = request.fingerprint()?;
         let tx = self.database.begin_write_for(request.dataset_id.0)?;
         let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;

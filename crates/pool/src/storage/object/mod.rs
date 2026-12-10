@@ -21,7 +21,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
         &self,
         params: ObjectCommitParams<'_>,
         input: &mut dyn Read,
-        commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<CommittedObject>,
+        commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<ObjectCommit>,
     ) -> Result<ObjectInfo> {
         let ObjectCommitParams {
             dataset,
@@ -75,15 +75,17 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
                 return Err(error);
             }
         };
-        ObjectInfo::committed(outcome.object, metadata.to_vec())
+        outcome.describe(metadata.to_vec())
     }
 
     /// Idempotently publish an object with caller-supplied hooks around
     /// reservation and final publication commit, keeping streaming `blob.prepare`
     /// outside both hooks.
     ///
-    /// The returned object carries its [`ObjectMutation`]: an already-published identity is
-    /// [`ObjectMutation::Replayed`], a fresh commit is classified from its namespace generation.
+    /// The returned object carries this call's [`ObjectMutation`]: an identity already published
+    /// before this call is [`ObjectMutation::Replayed`]; otherwise the outcome is the one the
+    /// transactional `commit` owner reports, so a concurrent idempotent caller that loses the
+    /// publication race also observes a replay rather than a second replacement.
     pub fn put_object_once_committing(
         &self,
         request: &PublicationRequest,
@@ -93,7 +95,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
             &dyn NamespacePublication,
             &UploadRequest,
             &PreparedReceipt,
-        ) -> Result<CommittedObject>,
+        ) -> Result<ObjectCommit>,
     ) -> Result<ObjectInfo> {
         let publication = self.metadata.publication_metadata();
         if let Some(object) = publication.lookup_publication(request)? {
@@ -107,7 +109,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
         let outcome = self.upload_committing(&upload, input, |receipt| {
             commit(publication, &upload, receipt)
         })?;
-        ObjectInfo::committed(outcome.object, request.application_metadata.clone())
+        outcome.describe(request.application_metadata.clone())
     }
 }
 

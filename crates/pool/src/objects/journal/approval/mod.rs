@@ -14,8 +14,8 @@ use crate::{
 };
 use bytes::Bytes;
 use model::{
-    ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectReference,
-    OperationId, PreparedReceipt, Result,
+    ChunkId, CommittedObject, DatasetId, Error, ObjectCommit, ObjectCondition, ObjectInfo,
+    ObjectReference, OperationId, PreparedReceipt, Result,
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
     validate_meta,
 };
@@ -207,12 +207,12 @@ impl Mutation {
         };
         let memory = pool.store.reserve_memory(DESCRIPTOR_MEMORY)?;
         let object = ObjectInfo::committed(
-            CommittedObject {
+            ObjectCommit::applied(CommittedObject {
                 dataset_id: target.dataset,
                 key: key.to_owned(),
                 generation,
                 receipt: receipt.clone(),
-            },
+            }),
             target.metadata.clone(),
         )?;
         let descriptor = encode_descriptor(&object, self.staging.ptrs())?;

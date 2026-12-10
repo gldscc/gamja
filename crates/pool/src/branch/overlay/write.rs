@@ -14,13 +14,13 @@ use crate::branch::{
 use branch::{
     codec::{State, encode_ref},
     keys,
-    view::get_branch_from_snapshot,
+    view::{OverlaySnapshot, get_branch_from_snapshot},
 };
 use contracts::{
     branch::BranchStatus,
     storage::{check_tkv1_transfer, tkv1_put_batch_bytes},
 };
-use model::{Error, PreparedReceipt, Result};
+use model::{Error, ObjectMutation, PreparedReceipt, Result};
 use parking_lot::MutexGuard;
 use std::{collections::HashSet, hash::Hash};
 use volume::{KvOp, Snapshot, budget::WriteCost};
@@ -32,14 +32,29 @@ impl BranchOverlayView {
     }
 
     /// Stage/commit a receipt-tracked value inside this branch's overlay so online GC marks it live.
+    ///
+    /// Reports whether the write displaced a live value of `key` in this branch's merged view
+    /// (own overlay, parent chain, then base), read under the overlay lock from the snapshot
+    /// the write is built on.
     pub fn put_receipt(
         &self,
         key: &[u8],
         receipt: &PreparedReceipt,
         app_meta: &[u8],
-    ) -> Result<()> {
+    ) -> Result<ObjectMutation> {
         let payload = pool_keys::encode_receipt_payload(receipt, app_meta)?;
-        self.put(key, &payload)
+        let mut mutation = ObjectMutation::Created;
+        self.begin_mutation().write_batch_inner(
+            [(key, Some(payload.as_slice()))].into_iter(),
+            false,
+            |view| {
+                if view.get_bytes(key)?.is_some() {
+                    mutation = ObjectMutation::Replaced;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(mutation)
     }
 
     /// Stage/commit a tombstone (`0x00`) inside this branch's overlay without affecting `main`.
@@ -58,7 +73,8 @@ impl BranchOverlayView {
         &self,
         ops: impl ExactSizeIterator<Item = ([u8; N], Option<&'a [u8]>)> + Clone,
     ) -> Result<()> {
-        self.begin_mutation().write_batch_inner(ops, true)
+        self.begin_mutation()
+            .write_batch_inner(ops, true, |_| Ok(()))
     }
 
     /// Enter the exclusive mutation section of this branch overlay.
@@ -85,13 +101,16 @@ pub(crate) struct OverlayMutation<'v> {
 impl OverlayMutation<'_> {
     /// Atomically publish a batch of puts (`Some(bytes)`) and deletes (`None`) under this section.
     pub(crate) fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.write_batch_inner(ops.iter().copied(), false)
+        self.write_batch_inner(ops.iter().copied(), false, |_| Ok(()))
     }
 
+    /// `inspect` reads the merged pre-write view under the overlay lock, from the same snapshot
+    /// the batch is built on.
     fn write_batch_inner<'a, K: AsRef<[u8]> + Copy + Eq + Hash>(
         &self,
         ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)> + Clone,
         check_distinct_budget: bool,
+        inspect: impl FnOnce(&OverlaySnapshot<'_>) -> Result<()>,
     ) -> Result<()> {
         let view = self.view;
         let branch_id = view.inner.branch_id();
@@ -110,21 +129,23 @@ impl OverlayMutation<'_> {
         }
         let branch_id = branch_id.clone();
         let store = view.inner.store();
-        let snap = store.snapshot()?;
-        let mut meta = get_branch_from_snapshot(&snap, &branch_id)?;
+        let overlay_snap = view.inner.snapshot()?;
+        let snap = overlay_snap.store_snapshot();
+        let mut meta = get_branch_from_snapshot(snap, &branch_id)?;
         if meta.status != BranchStatus::Active {
             return Err(Error::Conflict(
                 format!("branch '{branch_id}' is not active").into(),
             ));
         }
+        inspect(&overlay_snap)?;
         let state_key = keys::branch_state_key(&branch_id);
-        let mut state = read_internal_state_snap(&snap, &branch_id, meta.base_generation)?;
+        let mut state = read_internal_state_snap(snap, &branch_id, meta.base_generation)?;
         let write_gen = state
             .last_overlay_gen
             .saturating_add(1)
             .max(snap.generation().saturating_add(1));
 
-        let has_children = has_active_child_branch_snap(&snap, &branch_id)?;
+        let has_children = has_active_child_branch_snap(snap, &branch_id)?;
         let meta_key = keys::branch_meta_key(&branch_id);
         let tombstone = keys::encode_tombstone();
         if check_distinct_budget {
@@ -132,7 +153,7 @@ impl OverlayMutation<'_> {
             let catalog_bytes =
                 meta_key.len() + encode_ref(&meta)?.len() + state_key.len() + State::ENCODED_BYTES;
             check_batch_budget(
-                &snap,
+                snap,
                 &branch_id,
                 ops.clone(),
                 has_children,
@@ -178,7 +199,7 @@ impl OverlayMutation<'_> {
             };
             encoded_entries.push((okey, encoded_val));
         }
-        drop(snap);
+        drop(overlay_snap);
 
         meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
         let encoded_meta = encode_ref(&meta)?;

@@ -1,10 +1,11 @@
 //! Shield destructive-activity classification follows committed mutation outcomes, not
 //! request conditions: creates and replays never feed the burst window, replacements do.
 
-use super::super::shield::AgentShieldRuntime;
+use super::super::{quota::AgentQuotaRuntime, shield::AgentShieldRuntime};
 use crate::catalog::Catalog;
 use contracts::{
     ObjectService,
+    branch::{BranchId, BranchScope, BranchSelector, CreateBranchReq},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
     shield::ShieldPolicy,
     test_support::MemObjects,
@@ -17,11 +18,15 @@ use std::{io::Cursor, sync::Arc};
 /// Above `pool::blob::MAX_SMALL_BYTES`, so the put streams through `Storage::put_object_committing`.
 const STREAMING_BYTES: usize = (1 << 20) + 4096;
 const SMALL_BYTES: usize = 64 * 1024;
+/// Shared NFS root dataset served by the user router's shared-filesystem backend.
+const SHARED_ROOT: DatasetId = DatasetId(20);
 
 struct Fixture {
     _dir: tempfile::TempDir,
     _approval: crate::lifecycle::ApprovalWorkers,
     owner: Arc<pool::approval::Owner>,
+    router: Arc<pool::MicroStoreRouter>,
+    catalog: Arc<Catalog>,
     shield: Arc<AgentShieldRuntime>,
     dataset: DatasetId,
 }
@@ -49,7 +54,11 @@ impl Fixture {
         let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
             &owner,
         ))?);
-        let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+        let mut cfg: crate::AgentConfig = toml::from_str(&format!(
+            "devices = []\n[nfs_root]\ndataset = {}\ncreate = true\n",
+            SHARED_ROOT.0
+        ))
+        .unwrap();
         cfg.datasets.buckets_enabled = true;
         let catalog = Catalog::open(
             Arc::clone(&owner),
@@ -67,7 +76,11 @@ impl Fixture {
             mode: None,
             creation_token: None,
         })?;
-        let shield = Arc::new(AgentShieldRuntime::new("agent-mutation", router, catalog));
+        let shield = Arc::new(AgentShieldRuntime::new(
+            "agent-mutation",
+            Arc::clone(&router),
+            Arc::clone(&catalog),
+        ));
         // Two destructive high-entropy writes in one window raise exactly one alert.
         shield.detector().update_policy(ShieldPolicy {
             min_burst_ops: 2,
@@ -79,6 +92,8 @@ impl Fixture {
             _dir: dir,
             _approval: approval,
             owner,
+            router,
+            catalog,
             shield,
             dataset: DatasetId(bucket.dataset),
         })
@@ -86,6 +101,23 @@ impl Fixture {
 
     fn alerts(&self) -> u64 {
         self.shield.detector().suspected_alerts_total()
+    }
+
+    /// The serving user stack: Shield over quota over branch routing over catalog admission
+    /// over the microstore and shared-filesystem routers.
+    fn production_objects(&self) -> Result<Arc<dyn ObjectService>> {
+        let quota = Arc::new(AgentQuotaRuntime::new(
+            Arc::clone(&self.router),
+            Arc::clone(&self.catalog),
+        ));
+        let shared_root = self.owner.filesystem(SHARED_ROOT, true)?;
+        let user = crate::runtime::start::build_user_object_router(
+            &self.router,
+            Some(&shared_root),
+            &self.catalog,
+            &quota,
+        )?;
+        Ok(self.shield.wrap_objects(user))
     }
 
     /// Burst windows are claimed only by writes that count as destructive.
@@ -269,5 +301,113 @@ fn version_conditioned_replacement_counts_and_unreported_outcomes_fail_closed() 
     )?;
     assert_eq!(info.mutation, None);
     assert_eq!(fx.alerts(), 1, "unreported outcome counts as destructive");
+    Ok(())
+}
+
+#[test]
+fn production_stack_reports_quota_replays_shared_files_and_branch_writes() -> Result<()> {
+    let fx = Fixture::open()?;
+    let ds = fx.dataset;
+    let objects = fx.production_objects()?;
+    let objects = objects.as_ref();
+    let quiet = |fx: &Fixture| (fx.destructive_windows(), fx.alerts());
+
+    // Ordinary bucket: the quota adapter returns its own replay lookup before reaching the pool.
+    let request = publication(ds, "bucket-once", 11);
+    let created = put_once(objects, &request, &noise(11, SMALL_BYTES))?;
+    assert_eq!(created.mutation, Some(ObjectMutation::Created));
+    for _ in 0..3 {
+        let replay = put_once(objects, &request, &noise(11, SMALL_BYTES))?;
+        assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
+        assert_eq!(replay, created);
+    }
+    assert_eq!(quiet(&fx), (0, 0), "quota replays are not destructive");
+
+    // Shared filesystem root: creates and publication replays never count.
+    let shared_created = [
+        put(
+            objects,
+            SHARED_ROOT,
+            "shared-any",
+            &noise(12, SMALL_BYTES),
+            ObjectCondition::Any,
+        )?,
+        put(
+            objects,
+            SHARED_ROOT,
+            "shared-missing",
+            &noise(13, SMALL_BYTES),
+            ObjectCondition::Missing,
+        )?,
+        put_once(
+            objects,
+            &publication(SHARED_ROOT, "shared-once", 14),
+            &noise(14, SMALL_BYTES),
+        )?,
+    ];
+    for info in &shared_created {
+        assert_eq!(info.mutation, Some(ObjectMutation::Created), "{}", info.key);
+    }
+    let shared_replay = put_once(
+        objects,
+        &publication(SHARED_ROOT, "shared-once", 14),
+        &noise(14, SMALL_BYTES),
+    )?;
+    assert_eq!(shared_replay.mutation, Some(ObjectMutation::Replayed));
+    assert_eq!(
+        quiet(&fx),
+        (0, 0),
+        "shared creates and replays are not destructive"
+    );
+
+    // Branch overlay: a branch-only create is quiet.
+    fx.router
+        .shard_for_dataset_healthy(ds)?
+        .branch_store()
+        .create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse("mutation/branch")?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("finance".into()),
+            as_of: None,
+        })?;
+    let branch = BranchSelector {
+        branch_name: Some("mutation/branch".into()),
+        as_of_ms: None,
+    };
+    let branch_key = objects::encode_branch_object_key(&branch, "branch-only")?;
+    let branch_created = put(
+        objects,
+        ds,
+        &branch_key,
+        &noise(15, SMALL_BYTES),
+        ObjectCondition::Missing,
+    )?;
+    assert_eq!(branch_created.mutation, Some(ObjectMutation::Created));
+    assert_eq!(quiet(&fx), (0, 0), "branch creates are not destructive");
+
+    // Real replacements on each supported backend do count.
+    let shared_replaced = put(
+        objects,
+        SHARED_ROOT,
+        "shared-any",
+        &noise(16, SMALL_BYTES),
+        ObjectCondition::Any,
+    )?;
+    assert_eq!(shared_replaced.mutation, Some(ObjectMutation::Replaced));
+    assert_eq!(quiet(&fx), (1, 0));
+    let branch_replaced = put(
+        objects,
+        ds,
+        &branch_key,
+        &noise(17, SMALL_BYTES),
+        ObjectCondition::Any,
+    )?;
+    assert_eq!(branch_replaced.mutation, Some(ObjectMutation::Replaced));
+    // Burst windows are per dataset: one destructive op each in the shared root and bucket.
+    assert_eq!(
+        quiet(&fx),
+        (2, 0),
+        "replacements on supported backends still count"
+    );
     Ok(())
 }

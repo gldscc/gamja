@@ -303,7 +303,7 @@ pub trait NamespacePublication: Send + Sync {
         request: &model::PublicationRequest,
         upload: &UploadRequest,
         receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject>;
+    ) -> Result<model::ObjectCommit>;
 }
 
 /// Object-namespace metadata port extending [`MetadataPort`] with key-level operations.
@@ -327,7 +327,7 @@ pub trait NamespacePort: MetadataPort {
         receipt: &PreparedReceipt,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<CommittedObject>;
+    ) -> Result<model::ObjectCommit>;
     fn object_metadata(&self, dataset: DatasetId, operation: OperationId) -> Result<Vec<u8>>;
     fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId>;
     fn delete_object(
@@ -372,11 +372,12 @@ pub trait MetadataPort {
     /// Persist PENDING; the same operation ID with a different request must conflict.
     fn begin_upload(&self, request: &UploadRequest) -> Result<()>;
     /// Atomically publish the object and COMMITTED decision with durable persistence.
+    /// Reports [`model::ObjectMutation::Replayed`] when the operation was already committed.
     fn commit_upload(
         &self,
         request: &UploadRequest,
         receipt: &PreparedReceipt,
-    ) -> Result<CommittedObject>;
+    ) -> Result<model::ObjectCommit>;
     /// COMMITTED is irreversible; return its existing decision rather than abort it.
     fn abort_upload(&self, dataset: DatasetId, operation: OperationId)
     -> Result<OperationDecision>;

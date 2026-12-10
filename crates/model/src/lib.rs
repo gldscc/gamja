@@ -111,14 +111,33 @@ pub struct CommittedObject {
     pub receipt: PreparedReceipt,
 }
 
-impl CommittedObject {
-    /// Namespace generations start at 1 for a key with no live object and advance by one on
-    /// every replacement, so generation 1 is exactly a creation.
-    pub fn mutation(&self) -> ObjectMutation {
-        if self.generation == 1 {
+/// Result of one namespace commit call: the committed object and what this call did to it.
+///
+/// Only the transactional commit owner can tell a fresh commit from an idempotent replay of an
+/// operation that some earlier (or concurrent) call already committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectCommit {
+    pub object: CommittedObject,
+    pub mutation: ObjectMutation,
+}
+
+impl ObjectCommit {
+    /// This call committed `object`. Namespace generations start at 1 for a key with no live
+    /// object and advance by one on every replacement, so generation 1 is exactly a creation.
+    pub fn applied(object: CommittedObject) -> Self {
+        let mutation = if object.generation == 1 {
             ObjectMutation::Created
         } else {
             ObjectMutation::Replaced
+        };
+        Self { object, mutation }
+    }
+
+    /// An earlier call already committed `object`; this call mutated nothing.
+    pub fn replayed(object: CommittedObject) -> Self {
+        Self {
+            object,
+            mutation: ObjectMutation::Replayed,
         }
     }
 }

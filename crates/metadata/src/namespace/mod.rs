@@ -114,7 +114,7 @@ impl NamespacePort for MetadataStore {
         receipt: &PreparedReceipt,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         self.commit_object_record(request, receipt, condition, metadata)
     }
     fn object_metadata(&self, dataset: DatasetId, operation: OperationId) -> Result<Vec<u8>> {

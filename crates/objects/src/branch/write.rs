@@ -46,14 +46,17 @@ impl BranchedObjectService {
         let receipt = self.blob.prepare(dataset, op, input)?;
         let modified = Some(model::time::now_secs());
         let meta_hdr = encode_receipt_entry_meta(modified, application_metadata)?;
-        view.put_receipt(&okey, &receipt, &meta_hdr)?;
+        let mutation = view.put_receipt(&okey, &receipt, &meta_hdr)?;
         let entry = BranchObjectEntry::LiveReceipt {
             modified_secs: modified,
             application_metadata: application_metadata.to_vec(),
             receipt,
         };
-        entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
-            .ok_or(Error::NotFound)
+        Ok(
+            entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
+                .ok_or(Error::NotFound)?
+                .with_mutation(mutation),
+        )
     }
 
     pub fn delete_object_branch(

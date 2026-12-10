@@ -93,7 +93,12 @@ pub(super) fn init_data_services(
         }
     }));
 
-    let branched_user = build_user_object_router(storage, &catalog, &quota)?;
+    let branched_user = build_user_object_router(
+        &storage.microstore_router,
+        storage.root_files.as_ref(),
+        &catalog,
+        &quota,
+    )?;
     let ilm = Arc::new(AgentIlmRuntime::new(
         Arc::clone(router),
         owner.runtime().clone(),
@@ -202,17 +207,17 @@ pub(super) fn init_data_services(
     ))
 }
 
-fn build_user_object_router(
-    storage: &StoragePlane,
+/// Compose the user object stack below Shield: microstore and shared-root routing, catalog
+/// admission, branch routing, then quota.
+pub(in crate::runtime) fn build_user_object_router(
+    microstore_router: &Arc<pool::MicroStoreRouter>,
+    root_files: Option<&Arc<pool::Files>>,
     catalog: &Arc<Catalog>,
     quota: &Arc<AgentQuotaRuntime>,
 ) -> Result<Arc<dyn ObjectService>> {
-    let local_objects: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::new(Arc::clone(
-        &storage.microstore_router,
-    )));
-    let shared_root = storage
-        .root_files
-        .as_ref()
+    let local_objects: Arc<dyn ObjectService> =
+        Arc::new(MicroStoreObjectRouter::new(Arc::clone(microstore_router)));
+    let shared_root = root_files
         .map(|files| -> Result<_> {
             let svc: Arc<dyn ObjectService> = Arc::new(objects::FileObjects::new(files.clone())?);
             Ok((files.dataset_id(), svc))
@@ -229,7 +234,7 @@ fn build_user_object_router(
     let branched: Arc<dyn ObjectService> =
         Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
             admitted_user,
-            Arc::clone(&storage.microstore_router),
+            Arc::clone(microstore_router),
         ));
     Ok(quota.wrap_objects(branched))
 }

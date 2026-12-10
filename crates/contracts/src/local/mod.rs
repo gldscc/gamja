@@ -14,7 +14,7 @@ impl<T: MetadataPort + ?Sized> MetadataPort for Arc<T> {
     fn begin_upload(&self, r: &UploadRequest) -> Result<()> {
         (**self).begin_upload(r)
     }
-    fn commit_upload(&self, r: &UploadRequest, p: &PreparedReceipt) -> Result<CommittedObject> {
+    fn commit_upload(&self, r: &UploadRequest, p: &PreparedReceipt) -> Result<ObjectCommit> {
         (**self).commit_upload(r, p)
     }
     fn abort_upload(&self, d: DatasetId, o: OperationId) -> Result<OperationDecision> {
@@ -41,7 +41,7 @@ impl<T: NamespacePort + ?Sized> NamespacePort for Arc<T> {
         p: &PreparedReceipt,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<CommittedObject> {
+    ) -> Result<ObjectCommit> {
         (**self).commit_object(r, p, c, m)
     }
     fn object_metadata(&self, d: DatasetId, o: OperationId) -> Result<Vec<u8>> {

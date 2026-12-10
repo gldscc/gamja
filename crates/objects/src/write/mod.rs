@@ -45,11 +45,13 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         contracts::object_meta::validate_application_metadata(metadata)?;
         let (parent, name) = self.resolve_parent(key, true)?;
         let condition = self.entry_condition(key, condition)?;
-        let (attributes, hash) = self
+        let (attributes, hash, mutation) = self
             .filesystem
             .replace_object(parent, name, input, condition, metadata)
             .map_err(object_error)?;
-        self.describe(key, &attributes, Some(hash), metadata.to_vec())
+        Ok(self
+            .describe(key, &attributes, Some(hash), metadata.to_vec())?
+            .with_mutation(mutation))
     }
 
     pub(crate) fn delete(&self, key: &str, condition: ObjectCondition) -> Result<()> {

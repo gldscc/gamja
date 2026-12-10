@@ -58,12 +58,16 @@ fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()
             OperationDecision::Pending(up.clone())
         );
         let exp = s.commit_upload(&up, &prep)?;
-        assert_eq!(exp.generation, 1);
-        exp
+        assert_eq!(exp.mutation, ObjectMutation::Created);
+        assert_eq!(exp.object.generation, 1);
+        exp.object
     };
     let s = open_store(&path)?;
     s.begin_upload(&up)?;
-    assert_eq!(s.commit_upload(&up, &prep)?, expected);
+    assert_eq!(
+        s.commit_upload(&up, &prep)?,
+        ObjectCommit::replayed(expected.clone())
+    );
     assert_eq!(s.head(DatasetId(7), "hello")?, expected);
     assert_eq!(
         s.abort_upload(DatasetId(7), OperationId(11))?,
@@ -84,7 +88,7 @@ fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()
     let (first, comp) = (req(1, 1, "same", 0), req(1, 2, "same", 0));
     s.begin_upload(&first)?;
     s.begin_upload(&comp)?;
-    let init = s.commit_upload(&first, &rcpt(&first, b"old"))?;
+    let init = s.commit_upload(&first, &rcpt(&first, b"old"))?.object;
     assert!(matches!(
         s.commit_upload(&comp, &rcpt(&comp, b"new")),
         Err(Error::Conflict(_))
@@ -211,7 +215,12 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
             s.decision(DatasetId(7), u.operation_id)?,
             OperationDecision::Pending(_)
         ));
-        s.commit_publication(&pub_req, &u, &rcpt(&u, b"original"))?;
+        let first = s.commit_publication(&pub_req, &u, &rcpt(&u, b"original"))?;
+        assert_eq!(first.mutation, ObjectMutation::Created);
+        assert_eq!(
+            s.commit_publication(&pub_req, &u, &rcpt(&u, b"original"))?,
+            ObjectCommit::replayed(first.object)
+        );
         let o = s.lookup_publication(&pub_req)?.unwrap();
         assert_eq!(o.application_metadata, b"original attrs");
         s.delete_object(DatasetId(7), "key", ObjectCondition::Any)?;
@@ -305,8 +314,11 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
     let oldest = s.decision(DatasetId(7), OperationId(1))?;
     s.acknowledge(&oldest)?;
     s.acknowledge(&oldest)?;
-    let committed = s.commit_upload(&target, &prep)?;
-    assert_eq!(s.commit_upload(&target, &prep)?, committed);
+    let committed = s.commit_upload(&target, &prep)?.object;
+    assert_eq!(
+        s.commit_upload(&target, &prep)?,
+        ObjectCommit::replayed(committed.clone())
+    );
     let dec = OperationDecision::Committed(committed.clone());
     let mut wrong = committed.clone();
     wrong.generation += 1;
@@ -315,7 +327,7 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
         Err(Error::Conflict(_))
     ));
     s.acknowledge(&dec)?;
-    assert_eq!(s.commit_upload(&target, &prep)?, committed);
+    assert_eq!(s.commit_upload(&target, &prep)?.object, committed);
     assert_eq!(s.abort_upload(target.dataset_id, target.operation_id)?, dec);
     assert!(s.scan_outbox(None, 0).is_err() && s.scan_outbox(None, 129).is_err());
     let first = s.scan_outbox(None, 128)?;
@@ -500,5 +512,59 @@ fn op_counters_fails_closed_without_upgrade_fallback() -> Result<()> {
         reopened.allocate_operation(DatasetId(99)),
         Err(Error::Corruption(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn concurrent_publication_commits_report_exactly_one_replacement() -> Result<()> {
+    const WRITERS: usize = 8;
+    let dir = tempfile::tempdir()?;
+    let s = create_store(&dir.path().join("concurrent-pub.img"))?;
+    let prior = UploadRequest {
+        operation_id: s.allocate_operation(DatasetId(7))?,
+        ..req(7, 0, "hot", 0)
+    };
+    s.begin_upload(&prior)?;
+    let prior = s.commit_upload(&prior, &rcpt(&prior, b"prior"))?;
+    assert_eq!(prior.mutation, ObjectMutation::Created);
+    let pub_req = PublicationRequest {
+        dataset_id: DatasetId(7),
+        key: "hot".into(),
+        request_id: ChunkId::from_bytes(b"concurrent publication"),
+        signature: ChunkId::from_bytes(b"replacement body"),
+        condition: ObjectCondition::Any,
+        application_metadata: b"attrs".to_vec(),
+    };
+    // Idempotent callers share one reserved operation and race on its publication transaction.
+    let upload = s.reserve_publication(&pub_req)?;
+    assert_eq!(s.reserve_publication(&pub_req)?, upload);
+    let receipt = rcpt(&upload, b"replacement");
+    let barrier = std::sync::Barrier::new(WRITERS);
+    let commits = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    s.commit_publication(&pub_req, &upload, &receipt)
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .map(|writer| writer.join().expect("publication writer panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let count = |mutation| commits.iter().filter(|c| c.mutation == mutation).count();
+    assert_eq!(count(ObjectMutation::Replaced), 1);
+    assert_eq!(count(ObjectMutation::Replayed), WRITERS - 1);
+    assert_eq!(count(ObjectMutation::Created), 0);
+    let published = s.head(DatasetId(7), "hot")?;
+    assert_eq!(published.generation, prior.object.generation + 1);
+    assert!(commits.iter().all(|c| c.object == published));
+    // A later idempotent retry of the completed publication is still only a replay.
+    assert_eq!(
+        s.commit_publication(&pub_req, &upload, &receipt)?.mutation,
+        ObjectMutation::Replayed
+    );
     Ok(())
 }

@@ -6,7 +6,10 @@ use contracts::{
     puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
-use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
+use model::{
+    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, ObjectPage, PreparedReceipt,
+    Result,
+};
 use objects::{
     BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
     encode_branch_object_key,
@@ -42,7 +45,12 @@ impl ObjectBranchView for PoolObjectBranchView {
         self.0.put(key, value)
     }
 
-    fn put_receipt(&self, key: &[u8], receipt: &PreparedReceipt, app_meta: &[u8]) -> Result<()> {
+    fn put_receipt(
+        &self,
+        key: &[u8],
+        receipt: &PreparedReceipt,
+        app_meta: &[u8],
+    ) -> Result<ObjectMutation> {
         self.0.put_receipt(key, receipt, app_meta)
     }
 

@@ -14,7 +14,7 @@ use contracts::{
     },
     routing::{OwnerEpoch, ShardId},
 };
-use model::{DatasetId, ObjectCondition, ObjectReference, OperationId};
+use model::{DatasetId, ObjectCondition, ObjectMutation, ObjectReference, OperationId};
 use std::{
     io::Cursor,
     sync::{
@@ -252,6 +252,48 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
             .as_deref(),
         Some(b"main-v2".as_slice())
     );
+    Ok(())
+}
+
+#[test]
+fn put_receipt_reports_create_or_replace_against_the_merged_branch_view() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("mutation.img"), 64 << 20);
+    store.transaction(|tx| tx.put(b"obj/base", b"main-value"))?;
+    let branches = BranchStore::new(Arc::clone(&store));
+    let receipt = model::PreparedReceipt {
+        dataset_id: DatasetId(1),
+        operation_id: OperationId(7),
+        content_hash: model::ChunkId::from_bytes(b"receipt"),
+        logical_bytes: 7,
+    };
+    let parent = BranchId::parse("mutation/parent")?;
+    create_branch(&branches, &parent, None, BranchScope::Bucket("b".into()))?;
+    let view = branches.open_view(&parent, None)?;
+    let put = |view: &BranchOverlayView, key: &[u8]| view.put_receipt(key, &receipt, b"meta");
+    // A live value inherited from the base is displaced by the first branch write.
+    assert_eq!(put(&view, b"obj/base")?, ObjectMutation::Replaced);
+    assert_eq!(put(&view, b"obj/new")?, ObjectMutation::Created);
+    assert_eq!(put(&view, b"obj/new")?, ObjectMutation::Replaced);
+    // A branch tombstone masks the key, so writing it again is a creation.
+    view.delete(b"obj/new")?;
+    assert_eq!(put(&view, b"obj/new")?, ObjectMutation::Created);
+    view.delete(b"obj/base")?;
+    assert_eq!(put(&view, b"obj/base")?, ObjectMutation::Created);
+
+    // A child resolves through its parent overlay chain.
+    let child = BranchId::parse("mutation/child")?;
+    create_branch(
+        &branches,
+        &child,
+        Some(&parent),
+        BranchScope::Bucket("b".into()),
+    )?;
+    let child_view = branches.open_view(&child, None)?;
+    assert_eq!(put(&child_view, b"obj/new")?, ObjectMutation::Replaced);
+    assert_eq!(put(&child_view, b"obj/child")?, ObjectMutation::Created);
+    // The parent did not observe the child's writes.
+    assert_eq!(put(&view, b"obj/child")?, ObjectMutation::Created);
     Ok(())
 }
 
