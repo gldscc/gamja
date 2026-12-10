@@ -26,6 +26,7 @@ use model::{LockDomain, OrderedMutex};
 use super::{Inner, LOCK_LEVEL_DELTA_OVERLAY, lock_error, overlay_wal::OverlayWal};
 use crate::{
     Error, Limits, Result,
+    block_container::RingLane,
     budget::{Budget, Class},
     device::Group,
     tree,
@@ -194,78 +195,103 @@ impl DeltaOverlayManager {
         budget: &Budget,
         lock_domain: LockDomain,
     ) -> Result<Self> {
-        let container = group.block_container();
-        let (mut wal, recovered) = OverlayWal::open_and_replay(container)?;
-        let mut threshold = default_flush_threshold_bytes(limits);
-        let ring_cap = wal.ring_capacity();
-        threshold = threshold.min((ring_cap as usize / 2).max(64 * 1024));
+        let container = Arc::clone(group.block_container());
+        let ring_cap = container.ring_wal(RingLane::OverlayWal).data_capacity();
+        let threshold =
+            default_flush_threshold_bytes(limits).min((ring_cap as usize / 2).max(64 * 1024));
         let bg_flush = Arc::new(bg_flush::BgFlusher::new());
+
+        let mut recovered = OverlayMap::new();
         let mut charged = 0usize;
-        if !recovered.is_empty() {
-            for (key, value) in &recovered {
-                charged = charged
-                    .checked_add(entry_charge(key.len(), value.as_deref()))
-                    .ok_or_else(crate::budget::exhausted)?;
+        let mut general_lease = budget.reserve(0, Class::General)?;
+        let mut flushed_any = false;
+
+        let mut wal = OverlayWal::open_and_replay_each(&container, |key, value| {
+            let new_entry_charge = entry_charge(key.len(), value);
+            let old_entry_charge = recovered
+                .get(key)
+                .map_or(0, |old| entry_charge(key.len(), old.as_deref()));
+            let next_charged = charged
+                .checked_sub(old_entry_charge)
+                .and_then(|base| base.checked_add(new_entry_charge))
+                .ok_or_else(crate::budget::exhausted)?;
+
+            if next_charged < threshold && general_lease.resize(next_charged).is_ok() {
+                if let Some(slot) = recovered.get_mut(key) {
+                    *slot = value.map(Arc::from);
+                } else {
+                    recovered.insert(Arc::from(key), value.map(Arc::from));
+                }
+                charged = next_charged;
+                return Ok(());
             }
-            // If recovered entries exceed the threshold or cannot fit in the current
-            // MemoryLease budget (e.g. reopened with tighter Limits), flush directly into Group.
-            let lease_attempt = if charged < threshold {
-                budget.reserve(charged, Class::General)
+
+            // Threshold reached or MemoryLease budget refused growth: spill the buffered
+            // prefix into Group before continuing so recovery memory stays bounded.
+            if !recovered.is_empty() {
+                flush::flush_recovered_into_group(group, limits, &recovered)?;
+                recovered.clear();
+                charged = 0;
+                general_lease.resize(0)?;
+            }
+            flushed_any = true;
+
+            if new_entry_charge < threshold && general_lease.resize(new_entry_charge).is_ok() {
+                recovered.insert(Arc::from(key), value.map(Arc::from));
+                charged = new_entry_charge;
             } else {
-                Err(crate::budget::exhausted())
-            };
-            match lease_attempt {
-                Ok(lease) => {
-                    let control_lease = budget.reserve(0, Class::Control)?;
-                    let base_map: OverlayMap = recovered
-                        .into_iter()
-                        .map(|(key, value)| (Arc::from(key), value.map(Arc::from)))
-                        .collect();
-                    let pending_count = base_map.len();
-                    let runs = if base_map.is_empty() {
-                        Vec::new()
-                    } else {
-                        let run_lease = state::OverlayLease::from_leases(lease, control_lease);
-                        vec![Arc::new(state::OverlayRun::new(
-                            base_map, charged, run_lease,
-                        ))]
-                    };
-                    let staging_lease = state::OverlayLease::empty(budget)?;
-                    let snapshot = OverlaySnapshot::from_runs(runs.clone());
-                    return Ok(Self {
-                        state: OrderedMutex::new_in(
-                            lock_domain,
-                            DeltaOverlayState {
-                                runs,
-                                hot: None,
-                                active_charged: charged,
-                                active_unique_entries: pending_count,
-                                flushing: None,
-                                staging_lease,
-                                wal,
-                                #[cfg(test)]
-                                fail_lease_resize_after: 0,
-                            },
-                        ),
-                        group_committer: group_commit::GroupCommitter::new(limits),
-                        bg_flush,
-                        published: ArcSwap::from(snapshot),
-                        pending_count: AtomicUsize::new(pending_count),
-                        pending_bytes: AtomicUsize::new(charged),
-                        flush_threshold_bytes: AtomicUsize::new(threshold),
-                    });
-                }
-                Err(_) => {
-                    flush::flush_recovered_into_group(group, limits, &recovered)?;
-                    if let Err(err) = wal.checkpoint() {
-                        let _ = crate::fault::must_fence(&err, crate::fault::WritePhase::Published);
-                        return Err(Error::OutcomeUnknown(
-                            format!("recovered overlay WAL checkpoint failed: {err}").into(),
-                        ));
-                    }
-                    charged = 0;
-                }
+                flush::flush_single_recovered_op_into_group(group, limits, key, value)?;
             }
+            Ok(())
+        })?;
+
+        if flushed_any {
+            if !recovered.is_empty() {
+                flush::flush_recovered_into_group(group, limits, &recovered)?;
+                recovered.clear();
+                charged = 0;
+                general_lease.resize(0)?;
+            }
+            drop(general_lease);
+            if let Err(err) = wal.checkpoint() {
+                let _ = crate::fault::must_fence(&err, crate::fault::WritePhase::Published);
+                return Err(Error::OutcomeUnknown(
+                    format!("recovered overlay WAL checkpoint failed: {err}").into(),
+                ));
+            }
+        } else if !recovered.is_empty() {
+            let control_lease = budget.reserve(0, Class::Control)?;
+            let pending_count = recovered.len();
+            let run_lease = state::OverlayLease::from_leases(general_lease, control_lease);
+            let runs = vec![Arc::new(state::OverlayRun::new(
+                recovered, charged, run_lease,
+            ))];
+            let staging_lease = state::OverlayLease::empty(budget)?;
+            let snapshot = OverlaySnapshot::from_runs(runs.clone());
+            return Ok(Self {
+                state: OrderedMutex::new_in(
+                    lock_domain,
+                    DeltaOverlayState {
+                        runs,
+                        hot: None,
+                        active_charged: charged,
+                        active_unique_entries: pending_count,
+                        flushing: None,
+                        staging_lease,
+                        wal,
+                        #[cfg(test)]
+                        fail_lease_resize_after: 0,
+                    },
+                ),
+                group_committer: group_commit::GroupCommitter::new(limits),
+                bg_flush,
+                published: ArcSwap::from(snapshot),
+                pending_count: AtomicUsize::new(pending_count),
+                pending_bytes: AtomicUsize::new(charged),
+                flush_threshold_bytes: AtomicUsize::new(threshold),
+            });
+        } else {
+            drop(general_lease);
         }
         let staging_lease = state::OverlayLease::empty(budget)?;
         let snapshot = Arc::new(OverlaySnapshot::empty());

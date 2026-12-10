@@ -1,10 +1,7 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 use super::{
-    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, snapshot::OverlayRawIter,
+    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, snapshot::OverlayRawIter,
     state::OverlayRun,
 };
 use crate::{
@@ -77,14 +74,24 @@ fn apply_chunks_into_group<'a>(
 pub(super) fn flush_recovered_into_group(
     group: &mut Group,
     limits: &Limits,
-    entries: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    entries: &OverlayMap,
 ) -> Result<()> {
     apply_chunks_into_group(
         group,
         limits,
         entries.len(),
-        entries.iter().map(|(k, v)| (k.as_slice(), v.as_deref())),
+        entries.iter().map(|(k, v)| (k.as_ref(), v.as_deref())),
     )
+}
+
+/// Apply a single recovered op directly into `Group` when even one op exceeds the recovery budget.
+pub(super) fn flush_single_recovered_op_into_group(
+    group: &mut Group,
+    limits: &Limits,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> Result<()> {
+    apply_chunks_into_group(group, limits, 1, std::iter::once((key, value)))
 }
 
 fn flush_overlay_into_group(

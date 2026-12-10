@@ -1,6 +1,6 @@
 //! Embedded Region-2 `RingLane::OverlayWal` write-ahead log for RPO=0 recovery of buffered delta overlays.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use model::binary::ByteCursor;
 
@@ -26,8 +26,6 @@ pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
         KvOp::Delete(key) => 1usize.checked_add(4)?.checked_add(key.len()),
     }
 }
-
-pub(super) type OverlayEntries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 pub(super) struct OverlayWal {
     ring: Arc<RingWal>,
@@ -57,23 +55,21 @@ impl OverlayWal {
             >= self.ring.data_capacity()
     }
 
-    pub(super) fn open_and_replay(
-        container: &Arc<BlockContainer>,
-    ) -> Result<(Self, OverlayEntries)> {
+    pub(super) fn open_and_replay_each<F>(container: &Arc<BlockContainer>, on_op: F) -> Result<Self>
+    where
+        F: FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    {
         let ring = Arc::clone(container.ring_wal(RingLane::OverlayWal));
-        let (recovered, ring_last_seq) = overlay_wal_ring::replay_ring(&ring)?;
-        Ok((
-            Self {
-                ring,
-                ring_last_seq,
-                ring_buf: Vec::new(),
-                #[cfg(any(test, feature = "test-fast-sync"))]
-                fail_next_checkpoint: false,
-                #[cfg(test)]
-                syncs: 0,
-            },
-            recovered,
-        ))
+        let ring_last_seq = overlay_wal_ring::replay_ring_each(&ring, on_op)?;
+        Ok(Self {
+            ring,
+            ring_last_seq,
+            ring_buf: Vec::new(),
+            #[cfg(any(test, feature = "test-fast-sync"))]
+            fail_next_checkpoint: false,
+            #[cfg(test)]
+            syncs: 0,
+        })
     }
 
     pub(super) fn append_batch(
@@ -164,11 +160,7 @@ impl OverlayWal {
     }
 }
 
-pub(super) fn decode_wal_ops(
-    body: &[u8],
-    op_count: usize,
-    out: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-) -> Result<()> {
+fn validate_wal_ops(body: &[u8], op_count: usize) -> Result<()> {
     let mut cursor = ByteCursor::new(body);
     for _ in 0..op_count {
         let kind = cursor.read_u8()?;
@@ -176,19 +168,42 @@ pub(super) fn decode_wal_ops(
         if key_len > tree::MAX_KEY_BYTES {
             return Err(Error::Corruption("overlay WAL key exceeds limit".into()));
         }
-        let key = cursor.read_slice(key_len)?.to_vec();
-        let value = match kind {
-            0 => None,
+        let _ = cursor.read_slice(key_len)?;
+        match kind {
+            0 => {}
             1 => {
                 let val_len = cursor.read_u32_le()? as usize;
                 if val_len > tree::MAX_VALUE_BYTES {
                     return Err(Error::Corruption("overlay WAL value exceeds limit".into()));
                 }
-                Some(cursor.read_slice(val_len)?.to_vec())
+                let _ = cursor.read_slice(val_len)?;
+            }
+            _ => return Err(Error::Corruption("invalid overlay WAL op tag".into())),
+        }
+    }
+    cursor.finish()?;
+    Ok(())
+}
+
+pub(super) fn decode_wal_ops_each<F>(body: &[u8], op_count: usize, mut on_op: F) -> Result<()>
+where
+    F: FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+{
+    validate_wal_ops(body, op_count)?;
+    let mut cursor = ByteCursor::new(body);
+    for _ in 0..op_count {
+        let kind = cursor.read_u8()?;
+        let key_len = cursor.read_u32_le()? as usize;
+        let key = cursor.read_slice(key_len)?;
+        let value = match kind {
+            0 => None,
+            1 => {
+                let val_len = cursor.read_u32_le()? as usize;
+                Some(cursor.read_slice(val_len)?)
             }
             _ => return Err(Error::Corruption("invalid overlay WAL op tag".into())),
         };
-        out.insert(key, value);
+        on_op(key, value)?;
     }
     cursor.finish()?;
     Ok(())
@@ -371,6 +386,176 @@ mod tests {
         assert_eq!(
             reopened2.get(b"gc/00/000")?.unwrap().as_slice(),
             vec![0u8; 128].as_slice()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn store_open_validates_each_live_overlay_frame_once_across_reopen_checkpoint_and_torn_tail()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::default();
+        let store = create_store(dir.path(), "wal-single-pass.img", 32 << 20, limits.clone());
+        let ring_bounds = store
+            .block_container()
+            .layout()
+            .lane_bounds(RingLane::OverlayWal);
+
+        // Commit 6 distinct live overlay WAL frames (puts, overwrites, and a delete).
+        for i in 0..4u8 {
+            store.put_kv(format!("k/{i}").as_bytes(), &[i + 1; 512])?;
+        }
+        store.commit_kv_ops(
+            &[KvOp::Put(b"k/1", b"overwritten-1"), KvOp::Delete(b"k/2")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        store.put_kv(b"k/5", &[0x55; 6000])?;
+        drop(store);
+
+        let reopened = open_store(dir.path(), "wal-single-pass.img", limits.clone());
+        let ring = reopened.block_container().ring_wal(RingLane::OverlayWal);
+        assert_eq!(ring.scan_passes(), 1, "overlay WAL must be scanned once");
+        assert_eq!(
+            ring.validated_frames(),
+            6,
+            "each live overlay frame must be validated once"
+        );
+        assert_eq!(reopened.get(b"k/0")?.unwrap().as_slice(), &[1u8; 512]);
+        assert_eq!(reopened.get(b"k/1")?.unwrap().as_slice(), b"overwritten-1");
+        assert!(reopened.get(b"k/2")?.is_none());
+        assert_eq!(reopened.get(b"k/3")?.unwrap().as_slice(), &[4u8; 512]);
+        assert_eq!(reopened.get(b"k/5")?.unwrap().as_slice(), &[0x55; 6000]);
+
+        // Checkpoint the WAL, append 4 new frames, and inject a torn tail after frame 4.
+        reopened.flush_delta_overlay()?;
+        reopened.put_kv(b"k/6", b"post-ckpt-6")?;
+        reopened.put_kv(b"k/7", &[0x77; 5000])?;
+        reopened.commit_kv_ops(
+            &[KvOp::Put(b"k/0", b"updated-0"), KvOp::Delete(b"k/3")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        reopened.put_kv(b"k/8", b"post-ckpt-8")?;
+        let used_after_4 = reopened
+            .block_container()
+            .ring_wal(RingLane::OverlayWal)
+            .used_bytes();
+        drop(reopened);
+
+        {
+            use std::os::unix::fs::FileExt;
+            let img_path = dir.path().join("wal-single-pass.img");
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&img_path)?;
+            let torn_offset = ring_bounds.offset + (2 * PAGE_BYTES) as u64 + used_after_4;
+            let mut torn = [0u8; 64];
+            torn[..8].copy_from_slice(model::binary::Magic::VolumeRingWalFrame.as_bytes());
+            torn[8..].fill(0xA5);
+            file.write_all_at(&torn, torn_offset)?;
+            file.sync_all()?;
+        }
+
+        let reopened2 = open_store(dir.path(), "wal-single-pass.img", limits);
+        let ring2 = reopened2.block_container().ring_wal(RingLane::OverlayWal);
+        assert_eq!(ring2.scan_passes(), 1);
+        assert_eq!(ring2.validated_frames(), 4);
+        assert_eq!(reopened2.get(b"k/0")?.unwrap().as_slice(), b"updated-0");
+        assert_eq!(reopened2.get(b"k/1")?.unwrap().as_slice(), b"overwritten-1");
+        assert!(reopened2.get(b"k/2")?.is_none());
+        assert!(reopened2.get(b"k/3")?.is_none());
+        assert_eq!(reopened2.get(b"k/5")?.unwrap().as_slice(), &[0x55; 6000]);
+        assert_eq!(reopened2.get(b"k/6")?.unwrap().as_slice(), b"post-ckpt-6");
+        assert_eq!(reopened2.get(b"k/7")?.unwrap().as_slice(), &[0x77; 5000]);
+        assert_eq!(reopened2.get(b"k/8")?.unwrap().as_slice(), b"post-ckpt-8");
+        Ok(())
+    }
+
+    #[test]
+    fn store_open_bounds_recovery_memory_and_spills_to_group_under_tight_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wide_limits = Limits::default();
+        let tight_limits = Limits::for_memory_budget(Limits::min_memory_bytes() + 512 * 1024)?;
+        let tight_threshold =
+            crate::transaction::delta_overlay::default_flush_threshold_bytes(&tight_limits);
+        let initial_keys = (tight_threshold / (16 * 1024)) + 4;
+        let expected_frames = initial_keys + 2;
+        let store = create_store(
+            dir.path(),
+            "wal-bounded-spill.img",
+            32 << 20,
+            wide_limits.clone(),
+        );
+
+        // Write enough uncheckpointed frames to exceed tight_limits' flush threshold
+        // while staying under wide_limits' threshold so they remain live in the WAL.
+        for i in 0..initial_keys {
+            let key = format!("spill/{i:03}");
+            let val = vec![((i % 250) + 1) as u8; 16 * 1024];
+            store.put_kv(key.as_bytes(), &val)?;
+        }
+        store.commit_kv_ops(
+            &[
+                KvOp::Put(b"spill/000", &[0xEE; 16 * 1024]),
+                KvOp::Delete(b"spill/005"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        store.put_kv(b"spill/last", &[0xAB; 16 * 1024])?;
+        assert!(
+            store
+                .block_container()
+                .ring_wal(RingLane::OverlayWal)
+                .used_bytes() as usize
+                > tight_threshold,
+            "expected uncheckpointed overlay WAL frames exceeding tight threshold before reopen"
+        );
+        drop(store);
+
+        let reopened = open_store(dir.path(), "wal-bounded-spill.img", tight_limits.clone());
+        let ring = reopened.block_container().ring_wal(RingLane::OverlayWal);
+        assert_eq!(ring.scan_passes(), 1);
+        assert_eq!(ring.validated_frames(), expected_frames);
+        assert_eq!(
+            ring.used_bytes(),
+            0,
+            "spilled recovery must checkpoint the overlay WAL"
+        );
+
+        assert_eq!(
+            reopened.get(b"spill/000")?.unwrap().as_slice(),
+            &[0xEE; 16 * 1024]
+        );
+        assert!(reopened.get(b"spill/005")?.is_none());
+        assert_eq!(
+            reopened.get(b"spill/last")?.unwrap().as_slice(),
+            &[0xAB; 16 * 1024]
+        );
+        for i in 1..initial_keys {
+            if i == 5 {
+                continue;
+            }
+            let key = format!("spill/{i:03}");
+            assert_eq!(
+                reopened.get(key.as_bytes())?.unwrap().as_slice(),
+                vec![((i % 250) + 1) as u8; 16 * 1024].as_slice()
+            );
+        }
+        drop(reopened);
+
+        // Reopen again after spill+checkpoint: 0 live frames left, state intact.
+        let reopened2 = open_store(dir.path(), "wal-bounded-spill.img", tight_limits);
+        let ring2 = reopened2.block_container().ring_wal(RingLane::OverlayWal);
+        assert_eq!(ring2.scan_passes(), 1);
+        assert_eq!(ring2.validated_frames(), 0);
+        assert_eq!(
+            reopened2.get(b"spill/000")?.unwrap().as_slice(),
+            &[0xEE; 16 * 1024]
+        );
+        assert!(reopened2.get(b"spill/005")?.is_none());
+        assert_eq!(
+            reopened2.get(b"spill/last")?.unwrap().as_slice(),
+            &[0xAB; 16 * 1024]
         );
         Ok(())
     }
