@@ -10,11 +10,12 @@ use model::{
 };
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
 };
 
 const RING_HEADER_MAGIC: &[u8; 8] = &model::binary::Magic::PoolTelemetryRingHeader.as_8();
-pub(super) const RING_HEADER_BYTES: usize = 72;
+const RING_HEADER_SLOT_BYTES: usize = 80;
+pub(super) const RING_HEADER_BYTES: usize = 2 * RING_HEADER_SLOT_BYTES;
 pub(super) const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
 pub(super) const RECORD_HEADER_BYTES: usize = 56;
 /// Bytes retained between scan chunks so split magic values are not missed.
@@ -25,6 +26,51 @@ pub(super) struct RingHeader {
     pub(super) identity: [u8; 16],
     pub(super) capacity_bytes: u64,
     pub(super) next_seq: u64,
+    pub(super) generation: u64,
+}
+
+impl RingHeader {
+    fn slot_offset(&self) -> u64 {
+        (self.generation % 2) * RING_HEADER_SLOT_BYTES as u64
+    }
+
+    fn advanced(&self, capacity_bytes: u64, next_seq: u64) -> Result<Self> {
+        Ok(Self {
+            identity: self.identity,
+            capacity_bytes,
+            next_seq,
+            generation: self.generation.checked_add(1).ok_or_else(|| {
+                Error::ResourceExhausted("telemetry.ring header generation exhausted".into())
+            })?,
+        })
+    }
+
+    fn reservation(&self) -> Result<Self> {
+        let next_seq = self.next_seq.checked_add(1).ok_or_else(|| {
+            Error::ResourceExhausted("telemetry.ring sequence space exhausted".into())
+        })?;
+        self.advanced(self.capacity_bytes, next_seq)
+    }
+
+    /// Publish to the inactive slot. A failed write or sync leaves the previous
+    /// slot authoritative in memory, so retries cannot overwrite that slot.
+    fn publish(&mut self, file: &mut File, next: Self) -> Result<()> {
+        write_ring_header(file, &next)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub(super) fn recover(
+        &mut self,
+        file: &mut File,
+        capacity_bytes: u64,
+        max_seq: u64,
+    ) -> Result<()> {
+        // A lost tail must not undo sequence reservations, even when earlier
+        // records remain or the configured capacity changes.
+        let next = self.advanced(capacity_bytes, self.next_seq.max(max_seq.saturating_add(1)))?;
+        self.publish(file, next)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,27 +96,18 @@ pub(super) fn validate_ring_payload(payload: &[u8], data_capacity: u64) -> Resul
 
 pub(super) fn append_locked(
     state: &mut RingState,
-    capacity_bytes: u64,
     data_capacity: u64,
     timestamp_ms: u64,
     payload: &[u8],
 ) -> Result<u64> {
     let rec_len = (RECORD_HEADER_BYTES + payload.len()) as u64;
-    let seq = state.next_seq;
+    let seq = state.header.next_seq;
     let hdr = encode_record_header(seq, timestamp_ms, payload)?;
     // Reserve the sequence durably before any record bytes become visible.
     // Even a failed/partial append may leave a valid record for a later scan,
     // so its sequence must not be reused by a subsequent append.
-    state.next_seq = seq.checked_add(1).ok_or_else(|| {
-        Error::ResourceExhausted("telemetry.ring sequence space exhausted".into())
-    })?;
-    write_ring_header(
-        &mut state.file,
-        state.identity,
-        capacity_bytes,
-        state.next_seq,
-    )?;
-    state.file.sync_data()?;
+    let reserved = state.header.reservation()?;
+    state.header.publish(&mut state.file, reserved)?;
 
     if state.write_pos + rec_len > data_capacity {
         // Zero-fill trailing tail gap (<= 64 KiB) before wrapping to offset 0.
@@ -101,53 +138,74 @@ pub(super) fn append_locked(
     state.write_pos += rec_len;
     let end_abs = RING_HEADER_BYTES as u64 + state.write_pos;
     if end_abs > state.file_len {
-        state.file_len = end_abs.min(capacity_bytes);
+        state.file_len = end_abs.min(state.header.capacity_bytes);
     }
 
     state.file.sync_data()?;
     Ok(seq)
 }
 
-pub(super) fn write_ring_header(
-    file: &mut File,
-    identity: [u8; 16],
-    capacity_bytes: u64,
-    next_seq: u64,
-) -> Result<()> {
-    let buf = encode_ring_header(&RingHeader {
-        identity,
-        capacity_bytes,
-        next_seq,
-    });
-    file.seek(SeekFrom::Start(0))?;
+pub(super) fn write_ring_header(file: &mut File, header: &RingHeader) -> Result<()> {
+    let buf = encode_ring_header(header);
+    file.seek(SeekFrom::Start(header.slot_offset()))?;
     file.write_all(&buf)?;
+    file.sync_data()?;
     Ok(())
 }
 
 pub(super) fn read_ring_header(file: &mut File) -> Result<RingHeader> {
-    let mut buf = [0u8; RING_HEADER_BYTES];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut buf)?;
-    decode_ring_header(&buf)
+    let first = read_header_slot(file, 0)?;
+    let second = read_header_slot(file, RING_HEADER_SLOT_BYTES as u64)?;
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            let (older, newer) = if a.generation < b.generation {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if older.identity != newer.identity || older.next_seq > newer.next_seq {
+                return Err(Error::corruption(
+                    "inconsistent telemetry.ring header slots",
+                ));
+            }
+            Ok(newer)
+        }
+        (Some(header), None) | (None, Some(header)) => Ok(header),
+        (None, None) => Err(Error::corruption("no valid telemetry.ring header slot")),
+    }
+}
+
+fn read_header_slot(file: &mut File, offset: u64) -> Result<Option<RingHeader>> {
+    let mut buf = [0u8; RING_HEADER_SLOT_BYTES];
+    file.seek(SeekFrom::Start(offset))?;
+    match file.read_exact(&mut buf) {
+        Ok(()) => Ok(decode_ring_header(&buf)
+            .ok()
+            .filter(|header| header.slot_offset() == offset)),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn encode_ring_header(header: &RingHeader) -> Vec<u8> {
-    let mut body = [0u8; 32];
+    let mut body = [0u8; 40];
     body[..16].copy_from_slice(&header.identity);
     body[16..24].copy_from_slice(&header.capacity_bytes.to_le_bytes());
-    body[24..].copy_from_slice(&header.next_seq.to_le_bytes());
+    body[24..32].copy_from_slice(&header.next_seq.to_le_bytes());
+    body[32..].copy_from_slice(&header.generation.to_le_bytes());
     seal_blake3_frame(RING_HEADER_MAGIC, &body)
 }
 
 fn decode_ring_header(bytes: &[u8]) -> Result<RingHeader> {
-    let body = verify_blake3_frame(bytes, RING_HEADER_MAGIC, 32)?;
-    if body.len() != 32 {
+    let body = verify_blake3_frame(bytes, RING_HEADER_MAGIC, 40)?;
+    if body.len() != 40 {
         return Err(Error::corruption("invalid telemetry.ring header length"));
     }
     let header = RingHeader {
         identity: read_bytes(&body[..16])?,
         capacity_bytes: read_u64_le(&body[16..24])?,
-        next_seq: read_u64_le(&body[24..])?,
+        next_seq: read_u64_le(&body[24..32])?,
+        generation: read_u64_le(&body[32..])?,
     };
     if header.next_seq == 0
         || !(MIN_TELEMETRY_RING_CAPACITY_BYTES as u64..=TELEMETRY_RING_CAPACITY_BYTES as u64)
@@ -156,6 +214,17 @@ fn decode_ring_header(bytes: &[u8]) -> Result<RingHeader> {
         return Err(Error::corruption("invalid telemetry.ring header metadata"));
     }
     Ok(header)
+}
+
+#[cfg(test)]
+pub(super) fn interrupt_reservation_for_test(state: &mut RingState) -> Result<()> {
+    let next = state.header.reservation()?;
+    let encoded = encode_ring_header(&next);
+    state.file.seek(SeekFrom::Start(next.slot_offset()))?;
+    // Persist the new metadata body but leave the previous checksum in place.
+    state.file.write_all(&encoded[..encoded.len() - 32])?;
+    state.file.sync_data()?;
+    Ok(())
 }
 
 fn encode_record_header(
@@ -336,10 +405,48 @@ mod tests {
                 identity: [7; 16],
                 capacity_bytes: MIN_TELEMETRY_RING_CAPACITY_BYTES as u64,
                 next_seq: 42,
+                generation: 17,
             },
             |header| Ok(encode_ring_header(header)),
             decode_ring_header,
         );
         model::binary::contract::assert_rejects_legacy_json(decode_ring_header);
+    }
+
+    #[test]
+    fn interrupted_reservation_recovers_latest_committed_slot() {
+        for generation in [0, 1] {
+            let mut file = tempfile::tempfile().unwrap();
+            let previous = RingHeader {
+                identity: [7; 16],
+                capacity_bytes: MIN_TELEMETRY_RING_CAPACITY_BYTES as u64,
+                next_seq: 41,
+                generation,
+            };
+            let committed = previous.reservation().unwrap();
+            let next = committed.reservation().unwrap();
+            let encoded = encode_ring_header(&next);
+            assert_eq!(encoded.len(), RING_HEADER_SLOT_BYTES);
+            write_ring_header(&mut file, &committed).unwrap();
+
+            // Interrupt an overwrite of either slot at every byte boundary.
+            // The previously committed reservation must survive independently
+            // of which slot is active and whether record bytes exist.
+            for prefix in 0..=encoded.len() {
+                write_ring_header(&mut file, &previous).unwrap();
+                file.seek(SeekFrom::Start(next.slot_offset())).unwrap();
+                file.write_all(&encoded[..prefix]).unwrap();
+                let recovered = read_ring_header(&mut file).unwrap();
+                assert_eq!(
+                    &recovered,
+                    if prefix == encoded.len() {
+                        &next
+                    } else {
+                        &committed
+                    },
+                    "generation {generation}, prefix {prefix}"
+                );
+            }
+        }
     }
 }

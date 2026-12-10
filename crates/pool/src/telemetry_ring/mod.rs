@@ -6,7 +6,8 @@ mod codec;
 mod scan;
 
 use codec::{
-    RING_HEADER_BYTES, append_locked, read_ring_header, validate_ring_payload, write_ring_header,
+    RING_HEADER_BYTES, RingHeader, append_locked, read_ring_header, validate_ring_payload,
+    write_ring_header,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -58,9 +59,8 @@ pub struct RingInspection {
 
 pub(super) struct RingState {
     pub(super) file: File,
-    pub(super) identity: [u8; 16],
+    header: RingHeader,
     pub(super) write_pos: u64,
-    pub(super) next_seq: u64,
     pub(super) file_len: u64,
 }
 
@@ -110,28 +110,35 @@ impl TelemetryRingBuffer {
             file_len = capacity_bytes as u64;
         }
 
-        let (identity, write_pos, next_seq) = if file_len < RING_HEADER_BYTES as u64 {
+        let (header, write_pos) = if file_len < RING_HEADER_BYTES as u64 {
+            // No record area remains, and a truncation into the header could
+            // have removed the newest reservation. Start a new incarnation.
             let mut identity = [0u8; 16];
             getrandom::fill(&mut identity).map_err(Error::backend)?;
+            let header = RingHeader {
+                identity,
+                capacity_bytes: capacity_bytes as u64,
+                next_seq: 1,
+                generation: 0,
+            };
+            file.set_len(0)?;
+            write_ring_header(&mut file, &header)?;
             file.set_len(RING_HEADER_BYTES as u64)?;
             file_len = RING_HEADER_BYTES as u64;
-            (identity, 0u64, 1u64)
+            (header, 0)
         } else {
-            // A full but invalid header cannot identify which records were
-            // committed. Never assign its surviving records a fresh identity.
-            let header = read_ring_header(&mut file)?;
+            // With neither slot valid, retained records cannot be attributed
+            // to an incarnation. Never give those records a new identity.
+            let mut header = read_ring_header(&mut file)?;
             let (scan_stats, max_seq, max_end_abs) =
                 scan_ring_metadata(&mut file, file_len, capacity_bytes as u64)?;
             recovery_stats.recovered_records = scan_stats.recovered_records;
             recovery_stats.corrupted_tails_skipped = scan_stats.corrupted_tails_skipped;
 
             let write_pos = max_end_abs.map_or(0, |end| end - RING_HEADER_BYTES as u64);
-            // A lost tail must not undo sequence reservations, even when
-            // earlier records remain or the configured capacity changes.
-            let next_seq = header.next_seq.max(max_seq.saturating_add(1));
-            (header.identity, write_pos, next_seq)
+            header.recover(&mut file, capacity_bytes as u64, max_seq)?;
+            (header, write_pos)
         };
-        write_ring_header(&mut file, identity, capacity_bytes as u64, next_seq)?;
         file.sync_all()?;
         model::fs::sync_dir(dir)?;
 
@@ -142,9 +149,8 @@ impl TelemetryRingBuffer {
             recovery_stats,
             state: Mutex::new(RingState {
                 file,
-                identity,
+                header,
                 write_pos,
-                next_seq,
                 file_len,
             }),
         })
@@ -154,10 +160,10 @@ impl TelemetryRingBuffer {
     /// recorded capacity. No creation, truncation, or recovery writes occur.
     ///
     /// A live writer is not locked: this is a best-effort, checksum-validated
-    /// view, not an atomic snapshot. Report invalid headers, invalid lengths,
+    /// view, not an atomic snapshot. Report invalid metadata, invalid lengths,
     /// I/O failures and observable concurrent appends instead of repairing the
-    /// file. A partially overwritten record may be skipped before the writer
-    /// publishes its new header; corruption counts describe the observed scan.
+    /// file. A partially overwritten record may be skipped after the writer
+    /// reserves its sequence; corruption counts describe the observed scan.
     pub fn inspect(path: impl AsRef<Path>, max_records: usize) -> Result<RingInspection> {
         let path = path.as_ref();
         // Reject non-regular paths before opening (e.g. a FIFO could block).
@@ -190,9 +196,7 @@ impl TelemetryRingBuffer {
         let latest_seq = recent_records
             .last()
             .map_or(max_seq, |r| max_seq.max(r.seq));
-        if header.identity != after.identity
-            || header.capacity_bytes != after.capacity_bytes
-            || header.next_seq != after.next_seq
+        if header != after
             || file.metadata()?.len() != file_len
             || (header.next_seq != u64::MAX && latest_seq >= header.next_seq)
         {
@@ -222,25 +226,24 @@ impl TelemetryRingBuffer {
     }
 
     pub fn next_seq(&self) -> Result<u64> {
-        Ok(self.state.lock().next_seq)
+        Ok(self.state.lock().header.next_seq)
     }
 
     /// Persisted identity of this ring incarnation, unchanged by tail recovery.
     pub(crate) fn identity(&self) -> [u8; 16] {
-        self.state.lock().identity
+        self.state.lock().header.identity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interrupt_reservation_for_test(&self) -> Result<()> {
+        codec::interrupt_reservation_for_test(&mut self.state.lock())
     }
 
     /// Append a bounded record, wrapping cleanly over oldest records when reaching the ceiling.
     pub fn append(&self, timestamp_ms: u64, payload: &[u8]) -> Result<u64> {
         validate_ring_payload(payload, self.data_capacity)?;
         let mut state = self.state.lock();
-        append_locked(
-            &mut state,
-            self.capacity_bytes as u64,
-            self.data_capacity,
-            timestamp_ms,
-            payload,
-        )
+        append_locked(&mut state, self.data_capacity, timestamp_ms, payload)
     }
 
     /// Non-blocking append that uses `try_lock` and returns `Ok(None)` if contended.
@@ -249,14 +252,7 @@ impl TelemetryRingBuffer {
         let Some(mut state) = self.state.try_lock() else {
             return Ok(None);
         };
-        append_locked(
-            &mut state,
-            self.capacity_bytes as u64,
-            self.data_capacity,
-            timestamp_ms,
-            payload,
-        )
-        .map(Some)
+        append_locked(&mut state, self.data_capacity, timestamp_ms, payload).map(Some)
     }
 
     /// Read up to `max_records` newest valid records in chronological `seq` order.
@@ -330,6 +326,21 @@ fn read_filtered(
 mod tests {
     use super::*;
 
+    fn write_test_headers(file: &mut File, identity: [u8; 16], capacity: u64, next_seq: u64) {
+        for generation in [0, 1] {
+            write_ring_header(
+                file,
+                &RingHeader {
+                    identity,
+                    capacity_bytes: capacity,
+                    next_seq,
+                    generation,
+                },
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn telemetry_ring_inspection_uses_recorded_capacity_and_preserves_live_writer() {
         let dir = tempfile::tempdir().unwrap();
@@ -380,7 +391,7 @@ mod tests {
             MIN_TELEMETRY_RING_CAPACITY_BYTES as u64 - 1,
             TELEMETRY_RING_CAPACITY_BYTES as u64 + 1,
         ] {
-            write_ring_header(&mut file, [7; 16], capacity, 1).unwrap();
+            write_test_headers(&mut file, [7; 16], capacity, 1);
             let before = model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap();
             assert!(matches!(
                 TelemetryRingBuffer::inspect(&path, 1),
@@ -391,13 +402,12 @@ mod tests {
                 before
             );
         }
-        write_ring_header(
+        write_test_headers(
             &mut file,
             [7; 16],
             MIN_TELEMETRY_RING_CAPACITY_BYTES as u64,
             1,
-        )
-        .unwrap();
+        );
         file.set_len(MIN_TELEMETRY_RING_CAPACITY_BYTES as u64 + 1)
             .unwrap();
         let before = model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap();
@@ -461,16 +471,15 @@ mod tests {
             TelemetryRingBuffer::open_with_capacity(dir.path(), MIN_TELEMETRY_RING_CAPACITY_BYTES)
                 .unwrap();
         ring.append(1, b"pending").unwrap();
-        // Simulate the deterministic on-disk state between writing the record and publishing
-        // the next sequence in the header, without relying on thread timing.
+        // Manufacture inconsistent metadata that does not reserve the
+        // retained record's sequence, without relying on thread timing.
         let mut file = OpenOptions::new().write(true).open(ring.path()).unwrap();
-        write_ring_header(
+        write_test_headers(
             &mut file,
             ring.identity(),
             MIN_TELEMETRY_RING_CAPACITY_BYTES as u64,
             1,
-        )
-        .unwrap();
+        );
         let before = model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap();
         assert!(matches!(
             TelemetryRingBuffer::inspect(ring.path(), 1),
