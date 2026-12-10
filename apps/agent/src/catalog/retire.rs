@@ -340,17 +340,21 @@ mod tests {
         assert!(catalog.records.load("share/gamma-share")?.is_none());
 
         // Container name can be cleanly recreated once retirement completes.
-        let recreated = catalog.create(Create {
+        let recreated = create_bucket(&catalog, "alpha-bucket")?;
+        assert_ne!(recreated.dataset, bucket.dataset);
+        Ok(())
+    }
+
+    fn create_bucket(catalog: &Catalog, name: &str) -> Result<contracts::containers::Container> {
+        catalog.create(Create {
             kind: Kind::Bucket,
-            name: "alpha-bucket".into(),
+            name: name.into(),
             read_only: false,
             uid: None,
             gid: None,
             mode: None,
             creation_token: None,
-        })?;
-        assert_ne!(recreated.dataset, bucket.dataset);
-        Ok(())
+        })
     }
 
     fn enqueue_deferred_commit(
@@ -410,27 +414,10 @@ mod tests {
         let (mut owner, mut approval, mut catalog) = open_catalog(&img)?;
 
         // 1. Live unrelated bucket that receives fresh deferred decisions at every boundary.
-        let live_bucket = catalog.create(Create {
-            kind: Kind::Bucket,
-            name: "live-bucket".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?;
-        let live_ds = DatasetId(live_bucket.dataset);
+        let live_ds = DatasetId(create_bucket(&catalog, "live-bucket")?.dataset);
 
         // 2. Retiring bucket: deferred commit (object deleted before bucket delete) + deferred abort.
-        let retiring_bucket = catalog.create(Create {
-            kind: Kind::Bucket,
-            name: "retiring-bucket".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?;
+        let retiring_bucket = create_bucket(&catalog, "retiring-bucket")?;
         let b_ds = DatasetId(retiring_bucket.dataset);
         enqueue_deferred_commit(&owner, b_ds, "deleted-after-deferred", b"bucket-body")?;
         owner.user_objects().delete_object(
@@ -522,16 +509,7 @@ mod tests {
         )?);
         let (owner, approval, catalog) = open_catalog(&img)?;
 
-        let live_bucket = catalog.create(Create {
-            kind: Kind::Bucket,
-            name: "corrupt-live".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?;
-        let live_ds = DatasetId(live_bucket.dataset);
+        let live_ds = DatasetId(create_bucket(&catalog, "corrupt-live")?.dataset);
         let (_, receipt) = enqueue_deferred_commit(&owner, live_ds, "k", b"live-missing-stage")?;
 
         // Simulate unexplained missing blob state on a live (non-retiring) dataset.
@@ -549,6 +527,87 @@ mod tests {
                 Err(e) => format!("{e:?}"),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn registry_retirement_partial_outbox_drain_preserves_payload_until_empty() -> Result<()> {
+        use contracts::DecisionOutbox;
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("retire-partial-outbox.img");
+        drop(pool::Pool::create_image(
+            &img,
+            32 << 20,
+            volume::Limits::default(),
+        )?);
+        let (owner, approval, catalog) = open_catalog(&img)?;
+        let live_ds = DatasetId(create_bucket(&catalog, "live-partial")?.dataset);
+        let seed = |owner: &pool::approval::Owner, ds: DatasetId, tag: &str| -> Result<usize> {
+            for i in 0..(RETIRE_KV_BATCH + 2) {
+                enqueue_deferred_commit(owner, ds, &format!("{tag}-{i}"), b"reg-body")?;
+            }
+            enqueue_deferred_abort(owner, ds, &format!("{tag}-abort"), b"reg-abort")?;
+            owner.pool().blob().dataset_key_count(ds)
+        };
+
+        // 1. Partial-drain boundary + reopen: first bounded step leaves 3 retiring + 1 live entry and all blobs intact.
+        let reg_reopen = DatasetId(9001);
+        let blobs_before = seed(&owner, reg_reopen, "r1")?;
+        assert!(blobs_before > 0);
+        enqueue_deferred_commit(&owner, live_ds, "live-before-reopen", b"live-body")?;
+        catalog.retire_registry_dataset(reg_reopen)?;
+        assert!(catalog.retire_step_once()?);
+        let rem = owner.pool().metadata().scan_outbox(None, 128)?;
+        let ds_of = |d: &model::OperationDecision| match d {
+            model::OperationDecision::Pending(u) | model::OperationDecision::Aborted(u) => {
+                u.dataset_id
+            }
+            model::OperationDecision::Committed(c) => c.dataset_id,
+        };
+        assert_eq!(rem.iter().filter(|e| ds_of(e) == reg_reopen).count(), 3);
+        assert_eq!(rem.iter().filter(|e| ds_of(e) == live_ds).count(), 1);
+        assert_eq!(
+            owner.pool().blob().dataset_key_count(reg_reopen)?,
+            blobs_before
+        );
+        drop((catalog, approval, owner));
+        let (owner, _approval, catalog) = open_catalog(&img)?;
+        assert!(owner.pool().metadata().scan_outbox(None, 128)?.is_empty());
+        while catalog.retire_step_once()? {}
+        assert!(owner.pool().dataset_residual_counts(reg_reopen)?.is_zero());
+
+        // 2. Successive bounded steps without reopening: payload reclamation starts only after outbox is empty.
+        let reg_seq = DatasetId(9002);
+        let seq_blobs = seed(&owner, reg_seq, "r2")?;
+        enqueue_deferred_commit(&owner, live_ds, "live-seq", b"live-body")?;
+        catalog.retire_registry_dataset(reg_seq)?;
+        assert!(catalog.retire_step_once()?);
+        assert_eq!(owner.pool().blob().dataset_key_count(reg_seq)?, seq_blobs);
+        assert!(
+            owner
+                .pool()
+                .metadata()
+                .has_dataset_outbox_entries(reg_seq)?
+        );
+        assert!(catalog.retire_step_once()?);
+        assert_eq!(owner.pool().blob().dataset_key_count(reg_seq)?, seq_blobs);
+        assert!(
+            !owner
+                .pool()
+                .metadata()
+                .has_dataset_outbox_entries(reg_seq)?
+        );
+        assert!(
+            owner
+                .pool()
+                .metadata()
+                .has_dataset_outbox_entries(live_ds)?
+        );
+        assert!(catalog.retire_step_once()?);
+        assert!(owner.pool().blob().dataset_key_count(reg_seq)? < seq_blobs);
+        while catalog.retire_step_once()? {}
+        assert!(owner.pool().dataset_residual_counts(reg_seq)?.is_zero());
         Ok(())
     }
 }
