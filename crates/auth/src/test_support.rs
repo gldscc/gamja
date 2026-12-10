@@ -38,6 +38,8 @@ pub(crate) struct CountingMemTable {
     pub scan_calls: AtomicUsize,
     pub fail_next_write: AtomicBool,
     pub fail_next_transact: AtomicBool,
+    pub last_get_projection: parking_lot::Mutex<Option<String>>,
+    pub last_query_projection: parking_lot::Mutex<Option<String>>,
 }
 
 impl CountingMemTable {
@@ -52,6 +54,14 @@ impl CountingMemTable {
     pub fn list_calls(&self) -> usize {
         self.query_calls.load(Ordering::Acquire) + self.scan_calls.load(Ordering::Acquire)
     }
+
+    pub fn last_get_projection(&self) -> Option<String> {
+        self.last_get_projection.lock().clone()
+    }
+
+    pub fn last_query_projection(&self) -> Option<String> {
+        self.last_query_projection.lock().clone()
+    }
 }
 
 impl TablePort for CountingMemTable {
@@ -63,6 +73,7 @@ impl TablePort for CountingMemTable {
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.get_calls.fetch_add(1, Ordering::AcqRel);
+        *self.last_get_projection.lock() = req.projection_expr.clone();
         self.inner.get_item(req)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
@@ -73,6 +84,7 @@ impl TablePort for CountingMemTable {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.query_calls.fetch_add(1, Ordering::AcqRel);
+        *self.last_query_projection.lock() = req.projection_expr.clone();
         self.inner.query(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {

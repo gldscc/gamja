@@ -65,12 +65,11 @@ pub(crate) struct AuthKeyPage {
     pub next_cursor: Option<String>,
 }
 
-/// Epoch-indexed record returned by GSI `by_epoch` incremental sync queries.
+/// Epoch-indexed metadata entry returned by GSI `by_epoch` incremental sync queries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EpochRecord {
     pub key: String,
     pub epoch: u64,
-    pub value: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -264,7 +263,7 @@ impl AuthTable {
             table_id,
             key: self.table_key(key),
             consistent_read: true,
-            projection_expr: None,
+            projection_expr: Some("val".to_owned()),
             expr_attr_names: BTreeMap::new(),
         })?;
         resp.item.map(Self::take_value).transpose()
@@ -463,7 +462,7 @@ impl AuthTable {
                 ]),
             },
             filter: None,
-            projection_expr: None,
+            projection_expr: Some("full_key, epoch".to_owned()),
             expr_attr_names: BTreeMap::new(),
             consistent_read: false,
             scan_index_forward: true,
@@ -471,19 +470,12 @@ impl AuthTable {
             exclusive_start_key: None,
         })?;
         let mut out = Vec::with_capacity(resp.items.len());
-        for item in resp.items {
-            if let (
-                Some(AttributeValue::S(key)),
-                Some(AttributeValue::N(ep)),
-                Some(AttributeValue::B(val)),
-            ) = (item.get("full_key"), item.get("epoch"), item.get("val"))
+        for mut item in resp.items {
+            if let Some(AttributeValue::N(ep)) = item.get("epoch")
                 && let Ok(epoch) = ep.parse::<u64>()
+                && let Some(AttributeValue::S(key)) = item.remove("full_key")
             {
-                out.push(EpochRecord {
-                    key: key.clone(),
-                    epoch,
-                    value: val.clone(),
-                });
+                out.push(EpochRecord { key, epoch });
             }
         }
         Ok(out)
@@ -507,65 +499,4 @@ fn infer_ttl_secs(kind: AuthTableKind, key: &str, bytes: &[u8]) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::CountingMemTable;
-    use std::sync::{Arc, atomic::Ordering};
-
-    #[test]
-    fn indexed_prefix_listing_uses_primary_and_by_key_gsi_with_zero_scans() -> Result<()> {
-        let counting = Arc::new(CountingMemTable::default());
-        let client = counting.into_client();
-        let sessions = AuthTable::new(client, AuthTableKind::Sessions);
-
-        for (k, v) in [
-            ("auth/v1/master", b"m".as_slice()),
-            ("auth/v1/session/s1", b"1".as_slice()),
-            ("auth/v1/session/s2", b"2".as_slice()),
-            ("auth/v1/credential/c1", b"3".as_slice()),
-            ("auth/v1/static/ak1", b"4".as_slice()),
-        ] {
-            sessions.save(k, v)?;
-        }
-
-        // Single-partition prefix routes to primary `(pk, sk)` QueryReq.
-        let sess_page = sessions.list("auth/v1/session/", None, 10)?;
-        assert_eq!(
-            sess_page.keys,
-            vec![
-                "auth/v1/session/s1".to_owned(),
-                "auth/v1/session/s2".to_owned()
-            ]
-        );
-        assert_eq!(sess_page.next_cursor, None);
-
-        // Cross-partition `"auth/v1/"` prefix routes to GSI `by_key` with cursor pagination.
-        let p1 = sessions.list("auth/v1/", None, 2)?;
-        assert_eq!(
-            p1.keys,
-            vec![
-                "auth/v1/credential/c1".to_owned(),
-                "auth/v1/master".to_owned(),
-            ]
-        );
-        assert_eq!(p1.next_cursor.as_deref(), Some("auth/v1/master"));
-
-        let p2 = sessions.list("auth/v1/", p1.next_cursor.as_deref(), 10)?;
-        assert_eq!(
-            p2.keys,
-            vec![
-                "auth/v1/session/s1".to_owned(),
-                "auth/v1/session/s2".to_owned(),
-                "auth/v1/static/ak1".to_owned(),
-            ]
-        );
-        assert_eq!(p2.next_cursor, None);
-
-        // Empty prefix also queries GSI `by_key` without any ScanReq.
-        let all = sessions.list("", None, 10)?;
-        assert_eq!(all.keys.len(), 5);
-        assert!(counting.query_calls.load(Ordering::Acquire) >= 4);
-        assert_eq!(counting.scan_calls.load(Ordering::Acquire), 0);
-        Ok(())
-    }
-}
+mod tests;

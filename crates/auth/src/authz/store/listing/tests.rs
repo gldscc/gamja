@@ -58,3 +58,30 @@ fn secondary_record_pages_reread_each_key() -> Result<()> {
     assert_eq!(counting.read_calls(), 2);
     Ok(())
 }
+
+#[test]
+fn list_policy_changes_since_epoch_projects_key_and_epoch_only() -> Result<()> {
+    let counting = Arc::new(CountingMemTable::default());
+    let store = AuthzStore::new(counting.into_client(), Default::default())?;
+    store.authz.apply(&[
+        crate::table_store::AuthRecordMutation::put(
+            super::super::ns_key("a"),
+            crate::table_store::RecordCondition::Missing,
+            vec![b'x'; 256],
+        )
+        .with_epoch(1),
+        crate::table_store::AuthRecordMutation::put(
+            super::super::ns_key("b"),
+            crate::table_store::RecordCondition::Missing,
+            vec![b'y'; 256],
+        )
+        .with_epoch(4),
+    ])?;
+    let changes = store.list_policy_changes_since_epoch(1, 10)?;
+    assert_eq!(changes, vec![(super::super::ns_key("b"), 4)]);
+    assert_eq!(
+        counting.last_query_projection().as_deref(),
+        Some("full_key, epoch")
+    );
+    Ok(())
+}
