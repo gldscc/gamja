@@ -6,6 +6,8 @@
 //! `cargo nextest run`.
 #![forbid(unsafe_code)]
 
+#[path = "architecture/catalog_epoch_guards.rs"]
+mod catalog_epoch_guards;
 #[path = "architecture/meta_guards.rs"]
 mod meta_guards;
 #[path = "architecture/parity_guards.rs"]

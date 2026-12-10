@@ -13,6 +13,14 @@ const RETIRE_PAYLOAD_BATCH: usize = 32;
 const RETIRE_KV_BATCH: usize = 64;
 
 impl Catalog {
+    /// Commit `retire/*` bookkeeping through the epoch-advancing catalog write path. Retirement
+    /// records never enter `active`, so this replica's cache observes its own commit.
+    fn commit_retire(&self, changes: Vec<KvMutation>) -> Result<()> {
+        let committed = self.records.commit(|_| Ok(changes))?;
+        self.observe_commit(&committed);
+        Ok(())
+    }
+
     pub(in crate::catalog) fn owning_owner(
         &self,
         dataset: DatasetId,
@@ -38,7 +46,7 @@ impl Catalog {
             phase: RetirePhase::DrainPayload,
             after: None,
         };
-        self.records.apply(&[put_kv(key, encode(&record)?)])?;
+        self.commit_retire(vec![put_kv(key, encode(&record)?)])?;
         if let Ok(owner) = self.owning_owner(dataset) {
             owner.pool().evict_dataset_caches(dataset);
         }
@@ -81,26 +89,26 @@ impl Catalog {
                         let next_orphan = fs.reap_orphans(retired.after, RETIRE_PAYLOAD_BATCH)?;
                         if next_orphan.is_some() {
                             retired.after = next_orphan;
-                            self.records.save(key, &encode(&retired)?)?;
+                            self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                             return Ok(true);
                         }
                         let drained = fs.drain_for_retirement_batch(RETIRE_PAYLOAD_BATCH)?;
                         if drained > 0 {
                             retired.after = None;
-                            self.records.save(key, &encode(&retired)?)?;
+                            self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                             return Ok(true);
                         }
                     }
                     retired.after = None;
                     retired.phase = RetirePhase::PurgeMetadata;
-                    self.records.save(key, &encode(&retired)?)?;
+                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                 } else {
                     let obj_drained = pool.drain_dataset_objects_batch(ds, RETIRE_PAYLOAD_BATCH)?;
                     let blob_drained = pool.purge_dataset_blobs_batch(ds, RETIRE_PAYLOAD_BATCH)?;
                     if obj_drained == 0 && blob_drained == 0 {
                         retired.phase = RetirePhase::PurgeMetadata;
                     }
-                    self.records.save(key, &encode(&retired)?)?;
+                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                 }
             }
             RetirePhase::PurgeMetadata => {
@@ -114,7 +122,7 @@ impl Catalog {
                             RetirePhase::Finalize
                         };
                 }
-                self.records.save(key, &encode(&retired)?)?;
+                self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
             }
             RetirePhase::PurgeFilesystem => {
                 self.remove_file_entry(ds.0);
@@ -122,7 +130,7 @@ impl Catalog {
                 if fs_deleted == 0 {
                     retired.phase = RetirePhase::Finalize;
                 }
-                self.records.save(key, &encode(&retired)?)?;
+                self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
             }
             RetirePhase::Finalize => {
                 self.remove_file_entry(ds.0);
@@ -134,7 +142,7 @@ impl Catalog {
                 if !residuals.is_zero() {
                     retired.phase = RetirePhase::DrainPayload;
                     retired.after = None;
-                    self.records.save(key, &encode(&retired)?)?;
+                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                     return Ok(true);
                 }
                 let mut changes = vec![KvMutation {
@@ -150,7 +158,7 @@ impl Catalog {
                     });
                 }
                 self.microstore_router.unpin_dataset(ds)?;
-                self.records.apply(&changes)?;
+                self.commit_retire(changes)?;
             }
         }
         Ok(true)

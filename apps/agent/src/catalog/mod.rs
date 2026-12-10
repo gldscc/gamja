@@ -5,6 +5,9 @@ mod branch;
 mod branch_router;
 mod branch_rpc;
 mod directory;
+mod epoch;
+#[cfg(test)]
+mod epoch_tests;
 mod kv_store;
 mod retire;
 mod routing;
@@ -35,7 +38,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -51,7 +54,7 @@ fn load_or_init_control(
     config: &AgentConfig,
     is_follower: bool,
 ) -> Result<ControlRecord> {
-    let mut control: ControlRecord = if let Some(raw) = records.load("control")? {
+    let mut control: ControlRecord = if let Some(raw) = records.load(kv_store::CONTROL_KEY)? {
         decode(&raw)?
     } else {
         let initial = ControlRecord {
@@ -61,11 +64,7 @@ fn load_or_init_control(
             epoch: 0,
         };
         if !is_follower {
-            records.apply(&[KvMutation {
-                key: "control".into(),
-                condition: KvCondition::Missing,
-                value: Some(encode(&initial)?),
-            }])?;
+            records.init_control(&initial)?;
         }
         initial
     };
@@ -78,7 +77,10 @@ fn load_or_init_control(
         if control.root_dataset.is_none() {
             control.root_dataset = Some(nfs.dataset);
             if !is_follower {
-                records.save("control", &encode(&control)?)?;
+                control = records.commit(|c| {
+                    c.root_dataset = Some(nfs.dataset);
+                    Ok(Vec::new())
+                })?;
             }
         }
     }
@@ -111,6 +113,9 @@ pub struct Catalog {
     pub(in crate::catalog) mutation: Mutex<()>,
     pub(in crate::catalog) gates: [Gate; 64],
     pub(in crate::catalog) epoch: AtomicU64,
+    /// `true` while `active` was last built in Follower mode (which skips `creating` records),
+    /// so a promoted replica rebuilds once as Primary and resolves them (#893).
+    pub(in crate::catalog) loaded_as_follower: AtomicBool,
     pub(in crate::catalog) root_nfs_dataset: Option<u64>,
     pub(in crate::catalog) buckets_enabled: bool,
     pub(in crate::catalog) shares_enabled: bool,
@@ -146,6 +151,7 @@ impl Catalog {
             mutation: Mutex::new(()),
             gates: std::array::from_fn(|_| Gate::default()),
             epoch: AtomicU64::new(control.epoch),
+            loaded_as_follower: AtomicBool::new(is_follower),
             root_nfs_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
             buckets_enabled: config.datasets.buckets_enabled,
             shares_enabled: config.datasets.shares_enabled,
@@ -223,52 +229,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn reload_active_containers(&self, is_follower: bool) -> Result<()> {
-        let mut next = ActiveSet::default();
-        for phase in ["active", "creating"] {
-            let mut after = None;
-            loop {
-                let (keys, next_cursor) = self.records.list("active/", after.as_deref(), 128)?;
-                for key in keys {
-                    self.recover_container_entry(&mut next, &key, phase, is_follower)?;
-                }
-                after = next_cursor;
-                if after.is_none() {
-                    break;
-                }
-            }
-        }
-        let _guard = self.active_write.lock();
-        self.active.store(Arc::new(next));
-        Ok(())
-    }
-
-    pub(in crate::catalog) fn refresh_from_store_if_stale(&self) -> Result<()> {
-        let Some(raw) = self.records.load("control")? else {
-            return Ok(());
-        };
-        let control: ControlRecord = decode(&raw)?;
-        if control.epoch == self.epoch.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _mutation = self.mutation.lock();
-        self.refresh_from_store_locked()
-    }
-
-    pub(in crate::catalog) fn refresh_from_store_locked(&self) -> Result<()> {
-        let Some(raw) = self.records.load("control")? else {
-            return Ok(());
-        };
-        let control: ControlRecord = decode(&raw)?;
-        if control.epoch == self.epoch.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        self.reload_active_containers(self.pool.runtime().is_follower())?;
-        self.epoch.store(control.epoch, Ordering::Release);
-        Ok(())
-    }
-
-    fn recover_container_entry(
+    pub(in crate::catalog) fn recover_container_entry(
         &self,
         target: &mut ActiveSet,
         key: &str,
@@ -317,7 +278,9 @@ impl Catalog {
                 return Err(error);
             }
             record.phase = "active".into();
-            self.records.save(&primary, &encode(&record)?)?;
+            let bytes = encode(&record)?;
+            self.records
+                .commit(|_| Ok(vec![kv_store::put_kv(primary.clone(), bytes)]))?;
         }
         if record.container.kind == Kind::Share {
             self.filesystem(&record.container)?;
@@ -335,7 +298,7 @@ impl Catalog {
     fn seed(&self, c: Container) -> Result<()> {
         let k = container_key(c.kind, &c.name);
         if self.records.load(&k)?.is_none() {
-            self.records.apply(&[
+            let record = [
                 KvMutation {
                     key: k.clone(),
                     condition: KvCondition::Missing,
@@ -348,7 +311,8 @@ impl Catalog {
                     })?),
                 },
                 kv_store::put_kv(format!("active/{k}"), k.into_bytes()),
-            ])?;
+            ];
+            self.records.commit(|_| Ok(record.into()))?;
         }
         Ok(())
     }
