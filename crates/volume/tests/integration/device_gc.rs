@@ -85,6 +85,13 @@ fn reader_pin_and_store_drain_gate_reuse_and_preserve_tree_overflow_and_maintena
             store.drain(Duration::ZERO).is_err() && store.collect_segments(|_, _| Ok(())).is_err()
         );
         drop(pinned);
+        // Idle after a timed-out drain is not a completed drain: offline collection waits for
+        // a successful retry that settles the overlay and commits the Group.
+        assert!(matches!(
+            store.collect_segments(|_, _| unreachable!()),
+            Err(Error::ResourceExhausted(ref m)) if m.as_ref() == Store::OFFLINE_REQUIRES_DRAIN
+        ));
+        store.drain(Duration::from_secs(1)).unwrap();
         store
             .collect_segments(|source, _| {
                 assert_eq!(&source.get(b"large")?.unwrap()[..], &vec![9; 20000]);

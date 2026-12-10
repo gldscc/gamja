@@ -27,14 +27,18 @@ impl Maintenance<'_> {
     }
 }
 impl Store {
-    pub fn maintenance<T>(
-        &self,
-        operation: impl FnOnce(&mut Maintenance<'_>) -> Result<T>,
-    ) -> Result<T> {
+    /// Rejection text for every offline entry point invoked before drain settlement succeeded.
+    pub const OFFLINE_REQUIRES_DRAIN: &'static str =
+        "offline maintenance requires a completed Store drain";
+
+    /// The single offline admission gate shared by maintenance, drained collection and
+    /// geometry maintenance. It admits only after `drain` settled the WAL overlay and committed
+    /// the Group, and holds the exclusive writer slot so no drain or callback can interleave.
+    pub(in crate::transaction) fn admit_offline(&self) -> Result<Permit> {
         let mut admission = self.inner.lock_admission()?;
-        if !admission.draining || !admission.is_idle() {
+        if !admission.drained || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
-                "maintenance requires fully drained Store".into(),
+                Self::OFFLINE_REQUIRES_DRAIN.into(),
             ));
         }
         if self.is_fenced() {
@@ -42,7 +46,14 @@ impl Store {
         }
         admission.writers = 1;
         drop(admission);
-        let _permit = Permit::new(self.inner.clone(), Kind::Writer);
+        Ok(Permit::new(self.inner.clone(), Kind::Writer))
+    }
+
+    pub fn maintenance<T>(
+        &self,
+        operation: impl FnOnce(&mut Maintenance<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let _permit = self.admit_offline()?;
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
         let mut group = self.inner.lock_group()?;
