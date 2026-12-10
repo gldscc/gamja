@@ -125,14 +125,7 @@ impl Authority {
     }
     pub async fn logout(&self, cookie: &str, csrf: &str) -> Result<()> {
         let _permit = self.enter()?;
-        let (key, session, raw) = self.session(cookie).await?;
-        if !self.verify_signature(
-            "csrf",
-            session.csrf.as_bytes(),
-            &self.signature("csrf", csrf.as_bytes()),
-        ) {
-            return Err(Error::Unauthorized);
-        }
+        let (key, _, raw) = self.checked_session(cookie, Some(csrf)).await?;
         self.delete_counted(Kind::Session, &key, &raw).await?;
         self.bump_revocation_epoch_async().await?;
         Ok(())

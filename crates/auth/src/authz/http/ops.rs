@@ -24,24 +24,18 @@ use http_body_util::Full;
 use model::{Error, Result};
 use std::collections::BTreeMap;
 
-pub(super) struct CallerAuth {
+pub(crate) struct CallerAuth {
     pub(super) actor: ActorAuthority,
     pub(super) principal: Option<Principal>,
 }
 
 impl Authority {
-    pub(super) async fn authorize_authz_route_authenticated(
+    pub(crate) async fn authorize_authz_route_authenticated(
         &self,
         cookie: &str,
         csrf: Option<&str>,
     ) -> Result<CallerAuth> {
-        let (_, session, _) = self.session(cookie).await?;
-        if let Some(csrf_token) = csrf {
-            let actual = self.signature("csrf", csrf_token.as_bytes());
-            if !self.verify_signature("csrf", session.csrf.as_bytes(), &actual) {
-                return Err(Error::Unauthorized);
-            }
-        }
+        let (_, session, _) = self.checked_session(cookie, csrf).await?;
         match session.principal {
             crate::session::Principal::LocalAdmin => {
                 if self
