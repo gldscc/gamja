@@ -7,6 +7,7 @@ use crate::{
     storage::{self, RegistryTables},
     wire::{self, Error, Reply, Result},
 };
+use bytes::Bytes;
 use contracts::{ObjectService, table::PlatformTableClient};
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming};
@@ -408,10 +409,13 @@ impl Gateway {
     }
 }
 
-pub(crate) async fn manifest_bytes(body: Incoming, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn manifest_bytes<B>(body: B, limit: usize) -> Result<Bytes>
+where
+    B: BodyExt,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     streaming::http::collect_limited_body(body, limit)
         .await
-        .map(|bytes| bytes.to_vec())
         .map_err(|err| Error::new(err.request_status(), "SIZE_INVALID", err.message()))
 }
 
@@ -421,8 +425,62 @@ pub(crate) use tests::test_state;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream;
+    use http_body_util::{Full, StreamBody};
+    use hyper::body::Frame;
     use model::{ObjectCondition, ObjectInfo, ObjectPage};
     use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn manifest_bytes_preserves_contiguous_allocation_at_limit() {
+        let payload = Bytes::from(vec![0x42; 2 * 1024 * 1024]);
+        let collected = manifest_bytes(Full::new(payload.clone()), payload.len())
+            .await
+            .unwrap();
+        assert_eq!(collected, payload);
+        assert_eq!(collected.as_ptr(), payload.as_ptr());
+
+        let empty = manifest_bytes(Full::new(Bytes::new()), 0).await.unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manifest_bytes_enforces_known_and_streamed_size_limits() {
+        let body = StreamBody::new(stream::iter([
+            Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(b"ab"))),
+            Ok(Frame::data(Bytes::from_static(b"c"))),
+        ]));
+        assert_eq!(
+            manifest_bytes(body, 3).await.unwrap(),
+            Bytes::from_static(b"abc")
+        );
+
+        let known = Full::new(Bytes::from_static(b"abcd"));
+        let streamed = StreamBody::new(stream::iter([
+            Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(b"abc"))),
+            Ok(Frame::data(Bytes::from_static(b"d"))),
+        ]));
+        for err in [
+            manifest_bytes(known, 3).await.unwrap_err(),
+            manifest_bytes(streamed, 3).await.unwrap_err(),
+        ] {
+            assert_eq!(err.status, 413);
+            assert_eq!(err.code, "SIZE_INVALID");
+            assert_eq!(err.message, "HTTP body exceeds size limit");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_bytes_rejects_failed_stream_after_partial_body() {
+        let body = StreamBody::new(stream::iter([
+            Ok(Frame::data(Bytes::from_static(b"abc"))),
+            Err(std::io::Error::other("broken body")),
+        ]));
+        let err = manifest_bytes(body, 4).await.unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "SIZE_INVALID");
+        assert_eq!(err.message, "HTTP body stream failed");
+    }
 
     struct NoopObjects;
     impl ObjectService for NoopObjects {
