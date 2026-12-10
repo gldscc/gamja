@@ -64,7 +64,7 @@ impl SqsPort for SqsEngine {
             };
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
             let lifecycle = self.queue_lifecycle_lock(&pk);
-            let lc_guard = lifecycle.read();
+            let lc_guard = lifecycle.state.read();
             if *lc_guard == crate::engine::QueueLifecycle::Deleting {
                 return Err(SqsError::new(
                     contracts::sqs::SqsErrorCode::QueueDeletedRecently,
