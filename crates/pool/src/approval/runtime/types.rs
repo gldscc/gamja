@@ -1,7 +1,6 @@
 use crate::{
     Files, Pool, SharedPool, block as pool_block, files_approval as files, object_approval as s3,
 };
-use bytes::Bytes;
 use contracts::files::FileAttributes;
 use contracts::{
     admission::Credit,
@@ -43,7 +42,11 @@ pub(in crate::approval) enum Action {
     Files(Arc<Files>, Box<files::Mutation>, FileCheck, bool),
     FileCommit(Arc<Files>, u64, u64, u32),
     Put(Box<s3::Mutation>, EpochCheck),
-    TableKvBatch(u64, Bytes, Arc<std::sync::atomic::AtomicBool>),
+    TableKvBatch(
+        u64,
+        crate::approval::table_kv::ValidatedTableKvBatch,
+        Arc<std::sync::atomic::AtomicBool>,
+    ),
 }
 
 pub(in crate::approval) enum Control {
