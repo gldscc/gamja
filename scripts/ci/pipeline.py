@@ -3,12 +3,14 @@
 
 Subcommands:
   check-workflow   Verify crate-group coverage, the LPT plan (spread, partitions) and the ci.yml
-                   job topology (expanded PR job count <= 12, required names, one shared test
-                   archive, no Rust compilation in any `test (N)` job).
-  plan             Print the LPT plan for the five `test (N)` jobs, or one job with --job.
-  build-archive    Compile every workspace test binary and MSA binary ONCE (the `build` job) into
-                   the nextest archive that every `test (N)` job downloads.
-  run-job          Run one `test (N)` job from the shared archive: its crate units (whole packages
+                   job topology (expanded PR job count <= 12, required names, one per-shard test
+                   archive per `test (N)` job, no Rust compilation in any `test (N)` job).
+  plan             Print the LPT plan for the five `test (N)` jobs, or one job with --job (from
+                   the plan the `build` job shipped with --plan-file).
+  build-archive    Compile every workspace test binary and MSA binary ONCE (the `build` job), then
+                   archive each `test (N)` job's binaries into its own nextest archive from the
+                   LPT plan and prove every test binary landed exactly where the plan runs it.
+  run-job          Run one `test (N)` job from its shard archive: its crate units (whole packages
                    or nextest partition shards) under both the fast and the durability profiles,
                    plus the deploy and metrics units when the plan assigns them. Rust compilation
                    is fenced off by a failing `RUSTC` sentinel.
@@ -134,18 +136,28 @@ FIXED_UNITS = (DEPLOY_UNIT, METRICS_UNIT)
 # unsharded list.
 SPLIT_THRESHOLD_SECS = 90.0
 
-# Shared build -> test hand-off (#934). The `build` job compiles once and uploads ARCHIVE_ARTIFACT
-# holding the nextest archive plus the dashboard UI dist the dashboard tests read at runtime; the
-# paths are workspace-relative so one download into the workspace restores them in place.
+# Per-shard build -> test hand-off (#934, #976). The `build` job compiles once, computes the LPT
+# plan once, and stages one workspace overlay per test job under SHARD_STAGE_DIR/test-<N>: that
+# job's nextest archive (only its own test binaries, `archive_filterset`), the plan it was cut
+# from (PLAN_FILE) and the runtime files its units read (RUNTIME_FILES). Each overlay is
+# uploaded as `test-archive-<N>`; `test (N)` downloads only its own into the workspace, which
+# restores ARCHIVE_FILE and PLAN_FILE at their workspace-relative paths, and runs the shipped
+# plan instead of re-deriving it.
 ARCHIVE_ARTIFACT = "test-archive"
+ARCHIVE_ARTIFACT_YML = ARCHIVE_ARTIFACT + "-${{ matrix.job }}"
 ARCHIVE_FILE = "target/ci-archive/gamja-tests.tar.zst"
+PLAN_FILE = "target/ci-archive/plan.json"
+SHARD_STAGE_DIR = "target/ci-shards"
+# nextest tool-config name carrying each shard's `archive.include` (lower priority than
+# .config/nextest.toml, which therefore must not set `archive.include` itself).
+ARCHIVE_TOOL = "gamja-ci"
 # Single-compression archive tuning (#976): cargo-nextest compresses the archive once with zstd;
 # ci.yml uploads it with `compression-level: 0` (guarded by `validate_workflow_ssot`). Level 6 +
 # `--zstd-long` (128 MiB window, within zstd's default decode limit) deduplicates repeated crates
 # and staged binaries across the tar stream.
 ARCHIVE_ZSTD_LEVEL = 6
 ARCHIVE_ZSTD_ARGS: tuple[str, ...] = ("--zstd-level", str(ARCHIVE_ZSTD_LEVEL), "--zstd-long")
-CI_BINS_DIR = "target/ci-bins"  # plain `cargo build --bins` copies, archived via archive.include
+CI_BINS_DIR = "target/ci-bins"  # plain `cargo build --bins` copies, archived via ARCHIVE_INCLUDES
 UI_DIST_DIRS = ("crates/dashboard/ui/dist-user", "crates/dashboard/ui/dist-admin")
 
 # Tokens that mean Rust compilation; none may appear in the `test` job or in run-job commands.
@@ -187,7 +199,9 @@ REPORT_RETENTION_DAYS = 30
 #   `-E "default() & (<packages>)"` under profile.durability (`all() - profile.fast`), each over
 #   a disjoint package set (or the disjoint `count:k/N` shards of one package) whose union is
 #   the workspace. Hence the union of all test jobs equals the unsharded run.
-METRICS_TEST_FILTER = "package(bench) & binary(ci_metrics)"
+METRICS_PACKAGE = "bench"
+METRICS_BINARY = "ci_metrics"
+METRICS_TEST_FILTER = f"package({METRICS_PACKAGE}) & binary({METRICS_BINARY})"
 
 # Plain `cargo build --workspace --bins` outputs the `build` job stages into CI_BINS_DIR (the
 # workspace test build later re-links some of them with dev-dependency features) for deploy.py
@@ -213,9 +227,32 @@ STAGED_BINARIES: tuple[str, ...] = (
     "gamja-ci-metrics",
 )
 
+# What each test job's shard archive carries beyond its own test binaries (and the non-test
+# binaries of their packages, which nextest adds itself), keyed by archive key (a package, or
+# METRICS_UNIT / DEPLOY_UNIT). ARCHIVE_INCLUDES are `target`-relative nextest `archive.include`
+# paths: the `gamja` MSA E2E tests spawn every MSA binary next to their own executable
+# (`sibling_bin`), and the deploy and metrics units read the CI_BINS_DIR copies. RUNTIME_FILES are workspace-relative
+# directories copied into the shard overlay: the dashboard tests read the UI dist at runtime.
+ARCHIVE_INCLUDES: dict[str, tuple[str, ...]] = {
+    "gamja": tuple(f"debug/{b}" for b in STAGED_BINARIES if b != "gamja-ci-metrics"),
+    DEPLOY_UNIT: (CI_BINS_DIR.removeprefix("target/"),),
+    METRICS_UNIT: (CI_BINS_DIR.removeprefix("target/"),),
+}
+RUNTIME_FILES: dict[str, tuple[str, ...]] = {"dashboard": UI_DIST_DIRS}
+
 
 def report_artifact_name(attempt: int | str, job: int | str) -> str:
     return f"{REPORT_ARTIFACT}-{attempt}-{job}"
+
+
+def shard_artifact_name(job: int) -> str:
+    return f"{ARCHIVE_ARTIFACT}-{job}"
+
+
+def shard_stage_dir(job: int) -> str:
+    """Workspace-relative overlay of test (job): uploading it as the artifact root and
+    downloading into the workspace restores every file at its workspace-relative path."""
+    return f"{SHARD_STAGE_DIR}/test-{job}"
 
 
 def runner_cpus() -> int:
@@ -526,6 +563,108 @@ def verify_partitions(
     return errors
 
 
+# --------------------------------------------------------------------------- shard archives
+
+
+def unit_archive_key(unit: str) -> str:
+    """Which binaries a unit runs: its package's (whole or `count:k/N` shard), the metrics
+    binary (METRICS_UNIT) or none of them (DEPLOY_UNIT, which reads CI_BINS_DIR only)."""
+    return unit if unit in FIXED_UNITS else str(unit_package(unit))
+
+
+def binary_archive_key(binary_id: str, binary_name: str) -> str:
+    """The archive key of one nextest test binary (`<package>[::<target>]`): METRICS_TEST_FILTER
+    binaries belong to the metrics unit, every other binary to its package."""
+    package = binary_id.split("::", 1)[0]
+    return METRICS_UNIT if (package, binary_name) == (METRICS_PACKAGE, METRICS_BINARY) else package
+
+
+def archive_filterset(units: list[str]) -> str:
+    """The nextest `archive -E` filterset of one test job: exactly the binaries its units run.
+
+    Package units take their package minus the metrics binary (fast runs exclude it and
+    durability never selects it, `validate_metrics_partition`); the metrics unit takes only the
+    metrics binary. A job that runs no test binary archives none.
+    """
+    packages = sorted({unit_archive_key(u) for u in units} - set(FIXED_UNITS))
+    parts: list[str] = []
+    if packages:
+        parts.append(f"({package_filter_expr(packages)}) - ({METRICS_TEST_FILTER})")
+    if METRICS_UNIT in units:
+        parts.append(f"({METRICS_TEST_FILTER})")
+    return " | ".join(f"({p})" for p in parts) if parts else "none()"
+
+
+def _shard_extras(units: list[str], table: dict[str, tuple[str, ...]]) -> list[str]:
+    keys = {unit_archive_key(u) for u in units}
+    return sorted({path for key in keys for path in table.get(key, ())})
+
+
+def shard_archive_spec(units: list[str]) -> dict[str, Any]:
+    """Everything one test job's shard carries, derived from its plan units only."""
+    return {
+        "filterset": archive_filterset(units),
+        "includes": _shard_extras(units, ARCHIVE_INCLUDES),
+        "runtime_files": _shard_extras(units, RUNTIME_FILES),
+    }
+
+
+def archive_tool_config(includes: list[str]) -> str:
+    """nextest tool config (`--tool-config-file gamja-ci:<path>`) holding a shard's includes."""
+    rows = "".join(f'  {{ path = "{p}", relative-to = "target", on-missing = "error" }},\n' for p in includes)
+    return f"[profile.default]\narchive.include = [\n{rows}]\n"
+
+
+def archive_owners(plan: dict[str, Any]) -> dict[str, list[int]]:
+    """Archive key -> the 1-based test jobs whose shard archive must hold its binaries: one job
+    for a whole package or the metrics unit, the N distinct jobs of a `count:k/N` split."""
+    owners: dict[str, list[int]] = {}
+    for job, units in enumerate(plan["assignments"], start=1):
+        for key in sorted({unit_archive_key(u) for u in units} - {DEPLOY_UNIT}):
+            owners.setdefault(key, []).append(job)
+    return owners
+
+
+def archive_partition_errors(
+    plan: dict[str, Any], built: dict[str, str], archived: list[set[str]]
+) -> list[str]:
+    """Prove the shard archives partition the built test binaries along `plan`.
+
+    `built` maps every workspace test binary id to its binary name (`nextest list --list-type
+    binaries-only`); `archived[j-1]` is the binary ids in test (j)'s archive. Every binary must
+    sit in exactly the archives of the jobs that run it (`archive_owners`): exactly one for a
+    whole package or the metrics binary, each of the N jobs for a split package; no archive may
+    hold a binary that was not built.
+    """
+    errors: list[str] = []
+    if len(archived) != len(plan["assignments"]):
+        errors.append(f"{len(archived)} shard archives for {len(plan['assignments'])} test jobs")
+    owners = archive_owners(plan)
+    for binary_id in sorted(built):
+        key = binary_archive_key(binary_id, built[binary_id])
+        expected = owners.get(key, [])
+        got = [j for j, ids in enumerate(archived, start=1) if binary_id in ids]
+        if not expected:
+            errors.append(f"test binary `{binary_id}` ({key}) is run by no test job")
+        elif got != expected:
+            errors.append(f"test binary `{binary_id}` ({key}) archived in jobs {got}, plan runs it in {expected}")
+    for job, ids in enumerate(archived, start=1):
+        for binary_id in sorted(ids - set(built)):
+            errors.append(f"test ({job}) archive holds `{binary_id}`, which the build did not produce")
+    return errors
+
+
+def validate_archive_config(nextest_toml_text: str) -> list[str]:
+    """`archive.include` is per shard (ARCHIVE_INCLUDES via ARCHIVE_TOOL): a repo-level one would
+    override every shard's tool config and ship the MSA binaries in all five archives."""
+    if re.search(r"^\s*archive\.include\s*=|^\s*\[profile\.[^\]]+\.archive\]", nextest_toml_text, re.MULTILINE):
+        return [
+            ".config/nextest.toml must not set `archive.include`: shard archives carry their own "
+            "includes (`pipeline.py ARCHIVE_INCLUDES`)"
+        ]
+    return []
+
+
 def validate_metrics_partition(nextest_toml_text: str, durability_filter_text: str) -> list[str]:
     errors: list[str] = []
     if METRICS_TEST_FILTER in durability_filter_text or "binary(ci_metrics)" in durability_filter_text:
@@ -735,14 +874,22 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     if counts.get("test") != TEST_JOBS:
         errors.append(f"ci.yml `test` must expand to exactly {TEST_JOBS} checks")
     if not re.search(r"^    needs:\s*\[build\]\s*$", test, re.MULTILINE):
-        errors.append("ci.yml `test` must need exactly `[build]` (the shared test archive)")
+        errors.append("ci.yml `test` must need exactly `[build]` (its shard archive)")
     for token in COMPILE_TOKENS:
         if token in test:
             errors.append(f"ci.yml `test` must not compile Rust (found `{token}`)")
 
     downloads = _action_steps(ci_yml_text, "actions/download-artifact")
-    if len(downloads) != 1 or line_owner.get(downloads[0][0]) != "test" or downloads[0][1].get("name") != ARCHIVE_ARTIFACT:
-        errors.append(f"ci.yml must download artifacts exactly once: `{ARCHIVE_ARTIFACT}` in `test`")
+    if (
+        len(downloads) != 1
+        or line_owner.get(downloads[0][0]) != "test"
+        or downloads[0][1].get("name") != ARCHIVE_ARTIFACT_YML
+        or downloads[0][1].get("path") != "${{ github.workspace }}"
+    ):
+        errors.append(
+            f"ci.yml must download artifacts exactly once: `{ARCHIVE_ARTIFACT_YML}` into "
+            "`${{ github.workspace }}` in `test` (each job fetches only its own shard)"
+        )
 
     for token, why in (
         ("--retries", "retries weaken gates"),
@@ -813,12 +960,17 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
                 f"ci.yml line {line}: run-job report artifact must be named "
                 f"`{REPORT_ARTIFACT_YML}` (one per attempt, read by `measure`), got `{name}`"
             )
-    for name, owner_job in ((REPORT_ARTIFACT_YML, "test"), (BUILD_REPORT_ARTIFACT_YML, "build"), (ARCHIVE_ARTIFACT, "build")):
+    shard_names = [shard_artifact_name(j) for j in range(1, TEST_JOBS + 1)]
+    for name, owner_job in (
+        (REPORT_ARTIFACT_YML, "test"),
+        (BUILD_REPORT_ARTIFACT_YML, "build"),
+        *((n, "build") for n in shard_names),
+    ):
         found = uploads.get(name, [])
         if len(found) != 1 or line_owner.get(found[0][0]) != owner_job:
             errors.append(f"ci.yml `{owner_job}` must upload exactly one `{name}` artifact")
             continue
-        if name == ARCHIVE_ARTIFACT:
+        if name in shard_names:
             continue
         retention = found[0][1].get("retention-days", "")
         if not retention.isdigit() or int(retention) < REPORT_RETENTION_DAYS:
@@ -826,18 +978,23 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
                 f"ci.yml `{name}` must keep `retention-days: {REPORT_RETENTION_DAYS}` or more so "
                 "earlier attempts stay downloadable after reruns"
             )
-    archive = uploads.get(ARCHIVE_ARTIFACT, [])
-    if archive and line_owner.get(archive[0][0]) == "build":
-        start = archive[0][0]
-        tail = "\n".join(ci_yml_text.splitlines()[start : start + 14])
-        for path in (ARCHIVE_FILE, *UI_DIST_DIRS):
-            if path not in tail:
-                errors.append(f"ci.yml `{ARCHIVE_ARTIFACT}` upload must carry `{path}`")
-        if archive[0][1].get("compression-level") != "0":
+    stray = sorted(n for n in uploads if n.startswith(ARCHIVE_ARTIFACT) and n not in shard_names)
+    if stray:
+        errors.append(f"ci.yml must not upload a shared test archive ({', '.join(stray)}): one `{ARCHIVE_ARTIFACT}-<N>` per shard")
+    for job, name in enumerate(shard_names, start=1):
+        found = uploads.get(name, [])
+        if len(found) != 1:
+            continue
+        fields = found[0][1]
+        if fields.get("path") != shard_stage_dir(job):
+            errors.append(f"ci.yml `{name}` upload must carry exactly `path: {shard_stage_dir(job)}` (the shard overlay)")
+        if fields.get("compression-level") != "0":
             errors.append(
-                f"ci.yml `{ARCHIVE_ARTIFACT}` upload must set `compression-level: 0` "
+                f"ci.yml `{name}` upload must set `compression-level: 0` "
                 "(the .tar.zst nextest archive is already compressed)"
             )
+        if fields.get("if-no-files-found") != "error":
+            errors.append(f"ci.yml `{name}` upload must set `if-no-files-found: error`")
     return errors
 
 
@@ -928,12 +1085,14 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     errors: list[str] = []
     errors.extend(validate_crate_groups(packages))
     errors.extend(verify_partitions(plan, packages, timings))
+    nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
     errors.extend(
         validate_metrics_partition(
-            (repo_root / ".config/nextest.toml").read_text(encoding="utf-8"),
+            nextest_toml,
             (repo_root / ".config/nextest.durability.filter").read_text(encoding="utf-8"),
         )
     )
+    errors.extend(validate_archive_config(nextest_toml))
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     smoke_edge = (repo_root / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
     cargo_toml = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
@@ -953,9 +1112,22 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     return 0
 
 
+def load_shard_plan(path: pathlib.Path, job: int) -> dict[str, Any]:
+    """The plan the `build` job cut test (job)'s archive from (`build-archive` writes it into
+    every shard as PLAN_FILE). Test jobs run it as shipped and never re-derive the LPT plan."""
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    if plan.get("job") != job or len(plan.get("assignments", [])) != TEST_JOBS:
+        raise SystemExit(f"{path}: shard plan is for test ({plan.get('job')}), not test ({job})")
+    return plan
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
-    timings = load_timings(pathlib.Path(args.timings))
-    plan = plan_test_jobs(timings)
+    if args.plan_file:
+        if args.job is None:
+            raise SystemExit("--plan-file needs --job")
+        plan = load_shard_plan(pathlib.Path(args.plan_file), args.job)
+    else:
+        plan = plan_test_jobs(load_timings(pathlib.Path(args.timings)))
     if args.job is None:
         print(json.dumps(plan, indent=2))
         return 0
@@ -1118,23 +1290,73 @@ def _unit_tag(unit: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "-", unit)
 
 
+def archived_binaries(archive: pathlib.Path) -> set[str]:
+    """Test binary ids in a nextest archive (its `binaries-metadata.json` member)."""
+    member = "target/nextest/binaries-metadata.json"
+    out = subprocess.run(
+        ["tar", "--zstd", "-xOf", str(archive), member],
+        check=True, capture_output=True,
+    ).stdout
+    return set(json.loads(out)["rust-binaries"])
+
+
+def built_binaries(list_json: pathlib.Path) -> dict[str, str]:
+    """Binary id -> binary name of every built test binary (`nextest list --list-type binaries-only`)."""
+    data = json.loads(list_json.read_text(encoding="utf-8"))
+    return {bid: meta["binary-name"] for bid, meta in data["rust-binaries"].items()}
+
+
 def cmd_build_archive(args: argparse.Namespace) -> int:
-    """The `build` job: compile once and write the archive every `test (N)` job runs from.
+    """The `build` job: compile once, then write one archive per `test (N)` job.
 
     1. `cargo build --workspace --bins` and stage the plain binaries into CI_BINS_DIR (deploy.py
        and metrics.py read them; the test build below re-links some with dev features).
-    2. `cargo nextest archive --workspace`: every test binary plus `archive.include` (the
-       `target/debug` MSA binaries the `gamja` E2E tests spawn and CI_BINS_DIR).
+    2. `cargo nextest list --workspace --list-type binaries-only` compiles every test binary
+       once and lists them.
+    3. From the one LPT plan (`plan_test_jobs`), every test job gets a workspace overlay under
+       `shard_stage_dir(N)`: `cargo nextest archive -E <archive_filterset>` with its
+       ARCHIVE_INCLUDES (a fresh build, so the five archives only filter and compress, in
+       parallel), PLAN_FILE, and its RUNTIME_FILES.
+    4. `archive_partition_errors` proves every built test binary sits in exactly the archives
+       of the jobs the plan runs it in.
     """
     workspace = pathlib.Path(args.workspace).resolve()
     cpus = runner_cpus()
     env = {**os.environ, "CARGO_BUILD_JOBS": str(cpus)}
     runner = JobRunner()
     cpu0, t0 = read_proc_stat(), time.monotonic()
-    archive = workspace / ARCHIVE_FILE
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    archive.unlink(missing_ok=True)
+    plan = plan_test_jobs(load_timings(pathlib.Path(args.timings)))
+    stage_root = workspace / SHARD_STAGE_DIR
+    shutil.rmtree(stage_root, ignore_errors=True)
+    work = workspace / "target" / "ci-archive"
+    work.mkdir(parents=True, exist_ok=True)
+    binaries_json = work / "binaries.json"
+    specs = [shard_archive_spec(units) for units in plan["assignments"]]
+    archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
     failed: list[str] = []
+    proof: list[str] = []
+
+    def archive_shard(job: int) -> int:
+        spec, archive = specs[job - 1], archives[job - 1]
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        tool_cfg = work / f"archive-include-{job}.toml"
+        tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
+        rc = runner.phase(
+            f"archive test ({job})",
+            ["cargo", "nextest", "archive", "--locked", "--workspace", "--config-file", args.config_file,
+             "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
+             "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
+            env=env,
+            cwd=str(workspace),
+        )
+        if rc != 0:
+            return rc
+        overlay = workspace / shard_stage_dir(job)
+        (overlay / PLAN_FILE).write_text(json.dumps({"job": job, **plan}, indent=2) + "\n", encoding="utf-8")
+        for rel in spec["runtime_files"]:
+            shutil.copytree(workspace / rel, overlay / rel)
+        return 0
+
     if runner.phase("build bins", ["cargo", "build", "--locked", "--workspace", "--bins"], env=env, cwd=str(workspace)) != 0:
         failed.append("build bins")
     else:
@@ -1143,41 +1365,57 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         staged.mkdir(parents=True)
         for b in STAGED_BINARIES:
             shutil.copy2(workspace / "target" / "debug" / b, staged / b)
-        rc = runner.phase(
-            "build+archive tests",
-            ["cargo", "nextest", "archive", "--locked", "--workspace", "--config-file", args.config_file,
-             "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
+        if runner.phase(
+            "build tests",
+            ["cargo", "nextest", "list", "--locked", "--workspace", "--config-file", args.config_file,
+             "--list-type", "binaries-only", "--message-format", "json"],
             env=env,
             cwd=str(workspace),
-        )
-        if rc != 0:
-            failed.append("build+archive tests")
+            stdout_path=str(binaries_json),
+        ) != 0:
+            failed.append("build tests")
+    if not failed:
+        results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in range(1, TEST_JOBS + 1)])
+        failed.extend(sorted(name for name, rc in results.items() if rc != 0))
+    if not failed:
+        try:
+            proof = archive_partition_errors(plan, built_binaries(binaries_json), [archived_binaries(a) for a in archives])
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            proof = [f"cannot read the built or archived binary lists: {exc}"]
+        for err in proof:
+            print(f"ARCHIVE PARTITION PROOF FAILED: {err}", file=sys.stderr)
+        if proof:
+            failed.append("archive partition proof")
     cpu, iowait = cpu_delta(cpu0, read_proc_stat())
+    shard_bytes = [a.stat().st_size if a.is_file() else 0 for a in archives]
     report = {
         "job": "build",
-        "units": ["archive"],
+        "units": [f"archive test ({j})" for j in range(1, TEST_JOBS + 1)],
         "runner_cpus": cpus,
         "wall_secs": round(time.monotonic() - t0, 1),
         "planned_load_secs": "n/a",
         "work_cpu_pct": cpu,
         "work_iowait_pct": iowait,
-        "archive_bytes": archive.stat().st_size if archive.is_file() else 0,
+        "archive_bytes": sum(shard_bytes),
+        "shard_archive_bytes": shard_bytes,
+        "shard_filtersets": [spec["filterset"] for spec in specs],
+        "archive_partition_errors": proof,
         "phases": runner.phases,
         "failed": failed,
     }
     pathlib.Path(args.report_out).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(args.report_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    write_job_summary(report, title=f"build: nextest archive ({report['archive_bytes'] / 2**20:.0f} MiB)")
+    mib = " / ".join(f"{b / 2**20:.0f}" for b in shard_bytes)
+    write_job_summary(report, title=f"build: per-shard nextest archives ({mib} MiB)")
     return 1 if failed else 0
 
 
 def cmd_run_job(args: argparse.Namespace) -> int:
-    timings = load_timings(pathlib.Path(args.timings))
-    plan = plan_test_jobs(timings)
+    workspace = pathlib.Path(args.workspace).resolve()
+    plan = load_shard_plan(workspace / PLAN_FILE, args.job)
     units = plan["assignments"][args.job - 1]
     packages = sorted(u for u in units if unit_package(u) is not None and unit_partition(u) is None)
     shards = sorted(u for u in units if unit_partition(u) is not None)
-    workspace = pathlib.Path(args.workspace).resolve()
     temp = pathlib.Path(args.temp_dir).resolve()
     temp.mkdir(parents=True, exist_ok=True)
     bin_dir = workspace / CI_BINS_DIR
@@ -1586,21 +1824,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--job", type=int, choices=range(1, TEST_JOBS + 1), default=None)
     p_pl.add_argument("--github-output", action="store_true")
     p_pl.add_argument("--timings", default=str(TIMINGS_PATH))
+    p_pl.add_argument("--plan-file", default=None, help=f"the shard plan the build shipped ({PLAN_FILE})")
     p_pl.set_defaults(func=cmd_plan)
 
-    p_ba = sub.add_parser("build-archive", help="Compile once into the shared nextest test archive")
+    p_ba = sub.add_parser("build-archive", help="Compile once into one nextest archive per test job")
     p_ba.add_argument("--workspace", required=True)
     p_ba.add_argument("--report-out", required=True)
     p_ba.add_argument("--config-file", default=".config/nextest.toml")
+    p_ba.add_argument("--timings", default=str(TIMINGS_PATH))
     p_ba.set_defaults(func=cmd_build_archive)
 
-    p_rj = sub.add_parser("run-job", help="Run one test job's units from the shared archive")
+    p_rj = sub.add_parser("run-job", help="Run one test job's units from its shard archive")
     p_rj.add_argument("--job", type=int, required=True, choices=range(1, TEST_JOBS + 1))
     p_rj.add_argument("--workspace", required=True)
     p_rj.add_argument("--temp-dir", required=True)
     p_rj.add_argument("--report-out", required=True)
     p_rj.add_argument("--config-file", default=".config/nextest.toml")
-    p_rj.add_argument("--timings", default=str(TIMINGS_PATH))
     p_rj.set_defaults(func=cmd_run_job)
 
     p_par = sub.add_parser("parallel", help="Run independent commands concurrently")
