@@ -1,3 +1,4 @@
+use super::active::{ControlRecord, decode, encode};
 use contracts::{
     containers::UploadActivity,
     storage::{KvBatchOp, KvDurabilityPort},
@@ -11,6 +12,8 @@ use std::{
     sync::{Arc, Weak},
 };
 
+/// Catalog `control` row key; written only by [`CatalogKv::init_control`] and [`CatalogKv::commit`].
+pub(super) const CONTROL_KEY: &str = "control";
 const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 const MAX_CATALOG_VALUE_BYTES: usize = 4096;
 
@@ -102,10 +105,6 @@ impl CatalogKv {
         snapshot.get_with(&full, Self::decode_inline)
     }
 
-    pub(super) fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.apply(&[put_kv(key.to_owned(), bytes.to_vec())])
-    }
-
     pub(super) fn list(
         &self,
         prefix: &str,
@@ -134,11 +133,55 @@ impl CatalogKv {
         Ok((keys, next_cursor))
     }
 
-    pub(super) fn apply(&self, changes: &[KvMutation]) -> Result<()> {
-        if changes.is_empty() {
+    /// Durably create the epoch-0 `control` row exactly once; a no-op when it already exists.
+    pub(super) fn init_control(&self, initial: &ControlRecord) -> Result<()> {
+        let _guard = self.write_lock.lock();
+        let snapshot = self.reads.snapshot()?;
+        if snapshot
+            .get_with(&Self::full_key(CONTROL_KEY)?, |_| Ok(()))?
+            .is_some()
+        {
             return Ok(());
         }
+        self.apply_locked(&[KvMutation {
+            key: CONTROL_KEY.into(),
+            condition: KvCondition::Missing,
+            value: Some(encode(initial)?),
+        }])
+    }
+
+    /// The single catalog write path: `build` edits the current `control` row and returns the
+    /// record mutations, and the commit advances `control.epoch` in the same atomic batch.
+    ///
+    /// `control.epoch` is therefore the one change signal for every durable catalog record: a
+    /// replica that cached epoch `E` has observed every record as of `E` (#893).
+    pub(super) fn commit(
+        &self,
+        build: impl FnOnce(&mut ControlRecord) -> Result<Vec<KvMutation>>,
+    ) -> Result<ControlRecord> {
         let _guard = self.write_lock.lock();
+        let raw = self
+            .reads
+            .snapshot()?
+            .get_with(&Self::full_key(CONTROL_KEY)?, Self::decode_inline)?
+            .ok_or_else(|| Error::Corruption("catalog control record missing".into()))?;
+        let mut control: ControlRecord = decode(&raw)?;
+        let mut changes = build(&mut control)?;
+        if changes.iter().any(|change| change.key == CONTROL_KEY) {
+            return Err(Error::InvalidArgument(
+                "catalog control record is owned by CatalogKv::commit".into(),
+            ));
+        }
+        control.epoch = control
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
+        changes.push(put_kv(CONTROL_KEY.into(), encode(&control)?));
+        self.apply_locked(&changes)?;
+        Ok(control)
+    }
+
+    fn apply_locked(&self, changes: &[KvMutation]) -> Result<()> {
         self.durability.before_write(DatasetId::SYSTEM.0)?;
         let mut encoded = Vec::with_capacity(changes.len());
         let snapshot = self.reads.snapshot()?;

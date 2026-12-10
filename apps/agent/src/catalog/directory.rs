@@ -11,7 +11,6 @@ use contracts::{
     files::{FilesError, FilesMetaPort},
 };
 use model::{DatasetId, Error, Result};
-use std::sync::atomic::Ordering;
 
 impl Catalog {
     fn ensure_active_capacity_and_unique(&self, r: &Create) -> Result<()> {
@@ -42,18 +41,6 @@ impl Catalog {
         }
     }
 
-    fn load_or_init_control(&self) -> Result<ControlRecord> {
-        match self.records.load("control")? {
-            Some(raw) => decode(&raw),
-            None => Ok(ControlRecord {
-                root_dataset: self.root_nfs_dataset,
-                next: 1 << 63,
-                slot: 1,
-                epoch: 0,
-            }),
-        }
-    }
-
     fn resume_pending_create(
         &self,
         k: &str,
@@ -70,9 +57,11 @@ impl Catalog {
                 "pending creation has different settings".into(),
             ));
         }
+        let mut token_commit = None;
         if r.kind == Kind::Bucket && pending.container.creation_token != r.creation_token {
             pending.container.creation_token = r.creation_token.clone();
-            self.records.save(k, &encode(&pending)?)?;
+            let bytes = encode(&pending)?;
+            token_commit = Some(self.records.commit(|_| Ok(vec![put_kv(k.into(), bytes)]))?);
         }
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
         self.active.load().validate_insert(&pending.container)?;
@@ -80,17 +69,14 @@ impl Catalog {
             .pin_dataset_healthy(DatasetId(pending.container.dataset))?;
         self.initialize(&pending)?;
         pending.phase = "active".into();
-        self.records.save(k, &encode(&pending)?)?;
-        let mut control: ControlRecord =
-            decode(&self.records.load("control")?.ok_or(Error::NotFound)?)?;
-        control.epoch = control
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
-        self.records.save("control", &encode(&control)?)?;
+        let bytes = encode(&pending)?;
+        let committed = self.records.commit(|_| Ok(vec![put_kv(k.into(), bytes)]))?;
         let route = self.cached_route(&pending.container)?;
         self.update_active(|active| active.insert(pending.container.clone(), route))?;
-        self.epoch.store(control.epoch, Ordering::Release);
+        if let Some(token) = &token_commit {
+            self.observe_commit(token);
+        }
+        self.observe_commit(&committed);
         Ok(pending.container)
     }
 
@@ -217,48 +203,55 @@ impl Directory for Catalog {
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
         self.ensure_no_root_nfs_conflict(r.kind, &r.name)?;
 
-        let mut control = self.load_or_init_control()?;
-        let dataset = self.allocate_dataset_id(&mut control)?;
-        let slot = Self::allocate_export_slot(r.kind, &mut control)?;
-        control.epoch = control
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
-        let revision = control
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
-        let c = Container {
-            kind: r.kind,
-            name: r.name.clone(),
-            id: r.name,
-            dataset,
-            revision,
-            slot,
-            read_only: r.read_only,
-            creation_token: r.creation_token,
-        };
-        self.active.load().validate_insert(&c)?;
-        let mut record = ContainerRecord {
-            container: c.clone(),
-            phase: "creating".into(),
-            uid: r.uid.unwrap_or(0),
-            gid: r.gid.unwrap_or(0),
-            mode: r.mode.unwrap_or(0o755),
-        };
-        self.records.apply(&[
-            put_kv("control".into(), encode(&control)?),
-            put_kv(k.clone(), encode(&record)?),
-            put_kv(format!("active/{k}"), k.clone().into_bytes()),
-        ])?;
+        let mut record: Option<ContainerRecord> = None;
+        let created = self.records.commit(|control| {
+            let dataset = self.allocate_dataset_id(control)?;
+            let slot = Self::allocate_export_slot(r.kind, control)?;
+            let revision = control
+                .epoch
+                .checked_add(2)
+                .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
+            let c = Container {
+                kind: r.kind,
+                name: r.name.clone(),
+                id: r.name.clone(),
+                dataset,
+                revision,
+                slot,
+                read_only: r.read_only,
+                creation_token: r.creation_token.clone(),
+            };
+            self.active.load().validate_insert(&c)?;
+            let pending = ContainerRecord {
+                container: c,
+                phase: "creating".into(),
+                uid: r.uid.unwrap_or(0),
+                gid: r.gid.unwrap_or(0),
+                mode: r.mode.unwrap_or(0o755),
+            };
+            let changes = vec![
+                put_kv(k.clone(), encode(&pending)?),
+                put_kv(format!("active/{k}"), k.clone().into_bytes()),
+            ];
+            record = Some(pending);
+            Ok(changes)
+        })?;
+        let mut record = record.ok_or_else(|| Error::Corruption("catalog create lost".into()))?;
+        let c = record.container.clone();
         self.microstore_router
             .pin_dataset_healthy(DatasetId(record.container.dataset))?;
         self.initialize(&record)?;
         record.phase = "active".into();
-        self.records.save(&k, &encode(&record)?)?;
+        let bytes = encode(&record)?;
+        let activated = self
+            .records
+            .commit(|_| Ok(vec![put_kv(k.clone(), bytes)]))?;
         let route = self.cached_route(&c)?;
         self.update_active(|active| active.insert(c.clone(), route))?;
-        self.epoch.store(control.epoch, Ordering::Release);
+        // Observed only once `active` holds the container: a failed initialization leaves the
+        // cache stale so the next Primary refresh resolves the `creating` record.
+        self.observe_commit(&created);
+        self.observe_commit(&activated);
         Ok(c)
     }
 
@@ -317,18 +310,12 @@ impl Directory for Catalog {
         let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
         let mut r: ContainerRecord = decode(&bytes)?;
         r.phase = "deleting".into();
-        let mut control = self.load_or_init_control()?;
-        control.epoch = control
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
         let retire_kind = match kind {
             Kind::Bucket => RetireKind::Bucket,
             Kind::Share => RetireKind::Share,
         };
         let mut changes = vec![
             put_kv(k.clone(), encode(&r)?),
-            put_kv("control".into(), encode(&control)?),
             KvMutation {
                 key: format!("active/{k}"),
                 condition: KvCondition::Any,
@@ -347,7 +334,7 @@ impl Directory for Catalog {
                 })?,
             ));
         }
-        self.records.apply(&changes)?;
+        let committed = self.records.commit(|_| Ok(changes))?;
         let share_still_bound = self.update_active(|active| {
             active.remove(kind, name);
             Ok(active
@@ -355,7 +342,7 @@ impl Directory for Catalog {
                 .get(&c.dataset)
                 .is_some_and(|d| d.share.is_some()))
         })?;
-        self.epoch.store(control.epoch, Ordering::Release);
+        self.observe_commit(&committed);
         if kind == Kind::Share && c.slot != 0 && !share_still_bound {
             self.remove_file_entry(c.dataset);
         }
@@ -371,6 +358,7 @@ mod tests {
     use super::*;
     use contracts::containers::UploadActivity;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn interrupted_bucket_creating_record_resumes_on_same_token_and_replacement_token() -> Result<()>
@@ -403,40 +391,40 @@ mod tests {
         )?;
 
         // Seed two durable `phase = "creating"` bucket records directly in the catalog store,
-        // matching the exact state after `records.apply` wrote `creating` and before `active`.
-        let mut control = catalog.load_or_init_control()?;
+        // matching the exact state after create's first commit and before `creating -> active`.
+        let mut seeded = None;
         for (name, token) in [
             ("retry-same", "retry-same:1:1"),
             ("retry-takeover", "retry-takeover:1:1"),
         ] {
-            let dataset = catalog.allocate_dataset_id(&mut control)?;
-            control.epoch += 1;
-            let revision = control.epoch + 1;
             let k = container_key(Kind::Bucket, name);
-            let record = ContainerRecord {
-                container: Container {
-                    kind: Kind::Bucket,
-                    name: name.into(),
-                    id: name.into(),
-                    dataset,
-                    revision,
-                    slot: 0,
-                    read_only: false,
-                    creation_token: Some(token.into()),
-                },
-                phase: "creating".into(),
-                uid: 0,
-                gid: 0,
-                mode: 0o755,
-            };
-            catalog.records.apply(&[
-                put_kv("control".into(), encode(&control)?),
-                put_kv(k.clone(), encode(&record)?),
-                put_kv(format!("active/{k}"), k.into_bytes()),
-            ])?;
+            seeded = Some(catalog.records.commit(|control| {
+                let dataset = catalog.allocate_dataset_id(control)?;
+                let record = ContainerRecord {
+                    container: Container {
+                        kind: Kind::Bucket,
+                        name: name.into(),
+                        id: name.into(),
+                        dataset,
+                        revision: control.epoch + 2,
+                        slot: 0,
+                        read_only: false,
+                        creation_token: Some(token.into()),
+                    },
+                    phase: "creating".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                };
+                Ok(vec![
+                    put_kv(k.clone(), encode(&record)?),
+                    put_kv(format!("active/{k}"), k.clone().into_bytes()),
+                ])
+            })?);
         }
         // Align in-memory epoch so `create()` enters `resume_pending_create` directly.
-        catalog.epoch.store(control.epoch, Ordering::Release);
+        let seeded = seeded.ok_or(Error::NotFound)?;
+        catalog.epoch.store(seeded.epoch, Ordering::Release);
 
         // 1. Same-owner retry presents the preserved original token -> resumes and activates.
         let resumed = catalog.create(Create {
