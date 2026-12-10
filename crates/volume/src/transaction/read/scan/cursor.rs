@@ -106,16 +106,21 @@ pub(in crate::transaction) fn next_row(
     next_row_where(reader, inner, cursor, |_| true)
 }
 
+/// Raw scans admit the maximum possible row before advancing a tree cursor.
+pub(in crate::transaction) fn reserve_raw_scan_row(inner: &Inner) -> Result<Lease> {
+    inner.reserve(
+        tree::MAX_KEY_BYTES + tree::MAX_VALUE_BYTES + ALLOCATION_OVERHEAD,
+        Class::General,
+    )
+}
+
 pub(in crate::transaction) fn next_row_where(
     reader: &impl PageRead,
     inner: &Inner,
     cursor: &mut tree::Cursor,
     include: impl FnMut(&[u8]) -> bool,
 ) -> Result<Option<Row>> {
-    let mut lease = inner.reserve(
-        tree::MAX_KEY_BYTES + tree::MAX_VALUE_BYTES + ALLOCATION_OVERHEAD,
-        Class::General,
-    )?;
+    let mut lease = reserve_raw_scan_row(inner)?;
     match cursor.next_where(reader, include)? {
         None => Ok(None),
         Some((key, value)) => {

@@ -2,7 +2,8 @@ mod cursor;
 mod merge;
 
 pub(in crate::transaction) use cursor::{
-    bounded_overlay_bounds, is_bounded_range_empty, materialize_candidate, retain_row,
+    bounded_overlay_bounds, is_bounded_range_empty, materialize_candidate, reserve_raw_scan_row,
+    retain_row,
 };
 pub(in crate::transaction) use merge::{collect_scan, collect_scan_prefix};
 

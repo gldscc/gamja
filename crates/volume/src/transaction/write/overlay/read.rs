@@ -1,5 +1,5 @@
 use super::super::super::{Inner, Scan, read};
-use super::Overlay;
+use super::{super::read::ScanRange, Overlay};
 use crate::{Result, budget::Class, page::PageRead, tree};
 use std::{mem::size_of, ops::Bound};
 
@@ -17,26 +17,30 @@ impl Overlay {
             base,
             reader,
             inner,
-            &[],
-            after,
-            Bound::Unbounded,
-            limit,
-            reverse,
+            ScanRange {
+                prefix: &[],
+                cursor_key: after,
+                opposite: Bound::Unbounded,
+                limit,
+                reverse,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn scan_bounded(
         &self,
         base: &tree::Tree,
         reader: &impl PageRead,
         inner: &Inner,
-        prefix: &[u8],
-        cursor_key: Option<&[u8]>,
-        opposite: Bound<&[u8]>,
-        limit: usize,
-        reverse: bool,
+        range: ScanRange<'_>,
     ) -> Result<Scan> {
+        let ScanRange {
+            prefix,
+            cursor_key,
+            opposite,
+            limit,
+            reverse,
+        } = range;
         let opposite_key = match opposite {
             Bound::Included(key) | Bound::Excluded(key) => Some(key),
             Bound::Unbounded => None,
@@ -90,11 +94,22 @@ impl Overlay {
         };
         let mut overlay = next_overlay();
         let mut stored: Option<tree::RowCandidate> = None;
+        let next_stored = |cursor: &mut tree::Cursor| {
+            // Keep the established raw scan admission contract: an unrestricted scan
+            // reserves a worst-case row before probing, even at EOF. Bounded scans
+            // admit only selected rows; neither probe materializes an unused value.
+            let _raw_probe = if prefix.is_empty() && matches!(opposite, Bound::Unbounded) {
+                Some(read::reserve_raw_scan_row(inner)?)
+            } else {
+                None
+            };
+            cursor.next_bounded_candidate_where(reader, prefix, opposite, |key| {
+                !self.entries.contains_key(key)
+            })
+        };
         while entries.len() < limit {
             if stored.is_none() {
-                stored = cursor.next_bounded_candidate_where(reader, prefix, opposite, |key| {
-                    !self.entries.contains_key(key)
-                })?;
+                stored = next_stored(&mut cursor)?;
             }
             let row = match (overlay, stored.take()) {
                 (Some((key, value)), Some(stored_candidate)) => {
@@ -134,13 +149,7 @@ impl Overlay {
             lease.merge(row.lease);
         }
         let more = entries.len() == limit
-            && (overlay.is_some()
-                || stored.is_some()
-                || cursor
-                    .next_bounded_candidate_where(reader, prefix, opposite, |key| {
-                        !self.entries.contains_key(key)
-                    })?
-                    .is_some());
+            && (overlay.is_some() || stored.is_some() || next_stored(&mut cursor)?.is_some());
         let next_cursor = if more {
             entries.last().map(|(key, _)| key.clone())
         } else {

@@ -1,6 +1,16 @@
 use super::super::{Scan, Value, read};
 use super::Transaction;
 use crate::{Address, Error, PAGE_BYTES, Result, device::SnapshotReader, page::PageRead, tree};
+use std::ops::Bound;
+
+/// Native writer scan bounds, independent of the committed tree and its overlay.
+pub(super) struct ScanRange<'a> {
+    pub(super) prefix: &'a [u8],
+    pub(super) cursor_key: Option<&'a [u8]>,
+    pub(super) opposite: Bound<&'a [u8]>,
+    pub(super) limit: usize,
+    pub(super) reverse: bool,
+}
 
 /// The base tree stays committed until apply_overlay; pending bytes are never cache entries.
 struct CommittedReader<'a> {
@@ -93,7 +103,7 @@ impl Transaction<'_> {
         &mut self,
         prefix: &[u8],
         cursor: Option<&[u8]>,
-        opposite: std::ops::Bound<&[u8]>,
+        opposite: Bound<&[u8]>,
         reverse: bool,
         limit: usize,
     ) -> Result<Scan> {
@@ -102,11 +112,13 @@ impl Transaction<'_> {
                 &transaction.tree,
                 &transaction.committed_reader()?,
                 transaction.inner,
-                prefix,
-                cursor,
-                opposite,
-                limit,
-                reverse,
+                ScanRange {
+                    prefix,
+                    cursor_key: cursor,
+                    opposite,
+                    limit,
+                    reverse,
+                },
             )
         })
     }
@@ -140,6 +152,50 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn raw_scan_preserves_row_admission_while_bounded_scan_uses_selected_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            cache_bytes: 0,
+            ..Limits::for_memory_budget(4 << 20).unwrap()
+        };
+        let store = Store::new(
+            Group::create_image(directory.path().join("scan-admission"), 32 << 20).unwrap(),
+            limits,
+        )
+        .unwrap();
+        store
+            .transaction(|tx| tx.put(b"prefix:key", b"value"))
+            .unwrap();
+
+        for reverse in [false, true] {
+            let mut tx = store.begin_write().unwrap();
+            let stats = store.budget_stats();
+            assert_eq!(stats.cache_bytes, 0);
+            // Enough for the scan page and selected small row, not the raw scan's
+            // maximum-row admission. No reclaimable cache can relax this constraint.
+            let available = store.limits().memory_bytes - stats.used_bytes;
+            let _held = store.reserve_memory(available - (32 << 10)).unwrap();
+            let bounded = tx
+                .scan_prefix_bounded(b"prefix:", None, super::Bound::Unbounded, reverse, 1)
+                .unwrap();
+            assert_eq!(
+                bounded.entries,
+                vec![(b"prefix:key".to_vec(), b"value".to_vec())]
+            );
+            assert!(bounded.next_cursor.is_none());
+            drop(bounded);
+
+            let raw = if reverse {
+                tx.scan_reverse(None, 1)
+            } else {
+                tx.scan(None, 1)
+            };
+            assert!(matches!(raw, Err(crate::Error::ResourceExhausted(_))));
+            tx.abort().unwrap();
+        }
     }
 
     #[test]
