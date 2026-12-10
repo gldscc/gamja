@@ -3,7 +3,7 @@ mod overlay_tx;
 
 use crate::{
     Database, Error, Key, Result, TableDefinition, Value,
-    database::{CachedTable, WRITE_SHARDS},
+    database::{TablePathCache, TablePaths, WRITE_SHARDS},
     encoding::{self, Registry},
     table::{ReadOnlyTable, Table},
 };
@@ -16,7 +16,6 @@ use overlay_tx::OverlayWriter;
 pub(crate) use overlay_tx::ScanBatch;
 use std::{
     cell::{Cell, RefCell, RefMut},
-    collections::HashMap,
     sync::Arc,
     time::Duration,
 };
@@ -31,8 +30,7 @@ pub struct ReadTransaction {
 pub(crate) struct ReadContext {
     pub snapshot: volume::Snapshot,
     pub namespace: Vec<u8>,
-    #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
-    table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
+    table_paths: Option<TablePathCache>,
 }
 
 pub struct WriteTransaction<'db> {
@@ -44,8 +42,7 @@ pub(crate) struct RawWriter<'db> {
     pub namespace: Vec<u8>,
     pub tables: RefCell<Vec<TableState>>,
     pub failed: Cell<bool>,
-    #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
-    table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
+    table_paths: Option<TablePathCache>,
     shard_idx: Option<usize>,
     // Drop the writer backend and guards before releasing exclusive/shard write locks.
     #[allow(clippy::disallowed_types)]
@@ -59,8 +56,7 @@ pub(crate) struct RawWriter<'db> {
 struct WriterParts<'db> {
     backend: WriterBackend<'db>,
     namespace: Vec<u8>,
-    #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
-    table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
+    table_paths: Option<TablePathCache>,
     shard_idx: Option<usize>,
     #[allow(clippy::disallowed_types)] // Shard write lock guard transferred to RawWriter.
     shard_guard: Option<std::sync::MutexGuard<'db, ()>>,
@@ -93,7 +89,7 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot,
                 namespace: encoding::namespace(namespace)?,
-                table_schemas: None,
+                table_paths: None,
             }),
         })
     }
@@ -109,7 +105,7 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot,
                 namespace: self.namespace.clone(),
-                table_schemas: Some(self.table_schemas.clone()),
+                table_paths: Some(self.table_paths.clone()),
             }),
         })
     }
@@ -119,7 +115,7 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot: self.store.snapshot()?,
                 namespace: self.namespace.clone(),
-                table_schemas: Some(self.table_schemas.clone()),
+                table_paths: Some(self.table_paths.clone()),
             }),
         })
     }
@@ -142,7 +138,7 @@ impl Database {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Overlay(overlay),
                 namespace: self.namespace.clone(),
-                table_schemas: Some(self.table_schemas.clone()),
+                table_paths: Some(self.table_paths.clone()),
                 shard_idx: Some(shard_idx),
                 shard_guard: Some(shard_guard),
                 shared_guard: Some(shared_guard),
@@ -164,7 +160,7 @@ impl Database {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Overlay(overlay),
                 namespace: self.namespace.clone(),
-                table_schemas: Some(self.table_schemas.clone()),
+                table_paths: Some(self.table_paths.clone()),
                 shard_idx: None,
                 shard_guard: None,
                 shared_guard: None,
@@ -185,7 +181,7 @@ impl Database {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Native(tx),
                 namespace: self.namespace.clone(),
-                table_schemas: Some(self.table_schemas.clone()),
+                table_paths: Some(self.table_paths.clone()),
                 shard_idx: None,
                 shard_guard: None,
                 shared_guard: None,
@@ -208,7 +204,7 @@ impl Database {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Native(tx),
                 namespace: self.namespace.clone(),
-                table_schemas: Some(self.table_schemas.clone()),
+                table_paths: Some(self.table_paths.clone()),
                 shard_idx: None,
                 shard_guard: None,
                 shared_guard: None,
@@ -234,58 +230,24 @@ impl ReadTransaction {
         &self,
         definition: TableDefinition<'_, K, V>,
     ) -> Result<ReadOnlyTable<K, V>> {
-        let cow_gen = self.context.snapshot.generation();
-        if let Some(schemas) = &self.context.table_schemas
-            && let Ok(guard) = schemas.read()
-            && let Some(cached) = guard.get(definition.name())
-            && cached.verified_cow_gen == cow_gen
-        {
-            cached.schema.verify::<K, V>()?;
-            let prefix = Arc::new(self.context.snapshot.retain_bytes(&cached.prefix)?);
-            return Ok(ReadOnlyTable::raw(
-                self.context.clone(),
-                Arc::clone(&cached.registry_key),
-                prefix,
-                Arc::clone(&cached.delta_prefix),
-                cached.schema.clone(),
-            ));
-        }
-        let registry_key = Arc::new(encoding::table_prefix(
+        let paths = TablePaths::resolve(
+            self.context.table_paths.as_ref(),
             &self.context.namespace,
             definition.name(),
-            true,
-        )?);
+        )?;
+        // Authoritative per-view check: the registry read covers CoW root and WAL overlay.
         let registry = self
             .context
             .snapshot
-            .get_with(&registry_key, Registry::decode)?
+            .get_with(&paths.registry_key, Registry::decode)?
             .ok_or_else(|| Error::corruption("native table does not exist"))?;
         registry.verify::<K, V>()?;
-        let raw_prefix = encoding::table_prefix(&self.context.namespace, definition.name(), false)?;
-        let delta_prefix = Arc::new(encoding::table_delta_prefix(
-            &self.context.namespace,
-            definition.name(),
-        )?);
-        let prefix = Arc::new(self.context.snapshot.retain_bytes(&raw_prefix)?);
-        if let Some(schemas) = &self.context.table_schemas
-            && let Ok(mut guard) = schemas.write()
-        {
-            guard.insert(
-                definition.name().to_owned(),
-                CachedTable {
-                    registry_key: Arc::clone(&registry_key),
-                    prefix: Arc::new(raw_prefix),
-                    delta_prefix: Arc::clone(&delta_prefix),
-                    schema: registry.clone(),
-                    verified_cow_gen: cow_gen,
-                },
-            );
-        }
+        let prefix = Arc::new(self.context.snapshot.retain_bytes(&paths.prefix)?);
         Ok(ReadOnlyTable::raw(
             self.context.clone(),
-            registry_key,
+            Arc::clone(&paths.registry_key),
             prefix,
-            delta_prefix,
+            Arc::clone(&paths.delta_prefix),
             registry,
         ))
     }
@@ -376,7 +338,7 @@ impl<'db> RawWriter<'db> {
             namespace: parts.namespace,
             tables: RefCell::new(Vec::new()),
             failed: Cell::new(false),
-            table_schemas: parts.table_schemas,
+            table_paths: parts.table_paths,
             shard_idx: parts.shard_idx,
             _shard_guard: parts.shard_guard,
             _shared_guard: parts.shared_guard,
@@ -427,7 +389,6 @@ impl<'db> RawWriter<'db> {
             backend,
             tables,
             failed,
-            table_schemas,
             shard_idx,
             _shard_guard,
             _shared_guard,
@@ -444,21 +405,7 @@ impl<'db> RawWriter<'db> {
         } else {
             Self::stage_dirty_registries(&mut *backend, &tables)?;
         }
-        let cow_gen = backend.commit_backend()?;
-        if let Some(schemas) = &table_schemas
-            && !tables.is_empty()
-            && let Ok(mut guard) = schemas.write()
-        {
-            for state in tables {
-                guard.entry(state.name).or_insert_with(|| CachedTable {
-                    registry_key: Arc::new(state.registry_key),
-                    prefix: Arc::new(state.prefix),
-                    delta_prefix: Arc::new(state.delta_prefix),
-                    schema: state.registry,
-                    verified_cow_gen: cow_gen,
-                });
-            }
-        }
+        backend.commit_backend()?;
         drop(_shard_guard);
         drop(_shared_guard);
         drop(_exclusive_guard);
@@ -515,37 +462,13 @@ impl<'db> RawWriter<'db> {
             ));
         }
         let mut backend = self.transaction_ref()?;
-        let cached_paths = if let Some(schemas) = &self.table_schemas
-            && let Ok(guard) = schemas.read()
-        {
-            guard
-                .get(name)
-                .map(|c| {
-                    c.schema.verify::<K, V>()?;
-                    Ok::<_, Error>((
-                        (*c.registry_key).clone(),
-                        (*c.prefix).clone(),
-                        (*c.delta_prefix).clone(),
-                    ))
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        let (registry_key, prefix, delta_prefix, already_verified) = match cached_paths {
-            Some((rk, p, dp)) => (rk, p, dp, true),
-            None => (
-                encoding::table_prefix(&self.namespace, name, true)?,
-                encoding::table_prefix(&self.namespace, name, false)?,
-                encoding::table_delta_prefix(&self.namespace, name)?,
-                false,
-            ),
-        };
+        let paths = TablePaths::resolve(self.table_paths.as_ref(), &self.namespace, name)?;
+        let registry_key = (*paths.registry_key).clone();
+        let prefix = (*paths.prefix).clone();
+        let delta_prefix = (*paths.delta_prefix).clone();
         let (registry, stale_delta_keys) =
             if let Some(mut registry) = backend.read_registry(&registry_key)? {
-                if !already_verified {
-                    registry.verify::<K, V>()?;
-                }
+                registry.verify::<K, V>()?;
                 let (delta_sum, stale_delta_keys) = backend.load_shard_deltas(&delta_prefix)?;
                 registry.rows = encoding::combine_row_count(registry.rows, delta_sum)?;
                 (registry, stale_delta_keys)
