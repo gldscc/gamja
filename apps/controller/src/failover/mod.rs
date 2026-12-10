@@ -15,7 +15,10 @@ use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
-    store::{AdvanceClusterEpochCmd, ApplyOutcome, ControllerCommand, RecordPromotionAuditCmd},
+    store::{
+        AdvanceClusterEpochCmd, ApplyOutcome, ControllerCommand, RecordPromotionAuditCmd,
+        RestoreGroupQuorumCmd,
+    },
 };
 use contracts::{
     agent::NodeState,
@@ -210,8 +213,6 @@ fn restore_recovered_quorum_groups(
         if healthy_count < quorum || !leader_healthy {
             continue;
         }
-        let mut restored = (**group).clone();
-        restored.sub_quorum_fail_closed = false;
         let audit = AuditInput {
             timestamp_ms: now_ms,
             actor: node_id.to_owned(),
@@ -226,11 +227,13 @@ fn restore_recovered_quorum_groups(
                 group.leader_replica
             ),
         };
-        let cmd = ControllerCommand::CommitFailoverUpdate {
-            group_update: Some(Box::new(restored)),
-            agent_updates: Vec::new(),
-            audit: Some(Box::new(audit)),
-        };
+        let cmd = ControllerCommand::RestoreGroupQuorum(Box::new(RestoreGroupQuorumCmd {
+            group_id: group.group_id,
+            expected_term: group.term,
+            expected_leader: group.leader_replica,
+            expected_members: group.members.clone(),
+            audit,
+        }));
         match propose(cmd) {
             Ok(outcome) => {
                 outcome.into_result()?;
@@ -527,12 +530,16 @@ mod tests {
             &propose_errors,
             |cmd| {
                 match cmd {
-                    ControllerCommand::CommitFailoverUpdate {
-                        group_update: Some(g),
-                        ..
-                    } => {
-                        assert!(!g.sub_quorum_fail_closed);
-                        proposed_groups.push(g.group_id);
+                    ControllerCommand::RestoreGroupQuorum(restore) => {
+                        let expected_group = groups
+                            .iter()
+                            .find(|g| g.group_id == restore.group_id)
+                            .expect("restored group must exist in snapshot");
+                        assert_eq!(restore.expected_term, expected_group.term);
+                        assert_eq!(restore.expected_leader, expected_group.leader_replica);
+                        assert_eq!(restore.expected_members, expected_group.members);
+                        assert_eq!(restore.audit.action, "auto_failover_quorum_restored");
+                        proposed_groups.push(restore.group_id);
                     }
                     other => panic!("unexpected command: {other:?}"),
                 }
@@ -546,5 +553,277 @@ mod tests {
         assert_eq!(restored, 2);
         assert_eq!(propose_errors.load(Ordering::Relaxed), 0);
         assert_eq!(proposed_groups, vec![gid(1), gid(5)]);
+    }
+
+    fn apply_store_cmd(
+        store: &crate::store::ControllerStore,
+        cmd: &ControllerCommand,
+    ) -> ApplyOutcome {
+        let batch = store.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        store
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .into_iter()
+            .last()
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn quorum_restore_clears_fail_closed_and_records_audit_on_matching_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::ControllerStore::open(dir.path(), gid(1), rid(1)).unwrap();
+        let initial = ReplicaGroupRecord {
+            group_id: gid(1),
+            leader_replica: rid(1),
+            term: AuthorityTerm(2),
+            members: vec![rid(1), rid(2), rid(3)],
+            erasure: Some(contracts::replication::ErasureScheme::Rs {
+                data_shards: 2,
+                parity_shards: 1,
+            }),
+            last_promotion_ms: 4_200,
+            sub_quorum_fail_closed: true,
+        };
+        apply_store_cmd(
+            &store,
+            &ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(initial.clone()),
+            },
+        );
+
+        let snapshot_groups = store.list_replica_groups_arc().unwrap();
+        let agents = vec![
+            mk_agent(1, ReplicaRole::Primary, NodeState::Active),
+            mk_agent(2, ReplicaRole::Follower, NodeState::Active),
+        ];
+        let propose_errors = AtomicU64::new(0);
+        let restored = restore_recovered_quorum_groups(
+            &snapshot_groups,
+            &agents,
+            "ctrl-1",
+            5_000,
+            &propose_errors,
+            |cmd| Ok(apply_store_cmd(&store, &cmd)),
+        )
+        .unwrap();
+
+        assert_eq!(restored, 1);
+        assert_eq!(propose_errors.load(Ordering::Relaxed), 0);
+        let persisted = store.find_replica_group(gid(1)).unwrap().unwrap();
+        assert!(!persisted.sub_quorum_fail_closed);
+        assert_eq!(persisted.term, initial.term);
+        assert_eq!(persisted.leader_replica, initial.leader_replica);
+        assert_eq!(persisted.members, initial.members);
+        assert_eq!(persisted.erasure, initial.erasure);
+        assert_eq!(persisted.last_promotion_ms, initial.last_promotion_ms);
+
+        let (entries, _, _, _) = store.list_audit(0, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "auto_failover_quorum_restored");
+        assert_eq!(entries[0].target, gid(1).to_hex());
+        assert_eq!(entries[0].outcome, "ok");
+        assert_eq!(store.verify_full_audit_chain().unwrap(), 1);
+
+        let events = store.list_outbox_events(0, 10).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event.event_type == "io.gamja.failover.completed")
+        );
+
+        // Verify persisted restoration survives controller store restart.
+        drop(store);
+        let reopened = crate::store::ControllerStore::open(dir.path(), gid(1), rid(1)).unwrap();
+        let persisted_after_restart = reopened.find_replica_group(gid(1)).unwrap().unwrap();
+        assert!(!persisted_after_restart.sub_quorum_fail_closed);
+        assert_eq!(persisted_after_restart.erasure, initial.erasure);
+        assert_eq!(
+            persisted_after_restart.last_promotion_ms,
+            initial.last_promotion_ms
+        );
+        assert_eq!(reopened.verify_full_audit_chain().unwrap(), 1);
+    }
+
+    #[test]
+    fn stale_quorum_restore_rejects_and_preserves_concurrent_force_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::ControllerStore::open(dir.path(), gid(1), rid(1)).unwrap();
+        let initial = ReplicaGroupRecord {
+            group_id: gid(1),
+            leader_replica: rid(1),
+            term: AuthorityTerm(2),
+            members: vec![rid(1), rid(2), rid(3)],
+            erasure: None,
+            last_promotion_ms: 1_000,
+            sub_quorum_fail_closed: true,
+        };
+        apply_store_cmd(
+            &store,
+            &ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(initial),
+            },
+        );
+
+        // Snapshot observed before the concurrent force-recover commits.
+        let stale_groups = store.list_replica_groups_arc().unwrap();
+        let agents = vec![
+            mk_agent(1, ReplicaRole::Primary, NodeState::Active),
+            mk_agent(2, ReplicaRole::Follower, NodeState::Active),
+        ];
+
+        let force_recovered = ReplicaGroupRecord {
+            group_id: gid(1),
+            leader_replica: rid(2),
+            term: AuthorityTerm(5),
+            members: vec![rid(1), rid(2)], // removed fenced/dead member rid(3)
+            erasure: None,
+            last_promotion_ms: 6_000,
+            sub_quorum_fail_closed: false,
+        };
+        let mut injected_force_recover = false;
+        let propose_errors = AtomicU64::new(0);
+
+        let err = restore_recovered_quorum_groups(
+            &stale_groups,
+            &agents,
+            "ctrl-1",
+            6_500,
+            &propose_errors,
+            |restore_cmd| {
+                if !injected_force_recover {
+                    injected_force_recover = true;
+                    // Commit a concurrent force-recover between snapshot read and restore apply.
+                    let outcome = apply_store_cmd(
+                        &store,
+                        &ControllerCommand::CommitFailoverUpdate {
+                            group_update: Some(Box::new(force_recovered.clone())),
+                            agent_updates: Vec::new(),
+                            audit: Some(Box::new(AuditInput {
+                                timestamp_ms: 6_000,
+                                actor: "ops-admin".into(),
+                                actor_role: PeerRole::CliAdmin,
+                                action: "force_recover_subquorum".into(),
+                                target: gid(1).to_hex(),
+                                confirmation_digest: None,
+                                outcome: "ok".into(),
+                                detail: "concurrent force-recover".into(),
+                            })),
+                        },
+                    );
+                    assert!(matches!(outcome, ApplyOutcome::Ok { .. }));
+                }
+                Ok(apply_store_cmd(&store, &restore_cmd))
+            },
+        )
+        .unwrap_err();
+
+        assert!(injected_force_recover);
+        assert!(
+            matches!(err, Error::Conflict(_)),
+            "stale restoration must be rejected with Conflict, got: {err:?}"
+        );
+        // Newer force-recovered group metadata must remain authoritative:
+        // leader, term, surviving membership (without re-added rid(3)), and last_promotion_ms.
+        let persisted = store.find_replica_group(gid(1)).unwrap().unwrap();
+        assert_eq!(*persisted, force_recovered);
+
+        // Only the force-recover audit entry was recorded; rejected restore emitted no audit entry.
+        let (entries, _, _, _) = store.list_audit(0, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "force_recover_subquorum");
+
+        // Verify rejected stale restore does not regress durable state after restart.
+        drop(store);
+        let reopened = crate::store::ControllerStore::open(dir.path(), gid(1), rid(1)).unwrap();
+        assert_eq!(
+            *reopened.find_replica_group(gid(1)).unwrap().unwrap(),
+            force_recovered
+        );
+        assert_eq!(reopened.list_audit(0, 10).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn stale_quorum_restore_rejects_and_preserves_concurrent_promotion_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::ControllerStore::open(dir.path(), gid(1), rid(1)).unwrap();
+        let initial = ReplicaGroupRecord {
+            group_id: gid(1),
+            leader_replica: rid(1),
+            term: AuthorityTerm(2),
+            members: vec![rid(1), rid(2), rid(3)],
+            erasure: None,
+            last_promotion_ms: 1_000,
+            sub_quorum_fail_closed: true,
+        };
+        apply_store_cmd(
+            &store,
+            &ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(initial),
+            },
+        );
+
+        let stale_groups = store.list_replica_groups_arc().unwrap();
+        let agents = vec![
+            mk_agent(1, ReplicaRole::Primary, NodeState::Active),
+            mk_agent(2, ReplicaRole::Follower, NodeState::Active),
+        ];
+
+        let mut injected_promotion = false;
+        let propose_errors = AtomicU64::new(0);
+        let err = restore_recovered_quorum_groups(
+            &stale_groups,
+            &agents,
+            "ctrl-1",
+            7_500,
+            &propose_errors,
+            |restore_cmd| {
+                if !injected_promotion {
+                    injected_promotion = true;
+                    let outcome = apply_store_cmd(
+                        &store,
+                        &ControllerCommand::RecordPromotionAudit(Box::new(
+                            RecordPromotionAuditCmd {
+                                epoch: 3,
+                                promotions: vec![transport::control::GroupPromotionResult {
+                                    group_id: gid(1),
+                                    new_leader: rid(2),
+                                    term: AuthorityTerm(4),
+                                    durable_order: 42,
+                                    surviving_members: vec![rid(2), rid(3)],
+                                }],
+                                reported_at_ms: 7_000,
+                                audit: AuditInput {
+                                    timestamp_ms: 7_000,
+                                    actor: "agent-2".into(),
+                                    actor_role: PeerRole::Agent,
+                                    action: "promotion_audit".into(),
+                                    target: "epoch:3".into(),
+                                    confirmation_digest: None,
+                                    outcome: "ok".into(),
+                                    detail: "concurrent quorum promotion".into(),
+                                },
+                            },
+                        )),
+                    );
+                    assert!(matches!(outcome, ApplyOutcome::Ok { .. }));
+                }
+                Ok(apply_store_cmd(&store, &restore_cmd))
+            },
+        )
+        .unwrap_err();
+
+        assert!(injected_promotion);
+        assert!(matches!(err, Error::Conflict(_)));
+        let persisted = store.find_replica_group(gid(1)).unwrap().unwrap();
+        assert_eq!(persisted.leader_replica, rid(2));
+        assert_eq!(persisted.term, AuthorityTerm(4));
+        assert_eq!(persisted.members, vec![rid(1), rid(2), rid(3)]);
+        assert!(!persisted.sub_quorum_fail_closed);
+        assert_eq!(persisted.last_promotion_ms, 7_000);
+
+        let (entries, _, _, _) = store.list_audit(0, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "promotion_audit");
     }
 }

@@ -5,8 +5,8 @@ mod validate;
 pub use domain::{CommandDomain, ControllerCommand, TableSplitOp, TableSplitPhase};
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
-    RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreWormSnapshotCmd, RotateScimTokenCmd,
-    StoredExternalAuthConfig,
+    RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 
 #[cfg(test)]
@@ -137,13 +137,16 @@ mod tests {
             ),
             format!(r#"{{"cmd":"renew_cert","cert_record":{cert},"audit":{audit}}}"#),
             r#"{"cmd":"gc_expired_state","now_ms":1000}"#.into(),
-            // Topology (8)
+            // Topology (9)
             format!(
                 r#"{{"cmd":"upsert_agent","record":{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}}}"#
             ),
             format!(r#"{{"cmd":"upsert_replica_group","record":{grp}}}"#),
             format!(r#"{{"cmd":"admin_audit_and_state","audit":{audit}}}"#),
             r#"{"cmd":"commit_failover_update"}"#.into(),
+            format!(
+                r#"{{"cmd":"restore_group_quorum","group_id":"{id16}","expected_term":1,"expected_leader":"{id16}","expected_members":["{id16}"],"audit":{audit}}}"#
+            ),
             format!(
                 r#"{{"cmd":"advance_cluster_epoch","failed_agents":[],"reason":"test","now_ms":1,"audit":{audit}}}"#
             ),
@@ -218,7 +221,7 @@ mod tests {
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 44);
+        assert_eq!(ControllerCommand::METADATA.len(), 45);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
@@ -262,12 +265,12 @@ mod tests {
             }
         }
 
-        // Verify exact 1-to-1 match between METADATA table and our 44 parsed variants.
+        // Verify exact 1-to-1 match between METADATA table and our 45 parsed variants.
         let metadata_names: HashSet<&str> = ControllerCommand::METADATA
             .iter()
             .map(|m| m.cmd_name)
             .collect();
-        assert_eq!(metadata_names.len(), 44);
+        assert_eq!(metadata_names.len(), 45);
         assert_eq!(seen_names, metadata_names);
         assert!(CommandDomain::ALL.iter().all(|d| seen_domains.contains(d)));
         assert_eq!(ControllerCommand::metadata_by_name("unknown_cmd"), None);
@@ -315,7 +318,11 @@ mod tests {
         );
 
         let audit_json = r#"{"timestamp_ms":1700000000000,"actor":"admin","actor_role":"cli_admin","action":"a","target":"t","outcome":"ok","detail":"d"}"#;
+        let id16 = "01010101010101010101010101010101";
         let boxed_golden_cases = [
+            format!(
+                r#"{{"cmd":"restore_group_quorum","group_id":"{id16}","expected_term":2,"expected_leader":"{id16}","expected_members":["{id16}"],"audit":{audit_json}}}"#
+            ),
             format!(
                 r#"{{"cmd":"advance_cluster_epoch","failed_agents":[],"reason":"timeout","now_ms":10,"audit":{audit_json}}}"#
             ),
@@ -372,5 +379,62 @@ mod tests {
             serde_json::from_str::<ControllerCommand>(&auth_wire).unwrap(),
             auth_cmd
         );
+    }
+
+    #[test]
+    fn restore_group_quorum_validation_rejects_malformed_predicates() {
+        let gid = contracts::replication::ReplicaGroupId([1; 16]);
+        let r1 = contracts::replication::ReplicaId([1; 16]);
+        let r2 = contracts::replication::ReplicaId([2; 16]);
+        let valid = ControllerCommand::RestoreGroupQuorum(Box::new(RestoreGroupQuorumCmd {
+            group_id: gid,
+            expected_term: contracts::replication::AuthorityTerm(2),
+            expected_leader: r1,
+            expected_members: vec![r1, r2],
+            audit: test_audit("restore"),
+        }));
+        assert!(valid.validate().is_ok());
+
+        let invalid_cases = [
+            // Empty membership
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: contracts::replication::AuthorityTerm(2),
+                expected_leader: r1,
+                expected_members: vec![],
+                audit: test_audit("restore"),
+            },
+            // Duplicate member
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: contracts::replication::AuthorityTerm(2),
+                expected_leader: r1,
+                expected_members: vec![r1, r1],
+                audit: test_audit("restore"),
+            },
+            // Leader not in membership
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: contracts::replication::AuthorityTerm(2),
+                expected_leader: r2,
+                expected_members: vec![r1],
+                audit: test_audit("restore"),
+            },
+            // Zero term
+            RestoreGroupQuorumCmd {
+                group_id: gid,
+                expected_term: contracts::replication::AuthorityTerm(0),
+                expected_leader: r1,
+                expected_members: vec![r1, r2],
+                audit: test_audit("restore"),
+            },
+        ];
+        for bad in invalid_cases {
+            assert!(
+                ControllerCommand::RestoreGroupQuorum(Box::new(bad))
+                    .validate()
+                    .is_err()
+            );
+        }
     }
 }

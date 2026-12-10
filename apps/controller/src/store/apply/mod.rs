@@ -10,7 +10,7 @@ pub(in crate::store) mod shield;
 mod tables;
 
 use self::{
-    agents::{apply_commit_failover_update, apply_upsert_agent},
+    agents::{apply_commit_failover_update, apply_restore_group_quorum, apply_upsert_agent},
     autopilot::{
         apply_admin_audit_and_state, apply_advance_cluster_epoch, apply_record_promotion_audit,
         apply_set_agents_state, apply_upsert_placement_policy,
@@ -288,6 +288,7 @@ fn apply_topology_command(
             agent_updates,
             audit.map(|a| *a),
         ),
+        ControllerCommand::RestoreGroupQuorum(cmd) => apply_restore_group_quorum(tx, meta, *cmd),
         ControllerCommand::AdvanceClusterEpoch(cmd) => apply_advance_cluster_epoch(
             tx,
             meta,
