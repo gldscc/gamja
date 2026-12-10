@@ -874,6 +874,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      # markPullRequestReadyForReview needs contents: write under GITHUB_TOKEN.
+      contents: write
       pull-requests: write
     steps:
       - name: Mark PR ready and add ready-for-review label
