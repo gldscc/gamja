@@ -7,7 +7,10 @@ use super::{
     },
 };
 use crate::telemetry_ring::RingRecord;
-use model::Result;
+use model::{
+    Error, Result,
+    binary::{read_bytes, read_u64_be, seal_blake3_frame, verify_blake3_frame},
+};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 use volume::fault::{RetryClass, is_transient, retry_class};
 
@@ -17,26 +20,56 @@ use volume::fault::{RetryClass, is_transient, retry_class};
 const RING_REPLAY_CHECKPOINT_KEY: &[u8] = b"\x82ops/ring_replay_seq";
 const RING_REPLAY_SCAN_LIMIT: usize = 256;
 
-fn encode_replay_checkpoint(seq: u64) -> [u8; 8] {
-    seq.to_be_bytes()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayCheckpoint {
+    ring_identity: [u8; 16],
+    seq: u64,
 }
 
-fn decode_replay_checkpoint(bytes: &[u8]) -> Result<u64> {
-    let raw: [u8; 8] = bytes.try_into().map_err(|_| {
-        model::Error::Corruption("corrupt telemetry ring replay checkpoint: invalid length".into())
-    })?;
-    Ok(u64::from_be_bytes(raw))
-}
-
-fn read_replay_checkpoint_tx(tx: &mut volume::Transaction<'_>) -> Result<u64> {
-    match tx.get(RING_REPLAY_CHECKPOINT_KEY)? {
-        Some(bytes) => decode_replay_checkpoint(bytes.as_slice()),
-        None => Ok(0),
+impl ReplayCheckpoint {
+    fn seq_for(checkpoint: Option<Self>, ring_identity: [u8; 16]) -> u64 {
+        checkpoint
+            .filter(|checkpoint| checkpoint.ring_identity == ring_identity)
+            .map_or(0, |checkpoint| checkpoint.seq)
     }
 }
 
-fn write_replay_checkpoint_tx(tx: &mut volume::Transaction<'_>, seq: u64) -> Result<()> {
-    tx.put(RING_REPLAY_CHECKPOINT_KEY, &encode_replay_checkpoint(seq))
+fn encode_replay_checkpoint(checkpoint: &ReplayCheckpoint) -> Vec<u8> {
+    // The dedicated Store key identifies this fixed-width record type.
+    let mut body = [0u8; 24];
+    body[..16].copy_from_slice(&checkpoint.ring_identity);
+    body[16..].copy_from_slice(&checkpoint.seq.to_be_bytes());
+    seal_blake3_frame(&[], &body)
+}
+
+fn decode_replay_checkpoint(bytes: &[u8]) -> Result<ReplayCheckpoint> {
+    let body = verify_blake3_frame(bytes, &[], 24)?;
+    if body.len() != 24 {
+        return Err(Error::corruption(
+            "invalid telemetry ring replay checkpoint length",
+        ));
+    }
+    Ok(ReplayCheckpoint {
+        ring_identity: read_bytes(&body[..16])?,
+        seq: read_u64_be(&body[16..])?,
+    })
+}
+
+fn read_replay_checkpoint_tx(tx: &mut volume::Transaction<'_>) -> Result<Option<ReplayCheckpoint>> {
+    match tx.get(RING_REPLAY_CHECKPOINT_KEY)? {
+        Some(bytes) => decode_replay_checkpoint(bytes.as_slice()).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn write_replay_checkpoint_tx(
+    tx: &mut volume::Transaction<'_>,
+    checkpoint: ReplayCheckpoint,
+) -> Result<()> {
+    tx.put(
+        RING_REPLAY_CHECKPOINT_KEY,
+        &encode_replay_checkpoint(&checkpoint),
+    )
 }
 
 /// What a failed 1m merge flush does with its chunk.
@@ -114,11 +147,9 @@ impl TelemetryRollupStore {
         }
     }
 
-    fn load_replay_checkpoint(&self) -> Result<u64> {
+    fn load_replay_checkpoint(&self) -> Result<Option<ReplayCheckpoint>> {
         let snap = self.store.snapshot()?;
-        Ok(snap
-            .get_with(RING_REPLAY_CHECKPOINT_KEY, decode_replay_checkpoint)?
-            .unwrap_or(0))
+        snap.get_with(RING_REPLAY_CHECKPOINT_KEY, decode_replay_checkpoint)
     }
 
     /// Replay spilled ring records into `Store`, committing the durable replay
@@ -128,11 +159,13 @@ impl TelemetryRollupStore {
     /// signaling the caller to spill pending buckets to the ring instead of writing
     /// them directly to the store.
     fn replay_ring_buckets(&self, report: &mut FlushReport) -> Result<bool> {
-        let durable_seq = match self.load_replay_checkpoint() {
-            Ok(seq) => seq,
+        let checkpoint = match self.load_replay_checkpoint() {
+            Ok(checkpoint) => checkpoint,
             Err(err) if is_transient(&err) => return Ok(true),
             Err(err) => return Err(err),
         };
+        let ring_identity = self.ring.identity();
+        let durable_seq = ReplayCheckpoint::seq_for(checkpoint, ring_identity);
         let Ok(spilled) = self.ring.read_since(durable_seq, RING_REPLAY_SCAN_LIMIT) else {
             return Ok(false);
         };
@@ -142,7 +175,7 @@ impl TelemetryRollupStore {
 
         let batch_limit = self.checkpoint_batch_limit();
         for chunk in spilled.chunks(batch_limit) {
-            match self.commit_ring_replay_chunk(chunk) {
+            match self.commit_ring_replay_chunk(chunk, ring_identity, checkpoint) {
                 Ok((flushed, corrupt)) => {
                     report.flushed_to_store += flushed;
                     report.corrupt_ring_envelopes += corrupt;
@@ -165,7 +198,12 @@ impl TelemetryRollupStore {
         Ok(false)
     }
 
-    fn commit_ring_replay_chunk(&self, chunk: &[RingRecord]) -> Result<(usize, usize)> {
+    fn commit_ring_replay_chunk(
+        &self,
+        chunk: &[RingRecord],
+        ring_identity: [u8; 16],
+        observed_checkpoint: Option<ReplayCheckpoint>,
+    ) -> Result<(usize, usize)> {
         let decoded: Vec<(u64, Option<RollupBucket>)> = chunk
             .iter()
             .map(|rec| {
@@ -182,7 +220,17 @@ impl TelemetryRollupStore {
         self.write_rollup_tx(|tx| {
             flushed = 0;
             corrupt = 0;
-            let current_seq = read_replay_checkpoint_tx(tx)?;
+            let current_checkpoint = read_replay_checkpoint_tx(tx)?;
+            if current_checkpoint.is_some_and(|c| c.ring_identity != ring_identity)
+                && current_checkpoint != observed_checkpoint
+            {
+                // A different ring incarnation published progress since the
+                // scan. Do not replace its checkpoint with a stale claim.
+                return Err(Error::ResourceExhausted(
+                    "telemetry ring replay checkpoint changed incarnation".into(),
+                ));
+            }
+            let current_seq = ReplayCheckpoint::seq_for(current_checkpoint, ring_identity);
             let mut max_seq = current_seq;
             let mut merged_in_chunk: BTreeMap<(RollupResolution, u64, String), RollupBucket> =
                 BTreeMap::new();
@@ -224,7 +272,13 @@ impl TelemetryRollupStore {
                 let val = encode_bucket(&merged)?;
                 tx.put(&key, &val)?;
             }
-            write_replay_checkpoint_tx(tx, max_seq)?;
+            write_replay_checkpoint_tx(
+                tx,
+                ReplayCheckpoint {
+                    ring_identity,
+                    seq: max_seq,
+                },
+            )?;
             Ok(())
         })?;
         Ok((flushed, corrupt))
@@ -686,6 +740,74 @@ mod tests {
     }
 
     #[test]
+    fn recovered_or_recreated_ring_replays_new_samples_exactly_once() -> Result<()> {
+        for recreate in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let img = dir.path().join("rollup.img");
+            let ring_dir = dir.path().join("ring");
+            let (ring_path, identity, prefix_len) = {
+                let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+                let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+                let rollups = TelemetryRollupStore::new(pool.raw_store(), Arc::clone(&ring));
+                rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+                rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
+                assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+                let prefix_len = ring.file_len()?;
+                rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+                rollups.record_sample(TelemetrySample::point("m", 65_000, 15))?;
+                assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+                assert_eq!(rollups.flush_pending()?.flushed_to_store, 2);
+                assert_eq!(rollup_totals(&rollups)?, (2, 25));
+                assert_eq!(rollups.load_replay_checkpoint()?.unwrap().seq, 2);
+                (ring.path().to_path_buf(), ring.identity(), prefix_len)
+            };
+
+            // Preserve the Store's checkpoint but lose either the whole ring
+            // or only the committed tail, leaving record 1 and its header.
+            if recreate {
+                std::fs::remove_file(&ring_path)?;
+            } else {
+                let file = std::fs::OpenOptions::new().write(true).open(&ring_path)?;
+                file.set_len(prefix_len)?;
+                file.sync_all()?;
+            }
+
+            {
+                let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+                let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+                let rollups = TelemetryRollupStore::new(pool.raw_store(), Arc::clone(&ring));
+                if recreate {
+                    assert_ne!(ring.identity(), identity);
+                    assert_eq!(ring.next_seq()?, 1);
+                } else {
+                    assert_eq!(ring.identity(), identity);
+                    assert_eq!(ring.next_seq()?, 3);
+                    assert_eq!(ring.read_recent(10)?.len(), 1);
+                }
+                assert_eq!(rollups.flush_pending()?, Default::default());
+                assert_eq!(rollup_totals(&rollups)?, (2, 25));
+                rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+                rollups.record_sample(TelemetrySample::point("m", 70_000, 30))?;
+                assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+            }
+
+            // Reopen before replay to exercise both independently durable
+            // files, including the new identity's lower sequence number.
+            for expected_replayed in [1, 0] {
+                let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+                let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+                let rollups = TelemetryRollupStore::new(pool.raw_store(), Arc::clone(&ring));
+                assert_eq!(rollups.flush_pending()?.flushed_to_store, expected_replayed);
+                assert_eq!(rollup_totals(&rollups)?, (3, 55));
+                let checkpoint = rollups.load_replay_checkpoint()?.unwrap();
+                assert_eq!(checkpoint.ring_identity, ring.identity());
+                assert_eq!(checkpoint.seq, if recreate { 1 } else { 3 });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_flushes_preserve_exact_totals_across_shared_and_distinct_handles() -> Result<()> {
         let (_dir, rollups) = harness(0)?;
         let rollups = Arc::new(rollups);
@@ -804,11 +926,64 @@ mod tests {
 
     #[test]
     fn corrupt_replay_checkpoint_fails_closed() -> Result<()> {
-        let (_dir, rollups) = harness(0)?;
+        use crate::telemetry_rollup::types::MAX_PENDING_BUCKETS;
+
+        let (_dir, rollups) = harness(REFUSE)?;
+        rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
+        assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
         rollups
             .store()
             .transaction(|tx| tx.put(super::RING_REPLAY_CHECKPOINT_KEY, b"bad"))?;
         assert!(matches!(rollups.flush_pending(), Err(Error::Corruption(_))));
+
+        for i in 0..MAX_PENDING_BUCKETS - 1 {
+            rollups.record_sample(TelemetrySample::point("m", 120_000 + i as u64 * 60_000, 1))?;
+        }
+        let limit_sample =
+            TelemetrySample::point("m", 120_000 + (MAX_PENDING_BUCKETS - 1) as u64 * 60_000, 1);
+        assert!(matches!(
+            rollups.record_sample(limit_sample.clone()),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(rollups.pending.lock().len(), MAX_PENDING_BUCKETS);
+
+        for i in 0..32 {
+            let new_sample =
+                TelemetrySample::point("m", 120_000 + (MAX_PENDING_BUCKETS + i) as u64 * 60_000, 1);
+            assert!(matches!(
+                rollups.record_sample(new_sample),
+                Err(Error::Corruption(_))
+            ));
+            assert!(matches!(
+                rollups.record_sample(limit_sample.clone()),
+                Err(Error::Corruption(_))
+            ));
+            assert!(matches!(rollups.flush_pending(), Err(Error::Corruption(_))));
+            assert_eq!(rollups.pending.lock().len(), MAX_PENDING_BUCKETS);
+        }
+        let snap = rollups.store().snapshot()?;
+        assert_eq!(
+            snap.get_with(
+                super::RING_REPLAY_CHECKPOINT_KEY,
+                |bytes| Ok(bytes.to_vec())
+            )?,
+            Some(b"bad".to_vec())
+        );
+        assert_eq!(rollups.ring().read_recent(10)?.len(), 1);
+        assert_eq!(rollup_totals(&rollups)?, (0, 0));
         Ok(())
+    }
+
+    #[test]
+    fn replay_checkpoint_codec_contract() {
+        model::binary::contract::assert_codec_contract(
+            &super::ReplayCheckpoint {
+                ring_identity: [42; 16],
+                seq: 123,
+            },
+            |checkpoint| Ok(super::encode_replay_checkpoint(checkpoint)),
+            super::decode_replay_checkpoint,
+        );
+        model::binary::contract::assert_rejects_legacy_json(super::decode_replay_checkpoint);
     }
 }

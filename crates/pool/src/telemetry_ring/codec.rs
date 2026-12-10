@@ -1,22 +1,29 @@
 //! On-disk header/record framing, BLAKE3 verification, and append writes for `telemetry.ring`.
 
-use super::{MAX_RING_RECORD_BYTES, RingState};
-use model::{Error, Result};
+use super::{
+    MAX_RING_RECORD_BYTES, MIN_TELEMETRY_RING_CAPACITY_BYTES, RingState,
+    TELEMETRY_RING_CAPACITY_BYTES,
+};
+use model::{
+    Error, Result,
+    binary::{read_bytes, read_u64_le, seal_blake3_frame, verify_blake3_frame},
+};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
 };
 
 const RING_HEADER_MAGIC: &[u8; 8] = &model::binary::Magic::PoolTelemetryRingHeader.as_8();
-pub(super) const RING_HEADER_BYTES: usize = 64;
-const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
+pub(super) const RING_HEADER_BYTES: usize = 72;
+pub(super) const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
 pub(super) const RECORD_HEADER_BYTES: usize = 56;
 /// Bytes retained between scan chunks so split magic values are not missed.
 pub(super) const RECORD_SCAN_OVERLAP_BYTES: usize = RECORD_MAGIC.len() - 1;
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct RingHeader {
+    pub(super) identity: [u8; 16],
     pub(super) capacity_bytes: u64,
-    _write_pos: u64,
     pub(super) next_seq: u64,
 }
 
@@ -49,6 +56,22 @@ pub(super) fn append_locked(
     payload: &[u8],
 ) -> Result<u64> {
     let rec_len = (RECORD_HEADER_BYTES + payload.len()) as u64;
+    let seq = state.next_seq;
+    let hdr = encode_record_header(seq, timestamp_ms, payload)?;
+    // Reserve the sequence durably before any record bytes become visible.
+    // Even a failed/partial append may leave a valid record for a later scan,
+    // so its sequence must not be reused by a subsequent append.
+    state.next_seq = seq.checked_add(1).ok_or_else(|| {
+        Error::ResourceExhausted("telemetry.ring sequence space exhausted".into())
+    })?;
+    write_ring_header(
+        &mut state.file,
+        state.identity,
+        capacity_bytes,
+        state.next_seq,
+    )?;
+    state.file.sync_data()?;
+
     if state.write_pos + rec_len > data_capacity {
         // Zero-fill trailing tail gap (<= 64 KiB) before wrapping to offset 0.
         let tail_gap = data_capacity.saturating_sub(state.write_pos) as usize;
@@ -70,64 +93,69 @@ pub(super) fn append_locked(
         state.write_pos = 0;
     }
 
-    let seq = state.next_seq;
     let abs_pos = RING_HEADER_BYTES as u64 + state.write_pos;
-    let hdr = encode_record_header(seq, timestamp_ms, payload)?;
     state.file.seek(SeekFrom::Start(abs_pos))?;
     state.file.write_all(&hdr)?;
     state.file.write_all(payload)?;
 
     state.write_pos += rec_len;
-    state.next_seq = seq.saturating_add(1);
     let end_abs = RING_HEADER_BYTES as u64 + state.write_pos;
     if end_abs > state.file_len {
         state.file_len = end_abs.min(capacity_bytes);
     }
 
-    write_ring_header(
-        &mut state.file,
-        capacity_bytes,
-        state.write_pos,
-        state.next_seq,
-    )?;
-    state.file.flush()?;
+    state.file.sync_data()?;
     Ok(seq)
 }
 
 pub(super) fn write_ring_header(
     file: &mut File,
+    identity: [u8; 16],
     capacity_bytes: u64,
-    write_pos: u64,
     next_seq: u64,
 ) -> Result<()> {
-    let mut buf = [0u8; RING_HEADER_BYTES];
-    buf[0..8].copy_from_slice(RING_HEADER_MAGIC);
-    buf[8..16].copy_from_slice(&capacity_bytes.to_le_bytes());
-    buf[16..24].copy_from_slice(&write_pos.to_le_bytes());
-    buf[24..32].copy_from_slice(&next_seq.to_le_bytes());
-    let digest = blake3::hash(&buf[0..32]);
-    buf[32..64].copy_from_slice(digest.as_bytes());
+    let buf = encode_ring_header(&RingHeader {
+        identity,
+        capacity_bytes,
+        next_seq,
+    });
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&buf)?;
     Ok(())
 }
 
-pub(super) fn read_ring_header(file: &mut File) -> Option<RingHeader> {
+pub(super) fn read_ring_header(file: &mut File) -> Result<RingHeader> {
     let mut buf = [0u8; RING_HEADER_BYTES];
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_exact(&mut buf).ok()?;
-    if &buf[0..8] != RING_HEADER_MAGIC {
-        return None;
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf)?;
+    decode_ring_header(&buf)
+}
+
+fn encode_ring_header(header: &RingHeader) -> Vec<u8> {
+    let mut body = [0u8; 32];
+    body[..16].copy_from_slice(&header.identity);
+    body[16..24].copy_from_slice(&header.capacity_bytes.to_le_bytes());
+    body[24..].copy_from_slice(&header.next_seq.to_le_bytes());
+    seal_blake3_frame(RING_HEADER_MAGIC, &body)
+}
+
+fn decode_ring_header(bytes: &[u8]) -> Result<RingHeader> {
+    let body = verify_blake3_frame(bytes, RING_HEADER_MAGIC, 32)?;
+    if body.len() != 32 {
+        return Err(Error::corruption("invalid telemetry.ring header length"));
     }
-    let expected = blake3::hash(&buf[0..32]);
-    if expected.as_bytes() != &buf[32..64] {
-        return None;
+    let header = RingHeader {
+        identity: read_bytes(&body[..16])?,
+        capacity_bytes: read_u64_le(&body[16..24])?,
+        next_seq: read_u64_le(&body[24..])?,
+    };
+    if header.next_seq == 0
+        || !(MIN_TELEMETRY_RING_CAPACITY_BYTES as u64..=TELEMETRY_RING_CAPACITY_BYTES as u64)
+            .contains(&header.capacity_bytes)
+    {
+        return Err(Error::corruption("invalid telemetry.ring header metadata"));
     }
-    Some(RingHeader {
-        capacity_bytes: u64::from_le_bytes(buf[8..16].try_into().ok()?),
-        _write_pos: u64::from_le_bytes(buf[16..24].try_into().ok()?),
-        next_seq: u64::from_le_bytes(buf[24..32].try_into().ok()?),
-    })
+    Ok(header)
 }
 
 fn encode_record_header(
@@ -299,5 +327,19 @@ mod tests {
                 RecordRead::Corrupt
             ));
         }
+    }
+
+    #[test]
+    fn ring_header_codec_contract() {
+        model::binary::contract::assert_codec_contract(
+            &RingHeader {
+                identity: [7; 16],
+                capacity_bytes: MIN_TELEMETRY_RING_CAPACITY_BYTES as u64,
+                next_seq: 42,
+            },
+            |header| Ok(encode_ring_header(header)),
+            decode_ring_header,
+        );
+        model::binary::contract::assert_rejects_legacy_json(decode_ring_header);
     }
 }
