@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Zero-ms lock-free ransomware burst detector consuming existing FastCDC/Zstd ratios.
+//! Ransomware burst detector consuming existing FastCDC/Zstd ratios.
 
 mod signatures;
 mod slots;
@@ -13,29 +13,37 @@ pub use signatures::{
 use super::types::{RansomwareAlertPayload, ShieldPolicy};
 use arc_swap::ArcSwap;
 use model::Result;
-use parking_lot::Mutex;
 use signatures::{PPM_SCALE, ratio_to_ppm};
 use slots::{BUCKET_COUNT, ClaimOutcome, SlotBucket, SlotState, hash_principal_bucket};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
-/// Wait-free / lock-free fixed-size sliding-window burst detector.
-///
+/// Immutable policy revision, including quantities compiled once at publication.
+#[derive(Debug)]
+struct CompiledShieldPolicy {
+    policy: ShieldPolicy,
+    ratio_floor_ppm: u128,
+    window_ms: u64,
+}
+
+impl CompiledShieldPolicy {
+    fn new(policy: ShieldPolicy) -> Self {
+        Self {
+            ratio_floor_ppm: u128::from(ratio_to_ppm(policy.compression_ratio_floor)),
+            window_ms: policy.window_secs.saturating_mul(1000).max(1),
+            policy,
+        }
+    }
+}
+
+/// Fixed-size, bucket-sharded sliding-window burst detector.
 /// Consumes `(raw_bytes, compressed_bytes)` already produced by the FastCDC/Zstd pipeline
-/// with zero heap allocations and zero mutexes on the normal write path.
+/// with no heap allocations or global policy lock on the normal write path.
 pub struct ShieldDetector {
     buckets: Box<[SlotBucket; BUCKET_COUNT]>,
-    policy: ArcSwap<ShieldPolicy>,
-    policy_lock: Mutex<()>,
-    enabled: AtomicBool,
-    has_exemptions: AtomicBool,
-    ratio_floor_ppm: AtomicU64,
-    min_burst_ops: AtomicU64,
-    min_burst_bytes: AtomicU64,
-    window_secs: AtomicU64,
-    window_ms: AtomicU64,
+    policy: ArcSwap<CompiledShieldPolicy>,
     pre_infection_generation: AtomicU64,
     suspected_alerts_total: AtomicU64,
     unavailable_slot_observations_total: AtomicU64,
@@ -59,6 +67,21 @@ pub struct WriteObservation<'a> {
     pub now_ms: u64,
 }
 
+/// An alert and the exact immutable policy revision under which it was evaluated.
+/// The revision is kept locally through enforcement; only the payload is sent on the wire.
+#[derive(Debug)]
+pub struct EvaluatedShieldAlert {
+    pub payload: RansomwareAlertPayload,
+    policy: Arc<CompiledShieldPolicy>,
+}
+
+impl EvaluatedShieldAlert {
+    /// Whether the policy that produced this alert calls for principal quarantine.
+    pub fn auto_quarantine_principal(&self) -> bool {
+        self.policy.policy.auto_quarantine_principal
+    }
+}
+
 impl ShieldDetector {
     /// Create a detector initialized with validated [`ShieldPolicy`].
     pub fn new(policy: ShieldPolicy) -> Result<Self> {
@@ -75,21 +98,9 @@ impl ShieldDetector {
     }
 
     fn from_parts(buckets: Box<[SlotBucket; BUCKET_COUNT]>, policy: ShieldPolicy) -> Self {
-        let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
-        let window_ms = policy.window_secs.saturating_mul(1000).max(1);
-        let has_exemptions =
-            !policy.exempt_principals.is_empty() || !policy.exempt_buckets.is_empty();
         Self {
             buckets,
-            enabled: AtomicBool::new(policy.enabled),
-            has_exemptions: AtomicBool::new(has_exemptions),
-            ratio_floor_ppm: AtomicU64::new(floor_ppm),
-            min_burst_ops: AtomicU64::new(u64::from(policy.min_burst_ops)),
-            min_burst_bytes: AtomicU64::new(policy.min_burst_bytes),
-            window_secs: AtomicU64::new(policy.window_secs),
-            window_ms: AtomicU64::new(window_ms),
-            policy: ArcSwap::from_pointee(policy),
-            policy_lock: Mutex::new(()),
+            policy: ArcSwap::from_pointee(CompiledShieldPolicy::new(policy)),
             pre_infection_generation: AtomicU64::new(0),
             suspected_alerts_total: AtomicU64::new(0),
             unavailable_slot_observations_total: AtomicU64::new(0),
@@ -98,45 +109,25 @@ impl ShieldDetector {
 
     /// Returns `true` when shield burst detection is currently enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.policy.load().policy.enabled
     }
 
     /// Snapshot the current [`ShieldPolicy`].
     pub fn policy(&self) -> ShieldPolicy {
-        self.policy.load().as_ref().clone()
+        self.policy.load().policy.clone()
     }
 
-    /// Atomically update the active [`ShieldPolicy`].
+    /// Atomically publish one validated, compiled policy revision.
     pub fn update_policy(&self, policy: ShieldPolicy) -> Result<()> {
         policy.validate()?;
-        let _guard = self.policy_lock.lock();
-        let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
-        let window_ms = policy.window_secs.saturating_mul(1000).max(1);
-        let has_exemptions =
-            !policy.exempt_principals.is_empty() || !policy.exempt_buckets.is_empty();
-        self.enabled.store(policy.enabled, Ordering::Release);
-        self.ratio_floor_ppm.store(floor_ppm, Ordering::Release);
-        self.min_burst_ops
-            .store(u64::from(policy.min_burst_ops), Ordering::Release);
-        self.min_burst_bytes
-            .store(policy.min_burst_bytes, Ordering::Release);
-        self.window_secs
-            .store(policy.window_secs, Ordering::Release);
-        self.window_ms.store(window_ms, Ordering::Release);
-        self.policy.store(Arc::new(policy));
-        self.has_exemptions.store(has_exemptions, Ordering::Release);
+        self.policy
+            .store(Arc::new(CompiledShieldPolicy::new(policy)));
         Ok(())
     }
 
     /// Returns `true` when `principal` or `bucket` matches an explicit policy exemption.
-    ///
-    /// Uses an atomic fast-path (`has_exemptions`) and wait-free `ArcSwap::load()` borrow so
-    /// unconfigured policies and steady-state checks pay zero lock overhead.
     pub fn is_exempt(&self, principal: &str, bucket: &str) -> bool {
-        if !self.has_exemptions.load(Ordering::Acquire) {
-            return false;
-        }
-        self.policy.load().is_exempt(principal, bucket)
+        self.policy.load().policy.is_exempt(principal, bucket)
     }
 
     /// Update the latest known clean pre-infection store generation.
@@ -176,8 +167,8 @@ impl ShieldDetector {
         now_ms: u64,
     ) -> Option<(u64, u64, u64)> {
         let tag = hash_principal_bucket(principal, bucket);
-        let window_ms = self.window_ms.load(Ordering::Relaxed);
-        slots::with_active_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
+        let policy = self.policy.load();
+        slots::with_active_slot(&self.buckets, tag, now_ms, policy.window_ms, |slot| {
             Some((slot.burst_ops, slot.raw_bytes, slot.compressed_bytes))
         })
     }
@@ -186,10 +177,20 @@ impl ShieldDetector {
     ///
     /// Performs zero heap allocations.
     pub fn record_delete(&self, principal: &str, bucket: &str, _key: &str, now_ms: u64) {
-        if !self.enabled.load(Ordering::Relaxed) || self.is_exempt(principal, bucket) {
+        self.record_delete_with_policy(principal, bucket, now_ms, &self.policy.load());
+    }
+
+    fn record_delete_with_policy(
+        &self,
+        principal: &str,
+        bucket: &str,
+        now_ms: u64,
+        policy: &CompiledShieldPolicy,
+    ) {
+        if !policy.policy.enabled || policy.policy.is_exempt(principal, bucket) {
             return;
         }
-        let window_ms = self.window_ms.load(Ordering::Relaxed);
+        let window_ms = policy.window_ms;
         let tag = hash_principal_bucket(principal, bucket);
         if matches!(
             slots::with_claimed_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
@@ -206,17 +207,26 @@ impl ShieldDetector {
     ///
     /// Pure new object creations (`!is_overwrite_or_delete`, not a ransom note, and not a
     /// post-delete/post-overwrite extension-mutated write) are excluded from the burst counter.
-    /// Performs zero heap allocations and zero mutex acquisitions on normal writes.
-    pub fn record_write(&self, obs: WriteObservation<'_>) -> Option<RansomwareAlertPayload> {
-        if !self.enabled.load(Ordering::Relaxed)
+    /// Captures one policy revision before evaluating the observation; the alert retains it.
+    /// Performs zero heap allocations on normal writes.
+    pub fn record_write(&self, obs: WriteObservation<'_>) -> Option<EvaluatedShieldAlert> {
+        self.record_write_with_policy(obs, &self.policy.load())
+    }
+
+    fn record_write_with_policy(
+        &self,
+        obs: WriteObservation<'_>,
+        policy: &Arc<CompiledShieldPolicy>,
+    ) -> Option<EvaluatedShieldAlert> {
+        if !policy.policy.enabled
             || obs.raw_bytes == 0
-            || self.is_exempt(obs.principal, obs.bucket)
+            || policy.policy.is_exempt(obs.principal, obs.bucket)
         {
             return None;
         }
 
         let is_ransom_note = is_ransom_note_key(obs.key);
-        let floor_ppm = u128::from(self.ratio_floor_ppm.load(Ordering::Relaxed));
+        let floor_ppm = policy.ratio_floor_ppm;
         let clamped_compressed = obs.compressed_bytes.min(obs.raw_bytes);
         let is_high_entropy = u128::from(clamped_compressed).saturating_mul(PPM_SCALE)
             >= u128::from(obs.raw_bytes).saturating_mul(floor_ppm);
@@ -232,9 +242,6 @@ impl ShieldDetector {
             return None;
         }
 
-        let window_ms = self.window_ms.load(Ordering::Relaxed);
-        let min_ops = self.min_burst_ops.load(Ordering::Relaxed);
-        let min_bytes = self.min_burst_bytes.load(Ordering::Relaxed);
         let event = SlotWriteEvent {
             raw_bytes: obs.raw_bytes,
             clamped_compressed_bytes: clamped_compressed,
@@ -245,15 +252,18 @@ impl ShieldDetector {
         let eval = SlotWriteEvaluation {
             event,
             now_ms: obs.now_ms,
-            window_ms,
-            min_ops,
-            min_bytes,
+            window_ms: policy.window_ms,
+            min_ops: u64::from(policy.policy.min_burst_ops),
+            min_bytes: policy.policy.min_burst_bytes,
             floor_ppm,
         };
         let (totals, signals) = self.apply_write_to_slot(obs.principal, obs.bucket, eval)?;
 
         self.suspected_alerts_total.fetch_add(1, Ordering::Relaxed);
-        Some(self.build_alert_payload(&obs, totals, signals))
+        Some(EvaluatedShieldAlert {
+            payload: self.build_alert_payload(&obs, totals, signals, policy.policy.window_secs),
+            policy: Arc::clone(policy),
+        })
     }
 
     fn apply_write_to_slot(
@@ -297,6 +307,7 @@ impl ShieldDetector {
         obs: &WriteObservation<'_>,
         totals: SlotWriteTotals,
         signals: SlotSignals,
+        window_secs: u64,
     ) -> RansomwareAlertPayload {
         let observed_ratio_pct = ((u128::from(totals.total_compressed_bytes).saturating_mul(100))
             / u128::from(totals.total_raw_bytes))
@@ -316,7 +327,7 @@ impl ShieldDetector {
             burst_ops: u32::try_from(totals.ops).unwrap_or(u32::MAX),
             burst_bytes: totals.total_raw_bytes,
             observed_ratio_pct,
-            window_secs: self.window_secs.load(Ordering::Relaxed),
+            window_secs,
             pre_infection_generation: self.pre_infection_generation.load(Ordering::Acquire),
             sample_keys,
             detected_at_ms: obs.now_ms,

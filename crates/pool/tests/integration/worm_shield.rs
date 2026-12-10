@@ -398,18 +398,18 @@ fn end_to_end_shield_detection_worm_seal_and_lossless_pool_restore() {
         }
     }
     let alert = alert.expect("encrypted overwrite burst must trigger ransomware alert");
-    assert_eq!(alert.pre_infection_generation, pre_gen);
+    assert_eq!(alert.payload.pre_infection_generation, pre_gen);
 
     worm.seal_worm_snapshot(&seal_req(
         "worm-e2e-1",
         "bucket:docs",
         "snap-e2e-pre",
         None,
-        alert.pre_infection_generation,
-        alert.detected_at_ms,
+        alert.payload.pre_infection_generation,
+        alert.payload.detected_at_ms,
         86_400,
         "ransomware suspected",
-        &alert.principal_id,
+        &alert.payload.principal_id,
         baseline,
         vec![],
     ))
@@ -576,7 +576,9 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
     }
     let alert = alert.expect("delete + .locked chain must emit definite ransomware alert");
     assert!(
-        alert.has_ransomware_signal() && alert.delete_ops == 8 && alert.extension_mutated_ops == 8
+        alert.payload.has_ransomware_signal()
+            && alert.payload.delete_ops == 8
+            && alert.payload.extension_mutated_ops == 8
     );
 
     worm.seal_worm_snapshot(&seal_req(
@@ -584,11 +586,11 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
         "bucket:finance",
         "snap-definite-pre",
         None,
-        alert.pre_infection_generation,
-        alert.detected_at_ms,
+        alert.payload.pre_infection_generation,
+        alert.payload.detected_at_ms,
         86_400,
         "definite ransomware signal",
-        &alert.principal_id,
+        &alert.payload.principal_id,
         baseline,
         vec![],
     ))
