@@ -99,7 +99,7 @@ pub(super) fn handle_put_item(
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.put_item(&req)),
         }
     })?;
-    Ok(encode_attributes_resp(resp.attributes.as_ref()))
+    encode_attributes_resp(resp.attributes.as_ref())
 }
 
 pub(super) fn handle_get_item(
@@ -152,7 +152,7 @@ pub(super) fn handle_get_item(
     })?;
     let mut out = Map::new();
     if let Some(item) = resp.item {
-        out.insert("Item".into(), Value::Object(encode_item(&item)));
+        out.insert("Item".into(), Value::Object(encode_item(&item)?));
     }
     Ok(Value::Object(out))
 }
@@ -228,7 +228,7 @@ pub(super) fn handle_update_item(
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.update_item(&req)),
         }
     })?;
-    Ok(encode_attributes_resp(resp.attributes.as_ref()))
+    encode_attributes_resp(resp.attributes.as_ref())
 }
 
 pub(super) fn handle_delete_item(
@@ -273,7 +273,7 @@ pub(super) fn handle_delete_item(
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.delete_item(&req)),
         }
     })?;
-    Ok(encode_attributes_resp(resp.attributes.as_ref()))
+    encode_attributes_resp(resp.attributes.as_ref())
 }
 
 pub(super) fn handle_query(
@@ -379,8 +379,8 @@ pub(super) fn handle_query(
     let items: Vec<Value> = resp
         .items
         .iter()
-        .map(|it| Value::Object(encode_item(it)))
-        .collect();
+        .map(|it| encode_item(it).map(Value::Object))
+        .collect::<Result<_, _>>()?;
     let mut out = serde_json::json!({
         "Items": items,
         "Count": resp.items.len(),

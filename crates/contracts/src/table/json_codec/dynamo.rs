@@ -251,15 +251,19 @@ pub fn decode_multi_vector(val: &Value) -> Result<Vec<Vec<f32>>> {
 }
 
 fn encode_f32_slice(vec: &[f32]) -> Value {
-    let nums = vec
-        .iter()
-        .filter_map(|&f| Number::from_f64(f64::from(f)).map(Value::Number))
-        .collect();
+    let nums = vec.iter().map(|&f| Value::from(f64::from(f))).collect();
     Value::Array(nums)
 }
 
-/// Encode an `AttributeValue` to DynamoDB JSON 1.0.
-pub fn encode_attr_value(val: &AttributeValue) -> Value {
+/// Validate an `AttributeValue` and encode it to DynamoDB JSON 1.0.
+pub fn encode_attr_value(val: &AttributeValue) -> Result<Value> {
+    val.validate()?;
+    Ok(encode_validated_attr(val))
+}
+
+// The public encoders validate the entire tree before building JSON, so
+// converting a vector element to a JSON float always preserves its value.
+fn encode_validated_attr(val: &AttributeValue) -> Value {
     let mut obj = Map::with_capacity(1);
     match val {
         AttributeValue::S(s) => {
@@ -280,11 +284,11 @@ pub fn encode_attr_value(val: &AttributeValue) -> Value {
         AttributeValue::L(list) => {
             obj.insert(
                 "L".into(),
-                Value::Array(list.iter().map(encode_attr_value).collect()),
+                Value::Array(list.iter().map(encode_validated_attr).collect()),
             );
         }
         AttributeValue::M(map) => {
-            obj.insert("M".into(), Value::Object(encode_item(map)));
+            obj.insert("M".into(), Value::Object(encode_validated_item(map)));
         }
         AttributeValue::Ss(ss) => {
             obj.insert(
@@ -315,8 +319,10 @@ pub fn encode_attr_value(val: &AttributeValue) -> Value {
             let pairs = terms
                 .iter()
                 .map(|&(id, w)| {
-                    let w_val = Number::from_f64(f64::from(w)).map_or(Value::Null, Value::Number);
-                    Value::Array(vec![Value::Number(Number::from(id)), w_val])
+                    Value::Array(vec![
+                        Value::Number(Number::from(id)),
+                        Value::from(f64::from(w)),
+                    ])
                 })
                 .collect();
             obj.insert("SV".into(), Value::Array(pairs));
@@ -341,10 +347,16 @@ pub fn decode_item(val: &Value) -> Result<Item> {
     Ok(item)
 }
 
-pub fn encode_item(item: &Item) -> Map<String, Value> {
+/// Validate an item and encode it to a DynamoDB JSON 1.0 object.
+pub fn encode_item(item: &Item) -> Result<Map<String, Value>> {
+    validate_item(item)?;
+    Ok(encode_validated_item(item))
+}
+
+fn encode_validated_item(item: &Item) -> Map<String, Value> {
     let mut out = Map::with_capacity(item.len());
     for (k, v) in item {
-        out.insert(k.clone(), encode_attr_value(v));
+        out.insert(k.clone(), encode_validated_attr(v));
     }
     out
 }
@@ -364,12 +376,12 @@ pub fn encode_key(key: &TableKey, schema: &KeySchema) -> Map<String, Value> {
     let mut map = Map::with_capacity(2);
     map.insert(
         schema.partition_key.name.clone(),
-        encode_attr_value(&key.pk.to_attribute_value()),
+        encode_validated_attr(&key.pk.to_attribute_value()),
     );
     if let (Some(sk_attr), Some(sk_val)) = (&schema.sort_key, &key.sk) {
         map.insert(
             sk_attr.name.clone(),
-            encode_attr_value(&sk_val.to_attribute_value()),
+            encode_validated_attr(&sk_val.to_attribute_value()),
         );
     }
     map
@@ -452,5 +464,71 @@ fn estimate_attr_bytes(val: &AttributeValue) -> usize {
                 .map(|t| t.len().saturating_mul(4))
                 .sum::<usize>(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_non_finite_vectors_in_attributes_and_nested_items() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let vectors = [
+                AttributeValue::V(vec![1.0, invalid]),
+                AttributeValue::SparseVector(vec![(0, 1.0), (4, invalid)]),
+                AttributeValue::MultiVector(vec![vec![1.0, 2.0], vec![3.0, invalid]]),
+            ];
+            for vector in vectors {
+                assert!(matches!(
+                    encode_attr_value(&vector),
+                    Err(Error::InvalidArgument(message)) if message.contains("finite")
+                ));
+
+                let item = Item::from([(
+                    "outer".into(),
+                    AttributeValue::L(vec![AttributeValue::M(Item::from([(
+                        "vector".into(),
+                        vector,
+                    )]))]),
+                )]);
+                assert!(matches!(
+                    encode_item(&item),
+                    Err(Error::InvalidArgument(message)) if message.contains("finite")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_finite_vector_elements_and_dimensions() -> Result<()> {
+        let item = Item::from([
+            (
+                "dense".into(),
+                AttributeValue::V(vec![f32::MIN, 0.0, f32::MAX]),
+            ),
+            (
+                "sparse".into(),
+                AttributeValue::SparseVector(vec![(0, 1.0), (4, f32::MAX)]),
+            ),
+            (
+                "multi".into(),
+                AttributeValue::MultiVector(vec![vec![1.0, f32::MIN], vec![f32::MAX, 2.0]]),
+            ),
+        ]);
+        let min = f64::from(f32::MIN);
+        let max = f64::from(f32::MAX);
+        let encoded = Value::Object(encode_item(&item)?);
+        assert_eq!(
+            encoded,
+            json!({
+                "dense": {"V": [min, 0.0, max]},
+                "sparse": {"SV": [[0, 1.0], [4, max]]},
+                "multi": {"MV": [[1.0, min], [max, 2.0]]}
+            })
+        );
+        assert_eq!(decode_item(&encoded)?, item);
+        Ok(())
     }
 }

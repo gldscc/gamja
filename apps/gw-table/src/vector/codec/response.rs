@@ -2,6 +2,7 @@
 
 use crate::{
     dynamo::{encode_item, encode_key},
+    error::DynamoError,
     vector::{http::encode_vector_hit, pushdown::PushdownStats},
 };
 use contracts::table::{
@@ -14,7 +15,7 @@ pub(in crate::vector) fn encode_hybrid_resp_with_pushdown(
     schema: &TableSchema,
     pascal_case: bool,
     pushdown: Option<&PushdownStats>,
-) -> Value {
+) -> Result<Value, DynamoError> {
     let (k_key, k_item, k_score, k_dr, k_sr) = if pascal_case {
         ("Key", "Item", "Score", "DenseRank", "SparseRank")
     } else {
@@ -30,7 +31,7 @@ pub(in crate::vector) fn encode_hybrid_resp_with_pushdown(
                 Value::Object(encode_key(&h.key, &schema.key_schema)),
             );
             if let Some(it) = &h.item {
-                m.insert(k_item.into(), Value::Object(encode_item(it)));
+                m.insert(k_item.into(), Value::Object(encode_item(it)?));
             }
             m.insert(k_score.into(), serde_json::json!(h.score));
             if let Some(dr) = h.dense_rank {
@@ -39,10 +40,15 @@ pub(in crate::vector) fn encode_hybrid_resp_with_pushdown(
             if let Some(sr) = h.sparse_rank {
                 m.insert(k_sr.into(), serde_json::json!(sr));
             }
-            Value::Object(m)
+            Ok(Value::Object(m))
         })
-        .collect();
-    finish_search_resp(items, resp.plan.as_ref(), pushdown, pascal_case)
+        .collect::<Result<_, DynamoError>>()?;
+    Ok(finish_search_resp(
+        items,
+        resp.plan.as_ref(),
+        pushdown,
+        pascal_case,
+    ))
 }
 
 pub(in crate::vector) fn encode_multivec_resp_with_pushdown(
@@ -50,13 +56,18 @@ pub(in crate::vector) fn encode_multivec_resp_with_pushdown(
     schema: &TableSchema,
     pascal_case: bool,
     pushdown: Option<&PushdownStats>,
-) -> Value {
+) -> Result<Value, DynamoError> {
     let items: Vec<Value> = resp
         .items
         .iter()
         .map(|h| encode_vector_hit(h, schema, pascal_case))
-        .collect();
-    finish_search_resp(items, resp.plan.as_ref(), pushdown, pascal_case)
+        .collect::<Result<_, _>>()?;
+    Ok(finish_search_resp(
+        items,
+        resp.plan.as_ref(),
+        pushdown,
+        pascal_case,
+    ))
 }
 
 fn finish_search_resp(

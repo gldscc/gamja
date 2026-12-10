@@ -78,7 +78,7 @@ pub(crate) trait QueryPlan {
         schema: &TableSchema,
         pascal_case: bool,
         pushdown: &PushdownStats,
-    ) -> Value;
+    ) -> Result<Value, DynamoError>;
 }
 
 pub(super) fn default_scatter_and_merge<Q: QueryPlan + ?Sized>(
@@ -161,7 +161,7 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
                 }
             }
         };
-        Ok(Q::encode(&resp, &active_schema, pascal_case, &pushdown))
+        Q::encode(&resp, &active_schema, pascal_case, &pushdown)
     }
 
     #[cfg(test)]

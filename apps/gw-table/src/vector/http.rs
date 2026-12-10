@@ -190,13 +190,13 @@ impl QueryPlan for DensePlan {
         schema: &TableSchema,
         pascal_case: bool,
         _pushdown: &PushdownStats,
-    ) -> Value {
+    ) -> Result<Value, DynamoError> {
         let hits: Vec<Value> = resp
             .hits
             .iter()
             .map(|h| encode_vector_hit(h, schema, pascal_case))
-            .collect();
-        if pascal_case {
+            .collect::<Result<_, _>>()?;
+        Ok(if pascal_case {
             serde_json::json!({
                 "Hits": hits,
                 "ProbedLists": resp.probed_lists,
@@ -206,7 +206,7 @@ impl QueryPlan for DensePlan {
                 "hits": hits,
                 "probed_lists": resp.probed_lists,
             })
-        }
+        })
     }
 }
 
@@ -363,10 +363,15 @@ pub(crate) fn encode_vector_hit(
     hit: &VectorSearchHit,
     schema: &TableSchema,
     pascal_case: bool,
-) -> Value {
+) -> Result<Value, DynamoError> {
     let key_json = Value::Object(encode_key(&hit.key, &schema.key_schema));
-    let item_json = hit.item.as_ref().map(|it| Value::Object(encode_item(it)));
-    if pascal_case {
+    let item_json = hit
+        .item
+        .as_ref()
+        .map(encode_item)
+        .transpose()?
+        .map(Value::Object);
+    Ok(if pascal_case {
         let mut m = Map::new();
         m.insert("Key".into(), key_json);
         if let Some(item) = item_json {
@@ -382,7 +387,7 @@ pub(crate) fn encode_vector_hit(
         }
         m.insert("score".into(), serde_json::json!(hit.score));
         Value::Object(m)
-    }
+    })
 }
 
 pub(crate) fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {

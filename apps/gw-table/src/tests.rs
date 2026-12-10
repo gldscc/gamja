@@ -109,7 +109,7 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
         Some(&AttributeValue::V(vec![0.25, -0.5, 0.75]))
     );
     assert_eq!(
-        decode_item(&Value::Object(encode_item(&item))).unwrap(),
+        decode_item(&Value::Object(encode_item(&item).unwrap())).unwrap(),
         item
     );
     for bad in [json!({"S": "a", "N": "1"}), json!({"NULL": false})] {
