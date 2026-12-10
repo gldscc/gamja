@@ -429,6 +429,106 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_visit_avoids_row_allocations() -> Result<()> {
+        use crate::test_support::allocation::count_requests;
+        use std::hint::black_box;
+
+        const ROWS: usize = 4;
+        const KEY_BYTES: usize = 31;
+        const VALUE_BYTES: usize = 4093;
+        let make_iter = || {
+            let mut page = Some(ScanPage {
+                entries: (0..ROWS)
+                    .map(|i| {
+                        let mut key = vec![b'p'; KEY_BYTES];
+                        key[1] = i as u8;
+                        (key, vec![0x5a; VALUE_BYTES])
+                    })
+                    .collect(),
+                next_cursor: None,
+            });
+            PageCursorIter::from_fetcher(b"p", ROWS, move |_: Option<&[u8]>, _: usize| {
+                Ok(page.take().expect("only one page"))
+            })
+        };
+
+        // Prebuild the page outside measurement to isolate the cost of visiting each row.
+        for size in [KEY_BYTES, VALUE_BYTES] {
+            let mut borrowed = make_iter();
+            let (result, allocations) = count_requests(size, || {
+                borrowed.visit(|key, value| {
+                    black_box((key, value));
+                    Ok(())
+                })
+            });
+            result?;
+            assert_eq!(allocations, 0, "borrowed rows must not allocate");
+
+            let mut owned = make_iter();
+            let (result, allocations) = count_requests(size, || {
+                owned.try_for_each(|entry| {
+                    black_box(entry?);
+                    Ok::<(), Error>(())
+                })
+            });
+            result?;
+            assert_eq!(allocations, ROWS, "owned iteration clones every row buffer");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_visit_releases_budget_before_writes_on_completion_and_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let group = Group::create_image(dir.path().join("borrowed-scan.img"), 16 << 20)?;
+        let store = Store::new(group, Limits::default())?;
+        store.transaction(|tx| {
+            tx.put(b"p/a", &[0x5a; 4093])?;
+            tx.put(b"p/b", &[0x5a; 4093])?;
+            Ok(())
+        })?;
+        let snap = store.snapshot()?;
+
+        // Warm the read path, then compare non-cache budget with the same snapshot alive.
+        drop(snap.scan_prefix(b"p/", None, 2)?);
+        let used = || {
+            let stats = store.budget_stats();
+            stats.used_bytes - stats.cache_bytes
+        };
+        let baseline = used();
+        for fail in [false, true] {
+            let mut visits = 0;
+            let result = snap.scan_prefix_iter(b"p/", 2).visit(|_, value| {
+                visits += 1;
+                assert_eq!(value.len(), 4093);
+                assert!(
+                    used() > baseline,
+                    "the current page is budgeted while borrowed"
+                );
+                if fail {
+                    return Err(Error::Corruption("injected visitor failure".into()));
+                }
+                Ok(())
+            });
+            if fail {
+                assert!(matches!(result, Err(Error::Corruption(_))));
+                assert_eq!(visits, 1);
+            } else {
+                result?;
+                assert_eq!(visits, 2);
+            }
+            assert_eq!(
+                used(),
+                baseline,
+                "a temporary visitor must release its page"
+            );
+        }
+        drop(snap);
+        store.transaction(|tx| tx.put(b"p/c", b"write after scan"))?;
+        Ok(())
+    }
+
+    #[test]
     fn next_page_enforces_prefix_boundary_and_cursor_invariants() -> Result<()> {
         // 1. Mixed single page: truncates at first non-matching key, clears next_cursor,
         //    advances cursor to final matching key, and terminates cleanly.

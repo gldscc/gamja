@@ -260,8 +260,7 @@ pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<P
             ));
         }
         let snap = shard.store.snapshot()?;
-        for entry in crate::scan::scan_prefix_paged(&snap, ROUTE_PREFIX) {
-            let (raw_key, raw_value) = entry?;
+        crate::scan::scan_prefix_paged(&snap, ROUTE_PREFIX).visit(|raw_key, raw_value| {
             if persisted_self_id.is_none() {
                 return Err(Error::Corruption(
                     format!(
@@ -271,7 +270,7 @@ pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<P
                     .into(),
                 ));
             }
-            let shard_id = decode_route_entry(raw_value.as_slice())?;
+            let shard_id = decode_route_entry(raw_value)?;
             if shard_id != shard.shard_id {
                 return Err(Error::Corruption(
                     format!(
@@ -294,7 +293,7 @@ pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<P
                             "conflicting persisted microstore dataset route entries".into(),
                         ));
                     }
-                    continue;
+                    return Ok(());
                 }
                 if dataset_routes.len() + key_routes.len() >= MAX_PINNED_ROUTES {
                     return Err(Error::Corruption(
@@ -314,7 +313,7 @@ pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<P
                             "conflicting persisted microstore key route entries".into(),
                         ));
                     }
-                    continue;
+                    return Ok(());
                 }
                 if dataset_routes.len() + key_routes.len() >= MAX_PINNED_ROUTES {
                     return Err(Error::Corruption(
@@ -327,7 +326,8 @@ pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<P
                     "unknown microstore route key subprefix".into(),
                 ));
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(PersistedRoutes {
         datasets: dataset_routes,
@@ -680,6 +680,134 @@ mod tests {
             reopened.shard_for_key_healthy(shared_16b)?.shard_id,
             raw_owner_id
         );
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_routing_scans_backfill_across_pages_and_reopen() -> Result<()> {
+        use super::super::{DiskSpec, MicroStoreConfig};
+        use crate::{SCAN_PAGE, filesystem, projection::keys::PROJ_PREFIX};
+        use placement::MediaClass;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new()?;
+        let open = || {
+            MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                (0..4)
+                    .map(|i| DiskSpec {
+                        disk_id: format!("disk-{i}"),
+                        control_path: tmp.path().join(format!("disk-{i}")),
+                        devices: Vec::new(),
+                        media_class: MediaClass::Nvme,
+                        shards_override: Some(1),
+                    })
+                    .collect(),
+                32 << 20,
+                None,
+            )
+        };
+        let owner = 2;
+        let count = SCAN_PAGE + 1;
+        let projection_id = |i| format!("proj-{i:04}");
+        let projection_key = |i| [PROJ_PREFIX, projection_id(i).as_bytes()].concat();
+        let dataset = |i| DatasetId(i as u64 + 1);
+
+        let check_routes = |router: &MicroStoreRouter| {
+            let topology = router.topology.load();
+            assert_eq!(topology.dataset_routes.len(), count);
+            assert_eq!(topology.key_routes.len(), count);
+            for i in 0..count {
+                assert_eq!(topology.dataset_routes.get(&dataset(i)), Some(&owner));
+                assert_eq!(
+                    topology
+                        .key_routes
+                        .get(&projection_route_key(projection_id(i).as_bytes())),
+                    Some(&owner)
+                );
+            }
+        };
+
+        {
+            let router = open()?;
+            let shard = router.shard_by_id(owner).expect("four-shard fixture");
+            let mut keys = Vec::new();
+            for i in 0..count {
+                keys.push((
+                    filesystem::catalogue_key(dataset(i)).to_vec(),
+                    filesystem::REGISTRATION,
+                ));
+                // The routing scan has no need to decode or clone this projection payload.
+                keys.push((projection_key(i), &[0x5a; 4093][..]));
+            }
+            // Exact prefix keys are not routes. Neither are keys outside either prefix.
+            keys.extend([
+                (filesystem::CATALOGUE.to_vec(), b"ignored".as_slice()),
+                (
+                    [filesystem::CATALOGUE, b"short"].concat(),
+                    b"ignored".as_slice(),
+                ),
+                (PROJ_PREFIX.to_vec(), b"ignored".as_slice()),
+            ]);
+            for prefix in [filesystem::CATALOGUE, PROJ_PREFIX] {
+                let mut neighbor = prefix.to_vec();
+                *neighbor.last_mut().expect("nonempty prefix") += 1;
+                keys.push((neighbor, b"outside"));
+            }
+            let ops = keys
+                .iter()
+                .map(|(key, value)| KvOp::Put(key, value))
+                .collect::<Vec<_>>();
+            shard.store.commit_kv_ops(&ops, ROUTE_COMMIT_WAIT)?;
+
+            // A following node discovers legacy pins in memory but must not persist them.
+            router.set_all_follower_mode();
+            router.reconcile_routes()?;
+            check_routes(&router);
+            let snap = shard.store.snapshot()?;
+            assert!(
+                crate::scan::scan_prefix_paged(&snap, ROUTE_PREFIX)
+                    .next()
+                    .is_none()
+            );
+        }
+
+        // On writable restart, both borrowed backfill scans finish before route pins are written.
+        {
+            let router = open()?;
+            check_routes(&router);
+            let shard = router.shard_by_id(owner).expect("persisted owner");
+            let snap = shard.store.snapshot()?;
+            let mut persisted_count = 0;
+            crate::scan::scan_prefix_paged(&snap, ROUTE_PREFIX).visit(|_, value| {
+                assert_eq!(decode_route_entry(value)?, owner);
+                persisted_count += 1;
+                Ok(())
+            })?;
+            assert_eq!(persisted_count, count * 2);
+            drop(snap);
+
+            // Force an error on a later route page after all valid pins were visited.
+            let bad_key = key_route_kv_key(&[0xff])?;
+            shard
+                .store
+                .commit_kv_ops(&[KvOp::Put(&bad_key, b"bad")], ROUTE_COMMIT_WAIT)?;
+            assert!(matches!(
+                router.reconcile_routes(),
+                Err(Error::Corruption(_))
+            ));
+            check_routes(&router);
+            // The failed scan must not prevent repair or a subsequent rebuild.
+            shard
+                .store
+                .commit_kv_ops(&[KvOp::Delete(&bad_key)], ROUTE_COMMIT_WAIT)?;
+            router.reconcile_routes()?;
+            check_routes(&router);
+            assert!(shard.store.snapshot()?.get(&bad_key)?.is_none());
+        }
+
+        // Persisted route loading must retain exactly the same routes across page boundaries.
+        check_routes(&open()?);
         Ok(())
     }
 
