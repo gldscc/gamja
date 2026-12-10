@@ -198,6 +198,7 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
         "--set", "function.enabled=true",
         "--set", "function.internalGatewayAccess.enabled=false",
         "--set", "rdb.enabled=true",
+        "--set", "ingress.tlsSecretName=gamja-tls",
     )
     no_ing_by_id = {(d["kind"], d["metadata"]["name"]): d for d in no_ingress_docs}
     no_ing_mtls = no_ing_by_id.get(("NetworkPolicy", "test-gamja-cluster-mtls-gateways"))

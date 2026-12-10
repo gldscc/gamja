@@ -554,7 +554,10 @@ function:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
-# Opt-in Aurora PostgreSQL v3 + RDS IAM + RDS Data API Gateway (`gamja-gw-rdb`, :5432 pgwire + :8086 Data API + :9090 probes/metrics)
+# Opt-in Aurora PostgreSQL v3 + RDS IAM + RDS Data API Gateway (`gamja-gw-rdb`, :5432 pgwire + :8086 Data API + :9090 probes/metrics).
+# Clients connect with PostgreSQL TLS to `<fullname>-edge-data:<rdb.port>` (not gw-rdb).
+# Requires cluster enrollment and an existing ingress.tlsSecretName with a certificate covering
+# the PostgreSQL client hostname, even when HTTP ingress is disabled.
 rdb:
   enabled: false
   replicaCount: 1
@@ -668,7 +671,7 @@ networkPolicy:
   httpNamespaceSelector: null
   httpPodSelector: null
   nfsCIDRs: []
-  rdbCIDRs: []
+  rdbCIDRs: [] # Additional client CIDRs allowed to the data Edge pgwire listener, never gw-rdb.
   metricsCIDRs: []
   metricsNamespaceSelector: null
   metricsPodSelector: null
@@ -709,12 +712,14 @@ ingress:
   functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
-  tlsSecretName: ""
+  tlsSecretName: "" # Existing client TLS Secret (tls.crt/tls.key); required for HTTP ingress or RDB pgwire.
 
-# Data-plane edge (#646/#647): rendered whenever the Ingress is enabled. The Ingress controller
+# Data-plane edge (#646/#647/#648): rendered whenever the Ingress or RDB gateway is enabled. The Ingress controller
 # terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a
 # `PeerRole::Edge` identity via ServiceAccount `<fullname>-edge` and dials the User Portal and every
-# data-plane gateway over HTTP/2 cluster mTLS. Requires `connection.mode=cluster`.
+# data-plane gateway over HTTP/2 cluster mTLS. With RDB enabled, Edge also terminates client pgwire
+# TLS at rdb.port and dials gw-rdb over cluster mTLS; without HTTP Ingress its HTTP bind is loopback-only.
+# Requires `connection.mode=cluster`.
 edgeData:
   replicaCount: 2
   port: 8443

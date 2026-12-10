@@ -877,7 +877,7 @@ def check_helm_function(bin_dir: Path):
     check_function_public_blocks(function_egress_rules(closed), {})
 
     # 4. Internal gateway access opens only enabled data gateways, on both the egress and ingress side.
-    internal = render_helm_docs(*base, "--set", "function.internalGatewayAccess.enabled=true", "--set", "sqs.enabled=true", "--set", "rdb.enabled=true")
+    internal = render_helm_docs(*base, "--set", "function.internalGatewayAccess.enabled=true", "--set", "sqs.enabled=true", "--set", "rdb.enabled=true", "--set", "ingress.tlsSecretName=gamja-tls")
     targets = function_pod_targets(function_egress_rules(internal))
     if targets != {("agent", 7000), ("controller", 7443), ("gw-s3", 9000), ("gw-sqs", 8085)}:
         raise SystemExit(f"Helm internalGatewayAccess must open only enabled gw-s3/gw-sqs/gw-table, got {targets}")
@@ -929,7 +929,7 @@ def check_helm(bin_dir: Path):
     check_helm_id_vault(bin_dir)
     check_helm_function(bin_dir)
     check_helm_edge_data(render_helm_docs, bin_dir)
-    rdb_docs = render_helm_docs("--set", "rdb.enabled=true")
+    rdb_docs = render_helm_docs("--set", "rdb.enabled=true", "--set", "ingress.tlsSecretName=gamja-tls")
     rdb_config = next(d["data"]["gw-rdb.toml"] for d in rdb_docs
                       if d["kind"] == "ConfigMap" and "gw-rdb.toml" in d.get("data", {}))
     if tomllib.loads(rdb_config).get("pg_tls") != {"mode": "edge_mtls"}:

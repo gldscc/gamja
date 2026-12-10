@@ -1,7 +1,7 @@
 {{- if and .Values.daemon.enabled .Values.networkPolicy.enabled }}
 {{- $fullname := include "gamja.fullname" . }}
 {{- $np := .Values.networkPolicy }}
-{{- $hasHttp := or $np.httpCIDRs (ne $np.httpNamespaceSelector nil) (ne $np.httpPodSelector nil) }}
+{{- $hasHttp := and .Values.ingress.enabled (or $np.httpCIDRs (ne $np.httpNamespaceSelector nil) (ne $np.httpPodSelector nil)) }}
 {{- $hasMetrics := or $np.metricsCIDRs (ne $np.metricsNamespaceSelector nil) (ne $np.metricsPodSelector nil) }}
 {{- $edgeData := include "gamja.edgeDataEnabled" . }}
 {{- $edgeControl := include "gamja.edgeControlEnabled" . }}
@@ -129,6 +129,14 @@ spec:
       ports:
         - {port: {{ int .port }}, protocol: TCP}
     {{- end }}
+    {{- if and (eq $role "edge-data") $.Values.rdb.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list $ "gw-rdb") | nindent 14 }}
+      ports:
+        - {port: {{ int $.Values.rdb.port }}, protocol: TCP}
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -159,5 +167,27 @@ spec:
         - {port: {{ int .port }}, protocol: TCP}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- if .Values.rdb.enabled }}
+---
+# Private pgwire upstream: only the enrolled data Edge reaches gw-rdb's pgwire listener.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-gw-rdb-pgwire-from-edge-data
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-rdb") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "gw-rdb") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list . "edge-data") | nindent 14 }}
+      ports:
+        - {port: {{ int .Values.rdb.port }}, protocol: TCP}
 {{- end }}
 {{- end }}
