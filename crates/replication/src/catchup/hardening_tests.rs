@@ -207,6 +207,74 @@ fn tail_sync_failure_publishes_cut_with_visible_file_and_replays() -> Result<()>
 }
 
 #[test]
+fn replayed_truncate_flushes_pending_tail_sync_before_noop_return() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clog = dir.path().join("clog");
+    let (store, log) = three_segment_log(dir.path())?;
+
+    log.inject_next_tail_truncation_failure(true);
+    assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
+    assert_eq!(log.last_order(), 5);
+    let syncs_after_failure = log.sync_count();
+
+    // The index already excludes `from_order`, yet the replay must still run the deferred
+    // tail `sync_all`: a second injected failure surfaces instead of a silent `Ok(())`.
+    log.inject_next_tail_truncation_failure(true);
+    assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
+    assert_eq!(log.sync_count(), syncs_after_failure);
+
+    log.truncate_from(6, 1)?;
+    assert_eq!(log.sync_count(), syncs_after_failure + 1);
+    // Once durable, further replays have nothing left to sync.
+    log.truncate_from(6, 1)?;
+    assert_eq!(log.sync_count(), syncs_after_failure + 1);
+    assert_eq!(log.total_bytes(), disk_bytes(&disk_files(&clog)?));
+    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
+    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
+    Ok(())
+}
+
+#[test]
+fn replayed_whole_segment_truncate_flushes_pending_dir_sync() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clog = dir.path().join("clog");
+    let (store, log) = three_segment_log(dir.path())?;
+
+    // `from_order = 7` drops segment C whole, with no tail cut.
+    log.inject_next_dir_sync_failures(1);
+    assert!(matches!(log.truncate_from(7, 1), Err(Error::Io(_))));
+    assert_eq!(log.last_order(), 6);
+    assert_eq!(log.pending_delete_count(), 1);
+    let (_, dir_syncs_after_failure) = log.retention_fault_attempts();
+
+    log.inject_next_dir_sync_failures(1);
+    assert!(matches!(log.truncate_from(7, 1), Err(Error::Io(_))));
+    assert_eq!(log.pending_delete_count(), 1);
+    assert_eq!(
+        log.retention_fault_attempts().1,
+        dir_syncs_after_failure + 1
+    );
+
+    log.truncate_from(7, 1)?;
+    assert_eq!(log.pending_delete_count(), 0);
+    assert_eq!(
+        log.retention_fault_attempts().1,
+        dir_syncs_after_failure + 2
+    );
+    log.truncate_from(7, 1)?;
+    assert_eq!(
+        log.retention_fault_attempts().1,
+        dir_syncs_after_failure + 2
+    );
+    let files = disk_files(&clog)?;
+    assert_eq!(files.len(), 2);
+    assert_eq!(log.total_bytes(), disk_bytes(&files));
+    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
+    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
+    Ok(())
+}
+
+#[test]
 fn dir_sync_failure_stops_before_the_tail_is_cut() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let clog = dir.path().join("clog");
