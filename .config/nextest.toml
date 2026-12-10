@@ -96,6 +96,12 @@ filter = """
 test-group = "multi-node-durability"
 threads-required = 2
 
+[[profile.default.overrides]]
+# Wall-clock budget test (`< 3s` per `gamja-ci-metrics` debug invocation) must run
+# without concurrent CPU/I/O contention from sibling nextest tests on 4-vCPU runners.
+filter = "package(bench) & binary(ci_metrics)"
+threads-required = "num-test-threads"
+
 [profile.fast]
 slow-timeout = { period = "5s", terminate-after = 20 }
 junit.path = "junit.xml"
