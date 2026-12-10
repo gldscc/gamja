@@ -250,7 +250,7 @@ impl Registry for Console {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use contracts::{
         table::{
@@ -271,7 +271,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
 
-    struct EmptyObjects;
+    pub(crate) struct EmptyObjects;
     impl ObjectService for EmptyObjects {
         fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
             Err(Error::NotFound)
@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    enum BatchGetFault {
+    pub(crate) enum BatchGetFault {
         #[default]
         None,
         ScriptedUnprocessed {
@@ -319,27 +319,30 @@ mod tests {
         },
         AlwaysUnprocessed,
         UnexpectedTableId,
+        ResourceExhausted,
     }
 
     #[derive(Default)]
-    struct CountingTables {
+    pub(crate) struct CountingTables {
         inner: MemTable,
-        get_calls: Mutex<Vec<String>>,
+        pub(crate) get_calls: Mutex<Vec<String>>,
         query_calls: Mutex<usize>,
-        batch_calls: Mutex<Vec<usize>>,
+        pub(crate) batch_calls: Mutex<Vec<usize>>,
+        pub(crate) batch_keys: Mutex<Vec<TableKey>>,
         batch_fault: Mutex<BatchGetFault>,
     }
 
     impl CountingTables {
-        fn client(self: &Arc<Self>) -> PlatformTableClient {
+        pub(crate) fn client(self: &Arc<Self>) -> PlatformTableClient {
             PlatformTableClient::from_unified(Arc::clone(self))
         }
-        fn reset_counts(&self) {
+        pub(crate) fn reset_counts(&self) {
             self.get_calls.lock().clear();
             *self.query_calls.lock() = 0;
             self.batch_calls.lock().clear();
+            self.batch_keys.lock().clear();
         }
-        fn set_batch_fault(&self, fault: BatchGetFault) {
+        pub(crate) fn set_batch_fault(&self, fault: BatchGetFault) {
             *self.batch_fault.lock() = fault;
         }
     }
@@ -365,9 +368,15 @@ mod tests {
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();
             self.batch_calls.lock().push(total);
+            self.batch_keys
+                .lock()
+                .extend(req.tables.iter().flat_map(|t| t.keys.iter().cloned()));
             let mut fault = self.batch_fault.lock();
             match &mut *fault {
                 BatchGetFault::None => self.inner.batch_get(req),
+                BatchGetFault::ResourceExhausted => {
+                    Err(Error::ResourceExhausted("table busy".into()))
+                }
                 BatchGetFault::ScriptedUnprocessed {
                     trailing_attempts,
                     final_keys,
@@ -496,7 +505,7 @@ mod tests {
         assert_eq!(page.items, vec!["team/app".to_owned()]);
     }
 
-    fn seed_manifest_record(
+    pub(crate) fn seed_manifest_record(
         tables: &Arc<CountingTables>,
         repo: &str,
         digest: &str,
@@ -547,7 +556,7 @@ mod tests {
         bytes
     }
 
-    fn seed_tag_record(
+    pub(crate) fn seed_tag_record(
         tables: &Arc<CountingTables>,
         repo: &str,
         tag_name: &str,
@@ -707,7 +716,7 @@ mod tests {
         assert_eq!(tables.batch_calls.lock().as_slice(), &[2]);
     }
 
-    fn seed_raw_manifest_item(
+    pub(crate) fn seed_raw_manifest_item(
         tables: &Arc<CountingTables>,
         repo: &str,
         digest: &str,

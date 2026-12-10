@@ -1,11 +1,50 @@
 use crate::{
-    manifest,
-    server::Gateway,
+    server::{Gateway, State},
     storage,
     wire::{self, Error, Reply, Result},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+#[cfg(test)]
+mod tests;
+
+/// Request-local resolution cache, including absent manifests. Only the
+/// incarnation is needed by discovery; retain no full manifest records across
+/// candidate batches. The discovery scan budget bounds the cache.
+#[derive(Default)]
+struct ManifestPage {
+    incarnations: HashMap<String, Option<String>>,
+}
+
+impl ManifestPage {
+    fn resolve<'a>(
+        &mut self,
+        state: &State,
+        repo: &str,
+        digests: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let mut pending = Vec::new();
+        for digest in digests {
+            if !self.incarnations.contains_key(digest) {
+                let digest = digest.to_owned();
+                pending.push(digest.clone());
+                self.incarnations.insert(digest, None);
+            }
+        }
+        let mut records = storage::batch_get_manifests(state, repo, &pending)?;
+        for digest in pending {
+            if let Some(record) = records.remove(&digest) {
+                self.incarnations.insert(digest, Some(record.incarnation));
+            }
+        }
+        Ok(())
+    }
+
+    fn incarnation(&self, digest: &str) -> Option<&str> {
+        self.incarnations.get(digest).and_then(Option::as_deref)
+    }
+}
 
 fn page(fields: &BTreeMap<String, String>) -> Result<usize> {
     fields
@@ -51,6 +90,7 @@ pub(crate) async fn tags(
             let mut tags = Vec::new();
             let mut next = None;
             let mut scanned = 0;
+            let mut manifests = ManifestPage::default();
             while tags.len() < n && scanned < 4096 {
                 let (batch, more) = storage::list_tags(
                     &state,
@@ -62,13 +102,16 @@ pub(crate) async fn tags(
                     next = None;
                     break;
                 }
+                manifests.resolve(
+                    &state,
+                    &repo,
+                    batch.iter().map(|(tag, _)| tag.digest.as_str()),
+                )?;
                 for (tag, _) in &batch {
                     cursor = Some(tag.name.clone());
                     scanned += 1;
                     next = Some(tag.name.clone());
-                    if let Ok(record) = manifest::by_digest(&state, &repo, &tag.digest)
-                        && record.incarnation == tag.incarnation
-                    {
+                    if manifests.incarnation(&tag.digest) == Some(tag.incarnation.as_str()) {
                         tags.push(tag.name.clone());
                     }
                     if tags.len() >= n {
@@ -131,6 +174,7 @@ pub(crate) async fn referrers(
             let mut descriptors = Vec::new();
             let mut next = None;
             let mut scanned = 0;
+            let mut manifests = ManifestPage::default();
             while descriptors.len() < n && scanned < 4096 {
                 let (batch, more) = storage::list_referrers(
                     &state,
@@ -143,11 +187,16 @@ pub(crate) async fn referrers(
                     next = None;
                     break;
                 }
+                manifests.resolve(
+                    &state,
+                    &repo,
+                    batch.iter().map(|record| record.digest.as_str()),
+                )?;
                 for record in batch {
                     cursor = Some(record.digest.clone());
                     scanned += 1;
                     next = Some(record.digest.clone());
-                    if manifest::by_digest(&state, &repo, &record.digest).is_err()
+                    if manifests.incarnation(&record.digest).is_none()
                         || filter
                             .as_ref()
                             .is_some_and(|filter| record.artifact_type.as_ref() != Some(filter))
