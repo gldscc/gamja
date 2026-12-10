@@ -131,7 +131,10 @@ async fn h2_handler_timeout_error_is_delivered_whole_beside_a_healthy_sibling() 
         .expect("the generated 408 must not inherit the expired request deadline")
         .to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["errors"][0]["message"], "registry request deadline exceeded", "{json}");
+    assert_eq!(
+        json["errors"][0]["message"], "registry request deadline exceeded",
+        "{json}"
+    );
 
     // The connection stays healthy for later streams.
     let after = h2.send_request(get(srv.address, "/v2/")).await.unwrap();
