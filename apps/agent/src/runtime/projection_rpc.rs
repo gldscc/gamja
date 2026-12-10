@@ -112,46 +112,49 @@ impl AgentProjectionRpc {
         }
     }
 
-    /// Reconcile a route pin after automatic deletion replay completes on `Get` or `List`.
-    /// Serializes under [`Self::mutation_lock`] and re-verifies catalog absence on the owning
-    /// shard so a concurrent same-id `Create` never loses its pin and a still-deleting
-    /// projection (e.g. on a follower or after a failed replay) retains its pin.
-    fn reconcile_deleted_route_pin(&self, projection_id: &ProjectionId) {
+    /// Release the route of a projection whose deletion is durably reclaimed on `shard`, then
+    /// remove that reclaimed marker, while holding [`Self::mutation_lock`].
+    ///
+    /// Only a confirmed completed deletion qualifies ([`ProjectionStore::is_deletion_reclaimed`]):
+    /// catalog absence, an unpublished create, or a create staged over the marker keep the pin
+    /// on the original owner. The pin is released only while it still targets `shard`, so a
+    /// same-id create already routed elsewhere keeps its pin. The marker is removed after the
+    /// unpin, so an interrupted or failed step is retried from durable evidence by a later
+    /// `List` (startup backfill re-pins an unpinned marker to its owning shard).
+    fn release_reclaimed_route(
+        &self,
+        shard: &MicroStoreShard,
+        projection_id: &ProjectionId,
+    ) -> Result<()> {
+        let store = Self::store_for_shard(shard);
+        if !store.is_deletion_reclaimed(projection_id)? {
+            return Ok(());
+        }
         let route_key = Self::route_key(projection_id);
-        if !self.router.is_key_pinned(&route_key) {
-            return;
+        if self.router.is_key_pinned(&route_key) {
+            let owner = self.router.shard_for_key_healthy(&route_key)?;
+            if owner.shard_id != shard.shard_id {
+                return store.release_reclaimed_projection(projection_id).map(drop);
+            }
+            self.router.unpin_key(&route_key)?;
         }
+        store.release_reclaimed_projection(projection_id).map(drop)
+    }
+
+    /// Best-effort [`Self::release_reclaimed_route`] for read paths: failures are logged and
+    /// retried from the durable reclaimed marker by a later `List`.
+    fn reconcile_reclaimed_route(&self, shard: &MicroStoreShard, projection_id: &ProjectionId) {
         let _guard = self.mutation_lock.lock();
-        if !self.router.is_key_pinned(&route_key) {
-            return;
-        }
-        let Ok(shard) = self.router.shard_for_key_healthy(&route_key) else {
-            return;
-        };
-        match Self::store_for_shard(&shard).has_catalog_entry(projection_id) {
-            Ok(false) => {
-                if let Err(err) = self.router.unpin_key(&route_key) {
-                    model::log::warn(
-                        "gamja-agent",
-                        "failed to unpin projection route after deletion replay",
-                        &[
-                            model::log::Field::display("projection_id", projection_id),
-                            model::log::Field::display("error", &err),
-                        ],
-                    );
-                }
-            }
-            Ok(true) => {}
-            Err(err) => {
-                model::log::warn(
-                    "gamja-agent",
-                    "failed to verify projection catalog absence before route unpin",
-                    &[
-                        model::log::Field::display("projection_id", projection_id),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
-            }
+        if let Err(err) = self.release_reclaimed_route(shard, projection_id) {
+            model::log::warn(
+                "gamja-agent",
+                "failed to release projection route after reclaimed deletion",
+                &[
+                    model::log::Field::display("projection_id", projection_id),
+                    model::log::Field::display("shard_id", &shard.shard_id),
+                    model::log::Field::display("error", &err),
+                ],
+            );
         }
     }
 
@@ -186,17 +189,15 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
         match req {
             ProjectionRpcReq::List => {
                 let mut by_id = BTreeMap::new();
-                let mut reclaimed = Vec::new();
                 for shard in self.router.healthy_shards() {
-                    let (mounted, finished) =
+                    let (mounted, reclaimed) =
                         Self::store_for_shard(&shard).list_projections_with_reclaimed()?;
                     for proj in mounted {
                         by_id.insert(proj.projection_id.as_str().to_owned(), proj);
                     }
-                    reclaimed.extend(finished);
-                }
-                for id in reclaimed {
-                    self.reconcile_deleted_route_pin(&id);
+                    for id in reclaimed {
+                        self.reconcile_reclaimed_route(&shard, &id);
+                    }
                 }
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
@@ -205,7 +206,7 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                 match Self::store_for_shard(&shard).get_projection(&id) {
                     Ok(proj) => Ok(ProjectionRpcResp::Get(Some(proj))),
                     Err(Error::NotFound) => {
-                        self.reconcile_deleted_route_pin(&id);
+                        self.reconcile_reclaimed_route(&shard, &id);
                         Ok(ProjectionRpcResp::Get(None))
                     }
                     Err(err) => Err(err),
@@ -222,17 +223,16 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                 let _guard = self.mutation_lock.lock();
                 let route_key = Self::route_key(&req.projection_id);
                 let shard = self.router.shard_for_key_healthy(&route_key)?;
-                match Self::store_for_shard(&shard).delete_projection(&req) {
-                    Ok(()) => {
-                        self.router.unpin_key(&route_key)?;
-                        Ok(ProjectionRpcResp::Unit)
-                    }
-                    Err(Error::NotFound) => {
-                        self.router.unpin_key(&route_key)?;
-                        Err(Error::NotFound)
-                    }
-                    Err(err) => Err(err),
-                }
+                // `NotFound` also discards unpublished staging, so the unpin cannot strand
+                // an indeterminate create's inode rows on this shard.
+                let outcome = match Self::store_for_shard(&shard).delete_projection(&req) {
+                    Ok(()) => Ok(ProjectionRpcResp::Unit),
+                    Err(Error::NotFound) => Err(Error::NotFound),
+                    Err(err) => return Err(err),
+                };
+                self.router.unpin_key(&route_key)?;
+                Self::store_for_shard(&shard).release_reclaimed_projection(&req.projection_id)?;
+                outcome
             }
         }
     }
@@ -1567,7 +1567,9 @@ mod tests {
         let recreated = make_create_req(get_id.as_str(), ProjectionMode::ReadOnly);
         env.rpc
             .handle(ProjectionRpcReq::Create(Box::new(recreated)))?;
-        env.rpc.reconcile_deleted_route_pin(&get_id);
+        let get_shard = env.rpc.shard_for_projection(&get_id)?;
+        env.rpc.reconcile_reclaimed_route(&get_shard, &get_id);
+        drop(get_shard);
         assert!(
             env.router
                 .is_key_pinned(&projection_route_key(get_id.as_bytes()))
@@ -1604,6 +1606,350 @@ mod tests {
             count_prefix_keys(&reopened.router, pool::projection::PROJ_INODE_PREFIX)?,
             0
         );
+        Ok(())
+    }
+
+    fn count_projection_rows(router: &MicroStoreRouter, id: &ProjectionId) -> Result<usize> {
+        Ok(
+            count_prefix_keys(router, &pool::projection::keys::proj_meta_key(id))?
+                + count_prefix_keys(router, &pool::projection::keys::proj_inode_prefix(id))?,
+        )
+    }
+
+    fn many_objects(count: usize) -> Vec<ProjectedSourceObject> {
+        (0..count)
+            .map(|i| ProjectedSourceObject {
+                logical_path: format!("f{i:05}.bin"),
+                size_bytes: 0,
+                chunks: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CommitFault {
+        /// The reclaimed-marker commit lands, but its acknowledgement is lost.
+        FinalizeLanded,
+        /// The reclaimed-marker commit never lands and reports an unknown outcome.
+        FinalizeLost,
+        /// A projection catalog publish never lands, retaining a multi-batch staged tree.
+        PublishLost,
+    }
+
+    /// Wraps a shard's replicated durability port and injects one projection catalog fault.
+    struct CatalogFault {
+        inner: Arc<dyn contracts::storage::KvDurabilityPort>,
+        fault: CommitFault,
+        lose_ack: std::sync::atomic::AtomicBool,
+    }
+
+    impl CatalogFault {
+        fn on(shard: &MicroStoreShard, fault: CommitFault) -> Arc<Self> {
+            Arc::new(Self {
+                inner: shard.kv_durability(),
+                fault,
+                lose_ack: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl contracts::storage::KvDurabilityPort for CatalogFault {
+        fn before_write(&self, scope_id: u64) -> Result<()> {
+            self.inner.before_write(scope_id)
+        }
+
+        fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+            use contracts::storage::{KvBatchOp, Tkv1Limits, decode_tkv1_ops};
+            let ops = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+            let catalog_put = ops.iter().find_map(|op| match *op {
+                KvBatchOp::Put(k, v) if k.starts_with(pool::projection::PROJ_PREFIX) => Some(v),
+                _ => None,
+            });
+            // The reclaimed marker is the only one-byte catalog value.
+            let finalizes = catalog_put.is_some_and(|v| v.len() == 1);
+            let publishes = catalog_put.is_some_and(|v| v.len() > 1);
+            match self.fault {
+                CommitFault::FinalizeLost if finalizes => {
+                    return Err(Error::outcome_unknown("injected lost reclaimed marker"));
+                }
+                CommitFault::PublishLost if publishes => {
+                    return Err(Error::outcome_unknown("injected lost catalog publish"));
+                }
+                CommitFault::FinalizeLanded if finalizes => {
+                    self.lose_ack
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            self.inner.commit_kv_ops(scope_id, encoded_ops)
+        }
+
+        fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
+            self.inner.after_commit(scope_id, generation)?;
+            if self
+                .lose_ack
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::outcome_unknown("injected lost reclaimed marker ack"));
+            }
+            Ok(())
+        }
+    }
+
+    /// #992 review: a deletion interrupted at or after catalog finalization — landed or lost
+    /// reclaimed-marker acknowledgement, a stop before the route unpin, or a stop between the
+    /// unpin and the marker release — must be recovered by `List` alone after reopen, with no
+    /// caller knowing the projection id, leaving zero catalog, inode, and route records.
+    #[test]
+    fn finalization_and_route_release_interruptions_recover_through_list_alone_after_reopen()
+    -> Result<()> {
+        let env = TestEnv::open(4)?;
+        let files = volume::Limits::default().max_write_operations + 32;
+        let mut survivor_req = make_create_req("list-survivor", ProjectionMode::ReadOnly);
+        survivor_req.spec.entries = empty_objects(&["keep.bin"]);
+        let survivor_id = survivor_req.spec.projection_id.clone();
+        env.rpc
+            .handle(ProjectionRpcReq::Create(Box::new(survivor_req)))?;
+        let survivor_rows = count_projection_rows(&env.router, &survivor_id)?;
+
+        let ids = [
+            "fin-ack-lost",
+            "fin-marker-lost",
+            "fin-stop-before-unpin",
+            "fin-stop-before-release",
+        ]
+        .map(|id| ProjectionId::parse(id).expect("valid projection id"));
+        for id in &ids {
+            let mut req = make_create_req(id.as_str(), ProjectionMode::ReadOnly);
+            req.spec.entries = many_objects(files);
+            env.rpc.handle(ProjectionRpcReq::Create(Box::new(req)))?;
+        }
+        let [ack_lost, marker_lost, before_unpin, before_release] = &ids;
+        let delete = |id: &ProjectionId| DeleteProjectionReq {
+            projection_id: id.clone(),
+        };
+
+        for (id, fault) in [
+            (ack_lost, CommitFault::FinalizeLanded),
+            (marker_lost, CommitFault::FinalizeLost),
+        ] {
+            let shard = env.rpc.shard_for_projection(id)?;
+            let deleter = AgentProjectionRpc::store_for_shard(&shard)
+                .with_durability(CatalogFault::on(&shard, fault));
+            assert!(matches!(
+                deleter.delete_projection(&delete(id)),
+                Err(Error::OutcomeUnknown(_))
+            ));
+        }
+        // Stop after the pool finalized the deletion, before the RPC released the route.
+        for id in [before_unpin, before_release] {
+            let shard = env.rpc.shard_for_projection(id)?;
+            AgentProjectionRpc::store_for_shard(&shard).delete_projection(&delete(id))?;
+        }
+        // Stop after the unpin, before the reclaimed marker was released.
+        env.router
+            .unpin_key(&projection_route_key(before_release.as_bytes()))?;
+        for id in &ids {
+            assert_eq!(
+                count_prefix_keys(&env.router, &pool::projection::keys::proj_meta_key(id))?,
+                1,
+                "{id}: durable deletion evidence must outlive the interruption"
+            );
+        }
+        assert_eq!(env.router.pinned_route_count(), 4);
+
+        // Reopen: startup backfill re-pins the unpinned marker to its owning shard.
+        let env = env.reopen()?;
+        assert_eq!(env.router.pinned_route_count(), 5);
+        assert!(
+            env.router
+                .is_key_pinned(&projection_route_key(before_release.as_bytes()))
+        );
+
+        // `List` alone reconciles every interrupted deletion.
+        match env.rpc.handle(ProjectionRpcReq::List)? {
+            ProjectionRpcResp::List(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].projection_id, survivor_id);
+            }
+            other => panic!("expected List with only the survivor, got {other:?}"),
+        }
+        for id in &ids {
+            assert!(
+                !env.router
+                    .is_key_pinned(&projection_route_key(id.as_bytes()))
+            );
+            assert_eq!(count_projection_rows(&env.router, id)?, 0, "{id}");
+        }
+        assert_eq!(env.router.pinned_route_count(), 1);
+        assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 1);
+        assert_eq!(
+            count_prefix_keys(&env.router, pool::projection::PROJ_PREFIX)?,
+            1
+        );
+        assert_eq!(
+            count_prefix_keys(&env.router, pool::projection::PROJ_INODE_PREFIX)?,
+            survivor_rows - 1
+        );
+
+        let env = env.reopen()?;
+        assert_eq!(env.router.pinned_route_count(), 1);
+        env.rpc
+            .handle(ProjectionRpcReq::Delete(delete(&survivor_id)))?;
+        let reopened = env.reopen()?;
+        assert_eq!(reopened.router.pinned_route_count(), 0);
+        for prefix in [
+            ROUTE_KV_PREFIX,
+            pool::projection::PROJ_PREFIX,
+            pool::projection::PROJ_INODE_PREFIX,
+        ] {
+            assert_eq!(count_prefix_keys(&reopened.router, prefix)?, 0);
+        }
+        Ok(())
+    }
+
+    /// #992 review: `Get` and `List` must never treat catalog absence (an unknown create, a
+    /// pre-existing pin, or a retained staged tree) or staging over a reclaimed marker as a
+    /// completed deletion. Their pins keep targeting the original owner across reopen until a
+    /// same-id retry or an explicit delete reconciles them, leaving zero residue.
+    #[test]
+    fn get_and_list_preserve_unpublished_create_pins_and_staged_trees_across_reopen() -> Result<()>
+    {
+        let env = TestEnv::open(4)?;
+        let files = volume::Limits::default().max_write_operations + 32;
+        let unknown = ProjectionId::parse("unpub-unknown")?;
+        let existing = ProjectionId::parse("unpub-existing-pin")?;
+        let staged = ProjectionId::parse("unpub-staged")?;
+        let staged_over = ProjectionId::parse("unpub-reclaimed-then-staged")?;
+        let staged_req = |id: &ProjectionId| {
+            let mut req = make_create_req(id.as_str(), ProjectionMode::ReadOnly);
+            req.spec.entries = many_objects(files);
+            req
+        };
+        fn lose_publish(
+            shard: &MicroStoreShard,
+            validated: ValidatedMountProjectionSpec<'_>,
+        ) -> Result<ProjectionRef> {
+            AgentProjectionRpc::store_for_shard(shard)
+                .with_durability(CatalogFault::on(shard, CommitFault::PublishLost))
+                .create_validated_projection(validated)
+        }
+
+        let err = env
+            .rpc
+            .create_projection_with(
+                &make_create_req(unknown.as_str(), ProjectionMode::ReadOnly),
+                |_, _| Err(Error::OutcomeUnknown("commit status ambiguous".into())),
+            )
+            .expect_err("unknown outcome must propagate");
+        assert!(matches!(err, Error::OutcomeUnknown(_)));
+        let _ = env
+            .router
+            .pin_key_healthy(&projection_route_key(existing.as_bytes()))?;
+        let err = env
+            .rpc
+            .create_projection_with(&staged_req(&staged), lose_publish)
+            .expect_err("lost publish must be indeterminate");
+        assert!(matches!(err, Error::OutcomeUnknown(ref m) if m.contains("staged tree retained")));
+        // A completed deletion whose route release was interrupted, then an indeterminate
+        // same-id create staged over its reclaimed marker.
+        env.rpc
+            .handle(ProjectionRpcReq::Create(Box::new(make_create_req(
+                staged_over.as_str(),
+                ProjectionMode::ReadOnly,
+            ))))?;
+        let over_shard = env.rpc.shard_for_projection(&staged_over)?;
+        AgentProjectionRpc::store_for_shard(&over_shard).delete_projection(
+            &DeleteProjectionReq {
+                projection_id: staged_over.clone(),
+            },
+        )?;
+        drop(over_shard);
+        let err = env
+            .rpc
+            .create_projection_with(&staged_req(&staged_over), lose_publish)
+            .expect_err("lost publish must be indeterminate");
+        assert!(matches!(err, Error::OutcomeUnknown(_)));
+
+        let ids = [&unknown, &existing, &staged, &staged_over];
+        let owners = ids
+            .iter()
+            .map(|id| Ok(env.rpc.shard_for_projection(id)?.shard_id))
+            .collect::<Result<Vec<_>>>()?;
+        let rows = ids
+            .iter()
+            .map(|id| count_projection_rows(&env.router, id))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows[0], 0);
+        assert_eq!(rows[1], 0);
+        assert!(rows[2] > 0, "staged tree must be retained");
+        assert!(
+            rows[3] > 1,
+            "staging plus the reclaimed marker must be retained"
+        );
+
+        let check = |env: &TestEnv| -> Result<()> {
+            for _ in 0..2 {
+                for id in ids {
+                    assert!(matches!(
+                        env.rpc.handle(ProjectionRpcReq::Get(id.clone()))?,
+                        ProjectionRpcResp::Get(None)
+                    ));
+                }
+                match env.rpc.handle(ProjectionRpcReq::List)? {
+                    ProjectionRpcResp::List(items) => assert!(items.is_empty()),
+                    other => panic!("expected empty List, got {other:?}"),
+                }
+            }
+            for ((id, owner), rows) in ids.iter().zip(&owners).zip(&rows) {
+                let route_key = projection_route_key(id.as_bytes());
+                assert!(env.router.is_key_pinned(&route_key), "{id} lost its pin");
+                assert_eq!(
+                    env.router.shard_for_key_healthy(&route_key)?.shard_id,
+                    *owner
+                );
+                assert_eq!(count_projection_rows(&env.router, id)?, *rows, "{id}");
+            }
+            Ok(())
+        };
+        check(&env)?;
+        let env = env.reopen()?;
+        check(&env)?;
+
+        // Same-id retries reconcile the staging on the original owner.
+        for (id, owner) in [(&staged, owners[2]), (&staged_over, owners[3])] {
+            env.rpc
+                .handle(ProjectionRpcReq::Create(Box::new(staged_req(id))))?;
+            assert_eq!(env.rpc.shard_for_projection(id)?.shard_id, owner);
+            match env.rpc.handle(ProjectionRpcReq::Get(id.clone()))? {
+                ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.file_count, files as u64),
+                other => panic!("expected recreated projection, got {other:?}"),
+            }
+        }
+        for id in [&staged, &staged_over] {
+            env.rpc
+                .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+                    projection_id: id.clone(),
+                }))?;
+        }
+        for id in [&unknown, &existing] {
+            assert!(matches!(
+                env.rpc
+                    .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+                        projection_id: id.clone(),
+                    })),
+                Err(Error::NotFound)
+            ));
+        }
+        let reopened = env.reopen()?;
+        assert_eq!(reopened.router.pinned_route_count(), 0);
+        for prefix in [
+            ROUTE_KV_PREFIX,
+            pool::projection::PROJ_PREFIX,
+            pool::projection::PROJ_INODE_PREFIX,
+        ] {
+            assert_eq!(count_prefix_keys(&reopened.router, prefix)?, 0);
+        }
         Ok(())
     }
 }

@@ -114,7 +114,7 @@ struct BatchPause {
 
 /// A durability port that observes each approved deletion batch and loses acknowledgement
 /// before or after the chosen local WAL commit. The catalog state must already be hidden
-/// on every inode delete, and the final catalog delete must see an empty inode prefix.
+/// on every inode delete, and the final reclaimed marker must see an empty inode prefix.
 struct DeleteProbe {
     store: Arc<Store>,
     id: ProjectionId,
@@ -151,18 +151,7 @@ impl KvDurabilityPort for DeleteProbe {
             .snapshot()?
             .get_with(&key, |raw| Ok(raw == DELETING_VALUE))?;
         match ops.as_slice() {
-            [KvBatchOp::Put(k, value)] if *k == key => {
-                assert_eq!(*value, DELETING_VALUE);
-                assert_eq!(deleting, Some(false));
-                assert_eq!(self.inode_batches.load(Ordering::SeqCst), 0);
-                if self.interrupt == Interrupt::HideLost {
-                    return Err(Self::interrupted());
-                }
-                if self.interrupt == Interrupt::HideLanded {
-                    self.lose_after_commit.store(true, Ordering::SeqCst);
-                }
-            }
-            [KvBatchOp::Delete(k)] if *k == key => {
+            [KvBatchOp::Put(k, value)] if *k == key && *value == RECLAIMED_VALUE => {
                 assert_eq!(
                     deleting,
                     Some(true),
@@ -175,6 +164,22 @@ impl KvDurabilityPort for DeleteProbe {
                 if self.interrupt == Interrupt::FinalizeLanded {
                     self.lose_after_commit.store(true, Ordering::SeqCst);
                 }
+            }
+            [KvBatchOp::Put(k, value)] if *k == key => {
+                assert_eq!(*value, DELETING_VALUE);
+                assert_eq!(deleting, Some(false));
+                assert_eq!(self.inode_batches.load(Ordering::SeqCst), 0);
+                if self.interrupt == Interrupt::HideLost {
+                    return Err(Self::interrupted());
+                }
+                if self.interrupt == Interrupt::HideLanded {
+                    self.lose_after_commit.store(true, Ordering::SeqCst);
+                }
+            }
+            [KvBatchOp::Delete(k)] if *k == key => {
+                // Only a confirmed reclaimed marker with no inode rows is ever released.
+                assert_eq!(deleting, Some(false));
+                assert_eq!(inode_rows(&self.store, &self.id)?, 0);
             }
             _ => {
                 assert!(!ops.is_empty());
@@ -290,14 +295,20 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
             vec![writable.get_projection(survivor_id)?]
         );
         assert_eq!(inode_rows(&store, &id)?, 0);
-        assert_eq!(writable.catalog_state(&id)?, None);
+        assert_eq!(writable.catalog_state(&id)?, Some(CatalogState::Reclaimed));
         assert!(inode_rows(&store, survivor_id)? > 0);
     }
+    // The reclaimed marker survives reopen as route-release evidence until released.
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
     let proj = pool.projection_store();
     assert_hidden(&proj, &id)?;
     assert_eq!(inode_rows(&pool.raw_store(), &id)?, 0);
+    assert_eq!(proj.catalog_state(&id)?, Some(CatalogState::Reclaimed));
+    assert_eq!(proj.list_projections_with_reclaimed()?.1, vec![id.clone()]);
+    assert!(proj.is_deletion_reclaimed(&id)?);
+    assert!(proj.release_reclaimed_projection(&id)?);
     assert_eq!(proj.catalog_state(&id)?, None);
+    assert!(!proj.release_reclaimed_projection(&id)?);
     Ok(())
 }
 
@@ -360,15 +371,23 @@ fn deletion_ack_loss_at_visibility_and_finalization_boundaries_converges() -> Re
                 // Point lookup on reopen replays a marker even when no inodes remain.
                 assert!(matches!(proj.get_projection(id), Err(Error::NotFound)));
             }
-            Interrupt::FinalizeLanded => assert_eq!(proj.catalog_state(id)?, None),
+            Interrupt::FinalizeLanded => {}
             Interrupt::SecondBatchLost => unreachable!(),
         }
-        assert_eq!(proj.catalog_state(id)?, None, "{interrupt:?}");
+        assert_eq!(
+            proj.catalog_state(id)?,
+            Some(CatalogState::Reclaimed),
+            "{interrupt:?}"
+        );
         assert_eq!(inode_rows(&store, id)?, 0, "{interrupt:?}");
+        // A completed deletion is `NotFound` to retries, yet keeps its durable evidence.
         assert!(matches!(
             proj.delete_projection(&delete),
             Err(Error::NotFound)
         ));
+        assert_eq!(proj.list_projections_with_reclaimed()?.1, vec![id.clone()]);
+        assert!(proj.release_reclaimed_projection(id)?, "{interrupt:?}");
+        assert_eq!(proj.catalog_state(id)?, None, "{interrupt:?}");
     }
     Ok(())
 }
@@ -412,7 +431,71 @@ fn same_id_create_cannot_publish_until_pending_deletion_finishes() -> Result<()>
     ));
     proj.delete_projection(&delete)?;
     assert_eq!(inode_rows(&store, &id)?, 0);
+    assert!(proj.release_reclaimed_projection(&id)?);
     assert_eq!(proj.catalog_state(&id)?, None);
+    Ok(())
+}
+
+/// Only a reclaimed marker with zero inode rows is a confirmed completed deletion. Catalog
+/// absence, and a create staged over the marker whose publish never landed, are not: they
+/// keep their evidence until a same-id retry or an explicit delete reconciles the staging.
+#[test]
+fn reclaimed_marker_is_confirmed_only_without_unpublished_staging() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("reclaimed-staging.img"),
+        64 << 20,
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+    let proj = pool.projection_store();
+    let absent = ProjectionId::parse("never-created")?;
+    assert!(!proj.is_deletion_reclaimed(&absent)?);
+    assert!(!proj.release_reclaimed_projection(&absent)?);
+
+    let req = mount("reclaimed-staging", 3);
+    let id = &req.spec.projection_id;
+    let delete = DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    proj.create_projection(&req)?;
+    proj.delete_projection(&delete)?;
+    assert!(proj.is_deletion_reclaimed(id)?);
+
+    // An unpublished create's staged rows over the marker make it unconfirmed.
+    let staged = [keys::proj_inode_prefix(id), b"staged".to_vec()].concat();
+    store.commit_kv_ops(&[KvOp::Put(&staged, b"row")], Duration::from_secs(5))?;
+    assert_eq!(proj.catalog_state(id)?, Some(CatalogState::Reclaimed));
+    assert!(!proj.is_deletion_reclaimed(id)?);
+    assert!(!proj.release_reclaimed_projection(id)?);
+    assert_eq!(proj.list_projections_with_reclaimed()?.1, vec![id.clone()]);
+    assert_eq!(inode_rows(&store, id)?, 1);
+    assert!(matches!(proj.get_projection(id), Err(Error::NotFound)));
+    assert_eq!(inode_rows(&store, id)?, 1);
+
+    // A same-id retry discards the staging and publishes over the marker.
+    let recreated = proj.create_projection(&req)?;
+    assert_eq!(proj.get_projection(id)?, recreated);
+    assert!(!proj.release_reclaimed_projection(id)?);
+    proj.delete_projection(&delete)?;
+
+    // An explicit delete of an already reclaimed id also discards stray staging.
+    store.commit_kv_ops(&[KvOp::Put(&staged, b"row")], Duration::from_secs(5))?;
+    assert!(matches!(
+        proj.delete_projection(&delete),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(inode_rows(&store, id)?, 0);
+    assert!(proj.release_reclaimed_projection(id)?);
+
+    // So does a delete with no catalog row at all, reporting `NotFound`.
+    store.commit_kv_ops(&[KvOp::Put(&staged, b"row")], Duration::from_secs(5))?;
+    assert!(matches!(
+        proj.delete_projection(&delete),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(inode_rows(&store, id)?, 0);
+    assert_eq!(proj.catalog_state(id)?, None);
     Ok(())
 }
 
@@ -491,6 +574,7 @@ fn range_read_pins_mounted_lifetime_until_stream_completion() -> Result<()> {
     })?;
     assert_hidden(&reader, id)?;
     assert_eq!(inode_rows(&pool.raw_store(), id)?, 0);
+    assert!(reader.release_reclaimed_projection(id)?);
     assert_eq!(reader.catalog_state(id)?, None);
 
     // Unmount only removes projection-owned reference rows; the source object still reads.
@@ -573,6 +657,11 @@ fn replicated_hide_and_inode_delete_cannot_tear_admitted_read() -> Result<()> {
                 .collect();
             store.commit_kv_ops(&ops, Duration::from_secs(5))?;
         }
+        store.commit_kv_ops(
+            &[KvOp::Put(&meta_key, RECLAIMED_VALUE)],
+            Duration::from_secs(5),
+        )?;
+        assert!(proj.is_deletion_reclaimed(&id)?);
         store.commit_kv_ops(&[KvOp::Delete(&meta_key)], Duration::from_secs(5))?;
 
         // Latest store state has zero catalog and inode rows; new reads see NotFound.

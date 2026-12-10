@@ -25,25 +25,33 @@ use volume::Store;
 /// Keep its key unchanged so existing routing and replication recognize the owning shard.
 pub(super) const DELETING_VALUE: &[u8] = &[];
 
+/// Durable evidence that a deletion reclaimed every inode row. It stays under the same key
+/// (and therefore keeps the owning shard discoverable by `List` and startup route backfill)
+/// until the routed owner has released the route pin, then is removed by
+/// [`ProjectionStore::release_reclaimed_projection`]. A sealed projection record is never one
+/// byte long, so neither marker can collide with a mounted value.
+pub(super) const RECLAIMED_VALUE: &[u8] = &[0];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CatalogState {
     Mounted,
     Deleting,
+    Reclaimed,
 }
 
 impl CatalogState {
     fn from_value(value: &[u8]) -> Self {
-        if value == DELETING_VALUE {
-            Self::Deleting
-        } else {
-            Self::Mounted
+        match value {
+            DELETING_VALUE => Self::Deleting,
+            RECLAIMED_VALUE => Self::Reclaimed,
+            _ => Self::Mounted,
         }
     }
 
     fn decode_mounted(value: &[u8]) -> Result<Option<ProjectionRef>> {
         match Self::from_value(value) {
             Self::Mounted => keys::decode_projection_ref(value).map(Some),
-            Self::Deleting => Ok(None),
+            Self::Deleting | Self::Reclaimed => Ok(None),
         }
     }
 }
@@ -124,9 +132,28 @@ impl ProjectionStore {
             })
     }
 
-    /// Returns whether any durable catalog row (mounted or deleting) exists for `projection_id`.
+    /// Returns whether any durable catalog row (mounted, deleting, or reclaimed) exists.
     pub fn has_catalog_entry(&self, projection_id: &ProjectionId) -> Result<bool> {
         Ok(self.catalog_state(projection_id)?.is_some())
+    }
+
+    /// Returns whether `projection_id` holds a confirmed completed deletion: a reclaimed
+    /// catalog marker with zero inode rows. Catalog absence alone never qualifies, and an
+    /// unpublished (possibly indeterminate) create staged over the marker keeps it unconfirmed,
+    /// so its route must keep targeting this shard until a same-id retry reconciles it.
+    pub fn is_deletion_reclaimed(&self, projection_id: &ProjectionId) -> Result<bool> {
+        let snap = self.store.snapshot()?;
+        let reclaimed = snap
+            .get_with(&keys::proj_meta_key(projection_id), |raw| {
+                Ok(CatalogState::from_value(raw) == CatalogState::Reclaimed)
+            })?
+            .unwrap_or(false);
+        if !reclaimed {
+            return Ok(false);
+        }
+        let prefix = keys::proj_inode_prefix(projection_id);
+        let page = snap.scan_prefix(&prefix, None, 1)?;
+        Ok(!page.entries.iter().any(|(key, _)| key.starts_with(&prefix)))
     }
 
     /// Fetch projection metadata by [`ProjectionId`].
@@ -159,24 +186,26 @@ impl ProjectionStore {
                         self.try_resume_deletion(projection_id);
                         return Err(Error::NotFound);
                     }
-                    None => return Err(Error::NotFound),
+                    Some(CatalogState::Reclaimed) | None => return Err(Error::NotFound),
                 }
             }
         };
         let snapshot = self.store.snapshot()?;
-        let entry = snapshot.get_with(
-            &keys::proj_meta_key(projection_id),
-            CatalogState::decode_mounted,
-        )?;
+        let entry = snapshot.get_with(&keys::proj_meta_key(projection_id), |raw| {
+            Ok((
+                CatalogState::from_value(raw),
+                CatalogState::decode_mounted(raw)?,
+            ))
+        })?;
         let record = match entry {
-            Some(Some(record)) => record,
-            Some(None) => {
+            Some((_, Some(record))) => record,
+            Some((CatalogState::Deleting, None)) => {
                 drop(snapshot);
                 drop(guard);
                 self.try_resume_deletion(projection_id);
                 return Err(Error::NotFound);
             }
-            None => return Err(Error::NotFound),
+            Some((_, None)) | None => return Err(Error::NotFound),
         };
         // The first access after reopen resumes any interrupted index retirement using
         // the configured durability port. Read-only/fenced handles remain readable.
@@ -196,32 +225,35 @@ impl ProjectionStore {
             .map(|(mounted, _)| mounted)
     }
 
-    /// List mounted projections and return any `projection_id`s whose pending deletions
-    /// finalized during this scan so routed callers can reconcile their route pins.
+    /// List mounted projections plus every `projection_id` on this store whose deletion is
+    /// durably reclaimed (including deletions this scan just finished), so routed callers can
+    /// reconcile route pins from durable evidence that survives reopen and failed retries.
     pub fn list_projections_with_reclaimed(
         &self,
     ) -> Result<(Vec<ProjectionRef>, Vec<ProjectionId>)> {
         let mut out = Vec::new();
         let mut pending = Vec::new();
+        let mut reclaimed = Vec::new();
         {
             let snap = self.store.snapshot()?;
             crate::scan_prefix_paged(&snap, keys::PROJ_PREFIX).visit(|key, val| {
-                if let Some(record) = CatalogState::decode_mounted(val)? {
-                    out.push(record);
-                } else {
-                    let id = key
-                        .strip_prefix(keys::PROJ_PREFIX)
-                        .and_then(|suffix| std::str::from_utf8(suffix).ok())
-                        .and_then(|id| ProjectionId::parse(id).ok())
-                        .ok_or_else(|| {
-                            Error::Corruption("invalid deleting projection key".into())
-                        })?;
-                    pending.push(id);
-                }
+                let hidden = match CatalogState::from_value(val) {
+                    CatalogState::Mounted => {
+                        out.push(keys::decode_projection_ref(val)?);
+                        return Ok(());
+                    }
+                    CatalogState::Deleting => &mut pending,
+                    CatalogState::Reclaimed => &mut reclaimed,
+                };
+                let id = key
+                    .strip_prefix(keys::PROJ_PREFIX)
+                    .and_then(|suffix| std::str::from_utf8(suffix).ok())
+                    .and_then(|id| ProjectionId::parse(id).ok())
+                    .ok_or_else(|| Error::Corruption("invalid hidden projection key".into()))?;
+                hidden.push(id);
                 Ok(())
             })?;
         }
-        let mut reclaimed = Vec::new();
         for id in pending {
             if self.try_resume_deletion(&id) {
                 reclaimed.push(id);

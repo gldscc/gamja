@@ -4,7 +4,7 @@ use super::super::{
     keys, overlay,
     tree_builder::{BuiltTree, MAX_STAGED_KV_BATCH_BYTES, TreeKvBatchEncoder, build_virtual_tree},
 };
-use super::state::{CatalogState, DELETING_VALUE, ProjectionStore};
+use super::state::{CatalogState, DELETING_VALUE, ProjectionStore, RECLAIMED_VALUE};
 use crate::{Pool, SCAN_PAGE, branch::BranchStore};
 use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
@@ -95,8 +95,10 @@ impl ProjectionStore {
                 ));
             }
             Some(CatalogState::Deleting) => self.finish_deletion(&spec.projection_id)?,
-            // With no catalog row, any inode rows are unpublished staging from a prior create.
-            None => self.delete_inode_keys(&spec.projection_id)?,
+            // With no mounted row, any inode rows are unpublished staging from a prior create.
+            // A reclaimed marker stays until publication overwrites it, so a failed create
+            // never erases the evidence that routed callers reconcile the route pin from.
+            Some(CatalogState::Reclaimed) | None => self.delete_inode_keys(&spec.projection_id)?,
         }
         self.ensure_projection_branch(spec)?;
 
@@ -267,13 +269,20 @@ impl ProjectionStore {
     }
 
     /// Hide the projection durably before deleting any inode batches. The catalog's deleting
-    /// row retains the id (and its shard pin) until all inode keys have been reclaimed.
+    /// row retains the id (and its shard pin) until all inode keys have been reclaimed; the
+    /// row then becomes a reclaimed marker that the routed owner releases after unpinning.
+    ///
+    /// With no mounted or deleting row the result is `NotFound`, after discarding any
+    /// unpublished staging (an indeterminate create) so no inode rows outlive the request.
     pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
         req.validate()?;
         let _catalog_guard = catalog_lock(&req.projection_id).write();
         let meta_key = keys::proj_meta_key(&req.projection_id);
         match self.catalog_state(&req.projection_id)? {
-            None => return Err(Error::NotFound),
+            None | Some(CatalogState::Reclaimed) => {
+                self.delete_inode_keys(&req.projection_id)?;
+                return Err(Error::NotFound);
+            }
             Some(CatalogState::Mounted) => {
                 // If this commit fails or its outcome is unknown, do not touch any inodes.
                 // A landed marker is replayed by the next access or delete retry.
@@ -284,8 +293,20 @@ impl ProjectionStore {
         self.finish_deletion(&req.projection_id)
     }
 
+    /// Remove a reclaimed marker once its route pin has been released. Returns `true` when
+    /// the marker was removed; anything other than a confirmed completed deletion (see
+    /// [`ProjectionStore::is_deletion_reclaimed`]) is left untouched.
+    pub fn release_reclaimed_projection(&self, projection_id: &ProjectionId) -> Result<bool> {
+        let _catalog_guard = catalog_lock(projection_id).write();
+        if !self.is_deletion_reclaimed(projection_id)? {
+            return Ok(false);
+        }
+        self.commit_kv(&[KvOp::Delete(&keys::proj_meta_key(projection_id))])?;
+        Ok(true)
+    }
+
     /// Resume a deletion on first access after reopen, using the configured durability port.
-    /// Returns `true` when a pending deletion finalized and removed its catalog marker.
+    /// Returns `true` when a pending deletion reached its reclaimed marker.
     /// Do not block readers behind an active deletion or fail a hidden lookup on a fenced
     /// replica: the marker stays durable and a later access or explicit delete can retry.
     pub(super) fn try_resume_deletion(&self, projection_id: &ProjectionId) -> bool {
@@ -316,10 +337,14 @@ impl ProjectionStore {
     }
 
     /// Caller holds the catalog write guard and has observed a durable deleting row.
-    /// The marker is removed last, so interrupted/unknown batches can always be replayed.
+    /// The deleting marker is replaced last, so interrupted/unknown batches can always be
+    /// replayed; the reclaimed marker it becomes is the durable route-release evidence.
     fn finish_deletion(&self, projection_id: &ProjectionId) -> Result<()> {
         self.delete_inode_keys(projection_id)?;
-        self.commit_kv(&[KvOp::Delete(&keys::proj_meta_key(projection_id))])
+        self.commit_kv(&[KvOp::Put(
+            &keys::proj_meta_key(projection_id),
+            RECLAIMED_VALUE,
+        )])
     }
 
     fn delete_inode_keys(&self, projection_id: &ProjectionId) -> Result<()> {
