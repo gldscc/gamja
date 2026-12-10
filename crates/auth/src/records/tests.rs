@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::*;
+use super::{policy::plan_policy_transition, *};
 use crate::{Config, table_store::CounterStripeState, test_support::loopback_cfg};
 use contracts::{
     table::{
@@ -1633,5 +1633,80 @@ fn stripe_caps_and_reconcile_preserve_exact_totals() -> Result<()> {
         after_exit[idx] = *target;
     }
     assert!(is_valid_for_policy(&after_exit, 4, 2, 3));
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_readonly_learns_durable_policy_admits_writes_and_fences_stale_gateways() -> Result<()>
+{
+    let table = Arc::new(ShardedMemTable::default());
+    let writer = Authority::new(table.into_client(), test_cfg(10, 6, 4)).await?;
+    assert_eq!(writer.policy_generation(Kind::Credential), 1);
+
+    // Stateless gateway boots via `open_readonly` with different local default limits (4096).
+    // It must NOT write to `_gamja.auth.sessions`, must adopt the durable `(limit=6, gen=1)`
+    // policy, and must admit legitimate credential writes up to the durable quota.
+    let writes_before = table.next_tx_id.load(Ordering::SeqCst);
+    let gw = Authority::open_readonly(table.into_client(), loopback_cfg()).await?;
+    assert_eq!(table.next_tx_id.load(Ordering::SeqCst), writes_before);
+    assert_eq!(gw.policy_generation(Kind::Credential), 1);
+    assert_eq!(gw.config.limits.max_credentials, 6);
+
+    let future = crate::now()? + 3600;
+    gw.create_counted(
+        Kind::Credential,
+        "auth/v1/credential/gw_admit_1".into(),
+        &rec("gw_admit_1", future),
+        gw.config.limits.max_credentials,
+    )
+    .await?;
+    assert_eq!(total_stripe_count(&writer, Kind::Credential).await?, 1);
+    assert_eq!(live_record_count(&writer, Kind::Credential).await?, 1);
+
+    // Credential authority restarts with a lowered credential quota (6 -> 3), advancing policy_gen
+    // from 1 -> 2.
+    let writer_v2 = Authority::new(table.into_client(), test_cfg(10, 3, 4)).await?;
+    assert_eq!(writer_v2.policy_generation(Kind::Credential), 2);
+
+    // The already-running `open_readonly` gateway still holds `(limit=6, gen=1)` and MUST be
+    // fenced off fail-closed on admission without mutating the durable policy.
+    assert!(matches!(
+        gw.create_counted(
+            Kind::Credential,
+            "auth/v1/credential/gw_stale".into(),
+            &rec("gw_stale", future),
+            gw.config.limits.max_credentials,
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let stripes = writer_v2.load_stripes(Kind::Credential).await?;
+    assert!(
+        stripes
+            .iter()
+            .all(|s| s.limit == 3 && s.generation == 2 && !s.draining)
+    );
+
+    // A newly booted `open_readonly` gateway learns `(limit=3, gen=2)` without writing and
+    // admits legitimate writes under the new policy.
+    let writes_before_v2 = table.next_tx_id.load(Ordering::SeqCst);
+    let gw_v2 = Authority::open_readonly(table.into_client(), loopback_cfg()).await?;
+    assert_eq!(table.next_tx_id.load(Ordering::SeqCst), writes_before_v2);
+    assert_eq!(gw_v2.policy_generation(Kind::Credential), 2);
+    assert_eq!(gw_v2.config.limits.max_credentials, 3);
+    gw_v2
+        .create_counted(
+            Kind::Credential,
+            "auth/v1/credential/gw_admit_2".into(),
+            &rec("gw_admit_2", future),
+            gw_v2.config.limits.max_credentials,
+        )
+        .await?;
+    assert_eq!(total_stripe_count(&writer_v2, Kind::Credential).await?, 2);
+    assert_eq!(live_record_count(&writer_v2, Kind::Credential).await?, 2);
+    assert_eq!(
+        table.assert_replica_parity_and_row_count()?,
+        EXPECTED_BASE_ROWS + 2
+    );
     Ok(())
 }
