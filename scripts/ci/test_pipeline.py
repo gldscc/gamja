@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import argparse
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import pipeline  # noqa: E402
@@ -268,6 +272,61 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(pool["compile"], 20.0)
             self.assertEqual(out["runner_cpus"], 4)
 
+
+    def _run_job_with_fake_phases(self, compose_rc: int) -> tuple[int, list[str], list[tuple[str, str]], dict]:
+        """Run cmd_run_job for a job holding a package, deploy and metrics with every phase faked;
+        record phase order and every pair of phases that were in flight at the same time."""
+        lock = threading.Lock()
+        active: set[str] = set()
+        order: list[str] = []
+        overlaps: list[tuple[str, str]] = []
+
+        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
+            with lock:
+                overlaps.extend((name, other) for other in active)
+                active.add(name)
+                order.append(name)
+            time.sleep(0.02)
+            with lock:
+                active.discard(name)
+            return compose_rc if name == "deploy: compose smoke" else 0
+
+        units = ["pool", pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]
+        plan = {"assignments": [units], "loads_secs": [1.0]}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(pipeline, "load_timings", return_value={}), \
+                mock.patch.object(pipeline, "plan_test_jobs", return_value=plan), \
+                mock.patch.object(pipeline, "runner_cpus", return_value=4), \
+                mock.patch.object(pipeline.shutil, "copy2"), \
+                mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
+                mock.patch.dict(pipeline.os.environ, {"GITHUB_STEP_SUMMARY": ""}):
+            report_out = pathlib.Path(tmp) / "report.json"
+            args = argparse.Namespace(
+                timings="unused", job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
+                config_file="unused", compose_smoke=True, report_out=str(report_out),
+            )
+            rc = pipeline.cmd_run_job(args)
+            report = json.loads(report_out.read_text(encoding="utf-8"))
+        return rc, order, overlaps, report
+
+    def test_compose_smoke_never_overlaps_host_cargo_steps(self) -> None:
+        # smoke_edge.sh mounts $HOME/.cargo/registry into a root container cargo build: it must
+        # run after every host Cargo/nextest step (msa-bins, tests, metrics), never beside one.
+        rc, order, overlaps, report = self._run_job_with_fake_phases(compose_rc=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(order[-1], "deploy: compose smoke")
+        self.assertEqual(order.count("deploy: compose smoke"), 1)
+        for phase in ("msa-bins", "nextest fast packages", "nextest durability packages", "metrics: ci_metrics tests"):
+            self.assertIn(phase, order)
+        compose_overlaps = [pair for pair in overlaps if "deploy: compose smoke" in pair]
+        self.assertEqual(compose_overlaps, [])
+        self.assertEqual(report["failed"], [])
+
+    def test_compose_smoke_failure_still_fails_the_job(self) -> None:
+        rc, order, _, report = self._run_job_with_fake_phases(compose_rc=3)
+        self.assertEqual(rc, 1)
+        self.assertIn("compose", report["failed"])
+        self.assertIn("metrics: collect", order)
 
 if __name__ == "__main__":
     unittest.main()

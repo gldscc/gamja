@@ -932,8 +932,6 @@ def cmd_run_job(args: argparse.Namespace) -> int:
             tasks.append(("tests", tests_chain))
         if DEPLOY_UNIT in units:
             tasks.append(("deploy", deploy_chain))
-            if args.compose_smoke:
-                tasks.append(("compose", compose_chain))
     results = run_parallel(tasks)
     failed.extend(name for name, rc in results.items() if rc != 0)
 
@@ -961,6 +959,13 @@ def cmd_run_job(args: argparse.Namespace) -> int:
             )
         if rc != 0:
             failed.append("metrics")
+
+    # Compose smoke runs last and alone: smoke_edge.sh mounts $HOME/.cargo/registry into a root
+    # container `cargo build`, so it must never overlap a host Cargo/nextest step sharing that
+    # registry (msa-bins, tests, metrics), nor compete with them for the runner's CPUs.
+    if DEPLOY_UNIT in units and args.compose_smoke and "msa-bins" not in failed:
+        if compose_chain() != 0:
+            failed.append("compose")
 
     work_cpu, work_iowait = cpu_delta(cpu_start, read_proc_stat())
     tests_by_package: dict[str, dict[str, float]] = {}
