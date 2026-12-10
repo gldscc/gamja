@@ -13,7 +13,7 @@ pub use types::{
 };
 
 use crate::telemetry_ring::TelemetryRingBuffer;
-use model::{Result, io};
+use model::{Error, Result, io};
 use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
@@ -26,8 +26,8 @@ use types::MAX_PENDING_BUCKETS;
 pub struct TelemetryRollupStore {
     pub(super) store: Arc<volume::Store>,
     pub(super) ring: Arc<TelemetryRingBuffer>,
+    pub(super) flush_lock: Mutex<()>,
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
-    pub(super) replayed_ring_seq: AtomicU64,
     pub(super) corrupt_ring_envelopes: AtomicU64,
     #[cfg(test)]
     pub(super) test_fault: std::sync::atomic::AtomicU8,
@@ -39,8 +39,8 @@ impl TelemetryRollupStore {
         Self {
             store,
             ring,
+            flush_lock: Mutex::new(()),
             pending: Mutex::new(BTreeMap::new()),
-            replayed_ring_seq: AtomicU64::new(0),
             corrupt_ring_envelopes: AtomicU64::new(0),
             #[cfg(test)]
             test_fault: std::sync::atomic::AtomicU8::new(0),
@@ -75,6 +75,19 @@ impl TelemetryRollupStore {
         let key = (bucket.bucket_start_ms, bucket.metric.clone());
         let should_flush = {
             let mut pending = self.pending.lock();
+            if pending.len() >= MAX_PENDING_BUCKETS && !pending.contains_key(&key) {
+                // A permanent replay failure can leave the pending batch in
+                // place. Make room before admitting a distinct key, without
+                // taking the flush lock while holding the pending lock.
+                drop(pending);
+                self.flush_pending()?;
+                pending = self.pending.lock();
+                if pending.len() >= MAX_PENDING_BUCKETS && !pending.contains_key(&key) {
+                    return Err(Error::ResourceExhausted(
+                        "telemetry pending bucket limit reached".into(),
+                    ));
+                }
+            }
             pending
                 .entry(key)
                 .and_modify(|existing| existing.merge(&bucket))
