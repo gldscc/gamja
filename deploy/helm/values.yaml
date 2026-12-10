@@ -556,14 +556,20 @@ function:
 
 # Opt-in Aurora PostgreSQL v3 + RDS IAM + RDS Data API Gateway (`gamja-gw-rdb`, :5432 pgwire + :8086 Data API + :9090 probes/metrics).
 # Clients connect with PostgreSQL TLS to `<fullname>-edge-data:<rdb.port>` (not gw-rdb).
-# Requires cluster enrollment and an existing ingress.tlsSecretName with a certificate covering
-# the PostgreSQL client hostname, even when HTTP ingress is disabled.
+# Requires cluster enrollment and an existing data-only TLS Secret, even when HTTP Ingress is disabled.
 rdb:
   enabled: false
   replicaCount: 1
   port: 5432
   # The pgwire gateway consumes the same enrolled cluster identity as its HTTP listener.
   pgTlsMode: edge_mtls
+  # Existing TLS Secret (tls.crt/tls.key) in the release namespace, required when rdb.enabled.
+  # Use a separate key pair and certificate covering the PostgreSQL hostname, not the admin
+  # HTTPS identity. Must differ from ingress.tlsSecretName when HTTP Ingress is enabled.
+  # Edge loads the certificate at startup. After renewing the Secret, roll the data Edge pods:
+  # kubectl -n <namespace> rollout restart deployment/<fullname>-edge-data
+  # kubectl -n <namespace> rollout status deployment/<fullname>-edge-data
+  pgwireTlsSecretName: ""
   dataApiPort: 8086
   metricsPort: 9090
   region: us-east-1
@@ -712,7 +718,7 @@ ingress:
   functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
-  tlsSecretName: "" # Existing client TLS Secret (tls.crt/tls.key); required for HTTP ingress or RDB pgwire.
+  tlsSecretName: "" # Existing TLS Secret (tls.crt/tls.key) for HTTP Ingress only.
 
 # Data-plane edge (#646/#647/#648): rendered whenever the Ingress or RDB gateway is enabled. The Ingress controller
 # terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a

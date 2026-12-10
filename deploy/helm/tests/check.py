@@ -617,6 +617,34 @@ def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress):
         check_edge_routes(docs, "data", {}, pgwire_port=port)
 
 
+def check_pgwire_tls_credentials():
+    """The data Edge never receives the admin HTTPS identity, even with HTTP Ingress enabled."""
+    tls_secret = "gamja-pgwire-tls"
+    ingress_secret = "gamja-tls"
+    admin_host = "admin.gamja.example.invalid"
+    rdb = {"enabled": True, "pgwireTlsSecretName": tls_secret}
+    ingress = {"enabled": True, "className": "nginx", "tlsSecretName": ingress_secret, "adminConsoleHost": admin_host}
+    combined = {"ingress": ingress, "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]}}
+    network_policy = {"enabled": True}
+
+    docs = render({**combined, "rdb": rdb, "networkPolicy": network_policy})
+    tls = one(docs, "Ingress")["spec"]["tls"]
+    assert len(tls) == 1 and tls[0]["secretName"] == ingress_secret and admin_host in tls[0]["hosts"], tls
+    check_pgwire_route(docs, port=5432, tls_secret=tls_secret, client_cidrs=[], http_ingress=True)
+    check_edge_role(docs, "control", config_key="edge-control.toml")
+
+    # pgwire works without configuring any Ingress TLS credential.
+    docs = render({"rdb": rdb, "networkPolicy": network_policy})
+    check_pgwire_route(docs, port=5432, tls_secret=tls_secret, client_cidrs=[], http_ingress=False)
+
+    missing = "rdb.enabled requires existing rdb.pgwireTlsSecretName"
+    for values in ({}, {"ingress": {"tlsSecretName": ingress_secret}}, combined):
+        assert missing in render({**values, "rdb": {"enabled": True}}, ok=False)
+    assert missing in render({"rdb": {**rdb, "pgwireTlsSecretName": " "}}, ok=False)
+    reused = {**combined, "rdb": {**rdb, "pgwireTlsSecretName": ingress_secret}}
+    assert "rdb.pgwireTlsSecretName must differ from ingress.tlsSecretName" in render(reused, ok=False)
+
+
 def read_chart_app_version(chart: Path) -> str:
     docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=(chart / "Chart.yaml").read_text()).stdout)
     return docs[0]["appVersion"]
@@ -629,7 +657,7 @@ def check_app_version_image_tags():
     csi_app_ver = read_chart_app_version(CSI_CHART)
 
     # 1. deploy/helm default tags derive from Chart.AppVersion; explicit tag override wins.
-    docs = render({"sqs": {"enabled": True}, "rdb": {"enabled": True}, "idVault": {"enabled": True}, "ingress": {"tlsSecretName": "gamja-tls"}})
+    docs = render({"sqs": {"enabled": True}, "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "idVault": {"enabled": True}})
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     agent_img = by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
     sqs_img = by_id[("Deployment", "test-gamja-gw-sqs")]["spec"]["template"]["spec"]["containers"][0]["image"]
@@ -709,8 +737,7 @@ def check_agent_gateway_sqs_rdb_parity():
     """#607: Helm injects identical SQS/RDB region, endpointBase, and cluster into agent and gateways."""
     docs = render({
         "sqs": {"enabled": True, "region": "ap-northeast-2", "endpointBase": "https://sqs.custom.invalid"},
-        "rdb": {"enabled": True, "region": "eu-west-1", "cluster": "analytics"},
-        "ingress": {"tlsSecretName": "gamja-tls"},
+        "rdb": {"enabled": True, "region": "eu-west-1", "cluster": "analytics", "pgwireTlsSecretName": "gamja-pgwire-tls"},
     })
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     agent_env = {
@@ -844,7 +871,7 @@ def main():
         "table": {"enabled": True},
         "sqs": {"enabled": True},
         "function": {"enabled": True, "enableIpv6Egress": True, "internalGatewayAccess": {"enabled": True}},
-        "rdb": {"enabled": True},
+        "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"},
         "idVault": {
             "enabled": True,
             "replicaCount": 2,
@@ -935,7 +962,8 @@ def main():
         assert {be for _, _, be in backends_by_host[host]} == {edge_data_be}, (host, backends_by_host[host])
     check_edge_data(production, dedicated_hosts, "admin.gamja.example.com")
     check_edge_control(production, "admin.gamja.example.com")
-    check_pgwire_route(production, port=5432, tls_secret="gamja-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
+    assert len(ing["tls"]) == 1 and ing["tls"][0]["secretName"] == "gamja-tls" and "admin.gamja.example.com" in ing["tls"][0]["hosts"]
+    check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
     check_console_split(production)
     check_console_origins(production, "https://gamja.example.com", "https://admin.gamja.example.com")
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
@@ -970,14 +998,13 @@ def main():
         "table": {"enabled": True},
         "sqs": {"enabled": True},
         "function": {"enabled": True, "internalGatewayAccess": {"enabled": False}},
-        "rdb": {"enabled": True, "port": 15432},
-        "ingress": {"tlsSecretName": "gamja-tls"},
+        "rdb": {"enabled": True, "port": 15432, "pgwireTlsSecretName": "gamja-pgwire-tls"},
     })
     no_ing_np = one(no_ingress_mtls, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
     assert set(no_ing_np["podSelector"]["matchExpressions"][0]["values"]) == {
         "console-user", "console-admin", "gw-s3", "gw-table", "gw-sqs", "gw-function", "gw-rdb",
     }, no_ing_np
-    check_pgwire_route(no_ingress_mtls, port=15432, tls_secret="gamja-tls", client_cidrs=[], http_ingress=False)
+    check_pgwire_route(no_ingress_mtls, port=15432, tls_secret="gamja-pgwire-tls", client_cidrs=[], http_ingress=False)
     assert no_ing_np["policyTypes"] == ["Ingress"] and no_ing_np["ingress"] == [], no_ing_np
     no_ingress_no_rdb = render({"networkPolicy": {"enabled": True}})
     assert not [d for d in no_ingress_no_rdb if "-edge-" in d["metadata"]["name"]]
@@ -1051,12 +1078,11 @@ def main():
         {"s3": {"drainTimeoutSeconds": 10}},  # < requestTimeoutSeconds + 2
         {"s3": {"maxSpoolBytes": 1024}},  # < maxObjectBytes
         {"nfs": {"enabled": True}},  # missing allowedPeers
-        {"rdb": {"enabled": True, "pgTlsMode": "direct"}, "ingress": {"tlsSecretName": "gamja-tls"}},  # no plaintext pgwire in Helm
-        {"rdb": {"enabled": True}},  # existing client TLS Secret required even without HTTP ingress
-        {"rdb": {"enabled": True}, "ingress": {"tlsSecretName": "gamja-tls"}, "connection": {"mode": "direct", "directTlsSecret": "direct-tls"}},
-        {"rdb": {"enabled": True, "port": 8443}, "ingress": {"tlsSecretName": "gamja-tls"}},  # cannot share Edge HTTP listener
-        {"rdb": {"enabled": True, "port": 2049}, "ingress": {"tlsSecretName": "gamja-tls"}},  # never NFS on Edge
-        {**ingress_base, "rdb": {"enabled": True, "port": 15432}, "edgeControl": {"port": 15432}},  # public HTTP policy cannot permit pgwire
+        {"rdb": {"enabled": True, "pgTlsMode": "direct", "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # no plaintext pgwire in Helm
+        {"rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "connection": {"mode": "direct", "directTlsSecret": "direct-tls"}},
+        {"rdb": {"enabled": True, "port": 8443, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # cannot share Edge HTTP listener
+        {"rdb": {"enabled": True, "port": 2049, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # never NFS on Edge
+        {**ingress_base, "rdb": {"enabled": True, "port": 15432, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "edgeControl": {"port": 15432}},  # public HTTP policy cannot permit pgwire
         {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
         {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
         {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},
@@ -1104,6 +1130,7 @@ def main():
             invalid.append({proto: {field: val}})
     for bad in invalid:
         render(bad, ok=False)
+    check_pgwire_tls_credentials()
     ingress_only = render({**ingress_base, "networkPolicy": {"enabled": True}})
     check_edge_role(ingress_only, "data", config_key="edge-data.toml")
     check_edge_role(ingress_only, "control", config_key="edge-control.toml")

@@ -151,6 +151,7 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
         "--set", "ingress.enabled=true",
         "--set", "ingress.className=nginx",
         "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "rdb.pgwireTlsSecretName=gamja-pgwire-tls",
         "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
         "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
@@ -198,7 +199,7 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
         "--set", "function.enabled=true",
         "--set", "function.internalGatewayAccess.enabled=false",
         "--set", "rdb.enabled=true",
-        "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "rdb.pgwireTlsSecretName=gamja-pgwire-tls",
     )
     no_ing_by_id = {(d["kind"], d["metadata"]["name"]): d for d in no_ingress_docs}
     no_ing_mtls = no_ing_by_id.get(("NetworkPolicy", "test-gamja-cluster-mtls-gateways"))

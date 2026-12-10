@@ -3,7 +3,10 @@
 {{- fail "gamja-edge enrolls its PeerRole::Edge identity through the controller: ingress.enabled or rdb.enabled requires connection.mode=cluster" }}
 {{- end }}
 {{- if .Values.rdb.enabled }}
-{{- if empty (trim .Values.ingress.tlsSecretName) }}{{ fail "rdb.enabled requires existing ingress.tlsSecretName for the data Edge pgwire TLS listener" }}{{ end }}
+{{- if empty (trim .Values.rdb.pgwireTlsSecretName) }}{{ fail "rdb.enabled requires existing rdb.pgwireTlsSecretName for the data Edge pgwire TLS listener" }}{{ end }}
+{{- if and .Values.ingress.enabled (eq (trim .Values.rdb.pgwireTlsSecretName) (trim .Values.ingress.tlsSecretName)) }}
+{{- fail "rdb.pgwireTlsSecretName must differ from ingress.tlsSecretName when HTTP Ingress is enabled" }}
+{{- end }}
 {{- $port := int .Values.rdb.port }}
 {{- if or (eq $port (int .Values.edgeData.port)) (eq $port (int .Values.edgeData.metricsPort)) (eq $port 9090) (eq $port 2049) (and (include "gamja.edgeControlEnabled" .) (eq $port (int .Values.edgeControl.port))) }}
 {{- fail "rdb.port must differ from Edge HTTP/metrics ports and must not be the NFS port 2049" }}
@@ -130,7 +133,7 @@ spec:
         {{- if .Values.rdb.enabled }}
         - name: pgwire-tls
           secret:
-            secretName: {{ .Values.ingress.tlsSecretName | quote }}
+            secretName: {{ .Values.rdb.pgwireTlsSecretName | quote }}
             defaultMode: 0440
             items:
               - {key: tls.crt, path: tls.crt}
