@@ -18,7 +18,7 @@ use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::now_ms}
 use parking_lot::{Condvar, Mutex};
 use pool::{MicroStoreRouter, blob::NativeBlob, shield::ShieldDetector};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -198,18 +198,15 @@ impl AgentShieldRuntime {
     }
 
     pub fn status_reply(&self) -> ShieldStatusReply {
-        let mut seen = BTreeSet::new();
+        // Lock IDs are shard-local: report every shard's record, never collapse equal IDs.
         let mut active_worm_locks = Vec::new();
         for shard in self.router.healthy_shards() {
-            let locks = shard
-                .worm_lock_store()
-                .list_worm_locks()
-                .unwrap_or_default();
-            for lock in locks {
-                if seen.insert(lock.lock_id.clone()) {
-                    active_worm_locks.push(lock);
-                }
-            }
+            active_worm_locks.extend(
+                shard
+                    .worm_lock_store()
+                    .list_worm_locks()
+                    .unwrap_or_default(),
+            );
         }
         ShieldStatusReply {
             policy: self.detector.policy(),
