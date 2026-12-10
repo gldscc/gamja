@@ -1,36 +1,27 @@
 //! WebDAV head validation, source authorization, and `/dav` root `OPTIONS`/`PROPFIND` responses.
 
+use super::{MethodDescriptor, RootOperation, root_allow};
 use crate::{Context, FileKind, State, request::path, response};
 use auth::user::storage::Node;
 use bytes::Bytes;
+use dav_server::DavMethod;
 use hyper::{Request, body::Incoming};
 use model::Result;
 use std::sync::Arc;
 
-pub(super) fn validate_request_head(
-    request: &Request<Incoming>,
-) -> Result<Option<auth::webdav::Reply>> {
+pub(super) enum HeadValidation {
+    Admit(&'static MethodDescriptor),
+    Reject(auth::webdav::Reply),
+}
+
+pub(super) fn validate_request_head<B>(request: &Request<B>) -> HeadValidation {
     if request.uri().query().is_some() {
-        return Ok(Some(response(400, "DAV query parameters are unsupported")));
+        return HeadValidation::Reject(response(400, "DAV query parameters are unsupported"));
     }
-    if !matches!(
-        request.method().as_str(),
-        "OPTIONS"
-            | "PROPFIND"
-            | "PROPPATCH"
-            | "GET"
-            | "HEAD"
-            | "PUT"
-            | "MKCOL"
-            | "DELETE"
-            | "COPY"
-            | "MOVE"
-            | "LOCK"
-            | "UNLOCK"
-    ) {
-        return Ok(Some(response(405, "unsupported DAV method")));
-    }
-    if request.method().as_str() == "PROPFIND"
+    let Some(method) = MethodDescriptor::lookup(request.method()) else {
+        return HeadValidation::Reject(response(405, "unsupported DAV method"));
+    };
+    if method.dav == DavMethod::PropFind
         && request
             .headers()
             .get("depth")
@@ -45,29 +36,29 @@ pub(super) fn validate_request_head(
             "content-type",
             http::HeaderValue::from_static("application/xml; charset=utf-8"),
         );
-        return Ok(Some(r));
+        return HeadValidation::Reject(r);
     }
-    Ok(None)
+    HeadValidation::Admit(method)
 }
 
 pub(super) fn authorize_source_request(
     auth: &Context,
     share: &str,
     path: &str,
-    method: &str,
+    method: DavMethod,
     node: Option<&Node>,
     headers: &http::HeaderMap,
 ) -> Option<auth::webdav::Reply> {
     let source_kind = FileKind::of_opt(node);
     let directory = source_kind.is_some_and(FileKind::is_dir);
     let actions: &[&str] = match method {
-        "GET" | "HEAD" => &["get"],
-        "PROPFIND" => &[source_kind.unwrap_or(FileKind::File).read_action()],
-        "OPTIONS" => &["share"],
-        "MKCOL" => &["mkdir"],
-        "DELETE" => &["delete"],
-        "MOVE" => auth::user::FILE_MOVE_SOURCE_ACTIONS,
-        "COPY" => &["get"],
+        DavMethod::Get | DavMethod::Head => &["get"],
+        DavMethod::PropFind => &[source_kind.unwrap_or(FileKind::File).read_action()],
+        DavMethod::Options => &["share"],
+        DavMethod::MkCol => &["mkdir"],
+        DavMethod::Delete => &["delete"],
+        DavMethod::Move => auth::user::FILE_MOVE_SOURCE_ACTIONS,
+        DavMethod::Copy => &["get"],
         _ => &["put"],
     };
     for &action in actions {
@@ -83,13 +74,27 @@ pub(super) fn authorize_source_request(
     if source_kind.is_some_and(FileKind::is_symlink) {
         return Some(response(403, "symlinks are not exposed over DAV"));
     }
-    if path.is_empty() && matches!(method, "PUT" | "DELETE" | "MOVE" | "MKCOL" | "COPY") {
+    if path.is_empty()
+        && matches!(
+            method,
+            DavMethod::Put
+                | DavMethod::Delete
+                | DavMethod::Move
+                | DavMethod::MkCol
+                | DavMethod::Copy
+        )
+    {
         return Some(response(403, "share roots are managed through the catalog"));
     }
-    if directory && matches!(method, "MOVE" | "DELETE" | "COPY") {
+    if directory
+        && matches!(
+            method,
+            DavMethod::Move | DavMethod::Delete | DavMethod::Copy
+        )
+    {
         let subtree_actions = match method {
-            "COPY" => &["get", "list"][..],
-            "MOVE" => auth::user::FILE_MOVE_SUBTREE_ACTIONS,
+            DavMethod::Copy => &["get", "list"][..],
+            DavMethod::Move => auth::user::FILE_MOVE_SUBTREE_ACTIONS,
             _ => &["delete"][..],
         };
         if !auth.permissions.subtree(share, path, subtree_actions) {
@@ -99,7 +104,7 @@ pub(super) fn authorize_source_request(
             ));
         }
     }
-    if method == "LOCK"
+    if method == DavMethod::Lock
         && directory
         && headers.get("depth").is_none_or(|v| v != "0")
         && !auth.permissions.subtree(share, path, &["put"])
@@ -113,17 +118,17 @@ pub(super) async fn root(
     state: Arc<State>,
     request: Request<Incoming>,
     auth: Arc<Context>,
+    operation: Option<RootOperation>,
 ) -> Result<auth::webdav::Reply> {
-    match request.method().as_str() {
-        "OPTIONS" => {
+    match operation {
+        Some(RootOperation::Options) => {
             let mut r = response(200, Bytes::new());
             r.headers_mut()
                 .insert("dav", http::HeaderValue::from_static("1, 2"));
-            r.headers_mut()
-                .insert("allow", http::HeaderValue::from_static("OPTIONS, PROPFIND"));
+            r.headers_mut().insert("allow", root_allow()?);
             Ok(r)
         }
-        "PROPFIND" => {
+        Some(RootOperation::PropFind) => {
             if request
                 .headers()
                 .get("depth")
@@ -160,7 +165,7 @@ pub(super) async fn root(
             );
             Ok(r)
         }
-        _ => Ok(response(405, "mount an individual share under /dav/SHARE/")),
+        None => Ok(response(405, "mount an individual share under /dav/SHARE/")),
     }
 }
 
@@ -232,7 +237,7 @@ mod tests {
             &delete_only,
             "s1",
             "private/secret.txt",
-            "MOVE",
+            DavMethod::Move,
             Some(&file),
             &headers,
         );
@@ -243,7 +248,7 @@ mod tests {
             &read_only,
             "s1",
             "private/secret.txt",
-            "MOVE",
+            DavMethod::Move,
             Some(&file),
             &headers,
         );
@@ -261,7 +266,7 @@ mod tests {
                 &read_and_delete,
                 "s1",
                 "private/secret.txt",
-                "MOVE",
+                DavMethod::Move,
                 Some(&file),
                 &headers,
             )
@@ -282,7 +287,7 @@ mod tests {
             &missing_subtree_read,
             "s1",
             "private",
-            "MOVE",
+            DavMethod::Move,
             Some(&dir),
             &headers,
         );
@@ -297,8 +302,15 @@ mod tests {
             ],
         );
         assert!(
-            authorize_source_request(&full_subtree, "s1", "private", "MOVE", Some(&dir), &headers,)
-                .is_none()
+            authorize_source_request(
+                &full_subtree,
+                "s1",
+                "private",
+                DavMethod::Move,
+                Some(&dir),
+                &headers,
+            )
+            .is_none()
         );
     }
 
@@ -319,8 +331,12 @@ mod tests {
         ) -> Result<auth::user::storage::Directory> {
             Err(Error::NotFound)
         }
-        fn stat(&self, _: &str, _: &str) -> Result<Node> {
-            Err(Error::NotFound)
+        fn stat(&self, _: &str, path: &str) -> Result<Node> {
+            match path {
+                "file" => Ok(node("file")),
+                "directory" => Ok(node("directory")),
+                _ => Err(Error::NotFound),
+            }
         }
         fn download(&self, _: &str, _: &str, _: &str, _: &mut dyn std::io::Write) -> Result<()> {
             Err(Error::NotFound)
@@ -456,6 +472,164 @@ mod tests {
             .lock()
             .take()
             .expect("handler should be invoked once")
+    }
+
+    #[tokio::test]
+    async fn virtual_root_only_admits_options_and_propfind() {
+        use http_body_util::BodyExt;
+
+        let unavailable = || StubStorage {
+            shares: Err(Error::backend_message("catalog down")),
+        };
+        let options = run_handle(
+            unavailable(),
+            "OPTIONS /dav HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(options.status(), http::StatusCode::OK);
+        assert_eq!(options.headers()["allow"], "OPTIONS, PROPFIND");
+        assert_eq!(options.headers()["dav"], "1, 2");
+
+        let propfind = run_handle(
+            unavailable(),
+            "PROPFIND /dav HTTP/1.1\r\nHost: localhost\r\nDepth: 0\r\nConnection: close\r\n\r\n",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(propfind.status(), http::StatusCode::MULTI_STATUS);
+
+        for descriptor in super::super::METHOD_DESCRIPTORS
+            .iter()
+            .filter(|descriptor| descriptor.root.is_none())
+        {
+            let raw = format!(
+                "{} /dav HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                descriptor.name
+            );
+            let reply = run_handle(unavailable(), &raw, &[]).await.unwrap();
+            assert_eq!(
+                reply.status(),
+                http::StatusCode::METHOD_NOT_ALLOWED,
+                "{}",
+                descriptor.name
+            );
+            assert!(!reply.headers().contains_key("allow"));
+            assert_eq!(
+                reply
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                b"mount an individual share under /dav/SHARE/"
+            );
+        }
+        for path in ["/dav", "/dav/docs/file"] {
+            let raw =
+                format!("PATCH {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let reply = run_handle(unavailable(), &raw, &[]).await.unwrap();
+            assert_eq!(reply.status(), http::StatusCode::METHOD_NOT_ALLOWED);
+            assert!(!reply.headers().contains_key("allow"));
+            assert_eq!(
+                reply
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                b"unsupported DAV method"
+            );
+        }
+    }
+
+    #[test]
+    fn head_validation_retains_query_precedence_and_finite_depth() {
+        let query = Request::builder()
+            .method("PATCH")
+            .uri("/dav?x=1")
+            .body(())
+            .unwrap();
+        let HeadValidation::Reject(reply) = validate_request_head(&query) else {
+            panic!("query should be rejected before method admission");
+        };
+        assert_eq!(reply.status(), http::StatusCode::BAD_REQUEST);
+
+        for depth in [None, Some("infinity"), Some("2"), Some("")] {
+            let mut request = Request::builder().method("PROPFIND").uri("/dav/docs");
+            if let Some(depth) = depth {
+                request = request.header("depth", depth);
+            }
+            let HeadValidation::Reject(reply) = validate_request_head(&request.body(()).unwrap())
+            else {
+                panic!("invalid depth {depth:?} was admitted");
+            };
+            assert_eq!(reply.status(), http::StatusCode::FORBIDDEN);
+            assert_eq!(
+                reply.headers()["content-type"],
+                "application/xml; charset=utf-8"
+            );
+        }
+        for depth in ["0", "1"] {
+            let request = Request::builder()
+                .method("PROPFIND")
+                .uri("/dav/docs")
+                .header("depth", depth)
+                .body(())
+                .unwrap();
+            assert!(matches!(
+                validate_request_head(&request),
+                HeadValidation::Admit(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn mounted_options_allow_remains_resource_specific() {
+        // The upstream DAV handler filters its registered methods according to
+        // resource kind; do not replace that behavior with a static Allow.
+        let storage = || StubStorage {
+            shares: Ok(vec![auth::user::storage::Share {
+                id: "docs".into(),
+                name: "Docs".into(),
+                host: "localhost".into(),
+                port: 2049,
+                read_only: false,
+                export_path: "/docs".into(),
+            }]),
+        };
+        let allowed = [
+            ("docs", "", "share"),
+            ("docs", "file", "share"),
+            ("docs", "file", "get"),
+            ("docs", "directory", "share"),
+            ("docs", "directory", "get"),
+            ("docs", "missing", "share"),
+        ];
+        for (path, expected) in [
+            (
+                "file",
+                "HEAD,GET,PUT,OPTIONS,PROPFIND,COPY,MOVE,DELETE,LOCK,UNLOCK",
+            ),
+            ("directory", "OPTIONS,PROPFIND,COPY,MOVE,DELETE,LOCK,UNLOCK"),
+            ("missing", "OPTIONS,MKCOL,PUT,LOCK"),
+        ] {
+            let raw = format!(
+                "OPTIONS /dav/docs/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            let reply = run_handle(storage(), &raw, &allowed).await.unwrap();
+            assert_eq!(reply.status(), http::StatusCode::OK, "{path}");
+            assert_eq!(reply.headers()["allow"], expected, "{path}");
+            for name in reply.headers()["allow"].to_str().unwrap().split(',') {
+                let method = http::Method::from_bytes(name.as_bytes()).unwrap();
+                let descriptor = MethodDescriptor::lookup(&method).unwrap();
+                assert!(super::super::mounted_methods().contains(descriptor.dav));
+            }
+        }
     }
 
     #[tokio::test]

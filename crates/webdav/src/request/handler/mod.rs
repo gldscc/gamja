@@ -1,16 +1,112 @@
 mod lock;
 mod propfind;
 
-use super::{Destination, Scope, ScopeParams, WebdavOperation, body, path};
+use super::{Scope, ScopeParams, WebdavOperation, body, path, scope::OperationKind};
 use crate::{Context, FileKind, State, filesystem, locking, response};
 use auth::user::storage::{Binding, Node};
 use bytes::Bytes;
+use dav_server::{DavMethod, DavMethodSet};
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming};
 use lock::{acquire_mutation_locks, resolve_destination};
 use model::{Error, Result};
-use propfind::{authorize_source_request, root, validate_request_head};
+use propfind::{HeadValidation, authorize_source_request, root, validate_request_head};
 use std::sync::{Arc, OnceLock, atomic::Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootOperation {
+    Options,
+    PropFind,
+}
+
+#[derive(Debug)]
+struct MethodDescriptor {
+    name: &'static str,
+    dav: DavMethod,
+    operation: OperationKind,
+    root: Option<RootOperation>,
+}
+
+impl MethodDescriptor {
+    const fn new(
+        name: &'static str,
+        dav: DavMethod,
+        operation: OperationKind,
+        root: Option<RootOperation>,
+    ) -> Self {
+        Self {
+            name,
+            dav,
+            operation,
+            root,
+        }
+    }
+
+    fn lookup(method: &http::Method) -> Option<&'static Self> {
+        METHOD_DESCRIPTORS
+            .iter()
+            .find(|descriptor| descriptor.name == method.as_str())
+    }
+}
+
+/// The single admission and registration table for DAV requests. Root support
+/// is a subset of the mounted methods, with its own virtual-root responses.
+const METHOD_DESCRIPTORS: &[MethodDescriptor] = &[
+    MethodDescriptor::new(
+        "OPTIONS",
+        DavMethod::Options,
+        OperationKind::Inspect,
+        Some(RootOperation::Options),
+    ),
+    MethodDescriptor::new(
+        "PROPFIND",
+        DavMethod::PropFind,
+        OperationKind::Inspect,
+        Some(RootOperation::PropFind),
+    ),
+    MethodDescriptor::new(
+        "PROPPATCH",
+        DavMethod::PropPatch,
+        OperationKind::Mutate,
+        None,
+    ),
+    MethodDescriptor::new("GET", DavMethod::Get, OperationKind::Read, None),
+    MethodDescriptor::new("HEAD", DavMethod::Head, OperationKind::Read, None),
+    MethodDescriptor::new("PUT", DavMethod::Put, OperationKind::Put, None),
+    MethodDescriptor::new("MKCOL", DavMethod::MkCol, OperationKind::Mutate, None),
+    MethodDescriptor::new("DELETE", DavMethod::Delete, OperationKind::Delete, None),
+    MethodDescriptor::new("COPY", DavMethod::Copy, OperationKind::Copy, None),
+    MethodDescriptor::new("MOVE", DavMethod::Move, OperationKind::Move, None),
+    MethodDescriptor::new("LOCK", DavMethod::Lock, OperationKind::Lock, None),
+    MethodDescriptor::new("UNLOCK", DavMethod::Unlock, OperationKind::Lock, None),
+];
+
+fn mounted_methods() -> DavMethodSet {
+    static METHODS: OnceLock<DavMethodSet> = OnceLock::new();
+    *METHODS.get_or_init(|| {
+        let mut set = DavMethodSet::none();
+        for descriptor in METHOD_DESCRIPTORS {
+            set.add(descriptor.dav);
+        }
+        set
+    })
+}
+
+fn root_allow() -> Result<http::HeaderValue> {
+    static ALLOW: OnceLock<std::result::Result<http::HeaderValue, ()>> = OnceLock::new();
+    ALLOW
+        .get_or_init(|| {
+            let names = METHOD_DESCRIPTORS
+                .iter()
+                .filter(|descriptor| descriptor.root.is_some())
+                .map(|descriptor| descriptor.name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            http::HeaderValue::from_str(&names).map_err(|_| ())
+        })
+        .clone()
+        .map_err(|_| Error::backend_message("invalid static DAV root method set"))
+}
 
 pub(crate) async fn handle(
     state: Arc<State>,
@@ -26,12 +122,13 @@ pub(crate) async fn handle(
         .try_acquire_owned()
         .map_err(|_| Error::ResourceExhausted("DAV requests busy".into()))?;
     let decoded = path::decode(request.uri().path())?;
-    if let Some(early) = validate_request_head(&request)? {
-        return Ok(early);
-    }
+    let method = match validate_request_head(&request) {
+        HeadValidation::Admit(method) => method,
+        HeadValidation::Reject(early) => return Ok(early),
+    };
     let auth = Arc::new(context);
     if decoded == "/dav" {
-        return root(state, request, auth).await;
+        return root(state, request, auth, method.root).await;
     }
     let relative = decoded.strip_prefix("/dav/").ok_or(Error::NotFound)?;
     let (share, path) = relative.split_once('/').unwrap_or((relative, ""));
@@ -45,24 +142,24 @@ pub(crate) async fn handle(
         .into_iter()
         .find(|s| s.id == share)
         .ok_or(Error::NotFound)?;
-    let method = request.method().as_str().to_owned();
-    let write = !matches!(method.as_str(), "OPTIONS" | "PROPFIND" | "GET" | "HEAD");
+    let write = method.operation.is_write();
     if write && config.read_only {
         return Ok(response(403, "read-only share"));
     }
-    let (binding, node, collection_epoch) = stat_source(&state, share, path, &method).await?;
+    let (binding, node, collection_epoch) =
+        stat_source(&state, share, path, method.operation).await?;
     let directory = FileKind::of_opt(node.as_ref()).is_some_and(FileKind::is_dir);
     if let Some(early) = authorize_source_request(
         &auth,
         share,
         path,
-        &method,
+        method.dav,
         node.as_ref(),
         request.headers(),
     ) {
         return Ok(early);
     }
-    let destination = if matches!(method.as_str(), "COPY" | "MOVE") {
+    let destination = if method.operation.has_destination() {
         let header = request
             .headers()
             .get("destination")
@@ -80,7 +177,7 @@ pub(crate) async fn handle(
             &state,
             share,
             path,
-            &method,
+            method.name,
             directory,
             destination.as_ref().map(|d| d.path.as_str()),
         )
@@ -91,7 +188,10 @@ pub(crate) async fn handle(
             _paths: Vec::new(),
         }
     };
-    let operation = build_operation(&method, request.headers(), destination, collection_epoch)?;
+    let operation: WebdavOperation =
+        method
+            .operation
+            .resolve(request.headers(), destination, collection_epoch)?;
     let scope = Arc::new(Scope::new(ScopeParams {
         state: state.clone(),
         auth: auth.clone(),
@@ -110,50 +210,15 @@ pub(crate) async fn handle(
     dispatch_dav_request(scope, hold, &auth.owner, share, request).await
 }
 
-fn build_operation(
-    method: &str,
-    headers: &http::HeaderMap,
-    destination: Option<Destination>,
-    collection_epoch: Option<u64>,
-) -> Result<WebdavOperation> {
-    match method {
-        "GET" | "HEAD" => Ok(WebdavOperation::Read),
-        "OPTIONS" | "PROPFIND" => Ok(WebdavOperation::Inspect),
-        "PUT" => Ok(WebdavOperation::Put {
-            content_type: headers
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .into(),
-        }),
-        "MKCOL" | "PROPPATCH" => Ok(WebdavOperation::Mutate),
-        "DELETE" => Ok(WebdavOperation::Delete),
-        "COPY" => Ok(WebdavOperation::Copy {
-            destination: destination
-                .ok_or(Error::InvalidArgument("Destination required".into()))?,
-            collection_epoch,
-            recursive: headers.get("depth").is_none_or(|v| v != "0"),
-        }),
-        "MOVE" => Ok(WebdavOperation::Move {
-            destination: destination
-                .ok_or(Error::InvalidArgument("Destination required".into()))?,
-            collection_epoch,
-        }),
-        "LOCK" | "UNLOCK" => Ok(WebdavOperation::Lock),
-        _ => Err(Error::InvalidArgument("unsupported DAV method".into())),
-    }
-}
-
 async fn stat_source(
     state: &Arc<State>,
     share: &str,
     path: &str,
-    method: &str,
+    operation: OperationKind,
 ) -> Result<(Binding, Option<Node>, Option<u64>)> {
     let files = state.files.clone();
     let s = share.to_owned();
     let p = path.to_owned();
-    let method_copy = method.to_owned();
     state
         .work(move || {
             let b = files.bind(&s)?;
@@ -163,7 +228,7 @@ async fn stat_source(
                 Err(e) => return Err(e),
             };
             let epoch = if FileKind::of_opt(n.as_ref()).is_some_and(FileKind::is_dir)
-                && matches!(method_copy.as_str(), "COPY" | "MOVE")
+                && operation.has_destination()
             {
                 let collections = files.as_collection().ok_or(Error::InvalidArgument(
                     "collection transactions unsupported".into(),
@@ -185,28 +250,8 @@ async fn dispatch_dav_request(
     request: Request<http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>>,
 ) -> Result<auth::webdav::Reply> {
     let mount = format!("/dav/{share}");
-    static DAV_METHODS: OnceLock<std::result::Result<dav_server::DavMethodSet, ()>> =
-        OnceLock::new();
-    let methods = (*DAV_METHODS.get_or_init(|| {
-        dav_server::DavMethodSet::from_vec(vec![
-            "OPTIONS",
-            "PROPFIND",
-            "PROPPATCH",
-            "GET",
-            "HEAD",
-            "PUT",
-            "MKCOL",
-            "DELETE",
-            "COPY",
-            "MOVE",
-            "LOCK",
-            "UNLOCK",
-        ])
-        .map_err(|_| ())
-    }))
-    .map_err(|()| model::Error::backend_message("invalid static DAV method set"))?;
     let handler = dav_server::DavHandler::builder()
-        .methods(methods)
+        .methods(mounted_methods())
         .strip_prefix(mount)
         .filesystem(Box::new(filesystem::Files(scope.clone())))
         .locksystem(Box::new(locking::Locks::new(scope.clone())))
@@ -289,10 +334,127 @@ fn conflict_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{conflict_status, is_conditional};
-    use crate::request::ConflictKind;
+    use super::*;
+    use crate::request::{ConflictKind, Destination};
     use http::{HeaderMap, HeaderValue, Method, StatusCode};
-    use model::Error;
+
+    #[test]
+    fn descriptor_drives_admission_registration_and_operation_classification() {
+        use OperationKind::*;
+        let cases = [
+            ("OPTIONS", Inspect, false, Some(RootOperation::Options)),
+            ("PROPFIND", Inspect, false, Some(RootOperation::PropFind)),
+            ("PROPPATCH", Mutate, true, None),
+            ("GET", Read, false, None),
+            ("HEAD", Read, false, None),
+            ("PUT", Put, true, None),
+            ("MKCOL", Mutate, true, None),
+            ("DELETE", Delete, true, None),
+            ("COPY", Copy, true, None),
+            ("MOVE", Move, true, None),
+            ("LOCK", Lock, true, None),
+            ("UNLOCK", Lock, true, None),
+        ];
+        assert_eq!(METHOD_DESCRIPTORS.len(), cases.len());
+        let registered = mounted_methods();
+        for (name, kind, write, root) in cases {
+            let request = Request::builder()
+                .method(name)
+                .uri("/dav/share/file")
+                .header("depth", "1")
+                .body(())
+                .unwrap();
+            let HeadValidation::Admit(descriptor) = validate_request_head(&request) else {
+                panic!("{name} was not admitted");
+            };
+            assert_eq!(descriptor.name, name);
+            assert_eq!(
+                descriptor.dav,
+                DavMethod::try_from(request.method()).unwrap()
+            );
+            assert!(registered.contains(descriptor.dav), "{name}");
+            assert_eq!(descriptor.root, root, "{name}");
+            assert_eq!(descriptor.operation, kind, "{name}");
+            assert_eq!(descriptor.operation.is_write(), write, "{name}");
+            let destination = descriptor.operation.has_destination().then(|| Destination {
+                path: "to".into(),
+                existing: None,
+            });
+            let resolved = descriptor
+                .operation
+                .resolve(request.headers(), destination, Some(42))
+                .unwrap();
+            let resolved_kind = match resolved {
+                WebdavOperation::Read => Read,
+                WebdavOperation::Inspect => Inspect,
+                WebdavOperation::Put { .. } => Put,
+                WebdavOperation::Mutate => Mutate,
+                WebdavOperation::Delete => Delete,
+                WebdavOperation::Copy { .. } => Copy,
+                WebdavOperation::Move { .. } => Move,
+                WebdavOperation::Lock => Lock,
+            };
+            assert_eq!(resolved_kind, kind, "{name}");
+        }
+        for name in [
+            "PATCH",
+            "REPORT",
+            "MKCALENDAR",
+            "MKADDRESSBOOK",
+            "POST",
+            "get",
+        ] {
+            let request = Request::builder().method(name).body(()).unwrap();
+            let HeadValidation::Reject(reply) = validate_request_head(&request) else {
+                panic!("{name} was unexpectedly admitted");
+            };
+            assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED, "{name}");
+            assert!(!reply.headers().contains_key("allow"), "{name}");
+            if let Ok(method) = DavMethod::try_from(request.method()) {
+                assert!(!registered.contains(method), "{name}");
+            }
+        }
+        assert_eq!(root_allow().unwrap(), "OPTIONS, PROPFIND");
+    }
+
+    #[test]
+    fn operation_resolution_preserves_destination_depth_and_content_type() {
+        let headers = headers(&[("content-type", "text/plain"), ("depth", "0")]);
+        let destination = || Destination {
+            path: "target".into(),
+            existing: None,
+        };
+        for kind in [OperationKind::Copy, OperationKind::Move] {
+            assert!(matches!(
+                kind.resolve(&headers, None, None),
+                Err(Error::InvalidArgument(_))
+            ));
+            let operation = kind
+                .resolve(&headers, Some(destination()), Some(42))
+                .unwrap();
+            assert_eq!(operation.destination().unwrap().path, "target");
+            assert_eq!(operation.collection_epoch(), Some(42));
+            assert!(!operation.is_recursive_copy());
+        }
+        let recursive_copy = OperationKind::Copy
+            .resolve(&HeaderMap::new(), Some(destination()), None)
+            .unwrap();
+        assert!(recursive_copy.is_recursive_copy());
+        assert_eq!(
+            OperationKind::Put
+                .resolve(&headers, None, None)
+                .unwrap()
+                .content_type(),
+            "text/plain"
+        );
+        assert_eq!(
+            OperationKind::Put
+                .resolve(&HeaderMap::new(), None, None)
+                .unwrap()
+                .content_type(),
+            "application/octet-stream"
+        );
+    }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
