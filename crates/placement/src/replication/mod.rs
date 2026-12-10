@@ -4,10 +4,16 @@
 //! across all selected members, with `O(log N)` hierarchical AnchorHash/CRUSH-tree selection
 //! independent of input ordering.
 
+mod agent;
 mod assign;
 mod rebalance;
 
 pub use crate::policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
+pub use agent::{
+    AgentTargetOptions, TargetAvailability, UNKNOWN_AGENT_CAPACITY_BYTES,
+    assign_unique_target_pools, canonical_agent_pool_id, classify_node_state,
+    replica_target_from_agent,
+};
 #[cfg(test)]
 pub(crate) use assign::plan_quorum_group_with_policy;
 pub use assign::{

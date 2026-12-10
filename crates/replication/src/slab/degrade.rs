@@ -6,7 +6,7 @@ use super::{
     cas_pins::SlabWritePinGuard,
     format::{ErasureProfile, StripeHeader},
     packer::{PackedStripe, StripePacker},
-    store::SlabFabric,
+    store::{PlacementGeneration, SlabFabric},
     topology::{PlacementPlan, plan_placement},
     writer::{StagedStripe, StripeWriteFailure, write_packed_stripe_inner},
 };
@@ -14,6 +14,13 @@ use contracts::{replication::ReplicaId, slab::SlabId};
 use model::Result;
 use placement::{ClusterMap, replication::ReplicaTarget};
 use std::sync::{Arc, atomic::Ordering};
+
+pub(super) struct DegradedPlacement {
+    pub(super) generation: PlacementGeneration,
+    pub(super) targets: Vec<ReplicaTarget>,
+    pub(super) cluster_map: Option<ClusterMap>,
+    pub(super) plan: Arc<PlacementPlan>,
+}
 
 impl SlabFabric {
     pub(super) fn remap_to_fresh_slab(
@@ -23,9 +30,8 @@ impl SlabFabric {
         slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<StagedStripe> {
         let new_slab_id = self.mint_pinned_slab(slab_pins);
-        let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
-        let remapped = remap_packed_stripe(packed, new_slab_id, new_plan.profile)?;
-        match write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport) {
+        let (generation, plan) = self.plan_for_admission(new_slab_id)?;
+        match self.retry_fresh_slab(packed, new_slab_id, &plan, &generation, epoch)? {
             Ok(out) => Ok(out),
             Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins),
         }
@@ -40,14 +46,20 @@ impl SlabFabric {
         new_slab_id
     }
 
-    fn plan_degraded_targets(
+    pub(super) fn plan_degraded_targets(
         &self,
         slab_id: SlabId,
         failed_replicas: &[ReplicaId],
-    ) -> Result<(Vec<ReplicaTarget>, Option<ClusterMap>, PlacementPlan)> {
-        let (mut candidate_targets, primary_hint, fault_tolerance) = {
+    ) -> Result<DegradedPlacement> {
+        let (generation, mut candidate_targets, primary_hint, fault_tolerance) = {
+            let admission = self.admitted_placement()?;
             let cfg = self.config.read();
-            (cfg.targets.clone(), cfg.primary_hint, cfg.fault_tolerance)
+            (
+                admission.generation.clone(),
+                cfg.targets.clone(),
+                cfg.primary_hint,
+                cfg.fault_tolerance,
+            )
         };
         for target in &mut candidate_targets {
             if failed_replicas.contains(&target.replica) {
@@ -62,7 +74,33 @@ impl SlabFabric {
             primary_hint,
             fault_tolerance,
         )?;
-        Ok((candidate_targets, candidate_map, plan))
+        Ok(DegradedPlacement {
+            generation,
+            targets: candidate_targets,
+            cluster_map: candidate_map,
+            plan: Arc::new(plan),
+        })
+    }
+
+    /// Fresh-slab retries have their own admission point; an earlier admitted
+    /// write or published candidate is not authority to append under a newer
+    /// topology. Do not hold topology locks across fan-out transport I/O.
+    pub(super) fn retry_fresh_slab(
+        &self,
+        packed: PackedStripe,
+        new_slab_id: SlabId,
+        plan: &Arc<PlacementPlan>,
+        generation: &PlacementGeneration,
+        epoch: u64,
+    ) -> Result<std::result::Result<StagedStripe, StripeWriteFailure>> {
+        let remapped = remap_packed_stripe(packed, new_slab_id, plan.profile)?;
+        self.validate_placement_generation(generation)?;
+        Ok(write_packed_stripe_inner(
+            remapped,
+            plan,
+            epoch,
+            &self.transport,
+        ))
     }
 
     pub(super) fn degrade_write_failure(
@@ -83,9 +121,9 @@ impl SlabFabric {
                     }
                 }
                 let new_slab_id = self.mint_pinned_slab(slab_pins);
-                let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
-                let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
-                return write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport)
+                let (generation, plan) = self.plan_for_admission(new_slab_id)?;
+                return self
+                    .retry_fresh_slab(*failure.packed, new_slab_id, &plan, &generation, epoch)?
                     .map_err(|f| f.error);
             }
             return Err(failure.error);
@@ -94,36 +132,10 @@ impl SlabFabric {
             return Err(failure.error);
         }
         let new_slab_id = self.mint_pinned_slab(slab_pins);
-        let (candidate_targets, candidate_map, new_plan) =
-            self.plan_degraded_targets(new_slab_id, &failure.failed_replicas)?;
-        let new_plan = Arc::new(new_plan);
-
-        {
-            let mut unhealthy = self.unhealthy_replicas.write();
-            for &rep in &failure.failed_replicas {
-                unhealthy.insert(rep);
-            }
-            let mut cfg = self.config.write();
-            cfg.targets = candidate_targets;
-            cfg.cluster_map = candidate_map;
-        }
-        self.retired_slabs
-            .write()
-            .insert(failure.packed.header.slab_id);
-        {
-            let mut plans = self.slab_plans.lock();
-            plans.clear();
-            plans.insert(new_slab_id, Arc::clone(&new_plan));
-        }
-        {
-            let mut packer = self.packer.lock();
-            if packer.active_slab_id() == failure.packed.header.slab_id {
-                packer.rotate_slab();
-            }
-        }
-
-        let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
-        match write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport) {
+        let candidate = self.plan_degraded_targets(new_slab_id, &failure.failed_replicas)?;
+        let (generation, new_plan) =
+            self.publish_degraded_placement(candidate, failure.packed.header.slab_id, new_slab_id)?;
+        match self.retry_fresh_slab(*failure.packed, new_slab_id, &new_plan, &generation, epoch)? {
             Ok(out) => Ok(out),
             Err(f) => {
                 if !f.failed_replicas.is_empty()

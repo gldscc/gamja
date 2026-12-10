@@ -39,9 +39,9 @@ use contracts::{
 };
 use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
-use placement::{
-    MediaClass, TierRole, default_primary_affinity,
-    replication::{ReplicaTarget, plan_quorum_group},
+use placement::replication::{
+    AgentTargetOptions, ReplicaTarget, assign_unique_target_pools, plan_quorum_group,
+    replica_target_from_agent,
 };
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use transport::{SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort};
@@ -103,7 +103,7 @@ fn allocate_replica_group_inner(
         .filter(|a| a.role != ReplicaRole::Follower)
         .cloned()
         .collect();
-    let all_targets = build_replica_targets(&agents);
+    let all_targets = build_replica_targets(&agents)?;
     let healthy_nodes: BTreeSet<&str> = all_targets
         .iter()
         .filter(|t| !t.draining && !t.unhealthy)
@@ -506,66 +506,28 @@ fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
-    let mut seen_pools = BTreeSet::new();
+fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Result<Vec<ReplicaTarget>> {
     let mut out = Vec::with_capacity(agents.len());
     for agent in agents {
-        let candidate_pool = if model::hex::parse_nonzero_u128_lower(&agent.pool_id).is_some()
-            && !seen_pools.contains(&agent.pool_id)
-        {
-            agent.pool_id.clone()
-        } else {
-            agent.replica_id.to_hex()
+        let target = match replica_target_from_agent(agent, AgentTargetOptions::default()) {
+            Ok(target) => target,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-controller",
+                    "skipping agent record with invalid placement metadata",
+                    &[
+                        model::log::Field::str("replica_id", &agent.replica_id.to_hex()),
+                        model::log::Field::str("node_id", &agent.node_id),
+                        model::log::Field::str("error", &err.to_string()),
+                    ],
+                );
+                continue;
+            }
         };
-        if !seen_pools.insert(candidate_pool.clone()) {
-            continue;
-        }
-        let capacity_bytes = agent
-            .last_status
-            .as_ref()
-            .map(|s| s.disk.capacity_bytes)
-            .filter(|&c| c > 0)
-            .unwrap_or(100 << 30);
-        let unavailable_bytes = agent
-            .last_status
-            .as_ref()
-            .map(|s| s.disk.committed_bytes)
-            .unwrap_or(0)
-            .min(capacity_bytes);
-        let media_class = match agent.media_class.as_deref() {
-            Some("nvme") => MediaClass::Nvme,
-            Some("hdd") => MediaClass::Hdd,
-            _ => MediaClass::default(),
-        };
-        let tier_role = match agent.tier_role.as_deref() {
-            Some("hot") => TierRole::Hot,
-            Some("cold") => TierRole::Cold,
-            _ => TierRole::default(),
-        };
-        out.push(ReplicaTarget {
-            replica: agent.replica_id,
-            pool: candidate_pool,
-            node: agent.node_id.clone(),
-            zone: agent.zone.clone(),
-            rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
-            backing_devices: Vec::new(),
-            capacity_bytes,
-            unavailable_bytes,
-            weight: 1,
-            media_class,
-            tier_role,
-            labels: agent.labels.clone(),
-            primary_affinity: agent
-                .primary_affinity
-                .unwrap_or_else(default_primary_affinity),
-            draining: matches!(agent.node_state, NodeState::Draining | NodeState::Cordoned),
-            unhealthy: matches!(
-                agent.node_state,
-                NodeState::Fenced | NodeState::Maintenance | NodeState::Degraded
-            ),
-        });
+        out.push(target);
     }
-    out
+    assign_unique_target_pools(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -654,6 +616,132 @@ mod tests {
         let c4 = build_table_client(&consensus, addr)?;
         assert!(!c1.shares_connection(&c3));
         assert!(c3.shares_connection(&c4));
+        Ok(())
+    }
+
+    #[test]
+    fn build_replica_targets_matches_canonical_placement_translator() -> Result<()> {
+        use placement::{
+            MediaClass, TierRole, default_primary_affinity,
+            replication::UNKNOWN_AGENT_CAPACITY_BYTES,
+        };
+        use std::collections::BTreeMap;
+
+        let mk_agent =
+            |id: u8, node_state: NodeState, media_class: Option<&str>, tier_role: Option<&str>| {
+                Arc::new(AgentRecord {
+                    replica_id: ReplicaId([id; 16]),
+                    pool_id: format!("{id:032x}"),
+                    node_id: format!("node-{id}"),
+                    rack: if id == 2 {
+                        String::new()
+                    } else {
+                        format!("rack-{id}")
+                    },
+                    rpc_addr: format!("127.0.0.1:{}", 27000 + u16::from(id)),
+                    metrics_addr: None,
+                    role: ReplicaRole::Primary,
+                    node_state,
+                    last_heartbeat_ms: 1_000,
+                    last_status: None,
+                    zone: (id != 2).then(|| "az-1".into()),
+                    media_class: media_class.map(str::to_owned),
+                    tier_role: tier_role.map(str::to_owned),
+                    labels: BTreeMap::from([("tier".into(), "gold".into())]),
+                    primary_affinity: (id != 2).then_some(75),
+                })
+            };
+
+        let valid = mk_agent(1, NodeState::Active, Some("NVMe"), Some("HoT"));
+        let missing = mk_agent(2, NodeState::Cordoned, None, None);
+        let degraded = mk_agent(3, NodeState::Degraded, Some("hdd"), Some("COLD"));
+        let draining = mk_agent(4, NodeState::Draining, Some("ssd"), Some("hybrid"));
+        let invalid_media = mk_agent(5, NodeState::Active, Some("tape"), Some("hot"));
+        let invalid_tier = mk_agent(6, NodeState::Active, Some("nvme"), Some("warm"));
+
+        let agents = vec![
+            Arc::clone(&valid),
+            Arc::clone(&missing),
+            Arc::clone(&degraded),
+            Arc::clone(&draining),
+            invalid_media,
+            invalid_tier,
+        ];
+        let targets = build_replica_targets(&agents)?;
+        assert_eq!(targets.len(), 4, "invalid metadata records must be skipped");
+
+        assert_eq!(
+            targets[0],
+            replica_target_from_agent(&valid, AgentTargetOptions::default())?
+        );
+        assert_eq!(targets[0].media_class, MediaClass::Nvme);
+        assert_eq!(targets[0].tier_role, TierRole::Hot);
+        assert_eq!(targets[0].capacity_bytes, UNKNOWN_AGENT_CAPACITY_BYTES);
+
+        assert_eq!(
+            targets[1],
+            replica_target_from_agent(&missing, AgentTargetOptions::default())?
+        );
+        assert_eq!(targets[1].media_class, MediaClass::Ssd);
+        assert_eq!(targets[1].tier_role, TierRole::Hybrid);
+        assert_eq!(targets[1].primary_affinity, default_primary_affinity());
+        assert_eq!(targets[1].zone, None);
+        assert_eq!(targets[1].rack, None);
+        assert!(targets[1].draining);
+        assert!(!targets[1].unhealthy);
+
+        assert_eq!(
+            targets[2],
+            replica_target_from_agent(&degraded, AgentTargetOptions::default())?
+        );
+        assert_eq!(targets[2].media_class, MediaClass::Hdd);
+        assert_eq!(targets[2].tier_role, TierRole::Cold);
+        assert!(!targets[2].draining);
+        assert!(targets[2].unhealthy);
+
+        assert_eq!(
+            targets[3],
+            replica_target_from_agent(&draining, AgentTargetOptions::default())?
+        );
+        assert!(targets[3].draining);
+        assert!(!targets[3].unhealthy);
+
+        let mut invalid = (*mk_agent(5, NodeState::Active, Some("tape"), None)).clone();
+        invalid.pool_id = valid.pool_id.clone();
+        let invalid = Arc::new(invalid);
+        for agents in [
+            [Arc::clone(&valid), Arc::clone(&invalid)],
+            [Arc::clone(&invalid), Arc::clone(&valid)],
+        ] {
+            assert_eq!(
+                build_replica_targets(&agents)?,
+                vec![replica_target_from_agent(
+                    &valid,
+                    AgentTargetOptions::default()
+                )?],
+            );
+        }
+        let mut occupying = (*mk_agent(7, NodeState::Active, Some("nvme"), None)).clone();
+        occupying.pool_id = invalid.replica_id.to_hex();
+        let occupying = Arc::new(occupying);
+        let expected = vec![
+            replica_target_from_agent(&valid, AgentTargetOptions::default())?,
+            replica_target_from_agent(&occupying, AgentTargetOptions::default())?,
+        ];
+        for agents in [
+            [
+                Arc::clone(&invalid),
+                Arc::clone(&valid),
+                Arc::clone(&occupying),
+            ],
+            [
+                Arc::clone(&valid),
+                Arc::clone(&occupying),
+                Arc::clone(&invalid),
+            ],
+        ] {
+            assert_eq!(build_replica_targets(&agents)?, expected);
+        }
         Ok(())
     }
 }

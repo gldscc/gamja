@@ -68,6 +68,7 @@ impl SlabFabric {
 
     /// Return the active [`ErasureProfile`] for the current cluster topology and [`PlacementPolicy`].
     pub fn current_profile(&self) -> Result<super::format::ErasureProfile> {
+        let _admission = self.admitted_placement()?;
         let cfg = self.config.read();
         let policy = cfg.placement_policy.load();
         let plan = super::topology::plan_placement_with_policy(

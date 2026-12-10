@@ -17,6 +17,43 @@ pub enum MediaClass {
     Hdd,
 }
 
+impl MediaClass {
+    /// Canonical lowercase wire representation (`"nvme"`, `"ssd"`, `"hdd"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Ssd => "ssd",
+            Self::Hdd => "hdd",
+        }
+    }
+
+    /// Parse a storage media class case-insensitively (`"nvme"`, `"ssd"`, `"hdd"`).
+    ///
+    /// Fails closed on unknown or empty values.
+    pub fn parse_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("nvme") {
+            Ok(Self::Nvme)
+        } else if value.eq_ignore_ascii_case("ssd") {
+            Ok(Self::Ssd)
+        } else if value.eq_ignore_ascii_case("hdd") {
+            Ok(Self::Hdd)
+        } else {
+            Err(Error::InvalidArgument(
+                format!("unknown media_class `{value}` (expected nvme, ssd, or hdd)").into(),
+            ))
+        }
+    }
+}
+
+impl std::str::FromStr for MediaClass {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
 /// Intended workload tier role for a replica target or placement policy.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
@@ -27,6 +64,43 @@ pub enum TierRole {
     Cold,
     #[default]
     Hybrid,
+}
+
+impl TierRole {
+    /// Canonical lowercase wire representation (`"hot"`, `"hybrid"`, `"cold"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hot => "hot",
+            Self::Hybrid => "hybrid",
+            Self::Cold => "cold",
+        }
+    }
+
+    /// Parse a storage tier role case-insensitively (`"hot"`, `"hybrid"`, `"cold"`).
+    ///
+    /// Fails closed on unknown or empty values.
+    pub fn parse_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("hot") {
+            Ok(Self::Hot)
+        } else if value.eq_ignore_ascii_case("hybrid") {
+            Ok(Self::Hybrid)
+        } else if value.eq_ignore_ascii_case("cold") {
+            Ok(Self::Cold)
+        } else {
+            Err(Error::InvalidArgument(
+                format!("unknown tier_role `{value}` (expected hot, hybrid, or cold)").into(),
+            ))
+        }
+    }
+}
+
+impl std::str::FromStr for TierRole {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
 }
 
 /// Default primary election affinity weight (`0..=100`).

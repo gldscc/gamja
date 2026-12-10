@@ -22,7 +22,7 @@ use contracts::{
     slab::{ExtentPtr, SlabId, SlabLoc},
 };
 use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
 use std::{
     collections::{HashMap, HashSet},
@@ -92,9 +92,48 @@ pub(super) struct WriteMetrics {
     pub(super) raw_extents: AtomicU64,
 }
 
+/// Serializes placement admission with topology and plan-cache transitions.
+/// Every transition invalidates outstanding candidates, even if membership
+/// returns to an identical set of targets.
+pub(super) struct PlacementAdmission {
+    pub(super) generation: PlacementGeneration,
+    blocked: bool,
+}
+
+/// Identity token retained by outstanding placements. Pointer identity cannot
+/// wrap or be reused while an older generation is still referenced.
+#[derive(Clone)]
+pub(super) struct PlacementGeneration(Arc<()>);
+
+impl PlacementGeneration {
+    fn new() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+impl PlacementAdmission {
+    fn advance(&mut self, blocked: bool) {
+        self.generation = PlacementGeneration::new();
+        self.blocked = blocked;
+    }
+
+    fn check(&self, generation: Option<&PlacementGeneration>) -> Result<()> {
+        if self.blocked
+            || generation.is_some_and(|expected| !Arc::ptr_eq(&expected.0, &self.generation.0))
+        {
+            return Err(Error::ResourceExhausted(
+                "slab placement admission is blocked or superseded".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
 pub struct SlabFabric {
     pub(super) config: Arc<RwLock<SlabConfig>>,
+    // Lock order: packer -> retired_slabs -> admission -> config/plan cache.
+    admission: RwLock<PlacementAdmission>,
     cached_volume_capacity: AtomicU64,
     pub(super) replica_prefix: u32,
     pub(super) next_local_seq: Arc<AtomicU32>,
@@ -175,6 +214,10 @@ impl SlabFabric {
         let packer = StripePacker::with_shared_seq(replica_prefix, Arc::clone(&next_local_seq));
         let fabric = Self {
             config: shared_config,
+            admission: RwLock::new(PlacementAdmission {
+                generation: PlacementGeneration::new(),
+                blocked: false,
+            }),
             cached_volume_capacity,
             replica_prefix,
             next_local_seq,
@@ -256,6 +299,7 @@ impl SlabFabric {
                 "SlabFabric targets cannot be empty".into(),
             ));
         }
+        let cached_map = resolve_cluster_map(&targets, cluster_map)?;
         let mut slab_pins = self.cas.slab_write_pins();
         let maybe_packed = {
             let mut packer = self.packer.lock();
@@ -263,26 +307,104 @@ impl SlabFabric {
             let packed = self.take_packer_flush(&mut packer, &mut slab_pins)?;
             self.retired_slabs.write().insert(active);
             packer.rotate_slab();
+            let mut admission = self.admission.write();
+            let fault_tolerance = usize::from(targets.len() >= 2);
+            self.install_targets(&mut admission, targets, cached_map, fault_tolerance, false);
             packed
         };
-        let next_unhealthy: HashSet<ReplicaId> = targets
-            .iter()
-            .filter(|t| t.unhealthy || t.draining)
-            .map(|t| t.replica)
-            .collect();
-        let cached_map = resolve_cluster_map(&targets, cluster_map)?;
-        *self.unhealthy_replicas.write() = next_unhealthy;
-        let mut cfg = self.config.write();
-        cfg.fault_tolerance = usize::from(targets.len() >= 2);
-        cfg.targets = targets;
-        cfg.cluster_map = cached_map;
-        drop(cfg);
-        self.slab_plans.lock().clear();
         if let Some(packed) = maybe_packed {
             let max_bytes = self.effective_max_slab_bytes();
             self.commit_packed_stripe(packed, self.cas.epoch(), max_bytes, slab_pins)?;
         }
         Ok(())
+    }
+
+    /// Reject new placements when a controller inventory cannot be represented.
+    /// Retain the last representable membership, marking it unavailable rather
+    /// than installing a reduced or ambiguous topology.
+    /// This transition is infallible and does not flush or discard staged data.
+    pub fn block_placement(&self) {
+        let _packer = self.packer.lock();
+        let mut admission = self.admission.write();
+        let (mut targets, fault_tolerance) = {
+            let cfg = self.config.read();
+            (cfg.targets.clone(), cfg.fault_tolerance)
+        };
+        for target in &mut targets {
+            target.unhealthy = true;
+        }
+        self.install_targets(&mut admission, targets, None, fault_tolerance, true);
+    }
+
+    /// True until a complete replacement topology has been accepted.
+    pub fn is_placement_blocked(&self) -> bool {
+        self.admission.read().blocked
+    }
+
+    pub(super) fn admitted_placement(&self) -> Result<RwLockReadGuard<'_, PlacementAdmission>> {
+        let admission = self.admission.read();
+        admission.check(None)?;
+        Ok(admission)
+    }
+
+    pub(super) fn validate_placement_generation(
+        &self,
+        generation: &PlacementGeneration,
+    ) -> Result<()> {
+        self.admission.read().check(Some(generation))
+    }
+
+    /// Publish a candidate only if no intervening admission transition occurred.
+    pub(super) fn publish_degraded_placement(
+        &self,
+        candidate: super::degrade::DegradedPlacement,
+        old_slab: SlabId,
+        new_slab: SlabId,
+    ) -> Result<(PlacementGeneration, Arc<PlacementPlan>)> {
+        let mut packer = self.packer.lock();
+        let mut retired = self.retired_slabs.write();
+        let mut admission = self.admission.write();
+        admission.check(Some(&candidate.generation))?;
+        let fault_tolerance = self.config.read().fault_tolerance;
+        self.install_targets(
+            &mut admission,
+            candidate.targets,
+            candidate.cluster_map,
+            fault_tolerance,
+            false,
+        );
+        retired.insert(old_slab);
+        if packer.active_slab_id() == old_slab {
+            packer.rotate_slab();
+        }
+        self.slab_plans
+            .lock()
+            .insert(new_slab, Arc::clone(&candidate.plan));
+        Ok((admission.generation.clone(), candidate.plan))
+    }
+
+    // The admission write lock must cover membership, health, and cache updates.
+    fn install_targets(
+        &self,
+        admission: &mut PlacementAdmission,
+        targets: Vec<ReplicaTarget>,
+        cached_map: Option<ClusterMap>,
+        fault_tolerance: usize,
+        blocked: bool,
+    ) {
+        let next_unhealthy: HashSet<ReplicaId> = targets
+            .iter()
+            .filter(|t| t.unhealthy || t.draining)
+            .map(|t| t.replica)
+            .collect();
+        *self.unhealthy_replicas.write() = next_unhealthy;
+        let mut cfg = self.config.write();
+        cfg.fault_tolerance = fault_tolerance;
+        cfg.targets = targets;
+        cfg.cluster_map = cached_map;
+        drop(cfg);
+        self.slab_plans.lock().clear();
+        admission.advance(blocked);
     }
 
     /// Snapshot the current set of unhealthy/draining replica IDs tracked by this fabric.
@@ -335,8 +457,11 @@ impl SlabFabric {
     pub fn update_placement_policy(&self, policy: PlacementPolicy) -> Result<()> {
         policy.validate()?;
         let _ = self.seal_active_slab()?;
+        let mut admission = self.admission.write();
         self.config.read().placement_policy.store(Arc::new(policy));
         self.slab_plans.lock().clear();
+        let blocked = admission.blocked;
+        admission.advance(blocked);
         Ok(())
     }
 
@@ -430,6 +555,24 @@ impl SlabFabric {
     }
 
     pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<Arc<PlacementPlan>> {
+        let admission = self.admitted_placement()?;
+        self.plan_under_admission(slab_id, &admission)
+    }
+
+    pub(super) fn plan_for_admission(
+        &self,
+        slab_id: SlabId,
+    ) -> Result<(PlacementGeneration, Arc<PlacementPlan>)> {
+        let admission = self.admitted_placement()?;
+        let plan = self.plan_under_admission(slab_id, &admission)?;
+        Ok((admission.generation.clone(), plan))
+    }
+
+    fn plan_under_admission(
+        &self,
+        slab_id: SlabId,
+        _admission: &PlacementAdmission,
+    ) -> Result<Arc<PlacementPlan>> {
         if let Some(existing) = self.slab_plans.lock().get(&slab_id) {
             return Ok(Arc::clone(existing));
         }
@@ -472,3 +615,128 @@ impl SlabFabric {
 }
 
 pub(super) use super::degrade::{query_volume_capacity, resolve_cluster_map};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slab::{BlockTransport, packer::StagedChunk};
+    use contracts::slab::{Codec, ContentId};
+
+    fn target(id: u8) -> ReplicaTarget {
+        ReplicaTarget {
+            replica: ReplicaId([id; 16]),
+            pool: ReplicaId([id; 16]).to_hex(),
+            node: format!("node-{id}"),
+            zone: None,
+            rack: None,
+            backing_devices: Vec::new(),
+            capacity_bytes: 100 << 30,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: placement::MediaClass::default(),
+            tier_role: placement::TierRole::default(),
+            labels: Default::default(),
+            primary_affinity: placement::default_primary_affinity(),
+            draining: false,
+            unhealthy: false,
+        }
+    }
+
+    #[test]
+    fn rejected_and_replaced_inventory_fence_outstanding_degraded_placements() -> Result<()> {
+        let initial = vec![target(1), target(2), target(3), target(4)];
+        let replacement = vec![target(5), target(6), target(7), target(8)];
+        let mut cfg = SlabConfig::new(initial.clone());
+        cfg.cache_budget_bytes = 0;
+        let fabric = SlabFabric::new(cfg, Arc::new(BlockTransport::new()))?;
+        let slab_id = fabric.active_slab_id();
+        let (_, old_plan) = fabric.plan_for_admission(slab_id)?;
+        let mut packer = StripePacker::new(slab_id.0);
+        let bytes = vec![0x42; 1024];
+        assert!(
+            packer
+                .push_chunk(
+                    StagedChunk {
+                        content_id: ContentId::from_bytes(&bytes),
+                        codec: Codec::Raw,
+                        raw_len: bytes.len() as u32,
+                        stored_len: bytes.len() as u32,
+                        delta_base: None,
+                        stored_bytes: bytes,
+                        unique_idx: 0,
+                        refs: 1,
+                    },
+                    old_plan.profile
+                )?
+                .is_none()
+        );
+        let packed = packer.flush_with_profile(old_plan.profile)?.unwrap();
+
+        let retry_slab = SlabId(slab_id.0 + 100);
+        let failed = [initial[0].replica];
+        // Split the real degraded write path at its publication and retry
+        // boundaries: no timing or artificially inserted cache entries.
+        let accepted = fabric.plan_degraded_targets(retry_slab, &failed)?;
+        let (generation, retry_plan) =
+            fabric.publish_degraded_placement(accepted, slab_id, retry_slab)?;
+        let late_slab = SlabId(slab_id.0 + 101);
+        let later_failure = [initial[1].replica];
+        let late_after_block = fabric.plan_degraded_targets(late_slab, &later_failure)?;
+        let late_after_replacement = fabric.plan_degraded_targets(late_slab, &later_failure)?;
+        let retry = || {
+            fabric.retry_fresh_slab(
+                packed.clone(),
+                retry_slab,
+                &retry_plan,
+                &generation,
+                fabric.cas.epoch(),
+            )
+        };
+        let reject = |candidate| fabric.publish_degraded_placement(candidate, slab_id, late_slab);
+
+        fabric.block_placement();
+        assert!(matches!(
+            reject(late_after_block),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(retry(), Err(Error::ResourceExhausted(_))));
+        assert!(fabric.is_placement_blocked());
+        assert!(matches!(
+            fabric.current_profile(),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(fabric.unhealthy_replicas_snapshot().len(), initial.len());
+        assert!(
+            fabric
+                .topology_snapshot()?
+                .targets()
+                .iter()
+                .all(|t| t.unhealthy)
+        );
+        assert!(matches!(
+            fabric.ensure_plan_for_slab(slab_id),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(fabric.slab_plans.lock().get(&late_slab).is_none());
+
+        fabric.update_targets(replacement.clone(), None)?;
+        let active = fabric.active_slab_id();
+        let plan = fabric.ensure_plan_for_slab(active)?;
+        assert!(matches!(
+            reject(late_after_replacement),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(retry(), Err(Error::ResourceExhausted(_))));
+        assert!(!fabric.is_placement_blocked());
+        assert!(fabric.unhealthy_replicas_snapshot().is_empty());
+        assert_eq!(
+            fabric.topology_snapshot()?.targets(),
+            replacement.as_slice()
+        );
+        assert_eq!(fabric.current_profile()?, plan.profile);
+        assert!(Arc::ptr_eq(&plan, &fabric.ensure_plan_for_slab(active)?));
+        assert!(fabric.slab_plans.lock().get(&late_slab).is_none());
+        assert_eq!(fabric.active_slab_id(), active);
+        Ok(())
+    }
+}
