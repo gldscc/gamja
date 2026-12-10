@@ -78,7 +78,8 @@ pub struct ControllerConfig {
     /// Set to `0` to disable automatic Tier 1 failover; default `15_000` ms.
     #[serde(default = "default_failover_grace_ms")]
     pub failover_grace_ms: u64,
-    /// Background Tier 1 failover reconciler check interval in milliseconds (default `1_000` ms).
+    /// Background Tier 1 failover reconciler check interval in milliseconds.
+    /// Set to `0` to disable the background reconciler loop (manual reconcile mode); default `1_000` ms.
     #[serde(default = "default_failover_check_interval_ms")]
     pub failover_check_interval_ms: u64,
     /// Configurable sparse `ControllerStore` capacity in bytes (default 64 MiB).
@@ -121,6 +122,11 @@ impl ControllerConfig {
 
     pub fn quorum(&self) -> usize {
         quorum_size(self.total_replicas())
+    }
+
+    /// Whether the background `FailoverReconciler` loop should be spawned on startup.
+    pub fn background_failover_reconciler_enabled(&self) -> bool {
+        self.failover_grace_ms != 0 && self.failover_check_interval_ms != 0
     }
 
     pub fn pki_dir(&self) -> PathBuf {
@@ -182,7 +188,8 @@ impl ControllerConfig {
         }
         crate::election_timing::validate(self)?;
         if (self.failover_grace_ms != 0 && !(200..=600_000).contains(&self.failover_grace_ms))
-            || !(50..=60_000).contains(&self.failover_check_interval_ms)
+            || (self.failover_check_interval_ms != 0
+                && !(50..=60_000).contains(&self.failover_check_interval_ms))
         {
             return Err(Error::InvalidArgument(
                 "invalid controller failover grace or check interval bounds".into(),

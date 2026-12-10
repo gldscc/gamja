@@ -351,6 +351,10 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         false
     }
 
+    fn in_leader_grace_window_at(&self, _now_ms: u64) -> bool {
+        false
+    }
+
     fn record_heartbeat(
         &self,
         _replica_id: ReplicaId,
