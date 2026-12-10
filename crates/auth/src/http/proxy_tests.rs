@@ -58,6 +58,20 @@ async fn in_process_buffered_http_request_preserves_transport_origin_and_status(
         .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
+    // A resolved policy context alone cannot admit a local plaintext fixture.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/status")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(
+            req,
+            FrontDoorTransport::resolved(LOOPBACK.source_ip, Some(false)),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
     // A resolved HTTPS transport (verified Edge `X-Forwarded-Proto: https`) is admitted.
     let https = Request::builder()
         .method(Method::GET)
@@ -67,10 +81,10 @@ async fn in_process_buffered_http_request_preserves_transport_origin_and_status(
     let resp = authority
         .handle_buffered_http_request(
             https,
-            FrontDoorTransport {
-                source_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))),
-                secure_transport: Some(true),
-            },
+            FrontDoorTransport::resolved(
+                Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))),
+                Some(true),
+            ),
         )
         .await;
     assert_eq!(resp.status(), StatusCode::OK);

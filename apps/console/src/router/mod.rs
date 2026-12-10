@@ -196,7 +196,7 @@ fn not_found_reply() -> HttpReply {
 }
 
 /// Reject requests arriving over an untrusted transport (`403`): only HTTPS via the verified
-/// Edge hop (or direct mTLS) or a loopback fixture is admitted.
+/// Edge hop (or direct mTLS) or a direct plaintext loopback fixture is admitted.
 fn reject_untrusted_transport(transport: FrontDoorTransport) -> bool {
     transport.require_https_or_loopback(true).is_err()
 }
@@ -289,6 +289,25 @@ pub(super) mod tests {
     };
 
     const CONSOLE_API_PREFIX: &str = "/console/api/";
+
+    #[test]
+    fn transport_admission_allows_only_direct_plaintext_loopback_fixtures() {
+        use super::{FrontDoorTransport, reject_untrusted_transport};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(!reject_untrusted_transport(
+            FrontDoorTransport::direct_plaintext(loopback)
+        ));
+        assert!(reject_untrusted_transport(FrontDoorTransport::resolved(
+            Some(loopback),
+            Some(false),
+        )));
+        assert!(!reject_untrusted_transport(FrontDoorTransport::resolved(
+            Some(loopback),
+            Some(true),
+        )));
+    }
 
     fn parse_openapi_paths(yaml: &str) -> Result<BTreeSet<String>, Vec<String>> {
         let mut paths = BTreeSet::new();

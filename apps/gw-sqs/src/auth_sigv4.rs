@@ -136,10 +136,7 @@ impl SigV4Verifier {
             resource_arn: ctx.resource_arn,
             resource_policy_json: ctx.resource_policy_json,
             resource_policy_namespace: ctx.resource_policy_namespace,
-            transport: FrontDoorTransport {
-                source_ip: ctx.source_ip,
-                secure_transport: ctx.secure_transport,
-            },
+            transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
             deny_message: "caller policy denies requested SQS operation",
         };
         match caller {

@@ -25,6 +25,23 @@ pub const MAX_REPO_NAME_BYTES: usize = 255;
 /// Maximum ASCII byte length of a validated branch identifier.
 pub const MAX_BRANCH_ID_BYTES: usize = 128;
 
+/// Reject retired proxy address trust settings: edge-fronted listeners trust only
+/// the verified Edge peer, not configured IPs or CIDRs.
+pub fn reject_trusted_proxies(
+    trusted_proxy_ips: &[std::net::IpAddr],
+    trusted_proxy_cidrs: &[String],
+    env_override_present: bool,
+) -> Result<()> {
+    if env_override_present || !trusted_proxy_ips.is_empty() || !trusted_proxy_cidrs.is_empty() {
+        return Err(Error::InvalidArgument(
+            "trusted proxy IPs/CIDRs are not supported on edge-fronted gateways; \
+             forwarded headers are trusted only from PeerRole::Edge mTLS peers"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Trim surrounding whitespace and return `Some(trimmed)` when non-empty and within `max_bytes`.
 pub fn trim_non_empty_max_len(raw: &str, max_bytes: usize) -> Option<&str> {
     let trimmed = raw.trim();

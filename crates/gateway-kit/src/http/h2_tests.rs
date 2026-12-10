@@ -525,10 +525,10 @@ mod mtls_tests {
                         );
                         assert_eq!(
                             transport,
-                            FrontDoorTransport {
-                                source_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))),
-                                secure_transport: Some(true),
-                            }
+                            FrontDoorTransport::resolved(
+                                Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))),
+                                Some(true),
+                            )
                         );
 
                         // 3. GatewaySigV4Authorizer verifies signature transparently over H2.

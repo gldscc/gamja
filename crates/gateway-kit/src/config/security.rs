@@ -1,7 +1,5 @@
-use crate::{
-    EnvReader, default_public_origin, default_security_max_staleness_secs,
-    defaults::reject_trusted_proxies,
-};
+use crate::{EnvReader, default_public_origin, default_security_max_staleness_secs};
+use contracts::validation::reject_trusted_proxies;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -238,7 +236,7 @@ impl OriginSecurityView<'_> {
     /// Edge-fronted listener check: any configured proxy IP/CIDR fails closed
     /// ([`reject_trusted_proxies`]) and non-loopback binds require an HTTPS `public_origin`.
     pub fn check_edge_origin(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
-        reject_trusted_proxies(self.trusted_proxy_ips, self.trusted_proxy_cidrs)?;
+        reject_trusted_proxies(self.trusted_proxy_ips, self.trusted_proxy_cidrs, false)?;
         if !bind.ip().is_loopback() {
             let origin = url::Url::parse(self.public_origin)
                 .map_err(|_| Error::InvalidArgument("invalid public_origin URL".into()))?;

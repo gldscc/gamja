@@ -32,6 +32,8 @@ pub fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
 pub struct FrontDoorTransport {
     pub source_ip: Option<IpAddr>,
     pub secure_transport: Option<bool>,
+    // Socket provenance, never populated from the effective IAM source address.
+    direct_plaintext_peer: Option<IpAddr>,
 }
 
 impl FrontDoorTransport {
@@ -40,16 +42,31 @@ impl FrontDoorTransport {
         Self {
             source_ip: Some(peer),
             secure_transport: Some(false),
+            direct_plaintext_peer: Some(peer),
+        }
+    }
+
+    /// Resolved IAM transport context without direct plaintext socket provenance.
+    /// Used for verified forwarded or mTLS transport and policy-only contexts.
+    pub const fn resolved(source_ip: Option<IpAddr>, secure_transport: Option<bool>) -> Self {
+        Self {
+            source_ip,
+            secure_transport,
+            direct_plaintext_peer: None,
         }
     }
 
     /// Admit a credential-bearing request over this resolved transport: HTTPS (a verified
     /// `PeerRole::Edge` hop asserting `X-Forwarded-Proto: https`, or a direct cluster mTLS hop)
-    /// or, only when `allow_loopback`, a plaintext loopback client. Anything else is
+    /// or, only when `allow_loopback`, a direct plaintext loopback socket. The resolved
+    /// IAM source address cannot authorize the local fixture exception. Anything else is
     /// [`Error::Unauthorized`]. Resolve the transport with
     /// `gateway_kit::http::forwarded::resolve_edge_transport` (the forwarded-trust SSOT).
     pub fn require_https_or_loopback(self, allow_loopback: bool) -> Result<Self> {
-        let loopback = self.source_ip.is_some_and(|ip| ip.is_loopback());
+        let loopback = self.secure_transport == Some(false)
+            && self
+                .direct_plaintext_peer
+                .is_some_and(|ip| ip.is_loopback());
         if self.secure_transport == Some(true) || (allow_loopback && loopback) {
             Ok(self)
         } else {
@@ -364,10 +381,7 @@ mod tests {
     fn transport_admission_requires_https_or_opt_in_loopback() {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let remote = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
-        let https = FrontDoorTransport {
-            source_ip: Some(remote),
-            secure_transport: Some(true),
-        };
+        let https = FrontDoorTransport::resolved(Some(remote), Some(true));
         assert_eq!(https.require_https_or_loopback(false).unwrap(), https);
         let plain_remote = FrontDoorTransport::direct_plaintext(remote);
         assert!(plain_remote.require_https_or_loopback(true).is_err());
@@ -376,6 +390,16 @@ mod tests {
         assert_eq!(
             plain_loopback.require_https_or_loopback(true).unwrap(),
             plain_loopback
+        );
+        assert!(
+            FrontDoorTransport::resolved(Some(loopback), Some(false))
+                .require_https_or_loopback(true)
+                .is_err()
+        );
+        assert!(
+            FrontDoorTransport::resolved(Some(loopback), None)
+                .require_https_or_loopback(true)
+                .is_err()
         );
         let unknown = FrontDoorTransport::default();
         assert!(unknown.require_https_or_loopback(true).is_err());

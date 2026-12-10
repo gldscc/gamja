@@ -12,7 +12,6 @@ use transport::{BootstrapConfig, BootstrapSettings};
 
 #[path = "defaults/edge_origin.rs"]
 mod edge_origin;
-pub use edge_origin::reject_trusted_proxies;
 
 /// Default Prometheus metrics / health-probe port (`127.0.0.1:9090`).
 pub const DEFAULT_METRICS_PORT: u16 = 9090;

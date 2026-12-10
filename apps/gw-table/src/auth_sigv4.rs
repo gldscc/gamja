@@ -170,10 +170,7 @@ impl SigV4Verifier {
                     resource_arn: self.resource_arn(table_name),
                     resource_policy_json: None,
                     resource_policy_namespace: None,
-                    transport: FrontDoorTransport {
-                        source_ip: ctx.source_ip,
-                        secure_transport: ctx.secure_transport,
-                    },
+                    transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
                     deny_message: "caller policy denies requested table operation",
                 },
                 Some(loader),

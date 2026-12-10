@@ -26,9 +26,9 @@ pub fn resolve_edge_transport(
     headers: &HeaderMap,
 ) -> FrontDoorTransport {
     if !is_edge_peer(principal) {
-        return FrontDoorTransport {
-            source_ip: peer,
-            secure_transport: Some(principal.is_some()),
+        return match (peer, principal) {
+            (Some(peer), None) => FrontDoorTransport::direct_plaintext(peer),
+            _ => FrontDoorTransport::resolved(peer, Some(principal.is_some())),
         };
     }
     let forwarded = single_header(headers, "x-forwarded-for")
@@ -36,10 +36,7 @@ pub fn resolve_edge_transport(
         .and_then(|v| v.trim().parse::<IpAddr>().ok());
     let https = single_header(headers, "x-forwarded-proto")
         .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
-    FrontDoorTransport {
-        source_ip: forwarded.or(peer),
-        secure_transport: Some(https),
-    }
+    FrontDoorTransport::resolved(forwarded.or(peer), Some(https))
 }
 
 /// [`resolve_edge_transport`] for a request served by [`super::serve_api_http`], reading the
@@ -79,10 +76,7 @@ mod tests {
         assert!(is_edge_peer(Some(&edge)));
         assert_eq!(
             resolve_edge_transport(Some(peer), Some(&edge), &headers),
-            FrontDoorTransport {
-                source_ip: Some(client),
-                secure_transport: Some(true),
-            }
+            FrontDoorTransport::resolved(Some(client), Some(true))
         );
         // Admitted non-Edge roles (e.g. GatewayFunction -> gw-s3) cannot spoof XFF/XFP: the
         // TLS peer address is the client and the direct mTLS hop is the secure transport.
@@ -95,10 +89,7 @@ mod tests {
             assert!(!is_edge_peer(Some(&other)));
             assert_eq!(
                 resolve_edge_transport(Some(peer), Some(&other), &headers),
-                FrontDoorTransport {
-                    source_ip: Some(peer),
-                    secure_transport: Some(true),
-                }
+                FrontDoorTransport::resolved(Some(peer), Some(true))
             );
         }
         // An unverified (plaintext loopback) peer is never trusted, whatever its address.
@@ -132,6 +123,36 @@ mod tests {
     }
 
     #[test]
+    fn credential_admission_distinguishes_direct_loopback_from_resolved_transport() {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let remote = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let edge = principal(PeerRole::Edge);
+        let direct = resolve_edge_transport(Some(loopback), None, &HeaderMap::new());
+        assert!(direct.require_https_or_loopback(true).is_ok());
+        assert!(direct.require_https_or_loopback(false).is_err());
+
+        // The resolved client IP is policy metadata, not the plaintext socket provenance.
+        let secure = forwarded_headers("127.0.0.1");
+        let forwarded = resolve_edge_transport(Some(remote), Some(&edge), &secure);
+        assert_eq!(forwarded.source_ip, Some(loopback));
+        assert!(forwarded.require_https_or_loopback(false).is_ok());
+
+        let mut plain = secure;
+        plain.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        let forwarded = resolve_edge_transport(Some(remote), Some(&edge), &plain);
+        assert_eq!(forwarded.source_ip, Some(loopback));
+        assert_eq!(forwarded.secure_transport, Some(false));
+        assert!(forwarded.require_https_or_loopback(true).is_err());
+
+        // A verified Edge transport that is not secure cannot qualify for the fixture
+        // exception, including when the listener socket itself is local.
+        let unresolved = HeaderMap::new();
+        let forwarded = resolve_edge_transport(Some(loopback), Some(&edge), &unresolved);
+        assert_eq!(forwarded.source_ip, Some(loopback));
+        assert!(forwarded.require_https_or_loopback(true).is_err());
+    }
+
+    #[test]
     fn request_transport_reads_the_listener_verified_peer_extension() {
         let peer = IpAddr::V4(Ipv4Addr::new(10, 244, 3, 9));
         let mut request = Request::builder()
@@ -141,10 +162,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             request_edge_transport(&request, Some(peer)),
-            FrontDoorTransport {
-                source_ip: Some(peer),
-                secure_transport: Some(false),
-            }
+            FrontDoorTransport::direct_plaintext(peer)
         );
         request
             .extensions_mut()

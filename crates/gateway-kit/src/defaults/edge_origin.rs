@@ -1,30 +1,9 @@
 //! Origin and proxy-trust overrides for edge-fronted cluster mTLS gateways (#646, #989).
 
 use super::EnvReader;
-use model::{Error, Result, env};
+use contracts::validation::reject_trusted_proxies;
+use model::{Result, env};
 use std::net::IpAddr;
-
-/// Fail closed when any trusted proxy IP/CIDR is configured: edge-fronted gateways trust
-/// forwarded headers only from verified `PeerRole::Edge` mTLS peers
-/// (`gateway_kit::http::forwarded`), never by proxy address.
-pub fn reject_trusted_proxies(
-    trusted_proxy_ips: &[IpAddr],
-    trusted_proxy_cidrs: &[String],
-) -> Result<()> {
-    if trusted_proxy_ips.is_empty() && trusted_proxy_cidrs.is_empty() {
-        Ok(())
-    } else {
-        Err(proxy_trust_unsupported())
-    }
-}
-
-fn proxy_trust_unsupported() -> Error {
-    Error::InvalidArgument(
-        "trusted proxy IPs/CIDRs are not supported on edge-fronted gateways; \
-         forwarded headers are trusted only from PeerRole::Edge mTLS peers"
-            .into(),
-    )
-}
 
 impl<F> EnvReader<F>
 where
@@ -45,9 +24,6 @@ where
         self.set_bool(env::ALLOW_INSECURE_LOOPBACK, allow_insecure_loopback)?;
         let env_set = self.get(env::TRUSTED_PROXY_IPS).is_some()
             || self.get(env::TRUSTED_PROXY_CIDRS).is_some();
-        if env_set {
-            return Err(proxy_trust_unsupported());
-        }
-        reject_trusted_proxies(trusted_proxy_ips, trusted_proxy_cidrs)
+        reject_trusted_proxies(trusted_proxy_ips, trusted_proxy_cidrs, env_set)
     }
 }

@@ -1,7 +1,10 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
 use crate::{AuthNetworkConfig, AuthSessionLimits, Config, OidcConfig, SamlConfig, SamlCore, oidc};
-use contracts::{ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin};
+use contracts::{
+    ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin,
+    validation::reject_trusted_proxies,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, net::IpAddr, path::PathBuf, time::Duration};
@@ -91,8 +94,8 @@ pub struct ScimFileSettings {
 
 /// Self-contained `[auth]` settings block carrying origin fields directly inside `[auth]`
 /// (`gw-s3`, `gw-table`, `gw-sqs`, `gw-function`, `gw-rdb`). `trusted_proxy_ips` /
-/// `trusted_proxy_cidrs` exist only so `EnvReader::apply_edge_origin_env` can fail boot closed
-/// when they are set: edge-fronted gateways trust forwarded headers only from `PeerRole::Edge`.
+/// `trusted_proxy_cidrs` exist only to fail boot closed when set, including at direct
+/// config validation: edge-fronted gateways trust forwarded headers only from `PeerRole::Edge`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OriginAuthFileSettings {
@@ -120,6 +123,7 @@ impl Default for OriginAuthFileSettings {
 impl OriginAuthFileSettings {
     /// Validate and build a [`Config`] from this self-contained `[auth]` block.
     pub fn to_auth_config(&self) -> Result<Config> {
+        reject_trusted_proxies(&self.trusted_proxy_ips, &self.trusted_proxy_cidrs, false)?;
         let network =
             AuthNetworkConfig::from_parts(&self.public_origin, self.allow_insecure_loopback, None)?;
         build_auth_config_inner(network, AuthConfigParts::default())
@@ -417,6 +421,21 @@ fn resolve_bootstrap_admin_password(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_auth_conversion_rejects_retired_proxy_settings() {
+        for json in [
+            r#"{"trusted_proxy_ips":["192.0.2.1"]}"#,
+            r#"{"trusted_proxy_cidrs":["192.0.2.0/24"]}"#,
+        ] {
+            let settings: OriginAuthFileSettings = serde_json::from_str(json).unwrap();
+            let Err(err) = settings.to_auth_config() else {
+                panic!("retired proxy settings accepted");
+            };
+            assert!(matches!(err, Error::InvalidArgument(_)));
+            assert!(err.to_string().contains("PeerRole::Edge"));
+        }
+    }
 
     #[test]
     fn serde_defaults_and_to_auth_config_validation() -> Result<()> {

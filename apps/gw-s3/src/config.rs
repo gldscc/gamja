@@ -453,6 +453,10 @@ mod tests {
         ] {
             let mut cfg: S3GatewayConfig = toml::from_str(file).unwrap();
             let err = cfg
+                .validate()
+                .expect_err("edge-fronted gw-s3 must reject parsed file trusted proxies");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
+            let err = cfg
                 .apply_env_with(|_| None)
                 .expect_err("edge-fronted gw-s3 must reject file trusted proxies");
             assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");

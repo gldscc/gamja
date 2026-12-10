@@ -78,10 +78,7 @@ impl IamBridge {
         req: SigV4Request<'_>,
         allowed_services: &[&str],
     ) -> Result<VerifiedCaller> {
-        let direct = FrontDoorTransport {
-            source_ip: None,
-            secure_transport: Some(false),
-        };
+        let direct = FrontDoorTransport::resolved(None, Some(false));
         self.verify_sigv4_with_peer(req, allowed_services, direct)
             .await
     }
