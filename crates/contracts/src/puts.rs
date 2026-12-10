@@ -59,6 +59,26 @@ impl BufferedPut {
         Ok(self)
     }
 
+    /// Rebind a prepared buffered PUT to an outer translating [`ObjectService`] and its logical
+    /// key while preserving the inner memory reservation and any attached admission guard.
+    pub fn rebind(
+        mut self,
+        owner: Arc<dyn ObjectService>,
+        dataset: DatasetId,
+        expected_key: &str,
+        logical_key: String,
+        length: usize,
+    ) -> Result<Self> {
+        if !self.matches(dataset, expected_key, length) {
+            return Err(Error::Corruption(
+                "prepared PUT belongs to another request".into(),
+            ));
+        }
+        self.owner = owner;
+        self.key = logical_key;
+        Ok(self)
+    }
+
     pub fn publish(
         self,
         data: Vec<u8>,

@@ -158,6 +158,53 @@ impl ObjectService for ScopedObjects {
         self.dataset(d)?;
         self.descriptor(self.inner.put_object(d, &self.key(k)?, r, c, m)?)
     }
+    fn prepare_put(
+        self: Arc<Self>,
+        d: DatasetId,
+        k: &str,
+        bytes: usize,
+    ) -> Result<Option<contracts::puts::PutPreparation>> {
+        self.dataset(d)?;
+        let scoped_key = self.key(k)?;
+        match Arc::clone(&self.inner).prepare_put(d, &scoped_key, bytes)? {
+            Some(contracts::puts::PutPreparation::Buffered(plan)) => {
+                Ok(Some(contracts::puts::PutPreparation::Buffered(
+                    plan.rebind(self, d, &scoped_key, k.to_owned(), bytes)?,
+                )))
+            }
+            Some(contracts::puts::PutPreparation::Ingest(body)) => {
+                Ok(Some(contracts::puts::PutPreparation::Ingest(Box::new(
+                    ScopedPreparingPut { scope: self, body },
+                ))))
+            }
+            None => Ok(None),
+        }
+    }
+    fn put_object_bytes(
+        &self,
+        d: DatasetId,
+        k: &str,
+        input: &[u8],
+        c: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.dataset(d)?;
+        self.descriptor(self.inner.put_object_bytes(d, &self.key(k)?, input, c, m)?)
+    }
+    fn put_verified_buffered(
+        &self,
+        d: DatasetId,
+        k: &str,
+        input: contracts::puts::VerifiedBufferedPut,
+        c: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.dataset(d)?;
+        self.descriptor(
+            self.inner
+                .put_verified_buffered(d, &self.key(k)?, input, c, m)?,
+        )
+    }
     fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
         self.dataset(o.dataset_id)?;
         let mut object = o.clone();
@@ -325,5 +372,28 @@ impl contracts::frames::VerifiedFrameSource for ScopedObjects {
                 "verified receiver unavailable".into(),
             ))?
             .get_range_frames(&object, p, n, sink)
+    }
+}
+
+struct ScopedPreparingPut {
+    scope: Arc<ScopedObjects>,
+    body: Box<dyn contracts::puts::PreparingPut>,
+}
+
+impl contracts::puts::PreparingPut for ScopedPreparingPut {
+    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.body.feed(bytes)
+    }
+
+    fn publish<'a>(
+        self: Box<Self>,
+        put: contracts::puts::VerifiedPut,
+        worker: &'a dyn contracts::puts::PutWorker,
+    ) -> contracts::puts::PutFuture<'a, ObjectInfo> {
+        let Self { scope, body } = *self;
+        Box::pin(async move {
+            let object = body.publish(put, worker).await?;
+            scope.descriptor(object)
+        })
     }
 }
