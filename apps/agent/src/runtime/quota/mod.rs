@@ -9,7 +9,12 @@ mod files_port;
 mod ledger;
 mod object_service;
 mod policy;
+#[cfg(test)]
+mod reservation_tests;
+#[cfg(test)]
+mod revalidation_tests;
 mod sync;
+mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +24,7 @@ pub use policy::parse_quota_scope;
 
 use ledger::{seed_durable_dataset_bytes, signed_delta};
 use policy::QuotaCountingReader;
+use targets::ObjectTargets;
 
 use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
@@ -51,6 +57,8 @@ pub struct AgentQuotaRuntime {
     pub(super) cache_write: Mutex<()>,
     pub(super) dataset_bytes: ArcSwap<BTreeMap<DatasetId, Arc<AtomicU64>>>,
     pub(super) dataset_bytes_write: Mutex<()>,
+    /// Serializes size sampling, publication, and settlement per object target.
+    object_targets: Arc<ObjectTargets>,
     pub(super) soft_warnings_total: AtomicU64,
     pub(super) hard_rejections_total: AtomicU64,
     pub(super) last_sync_ok_ms: AtomicU64,
@@ -80,6 +88,7 @@ impl AgentQuotaRuntime {
             cache_write: Mutex::new(()),
             dataset_bytes: ArcSwap::from_pointee(seeded_bytes),
             dataset_bytes_write: Mutex::new(()),
+            object_targets: Arc::default(),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),
             last_sync_ok_ms: AtomicU64::new(0),

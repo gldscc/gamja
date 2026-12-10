@@ -15,5 +15,8 @@ pub use ilm::{
     IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule, IlmStorageClass,
     MS_PER_DAY, is_internal_system_key,
 };
-pub use quota::{QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope, QuotaUsage};
+pub use quota::{
+    QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaReservation, QuotaRule, QuotaScope,
+    QuotaUsage,
+};
 pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};

@@ -47,8 +47,8 @@ pub use owner::{Files, Objects, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;
 pub use quota_ilm::{
     AtomicTokenBucket, IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule,
-    IlmStorageClass, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope,
-    QuotaUsage, RateLimitDecision,
+    IlmStorageClass, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaReservation, QuotaRule,
+    QuotaScope, QuotaUsage, RateLimitDecision,
 };
 pub use roots::RootReference;
 pub use scan::{AsScanPage, PageCursorIter, PageFetcher, SnapshotPageFetcher, scan_prefix_paged};
