@@ -11,11 +11,19 @@ spec:
   selector:
     {{- include "gamja.componentSelector" (list . "edge-data") | nindent 4 }}
   ports:
+    {{- if .Values.ingress.enabled }}
     - name: http
       port: {{ int .Values.edgeData.port }}
       targetPort: http
       protocol: TCP
       appProtocol: kubernetes.io/h2c
+    {{- end }}
+    {{- if .Values.rdb.enabled }}
+    - name: pgwire
+      port: {{ int .Values.rdb.port }}
+      targetPort: pgwire
+      protocol: TCP
+    {{- end }}
     - name: metrics
       port: {{ int .Values.edgeData.metricsPort }}
       targetPort: metrics

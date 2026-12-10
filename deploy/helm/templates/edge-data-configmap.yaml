@@ -9,11 +9,11 @@ metadata:
     {{- include "gamja.componentLabels" (list . "edge-data") | nindent 4 }}
 data:
   edge-data.toml: |
-    # gamja-edge --role data (#646/#647): plaintext h2c/HTTP/1.1 from the Ingress controller,
+    # gamja-edge --role data (#646/#647): plaintext h2c/HTTP/1.1 from the Ingress controller when enabled,
     # HTTP/2 cluster mTLS as PeerRole::Edge (ServiceAccount `{{ $fullname }}-edge`) to the User
     # Portal and every data-plane gateway.
     role = "data"
-    bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.port) | quote }}
+    bind = {{ printf "%s:%d" (ternary "0.0.0.0" "127.0.0.1" .Values.ingress.enabled) (int .Values.edgeData.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.metricsPort) | quote }}
     upstream_tls = true
     # Only the Ingress hop is CIDR-trusted; X-Forwarded-For is collapsed to one client IP.
@@ -40,5 +40,18 @@ data:
     {{- range $routes }}
     {{- $svc := printf "%s-%s" $fullname .component }}
     {{ .upstreamKey }} = { addr = {{ printf "%s:%d" $svc (int .port) | quote }}, sni = {{ $svc | quote }} }
+    {{- end }}
+    {{- if .Values.rdb.enabled }}
+
+    # PostgreSQL clients connect with TLS directly to this data Edge, which dials the private
+    # gw-rdb pgwire listener as an enrolled PeerRole::Edge. HTTP stays plaintext from Ingress.
+    [tcp]
+    tls_cert_path = "/run/gamja/pgwire-tls/tls.crt"
+    tls_key_path = "/run/gamja/pgwire-tls/tls.key"
+
+    [tcp.pgwire]
+    bind = {{ printf "0.0.0.0:%d" (int .Values.rdb.port) | quote }}
+    {{- $svc := printf "%s-gw-rdb" $fullname }}
+    default_upstream = { addr = {{ printf "%s:%d" $svc (int .Values.rdb.port) | quote }}, sni = {{ $svc | quote }} }
     {{- end }}
 {{- end }}

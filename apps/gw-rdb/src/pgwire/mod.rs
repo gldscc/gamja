@@ -21,7 +21,8 @@ use crate::{PgTlsMode, auth::RdsIamVerifier};
 use backend_buf::BackendBuf;
 use codec::{StartupPacket, read_startup_packet};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbPort};
-use model::Result;
+use gateway_kit::http::ClusterTlsSlot;
+use model::{Error, Result};
 use preauth::run_before_deadline;
 use session::{PgConnContext, run_session};
 use std::{
@@ -38,15 +39,13 @@ use tokio::{
     sync::{Semaphore, watch},
     time::Instant,
 };
-use tokio_rustls::TlsAcceptor;
 
 /// Shared immutable state for the `:5432` PostgreSQL v3 listener.
 pub struct PgWireServer {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
     pub cluster: String,
-    pub tls_mode: PgTlsMode,
-    pub tls_acceptor: Option<TlsAcceptor>,
+    tls_slot: Option<ClusterTlsSlot>,
     pub limits: PgWireLimits,
     next_pid: AtomicI32,
 }
@@ -57,23 +56,23 @@ impl PgWireServer {
         iam_verifier: Arc<RdsIamVerifier>,
         cluster: impl Into<String>,
         tls_mode: PgTlsMode,
-        tls_acceptor: Option<TlsAcceptor>,
+        cluster_tls: Option<ClusterTlsSlot>,
         limits: PgWireLimits,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Result<Arc<Self>> {
+        let tls_slot = crate::tls::pgwire_tls_slot(tls_mode, cluster_tls)?;
+        Ok(Arc::new(Self {
             backend,
             iam_verifier,
             cluster: cluster.into(),
-            tls_mode,
-            tls_acceptor,
+            tls_slot,
             limits,
             next_pid: AtomicI32::new(1000),
-        })
+        }))
     }
 
     /// Returns `true` when the listener must reject plaintext startup and require TLS upgrade.
     pub fn requires_tls(&self) -> bool {
-        matches!(self.tls_mode, PgTlsMode::EdgeMtls)
+        self.tls_slot.is_some()
     }
 
     fn conn_context(&self, peer_ip: Option<IpAddr>, is_tls: bool) -> PgConnContext {
@@ -111,6 +110,11 @@ pub async fn serve_pgwire(
 ) -> Result<()> {
     if *stopping.borrow() {
         return Ok(());
+    }
+    if !server.requires_tls() && !listener.local_addr()?.ip().is_loopback() {
+        return Err(Error::InvalidArgument(
+            "direct pgwire mode is restricted to loopback; use edge_mtls".into(),
+        ));
     }
     let max_conns = max_connections.max(1);
     let conn_limit = Arc::new(Semaphore::new(max_conns));
@@ -169,7 +173,9 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
     match first {
         StartupPacket::CancelRequest { .. } => {}
         StartupPacket::SslRequest => {
-            if let Some(ref acceptor) = server.tls_acceptor {
+            if let Some(ref slot) = server.tls_slot {
+                // Use the current generation for every SSLRequest, not a startup snapshot.
+                let acceptor = slot.load_full().acceptor.clone();
                 let write_res = run_before_deadline(deadline, async {
                     stream.write_all(b"S").await?;
                     stream.flush().await
@@ -183,6 +189,9 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
                 else {
                     return;
                 };
+                if !crate::tls::verified_edge_peer(tls_stream.get_ref().1.peer_certificates()) {
+                    return;
+                }
                 let Some(Ok(StartupPacket::Startup { params, lease })) =
                     run_before_deadline(deadline, read_startup_packet(&mut tls_stream, budget))
                         .await
@@ -191,13 +200,6 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
                 };
                 let ctx = server.conn_context(peer_ip, true);
                 run_session(tls_stream, ctx, params, lease, deadline).await;
-            } else if server.requires_tls() {
-                let _ = run_before_deadline(deadline, async {
-                    stream.write_all(b"N").await?;
-                    stream.flush().await
-                })
-                .await;
-                let _ = run_before_deadline(deadline, stream.shutdown()).await;
             } else {
                 let write_res = run_before_deadline(deadline, async {
                     stream.write_all(b"N").await?;

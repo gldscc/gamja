@@ -3117,54 +3117,62 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         violations.join("\n  - ")
     );
 
-    // 3. #646/#647: Caddyfile never routes by service: it reaches gamja-id (cluster mTLS only) via
-    // `gamja-edge-data:8443`, sends only the `@edge_control` control-only set (the
-    // `gamja-edge control-paths` SSOT, parity-checked by scripts/ci/deploy_edge.py) to
-    // `gamja-edge-control`, and keeps the public email-verify routes off that set so they stay on
-    // the data-role Edge.
-    let caddy_rel = "deploy/docker/proxy/Caddyfile";
-    let caddy = model::fs::read_text(&root.join(caddy_rel), MAX_SOURCE_BYTES)
-        .unwrap_or_else(|e| panic!("failed to read {caddy_rel}: {e}"));
+    // 3. #648 hard-cut: `deploy/docker/proxy/` is physically deleted and Docker Compose terminates
+    // external TLS directly on `gamja-edge-data` (`--role data`) and `gamja-edge-control`
+    // (`--role control`) without any legacy reverse-proxy layer.
     assert!(
-        caddy.contains("gamja-edge-data:8443") && !caddy.contains("gamja-id:8084"),
-        "{caddy_rel} must route gamja-id through gamja-edge-data:8443, never gamja-id:8084 directly"
+        !root.join("deploy/docker/proxy").exists(),
+        "deploy/docker/proxy must remain physically deleted (#648 hard-cut)"
     );
-    let edge_control = caddy
-        .split("@edge_control {")
-        .nth(1)
-        .and_then(|rest| rest.split('}').next())
-        .unwrap_or_else(|| panic!("{caddy_rel} missing @edge_control matcher"));
-    let control_patterns: Vec<&str> = edge_control
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("path "))
-        .flat_map(str::split_whitespace)
-        .collect();
+    let compose_rel = "deploy/docker/compose.yaml";
+    let compose = model::fs::read_text(&root.join(compose_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {compose_rel}: {e}"));
     assert!(
-        !control_patterns.is_empty(),
-        "{caddy_rel} @edge_control must list the control-only path set"
+        compose.contains("gamja-edge-data:")
+            && compose.contains("gamja-edge-control:")
+            && compose.contains("GAMJA_EDGE_TLS_MODE: tls")
+            && !compose.contains("gamja-proxy:"),
+        "{compose_rel} must expose gamja-edge-data and gamja-edge-control over rustls TLS with zero gamja-proxy service"
     );
-    for public in [
-        "/verify-email",
-        "/v1/idp/email/send-verification",
-        "/v1/idp/email/verify",
+}
+
+#[test]
+fn edge_deployment_env_keys_are_registered_in_model() {
+    let root = workspace_root();
+    let registry = model::fs::read_text(&root.join("crates/model/src/env.rs"), MAX_SOURCE_BYTES)
+        .expect("canonical model env registry");
+    let mut files = Vec::new();
+    // Check the checked-in templates, not an operator's private .env or TLS directories.
+    for rel in [
+        "deploy/docker/.env.example",
+        "deploy/docker/compose.yaml",
+        "deploy/docker/compose.direct.yaml",
+        "deploy/docker/compose.ha.yaml",
+        "deploy/docker/compose.autopilot.yaml",
+        "scripts/ci/deploy.py",
+        "scripts/ci/deploy_edge.py",
+        "scripts/ci/smoke_edge.sh",
     ] {
-        let to_control = control_patterns
-            .iter()
-            .any(|pat| match pat.strip_suffix('*') {
-                Some(prefix) => public.starts_with(prefix),
-                None => public == *pat,
-            });
-        assert!(
-            !to_control,
-            "{caddy_rel} must route public {public} to gamja-id via gamja-edge-data, never @edge_control"
-        );
+        files.push(root.join(rel));
     }
-    assert!(
-        !caddy.contains("header X-Amz-Target")
-            && !caddy.contains("@table_vec")
-            && !caddy.contains("/v1/tables/*"),
-        "{caddy_rel} must not route by X-Amz-Target or contain purged @table_vec routes"
-    );
+    collect_rs_files(&root.join("apps/edge/src"), &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path).display();
+        let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for key in content
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|s| s.starts_with("GAMJA_EDGE_") && s.len() > "GAMJA_EDGE_".len())
+        {
+            if !registry.contains(&format!("\"{key}\"")) {
+                violations.push(format!("{rel}: {key} is missing from model::env"));
+            }
+        }
+    }
+    violations.sort_unstable();
+    violations.dedup();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
 
 const WAVE7F_TRACK3_FORBIDDEN_IDENTS: &[&str] =

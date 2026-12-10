@@ -17,8 +17,10 @@ use pki::{
     generate_keypair_and_pop,
 };
 use rustls::ServerConfig;
+use rustls::client::verify_server_name;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::ParsedCertificate;
 use rustls::sign::CertifiedKey;
 
 const MAX_PEM_BYTES: usize = 256 * 1024;
@@ -144,6 +146,7 @@ pub fn ensure_downstream_tls_files(
             "both downstream TLS cert and key paths must be set together".into(),
         )),
         (None, None) => {
+            let required_names = required_downstream_names(dns_sans)?;
             let cert_file = auto_dir.join("edge.crt");
             let key_file = auto_dir.join("edge.key");
             if cert_file.exists()
@@ -154,41 +157,64 @@ pub fn ensure_downstream_tls_files(
                 )
                 && parse_cert_key_pem(&cb, &kb).is_ok()
                 && validate_leaf_not_expired(&cb, model::time::now_secs()).is_ok()
+                && cert_covers_names(&cb, &required_names)
             {
                 return Ok((cert_file, key_file));
             }
-            generate_and_persist_self_signed(&cert_file, &key_file, auto_dir, dns_sans)?;
+            generate_and_persist_self_signed(&cert_file, &key_file, auto_dir, &required_names)?;
             Ok((cert_file, key_file))
         }
     }
+}
+
+/// The same required names drive both certificate issuance and cache validation.
+fn required_downstream_names(hosts: &[String]) -> Result<Vec<ServerName<'static>>> {
+    let mut names = vec![
+        pki::tls::parse_server_name("localhost")?,
+        IpAddr::V4(Ipv4Addr::LOCALHOST).into(),
+        IpAddr::V6(Ipv6Addr::LOCALHOST).into(),
+    ];
+    for host in hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
+        let name = pki::tls::parse_server_name(host)?;
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+fn cert_covers_names(cert_pem: &[u8], names: &[ServerName<'_>]) -> bool {
+    let Some(Ok(leaf)) = CertificateDer::pem_slice_iter(cert_pem).next() else {
+        return false;
+    };
+    let Ok(cert) = ParsedCertificate::try_from(&leaf) else {
+        return false;
+    };
+    names
+        .iter()
+        .all(|name| verify_server_name(&cert, name).is_ok())
 }
 
 fn generate_and_persist_self_signed(
     cert_file: &Path,
     key_file: &Path,
     auto_dir: &Path,
-    extra_dns_sans: &[String],
+    required_names: &[ServerName<'_>],
 ) -> Result<()> {
     model::fs::private_dir(auto_dir)?;
     let now = model::time::now_secs();
     let (_root_mat, ca) = CaAuthority::generate("edge-selfsigned", now)?;
     let kp = generate_keypair_and_pop(|_| b"gamja-edge-downstream".to_vec())?;
 
-    let mut sans = vec!["localhost".to_string()];
-    for s in extra_dns_sans {
-        let trimmed = s.trim();
-        if !trimmed.is_empty()
-            && !sans
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-        {
-            sans.push(trimmed.to_string());
+    let mut sans = Vec::new();
+    let mut ip_sans = Vec::new();
+    for name in required_names {
+        match name {
+            ServerName::DnsName(dns) => sans.push(dns.as_ref().to_owned()),
+            ServerName::IpAddress(ip) => ip_sans.push((*ip).into()),
+            _ => return Err(Error::InvalidArgument("unsupported TLS server name".into())),
         }
     }
-    let ip_sans = [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ];
     let leaf = ca.sign_leaf(&LeafCertSpec {
         serial: 2,
         role: PeerRole::GatewayS3,
@@ -253,6 +279,73 @@ mod tests {
         assert_eq!(k1, k2);
         let pem2 = model::fs::read_bounded(&c2, MAX_PEM_BYTES).expect("read cert 2");
         assert_eq!(pem1, pem2);
+    }
+
+    #[test]
+    fn downstream_auto_tls_replaces_cache_missing_configured_public_host() {
+        use rustls::RootCertStore;
+        use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+        use rustls::pki_types::UnixTime;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_path, _) =
+            ensure_downstream_tls_files(None, None, dir.path(), &[]).expect("initial cert");
+        let stale_pem = model::fs::read_bounded(&cert_path, MAX_PEM_BYTES).expect("read cert");
+
+        let public_host = "data.example.invalid";
+        let mut cfg = crate::config::EdgeConfig::default();
+        cfg.apply_env(|key| (key == model::env::EDGE_PUBLIC_HOST).then(|| public_host.to_owned()))
+            .expect("apply public host");
+        cfg.validate().expect("valid config");
+        let names = cfg.configured_dns_sans();
+        let (cert_path, _) =
+            ensure_downstream_tls_files(None, None, dir.path(), &names).expect("replace cert");
+        let new_pem = model::fs::read_bounded(&cert_path, MAX_PEM_BYTES).expect("read new cert");
+        assert_ne!(stale_pem, new_pem);
+
+        // Verify against the exported CA and the actual configured DNS name, just as a
+        // normal TLS client does. An unrelated name must still fail verification.
+        let chain = pki::tls::parse_cert_chain(&new_pem).expect("chain");
+        assert_eq!(chain.len(), 2);
+        let mut roots = RootCertStore::empty();
+        roots.add(chain[1].clone()).expect("trust local CA");
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            pki::tls::ring_crypto_provider(),
+        )
+        .build()
+        .expect("verifier");
+        let now =
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(model::time::now_secs()));
+        for host in [public_host, "localhost", "127.0.0.1", "::1"] {
+            verifier
+                .verify_server_cert(
+                    &chain[0],
+                    &[],
+                    &pki::tls::parse_server_name(host).unwrap(),
+                    &[],
+                    now,
+                )
+                .expect("valid chain and hostname");
+        }
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &chain[0],
+                    &[],
+                    &pki::tls::parse_server_name("other.example.invalid").unwrap(),
+                    &[],
+                    now,
+                )
+                .is_err()
+        );
+
+        let (reused, _) =
+            ensure_downstream_tls_files(None, None, dir.path(), &names).expect("reuse new cert");
+        assert_eq!(
+            model::fs::read_bounded(&reused, MAX_PEM_BYTES).expect("read reused cert"),
+            new_pem
+        );
     }
 
     #[test]

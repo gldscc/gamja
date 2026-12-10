@@ -281,6 +281,8 @@ pub struct EdgeConfig {
     pub bind: SocketAddr,
     pub metrics_bind: Option<SocketAddr>,
     pub downstream_tls: DownstreamTlsMode,
+    /// Additional public host for the auto-generated downstream certificate, not a routing rule.
+    pub downstream_public_host: Option<String>,
     /// Use HTTP/2 + mTLS to upstream gateways (true in production; false strictly for local
     /// loopback tests). The `PeerRole::Edge` client identity is enrolled with
     /// `gamja-controller` through `transport` bootstrap (`GAMJA_CONTROLLER` + join token or
@@ -322,6 +324,7 @@ impl EdgeConfig {
                 DEFAULT_METRICS_PORT,
             )),
             downstream_tls: DownstreamTlsMode::default(),
+            downstream_public_host: None,
             upstream_tls: true,
             router: RouterConfig::unified_default(),
             upstreams: UpstreamEndpoints::default(),
@@ -369,34 +372,36 @@ impl EdgeConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(v) = get("GAMJA_EDGE_BIND").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = get(model::env::EDGE_BIND).filter(|s| !s.trim().is_empty()) {
             self.bind = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(format!("invalid GAMJA_EDGE_BIND: {e}").into())
+                Error::InvalidArgument(format!("invalid {}: {e}", model::env::EDGE_BIND).into())
             })?;
         }
-        if let Some(v) = get("GAMJA_METRICS_BIND") {
+        if let Some(v) = get(model::env::METRICS_BIND) {
             let trimmed = v.trim();
             self.metrics_bind = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
                 None
             } else {
                 Some(trimmed.parse().map_err(|e| {
-                    Error::InvalidArgument(format!("invalid GAMJA_METRICS_BIND: {e}").into())
+                    Error::InvalidArgument(
+                        format!("invalid {}: {e}", model::env::METRICS_BIND).into(),
+                    )
                 })?)
             };
         }
-        if let Some(v) = get("GAMJA_EDGE_TLS_MODE") {
+        if let Some(v) = get(model::env::EDGE_TLS_MODE) {
             match v.trim().to_ascii_lowercase().as_str() {
                 "plaintext" | "h2c" | "off" => {
                     self.downstream_tls = DownstreamTlsMode::Plaintext;
                 }
                 "tls" | "on" | "" => {
-                    let cert = get("GAMJA_EDGE_TLS_CERT")
+                    let cert = get(model::env::EDGE_TLS_CERT)
                         .filter(|s| !s.trim().is_empty())
                         .map(PathBuf::from);
-                    let key = get("GAMJA_EDGE_TLS_KEY")
+                    let key = get(model::env::EDGE_TLS_KEY)
                         .filter(|s| !s.trim().is_empty())
                         .map(PathBuf::from);
-                    let dir = get("GAMJA_EDGE_TLS_DIR")
+                    let dir = get(model::env::EDGE_TLS_DIR)
                         .filter(|s| !s.trim().is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(default_auto_tls_dir);
@@ -409,7 +414,8 @@ impl EdgeConfig {
                 other => {
                     return Err(Error::InvalidArgument(
                         format!(
-                            "invalid GAMJA_EDGE_TLS_MODE `{other}` (expected `tls` or `plaintext`)"
+                            "invalid {} `{other}` (expected `tls` or `plaintext`)",
+                            model::env::EDGE_TLS_MODE
                         )
                         .into(),
                     ));
@@ -421,32 +427,36 @@ impl EdgeConfig {
             auto_cert_dir,
         } = &mut self.downstream_tls
         {
-            if let Some(c) = get("GAMJA_EDGE_TLS_CERT").filter(|s| !s.trim().is_empty()) {
+            if let Some(c) = get(model::env::EDGE_TLS_CERT).filter(|s| !s.trim().is_empty()) {
                 *cert_path = Some(PathBuf::from(c));
             }
-            if let Some(k) = get("GAMJA_EDGE_TLS_KEY").filter(|s| !s.trim().is_empty()) {
+            if let Some(k) = get(model::env::EDGE_TLS_KEY).filter(|s| !s.trim().is_empty()) {
                 *key_path = Some(PathBuf::from(k));
             }
-            if let Some(d) = get("GAMJA_EDGE_TLS_DIR").filter(|s| !s.trim().is_empty()) {
+            if let Some(d) = get(model::env::EDGE_TLS_DIR).filter(|s| !s.trim().is_empty()) {
                 *auto_cert_dir = PathBuf::from(d);
             }
         }
-        if let Some(raw) = get("GAMJA_EDGE_UPSTREAM_TLS").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = get(model::env::EDGE_PUBLIC_HOST).filter(|s| !s.trim().is_empty()) {
+            self.downstream_public_host = Some(v.trim().to_owned());
+        }
+        if let Some(raw) = get(model::env::EDGE_UPSTREAM_TLS).filter(|s| !s.trim().is_empty()) {
             self.upstream_tls = parse_bool_env(&raw)?;
         }
-        if let Some(v) = get("GAMJA_EDGE_CONTROL_ALLOWED_CIDRS") {
-            self.control_allowed_cidrs = parse_cidr_list("GAMJA_EDGE_CONTROL_ALLOWED_CIDRS", &v)?;
+        if let Some(v) = get(model::env::EDGE_CONTROL_ALLOWED_CIDRS) {
+            self.control_allowed_cidrs =
+                parse_cidr_list(model::env::EDGE_CONTROL_ALLOWED_CIDRS, &v)?;
         }
-        if let Some(v) = get("GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS") {
-            self.id_vault_admin_cidrs = parse_cidr_list("GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS", &v)?;
+        if let Some(v) = get(model::env::EDGE_ID_VAULT_ADMIN_CIDRS) {
+            self.id_vault_admin_cidrs = parse_cidr_list(model::env::EDGE_ID_VAULT_ADMIN_CIDRS, &v)?;
         }
-        if let Some(v) = get("GAMJA_EDGE_TRUSTED_OUTER_CIDRS") {
-            self.trusted_outer_cidrs = parse_cidr_list("GAMJA_EDGE_TRUSTED_OUTER_CIDRS", &v)?;
+        if let Some(v) = get(model::env::EDGE_TRUSTED_OUTER_CIDRS) {
+            self.trusted_outer_cidrs = parse_cidr_list(model::env::EDGE_TRUSTED_OUTER_CIDRS, &v)?;
         }
-        if let Some(v) = get("GAMJA_EDGE_ADMIN_CONSOLE_HOST").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = get(model::env::EDGE_ADMIN_CONSOLE_HOST).filter(|s| !s.trim().is_empty()) {
             self.router.admin_console_host = Some(v.trim().to_owned());
         }
-        if let Some(v) = get("GAMJA_EDGE_KVSTORE_UPSTREAM").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = get(model::env::EDGE_KVSTORE_UPSTREAM).filter(|s| !s.trim().is_empty()) {
             self.upstreams.gw_kvstore = Some(UpstreamTarget::new(v.trim(), "gamja-gw-kvstore"));
             self.router.kvstore_enabled = true;
         }
@@ -505,6 +515,9 @@ impl EdgeConfig {
                 "both downstream TLS cert_path and key_path must be set together".into(),
             ));
         }
+        if let Some(host) = &self.downstream_public_host {
+            pki::tls::parse_server_name(host)?;
+        }
         for (name, target) in self.upstreams.iter_configured() {
             let (host, port) = parse_host_port(&target.addr)?;
             if port == FORBIDDEN_NFS_PORT {
@@ -562,6 +575,7 @@ impl EdgeConfig {
         .flatten()
         .map(|h| crate::router::strip_host_port(h).to_string())
         .collect();
+        sans.extend(self.downstream_public_host.iter().cloned());
         sans.extend(self.tcp.configured_sni_hosts());
         sans
     }

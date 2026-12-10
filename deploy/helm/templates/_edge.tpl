@@ -3,7 +3,7 @@
 Ingress controller terminates public TLS and forwards plaintext h2c to one of the two gamja-edge
 roles; it never routes to a gateway or console Service directly.
 
-`gamja.edgeDataRoutes`: every enabled data-plane upstream `<fullname>-edge-data` dials. `routerKey`
+`gamja.edgeDataRoutes`: every enabled HTTP data-plane upstream `<fullname>-edge-data` dials. `routerKey`
 is the dedicated-host router key, emitted only for a host distinct from the shared data host
 (`ingress.consoleHost`, served in unified path-dispatch mode).
 */}}
@@ -32,7 +32,7 @@ is the dedicated-host router key, emitted only for a host distinct from the shar
 {{- end -}}
 
 {{- define "gamja.edgeDataEnabled" -}}
-{{- if gt (len (include "gamja.edgeDataRoutes" . | fromJsonArray)) 0 }}true{{ end -}}
+{{- if or (and .Values.daemon.enabled .Values.rdb.enabled) (gt (len (include "gamja.edgeDataRoutes" . | fromJsonArray)) 0) }}true{{ end -}}
 {{- end -}}
 
 {{/*

@@ -1,34 +1,39 @@
 # Gamja Docker Compose MSA Runbook
 
-This directory provides Gamja's **2-Zone / 4-Port MSA network topology**, 11 minimal non-root (`10001:10001`) component Dockerfiles, a profile-based single-node stack (`compose.yaml`), an optional AI Autopilot overlay (`compose.autopilot.yaml`), a controller-free single-node direct bypass overlay (`compose.direct.yaml`), and a 3-node HA local lab (`compose.ha.yaml`). Run all Compose commands from `deploy/docker` using Docker Compose v2.
+This directory provides Gamja's **2-Zone MSA network topology**, 11 minimal non-root (`10001:10001`) component Dockerfiles, a profile-based single-node stack (`compose.yaml`), an optional AI Autopilot overlay (`compose.autopilot.yaml`), a controller-free single-node direct bypass overlay (`compose.direct.yaml`), and a 3-node HA local lab (`compose.ha.yaml`). Run all Compose commands from `deploy/docker` using Docker Compose v2.
 
-## 1. 2-Zone / 4-Port Network Topology
+## 1. 2-Zone Network Topology
 
 | Network Zone | Isolation | Published Host Ports | Internal Services & Ports |
 | --- | --- | --- | --- |
-| **Zone 1 (`gamja-public`)** | Edge-facing bridge | **`:443` (HTTPS)** -> `gamja-proxy` (Caddy)<br>**`:2049` (TCP, optional)** -> `gamja-gw-nfs` (`--profile nfs`) | `gamja-edge-data:8443`, `gamja-edge-control:8443` (plaintext h2c from `gamja-proxy` only; not published to host) |
+| **Zone 1 (`gamja-public`)** | Edge-facing bridge | **`:443` (HTTPS), `:5432` (pgwire TLS), `:6379` (kvstore TLS)** -> `gamja-edge-data`<br>**`:8445` (HTTPS)** -> `gamja-edge-control`<br>**`:2049` (TCP, optional)** -> `gamja-gw-nfs` (`--profile nfs`) | `gamja-edge-data:8443/5432/6379`, `gamja-edge-control:8443` (rustls external TLS -> cluster mTLS) |
 | **Zone 2 (`gamja-internal`)** | **`internal: true`** (no internet/host routing) | **None (never publish externally)** | **`:7000` (`GJRPC01` mTLS)** -> `gamja-agent`<br>**`:7443` (mTLS)** -> `gamja-controller`<br>**`:8082` (HTTP, optional)** -> `gamja-autopilot` (`compose.autopilot.yaml`)<br>`:9090` (internal `/livez`, `/readyz`, `/metrics`) |
 
-- `gamja-proxy` attaches only to `gamja-public` and has no network route to `gamja-agent:7000` or `gamja-controller:7443`.
-- `gamja-proxy` reverse-proxies only to the two `gamja-edge` roles. Every gateway and both consoles serve cluster mTLS to `PeerRole::Edge` peers only and never see a public or plaintext request. See [Routing](#routing-gamja-proxy---gamja-edge---upstream).
+- `gamja-edge-data` (`--role data`, `:443 -> 8443`) and `gamja-edge-control` (`--role control`, `:8445 -> 8443`) terminate external TLS directly with `rustls` (auto-generated self-signed ECDSA P-256 leaf persisted under `/run/gamja/pki/edge-tls`) and dial HTTP upstreams over HTTP/2 cluster mTLS as `PeerRole::Edge`. Only edge-data also terminates pgwire and kvstore TLS, forwarding each over cluster mTLS.
+- Every gateway and both consoles serve cluster mTLS to `PeerRole::Edge` peers only and never see a public or plaintext request. See [Routing](#routing-gamja-edge---upstream).
 
-### Routing (`gamja-proxy` -> `gamja-edge` -> upstream)
+### Routing (`gamja-edge` -> upstream)
 
-This table is the single routing reference for the Compose stack. `deploy/docker/proxy/Caddyfile` implements it and `scripts/ci/deploy_edge.py` checks it against the real `gamja-edge control-paths` output.
+This table is the single routing reference for the Compose stack. `apps/edge/src/router.rs` implements HTTP routing, `apps/edge/src/tcp_config.rs` configures TCP TLS routing, and `scripts/ci/deploy_edge.py` checks deployed Edge configs and Helm Ingress against the real `gamja-edge` binary.
 
-| Public host (`.env`) | Request | `gamja-proxy` sends to | Upstream (HTTP/2 mTLS as `PeerRole::Edge`) |
+| Edge entry point (`.env`) | Request | Edge role | Upstream (cluster mTLS as `PeerRole::Edge`) |
 | --- | --- | --- | --- |
-| Admin host `GAMJA_ADMIN_HOST` (default `admin.localhost`) | everything (Admin Console shell `/console/`, `/console/api/*` admin APIs, SCIM `/scim/v2/*`) | `gamja-edge-control` | `gamja-console-admin:8080` |
-| Data host `GAMJA_PUBLIC_HOST` (default `localhost`) | public control-only paths (`gamja-edge control-paths`: `/v1/kvstore*`, `/v1/rdb*`, `/auth/scim*`, `/scim*`, `/auth/admin/disable`, `/auth/v1/authz*` except `/auth/v1/authz/capabilities`, and the admin `/console/api/{snapshot,cluster,admin,ops,autopilot,events,hooks,tables,placement/preview,operations}` APIs), unless the request is SigV4 `s3` signed or presigned | `gamja-edge-control` | `gamja-console-admin:8080` |
-| Data host | `/console/*` User Portal and `/console/api/user*` | `gamja-edge-data` | `gamja-console-user:8080` |
-| Data host | SigV4 `s3`, presigned S3 (whatever the path-style bucket/key spells), and unmatched paths | `gamja-edge-data` | `gamja-gw-s3:9000` |
-| Data host | `/v2/*` | `gamja-edge-data` | `gamja-gw-registry:5000` (`--profile registry`) |
-| Data host | `/dav/*` | `gamja-edge-data` | `gamja-gw-webdav:8081` (`--profile webdav`) |
-| Data host | DynamoDB/Vector, SQS, Lambda, RDS Data API, KMS/Secrets/STS, OIDC/OAuth2 | `gamja-edge-data` | `gamja-gw-table:8000`, `gamja-gw-sqs:8085`, `gamja-gw-function:8087`, `gamja-gw-rdb:8086`, `gamja-id:8084` |
+| Admin port `GAMJA_EDGE_CONTROL_HTTPS_PORT` (default `https://admin.localhost:8445`) | Admin Console shell `/console/`, `/console/api/*` admin APIs, SCIM `/scim/v2/*`, `/auth/v1/authz/*` | `gamja-edge-control` | `gamja-console-admin:8080` |
+| Data port `GAMJA_HTTPS_PORT` (default `https://localhost:443`) | `/console/*` User Portal and `/console/api/user*` | `gamja-edge-data` | `gamja-console-user:8080` |
+| Data port | SigV4 `s3`, presigned S3 (whatever the path-style bucket/key spells), and unmatched paths | `gamja-edge-data` | `gamja-gw-s3:9000` |
+| Data port | `/v2/*` | `gamja-edge-data` | `gamja-gw-registry:5000` (`--profile registry`) |
+| Data port | `/dav/*` | `gamja-edge-data` | `gamja-gw-webdav:8081` (`--profile webdav`) |
+| Data port | DynamoDB/Vector, SQS, Lambda, RDS Data API, KMS/Secrets/STS, OIDC/OAuth2 | `gamja-edge-data` | `gamja-gw-table:8000`, `gamja-gw-sqs:8085`, `gamja-gw-function:8087`, `gamja-gw-rdb:8086`, `gamja-id:8084` |
+| TCP port `GAMJA_EDGE_PGWIRE_PORT` (default 5432) | PostgreSQL TLS (SSLRequest or direct TLS) | `gamja-edge-data` | `gamja-gw-rdb:5432` (`--profile rdb`) |
+| TCP port `GAMJA_EDGE_KVSTORE_TCP_PORT` (default 6379) | Valkey/Redis RESP over TLS | `gamja-edge-data` | `gamja-gw-kvstore:6379` (separately provisioned) |
 
-id-vault management (`/v1/sys/*`, `/v1/idp/{tenants,users,groups,clients,settings/email,jwks/rotate,simulate-token}`, IAM SigV4) is internal-only. `gamja-edge-data` answers it with 404 on the data host, and `gamja-edge-control` answers it with 403 on the admin host. `gamja-edge-control` dials `gamja-id:8084` for it only when the effective client IP is inside `GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS` (empty by default). That is the restricted entry point, for example an operator container on `gamja-internal` calling `http://gamja-edge-control:8443` directly. Public clients behind `gamja-proxy` are never inside it.
+The same listeners are published in base, direct, and HA deployments, bound to `GAMJA_PUBLIC_BIND` (loopback by default). Start the `rdb` profile to serve PostgreSQL connections. Its `GAMJA_RDB_TLS_MODE=edge_mtls` uses the gateway's enrolled (and automatically rotated) cluster identity for pgwire as well as HTTP; the old per-listener PEM settings are removed. In direct-overlay deployments this identity comes from the existing gateway bootstrap TLS directory. This Compose stack does not ship a kvstore gateway; provision the gateway privately on `gamja-internal` with the DNS name and cluster certificate SAN `gamja-gw-kvstore` and a `PeerRole::Edge`-accepting TLS listener on 6379. Until an upstream is available, its TCP requests fail closed; neither gateway publishes its own host port. NFS never traverses either Edge.
 
-> **Breaking change (#647): the Admin Console moved to the admin host.** It is served only at `https://${GAMJA_ADMIN_HOST}/console/` (default `https://admin.localhost/console/`). `https://localhost/console/` now serves the User Portal, and the old admin URL does not redirect. Add `GAMJA_ADMIN_HOST` to an existing `.env` (copy it from `.env.example`), make the name resolve to the proxy (`admin.localhost` resolves to loopback in most browsers; otherwise add a hosts entry), issue an `edge` join token for `gamja-edge-control`, and update admin bookmarks and automation.
+id-vault management (`/v1/sys/*`, `/v1/idp/{tenants,users,groups,clients,settings/email,jwks/rotate,simulate-token}`, IAM SigV4) is internal-only. `gamja-edge-data` answers it with 404 on the data port, and `gamja-edge-control` answers it with 403 on the admin port. `gamja-edge-control` dials `gamja-id:8084` for it only when the effective client IP is inside `GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS` (empty by default). That is the restricted entry point, for example an operator container on `gamja-internal` calling `https://gamja-edge-control:8443` directly. Public clients are never inside it.
+
+> **Breaking change (#647, #648): the Admin Console moved to a dedicated HTTPS listener.** The new URL is `https://${GAMJA_ADMIN_HOST}:${GAMJA_EDGE_CONTROL_HTTPS_PORT}/console/` (default `https://admin.localhost:8445/console/`). `https://localhost/console/` serves the User Portal; the old admin URL does not redirect.
+>
+> **Existing installations:** update your current `.env` (preserve existing credentials and storage volumes): set `GAMJA_ADMIN_HOST=admin.localhost` and `GAMJA_EDGE_CONTROL_HTTPS_PORT=8445` or your chosen values. Remove the stale explicit `GAMJA_ADMIN_ORIGIN` entry (or leave it empty to derive the new non-standard-port origin), or set it to the exact new HTTPS origin, e.g. `https://admin.localhost:8445` (no path or trailing slash; omit the port if using standard HTTPS port 443). An old origin without the new port breaks login and CSRF checks. For a custom data DNS name set `GAMJA_PUBLIC_HOST` and the matching `GAMJA_PUBLIC_ORIGIN`. Make both names resolve to the Docker host (`admin.localhost` resolves to loopback in most browsers; otherwise add a hosts entry). Issue a separate `edge` join token for `gamja-edge-control` if not already enrolled. Stop/remove the retired proxy container before recreating the Edge roles and Admin Console with the new configuration (use the same Compose files and enabled profiles as the existing deployment and remove the retired orphan). Do not delete the persistent volumes. Re-export and trust the two new TLS bundles as described in [Console Login and S3 Client Access](#5-console-login-and-s3-client-access); update admin bookmarks and automation.
 - `gamja-controller` and `gamja-agent` attach only to `gamja-internal` and publish zero host ports.
 - All containers run on Debian Bookworm Slim with `user: "10001:10001"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit`, memory caps, and `GLIBC_TUNABLES`.
 - **Docker 25 and later need `deploy/seccomp/gamja-io_uring.json` for io_uring.** The storage engine requires Linux `io_uring` and has no buffered fallback, and Docker 25+'s default seccomp profile denies it (`Linux io_uring initialization failed (no buffered fallback): Operation not permitted`). The compose files apply `seccomp=../seccomp/gamja-io_uring.json` only to the data-plane services that open storage (`init-storage`, `init-controller`, `gamja-controller`, `gamja-agent`, and their `compose.ha.yaml` counterparts). That profile is Moby's default profile plus exactly `io_uring_setup`, `io_uring_enter`, and `io_uring_register`, generated by `scripts/ci/seccomp_profile.py` and diff-checked in CI. Every other service keeps Docker's default seccomp profile. Keep `deploy/seccomp/` next to `deploy/docker/` when you copy the stack. The Helm charts apply the same file as a `Localhost` profile to their io_uring Pods; see [`deploy/helm`](../helm/README.md#io_uring-seccomp-profile-node-requirement).
@@ -62,7 +67,7 @@ Keep `secrets/` at mode `0700`. Give `secrets/admin-password` mode `0444` (or `c
 
 ## 3. Start Controller and Issue Join Tokens
 
-The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, and `gamja-proxy`. Start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
+The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, `gamja-edge-data`, and `gamja-edge-control`. Start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
 
 ```sh
 # 1) Start the controller and wait until healthy
@@ -97,7 +102,7 @@ docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token revoke https://gamja-controller:7443 /var/lib/gamja/controller/pki <TOKEN_ID_32HEX>
 ```
 
-Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_USER_JOIN_TOKEN`, `GAMJA_CONSOLE_ADMIN_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`, and `GAMJA_EDGE_DATA_JOIN_TOKEN` in `.env`, then start the stack:
+Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_USER_JOIN_TOKEN`, `GAMJA_CONSOLE_ADMIN_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`, and both `GAMJA_EDGE_DATA_JOIN_TOKEN` and `GAMJA_EDGE_CONTROL_JOIN_TOKEN` in `.env`, then start the stack:
 
 ```sh
 docker compose --env-file .env up -d
@@ -127,7 +132,7 @@ docker compose --env-file .env --profile nfs up -d gamja-gw-nfs
 docker compose --env-file .env --profile registry up -d gamja-gw-registry
 ```
 
-`gamja-proxy` routes `https://localhost/v2/*` to `gamja-gw-registry:5000` without opening an extra host port.
+`gamja-edge-data` routes `https://localhost/v2/*` to `gamja-gw-registry:5000` without opening an extra host port.
 
 ### 4.3 WebDAV (`--profile webdav`, `/dav/*`)
 
@@ -135,7 +140,7 @@ docker compose --env-file .env --profile registry up -d gamja-gw-registry
 docker compose --env-file .env --profile webdav up -d gamja-gw-webdav
 ```
 
-`gamja-proxy` forwards `https://localhost/dav/*` to `gamja-gw-webdav:8081` while preserving `Authorization`, `Destination`, `If`, and Lock headers.
+`gamja-edge-data` forwards `https://localhost/dav/*` to `gamja-gw-webdav:8081` while preserving `Authorization`, `Destination`, `If`, and Lock headers.
 
 ### 4.4 DynamoDB-Compatible Table & Vector Search (`--profile table`)
 
@@ -143,7 +148,7 @@ docker compose --env-file .env --profile webdav up -d gamja-gw-webdav
 docker compose --env-file .env --profile table up -d gamja-gw-table
 ```
 
-`gamja-proxy` forwards requests carrying `X-Amz-Target: DynamoDB_*` or `GamjaVector_*` to `gamja-gw-table:8000` over HTTPS on `:443`.
+`gamja-edge-data` forwards requests carrying `X-Amz-Target: DynamoDB_*` or `GamjaVector_*` to `gamja-gw-table:8000` over HTTPS on `:443`.
 
 ### 4.5 IdP + Vault KMS/Secrets/STS (`--profile id-vault`)
 
@@ -151,11 +156,11 @@ docker compose --env-file .env --profile table up -d gamja-gw-table
 docker compose --env-file .env --profile id-vault up -d gamja-id
 ```
 
-`gamja-edge-data` routes `X-Amz-Target: TrentService.*` (KMS), `X-Amz-Target: secretsmanager.*` (Secrets Manager), SigV4 `kms`/`secretsmanager`/`sts`, `POST /sts`, `/.well-known/*`, `/oauth/*`, and `/v1/{secret,auth,pki,ssh}/*` to `gamja-id`; the IdP/Vault control paths go through `gamja-edge-control` (see [Routing](#routing-gamja-proxy---gamja-edge---upstream)).
+`gamja-edge-data` routes `X-Amz-Target: TrentService.*` (KMS), `X-Amz-Target: secretsmanager.*` (Secrets Manager), SigV4 `kms`/`secretsmanager`/`sts`, `POST /sts`, `/.well-known/*`, `/oauth/*`, and `/v1/{secret,auth,pki,ssh}/*` to `gamja-id`; the IdP/Vault control paths go through `gamja-edge-control` (see [Routing](#routing-gamja-edge---upstream)).
 
 ### Edge roles (`gamja-edge-data`, `gamja-edge-control`)
 
-Both consoles, `gw-s3 :9000`, `gw-registry :5000`, `gw-webdav :8081`, `gw-table :8000`, `gw-sqs :8085`, `gw-function :8087`, the `gw-rdb` Data API `:8086`, and `gamja-id :8084` accept cluster mTLS peers only (HTTP/2 + HTTP/1.1, fail-closed `PeerRole` allowlists). `gamja-proxy` terminates public TLS and forwards those routes as plaintext h2c to `gamja-edge-data:8443` (`gamja-edge serve --role data`), which enrolls a `PeerRole::Edge` client certificate with `gamja-controller` through `GAMJA_EDGE_DATA_JOIN_TOKEN` and dials the gateways over HTTP/2 mTLS. Each of those gateways requests its Compose service name as a DNS SAN (`GAMJA_CERT_DNS`) so peers can verify it; deployments enrolled before this change pick the SAN up on the next renewal, or immediately after re-enrolling with a fresh join token. Those gateways trust `X-Forwarded-*` only from the verified `PeerRole::Edge` mTLS peer (no `GAMJA_TRUSTED_PROXY_*` IP/CIDR trust; setting it fails startup); `gamja-edge-data` trusts only the `gamja-proxy` hop and forwards a single sanitized client IP. `gamja-edge-control` (`gamja-edge serve --role control`, own `GAMJA_EDGE_CONTROL_JOIN_TOKEN` and PKI volume) does the same for the admin host and the data host's control-only paths, dialing only `gamja-console-admin` and `gamja-id`. `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, `gamja-gw-registry`, and `gamja-gw-webdav` also request their service name as DNS SAN and pin `GAMJA_TRUSTED_PROXY_IPS` to the fixed IPs of the Edge role that fronts them.
+Both consoles, `gw-s3 :9000`, `gw-registry :5000`, `gw-webdav :8081`, `gw-table :8000`, `gw-sqs :8085`, `gw-function :8087`, the `gw-rdb` Data API `:8086`, and `gamja-id :8084` accept cluster mTLS peers only (HTTP/2 + HTTP/1.1, fail-closed `PeerRole` allowlists). `gamja-edge-data` (`gamja-edge serve --role data`, published on `:443 -> 8443`) terminates public TLS directly with `rustls`, enrolls a `PeerRole::Edge` client certificate with `gamja-controller` through `GAMJA_EDGE_DATA_JOIN_TOKEN`, and dials the data-plane gateways over HTTP/2 mTLS. Each of those gateways requests its Compose service name as a DNS SAN (`GAMJA_CERT_DNS`) so peers can verify it; deployments enrolled before this change pick the SAN up on the next renewal, or immediately after re-enrolling with a fresh join token. Those gateways trust `X-Forwarded-*` only from the verified `PeerRole::Edge` mTLS peer (no `GAMJA_TRUSTED_PROXY_*` IP/CIDR trust; setting it fails startup). `gamja-edge-control` (`gamja-edge serve --role control`, published on `:8445 -> 8443`, own `GAMJA_EDGE_CONTROL_JOIN_TOKEN` and PKI volume) does the same for the admin host and control-only APIs, dialing only `gamja-console-admin` and `gamja-id`. `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, `gamja-gw-registry`, and `gamja-gw-webdav` also request their service name as DNS SAN and pin `GAMJA_TRUSTED_PROXY_IPS` to the fixed IPs of the Edge role that fronts them.
 
 ### 4.6 Lambda-Compatible Functions (`--profile function`)
 
@@ -163,29 +168,31 @@ Both consoles, `gw-s3 :9000`, `gw-registry :5000`, `gw-webdav :8081`, `gw-table 
 docker compose --env-file .env --profile function up -d gamja-gw-function
 ```
 
-`gamja-proxy` forwards requests signed for the `lambda` SigV4 service to `gamja-gw-function:8087`. Bubblewrap isolates each worker from direct network access and gateway secrets. The gateway mediates HTTPS egress. The Linux container runtime and host policy must allow unprivileged nested namespaces and a fresh procfs mount. Docker's default seccomp and masked procfs settings can block those operations. Use a Function-specific runtime policy that permits them. Invocation fails closed when the sandbox cannot start.
+`gamja-edge-data` forwards requests signed for the `lambda` SigV4 service to `gamja-gw-function:8087`. Bubblewrap isolates each worker from direct network access and gateway secrets. The gateway mediates HTTPS egress. The Linux container runtime and host policy must allow unprivileged nested namespaces and a fresh procfs mount. Docker's default seccomp and masked procfs settings can block those operations. Use a Function-specific runtime policy that permits them. Invocation fails closed when the sandbox cannot start.
 
 ### 4.7 Start All Profiles Together
 
 ```sh
-docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table --profile sqs --profile function --profile id-vault up -d
+docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table --profile sqs --profile function --profile rdb --profile id-vault up -d
 ```
 
 ## 5. Console Login and S3 Client Access
 
-`gamja-proxy` (Caddy) serves the User Portal, S3, Registry (`/v2/*`), WebDAV (`/dav/*`), and the SigV4 APIs on `https://localhost` (`:443`), and the Admin Console on `https://admin.localhost` (`GAMJA_ADMIN_HOST`). Both go through `gamja-edge`; see [Routing](#routing-gamja-proxy---gamja-edge---upstream).
+`gamja-edge-data` serves the User Portal, S3, Registry (`/v2/*`), WebDAV (`/dav/*`), and the SigV4 APIs on `https://localhost` (`:443`), and `gamja-edge-control` serves the Admin Console on `https://admin.localhost:8445` (`GAMJA_ADMIN_HOST` / `GAMJA_EDGE_CONTROL_HTTPS_PORT`); see [Routing](#routing-gamja-edge---upstream).
 
 ```sh
-# Export Caddy's local root CA certificate
-docker compose --env-file .env cp gamja-proxy:/data/caddy/pki/authorities/local/root.crt ./local-ca.crt
+# Export each Edge role's local TLS certificate chain
+docker compose --env-file .env cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt ./local-data-ca.crt
+docker compose --env-file .env cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt ./local-control-ca.crt
 
 # Verify Console reachability
-curl --cacert ./local-ca.crt https://localhost/console/          # User Portal
-curl --cacert ./local-ca.crt https://admin.localhost/console/    # Admin Console
+curl --cacert ./local-data-ca.crt https://localhost/console/               # User Portal
+curl --cacert ./local-control-ca.crt https://admin.localhost:8445/console/ # Admin Console
 ```
 
-- Trust `./local-ca.crt` in your browser and open the Admin Console at `https://admin.localhost/console/`. The recovery username is `admin` and the password is in `secrets/admin-password`.
-- Configure S3 clients with `AWS_CA_BUNDLE=./local-ca.crt` and path-style endpoint `https://localhost`. Signed S3 requests (`Authorization: ...s3/aws4_request` or presigned queries) route through `gamja-edge-data` to `gamja-gw-s3:9000`.
+- Trust `./local-control-ca.crt` for the Admin Console at `https://admin.localhost:8445/console/` and `./local-data-ca.crt` for the User Portal and data clients. Replace the default host/port in the URLs with your configured values. The recovery username is `admin` and the password is in `secrets/admin-password`.
+- The persisted auto-generated data certificate includes `GAMJA_PUBLIC_HOST`; the control certificate includes `GAMJA_ADMIN_HOST`. If a configured name is missing from a previously cached certificate, or a certificate has expired, Edge replaces it on startup. Re-export that role's bundle after replacement and update client trust (the two roles use independent local CAs). Do not keep using the old shared proxy bundle or disable certificate verification.
+- Configure S3 clients with `AWS_CA_BUNDLE=./local-data-ca.crt` and path-style endpoint `https://localhost`. Signed S3 requests (`Authorization: ...s3/aws4_request` or presigned queries) route through `gamja-edge-data` to `gamja-gw-s3:9000`.
 - Cluster admin actions in Console (join tokens, node cordon/drain, online GC, replication step-down/promote) are gated by Pure Role-Only IAM (`Authorizer`), `Origin`/CSRF checks, 60-second HMAC 2-step Preview/Confirm, and the controller's BLAKE3 hash-chained audit log.
 - Declarative IAM namespaces, managed policies, and External-IdP variable-templated roles are managed via `gamja authz apply -f authz.yaml` and traced with `gamja authz explain`.
 
@@ -253,7 +260,7 @@ docker run --rm -v gamja-msa_agent-data:/src:ro -v "$PWD/backups:/dst" \
 docker compose --env-file .env start gamja-agent
 ```
 
-`docker compose down` preserves named volumes (`agent-data`, `controller-state`, `*-pki`, `caddy-data`).
+`docker compose down` preserves named volumes (`agent-data`, `controller-state`, `*-pki`).
 
 ## 9. Single-Node Direct Mode (`compose.direct.yaml`)
 
@@ -264,7 +271,7 @@ docker compose --env-file .env -f compose.yaml -f compose.direct.yaml --profile 
 docker compose --env-file .env -f compose.yaml -f compose.direct.yaml up -d
 ```
 
-In direct mode `gamja-proxy` is disabled and the two Edge roles are the published entry points, each with its own rustls TLS listener (auto-generated self-signed leaf persisted under `/run/gamja/pki/edge-tls`): `gamja-edge-data` on `${GAMJA_PUBLIC_BIND}:${GAMJA_EDGE_DATA_HTTPS_PORT}` (default `127.0.0.1:8444`) for the data host, and `gamja-edge-control` on `${GAMJA_PUBLIC_BIND}:${GAMJA_EDGE_CONTROL_HTTPS_PORT}` (default `127.0.0.1:8445`) for the Admin Console host. No gateway or console publishes a plaintext port. Both Edge roles and every Edge-fronted service each need their own static leaf under `${GAMJA_DIRECT_TLS_DIR}/<service>/{ca.crt,tls.crt,tls.key}`, signed by the same CA as `gamja-agent`, carrying that service's `PeerRole` (`edge` for both Edge roles) and its Compose service name as a DNS SAN.
+In direct mode the two Edge roles keep their published rustls TLS entry points from `compose.yaml` (`gamja-edge-data` on `${GAMJA_PUBLIC_BIND}:${GAMJA_HTTPS_PORT}` default `127.0.0.1:443`, plus `GAMJA_EDGE_PGWIRE_PORT` (5432) and `GAMJA_EDGE_KVSTORE_TCP_PORT` (6379), and `gamja-edge-control` on `${GAMJA_PUBLIC_BIND}:${GAMJA_EDGE_CONTROL_HTTPS_PORT}` default `127.0.0.1:8445`), each with an auto-generated self-signed leaf persisted under `/run/gamja/pki/edge-tls`. No gateway or console publishes a plaintext port. Both Edge roles and every Edge-fronted service each need their own static leaf under `${GAMJA_DIRECT_TLS_DIR}/<service>/{ca.crt,tls.crt,tls.key}`, signed by the same CA as `gamja-agent`, carrying that service's `PeerRole` (`edge` for both Edge roles) and its Compose service name as a DNS SAN.
 
 `GAMJA_CONTROLLER` and `GAMJA_AGENT` are mutually exclusive; setting both causes binaries to exit fail-closed at startup.
 

@@ -148,7 +148,7 @@ impl TcpFrontdoorConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        for forbidden in ["GAMJA_EDGE_NFS_BIND", "GAMJA_EDGE_NFS_UPSTREAM"] {
+        for forbidden in [model::env::EDGE_NFS_BIND, model::env::EDGE_NFS_UPSTREAM] {
             if get(forbidden).is_some_and(|v| !v.trim().is_empty()) {
                 return Err(Error::InvalidArgument(
                     format!("NFS (:2049) is permanently forbidden on gamja-edge ({forbidden})")
@@ -159,42 +159,49 @@ impl TcpFrontdoorConfig {
         apply_listener_env(
             &mut self.pgwire,
             get,
-            "GAMJA_EDGE_PGWIRE_BIND",
-            "GAMJA_EDGE_PGWIRE_UPSTREAM",
+            model::env::EDGE_PGWIRE_BIND,
+            model::env::EDGE_PGWIRE_UPSTREAM,
             "gamja-gw-rdb:5432",
             "gamja-gw-rdb",
         )?;
         apply_listener_env(
             &mut self.kvstore,
             get,
-            "GAMJA_EDGE_KVSTORE_TCP_BIND",
-            "GAMJA_EDGE_KVSTORE_TCP_UPSTREAM",
+            model::env::EDGE_KVSTORE_TCP_BIND,
+            model::env::EDGE_KVSTORE_TCP_UPSTREAM,
             "gamja-gw-kvstore:6379",
             "gamja-gw-kvstore",
         )?;
-        if let Some(v) = get("GAMJA_EDGE_MAX_TCP_CONNECTIONS").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = get(model::env::EDGE_MAX_TCP_CONNECTIONS).filter(|s| !s.trim().is_empty())
+        {
             self.max_tcp_connections = v.trim().parse().map_err(|e| {
                 Error::InvalidArgument(
-                    format!("invalid GAMJA_EDGE_MAX_TCP_CONNECTIONS: {e}").into(),
+                    format!("invalid {}: {e}", model::env::EDGE_MAX_TCP_CONNECTIONS).into(),
                 )
             })?;
         }
-        if let Some(v) = get("GAMJA_EDGE_MAX_CONNS_PER_IP").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = get(model::env::EDGE_MAX_CONNS_PER_IP).filter(|s| !s.trim().is_empty()) {
             self.max_conns_per_ip = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(format!("invalid GAMJA_EDGE_MAX_CONNS_PER_IP: {e}").into())
+                Error::InvalidArgument(
+                    format!("invalid {}: {e}", model::env::EDGE_MAX_CONNS_PER_IP).into(),
+                )
             })?;
         }
-        if let Some(v) = get("GAMJA_EDGE_TCP_PREAUTH_TIMEOUT_MS").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) =
+            get(model::env::EDGE_TCP_PREAUTH_TIMEOUT_MS).filter(|s| !s.trim().is_empty())
+        {
             self.preauth_timeout_ms = v.trim().parse().map_err(|e| {
                 Error::InvalidArgument(
-                    format!("invalid GAMJA_EDGE_TCP_PREAUTH_TIMEOUT_MS: {e}").into(),
+                    format!("invalid {}: {e}", model::env::EDGE_TCP_PREAUTH_TIMEOUT_MS).into(),
                 )
             })?;
         }
-        if let Some(v) = get("GAMJA_EDGE_TCP_CONNECT_TIMEOUT_MS").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) =
+            get(model::env::EDGE_TCP_CONNECT_TIMEOUT_MS).filter(|s| !s.trim().is_empty())
+        {
             self.connect_timeout_ms = v.trim().parse().map_err(|e| {
                 Error::InvalidArgument(
-                    format!("invalid GAMJA_EDGE_TCP_CONNECT_TIMEOUT_MS: {e}").into(),
+                    format!("invalid {}: {e}", model::env::EDGE_TCP_CONNECT_TIMEOUT_MS).into(),
                 )
             })?;
         }

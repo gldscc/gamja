@@ -483,7 +483,7 @@ EDGE_CONTROL_ROUTES = {
 EDGE_FRONTED = ("console-user", "console-admin", "gw-s3", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb")
 
 
-def check_edge_role(docs, role, *, config_key):
+def check_edge_role(docs, role, *, config_key, pgwire=False):
     """Common shape of both gamja-edge roles: shared `-edge` SA, h2c Service, plaintext downstream."""
     dep = one(docs, "Deployment", suffix=f"-edge-{role}")["spec"]["template"]["spec"]
     assert_projected_k8s_sa_token(dep, "test-gamja-edge")
@@ -493,30 +493,34 @@ def check_edge_role(docs, role, *, config_key):
     env = {e["name"]: e.get("value") for e in container["env"]}
     assert env["GAMJA_PKI_DIR"] == "/run/gamja/pki" and env["GAMJA_CONTROLLER"]
     assert not any("CERT" in name or "KEY" in name for name in env if name.startswith("GAMJA_EDGE")), env
-    assert not [v for v in dep["volumes"] if "secret" in v], f"edge-{role} must not mount static cert secrets"
+    assert [v["name"] for v in dep["volumes"] if "secret" in v] == (["pgwire-tls"] if pgwire else []), dep["volumes"]
     svc = one(docs, "Service", suffix=f"-edge-{role}")["spec"]
     http_port = next(p for p in svc["ports"] if p["name"] == "http")
     assert http_port["port"] == 8443 and http_port["appProtocol"] == "kubernetes.io/h2c"
     cfg = tomllib.loads(one(docs, "ConfigMap", suffix=f"-edge-{role}")["data"][config_key])
     assert cfg["role"] == role and cfg["upstream_tls"] is True
     assert cfg["downstream_tls"] == {"mode": "plaintext"}
+    if not pgwire:
+        assert "tcp" not in cfg
+        assert {p["name"] for p in svc["ports"]} == {"http", "metrics"}
+        assert {p["name"] for p in container["ports"]} == {"http", "metrics"}
     return cfg
 
 
-def check_edge_routes(docs, role, routes):
+def check_edge_routes(docs, role, routes, *, pgwire_port=None):
     """Each route target admits only its Edge role on its port; the role egresses only to those."""
     for comp, port in routes.items():
         from_edge = one(docs, "NetworkPolicy", suffix=f"-{comp}-from-edge-{role}")["spec"]
         assert from_edge["ingress"][0]["ports"] == [{"port": port, "protocol": "TCP"}], (comp, role)
     egress = one(docs, "NetworkPolicy", suffix=f"-edge-{role}-egress")["spec"]["egress"]
     egress_ports = {p["port"] for rule in egress for p in rule["ports"]}
-    assert egress_ports == {7443, 53} | set(routes.values()), (role, egress_ports)
+    assert egress_ports == {7443, 53} | set(routes.values()) | ({pgwire_port} if pgwire_port else set()), (role, egress_ports)
 
 
 def check_edge_data(docs, dedicated_hosts, admin_host):
     """#646/#647: ingress -> edge-data (plaintext h2c) -> User Portal + every data-plane gateway as PeerRole::Edge."""
     one(docs, "ServiceAccount", suffix="-edge")
-    cfg = check_edge_role(docs, "data", config_key="edge-data.toml")
+    cfg = check_edge_role(docs, "data", config_key="edge-data.toml", pgwire=True)
     assert cfg["router"] == {
         "unified_root_redirect": True,
         "admin_console_host": admin_host,
@@ -527,7 +531,7 @@ def check_edge_data(docs, dedicated_hosts, admin_host):
             "addr": f"test-gamja-{comp}:{port}", "sni": f"test-gamja-{comp}",
         }, (comp, cfg["upstreams"].get(upstream_key))
     assert set(cfg["upstreams"]) == {u for _, _, u in EDGE_DATA_ROUTES.values()}, cfg["upstreams"]
-    check_edge_routes(docs, "data", {comp: port for comp, (port, _, _) in EDGE_DATA_ROUTES.items()})
+    check_edge_routes(docs, "data", {comp: port for comp, (port, _, _) in EDGE_DATA_ROUTES.items()}, pgwire_port=5432)
     for comp in EDGE_FRONTED:
         gw = one(docs, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]["containers"][0]
         gw_env = {e["name"]: e.get("value") for e in gw["env"]}
@@ -552,6 +556,95 @@ def check_edge_control(docs, admin_host):
     assert not [sa for sa in all_of(docs, "ServiceAccount") if sa["metadata"]["name"].startswith("test-gamja-edge-")]
 
 
+def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress):
+    """Client TLS -> data Edge Service/pod -> enrolled mTLS -> RDB Service/pod; no direct client route."""
+    edge_dep = one(docs, "Deployment", suffix="-edge-data")["spec"]["template"]
+    rdb_dep = one(docs, "Deployment", suffix="-gw-rdb")["spec"]["template"]
+    edge_pod = edge_dep["spec"]
+    assert_projected_k8s_sa_token(edge_pod, "test-gamja-edge")
+    edge_container = edge_pod["containers"][0]
+    edge_cfg = tomllib.loads(one(docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    rdb_cfg = tomllib.loads(config_map(docs)["gw-rdb.toml"])
+    assert edge_cfg["role"] == "data" and edge_cfg["upstream_tls"] is True
+    assert edge_cfg["downstream_tls"] == {"mode": "plaintext"}
+    assert edge_cfg["bind"] == ("0.0.0.0:8443" if http_ingress else "127.0.0.1:8443")
+    assert edge_cfg["tcp"] == {
+        "tls_cert_path": "/run/gamja/pgwire-tls/tls.crt",
+        "tls_key_path": "/run/gamja/pgwire-tls/tls.key",
+        "pgwire": {"bind": f"0.0.0.0:{port}", "default_upstream": {"addr": f"test-gamja-gw-rdb:{port}", "sni": "test-gamja-gw-rdb"}},
+    }, edge_cfg["tcp"]
+    assert rdb_cfg["pg_tls"] == {"mode": "edge_mtls"} and rdb_cfg["bind"] == f"0.0.0.0:{port}"
+    assert [v for v in edge_pod["volumes"] if "secret" in v] == [{
+        "name": "pgwire-tls", "secret": {"secretName": tls_secret, "defaultMode": 0o440, "items": [
+            {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+        ]},
+    }]
+    assert {"name": "pgwire-tls", "mountPath": "/run/gamja/pgwire-tls", "readOnly": True} in edge_container["volumeMounts"]
+    services = {}
+    for component, pod in (("edge-data", edge_dep), ("gw-rdb", rdb_dep)):
+        svc = one(docs, "Service", suffix=f"-{component}")["spec"]
+        services[component] = svc
+        assert svc["type"] == "ClusterIP"
+        assert all(pod["metadata"]["labels"][key] == val for key, val in svc["selector"].items())
+        assert {"name": "pgwire", "port": port, "targetPort": "pgwire", "protocol": "TCP"} in svc["ports"]
+        assert {"name": "pgwire", "containerPort": port, "protocol": "TCP"} in pod["spec"]["containers"][0]["ports"]
+    rdb_env = {e["name"]: e.get("value") for e in rdb_dep["spec"]["containers"][0]["env"]}
+    assert rdb_env["GAMJA_CERT_DNS"] == "test-gamja-gw-rdb,test-gamja-gw-rdb.storage.svc"
+    assert {p["name"] for p in services["edge-data"]["ports"]} == ({"http", "pgwire", "metrics"} if http_ingress else {"pgwire", "metrics"})
+    pg_port = [{"port": port, "protocol": "TCP"}]
+    edge_selector = {"matchLabels": services["edge-data"]["selector"]}
+    rdb_selector = {"matchLabels": services["gw-rdb"]["selector"]}
+    client_np = one(docs, "NetworkPolicy", suffix="-edge-data-pgwire")["spec"]
+    assert client_np == {"podSelector": edge_selector, "policyTypes": ["Ingress"], "ingress": [{
+        "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/instance": "test", "app.kubernetes.io/part-of": "gamja"}}},
+                 *[{"ipBlock": {"cidr": cidr}} for cidr in client_cidrs]],
+        "ports": pg_port,
+    }]}
+    rdb_np = one(docs, "NetworkPolicy", suffix="-gw-rdb-pgwire-from-edge-data")["spec"]
+    assert rdb_np == {"podSelector": rdb_selector, "policyTypes": ["Ingress"], "ingress": [{"from": [{"podSelector": edge_selector}], "ports": pg_port}]}
+    edge_egress = one(docs, "NetworkPolicy", suffix="-edge-data-egress")["spec"]
+    assert edge_egress["podSelector"] == edge_selector
+    assert [rule for rule in edge_egress["egress"] if pg_port[0] in rule["ports"]] == [{"to": [{"podSelector": rdb_selector}], "ports": pg_port}]
+    # Kubernetes ingress policies are additive: no other policy may admit clients on this port.
+    pgwire_ingress = [np["metadata"]["name"] for np in all_of(docs, "NetworkPolicy")
+                      if any(pg_port[0] in rule.get("ports", []) for rule in np["spec"].get("ingress", []))]
+    assert set(pgwire_ingress) == {"test-gamja-edge-data-pgwire", "test-gamja-gw-rdb-pgwire-from-edge-data"}, pgwire_ingress
+    if not http_ingress:
+        assert edge_cfg["upstreams"] == {}
+        assert not all_of(docs, "Ingress")
+        assert not [d for d in docs if d["metadata"]["name"].endswith("-edge-control")]
+        assert one(docs, "NetworkPolicy", suffix="-public-http")["spec"]["ingress"] == []
+        check_edge_routes(docs, "data", {}, pgwire_port=port)
+
+
+def check_pgwire_tls_credentials():
+    """The data Edge never receives the admin HTTPS identity, even with HTTP Ingress enabled."""
+    tls_secret = "gamja-pgwire-tls"
+    ingress_secret = "gamja-tls"
+    admin_host = "admin.gamja.example.invalid"
+    rdb = {"enabled": True, "pgwireTlsSecretName": tls_secret}
+    ingress = {"enabled": True, "className": "nginx", "tlsSecretName": ingress_secret, "adminConsoleHost": admin_host}
+    combined = {"ingress": ingress, "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]}}
+    network_policy = {"enabled": True}
+
+    docs = render({**combined, "rdb": rdb, "networkPolicy": network_policy})
+    tls = one(docs, "Ingress")["spec"]["tls"]
+    assert len(tls) == 1 and tls[0]["secretName"] == ingress_secret and admin_host in tls[0]["hosts"], tls
+    check_pgwire_route(docs, port=5432, tls_secret=tls_secret, client_cidrs=[], http_ingress=True)
+    check_edge_role(docs, "control", config_key="edge-control.toml")
+
+    # pgwire works without configuring any Ingress TLS credential.
+    docs = render({"rdb": rdb, "networkPolicy": network_policy})
+    check_pgwire_route(docs, port=5432, tls_secret=tls_secret, client_cidrs=[], http_ingress=False)
+
+    missing = "rdb.enabled requires existing rdb.pgwireTlsSecretName"
+    for values in ({}, {"ingress": {"tlsSecretName": ingress_secret}}, combined):
+        assert missing in render({**values, "rdb": {"enabled": True}}, ok=False)
+    assert missing in render({"rdb": {**rdb, "pgwireTlsSecretName": " "}}, ok=False)
+    reused = {**combined, "rdb": {**rdb, "pgwireTlsSecretName": ingress_secret}}
+    assert "rdb.pgwireTlsSecretName must differ from ingress.tlsSecretName" in render(reused, ok=False)
+
+
 def read_chart_app_version(chart: Path) -> str:
     docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=(chart / "Chart.yaml").read_text()).stdout)
     return docs[0]["appVersion"]
@@ -564,7 +657,7 @@ def check_app_version_image_tags():
     csi_app_ver = read_chart_app_version(CSI_CHART)
 
     # 1. deploy/helm default tags derive from Chart.AppVersion; explicit tag override wins.
-    docs = render({"sqs": {"enabled": True}, "rdb": {"enabled": True}, "idVault": {"enabled": True}})
+    docs = render({"sqs": {"enabled": True}, "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "idVault": {"enabled": True}})
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     agent_img = by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
     sqs_img = by_id[("Deployment", "test-gamja-gw-sqs")]["spec"]["template"]["spec"]["containers"][0]["image"]
@@ -644,7 +737,7 @@ def check_agent_gateway_sqs_rdb_parity():
     """#607: Helm injects identical SQS/RDB region, endpointBase, and cluster into agent and gateways."""
     docs = render({
         "sqs": {"enabled": True, "region": "ap-northeast-2", "endpointBase": "https://sqs.custom.invalid"},
-        "rdb": {"enabled": True, "region": "eu-west-1", "cluster": "analytics"},
+        "rdb": {"enabled": True, "region": "eu-west-1", "cluster": "analytics", "pgwireTlsSecretName": "gamja-pgwire-tls"},
     })
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     agent_env = {
@@ -660,6 +753,7 @@ def check_agent_gateway_sqs_rdb_parity():
     assert 'region = "ap-northeast-2"' in cm["gw-sqs.toml"], cm["gw-sqs.toml"]
     assert 'region = "eu-west-1"' in cm["gw-rdb.toml"], cm["gw-rdb.toml"]
     assert 'cluster = "analytics"' in cm["gw-rdb.toml"], cm["gw-rdb.toml"]
+    assert tomllib.loads(cm["gw-rdb.toml"])["pg_tls"] == {"mode": "edge_mtls"}, cm["gw-rdb.toml"]
 
 
 def main():
@@ -674,6 +768,7 @@ def main():
     # 1. Default MSA release: self-contained raw Block (single PVC) + Pod cgroup auto-sizing + agent/console/gw-s3
     #    with zero-touch projected K8s SA enrollment (`audience: gamja-enroll`, `expirationSeconds: 600`).
     default = render()
+    assert not [d for d in default if d["metadata"]["name"].endswith("-edge-data")]
     agent_cfg = check_agent_pod_security(default)
     assert "limits" not in agent_cfg, "default agent.limits: {} must omit [limits] for Pod cgroup auto-sizing"
     assert agent_cfg["devices"] == ["/dev/gamja0"]
@@ -776,7 +871,7 @@ def main():
         "table": {"enabled": True},
         "sqs": {"enabled": True},
         "function": {"enabled": True, "enableIpv6Egress": True, "internalGatewayAccess": {"enabled": True}},
-        "rdb": {"enabled": True},
+        "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"},
         "idVault": {
             "enabled": True,
             "replicaCount": 2,
@@ -802,6 +897,7 @@ def main():
             "httpNamespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-system"}},
             "httpPodSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress-controller"}},
             "nfsCIDRs": ["10.242.1.25/32"],
+            "rdbCIDRs": ["10.242.2.25/32"],
             "metricsCIDRs": ["10.240.99.0/24"],
         },
     })
@@ -866,6 +962,8 @@ def main():
         assert {be for _, _, be in backends_by_host[host]} == {edge_data_be}, (host, backends_by_host[host])
     check_edge_data(production, dedicated_hosts, "admin.gamja.example.com")
     check_edge_control(production, "admin.gamja.example.com")
+    assert len(ing["tls"]) == 1 and ing["tls"][0]["secretName"] == "gamja-tls" and "admin.gamja.example.com" in ing["tls"][0]["hosts"]
+    check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
     check_console_split(production)
     check_console_origins(production, "https://gamja.example.com", "https://admin.gamja.example.com")
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
@@ -896,18 +994,20 @@ def main():
         "ports": [{"port": 9090, "protocol": "TCP"}],
     }], mtls_np["ingress"]
     no_ingress_mtls = render({
-        "networkPolicy": {"enabled": True},
+        "networkPolicy": {"enabled": True, "httpCIDRs": ["10.240.10.0/24"]},
         "table": {"enabled": True},
         "sqs": {"enabled": True},
         "function": {"enabled": True, "internalGatewayAccess": {"enabled": False}},
-        "rdb": {"enabled": True},
+        "rdb": {"enabled": True, "port": 15432, "pgwireTlsSecretName": "gamja-pgwire-tls"},
     })
     no_ing_np = one(no_ingress_mtls, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
     assert set(no_ing_np["podSelector"]["matchExpressions"][0]["values"]) == {
         "console-user", "console-admin", "gw-s3", "gw-table", "gw-sqs", "gw-function", "gw-rdb",
     }, no_ing_np
-    assert not [d for d in no_ingress_mtls if d["kind"] == "NetworkPolicy" and "-edge-" in d["metadata"]["name"]]
+    check_pgwire_route(no_ingress_mtls, port=15432, tls_secret="gamja-pgwire-tls", client_cidrs=[], http_ingress=False)
     assert no_ing_np["policyTypes"] == ["Ingress"] and no_ing_np["ingress"] == [], no_ing_np
+    no_ingress_no_rdb = render({"networkPolicy": {"enabled": True}})
+    assert not [d for d in no_ingress_no_rdb if "-edge-" in d["metadata"]["name"]]
     id_np = one(production, "NetworkPolicy", suffix="-id-vault")["spec"]
     id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443, 587, 465}.issubset(id_egress_ports)
@@ -978,6 +1078,11 @@ def main():
         {"s3": {"drainTimeoutSeconds": 10}},  # < requestTimeoutSeconds + 2
         {"s3": {"maxSpoolBytes": 1024}},  # < maxObjectBytes
         {"nfs": {"enabled": True}},  # missing allowedPeers
+        {"rdb": {"enabled": True, "pgTlsMode": "direct", "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # no plaintext pgwire in Helm
+        {"rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "connection": {"mode": "direct", "directTlsSecret": "direct-tls"}},
+        {"rdb": {"enabled": True, "port": 8443, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # cannot share Edge HTTP listener
+        {"rdb": {"enabled": True, "port": 2049, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # never NFS on Edge
+        {**ingress_base, "rdb": {"enabled": True, "port": 15432, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "edgeControl": {"port": 15432}},  # public HTTP policy cannot permit pgwire
         {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
         {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
         {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},
@@ -1025,7 +1130,11 @@ def main():
             invalid.append({proto: {field: val}})
     for bad in invalid:
         render(bad, ok=False)
-    render(ingress_base)
+    check_pgwire_tls_credentials()
+    ingress_only = render({**ingress_base, "networkPolicy": {"enabled": True}})
+    check_edge_role(ingress_only, "data", config_key="edge-data.toml")
+    check_edge_role(ingress_only, "control", config_key="edge-control.toml")
+    assert not [d for d in ingress_only if "pgwire" in d["metadata"]["name"]]
     # #647: the Admin Console host is required and must differ from the shared data host.
     no_admin = {**ingress_base, "ingress": {**ingress_base["ingress"], "adminConsoleHost": ""}}
     assert "ingress.adminConsoleHost is required" in render(no_admin, ok=False)

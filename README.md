@@ -29,7 +29,7 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 
 ### Docker Compose (Local 2-Zone MSA Stack)
 
-Run from `deploy/docker` (`deploy/docker/compose.yaml` isolates `gamja-internal` on `:7000`/`:7443` behind `gamja-proxy` on `:443`):
+Run from `deploy/docker` (`deploy/docker/compose.yaml` isolates `gamja-internal` on `:7000`/`:7443` behind `gamja-edge-data` on `:443`, `:5432`, and `:6379` and `gamja-edge-control` on `:8445`):
 
 ```sh
 mise run build docker
@@ -60,7 +60,7 @@ See [deploy/controller/README.md](deploy/controller/README.md) and [deploy/helm/
 
 ## Architecture & Components
 
-Gamja splits into a **2-Zone / 4-Port** microservice architecture: Zone 1 (`gamja-public`, `:443` HTTPS / `:2049` NFS) serves stateless gateways; Zone 2 (`gamja-internal`, `:7443` mTLS control / `:7000` `GJRPC01` QUIC+TCP data / `:9090` health & metrics) never exposes storage nodes externally.
+Gamja splits into a **2-Zone** microservice architecture: Zone 1 (`gamja-public`, `:443` data HTTPS / `:8445` control HTTPS / `:5432` pgwire TLS / `:6379` kvstore TLS / optional `:2049` NFS) serves stateless gateways; Zone 2 (`gamja-internal`, `:7443` mTLS control / `:7000` `GJRPC01` QUIC+TCP data / `:9090` health & metrics) never exposes storage nodes externally.
 
 ### Binaries & Applications (`apps/`)
 

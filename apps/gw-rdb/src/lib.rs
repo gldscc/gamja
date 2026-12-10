@@ -7,7 +7,7 @@ pub mod config;
 pub mod data_api;
 pub mod gateway;
 pub mod pgwire;
-pub mod tls;
+mod tls;
 
 pub use config::{PgTlsMode, PgTlsSettings, RdbGatewayConfig};
 pub use gateway::RdbGatewayNode;

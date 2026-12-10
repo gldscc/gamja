@@ -1,6 +1,16 @@
 {{- if include "gamja.edgeDataEnabled" . }}
 {{- if ne .Values.connection.mode "cluster" }}
-{{- fail "gamja-edge enrolls its PeerRole::Edge identity through the controller: ingress.enabled requires connection.mode=cluster" }}
+{{- fail "gamja-edge enrolls its PeerRole::Edge identity through the controller: ingress.enabled or rdb.enabled requires connection.mode=cluster" }}
+{{- end }}
+{{- if .Values.rdb.enabled }}
+{{- if empty (trim .Values.rdb.pgwireTlsSecretName) }}{{ fail "rdb.enabled requires existing rdb.pgwireTlsSecretName for the data Edge pgwire TLS listener" }}{{ end }}
+{{- if and .Values.ingress.enabled (eq (trim .Values.rdb.pgwireTlsSecretName) (trim .Values.ingress.tlsSecretName)) }}
+{{- fail "rdb.pgwireTlsSecretName must differ from ingress.tlsSecretName when HTTP Ingress is enabled" }}
+{{- end }}
+{{- $port := int .Values.rdb.port }}
+{{- if or (eq $port (int .Values.edgeData.port)) (eq $port (int .Values.edgeData.metricsPort)) (eq $port 9090) (eq $port 2049) (and (include "gamja.edgeControlEnabled" .) (eq $port (int .Values.edgeControl.port))) }}
+{{- fail "rdb.port must differ from Edge HTTP/metrics ports and must not be the NFS port 2049" }}
+{{- end }}
 {{- end }}
 {{- $fullname := include "gamja.fullname" . }}
 apiVersion: apps/v1
@@ -55,9 +65,16 @@ spec:
           securityContext:
             {{- include "gamja.containerSecurity" . | nindent 12 }}
           ports:
+            {{- if .Values.ingress.enabled }}
             - name: http
               containerPort: {{ int .Values.edgeData.port }}
               protocol: TCP
+            {{- end }}
+            {{- if .Values.rdb.enabled }}
+            - name: pgwire
+              containerPort: {{ int .Values.rdb.port }}
+              protocol: TCP
+            {{- end }}
             - name: metrics
               containerPort: {{ int .Values.edgeData.metricsPort }}
               protocol: TCP
@@ -96,6 +113,11 @@ spec:
               mountPath: /run/gamja/pki
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.rdb.enabled }}
+            - name: pgwire-tls
+              mountPath: /run/gamja/pgwire-tls
+              readOnly: true
+            {{- end }}
             {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
       volumes:
         - name: config
@@ -108,5 +130,14 @@ spec:
           emptyDir: {sizeLimit: 16Mi}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
+        {{- if .Values.rdb.enabled }}
+        - name: pgwire-tls
+          secret:
+            secretName: {{ .Values.rdb.pgwireTlsSecretName | quote }}
+            defaultMode: 0440
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        {{- end }}
         {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
 {{- end }}

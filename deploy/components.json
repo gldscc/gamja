@@ -304,7 +304,6 @@
       "helmValuesKey": "images.edge",
       "helmPortSection": "edgeData",
       "composeService": "gamja-edge-data",
-      "caddyUpstream": "gamja-edge-data:8443",
       "ports": {
         "https": 8443,
         "metrics": 9090

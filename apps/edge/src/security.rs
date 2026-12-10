@@ -232,7 +232,7 @@ pub struct SanitizedForwardHeaders {
 /// - If `peer_ip` is NOT in `trusted_outer_cidrs`, all client-supplied `X-Forwarded-For`,
 ///   `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Forwarded` headers are stripped/overwritten
 ///   with the actual connecting `peer_ip`, downstream scheme (`https`/`http`), and verbatim `Host`.
-/// - If `peer_ip` IS in `trusted_outer_cidrs` (Caddy / Ingress), `X-Forwarded-For` is replaced
+/// - If `peer_ip` IS in `trusted_outer_cidrs` (Ingress / L7 LB), `X-Forwarded-For` is replaced
 ///   by the single end-client IP from [`resolve_effective_client_ip`], `Forwarded` is stripped,
 ///   and existing `X-Forwarded-Proto`/`X-Forwarded-Host` are preserved (defaulting to local
 ///   values if absent). Gateways trust these headers only from `PeerRole::Edge` mTLS peers.

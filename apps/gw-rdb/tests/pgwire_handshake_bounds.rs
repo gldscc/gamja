@@ -13,7 +13,7 @@ use contracts::{
     },
 };
 use gamja_gw_rdb::{
-    PgTlsMode, PgTlsSettings,
+    PgTlsMode,
     auth::RdsIamVerifier,
     pgwire::{
         MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PgWireServer,
@@ -28,8 +28,8 @@ use gamja_gw_rdb::{
         sql_util::apply_startup_params,
         startup_param_entry_bytes, startup_param_map_bytes,
     },
-    tls::load_pg_tls,
 };
+use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use model::crypto::{hmac_sha256, pbkdf2_hmac_sha256, sha256};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use rustls::{
@@ -53,8 +53,7 @@ use tokio::{
     sync::watch,
     time::{Instant, Sleep, sleep_until, timeout},
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
-use transport::bootstrap::write_pki_files_atomic;
+use tokio_rustls::TlsConnector;
 
 struct MockRdbBackend {
     scram_verifier: String,
@@ -170,8 +169,7 @@ impl RdbPort for MockRdbBackend {
     }
 }
 
-fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, Vec<u8>, Vec<u8>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
+fn build_tls_fixture() -> (ClusterTlsSlot, Vec<u8>, Vec<u8>, Vec<u8>) {
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("pgwire-bounds-ca", now).unwrap();
     let ca_pem = ca.cert_pem().as_bytes().to_vec();
@@ -180,7 +178,7 @@ fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, Vec<u8>, Vec<u8>, tempfile::Tem
     let leaf = ca
         .sign_leaf(&LeafCertSpec {
             serial: 1,
-            role: PeerRole::Agent,
+            role: PeerRole::GatewayRdb,
             node_id: "pgwire-bounds-tls",
             dns_names: &["localhost".into()],
             ip_addrs: &[ip_addr],
@@ -202,34 +200,21 @@ fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, Vec<u8>, Vec<u8>, tempfile::Tem
             now_unix_secs: now,
         })
         .unwrap();
-    write_pki_files_atomic(
-        dir.path(),
-        &ca_pem,
-        leaf.cert_pem.as_bytes(),
-        kp.key_pem.as_bytes(),
-    )
-    .unwrap();
-    let acceptor = load_pg_tls(&PgTlsSettings {
-        mode: PgTlsMode::EdgeMtls,
-        cert_file: Some(dir.path().join("tls.crt")),
-        key_file: Some(dir.path().join("tls.key")),
-        ca_file: Some(dir.path().join("ca.crt")),
-    })
-    .unwrap()
-    .expect("TLS acceptor");
+    let slot = ClusterTlsReloader::new()
+        .install_material(leaf.cert_pem.as_bytes(), kp.key_pem.as_bytes(), &ca_pem)
+        .unwrap();
     (
-        acceptor,
+        slot,
         ca_pem,
         edge_leaf.cert_pem.into_bytes(),
         edge_kp.key_pem.as_bytes().to_vec(),
-        dir,
     )
 }
 
 async fn start_test_server(
     max_connections: usize,
     handshake_timeout: Duration,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_slot: Option<ClusterTlsSlot>,
     budget: Arc<PreAuthMemoryBudget>,
 ) -> (
     SocketAddr,
@@ -241,19 +226,13 @@ async fn start_test_server(
     let backend: Arc<dyn RdbPort> = Arc::new(MockRdbBackend::new("test-secret"));
     let iam_verifier = Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None));
     let limits = PgWireLimits::new(handshake_timeout).with_preauth_memory_budget(budget);
-    let tls_mode = if tls_acceptor.is_some() {
+    let tls_mode = if tls_slot.is_some() {
         PgTlsMode::EdgeMtls
     } else {
         PgTlsMode::Direct
     };
-    let server = PgWireServer::new(
-        backend,
-        iam_verifier,
-        "default",
-        tls_mode,
-        tls_acceptor,
-        limits,
-    );
+    let server =
+        PgWireServer::new(backend, iam_verifier, "default", tls_mode, tls_slot, limits).unwrap();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
         serve_pgwire(
@@ -643,12 +622,12 @@ async fn partial_startup_timeout_releases_max_connections_permits() {
 
 #[tokio::test]
 async fn stalled_tls_handshake_timeout_releases_max_connections_permits() {
-    let (acceptor, ca_pem, edge_cert_pem, edge_key_pem, _dir) = build_tls_fixture();
+    let (slot, ca_pem, edge_cert_pem, edge_key_pem) = build_tls_fixture();
     let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
     let (addr, stop_tx, handle) = start_test_server(
         2,
         Duration::from_millis(150),
-        Some(acceptor),
+        Some(slot),
         Arc::clone(&budget),
     )
     .await;

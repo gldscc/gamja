@@ -22,11 +22,11 @@ Select your deployment target below, then validate readiness on `:9090/readyz` a
 
 <InstallTabs />
 
-Export Caddy's local root CA certificate and verify the Console and S3 endpoint in Docker Compose:
+Export `gamja-edge`'s local TLS certificate and verify the Console and S3 endpoint in Docker Compose:
 
 ```sh
-docker compose --env-file .env cp gamja-proxy:/data/caddy/pki/authorities/local/root.crt ./local-ca.crt
-curl --cacert ./local-ca.crt https://localhost/console/
+docker compose --env-file .env cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt ./local-data-ca.crt
+curl --cacert ./local-data-ca.crt https://localhost/console/
 ```
 
 Run day-2 diagnostics and safe staged upgrades (`ClusterFeatureGate`) with `gamja`:
@@ -43,7 +43,7 @@ gamja upgrade verify --target-version 0.2.0
 
 | Service / Component | Zone | Default Port | Role & Routing |
 | --- | --- | --- | --- |
-| TLS Edge Proxy (`Caddy` / Ingress) | Zone 1 | `:443` | Public HTTPS routing to S3, Console, Registry, WebDAV, Table |
+| TLS Edge (`gamja-edge` / Ingress) | Zone 1 | `:443` / `:8445` | Public rustls HTTPS routing to S3, Console, Registry, WebDAV, Table |
 | Web Console (`gamja-console-{user,admin}`) | Zone 1 | `:8080` | Admin & User UI (`/console/*`, `/auth/*`), zero LLM keys |
 | Identity & Secrets (`gamja-id`) | Zone 1 | `:8084` | AWS STS (`/sts`, `ASIA...`), KMS, Secrets Manager, Vault/PKI/SSH |
 | S3 Gateway (`gamja-gw-s3`) | Zone 1 | `:9000` | AWS SigV4 objects, multipart, conditional PUT, `x-gamja-branch` |

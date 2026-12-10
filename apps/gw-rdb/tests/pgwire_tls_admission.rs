@@ -11,15 +11,15 @@ use contracts::{
     },
 };
 use gamja_gw_rdb::{
-    PgTlsMode, PgTlsSettings,
+    PgTlsMode,
     auth::RdsIamVerifier,
     pgwire::{
         PgWireLimits, PgWireServer, PreAuthMemoryBudget,
         codec::{PG_PROTOCOL_V3, PG_SSL_REQUEST},
         serve_pgwire,
     },
-    tls::load_pg_tls,
 };
+use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -39,8 +39,7 @@ use tokio::{
     sync::watch,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
-use transport::bootstrap::write_pki_files_atomic;
+use tokio_rustls::TlsConnector;
 
 struct CountingRdbBackend {
     scram_verifier: String,
@@ -157,82 +156,53 @@ impl RdbPort for CountingRdbBackend {
 }
 
 struct TlsFixture {
-    edge_mtls_acceptor: TlsAcceptor,
-    direct_acceptor: TlsAcceptor,
+    reloader: ClusterTlsReloader,
+    tls_slot: ClusterTlsSlot,
+    ca: CaAuthority,
     ca_pem: Vec<u8>,
     edge_cert_pem: Vec<u8>,
     edge_key_pem: Vec<u8>,
-    _dir: tempfile::TempDir,
+}
+
+fn issue_tls(ca: &CaAuthority, serial: u64, role: PeerRole, node: &str) -> (Vec<u8>, Vec<u8>) {
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id: node,
+            dns_names: &["localhost".into()],
+            ip_addrs: &["127.0.0.1".parse().unwrap()],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now_secs(),
+        })
+        .unwrap();
+    (leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
 }
 
 fn build_tls_fixture() -> TlsFixture {
-    let dir = tempfile::tempdir().unwrap();
-    let now = now_secs();
-    let (_, ca) = CaAuthority::generate("pgwire-tls-admission-ca", now).unwrap();
+    let (_, ca) = CaAuthority::generate("pgwire-tls-admission-ca", now_secs()).unwrap();
     let ca_pem = ca.cert_pem().as_bytes().to_vec();
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
-    let ip_addr: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-    let leaf = ca
-        .sign_leaf(&LeafCertSpec {
-            serial: 1,
-            role: PeerRole::Agent,
-            node_id: "pgwire-tls-admission-server",
-            dns_names: &["localhost".into()],
-            ip_addrs: &[ip_addr],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })
+    let (server_cert, server_key) = issue_tls(&ca, 1, PeerRole::GatewayRdb, "pgwire-tls-server");
+    let (edge_cert_pem, edge_key_pem) = issue_tls(&ca, 2, PeerRole::Edge, "pgwire-tls-edge");
+    let reloader = ClusterTlsReloader::new();
+    let tls_slot = reloader
+        .install_material(&server_cert, &server_key, &ca_pem)
         .unwrap();
-    let edge_kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
-    let edge_leaf = ca
-        .sign_leaf(&LeafCertSpec {
-            serial: 2,
-            role: PeerRole::Edge,
-            node_id: "pgwire-tls-admission-edge",
-            dns_names: &["localhost".into()],
-            ip_addrs: &[ip_addr],
-            pubkey_sec1: &edge_kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })
-        .unwrap();
-    write_pki_files_atomic(
-        dir.path(),
-        &ca_pem,
-        leaf.cert_pem.as_bytes(),
-        kp.key_pem.as_bytes(),
-    )
-    .unwrap();
-    let edge_mtls_acceptor = load_pg_tls(&PgTlsSettings {
-        mode: PgTlsMode::EdgeMtls,
-        cert_file: Some(dir.path().join("tls.crt")),
-        key_file: Some(dir.path().join("tls.key")),
-        ca_file: Some(dir.path().join("ca.crt")),
-    })
-    .unwrap()
-    .expect("edge_mtls TLS acceptor");
-    let direct_acceptor = load_pg_tls(&PgTlsSettings {
-        mode: PgTlsMode::Direct,
-        cert_file: Some(dir.path().join("tls.crt")),
-        key_file: Some(dir.path().join("tls.key")),
-        ca_file: None,
-    })
-    .unwrap()
-    .expect("direct TLS acceptor");
     TlsFixture {
-        edge_mtls_acceptor,
-        direct_acceptor,
+        reloader,
+        tls_slot,
+        ca,
         ca_pem,
-        edge_cert_pem: edge_leaf.cert_pem.into_bytes(),
-        edge_key_pem: edge_kp.key_pem.as_bytes().to_vec(),
-        _dir: dir,
+        edge_cert_pem,
+        edge_key_pem,
     }
 }
 
 async fn start_listener(
     tls_mode: PgTlsMode,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_slot: Option<ClusterTlsSlot>,
 ) -> (
     SocketAddr,
     Arc<CountingRdbBackend>,
@@ -252,9 +222,10 @@ async fn start_listener(
         iam_verifier,
         "default",
         tls_mode,
-        tls_acceptor,
+        tls_slot,
         limits,
-    );
+    )
+    .unwrap();
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
         serve_pgwire(listener, server, 8, Duration::from_secs(1), stop_rx).await
@@ -322,19 +293,23 @@ fn parse_error_fields(body: &[u8]) -> Vec<(u8, String)> {
     fields
 }
 
-fn build_edge_tls_connector(fixture: &TlsFixture) -> TlsConnector {
+fn build_tls_connector(
+    ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+) -> TlsConnector {
     let mut roots = RootCertStore::empty();
-    let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&fixture.ca_pem)
+    let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
         .collect::<Result<_, _>>()
         .unwrap();
     for cert in ca_certs {
         roots.add(cert).unwrap();
     }
     let client_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(&fixture.edge_cert_pem)
+        CertificateDer::pem_slice_iter(client_cert_pem)
             .collect::<Result<_, _>>()
             .unwrap();
-    let client_key = PrivateKeyDer::from_pem_slice(&fixture.edge_key_pem).unwrap();
+    let client_key = PrivateKeyDer::from_pem_slice(client_key_pem).unwrap();
     let cfg = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(client_certs, client_key)
@@ -345,11 +320,8 @@ fn build_edge_tls_connector(fixture: &TlsFixture) -> TlsConnector {
 #[tokio::test]
 async fn edge_mtls_rejects_plaintext_startup_and_admits_authenticated_edge_tls() {
     let fixture = build_tls_fixture();
-    let (addr, backend, budget, stop_tx, handle) = start_listener(
-        PgTlsMode::EdgeMtls,
-        Some(fixture.edge_mtls_acceptor.clone()),
-    )
-    .await;
+    let (addr, backend, budget, stop_tx, handle) =
+        start_listener(PgTlsMode::EdgeMtls, Some(fixture.tls_slot.clone())).await;
 
     // 1. Plaintext StartupMessage must be rejected before database authentication.
     let mut plain = TcpStream::connect(addr).await.unwrap();
@@ -407,7 +379,11 @@ async fn edge_mtls_rejects_plaintext_startup_and_admits_authenticated_edge_tls()
         .unwrap();
     assert_eq!(ack, *b"S");
 
-    let connector = build_edge_tls_connector(&fixture);
+    let connector = build_tls_connector(
+        &fixture.ca_pem,
+        &fixture.edge_cert_pem,
+        &fixture.edge_key_pem,
+    );
     let server_name = ServerName::try_from("localhost").unwrap().to_owned();
     let mut tls_stream = connector.connect(server_name, tls_raw).await.unwrap();
     tls_stream
@@ -431,72 +407,125 @@ async fn edge_mtls_rejects_plaintext_startup_and_admits_authenticated_edge_tls()
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn edge_mtls_without_acceptor_fails_closed_on_ssl_request() {
-    let (addr, backend, _budget, stop_tx, handle) = start_listener(PgTlsMode::EdgeMtls, None).await;
+#[test]
+fn edge_mtls_without_enrolled_slot_cannot_construct_listener() {
+    let backend = Arc::new(CountingRdbBackend::new("test-secret"));
+    let iam_verifier = Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None));
+    let server = PgWireServer::new(
+        Arc::clone(&backend) as Arc<dyn RdbPort>,
+        iam_verifier,
+        "default",
+        PgTlsMode::EdgeMtls,
+        None,
+        PgWireLimits::new(Duration::from_secs(5)),
+    );
+    assert!(
+        server.is_err(),
+        "no pgwire listener before cluster enrollment"
+    );
+    assert_eq!(backend.role_lookups(), 0);
+}
 
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(&encode_ssl_request()).await.unwrap();
-    stream.flush().await.unwrap();
-
+async fn upgrade(
+    addr: SocketAddr,
+    connector: &TlsConnector,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let mut raw = TcpStream::connect(addr).await?;
+    raw.write_all(&encode_ssl_request()).await?;
+    raw.flush().await?;
     let mut ack = [0u8; 1];
-    timeout(Duration::from_secs(2), stream.read_exact(&mut ack))
+    raw.read_exact(&mut ack).await?;
+    assert_eq!(ack, *b"S");
+    connector
+        .connect(ServerName::try_from("localhost").unwrap().to_owned(), raw)
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(ack, *b"N");
+}
 
-    // Attempt to send plaintext Startup after SSL refusal; server must have closed.
-    let _ = stream
+#[tokio::test]
+async fn enrolled_slot_rotation_updates_new_connections_without_restart() {
+    let fixture = build_tls_fixture();
+    let (addr, backend, _budget, stop_tx, handle) =
+        start_listener(PgTlsMode::EdgeMtls, Some(fixture.tls_slot.clone())).await;
+    let connector = build_tls_connector(
+        &fixture.ca_pem,
+        &fixture.edge_cert_pem,
+        &fixture.edge_key_pem,
+    );
+
+    let first = upgrade(addr, &connector).await.unwrap();
+    let first_leaf = first.get_ref().1.peer_certificates().unwrap()[0].clone();
+    drop(first);
+
+    let (rotated_cert, rotated_key) =
+        issue_tls(&fixture.ca, 3, PeerRole::GatewayRdb, "pgwire-tls-server");
+    (fixture.reloader.callback())(&rotated_cert, &rotated_key, &fixture.ca_pem).unwrap();
+    let mut rotated = upgrade(addr, &connector).await.unwrap();
+    let rotated_leaf = rotated.get_ref().1.peer_certificates().unwrap()[0].clone();
+    assert_ne!(first_leaf, rotated_leaf);
+    assert_eq!(
+        rotated_leaf,
+        pki::tls::parse_cert_chain(&rotated_cert).unwrap()[0]
+    );
+    rotated
         .write_all(&encode_startup_packet(&[
             ("user", "scram_user"),
             ("database", "app"),
         ]))
-        .await;
-    let mut buf = [0u8; 16];
-    let res = timeout(Duration::from_secs(2), stream.read(&mut buf))
         .await
-        .expect("close timeout");
-    match res {
-        Ok(0) | Err(_) => {}
-        Ok(n) => panic!("expected EOF/reset after fail-closed SSL refusal, read {n} bytes"),
-    }
-    assert_eq!(
-        backend.role_lookups(),
-        0,
-        "edge_mtls without acceptor must never fall back to plaintext database auth"
-    );
+        .unwrap();
+    assert_eq!(read_pg_frame(&mut rotated).await.0, b'R');
+    assert_eq!(backend.role_lookups(), 1);
+    drop(rotated);
 
     let _ = stop_tx.send(true);
     handle.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn direct_mode_preserves_plaintext_startup_with_and_without_tls_acceptor() {
+async fn cluster_cert_with_non_edge_role_is_not_admitted_to_pgwire() {
     let fixture = build_tls_fixture();
-    for acceptor in [None, Some(fixture.direct_acceptor.clone())] {
-        let (addr, backend, _budget, stop_tx, handle) =
-            start_listener(PgTlsMode::Direct, acceptor).await;
-
-        let mut plain = TcpStream::connect(addr).await.unwrap();
-        plain
+    let (addr, backend, budget, stop_tx, handle) =
+        start_listener(PgTlsMode::EdgeMtls, Some(fixture.tls_slot.clone())).await;
+    let (wrong_cert, wrong_key) =
+        issue_tls(&fixture.ca, 3, PeerRole::GatewayRdb, "pgwire-non-edge");
+    let connector = build_tls_connector(&fixture.ca_pem, &wrong_cert, &wrong_key);
+    if let Ok(mut stream) = upgrade(addr, &connector).await {
+        let _ = stream
             .write_all(&encode_startup_packet(&[
                 ("user", "scram_user"),
                 ("database", "app"),
             ]))
+            .await;
+        let mut buf = [0u8; 1];
+        let result = timeout(Duration::from_secs(2), stream.read(&mut buf))
             .await
-            .unwrap();
-        plain.flush().await.unwrap();
-
-        let (tag, _) = read_pg_frame(&mut plain).await;
-        assert_eq!(
-            tag, b'R',
-            "direct mode must continue admitting plaintext startup to database auth"
+            .expect("peer close");
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "non-Edge peer reached pgwire"
         );
-        assert_eq!(backend.role_lookups(), 1);
-
-        drop(plain);
-        let _ = stop_tx.send(true);
-        handle.await.unwrap().unwrap();
     }
+    assert_eq!(backend.role_lookups(), 0);
+    assert_eq!(budget.used(), 0);
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn explicit_loopback_direct_mode_admits_plaintext_startup() {
+    let (addr, backend, _budget, stop_tx, handle) = start_listener(PgTlsMode::Direct, None).await;
+    let mut plain = TcpStream::connect(addr).await.unwrap();
+    plain
+        .write_all(&encode_startup_packet(&[
+            ("user", "scram_user"),
+            ("database", "app"),
+        ]))
+        .await
+        .unwrap();
+    plain.flush().await.unwrap();
+    assert_eq!(read_pg_frame(&mut plain).await.0, b'R');
+    assert_eq!(backend.role_lookups(), 1);
+    drop(plain);
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
 }
