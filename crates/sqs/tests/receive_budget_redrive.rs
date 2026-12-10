@@ -182,6 +182,8 @@ fn heavy_message_attributes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bounded_decoder() {
     let (_dir, clock, engine, _server, client) = start_real_sqs_rpc_harness();
+    // Stop the background timing-wheel driver so redrive is driven synchronously via ManualClock.
+    engine.shutdown().await;
 
     let dlq = client
         .create_queue(&CreateQueueReq {
@@ -327,11 +329,11 @@ async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bou
     assert_eq!(rec.messages[0].message_id, poison.message_id);
 
     clock.advance_secs(31);
+    engine.drive_wheel_once();
 
     let dlq_resp = client
         .receive_message(&ReceiveMessageReq {
             queue_url: dlq.queue_url.clone(),
-            wait_time_seconds: Some(3),
             visibility_timeout: Some(0),
             ..Default::default()
         })

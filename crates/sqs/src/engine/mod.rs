@@ -342,7 +342,8 @@ impl SqsEngine {
         Ok((queue, rt))
     }
 
-    pub(crate) fn drive_wheel_once(&self) {
+    /// Synchronously advance the timing wheel to the current clock and execute any due timer/redrive work.
+    pub fn drive_wheel_once(&self) {
         let due = self.wheel.lock().advance(self.clock.now_ms());
         if due.is_empty() {
             return;
