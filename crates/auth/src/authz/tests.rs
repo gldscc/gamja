@@ -1873,3 +1873,215 @@ async fn http_namespace_boundary_put_honors_dry_run_preview() -> Result<()> {
     srv.shutdown().await?;
     Ok(())
 }
+
+fn denial_test_principal(namespace: &str, userid: &str) -> Result<Principal> {
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: format!("arn:aws:sts::{namespace}:assumed-role/reader/{userid}"),
+        namespace: namespace.into(),
+        userid: userid.into(),
+        role_name: Some("reader".into()),
+        role_session_name: Some(userid.into()),
+        source_identity: None,
+        issuer: Some("https://idp.example".into()),
+        sub: Some(userid.into()),
+        aud: vec![],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: Some(2_000),
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+}
+
+fn denial_test_authorizer(namespace: &str, emitter: Arc<DenialEmitter>) -> Result<Authorizer> {
+    let store = Arc::new(AuthzStore::new(mem_tables(), AuthzQuotas::default())?);
+    let root = ActorAuthority::root();
+    store.upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: namespace.into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    store.upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: namespace.into(),
+            name: "reader".into(),
+            description: None,
+            trust_policy_json: trust_all_web(false),
+            attached_policies: vec![],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    Ok(Authorizer::new(
+        store,
+        Arc::new(contracts::QuarantineSet::new()),
+        emitter,
+        120_000,
+        1 << 20,
+    )
+    .with_clock(Arc::new(MockClock::new(1_000_000))))
+}
+
+#[test]
+fn denial_emitter_concurrent_identical_denials_emit_once_per_window() -> Result<()> {
+    use std::sync::Barrier;
+
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let emitted_cb = Arc::clone(&emitted);
+    let emitter = Arc::new(DenialEmitter::with_clock(
+        Duration::from_secs(60),
+        Some(Arc::new(move |_ev: CloudEvent| {
+            emitted_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        Arc::new(MockClock::new(1_000_000)),
+    ));
+    let principal = denial_test_principal("ns-denial", "alice")?;
+
+    // 16 barrier-synchronized threads race on identical denials across 16 distinct keys;
+    // each key must emit strictly once within the TTL window.
+    let threads = 16usize;
+    let rounds = 16usize;
+    for round in 0..rounds {
+        let action = format!("s3:GetObject#{round}");
+        let barrier = Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    barrier.wait();
+                    emitter.emit(
+                        &principal,
+                        &action,
+                        "arn:aws:s3:::bucket/k",
+                        DenyReason::ImplicitDeny,
+                    );
+                });
+            }
+        });
+        assert_eq!(
+            emitted.load(Ordering::Acquire),
+            round + 1,
+            "round {round} must emit at most once"
+        );
+    }
+
+    // End-to-end Authorizer check: concurrent identical denials all return Deny while emitting once.
+    let authz_emitted = Arc::new(AtomicUsize::new(0));
+    let authz_emitted_cb = Arc::clone(&authz_emitted);
+    let authorizer = denial_test_authorizer(
+        "ns-denial",
+        Arc::new(DenialEmitter::with_clock(
+            Duration::from_secs(60),
+            Some(Arc::new(move |_ev: CloudEvent| {
+                authz_emitted_cb.fetch_add(1, Ordering::AcqRel);
+            })),
+            Arc::new(MockClock::new(1_000_000)),
+        )),
+    )?;
+
+    let authz_barrier = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                authz_barrier.wait();
+                let decision = authorizer
+                    .authorize(
+                        &principal,
+                        &AuthzRequest::new("s3:PutObject", "arn:aws:s3:::bucket/k"),
+                    )
+                    .expect("authorize must succeed");
+                assert_eq!(decision, Decision::Deny(DenyReason::ImplicitDeny));
+            });
+        }
+    });
+    assert_eq!(authz_emitted.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[test]
+fn denial_emitter_without_sink_skips_limiter_mutation_and_preserves_denials() -> Result<()> {
+    let emitter = Arc::new(DenialEmitter::with_clock(
+        Duration::from_secs(60),
+        None,
+        Arc::new(MockClock::new(1_000_000)),
+    ));
+    let principal = denial_test_principal("ns-sinkless", "bob")?;
+
+    for idx in 0..8 {
+        emitter.emit(
+            &principal,
+            &format!("s3:GetObject#{idx}"),
+            "arn:aws:s3:::bucket/k",
+            DenyReason::ImplicitDeny,
+        );
+    }
+    assert_eq!(emitter.limiter_len(), 0);
+
+    let authorizer = denial_test_authorizer("ns-sinkless", Arc::clone(&emitter))?;
+    assert_eq!(
+        authorizer.authorize(
+            &principal,
+            &AuthzRequest::new("s3:DeleteObject", "arn:aws:s3:::bucket/k"),
+        )?,
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(emitter.limiter_len(), 0);
+    Ok(())
+}
+
+#[test]
+fn denial_emitter_invokes_sink_without_holding_cache_lock() -> Result<()> {
+    let principal = denial_test_principal("ns-lockfree", "carol")?;
+
+    let emitter_slot: Arc<Mutex<Option<Arc<DenialEmitter>>>> = Arc::new(Mutex::new(None));
+    let emitter_slot_cb = Arc::clone(&emitter_slot);
+    let principal_cb = principal.clone();
+    let sink_calls = Arc::new(AtomicUsize::new(0));
+    let sink_calls_cb = Arc::clone(&sink_calls);
+
+    let emitter = Arc::new(DenialEmitter::with_clock(
+        Duration::from_secs(60),
+        Some(Arc::new(move |_ev: CloudEvent| {
+            sink_calls_cb.fetch_add(1, Ordering::AcqRel);
+            let e = emitter_slot_cb
+                .lock()
+                .clone()
+                .expect("emitter registered before emit");
+            // Re-entrant emit on the same key must see the admitted entry without deadlocking,
+            // and clearing every shard write-locks all shards — proving zero cache locks are held.
+            e.emit(
+                &principal_cb,
+                "s3:GetObject",
+                "arn:aws:s3:::bucket/k",
+                DenyReason::ImplicitDeny,
+            );
+            assert_eq!(e.limiter_len(), 1);
+            e.clear_limiter();
+            assert_eq!(e.limiter_len(), 0);
+        })),
+        Arc::new(MockClock::new(1_000_000)),
+    ));
+    *emitter_slot.lock() = Some(Arc::clone(&emitter));
+
+    emitter.emit(
+        &principal,
+        "s3:GetObject",
+        "arn:aws:s3:::bucket/k",
+        DenyReason::ImplicitDeny,
+    );
+    assert_eq!(sink_calls.load(Ordering::Acquire), 1);
+    Ok(())
+}
