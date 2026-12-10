@@ -272,8 +272,8 @@ fn open_table_services(
         )
         .with_table_id_authority(table_ids),
     );
-    // Eagerly initialize the primary shard engine so startup validates table config & inventory.
-    let _ = routed.primary_engine()?;
+    // Eagerly initialize shard engines so startup validates table config & inventory.
+    let _ = routed.all_shard_engines()?;
     let table_port: Arc<dyn TablePort> = routed.clone();
     let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
     let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();

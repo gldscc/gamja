@@ -103,7 +103,7 @@ fn create_on_non_primary_shard(
     table_router: &MicroStoreTableRouter,
     spec: &TableSpec,
 ) -> Result<TableId> {
-    let primary_id = router.healthy_shards()[0].shard_id;
+    let primary_id = router.primary_shard().shard_id;
     for pad in 0..64 {
         let tid = table_router.create_table(spec)?.id;
         if router.shard_for_key_healthy(&tid.0.to_be_bytes())?.shard_id != primary_id {
@@ -149,7 +149,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
         // Attach reader only to the primary authority engine (non-primary shards are not even spawned yet!).
         table_router
-            .primary_engine()?
+            .metadata_authority_engine()?
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
 
@@ -304,7 +304,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
     {
         let (_router, table_router, rag_rpc) = open_k4_router(dir.path())?;
         table_router
-            .primary_engine()?
+            .metadata_authority_engine()?
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
 
@@ -343,6 +343,429 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         }
         assert_eq!(remaining, 0);
         assert!(table_router.get_table_schema(target_tid).is_ok());
+
+        table_router.shutdown();
+    }
+    Ok(())
+}
+
+fn assert_retryable_unavailable(err: Error, context: &str) {
+    assert_eq!(
+        err.kind(),
+        model::ErrorKind::ResourceExhausted,
+        "{context}: expected retryable ResourceExhausted when primary shard is fenced, got {err:?}"
+    );
+    assert!(
+        volume::fault::is_transient(&err),
+        "{context}: expected transient/retryable error, got {err:?}"
+    );
+}
+
+fn query_indexed_chunks(
+    table_router: &MicroStoreTableRouter,
+    table_id: TableId,
+    bucket: &str,
+    key: &str,
+) -> Result<usize> {
+    let q = table_router.query(&QueryReq {
+        table_id,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: "pk = :pk".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: [(
+                ":pk".into(),
+                AttributeValue::S(table::auto_rag::object_partition_key(bucket, key)),
+            )]
+            .into_iter()
+            .collect(),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+        consistent_read: true,
+        scan_index_forward: true,
+        limit: 32,
+        exclusive_start_key: None,
+    })?;
+    Ok(q.items.len())
+}
+
+#[test]
+fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_recovers()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reader = Arc::new(InMemoryObjectReader::default());
+    let pending_objects = [
+        (
+            "evt-pre-fence",
+            "guides/pre-fence.md",
+            1_700_000_004_000,
+            b"Queued before Shard 0 was fenced; step_primary_shard must leave it unconsumed."
+                .as_slice(),
+        ),
+        (
+            "evt-fenced-1",
+            "guides/while-fenced-1.md",
+            1_700_000_005_000,
+            b"Emitted while Shard 0 was fenced; must fail closed without ack or short-circuit."
+                .as_slice(),
+        ),
+        (
+            "evt-fenced-2",
+            "guides/while-fenced-2.md",
+            1_700_000_006_000,
+            b"Second event emitted while Shard 0 was fenced; processed exactly once after recovery."
+                .as_slice(),
+        ),
+    ];
+    for &(_, key, _, body) in &pending_objects {
+        reader.put("kb-docs", key, body);
+    }
+
+    let req_v1: CreateAutoRagPolicyReq = serde_json::from_str(
+        r#"{"policy_id":"pol-authority","source_bucket":"kb-docs","prefix_filter":"guides/","target_table":"kb_auth_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
+    )
+    .unwrap();
+    let policy_v1 = req_v1.into_policy(1_700_000_000_000)?;
+    let mut policy_v2 = policy_v1.clone();
+    policy_v2.chunk_tokens = 256;
+    let req_other: CreateAutoRagPolicyReq = serde_json::from_str(
+        r#"{"policy_id":"pol-while-fenced","source_bucket":"kb-docs","prefix_filter":"notes/","target_table":"kb_fenced_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
+    )
+    .unwrap();
+    let policy_fenced = req_other.into_policy(1_700_000_000_100)?;
+
+    let target_tid;
+    {
+        let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
+        let primary_shard = router.primary_shard();
+        assert_eq!(primary_shard.shard_id, 0);
+        let primary_before = table_router.metadata_authority_engine()?;
+        primary_before
+            .auto_rag()
+            .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
+
+        // Persist canonical policy on Shard 0 and place target table on a non-primary shard.
+        rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v1.clone()))?;
+        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1)?.into();
+        target_tid = create_on_non_primary_shard(&router, &table_router, &target_spec)?;
+        let target_shard_id = router
+            .shard_for_key_healthy(&target_tid.0.to_be_bytes())?
+            .shard_id;
+        assert_ne!(target_shard_id, primary_shard.shard_id);
+
+        // Fencing a different non-primary sibling shard must leave primary authority unchanged.
+        let sibling_to_fence = router
+            .shards()
+            .iter()
+            .find(|s| s.shard_id != primary_shard.shard_id && s.shard_id != target_shard_id)
+            .expect("K=4 router has an unrelated sibling shard to fence")
+            .replica_id;
+        assert!(router.fence_replica(sibling_to_fence, "simulated sibling fence"));
+        let primary_after_sibling_fence = table_router.metadata_authority_engine()?;
+        assert!(Arc::ptr_eq(&primary_before, &primary_after_sibling_fence));
+        let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(p) => p,
+            other => panic!("unexpected list resp: {other:?}"),
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].policy_id, "pol-authority");
+
+        // Enqueue one matching event onto Shard 0 before fencing (not drained yet).
+        let (pre_id, pre_key, pre_ts, _) = pending_objects[0];
+        rag_rpc.handle(AutoRagRpcReq::EnqueueEvent {
+            event: make_put_event(pre_id, "kb-docs", pre_key, pre_ts),
+            dataset_hint_id: None,
+        })?;
+        let pre_qs = primary_before.auto_rag().queue_stats();
+        assert_eq!(
+            (
+                pre_qs.enqueued_total,
+                pre_qs.queue_len,
+                pre_qs.processed_events_total,
+                pre_qs.failed_events_total,
+            ),
+            (1, 1, 0, 0)
+        );
+        let short_circuits_before = rag_rpc.event_short_circuit_count();
+
+        // Pick a TableId that routes to a healthy non-primary shard for EnsureTableAndUpsertPolicy.
+        let sibling_tid = (5000..5128)
+            .map(TableId)
+            .find(|tid| {
+                router
+                    .shard_for_key_healthy(&tid.0.to_be_bytes())
+                    .is_ok_and(|s| s.shard_id != primary_shard.shard_id)
+            })
+            .expect("expected a TableId hashing to a healthy non-primary shard");
+
+        // Fence Shard 0 so healthy_shards().first() shifts to a healthy sibling shard.
+        assert!(router.fence_replica(primary_shard.replica_id, "simulated primary disk fault"));
+        let first_healthy = router
+            .healthy_shards()
+            .first()
+            .expect("healthy sibling shards must remain")
+            .shard_id;
+        assert_ne!(
+            first_healthy, primary_shard.shard_id,
+            "first healthy shard must have moved off Shard 0"
+        );
+
+        // step_primary_shard returns Ok(0) ("no progress, retry later") without consuming,
+        // acknowledging, or failing the queued item on Shard 0.
+        assert_eq!(table_router.step_auto_rag()?, 0);
+        assert_eq!(table_router.step_auto_rag()?, 0);
+        let fenced_qs = primary_before.auto_rag().queue_stats();
+        assert_eq!(
+            (
+                fenced_qs.enqueued_total,
+                fenced_qs.queue_len,
+                fenced_qs.processed_events_total,
+                fenced_qs.failed_events_total,
+            ),
+            (1, 1, 0, 0),
+            "step_primary_shard must not consume, ack, or drop queued items while Shard 0 is fenced"
+        );
+
+        // metadata_authority_engine and every Auto-RAG metadata RPC must fail closed with a retryable error.
+        let primary_err = table_router
+            .metadata_authority_engine()
+            .err()
+            .expect("metadata_authority_engine must fail closed while Shard 0 is fenced");
+        assert_retryable_unavailable(primary_err, "metadata_authority_engine");
+        assert_retryable_unavailable(
+            rag_rpc.handle(AutoRagRpcReq::ListPolicies).unwrap_err(),
+            "ListPolicies",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::GetStatus {
+                    policy_id: "pol-authority".into(),
+                })
+                .unwrap_err(),
+            "GetStatus",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::ListDlq { policy_id: None })
+                .unwrap_err(),
+            "ListDlq",
+        );
+        assert_retryable_unavailable(
+            rag_rpc.handle(AutoRagRpcReq::QueueStats).unwrap_err(),
+            "QueueStats",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::UpsertPolicy(policy_v2.clone()))
+                .unwrap_err(),
+            "UpsertPolicy(update)",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::UpsertPolicy(policy_fenced.clone()))
+                .unwrap_err(),
+            "UpsertPolicy(new)",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+                    table_id: sibling_tid,
+                    policy: policy_fenced.clone(),
+                })
+                .unwrap_err(),
+            "EnsureTableAndUpsertPolicy",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::DeletePolicy {
+                    policy_id: "pol-authority".into(),
+                })
+                .unwrap_err(),
+            "DeletePolicy",
+        );
+
+        // Emitting matching events while Shard 0 is fenced must fail closed (never acked or short-circuited).
+        for &(evt_id, key, ts, _) in &pending_objects[1..] {
+            assert_retryable_unavailable(
+                rag_rpc
+                    .handle(AutoRagRpcReq::EnqueueEvent {
+                        event: make_put_event(evt_id, "kb-docs", key, ts),
+                        dataset_hint_id: None,
+                    })
+                    .unwrap_err(),
+                evt_id,
+            );
+        }
+        assert_eq!(
+            rag_rpc.event_short_circuit_count(),
+            short_circuits_before,
+            "matching events must never be short-circuited while Shard 0 is fenced"
+        );
+        assert_retryable_unavailable(
+            rag_rpc.handle(AutoRagRpcReq::DrainNow).unwrap_err(),
+            "DrainNow",
+        );
+        assert_eq!(table_router.step_auto_rag()?, 0);
+        let fenced_qs_after = primary_before.auto_rag().queue_stats();
+        assert_eq!(
+            (
+                fenced_qs_after.enqueued_total,
+                fenced_qs_after.queue_len,
+                fenced_qs_after.processed_events_total,
+                fenced_qs_after.failed_events_total,
+            ),
+            (1, 1, 0, 0),
+            "Shard 0 queue must remain untouched across fenced RPCs and step retries"
+        );
+
+        // Zero metadata, queue, DLQ, table, or chunk writes may have landed on any healthy sibling shard.
+        for rt in table_router.all_shard_engines()? {
+            assert!(
+                rt.auto_rag().list_policies_masked()?.is_empty(),
+                "sibling shard must contain 0 Auto-RAG policies while primary is fenced"
+            );
+            assert!(
+                rt.auto_rag().list_dlq(None)?.is_empty(),
+                "sibling shard must contain 0 Auto-RAG DLQ entries while primary is fenced"
+            );
+            let sib_qs = rt.auto_rag().queue_stats();
+            assert_eq!(
+                (
+                    sib_qs.enqueued_total,
+                    sib_qs.queue_len,
+                    sib_qs.processed_events_total,
+                    sib_qs.failed_events_total,
+                ),
+                (0, 0, 0, 0),
+                "sibling shard must receive 0 Auto-RAG queue activity while primary is fenced"
+            );
+        }
+        assert!(
+            table_router.get_table_schema(sibling_tid).is_err(),
+            "EnsureTableAndUpsertPolicy must not create target table on sibling when primary is fenced"
+        );
+        for &(_, key, _, _) in &pending_objects {
+            assert_eq!(
+                query_indexed_chunks(&table_router, target_tid, "kb-docs", key)?,
+                0,
+                "no chunks may be indexed for {key} while Shard 0 is fenced"
+            );
+        }
+
+        table_router.shutdown();
+    }
+
+    // Restore Shard 0 (reopen all K=4 shards): original canonical state is intact, every event is
+    // processed exactly once, and no sibling shard holds any Auto-RAG metadata.
+    {
+        let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
+        assert_eq!(router.primary_shard().shard_id, 0);
+        let authority_after = table_router.metadata_authority_engine()?;
+        authority_after
+            .auto_rag()
+            .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
+
+        let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(p) => p,
+            other => panic!("unexpected list resp after recovery: {other:?}"),
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].policy_id, "pol-authority");
+        assert_eq!(listed[0].chunk_tokens, 64);
+
+        let status_before_retry = match rag_rpc.handle(AutoRagRpcReq::GetStatus {
+            policy_id: "pol-authority".into(),
+        })? {
+            AutoRagRpcResp::Status(Some(s)) => s,
+            other => panic!("unexpected status resp after recovery: {other:?}"),
+        };
+        assert_eq!(status_before_retry.stats.indexed_objects, 0);
+        assert!(status_before_retry.dlq_entries.is_empty());
+
+        // Deliver the un-acked matching events after Shard 0 recovers and step via step_primary_shard.
+        for &(evt_id, key, ts, _) in &pending_objects {
+            rag_rpc.handle(AutoRagRpcReq::EnqueueEvent {
+                event: make_put_event(evt_id, "kb-docs", key, ts),
+                dataset_hint_id: None,
+            })?;
+        }
+        assert_eq!(table_router.step_auto_rag()?, pending_objects.len());
+        assert_eq!(table_router.step_auto_rag()?, 0);
+
+        let status_after = match rag_rpc.handle(AutoRagRpcReq::GetStatus {
+            policy_id: "pol-authority".into(),
+        })? {
+            AutoRagRpcResp::Status(Some(s)) => s,
+            other => panic!("unexpected status resp after stepping: {other:?}"),
+        };
+        assert_eq!(
+            status_after.stats.indexed_objects,
+            pending_objects.len() as u64,
+            "every matching event must be processed exactly once after Shard 0 recovery"
+        );
+        assert_eq!(status_after.stats.failed_events, 0);
+        assert!(status_after.dlq_entries.is_empty());
+
+        let qstats_after = match rag_rpc.handle(AutoRagRpcReq::QueueStats)? {
+            AutoRagRpcResp::QueueStats(s) => s,
+            other => panic!("unexpected queue stats after stepping: {other:?}"),
+        };
+        assert_eq!(qstats_after.enqueued_total, pending_objects.len() as u64);
+        assert_eq!(
+            qstats_after.processed_events_total,
+            pending_objects.len() as u64
+        );
+        assert_eq!(qstats_after.failed_events_total, 0);
+        assert_eq!(qstats_after.queue_len, 0);
+
+        let mut total_chunks = 0u64;
+        for &(_, key, _, _) in &pending_objects {
+            let count = query_indexed_chunks(&table_router, target_tid, "kb-docs", key)?;
+            assert!(
+                count >= 1,
+                "expected indexed chunks on non-primary shard for {key}"
+            );
+            total_chunks += count as u64;
+        }
+        assert_eq!(total_chunks, status_after.stats.indexed_chunks);
+
+        rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v2))?;
+        let updated = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(p) => p,
+            other => panic!("unexpected list resp after update: {other:?}"),
+        };
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].chunk_tokens, 256);
+
+        let mut total_policies = 0usize;
+        for rt in table_router.all_shard_engines()? {
+            let policies = rt.auto_rag().list_policies_masked()?;
+            total_policies += policies.len();
+            if !Arc::ptr_eq(&rt, &authority_after) {
+                assert!(
+                    policies.is_empty(),
+                    "sibling shard must have 0 Auto-RAG policies after recovery"
+                );
+                assert!(
+                    rt.auto_rag().list_dlq(None)?.is_empty(),
+                    "sibling shard must have 0 Auto-RAG DLQ entries after recovery"
+                );
+                let sib_qs = rt.auto_rag().queue_stats();
+                assert_eq!(
+                    (
+                        sib_qs.enqueued_total,
+                        sib_qs.queue_len,
+                        sib_qs.processed_events_total,
+                        sib_qs.failed_events_total,
+                    ),
+                    (0, 0, 0, 0),
+                    "sibling shard must have 0 Auto-RAG queue activity after recovery"
+                );
+            }
+        }
+        assert_eq!(total_policies, 1);
 
         table_router.shutdown();
     }

@@ -263,9 +263,10 @@ impl ObjectCloning for MicroStoreObjectRouter {
     fn max_bytes(&self) -> u64 {
         self.router
             .healthy_shards()
-            .first()
-            .and_then(|shard| self.resolve_service(shard).ok())
-            .and_then(|svc| svc.cloning().map(|c| c.max_bytes()))
+            .iter()
+            .filter_map(|shard| self.resolve_service(shard).ok())
+            .filter_map(|svc| svc.cloning().map(|c| c.max_bytes()))
+            .min()
             .unwrap_or(u64::MAX)
     }
 

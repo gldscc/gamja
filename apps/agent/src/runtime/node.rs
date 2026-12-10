@@ -202,11 +202,16 @@ impl AgentNode {
         (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().runtime().clone())
     }
 
+    /// Return the sole shard `TableRuntime` on single-shard nodes; multi-shard callers must route
+    /// explicitly through [`Self::table_router`].
     pub fn table_runtime(&self) -> Option<Arc<TableRuntime>> {
+        if self.data.microstore.shards().len() != 1 {
+            return None;
+        }
         self.data
             .table_router
             .as_ref()
-            .and_then(|r| r.primary_engine().ok())
+            .and_then(|r| r.all_shard_engines().ok()?.pop())
     }
 
     pub fn shield_detector(&self) -> &Arc<pool::shield::ShieldDetector> {
