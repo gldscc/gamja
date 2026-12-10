@@ -3,11 +3,20 @@
 //! a visible catalog row always makes a repeated create a `Conflict`.
 
 use super::*;
+use crate::branch::BranchOverlayView;
 use contracts::{
-    branch::{BranchScope, BranchStatus, CreateBranchReq},
+    branch::{
+        BranchScope, BranchStatus, CreateBranchReq, DeleteBranchReq, MergeBranchReq, MergeStrategy,
+    },
     storage::{KvBatchOp, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
 };
-use std::{path::Path, sync::atomic::AtomicU8};
+use std::{
+    path::Path,
+    sync::{
+        Barrier,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize},
+    },
+};
 use volume::{KvOp, Store};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -402,6 +411,249 @@ fn duplicate_create_conflicts_for_every_published_mode_without_mutating_state() 
         assert_eq!(proj.get_projection(&pid)?, created);
         assert_eq!(staged_rows(&pool, &pid)?, rows);
         assert!(assert_visible_implies_usable(&pool, &pid)?);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum MidStagingAction {
+    DeleteBranch,
+    MergeBranch,
+}
+
+struct MidStagingBranchHook {
+    store: Arc<Store>,
+    branch_id: BranchId,
+    action: MidStagingAction,
+    trigger_on_batch: usize,
+    staging_batches: AtomicUsize,
+    publish_attempts: AtomicUsize,
+    triggered: AtomicBool,
+}
+
+impl KvDurabilityPort for MidStagingBranchHook {
+    fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        let ops = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+        let publishes = ops
+            .iter()
+            .any(|op| matches!(op, KvBatchOp::Put(k, _) if k.starts_with(keys::PROJ_PREFIX)));
+        let stages = ops
+            .iter()
+            .any(|op| matches!(op, KvBatchOp::Put(k, _) if k.starts_with(keys::PROJ_INODE_PREFIX)));
+        if publishes {
+            self.publish_attempts.fetch_add(1, Ordering::SeqCst);
+        } else if stages {
+            let batch_no = self.staging_batches.fetch_add(1, Ordering::SeqCst) + 1;
+            if batch_no == self.trigger_on_batch && !self.triggered.swap(true, Ordering::SeqCst) {
+                let branches = BranchStore::new(Arc::clone(&self.store));
+                match self.action {
+                    MidStagingAction::DeleteBranch => branches.delete_branch(&DeleteBranchReq {
+                        branch_id: self.branch_id.clone(),
+                    })?,
+                    MidStagingAction::MergeBranch => {
+                        branches.merge_branch(&MergeBranchReq {
+                            source_branch: self.branch_id.clone(),
+                            target_branch: BranchId::main(),
+                            strategy: MergeStrategy::SourceWins,
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[test]
+fn branch_removed_or_merged_during_staging_aborts_publish_and_discards_staging() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("mid-staging-delete.img");
+    let pid = ProjectionId::parse("mid-del")?;
+    let branch_id = BranchId::parse("proj/mid-del")?;
+
+    // Subcase 1: branch is deleted after the first staging batch commits, before publish.
+    {
+        let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+        let hook = Arc::new(MidStagingBranchHook {
+            store: pool.raw_store(),
+            branch_id: branch_id.clone(),
+            action: MidStagingAction::DeleteBranch,
+            trigger_on_batch: 2,
+            staging_batches: AtomicUsize::new(0),
+            publish_attempts: AtomicUsize::new(0),
+            triggered: AtomicBool::new(false),
+        });
+        let proj = pool
+            .projection_store()
+            .with_durability(Arc::clone(&hook) as Arc<dyn KvDurabilityPort>);
+        let req = cow_req("mid-del", "proj/mid-del", multi_batch_entries(&pool));
+        let err = proj.create_projection(&req).unwrap_err();
+        assert!(
+            matches!(err, Error::NotFound),
+            "expected NotFound, got {err:?}"
+        );
+        assert!(hook.triggered.load(Ordering::SeqCst));
+        assert!(hook.staging_batches.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            hook.publish_attempts.load(Ordering::SeqCst),
+            0,
+            "catalog publish must not run once the branch disappears"
+        );
+        assert!(!assert_visible_implies_usable(&pool, &pid)?);
+        assert_eq!(staged_rows(&pool, &pid)?, 0);
+        assert!(matches!(
+            BranchStore::new(pool.raw_store()).get_branch(&branch_id),
+            Err(Error::NotFound)
+        ));
+    }
+
+    // After reopen, state stays clean and a same-id retry recreates the branch and converges.
+    let pool = reopen(&img)?;
+    assert!(!assert_visible_implies_usable(&pool, &pid)?);
+    assert_eq!(staged_rows(&pool, &pid)?, 0);
+    let retry_req = cow_req("mid-del", "proj/mid-del", multi_batch_entries(&pool));
+    pool.projection_store().create_projection(&retry_req)?;
+    assert!(assert_visible_implies_usable(&pool, &pid)?);
+
+    // Subcase 2: branch transitions to Merged (non-Active) mid-staging.
+    let merge_pid = ProjectionId::parse("mid-merge")?;
+    let merge_branch_id = BranchId::parse("proj/mid-merge")?;
+    let hook = Arc::new(MidStagingBranchHook {
+        store: pool.raw_store(),
+        branch_id: merge_branch_id.clone(),
+        action: MidStagingAction::MergeBranch,
+        trigger_on_batch: 2,
+        staging_batches: AtomicUsize::new(0),
+        publish_attempts: AtomicUsize::new(0),
+        triggered: AtomicBool::new(false),
+    });
+    let proj = pool
+        .projection_store()
+        .with_durability(Arc::clone(&hook) as Arc<dyn KvDurabilityPort>);
+    let merge_req = cow_req("mid-merge", "proj/mid-merge", multi_batch_entries(&pool));
+    let err = proj.create_projection(&merge_req).unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref msg) if msg.contains("not active")),
+        "expected non-active Conflict, got {err:?}"
+    );
+    assert!(hook.triggered.load(Ordering::SeqCst));
+    assert_eq!(hook.publish_attempts.load(Ordering::SeqCst), 0);
+    assert!(!assert_visible_implies_usable(&pool, &merge_pid)?);
+    assert_eq!(staged_rows(&pool, &merge_pid)?, 0);
+    assert_eq!(
+        BranchStore::new(pool.raw_store())
+            .get_branch(&merge_branch_id)?
+            .status,
+        BranchStatus::Merged
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_branch_delete_during_staged_create_never_publishes_unusable_projection() -> Result<()>
+{
+    struct PublishRaceHook {
+        store: Arc<Store>,
+        branch_id: BranchId,
+        barrier: Arc<Barrier>,
+        trigger_on_batch: usize,
+        staging_batches: AtomicUsize,
+        signaled: AtomicBool,
+        publish_attempts: AtomicUsize,
+        publish_saw_usable_branch: AtomicBool,
+    }
+
+    impl KvDurabilityPort for PublishRaceHook {
+        fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+            let ops = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+            let publishes = ops
+                .iter()
+                .any(|op| matches!(op, KvBatchOp::Put(k, _) if k.starts_with(keys::PROJ_PREFIX)));
+            let stages = ops.iter().any(
+                |op| matches!(op, KvBatchOp::Put(k, _) if k.starts_with(keys::PROJ_INODE_PREFIX)),
+            );
+            if publishes {
+                self.publish_attempts.fetch_add(1, Ordering::SeqCst);
+                let meta = BranchStore::new(Arc::clone(&self.store)).get_branch(&self.branch_id)?;
+                assert_eq!(
+                    meta.status,
+                    BranchStatus::Active,
+                    "branch must still be Active at exact catalog publish commit time"
+                );
+                BranchOverlayView::open(Arc::clone(&self.store), &self.branch_id, None)?;
+                self.publish_saw_usable_branch.store(true, Ordering::SeqCst);
+            } else if stages {
+                let batch_no = self.staging_batches.fetch_add(1, Ordering::SeqCst) + 1;
+                if batch_no == self.trigger_on_batch && !self.signaled.swap(true, Ordering::SeqCst)
+                {
+                    self.barrier.wait();
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("concurrent-branch-delete.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+
+    for iter in 0..8usize {
+        let pid_str = format!("race-del-{iter}");
+        let branch_str = format!("proj/race-del-{iter}");
+        let pid = ProjectionId::parse(&pid_str)?;
+        let branch_id = BranchId::parse(&branch_str)?;
+        let barrier = Arc::new(Barrier::new(2));
+        let hook = Arc::new(PublishRaceHook {
+            store: pool.raw_store(),
+            branch_id: branch_id.clone(),
+            barrier: Arc::clone(&barrier),
+            trigger_on_batch: if iter % 2 == 0 { 1 } else { 2 },
+            staging_batches: AtomicUsize::new(0),
+            signaled: AtomicBool::new(false),
+            publish_attempts: AtomicUsize::new(0),
+            publish_saw_usable_branch: AtomicBool::new(false),
+        });
+        let proj = pool
+            .projection_store()
+            .with_durability(Arc::clone(&hook) as Arc<dyn KvDurabilityPort>);
+        let req = cow_req(&pid_str, &branch_str, multi_batch_entries(&pool));
+
+        let del_store = pool.raw_store();
+        let del_branch_id = branch_id.clone();
+        let del_barrier = Arc::clone(&barrier);
+        let del_handle = std::thread::spawn(move || {
+            del_barrier.wait();
+            BranchStore::new(del_store).delete_branch(&DeleteBranchReq {
+                branch_id: del_branch_id,
+            })
+        });
+
+        let create_res = proj.create_projection(&req);
+        let del_res = del_handle.join().expect("delete_branch thread panicked");
+        del_res?;
+        assert!(hook.signaled.load(Ordering::SeqCst));
+
+        match create_res {
+            Ok(_) => {
+                // Publish won the branch lock before delete_branch ran; the hook proved the
+                // branch was still Active and openable at the exact publish commit boundary.
+                assert_eq!(hook.publish_attempts.load(Ordering::SeqCst), 1);
+                assert!(hook.publish_saw_usable_branch.load(Ordering::SeqCst));
+            }
+            Err(err) => {
+                // delete_branch won first: create aborted before publishing and discarded staging.
+                assert!(
+                    matches!(err, Error::NotFound | Error::Conflict(_)),
+                    "unexpected error when branch deleted concurrently: {err:?}"
+                );
+                assert_eq!(hook.publish_attempts.load(Ordering::SeqCst), 0);
+                assert!(!assert_visible_implies_usable(&pool, &pid)?);
+                assert_eq!(staged_rows(&pool, &pid)?, 0);
+            }
+        }
     }
     Ok(())
 }

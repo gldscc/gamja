@@ -83,10 +83,12 @@ impl ProjectionStore {
     /// inodes referencing existing source chunk receipts.
     ///
     /// Publish order: the COW branch is made usable first, the inode tree is staged under the
-    /// invisible `\x82proj_inode/` prefix next, and the `\x82proj/` catalog row is written last.
-    /// A visible projection therefore always has a usable branch and a complete tree. The
-    /// catalog row is the single existence authority: any visible row (identical spec or not)
-    /// is a `Conflict`, while an unpublished attempt's staging is reconciled and rebuilt.
+    /// invisible `\x82proj_inode/` prefix next, and the `\x82proj/` catalog row is written last
+    /// while holding the branch catalog/overlay locks and re-verifying that the branch is still
+    /// `Active` and readable. A visible projection therefore always has a usable branch and a
+    /// complete tree at publication time. The catalog row is the single existence authority: any
+    /// visible row (identical spec or not) is a `Conflict`, while an unpublished attempt's
+    /// staging is reconciled and rebuilt.
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
         req.validate()?;
         let spec = &req.spec;
@@ -170,6 +172,23 @@ impl ProjectionStore {
         overlay::verify_readable(&self.store, &spec.mode)
     }
 
+    /// Re-verify that the projection's COW branch is still `Active` and opens through the
+    /// production read path. Caller must hold `branch::lock_catalog()` and
+    /// `branch::lock_overlay(branch_id)`.
+    fn verify_branch_usable(&self, spec: &MountProjectionSpec) -> Result<()> {
+        if let ProjectionMode::CowBranchOverlay { branch_id } = &spec.mode {
+            let snap = self.store.snapshot()?;
+            let existing = ::branch::view::get_branch_from_snapshot(&snap, branch_id)?;
+            if existing.status != BranchStatus::Active {
+                return Err(Error::Conflict(
+                    format!("branch '{branch_id}' is not active").into(),
+                ));
+            }
+            drop(snap);
+        }
+        overlay::verify_readable(&self.store, &spec.mode)
+    }
+
     /// Stage the inode tree, then publish the catalog row as the final (or only) batch.
     fn stage_and_publish(
         &self,
@@ -200,7 +219,7 @@ impl ProjectionStore {
                     .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice())),
             );
             ops.push(KvOp::Put(meta_key, encoded_ref));
-            return self.commit_publish(&ops);
+            return self.commit_publish(spec, &ops);
         }
 
         loop {
@@ -219,10 +238,30 @@ impl ProjectionStore {
                 .next_batch(max_ops, max_bytes, &mut batch)
                 .map_err(PublishFailure::BeforePublish)?;
         }
-        self.commit_publish(&[KvOp::Put(meta_key, encoded_ref)])
+        self.commit_publish(spec, &[KvOp::Put(meta_key, encoded_ref)])
     }
 
-    fn commit_publish(&self, ops: &[KvOp<'_>]) -> std::result::Result<(), PublishFailure> {
+    fn commit_publish(
+        &self,
+        spec: &MountProjectionSpec,
+        ops: &[KvOp<'_>],
+    ) -> std::result::Result<(), PublishFailure> {
+        // Serialize COW catalog publication with branch lifecycle mutations (`lock_catalog` ->
+        // `lock_overlay`, matching `BranchStore::delete_branch`, `BranchStore::merge_branch`,
+        // and `WormLockStore`) so a concurrent branch deletion or merge cannot make the branch
+        // unusable before the `\x82proj/` catalog row commits.
+        //
+        // Lock order: `PROJECTION_CATALOG_LOCKS` -> `BRANCH_CATALOG_LOCK` -> `BRANCH_OVERLAY_LOCKS`.
+        let _branch_guards = match &spec.mode {
+            ProjectionMode::ReadOnly => None,
+            ProjectionMode::CowBranchOverlay { branch_id } => {
+                let catalog_guard = crate::branch::lock_catalog();
+                let overlay_guard = crate::branch::lock_overlay(branch_id);
+                self.verify_branch_usable(spec)
+                    .map_err(PublishFailure::BeforePublish)?;
+                Some((catalog_guard, overlay_guard))
+            }
+        };
         self.commit_durable_kv_ops(ops).map_err(|failure| {
             if failure.may_be_durable() {
                 PublishFailure::Uncertain(failure.into_error())
