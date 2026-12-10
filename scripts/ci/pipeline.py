@@ -7,7 +7,7 @@ Subcommands:
                    archive per `test (N)` job, no Rust compilation in any `test (N)` job).
   plan             Print the LPT plan for the five `test (N)` jobs, or one job with --job (from
                    the plan the `build` job shipped with --plan-file).
-  build-archive    Compile every workspace test binary and MSA binary ONCE (the `build` job), then
+  build-archive    Compile selected test and spawn binaries ONCE (the `build` job), then
                    archive each `test (N)` job's binaries into its own nextest archive from the
                    LPT plan and prove every test binary landed exactly where the plan runs it.
   run-job          Run one `test (N)` job from its shard archive: its crate units (whole packages
@@ -22,6 +22,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import ast
 import glob
 import json
 import os
@@ -34,6 +35,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
+
+import affected
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 TIMINGS_PATH = REPO_ROOT / "scripts" / "ci" / "timings.json"
@@ -162,11 +165,15 @@ DOWNLOAD_STEP = "Download this job's shard archive, plan and runtime files"
 # and staged binaries across the tar stream.
 ARCHIVE_ZSTD_LEVEL = 6
 ARCHIVE_ZSTD_ARGS: tuple[str, ...] = ("--zstd-level", str(ARCHIVE_ZSTD_LEVEL), "--zstd-long")
-CI_BINS_DIR = "target/ci-bins"  # plain `cargo build --bins` copies, archived via ARCHIVE_INCLUDES
+CI_CARGO_PROFILE = "ci"
+CI_TARGET_DIR = f"target/{CI_CARGO_PROFILE}"
+CI_BINS_DIR = "target/ci-bins"  # test-graph binaries staged for deploy and metrics
+ARCHIVE_COMPILE_RE = re.compile(r"^\s*Compiling\s")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 UI_DIST_DIRS = ("crates/dashboard/ui/dist-user", "crates/dashboard/ui/dist-admin")
 
 # Tokens that mean Rust compilation; none may appear in the `test` job or in run-job commands.
-COMPILE_TOKENS = ("cargo build", "cargo test", "cargo nextest archive", "cargo clippy", "sccache", "RUSTC_WRAPPER")
+COMPILE_TOKENS = ("cargo build", "cargo test", "cargo nextest archive", "cargo nextest list", "cargo clippy", "sccache", "RUSTC_WRAPPER")
 # Compiler-cache write authority and compile fingerprint (#976). CACHE_WRITE_ENV is defined once
 # in the workflow `env:` as CACHE_WRITE_EXPR; every `actions/cache/save` step is gated on
 # CACHE_WRITE_GUARD, and combined restore+save `actions/cache` steps may not hold compiler
@@ -179,10 +186,10 @@ COMPILER_CACHE_MARKERS = ("target", "sccache")
 BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
 COMPILE_JOBS = ("lint", "build")
 # Lint scope (#976): `affected.py ci-scope` picks the clippy crate set and the console audit gate.
-LINT_SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
-LINT_SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
-LINT_CLIPPY_CMD = 'cmds+=(--cmd "clippy=cargo clippy --locked ${CLIPPY_SCOPE} --all-targets -- -D warnings")'
-FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=lld"', "CARGO_INCREMENTAL": '"0"'}
+SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
+SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
+LINT_CLIPPY_CMD = f'cmds+=(--cmd "clippy=cargo clippy --locked --profile {CI_CARGO_PROFILE} ${{CLIPPY_SCOPE}} --all-targets -- -D warnings")'
+FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=mold"', "CARGO_INCREMENTAL": '"0"'}
 FINGERPRINT_VAR_RE = re.compile(
     r"\b(RUSTFLAGS|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTUP_TOOLCHAIN"
     r"|CARGO_PROFILE_[A-Z0-9_]+)\s*[:=]"
@@ -208,9 +215,7 @@ METRICS_PACKAGE = "bench"
 METRICS_BINARY = "ci_metrics"
 METRICS_TEST_FILTER = f"package({METRICS_PACKAGE}) & binary({METRICS_BINARY})"
 
-# Plain `cargo build --workspace --bins` outputs the `build` job stages into CI_BINS_DIR (the
-# workspace test build later re-links some of them with dev-dependency features) for deploy.py
-# and metrics.py.
+# Executables from the single CI test graph staged for deploy.py and metrics.py.
 STAGED_BINARIES: tuple[str, ...] = (
     "gamja",
     "gamja-controller",
@@ -239,7 +244,7 @@ STAGED_BINARIES: tuple[str, ...] = (
 # (`sibling_bin`), and the deploy and metrics units read the CI_BINS_DIR copies. RUNTIME_FILES are workspace-relative
 # directories copied into the shard overlay: the dashboard tests read the UI dist at runtime.
 ARCHIVE_INCLUDES: dict[str, tuple[str, ...]] = {
-    "gamja": tuple(f"debug/{b}" for b in STAGED_BINARIES if b != "gamja-ci-metrics"),
+    "gamja": tuple(f"{CI_TARGET_DIR.removeprefix('target/')}/{b}" for b in STAGED_BINARIES if b != "gamja-ci-metrics"),
     DEPLOY_UNIT: (CI_BINS_DIR.removeprefix("target/"),),
     METRICS_UNIT: (CI_BINS_DIR.removeprefix("target/"),),
 }
@@ -328,11 +333,37 @@ def rustc_guard_env(base: dict[str, str], guard_dir: pathlib.Path) -> dict[str, 
 # --------------------------------------------------------------------------- workspace
 
 
-def workspace_packages(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
+def workspace_metadata(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
     out = subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=repo_root, text=True
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=repo_root, text=True
     )
-    return {pkg["name"] for pkg in json.loads(out)["packages"]}
+    return json.loads(out)
+
+
+def workspace_packages(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
+    return {pkg["name"] for pkg in workspace_metadata(repo_root)["packages"]}
+
+
+def validate_staged_binary_targets(metadata: dict[str, Any]) -> list[str]:
+    owners = {
+        target["name"]: pkg
+        for pkg in metadata["packages"]
+        for target in pkg["targets"]
+        if "bin" in target["kind"]
+    }
+    errors = []
+    staged_owners = set()
+    for binary in STAGED_BINARIES:
+        owner = owners.get(binary)
+        if owner is None:
+            errors.append(f"staged binary {binary} has no Cargo binary target")
+        else:
+            staged_owners.add(owner["name"])
+            if not any("test" in t["kind"] for t in owner["targets"]):
+                errors.append(f"staged binary {binary}: package {owner['name']} needs an integration-test target")
+    if staged_owners != set(affected.MSA_BIN_PACKAGES):
+        errors.append("staged binary package owners must match the spawn-edge table in affected.py")
+    return errors
 
 
 def validate_crate_groups(
@@ -364,6 +395,17 @@ def validate_crate_groups(
 
 def load_timings(path: pathlib.Path = TIMINGS_PATH) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def scoped_timings(timings: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
+    """Select only the units in the affected.py job output; never rederive scope."""
+    packages = scope["packages"]
+    fixed = scope["fixed_units"]
+    return {
+        **timings,
+        "units": {p: timings["units"][p] for p in packages},
+        "fixed_units": {u: timings["fixed_units"][u] for u in fixed},
+    }
 
 
 PROFILES = ("fast", "durability")
@@ -552,6 +594,7 @@ def verify_partitions(
     packages: set[str],
     timings: dict[str, Any],
     max_spread: float = MAX_SPREAD,
+    *, fixed_units: set[str] | None = None,
 ) -> list[str]:
     """Prove that the test jobs together run exactly the unsharded workspace test set.
 
@@ -596,7 +639,11 @@ def verify_partitions(
             errors.append(f"package `{pkg}` not packed into any test job")
         elif n < 2 or got != sorted(f"{pkg}:{k}/{n}" for k in range(1, n + 1)):
             errors.append(f"package `{pkg}` is not covered exactly once (units {got})")
-    uncovered = sorted(set(FIXED_UNITS) - set(owner))
+    expected_fixed = set(FIXED_UNITS) if fixed_units is None else fixed_units
+    uncovered = sorted(expected_fixed - set(owner))
+    extra = sorted((set(covers) - packages) | ((set(owner) & set(FIXED_UNITS)) - expected_fixed))
+    if extra:
+        errors.append(f"out-of-scope units packed into test jobs: {', '.join(extra)}")
     if uncovered:
         errors.append(f"fixed units not packed into any test job: {', '.join(uncovered)}")
     if plan["spread"] > max_spread:
@@ -719,15 +766,16 @@ def archive_owners(plan: dict[str, Any]) -> dict[str, list[int]]:
 
 
 def archive_partition_errors(
-    plan: dict[str, Any], built: dict[str, str], archived: list[set[str]]
+    plan: dict[str, Any], built: dict[str, str], archived: list[set[str]],
+    *, build_only: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     """Prove the shard archives partition the built test binaries along `plan`.
 
-    `built` maps every workspace test binary id to its binary name (`nextest list --list-type
+    `built` maps every compiled test binary id to its binary name (`nextest list --list-type
     binaries-only`); `archived[j-1]` is the binary ids in test (j)'s archive. Every binary must
     sit in exactly the archives of the jobs that run it (`archive_owners`): exactly one for a
     whole package or the metrics binary, each of the N jobs for a split package; no archive may
-    hold a binary that was not built.
+    hold a binary that was not built. Build-only spawn packages may be omitted, never archived.
     """
     errors: list[str] = []
     if len(archived) != len(plan["assignments"]):
@@ -737,7 +785,7 @@ def archive_partition_errors(
         key = binary_archive_key(binary_id, built[binary_id])
         expected = owners.get(key, [])
         got = [j for j, ids in enumerate(archived, start=1) if binary_id in ids]
-        if not expected:
+        if not expected and key not in build_only:
             errors.append(f"test binary `{binary_id}` ({key}) is run by no test job")
         elif got != expected:
             errors.append(f"test binary `{binary_id}` ({key}) archived in jobs {got}, plan runs it in {expected}")
@@ -914,7 +962,13 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             "workflow `env` (debug info in Cargo.toml profiles)"
         )
     blocks = job_blocks(ci_yml_text)
+    if re.search(r"\blld\b", ci_yml_text):
+        errors.append("ci.yml must use mold, never lld")
     for job_id in COMPILE_JOBS:
+        block = blocks.get(job_id, "")
+        if not any("sudo apt-get install -y --no-install-recommends mold" in step and "mold --version" in step
+                   for _, step in workflow_steps(block)):
+            errors.append(f"ci.yml compiling job `{job_id}` must install and verify mold")
         if not re.search(r"^      RUSTC_WRAPPER:\s*sccache\s*$", blocks.get(job_id, ""), re.MULTILINE):
             errors.append(f"ci.yml compiling job `{job_id}` must set `RUSTC_WRAPPER: sccache`")
     toolchains = set(re.findall(r"uses:\s*dtolnay/rust-toolchain@(\S+)", ci_yml_text))
@@ -939,7 +993,7 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     if nested:
         errors.append(f"ci.yml jobs must not call reusable workflows (nested checks): {', '.join(nested)}")
     total = sum(n for n in counts.values() if n > 0)
-    if total > PR_JOB_CAP:
+    if total != PR_JOB_CAP:
         errors.append(f"ci.yml expands to {total} checks on a PR run, cap is {PR_JOB_CAP}")
 
     for job_id, name in PR_JOBS.items():
@@ -947,12 +1001,17 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         if name is not None and not re.search(rf"^    name:\s*{re.escape(name)}\s*$", block, re.MULTILINE):
             errors.append(f"ci.yml job `{job_id}` must keep check name `{name}`")
 
-    # Shared build: compiled once, at t=0, handed to every test job (#934).
+    # Shared build: scope comes from fmt, compiled once and handed to every test job.
     build = blocks.get("build", "")
     if "scripts/ci/pipeline.py build-archive" not in build:
         errors.append("ci.yml `build` must run `scripts/ci/pipeline.py build-archive`")
-    if re.search(r"^    needs:", build, re.MULTILINE):
-        errors.append("ci.yml `build` must start at t=0 (no `needs:`)")
+    if not re.search(r"^    needs:\s*\[fmt\]\s*$", build, re.MULTILINE):
+        errors.append("ci.yml `build` must need [fmt], the shared scope producer")
+    for token in COMPILE_TOKENS:
+        if token.startswith("cargo ") and token in build:
+            errors.append(f"ci.yml `build` must compile only via build-archive (found `{token}`)")
+    if "CI_SCOPE: ${{ needs.fmt.outputs.scope }}" not in build or '--scope "$CI_SCOPE"' not in build:
+        errors.append("ci.yml `build` must consume the shared affected scope output")
 
     test = blocks.get("test", "")
     if re.search(r"^    name:", test, re.MULTILINE):
@@ -973,7 +1032,8 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
             errors.append(f"ci.yml `test` must not compile Rust (found `{token}`)")
 
     downloads = _action_steps(ci_yml_text, "actions/download-artifact")
-    if not re.search(rf"- name: {re.escape(DOWNLOAD_STEP)}\n\s+uses: actions/download-artifact@", ci_yml_text):
+    if not any(f"- name: {DOWNLOAD_STEP}" in step and "uses: actions/download-artifact@" in step
+               for _, step in workflow_steps(ci_yml_text)):
         errors.append(f"ci.yml `test` must download its shard in the step named `{DOWNLOAD_STEP}` (measure reads its span)")
     if (
         len(downloads) != 1
@@ -1011,13 +1071,21 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml `review-signal` must keep its stale-head guard")
 
     fmt = blocks.get("fmt", "")
+    for needle in (SCOPE_PR, SCOPE_FULL, "scope: ${{ steps.scope.outputs.scope }}"):
+        if needle not in fmt:
+            errors.append(f"ci.yml `fmt` must produce shared scope: `{needle}`")
+    if ci_yml_text.count("scripts/ci/affected.py ci-scope") != 2 or "git diff" in build or "git diff" in test:
+        errors.append("ci.yml must compute affected scope once, in fmt")
+    if "needs.build.outputs.active_jobs" not in test:
+        errors.append("ci.yml `test` must consume the build's scoped job plan")
     if "cargo fmt --all --check" not in fmt:
         errors.append("ci.yml `fmt` must run `cargo fmt --all --check`")
     lint = blocks.get("lint", "")
     for needle in (
         "scripts/ci/pipeline.py parallel",
-        LINT_SCOPE_PR,
-        LINT_SCOPE_FULL,
+        "CLIPPY_SCOPE: ${{ needs.fmt.outputs.clippy_scope }}",
+        "RUN_CONSOLE: ${{ needs.fmt.outputs.console }}",
+        "RUN_SMOKE: ${{ needs.fmt.outputs.smoke }}",
         LINT_CLIPPY_CMD,
         "bash scripts/ci/dag.sh",
         "python3 scripts/ci/pipeline.py check-workflow",
@@ -1029,6 +1097,16 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     ):
         if needle not in lint:
             errors.append(f"ci.yml `lint` must run `{needle}`")
+    if not re.search(r"^    needs:\s*\[fmt\]\s*$", lint, re.MULTILINE) or "git diff" in lint:
+        errors.append("ci.yml `lint` must consume the shared scope, not re-derive it")
+    for token in ("cargo build", "cargo test", "cargo nextest list", "cargo nextest archive"):
+        if token in lint:
+            errors.append(f"ci.yml `lint` must not add an unscoped compile command: `{token}`")
+    for job_id, block in blocks.items():
+        if job_id not in (*COMPILE_JOBS, "test"):
+            for token in COMPILE_TOKENS:
+                if token.startswith("cargo ") and token in block:
+                    errors.append(f"ci.yml `{job_id}` must not compile Rust (found `{token}`)")
     if lint.count("cargo clippy") != 1:
         errors.append("ci.yml `lint` must run exactly one clippy, scoped by `affected.py ci-scope`")
     # Compiled output is shared only through sccache (#976): a cached cargo target dir (the
@@ -1104,25 +1182,77 @@ def _toml_section(toml_text: str, header: str) -> str:
     return rest[: nxt.start()] if nxt else rest
 
 
-def validate_archive_profile(cargo_toml_text: str) -> list[str]:
-    """Keep panic file:line backtraces while bounding test-archive debuginfo (#976)."""
+def validate_ci_profile(cargo_toml_text: str) -> list[str]:
+    """Host CI must use the debuginfo-free ci profile without changing local dev."""
     errors: list[str] = []
+    ci = _toml_section(cargo_toml_text, f"profile.{CI_CARGO_PROFILE}")
+    if not re.search(r'^\s*inherits\s*=\s*"dev"\s*(#.*)?$', ci, re.MULTILINE):
+        errors.append('Cargo.toml `[profile.ci]` must set `inherits = "dev"`')
+    if not re.search(r"^\s*debug\s*=\s*0\s*(#.*)?$", ci, re.MULTILINE):
+        errors.append('Cargo.toml `[profile.ci]` must set `debug = 0`')
     dev = _toml_section(cargo_toml_text, "profile.dev")
     if not re.search(r'^\s*debug\s*=\s*"line-tables-only"\s*(#.*)?$', dev, re.MULTILINE):
-        errors.append(
-            'Cargo.toml `[profile.dev]` must set `debug = "line-tables-only"` '
-            "(keep backtrace file:line, never 0 or full)"
-        )
+        errors.append('Cargo.toml `[profile.dev]` must keep `debug = "line-tables-only"`')
     dev_deps = _toml_section(cargo_toml_text, 'profile.dev.package."*"')
-    if not re.search(r"^\s*debug\s*=\s*(false|0)\s*(#.*)?$", dev_deps, re.MULTILINE):
-        errors.append('Cargo.toml `[profile.dev.package."*"]` must set `debug = false`')
-    test_sec = _toml_section(cargo_toml_text, "profile.test")
-    m = re.search(r"^\s*debug\s*=\s*(.+?)\s*(#.*)?$", test_sec, re.MULTILINE)
-    if m and m.group(1).strip() != '"line-tables-only"':
-        errors.append(
-            f'Cargo.toml `[profile.test]` must inherit or set `debug = "line-tables-only"`, '
-            f"got `{m.group(1).strip()}`"
-        )
+    if not re.search(r"^\s*debug\s*=\s*false\s*(#.*)?$", dev_deps, re.MULTILINE):
+        errors.append('Cargo.toml `[profile.dev.package."*"]` must keep `debug = false`')
+    return errors
+
+
+def validate_build_commands(pipeline_text: str, audit_text: str) -> list[str]:
+    """Pin one compiling graph and require the archive phases to reject any compilation.
+
+    Inspect the actual command AST rather than counting comments or wrapper invocations.
+    """
+    errors: list[str] = []
+    functions = {n.name: n for n in ast.parse(pipeline_text).body if isinstance(n, ast.FunctionDef)}
+    build = functions["cmd_build_archive"]
+    calls = [
+        n for n in ast.walk(build) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "phase" and isinstance(n.func.value, ast.Name) and n.func.value.id == "runner"
+    ]
+    modes: list[str] = []
+    for call in calls:
+        cmd = call.args[1]
+        if not isinstance(cmd, ast.List) or len(cmd.elts) < 4:
+            continue
+        prefix = cmd.elts[:3]
+        if not all(isinstance(n, ast.Constant) for n in prefix):
+            continue
+        if [n.value for n in prefix[:2]] != ["cargo", "nextest"]:
+            continue
+        mode = prefix[2].value
+        modes.append(mode)
+        if not (isinstance(cmd.elts[3], ast.Starred) and isinstance(cmd.elts[3].value, ast.Name)
+                and cmd.elts[3].value.id == "graph"):
+            errors.append("build-archive list and archive must use the same CI Cargo graph")
+        if mode == "archive" and not any(
+            kw.arg == "forbid_compile" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in call.keywords
+        ):
+            errors.append("build-archive must forbid compilation in every shard archive phase")
+    if sorted(modes) != ["archive", "list"] or len(calls) != 2 or sum(
+        isinstance(n, ast.Constant) and n.value == "cargo" for n in ast.walk(build)
+    ) != 2:
+        errors.append("build-archive must use exactly one compiling cargo nextest list and fresh shard archives")
+    graph = next((n.value for n in ast.walk(build) if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "graph" for t in n.targets)), None)
+    if not isinstance(graph, ast.List) or not any(
+        isinstance(a, ast.Constant) and a.value == "--cargo-profile"
+        and isinstance(b, ast.Name) and b.id == "CI_CARGO_PROFILE"
+        for a, b in zip(graph.elts, graph.elts[1:])
+    ):
+        errors.append("build-archive must compile with --cargo-profile CI_CARGO_PROFILE")
+    archive_runner = functions["_run_prefixed"]
+    if not any(isinstance(n, ast.Name) and n.id == "ARCHIVE_COMPILE_RE" for n in ast.walk(archive_runner)):
+        errors.append("archive runner must reject Cargo Compiling output")
+    if 'CI_PROFILE="$(python3 scripts/ci/pipeline.py ci-profile)"' not in audit_text or (
+        'local path="${TARGET_DIR}/${CI_PROFILE}/${bin}"' not in audit_text
+    ):
+        errors.append("console_binary_audit.sh must read its target-profile directory from pipeline.py")
+    for command in ("cargo clippy", "cargo build"):
+        if f'{command} --locked --profile "${{CI_PROFILE}}"' not in audit_text:
+            errors.append(f"console_binary_audit.sh must use the CI profile for {command}")
     return errors
 
 
@@ -1150,6 +1280,8 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
                 "smoke_edge.sh must mount an isolated CARGO_HOME at /cargo-home, not /usr/local/cargo/registry"
             )
     for cmd in cargo_runs:
+        if re.search(r'(?:-e|--env)(?:\s+|=)["\']?RUSTFLAGS(?:\b|=)', cmd):
+            errors.append("smoke_edge.sh must not inherit host RUSTFLAGS in its ci-smoke container")
         if not re.search(r"--user\b", cmd):
             errors.append("smoke_edge.sh `docker run ... cargo build` must pass `--user` (no root container writes)")
         if "-e CARGO_HOME=/cargo-home" not in cmd or ":/cargo-home" not in cmd:
@@ -1174,11 +1306,13 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
 
 def cmd_check_workflow(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo_root).resolve()
-    packages = workspace_packages(repo_root)
+    metadata = workspace_metadata(repo_root)
+    packages = {pkg["name"] for pkg in metadata["packages"]}
     timings = load_timings(repo_root / "scripts" / "ci" / "timings.json")
     plan = plan_test_jobs(timings)
     errors: list[str] = []
     errors.extend(validate_crate_groups(packages))
+    errors.extend(validate_staged_binary_targets(metadata))
     errors.extend(verify_partitions(plan, packages, timings))
     nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
     errors.extend(
@@ -1193,7 +1327,11 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     cargo_toml = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
     errors.extend(validate_workflow_ssot(ci_yml))
     errors.extend(validate_smoke_isolation(ci_yml, smoke_edge))
-    errors.extend(validate_archive_profile(cargo_toml))
+    errors.extend(validate_ci_profile(cargo_toml))
+    errors.extend(validate_build_commands(
+        (repo_root / "scripts/ci/pipeline.py").read_text(encoding="utf-8"),
+        (repo_root / "scripts/ci/console_binary_audit.sh").read_text(encoding="utf-8"),
+    ))
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -1269,7 +1407,10 @@ def cpu_delta(start: tuple[int, int, int] | None, end: tuple[int, int, int] | No
 _PRINT_LOCK = threading.Lock()
 
 
-def _run_prefixed(label: str, cmd: list[str], env: dict[str, str] | None, cwd: str | None, stdout_path: str | None) -> int:
+def _run_prefixed(
+    label: str, cmd: list[str], env: dict[str, str] | None, cwd: str | None,
+    stdout_path: str | None, *, forbid_compile: bool = False,
+) -> int:
     proc = subprocess.Popen(
         cmd,
         env=env,
@@ -1281,11 +1422,18 @@ def _run_prefixed(label: str, cmd: list[str], env: dict[str, str] | None, cwd: s
     )
     stream = proc.stderr if stdout_path else proc.stdout
     assert stream is not None
+    compiled = False
     for line in stream:
+        if forbid_compile and ARCHIVE_COMPILE_RE.match(ANSI_ESCAPE_RE.sub("", line)):
+            compiled = True
         with _PRINT_LOCK:
             sys.stdout.write(f"[{label}] {line}")
             sys.stdout.flush()
-    return proc.wait()
+    rc = proc.wait()
+    if compiled:
+        print(f"[{label}] ERROR: shard archive compiled a crate; the shared CI graph must be fresh", file=sys.stderr)
+        return 1
+    return rc
 
 
 def run_parallel(tasks: list[tuple[str, Callable[[], int]]]) -> dict[str, int]:
@@ -1322,9 +1470,10 @@ class JobRunner:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         stdout_path: str | None = None,
+        *, forbid_compile: bool = False,
     ) -> int:
         cpu0, t0 = read_proc_stat(), time.monotonic()
-        rc = _run_prefixed(name, cmd, env, cwd, stdout_path)
+        rc = _run_prefixed(name, cmd, env, cwd, stdout_path, forbid_compile=forbid_compile)
         cpu, iowait = cpu_delta(cpu0, read_proc_stat())
         rec = {"phase": name, "secs": round(time.monotonic() - t0, 1), "cpu_pct": cpu, "iowait_pct": iowait, "exit_code": rc}
         with self._lock:
@@ -1401,26 +1550,54 @@ def built_binaries(list_json: pathlib.Path) -> dict[str, str]:
     return {bid: meta["binary-name"] for bid, meta in data["rust-binaries"].items()}
 
 
-def cmd_build_archive(args: argparse.Namespace) -> int:
-    """The `build` job: compile once, then write one archive per `test (N)` job.
+def stage_binaries(workspace: pathlib.Path, binaries_json: pathlib.Path) -> list[str]:
+    data = json.loads(binaries_json.read_text(encoding="utf-8"))
+    produced = {
+        b["path"]
+        for bins in data.get("rust-build-meta", {}).get("non-test-binaries", {}).values()
+        for b in bins
+    }
+    build_dir = workspace / CI_TARGET_DIR
+    missing = [
+        b for b in STAGED_BINARIES
+        if f"{CI_TARGET_DIR.removeprefix('target/')}/{b}" not in produced
+        or not (build_dir / b).is_file() or not os.access(build_dir / b, os.X_OK)
+    ]
+    if missing:
+        return missing
+    staged = workspace / CI_BINS_DIR
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir(parents=True)
+    for b in STAGED_BINARIES:
+        shutil.copy2(build_dir / b, staged / b)
+    return []
 
-    1. `cargo build --workspace --bins` and stage the plain binaries into CI_BINS_DIR (deploy.py
-       and metrics.py read them; the test build below re-links some with dev features).
-    2. `cargo nextest list --workspace --list-type binaries-only` compiles every test binary
-       once and lists them.
-    3. From the one LPT plan (`plan_test_jobs`), every test job gets a workspace overlay under
-       `shard_stage_dir(N)`: `cargo nextest archive -E <archive_filterset>` with its
-       ARCHIVE_INCLUDES (a fresh build, so the five archives only filter and compress, in
-       parallel), PLAN_FILE, and its RUNTIME_FILES.
-    4. `archive_partition_errors` proves every built test binary sits in exactly the archives
-       of the jobs the plan runs it in.
-    """
+
+def cmd_build_archive(args: argparse.Namespace) -> int:
+    """Compile the scoped CI graph once, then filter/compress fresh per-shard archives."""
     workspace = pathlib.Path(args.workspace).resolve()
     cpus = runner_cpus()
-    env = {**os.environ, "CARGO_BUILD_JOBS": str(cpus)}
+    env = {**os.environ, "CARGO_BUILD_JOBS": str(cpus), "CARGO_TERM_COLOR": "never"}
     runner = JobRunner()
     cpu0, t0 = read_proc_stat(), time.monotonic()
-    plan = plan_test_jobs(load_timings(pathlib.Path(args.timings)))
+    scope = json.loads(args.scope)
+    timings = scoped_timings(load_timings(pathlib.Path(args.timings)), scope)
+    plan = plan_test_jobs(timings)
+    packages = set(scope["packages"])
+    build_packages = set(scope["build_packages"])
+    build_only = build_packages - packages
+    if METRICS_UNIT not in scope["fixed_units"]:
+        build_only.add(METRICS_UNIT)
+    errors = verify_partitions(plan, packages, timings, max_spread=1.0, fixed_units=set(scope["fixed_units"]))
+    if packages - build_packages:
+        errors.append("affected test packages missing from build scope: " + ", ".join(sorted(packages - build_packages)))
+    if errors:
+        raise SystemExit("invalid affected plan: " + "; ".join(errors))
+    active_jobs = [j for j, units in enumerate(plan["assignments"], 1) if units]
+    gh_output = os.environ.get("GITHUB_OUTPUT")
+    if gh_output:
+        with open(gh_output, "a", encoding="utf-8") as fh:
+            fh.write(f"active_jobs={json.dumps(active_jobs, separators=(',', ':'))}\n")
     stage_root = workspace / SHARD_STAGE_DIR
     shutil.rmtree(stage_root, ignore_errors=True)
     work = workspace / "target" / "ci-archive"
@@ -1430,6 +1607,12 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
     failed: list[str] = []
     proof: list[str] = []
+    # The list and every archive share exactly the same package selection,
+    # Cargo profile and build options; filters change only archival membership.
+    pkg_flags = ["--workspace"] if scope["full"] else [
+        flag for pkg in sorted(build_packages) for flag in ("-p", pkg)
+    ]
+    graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *pkg_flags, "--config-file", args.config_file]
 
     def archive_shard(job: int) -> int:
         spec, archive = specs[job - 1], archives[job - 1]
@@ -1438,11 +1621,12 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
         rc = runner.phase(
             f"archive test ({job})",
-            ["cargo", "nextest", "archive", "--locked", "--workspace", "--config-file", args.config_file,
+            ["cargo", "nextest", "archive", *graph,
              "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
              "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
             env=env,
             cwd=str(workspace),
+            forbid_compile=True,
         )
         if rc != 0:
             return rc
@@ -1452,29 +1636,30 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             shutil.copytree(workspace / rel, overlay / rel)
         return 0
 
-    if runner.phase("build bins", ["cargo", "build", "--locked", "--workspace", "--bins"], env=env, cwd=str(workspace)) != 0:
-        failed.append("build bins")
-    else:
-        staged = workspace / CI_BINS_DIR
-        shutil.rmtree(staged, ignore_errors=True)
-        staged.mkdir(parents=True)
-        for b in STAGED_BINARIES:
-            shutil.copy2(workspace / "target" / "debug" / b, staged / b)
+    if active_jobs:
         if runner.phase(
             "build tests",
-            ["cargo", "nextest", "list", "--locked", "--workspace", "--config-file", args.config_file,
-             "--list-type", "binaries-only", "--message-format", "json"],
+            ["cargo", "nextest", "list", *graph, "--list-type", "binaries-only", "--message-format", "json"],
             env=env,
             cwd=str(workspace),
             stdout_path=str(binaries_json),
         ) != 0:
             failed.append("build tests")
-    if not failed:
-        results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in range(1, TEST_JOBS + 1)])
+        elif scope["fixed_units"]:
+            missing = stage_binaries(workspace, binaries_json)
+            if missing:
+                print(f"Missing staged binaries from CI test graph: {', '.join(missing)}", file=sys.stderr)
+                failed.append("missing staged binaries: " + ", ".join(missing))
+    if active_jobs and not failed:
+        results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in active_jobs])
         failed.extend(sorted(name for name, rc in results.items() if rc != 0))
-    if not failed:
+    if active_jobs and not failed:
         try:
-            proof = archive_partition_errors(plan, built_binaries(binaries_json), [archived_binaries(a) for a in archives])
+            proof = archive_partition_errors(
+                plan, built_binaries(binaries_json),
+                [archived_binaries(a) if j in active_jobs else set() for j, a in enumerate(archives, 1)],
+                build_only=build_only,
+            )
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             proof = [f"cannot read the built or archived binary lists: {exc}"]
         for err in proof:
@@ -1485,7 +1670,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     shard_bytes = [a.stat().st_size if a.is_file() else 0 for a in archives]
     # What each shard's bytes are made of, for `measure` to refresh the `archive_mib` manifest.
     content: list[dict[str, int]] = []
-    if not failed:
+    if active_jobs and not failed:
         try:
             sizes = content_key_sizes(json.loads(binaries_json.read_text(encoding="utf-8")), workspace / "target", path_bytes)
             content = [shard_content_bytes(units, b, sizes) for units, b in zip(plan["assignments"], shard_bytes)]
@@ -1494,7 +1679,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             failed.append("archive content sizes")
     report = {
         "job": "build",
-        "units": [f"archive test ({j})" for j in range(1, TEST_JOBS + 1)],
+        "units": [f"archive test ({j})" for j in active_jobs],
         "runner_cpus": cpus,
         "wall_secs": round(time.monotonic() - t0, 1),
         "planned_load_secs": "n/a",
@@ -1520,6 +1705,11 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     workspace = pathlib.Path(args.workspace).resolve()
     plan = load_shard_plan(workspace / PLAN_FILE, args.job)
     units = plan["assignments"][args.job - 1]
+    if not units:
+        print(f"test ({args.job}): not in scope")
+        return 0
+    if set(units).intersection(FIXED_UNITS) and "GAMJA_TEST_FAST_SYNC" in os.environ:
+        raise SystemExit("deploy and metrics require GAMJA_TEST_FAST_SYNC unset")
     packages = sorted(u for u in units if unit_package(u) is not None and unit_partition(u) is None)
     shards = sorted(u for u in units if unit_partition(u) is not None)
     temp = pathlib.Path(args.temp_dir).resolve()
@@ -1624,12 +1814,11 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         env = {**base_env, "GAMJA_BIN_DIR": str(bin_dir)}
         for name, cmd in (
             ("run.sh --help", ["bash", "scripts/ci/run.sh", "--help"]),
-            ("affected list", ["python3", "scripts/ci/affected.py", "list", "--json"]),
             ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_affected.py", "scripts/ci/test_metrics.py", "scripts/ci/test_pipeline.py"]),
             ("seccomp check", ["python3", "scripts/ci/seccomp_profile.py", "--check"]),
             ("deploy render", ["python3", "scripts/ci/deploy.py"]),
         ):
-            rc = runner.phase(f"deploy: {name}", cmd, env=env, stdout_path=os.devnull if name == "affected list" else None)
+            rc = runner.phase(f"deploy: {name}", cmd, env=env)
             if rc != 0:
                 return rc
         return 0
@@ -1963,6 +2152,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ba = sub.add_parser("build-archive", help="Compile once into one nextest archive per test job")
     p_ba.add_argument("--workspace", required=True)
+    p_ba.add_argument("--scope", required=True, help="affected.py ci-scope JSON job output")
     p_ba.add_argument("--report-out", required=True)
     p_ba.add_argument("--config-file", default=".config/nextest.toml")
     p_ba.add_argument("--timings", default=str(TIMINGS_PATH))
@@ -1998,6 +2188,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--timings", default=str(TIMINGS_PATH))
     p_st.add_argument("--repo-root", default=str(REPO_ROOT))
     p_st.set_defaults(func=cmd_seed_timings)
+
+    sub.add_parser("ci-profile", help="Print the shared host CI Cargo profile directory").set_defaults(
+        func=lambda _args: print(CI_CARGO_PROFILE) or 0
+    )
     return p
 
 

@@ -134,6 +134,11 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+# CI host compilation: keep dev semantics, omit symbolized backtrace line tables.
+[profile.ci]
+inherits = "dev"
+debug = 0
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
