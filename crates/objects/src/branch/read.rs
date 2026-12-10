@@ -21,10 +21,26 @@ impl BranchedObjectService {
         };
         let view = self.open_branch_view(sel)?;
         let okey = validate_branch_key(dataset, key)?;
-        if let Some(raw) = view.get(&okey)? {
-            let entry = decode_branch_entry(&raw)?;
-            return entry_to_object_info(dataset, key, view.as_of_generation(), &entry)?
-                .ok_or(Error::NotFound);
+        self.visible_object(
+            dataset,
+            key,
+            view.as_of_generation(),
+            view.get(&okey)?.as_deref(),
+        )
+    }
+
+    /// An encoded deletion masks the main namespace; only an absent overlay record falls back.
+    /// Publication uses this same resolution on its serialized pre-write record.
+    pub(super) fn visible_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        generation: u64,
+        raw: Option<&[u8]>,
+    ) -> Result<ObjectInfo> {
+        if let Some(raw) = raw {
+            let entry = decode_branch_entry(raw)?;
+            return entry_to_object_info(dataset, key, generation, &entry)?.ok_or(Error::NotFound);
         }
         self.inner.head_object(dataset, key)
     }

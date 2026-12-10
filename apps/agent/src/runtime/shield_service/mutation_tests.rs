@@ -411,3 +411,82 @@ fn production_stack_reports_quota_replays_shared_files_and_branch_writes() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn production_stack_classifies_branch_writes_by_visible_objects() -> Result<()> {
+    let fx = Fixture::open()?;
+    let ds = fx.dataset;
+    let objects = fx.production_objects()?;
+    let objects = objects.as_ref();
+    let main_key = "branch-inherited";
+    let main = put(
+        objects,
+        ds,
+        main_key,
+        &noise(18, SMALL_BYTES),
+        ObjectCondition::Missing,
+    )?;
+    assert_eq!(main.mutation, Some(ObjectMutation::Created));
+    let branch_id = BranchId::parse("mutation/inherited")?;
+    fx.router
+        .shard_for_dataset_healthy(ds)?
+        .branch_store()
+        .create_branch(&CreateBranchReq {
+            branch_id,
+            parent_branch: None,
+            scope: BranchScope::Bucket("finance".into()),
+            as_of: None,
+        })?;
+    let branch = BranchSelector {
+        branch_name: Some("mutation/inherited".into()),
+        as_of_ms: None,
+    };
+    let branch_key = objects::encode_branch_object_key(&branch, main_key)?;
+    assert_eq!(objects.head_object(ds, &branch_key)?.version, main.version);
+    assert_eq!((fx.destructive_windows(), fx.alerts()), (0, 0));
+
+    // No overlay record exists, but the inherited main object is visible and displaced.
+    let replaced = put(
+        objects,
+        ds,
+        &branch_key,
+        &noise(19, SMALL_BYTES),
+        ObjectCondition::Any,
+    )?;
+    assert_eq!(replaced.mutation, Some(ObjectMutation::Replaced));
+    assert_eq!((fx.destructive_windows(), fx.alerts()), (1, 0));
+
+    // The production object deletion persists an encoded Deleted record. It must mask
+    // the still-visible main object, not count as a live object on the next write.
+    objects.delete_object(ds, &branch_key, ObjectCondition::Any)?;
+    assert!(matches!(
+        objects.head_object(ds, &branch_key),
+        Err(model::Error::NotFound)
+    ));
+    assert_eq!(objects.head_object(ds, main_key)?.version, main.version);
+    let recreated = put(
+        objects,
+        ds,
+        &branch_key,
+        &noise(20, SMALL_BYTES),
+        ObjectCondition::Any,
+    )?;
+    assert_eq!(recreated.mutation, Some(ObjectMutation::Created));
+    assert_eq!(fx.alerts(), 0, "recreation adds no destructive write");
+    assert_eq!(objects.head_object(ds, main_key)?.version, main.version);
+
+    let replaced_again = put(
+        objects,
+        ds,
+        &branch_key,
+        &noise(21, SMALL_BYTES),
+        ObjectCondition::Any,
+    )?;
+    assert_eq!(replaced_again.mutation, Some(ObjectMutation::Replaced));
+    assert_eq!(
+        fx.alerts(),
+        1,
+        "two genuine replacements reach the threshold"
+    );
+    Ok(())
+}

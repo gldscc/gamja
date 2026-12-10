@@ -14,7 +14,7 @@ use contracts::{
     },
     routing::{OwnerEpoch, ShardId},
 };
-use model::{DatasetId, ObjectCondition, ObjectMutation, ObjectReference, OperationId};
+use model::{DatasetId, ObjectCondition, ObjectReference, OperationId};
 use std::{
     io::Cursor,
     sync::{
@@ -256,7 +256,7 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
 }
 
 #[test]
-fn put_receipt_reports_create_or_replace_against_the_merged_branch_view() -> model::Result<()> {
+fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("mutation.img"), 64 << 20);
     store.transaction(|tx| tx.put(b"obj/base", b"main-value"))?;
@@ -270,16 +270,31 @@ fn put_receipt_reports_create_or_replace_against_the_merged_branch_view() -> mod
     let parent = BranchId::parse("mutation/parent")?;
     create_branch(&branches, &parent, None, BranchScope::Bucket("b".into()))?;
     let view = branches.open_view(&parent, None)?;
-    let put = |view: &BranchOverlayView, key: &[u8]| view.put_receipt(key, &receipt, b"meta");
-    // A live value inherited from the base is displaced by the first branch write.
-    assert_eq!(put(&view, b"obj/base")?, ObjectMutation::Replaced);
-    assert_eq!(put(&view, b"obj/new")?, ObjectMutation::Created);
-    assert_eq!(put(&view, b"obj/new")?, ObjectMutation::Replaced);
-    // A branch tombstone masks the key, so writing it again is a creation.
+    let put = |view: &BranchOverlayView, key: &[u8]| {
+        view.put_receipt_with(key, &receipt, b"meta", |raw| Ok(raw.map(<[u8]>::to_vec)))
+    };
+    // The domain sees the exact inherited value, or absence, before publication.
+    assert_eq!(
+        put(&view, b"obj/base")?.as_deref(),
+        Some(b"main-value".as_slice())
+    );
+    assert_eq!(put(&view, b"obj/new")?, None);
+    assert_eq!(put(&view, b"obj/new")?, view.get(b"obj/new")?);
+    // A low-level overlay tombstone masks the key. Object-level deletion records are
+    // values interpreted by the object service instead, not by the generic overlay.
     view.delete(b"obj/new")?;
-    assert_eq!(put(&view, b"obj/new")?, ObjectMutation::Created);
+    assert_eq!(put(&view, b"obj/new")?, None);
     view.delete(b"obj/base")?;
-    assert_eq!(put(&view, b"obj/base")?, ObjectMutation::Created);
+    assert_eq!(put(&view, b"obj/base")?, None);
+
+    let before = view.get(b"obj/new")?;
+    let rejected = view.put_receipt_with(b"obj/new", &receipt, b"different-meta", |_| {
+        Err::<(), _>(model::Error::Conflict(
+            "inspection rejected publication".into(),
+        ))
+    });
+    assert!(matches!(rejected, Err(model::Error::Conflict(_))));
+    assert_eq!(view.get(b"obj/new")?, before);
 
     // A child resolves through its parent overlay chain.
     let child = BranchId::parse("mutation/child")?;
@@ -290,10 +305,10 @@ fn put_receipt_reports_create_or_replace_against_the_merged_branch_view() -> mod
         BranchScope::Bucket("b".into()),
     )?;
     let child_view = branches.open_view(&child, None)?;
-    assert_eq!(put(&child_view, b"obj/new")?, ObjectMutation::Replaced);
-    assert_eq!(put(&child_view, b"obj/child")?, ObjectMutation::Created);
+    assert_eq!(put(&child_view, b"obj/new")?, before);
+    assert_eq!(put(&child_view, b"obj/child")?, None);
     // The parent did not observe the child's writes.
-    assert_eq!(put(&view, b"obj/child")?, ObjectMutation::Created);
+    assert_eq!(put(&view, b"obj/child")?, None);
     Ok(())
 }
 

@@ -104,8 +104,14 @@ impl ObjectBranchView for BranchView {
         self.store
             .transaction_wait(Duration::from_secs(2), |tx| tx.put(&ok, &enc))
     }
-    fn put_receipt(&self, key: &[u8], r: &PreparedReceipt, meta: &[u8]) -> Result<ObjectMutation> {
-        let displaced = self.get(key)?.is_some();
+    fn put_receipt(
+        &self,
+        key: &[u8],
+        r: &PreparedReceipt,
+        meta: &[u8],
+        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
+    ) -> Result<ObjectMutation> {
+        let mutation = classify(self.get(key)?.as_deref())?;
         let b = [
             b"\x82BR_RCPT\0".as_slice(),
             &r.dataset_id.0.to_be_bytes(),
@@ -116,11 +122,7 @@ impl ObjectBranchView for BranchView {
         ]
         .concat();
         self.put(key, &b)?;
-        Ok(if displaced {
-            ObjectMutation::Replaced
-        } else {
-            ObjectMutation::Created
-        })
+        Ok(mutation)
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
         if self.id.is_main() {

@@ -23,13 +23,15 @@ pub trait ObjectBranchView: Send + Sync {
     fn as_of_generation(&self) -> u64;
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()>;
-    /// Commit a receipt-tracked live value, reporting whether it created `key` in this branch's
-    /// merged view or replaced a live value there.
+    /// Commit a receipt-tracked live value. Invoke `classify` on the resolved pre-write record
+    /// (including parent/base records) inside the exclusive publication section, propagating any
+    /// error before writing. Return its object-level outcome only after the write commits.
     fn put_receipt(
         &self,
         key: &[u8],
         receipt: &PreparedReceipt,
         app_meta: &[u8],
+        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
     ) -> Result<ObjectMutation>;
     fn delete(&self, key: &[u8]) -> Result<()>;
     fn scan_prefix(
@@ -162,7 +164,14 @@ impl BranchedObjectService {
             &info.application_metadata,
         )?;
         let view = self.open_branch_view(sel)?;
-        view.put_receipt(&dst_okey, &receipt, &meta_hdr)?;
+        self.publish_receipt(
+            view.as_ref(),
+            dataset,
+            destination,
+            &dst_okey,
+            &receipt,
+            &meta_hdr,
+        )?;
         view.put(&src_okey, &crate::branch_codec::encode_deleted_entry())
     }
 }

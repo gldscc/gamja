@@ -50,8 +50,9 @@ impl ObjectBranchView for PoolObjectBranchView {
         key: &[u8],
         receipt: &PreparedReceipt,
         app_meta: &[u8],
+        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
     ) -> Result<ObjectMutation> {
-        self.0.put_receipt(key, receipt, app_meta)
+        self.0.put_receipt_with(key, receipt, app_meta, classify)
     }
 
     fn delete(&self, key: &[u8]) -> Result<()> {
