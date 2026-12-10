@@ -9,11 +9,13 @@ use crate::{
 };
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, DeleteItemReq, GetItemReq, KeyCondition,
-    KeyScalar, MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey, TransactWriteAction,
-    TransactWriteReq,
+    KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey,
+    TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_BATCH_GET_RETRIES: usize = 4;
 
 fn manifest_key(repo: &str, sk: &str) -> TableKey {
     TableKey {
@@ -56,37 +58,84 @@ pub(crate) fn batch_get_manifests(
     state: &State,
     repo: &str,
     digests: &[String],
-) -> Result<Vec<(String, Record)>> {
+) -> Result<HashMap<String, Record>> {
     if digests.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HashMap::new());
     }
     let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok(Vec::new());
+        return Ok(HashMap::new());
     };
-    let keys: Vec<TableKey> = digests
-        .iter()
-        .map(|d| manifest_key(repo, &manifest_sk(d)))
-        .collect();
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .batch_get(&BatchGetReq {
-            tables: vec![BatchGetTableKeys {
-                table_id: tid,
-                keys,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-            }],
-        })
-        .map_err(map_table_err)?;
-    let mut out = Vec::new();
-    for entry in resp.tables {
-        for item in entry.items {
-            if let Ok((rec, _)) = extract_val::<Record>(&item) {
-                out.push((rec.digest.clone(), rec));
+    let mut seen = HashSet::with_capacity(digests.len());
+    let mut unique_keys = Vec::with_capacity(digests.len());
+    for digest in digests {
+        if seen.insert(digest.as_str()) {
+            unique_keys.push(manifest_key(repo, &manifest_sk(digest)));
+        }
+    }
+
+    let mut out = HashMap::with_capacity(unique_keys.len());
+    for chunk in unique_keys.chunks(MAX_BATCH_GET_ITEMS) {
+        let mut pending = chunk.to_vec();
+        for _attempt in 0..=MAX_BATCH_GET_RETRIES {
+            let request = BatchGetReq {
+                tables: vec![BatchGetTableKeys {
+                    table_id: tid,
+                    keys: pending,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                }],
+            };
+            let resp = state
+                .tables
+                .client
+                .tables()
+                .batch_get(&request)
+                .map_err(map_table_err)?;
+            let mut requested: HashSet<_> = request
+                .tables
+                .into_iter()
+                .flat_map(|table| table.keys)
+                .collect();
+            let mut saw_table = false;
+            let mut next_pending = Vec::new();
+            for entry in resp.tables {
+                if entry.table_id != tid {
+                    return Err(map_table_err(model::Error::Corruption(
+                        "registry manifests batch_get returned unexpected table_id".into(),
+                    )));
+                }
+                saw_table = true;
+                for item in entry.items {
+                    let (rec, _) = extract_val::<Record>(&item)?;
+                    out.insert(rec.digest.clone(), rec);
+                }
+                for key in entry.unprocessed_keys {
+                    // Each retry must contain only distinct keys from this attempt.
+                    if !requested.remove(&key) {
+                        return Err(map_table_err(model::Error::Corruption(
+                            "registry manifests batch_get returned an unexpected or duplicate unprocessed key"
+                                .into(),
+                        )));
+                    }
+                    next_pending.push(key);
+                }
             }
+            if !saw_table {
+                return Err(map_table_err(model::Error::Corruption(
+                    "registry manifests batch_get omitted requested table".into(),
+                )));
+            }
+            if next_pending.is_empty() {
+                pending = Vec::new();
+                break;
+            }
+            pending = next_pending;
+        }
+        if !pending.is_empty() {
+            return Err(map_table_err(model::Error::backend_message(
+                "registry manifests batch_get left unprocessed keys",
+            )));
         }
     }
     Ok(out)
