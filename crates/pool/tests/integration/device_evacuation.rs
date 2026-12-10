@@ -47,7 +47,8 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
             ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     // Seed out-of-line B+Tree rows spilling onto member 1 so device evacuation relocates them.
     let mut seeded_rows = Vec::new();
     for (idx, chunk) in source.chunks(64 * 1024).enumerate() {
@@ -142,7 +143,8 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
             ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     for (idx, chunk) in source.chunks(64 * 1024).enumerate() {
         let k = format!("throttle/{idx:02}").into_bytes();
         pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())

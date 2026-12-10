@@ -19,8 +19,12 @@ enum StageOutcome {
         contracts::files::FileAttributes,
         ::model::ChunkId,
         ::model::ObjectMutation,
+        u64,
     ),
-    Published(::model::ObjectInfo),
+    Published {
+        info: ::model::ObjectInfo,
+        stored_bytes: u64,
+    },
     Replay(::model::ObjectInfo),
 }
 pub use listing::{NativeListing, NativeListingNode};

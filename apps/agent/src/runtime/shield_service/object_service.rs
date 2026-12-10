@@ -14,7 +14,7 @@ use std::{io::Read, sync::Arc};
 
 struct MagicCaptureReader<'a> {
     inner: &'a mut dyn Read,
-    sample: [u8; 1024],
+    sample: [u8; 16],
     len: usize,
 }
 
@@ -22,7 +22,7 @@ impl<'a> MagicCaptureReader<'a> {
     fn new(inner: &'a mut dyn Read) -> Self {
         Self {
             inner,
-            sample: [0u8; 1024],
+            sample: [0u8; 16],
             len: 0,
         }
     }
@@ -68,7 +68,7 @@ impl PreparingPut for ShieldPreparingPut {
         self: Box<Self>,
         put: VerifiedPut,
         worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         let Self {
             inner,
             shield,
@@ -143,7 +143,7 @@ impl ObjectService for ShieldObjectService {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let principal = self.check_write()?;
         let mut reader = MagicCaptureReader::new(input);
         let info = self
@@ -184,7 +184,7 @@ impl ObjectService for ShieldObjectService {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let principal = self.check_write()?;
         let info = self
             .inner
@@ -193,7 +193,7 @@ impl ObjectService for ShieldObjectService {
             &principal,
             dataset,
             key,
-            &input[..input.len().min(1024)],
+            &input[..input.len().min(16)],
             &info,
         );
         Ok(info)
@@ -206,9 +206,9 @@ impl ObjectService for ShieldObjectService {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let principal = self.check_write()?;
-        let mut sample = [0u8; 1024];
+        let mut sample = [0u8; 16];
         let slice = input.as_slice();
         let sample_len = slice.len().min(sample.len());
         sample[..sample_len].copy_from_slice(&slice[..sample_len]);
@@ -252,7 +252,7 @@ impl ObjectPublication for ShieldObjectService {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let principal = self.check_write()?;
         let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
             "publication service unavailable".into(),

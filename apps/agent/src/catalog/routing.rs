@@ -5,7 +5,7 @@ use contracts::{
     puts::{BufferedPutGuard, PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedPut},
     shard::{ReadBody, ReadReply, ReadRequest, open_local},
 };
-use model::{DatasetId, Error, ObjectInfo, Result};
+use model::{DatasetId, Error, Result};
 use std::{io::Write, sync::Arc};
 
 /// Routes ordinary bucket objects and shared NFS root filesystem objects.
@@ -106,7 +106,7 @@ impl PreparingPut for AdmittedPut {
         self: Box<Self>,
         mut put: VerifiedPut,
         worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         let Self { body, _lease } = *self;
         put.hold = Box::new((put.hold, _lease));
         body.publish(put, worker)

@@ -30,9 +30,10 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
             ));
         }
         self.metadata.begin_upload(request)?;
-        let receipt = self
-            .blob
-            .prepare(request.dataset_id, request.operation_id, input)?;
+        let prepared =
+            self.blob
+                .prepare_with_size(request.dataset_id, request.operation_id, input)?;
+        let receipt = prepared.receipt;
         validate_receipt(request.dataset_id, request.operation_id, &receipt)?;
 
         let (object, mutation) = match commit(&receipt) {
@@ -57,6 +58,7 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
             object,
             mutation,
             finalization,
+            stored_bytes: prepared.stored_bytes,
         })
     }
 }

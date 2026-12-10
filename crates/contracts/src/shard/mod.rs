@@ -222,7 +222,7 @@ mod tests {
             _input: &mut dyn Read,
             _condition: ObjectCondition,
             _application_metadata: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             Err(Error::InvalidArgument("unused".into()))
         }
         fn get_range(

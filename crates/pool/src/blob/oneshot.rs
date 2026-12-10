@@ -6,8 +6,8 @@ use super::{
     stage::transaction_stage,
     stream_fastcdc_with_sketch,
 };
-use contracts::slab::ExtentPtr;
-use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
+use contracts::{PreparedBlob, slab::ExtentPtr};
+use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use std::io::Read;
 use volume::Snapshot;
 
@@ -22,9 +22,10 @@ impl NativeBlob {
         operation: OperationId,
         _snapshot: Snapshot,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<PreparedBlob> {
         let mut state: Option<Stage> = None;
         let mut position = 0u64;
+        let mut stored_bytes = 0u64;
         let mut hasher = blake3::Hasher::new();
         let mut batcher = StreamChunkBatcher::new();
         stream_fastcdc_with_sketch(input, |raw, sketch| {
@@ -46,7 +47,8 @@ impl NativeBlob {
                     }
                 };
                 let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
-                self.flush_batch(dataset, operation, claimed, guard.extents(), None)?;
+                stored_bytes +=
+                    self.flush_batch(dataset, operation, claimed, guard.extents(), None)?;
                 let _ = guard.disarm_after_kv_commit();
             }
             batcher.push(raw, sketch);
@@ -60,7 +62,7 @@ impl NativeBlob {
         let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
         let hash = ChunkId(*hasher.finalize().as_bytes());
         if let Some(mut claimed) = state {
-            let receipt = self.finalize_pending_stream(
+            let mut prepared = self.finalize_pending_stream(
                 dataset,
                 operation,
                 &mut claimed,
@@ -69,7 +71,8 @@ impl NativeBlob {
                 hash,
             )?;
             let _ = guard.disarm_after_kv_commit();
-            return Ok(receipt);
+            prepared.stored_bytes += stored_bytes;
+            return Ok(prepared);
         }
         let tail_bytes = guard
             .extents()
@@ -93,7 +96,7 @@ impl NativeBlob {
         ptrs: &[ExtentPtr],
         logical: u64,
         hash: ChunkId,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<PreparedBlob> {
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
         if transaction_stage(&mut tx, dataset, operation)?.is_some() {
             return Err(Error::Conflict("native stage appeared concurrently".into()));
@@ -125,6 +128,9 @@ impl NativeBlob {
         }
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
         tx.commit()?;
-        Ok(receipt)
+        Ok(PreparedBlob {
+            receipt,
+            stored_bytes: super::stored_bytes(ptrs),
+        })
     }
 }

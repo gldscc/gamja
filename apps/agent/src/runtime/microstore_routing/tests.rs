@@ -842,20 +842,24 @@ fn multidisk_object_router_zero_copy_cloning_compose_frames_and_colocated_multip
     assert_eq!(registry.cloning().unwrap().domain_id(), domain);
 
     // Upload two multipart parts to tenant:s3-parts on non-primary shard[1].
-    let p1 = s3_parts.put_object_bytes(
-        ds1,
-        "upload-1/part-1",
-        b"hello-",
-        ObjectCondition::Missing,
-        b"",
-    )?;
-    let p2 = s3_parts.put_object_bytes(
-        ds1,
-        "upload-1/part-2",
-        b"multidisk-zero-copy!",
-        ObjectCondition::Missing,
-        b"",
-    )?;
+    let p1 = s3_parts
+        .put_object_bytes(
+            ds1,
+            "upload-1/part-1",
+            b"hello-",
+            ObjectCondition::Missing,
+            b"",
+        )?
+        .into_info();
+    let p2 = s3_parts
+        .put_object_bytes(
+            ds1,
+            "upload-1/part-2",
+            b"multidisk-zero-copy!",
+            ObjectCondition::Missing,
+            b"",
+        )?
+        .into_info();
 
     // Zero-copy CompleteMultipartUpload via ObjectPublication::put_composed_once onto shard[1]!
     let pub_req = model::PublicationRequest {
@@ -912,7 +916,9 @@ fn multidisk_object_router_zero_copy_cloning_compose_frames_and_colocated_multip
     );
 
     // Cross-dataset compose must fail closed with InvalidArgument.
-    let other = user.put_object_bytes(ds2, "other.txt", b"x", ObjectCondition::Missing, b"")?;
+    let other = user
+        .put_object_bytes(ds2, "other.txt", b"x", ObjectCondition::Missing, b"")?
+        .into_info();
     assert!(matches!(
         user.cloning().unwrap().compose_objects(
             domain,
@@ -925,15 +931,19 @@ fn multidisk_object_router_zero_copy_cloning_compose_frames_and_colocated_multip
     ));
 
     // Co-located web-multipart-parts and protocol:registry route cleanly.
-    let wp = web_parts.put_object_bytes(ds2, "w1", b"web-part", ObjectCondition::Missing, b"")?;
+    let wp = web_parts
+        .put_object_bytes(ds2, "w1", b"web-part", ObjectCondition::Missing, b"")?
+        .into_info();
     assert_eq!(wp.size, 8);
-    let reg = registry.put_object_bytes(
-        DatasetId::SYSTEM,
-        "blobs/sha256:abc",
-        b"oci-layer",
-        ObjectCondition::Missing,
-        b"",
-    )?;
+    let reg = registry
+        .put_object_bytes(
+            DatasetId::SYSTEM,
+            "blobs/sha256:abc",
+            b"oci-layer",
+            ObjectCondition::Missing,
+            b"",
+        )?
+        .into_info();
     assert_eq!(reg.size, 9);
     Ok(())
 }
@@ -1855,5 +1865,234 @@ fn table_router_preserves_existing_tables_across_add_disk_and_reopen() -> Result
         table_router.delete_table(new_tid)?;
         workers.shutdown()?;
     }
+    Ok(())
+}
+
+#[test]
+fn shield_observes_local_publication_once_and_transport_only_forwards() -> Result<()> {
+    use crate::{
+        catalog::Catalog,
+        runtime::{AgentQuotaRuntime, AgentShieldRuntime},
+    };
+    use contracts::{
+        containers::{Create, Directory, Kind, UploadActivity},
+        security_shield::{RansomwareAlertPayload, ShieldPolicy},
+    };
+    use model::{ChunkId, ObjectReference, PublicationRequest, PutOutcome};
+    use transport::{
+        ClientConfig, MultiplexServices, ObjectClient, ObjectServices, ServerConfig,
+        start_multiplex,
+    };
+
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let mut fx = MultiDiskFixture::open(4)?;
+    let cfg: crate::AgentConfig =
+        toml::from_str("devices = []\n[nfs_root]\ndataset = 20\ncreate = true").unwrap();
+    let catalog = Catalog::open(
+        Arc::clone(&fx.owner),
+        Arc::clone(&fx.router),
+        &cfg,
+        None,
+        Arc::new(NoUploads),
+    )?;
+    let bucket = catalog.create(Create {
+        kind: Kind::Bucket,
+        name: "shield-outcome".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let dataset = DatasetId(bucket.dataset);
+    let root = DatasetId(20);
+    let files = fx.owner.filesystem(root, true)?;
+
+    // Exercise the exact serving stack produced by the production builder.
+    let quota = Arc::new(AgentQuotaRuntime::new(
+        Arc::clone(&fx.router),
+        Arc::clone(&catalog),
+    ));
+    let user = crate::runtime::start::build_user_object_router(
+        &fx.router,
+        Some(&files),
+        &catalog,
+        &quota,
+    )?;
+    let shield = Arc::new(AgentShieldRuntime::new(
+        "shield-outcome",
+        Arc::clone(&fx.router),
+        catalog,
+    ));
+    let wrapped = shield.wrap_objects(user);
+    shield.detector().update_policy(ShieldPolicy {
+        min_burst_ops: 2,
+        min_burst_bytes: 1,
+        compression_ratio_floor: 0.01,
+        auto_quarantine_principal: false,
+        auto_worm_freeze: false,
+        ..Default::default()
+    })?;
+
+    let body = b"sample";
+    // The latest main's mutation classification correctly excludes fresh creates.
+    for key in ["once.txt", "forwarded.txt"] {
+        assert!(matches!(
+            wrapped.put_object_bytes(dataset, key, b"prior", ObjectCondition::Missing, &[])?,
+            PutOutcome::Committed { .. }
+        ));
+    }
+    let req = PublicationRequest {
+        dataset_id: dataset,
+        key: "once.txt".into(),
+        request_id: ChunkId::from_bytes(b"request"),
+        signature: ChunkId::from_bytes(b"signature"),
+        condition: ObjectCondition::Any,
+        application_metadata: Vec::new(),
+    };
+    let publication = wrapped.publication().expect("local publication receiver");
+    let first = publication.put_object_once(&req, &mut body.as_slice())?;
+    let PutOutcome::Committed { info, stored_bytes } = &first else {
+        panic!("local PUT must never be Forwarded");
+    };
+    let ObjectReference::Blob(receipt) = &info.reference else {
+        panic!("ordinary bucket must use Blob");
+    };
+    let shard = fx.router.shard_for_dataset_healthy(dataset)?;
+    let mut cursor = shard.pool().blob().manifest(receipt)?;
+    let mut expected = 0u64;
+    while let Some((_, ptr)) = cursor.next_extent()? {
+        expected += u64::from(ptr.unwrap().stored_len);
+    }
+    drop(cursor);
+    assert_eq!(*stored_bytes, expected);
+    assert!(expected > 0);
+    assert!(shield.recent_events().is_empty());
+
+    let replay = publication.put_object_once(&req, &mut body.as_slice())?;
+    assert!(matches!(replay, PutOutcome::Replayed { .. }));
+    assert_eq!(replay.info(), first.info());
+    assert!(
+        shield.recent_events().is_empty(),
+        "replay must not count as another write"
+    );
+
+    let local_small = wrapped.put_object_bytes(
+        dataset,
+        "local-small.txt",
+        body,
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    assert!(
+        matches!(local_small, PutOutcome::Committed { stored_bytes, .. } if stored_bytes == body.len() as u64)
+    );
+
+    let streaming = vec![7u8; 2 * contracts::MAX_BUFFERED_PUT_BYTES + 137];
+    let local_stream = wrapped.put_object(
+        dataset,
+        "local-stream.txt",
+        &mut streaming.as_slice(),
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    let PutOutcome::Committed { info, stored_bytes } = local_stream else {
+        panic!("streaming local stack must not forward");
+    };
+    let ObjectReference::Blob(receipt) = info.reference else {
+        panic!("bucket stream must use Blob");
+    };
+    let mut cursor = shard.pool().blob().manifest(&receipt)?;
+    let mut stream_expected = 0;
+    while let Some((_, ptr)) = cursor.next_extent()? {
+        stream_expected += u64::from(ptr.unwrap().stored_len);
+    }
+    drop(cursor);
+    assert_eq!(stored_bytes, stream_expected);
+
+    let root_outcome =
+        wrapped.put_object_bytes(root, "root.txt", body, ObjectCondition::Missing, &[])?;
+    assert!(
+        matches!(root_outcome, PutOutcome::Committed { stored_bytes, .. } if stored_bytes == body.len() as u64)
+    );
+    assert!(matches!(
+        root_outcome.info().reference,
+        ObjectReference::File(_)
+    ));
+
+    let zero = vec![0u8; 128 * 1024];
+    let root_zero =
+        wrapped.put_object_bytes(root, "root-zero.txt", &zero, ObjectCondition::Missing, &[])?;
+    assert!(matches!(
+        root_zero,
+        PutOutcome::Committed {
+            stored_bytes: 0,
+            ..
+        }
+    ));
+    assert_eq!(root_zero.info().size, zero.len() as u64);
+
+    let config = ServerConfig::loopback(0, "shield-outcome-local-fixture-token-32");
+    let server = start_multiplex(
+        config,
+        MultiplexServices::default().with_objects(ObjectServices::single(
+            Arc::clone(&wrapped),
+            std::num::NonZeroU64::MIN,
+        )),
+    )?;
+    let client = ObjectClient::with_config(
+        ClientConfig::new(server.address(), "shield-outcome-local-fixture-token-32"),
+        1,
+    )?;
+    let forwarded =
+        client.put_object_bytes(dataset, "forwarded.txt", body, ObjectCondition::Any, &[])?;
+    assert!(matches!(forwarded, PutOutcome::Forwarded { .. }));
+    assert_eq!(
+        wrapped.head_object(dataset, "forwarded.txt")?,
+        *forwarded.info()
+    );
+    let events = shield.recent_events();
+    assert_eq!(events.len(), 1);
+    let event = RansomwareAlertPayload::from_cloud_event(&events[0])?;
+    assert_eq!(event.burst_ops, 2);
+    assert_eq!(event.burst_bytes, 2 * body.len() as u64);
+    assert_eq!(event.observed_ratio_pct, 100);
+    server.shutdown()?;
+
+    // The bucket cache was seeded before the PUT. Isolate observation from background
+    // checkpoint workers and assert logical KV read telemetry does not move.
+    fx.workers.shutdown()?;
+    let reads = || {
+        fx.owner.raw_store().telemetry().reads
+            + fx.router
+                .shards()
+                .iter()
+                .map(|shard| shard.telemetry().reads)
+                .sum::<u64>()
+    };
+    let before = reads();
+    shield.detector().update_policy(ShieldPolicy {
+        min_burst_ops: 1,
+        min_burst_bytes: 1,
+        compression_ratio_floor: 0.01,
+        auto_quarantine_principal: false,
+        auto_worm_freeze: false,
+        ..Default::default()
+    })?;
+    shield.observe_put("size-proof", dataset, "once.txt", body, &first);
+    assert_eq!(reads(), before);
+    let events = shield.recent_events();
+    let observed = RansomwareAlertPayload::from_cloud_event(events.last().unwrap())?;
+    assert_eq!(observed.burst_ops, 1);
+    assert_eq!(
+        observed.observed_ratio_pct,
+        (expected.min(body.len() as u64) * 100 / body.len() as u64) as u32
+    );
     Ok(())
 }

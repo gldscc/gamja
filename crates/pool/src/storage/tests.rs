@@ -214,12 +214,12 @@ impl NamespacePort for Metadata {
 }
 
 impl BlobPort for Blob {
-    fn prepare(
+    fn prepare_with_size(
         &self,
         dataset_id: DatasetId,
         operation_id: OperationId,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<contracts::PreparedBlob> {
         let mut s = self.0.lock().unwrap();
         s.events.push("prepare");
         if s.prepare_failure {
@@ -237,7 +237,10 @@ impl BlobPort for Blob {
             logical_bytes: content.len() as u64,
         };
         s.content = Some(content);
-        Ok(receipt)
+        Ok(contracts::PreparedBlob {
+            stored_bytes: receipt.logical_bytes,
+            receipt,
+        })
     }
     fn read_range(
         &self,
@@ -462,8 +465,8 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
             },
         )
         .unwrap();
-    assert_eq!(committed.generation, 5);
-    assert_eq!(committed.mutation, Some(ObjectMutation::Replaced));
+    assert_eq!(committed.info().generation, 5);
+    assert_eq!(committed.info().mutation, Some(ObjectMutation::Replaced));
     assert_eq!(
         s.lock().unwrap().events,
         [
@@ -508,9 +511,9 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
             |ns, u, r| ns.commit_object(u, r, ObjectCondition::Any, b"meta"),
         )
         .unwrap();
-    assert_eq!(resolved.generation, 1);
+    assert_eq!(resolved.info().generation, 1);
     // The durable decision alone cannot attribute the commit to this call: outcome unknown.
-    assert_eq!(resolved.mutation, None);
+    assert_eq!(resolved.info().mutation, None);
 
     // Idempotent publication keeps prepare outside hooks and replays on retry.
     let (st, s) = setup();
@@ -536,8 +539,15 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
             },
         )
         .unwrap();
-    assert_eq!(created.size, 13);
-    assert_eq!(created.mutation, Some(ObjectMutation::Created));
+    assert!(matches!(
+        created,
+        model::PutOutcome::Committed {
+            stored_bytes: 13,
+            ..
+        }
+    ));
+    assert_eq!(created.info().size, 13);
+    assert_eq!(created.info().mutation, Some(ObjectMutation::Created));
     s.lock().unwrap().events.clear();
     let replayed = st
         .put_object_once_committing(
@@ -547,8 +557,9 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
             |_, _, _| unreachable!(),
         )
         .unwrap();
-    assert_eq!(replayed, created);
-    assert_eq!(replayed.mutation, Some(ObjectMutation::Replayed));
+    assert!(matches!(replayed, model::PutOutcome::Replayed { .. }));
+    assert_eq!(replayed.info(), created.info());
+    assert_eq!(replayed.info().mutation, Some(ObjectMutation::Replayed));
     assert_eq!(s.lock().unwrap().events, ["lookup_publication"]);
 
     // A concurrent caller can miss both lookups and still lose the publication transaction:
@@ -566,5 +577,6 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
             },
         )
         .unwrap();
-    assert_eq!(raced.mutation, Some(ObjectMutation::Replayed));
+    assert!(matches!(raced, model::PutOutcome::Replayed { .. }));
+    assert_eq!(raced.info().mutation, Some(ObjectMutation::Replayed));
 }

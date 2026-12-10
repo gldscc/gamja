@@ -439,13 +439,15 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         creation_token: None,
     })?;
     let objs = pki.objects(rpc, 1, "user")?;
-    let put = objs.put_object_bytes(
-        DatasetId(b.dataset),
-        "hello.txt",
-        b"gamja-agent-payload",
-        ObjectCondition::Missing,
-        b"",
-    )?;
+    let put = objs
+        .put_object_bytes(
+            DatasetId(b.dataset),
+            "hello.txt",
+            b"gamja-agent-payload",
+            ObjectCondition::Missing,
+            b"",
+        )?
+        .into_info();
     let mut got = Vec::new();
     objs.get_range(&put, 0, put.size, &mut got)?;
     assert_eq!(got, b"gamja-agent-payload");
@@ -714,8 +716,11 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         &mut std::io::Cursor::new(&dead),
         ObjectCondition::Missing,
         &[],
-    )?;
-    let linfo = objs.put_object_bytes(data_ds, "live", &live, ObjectCondition::Missing, &[])?;
+    )?
+    .into_info();
+    let linfo = objs
+        .put_object_bytes(data_ds, "live", &live, ObjectCondition::Missing, &[])?
+        .into_info();
     let pinned = store.snapshot()?;
     objs.delete_object(data_ds, "dead", ObjectCondition::Any)?;
     store.transaction(|tx| {

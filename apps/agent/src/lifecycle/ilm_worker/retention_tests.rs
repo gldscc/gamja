@@ -212,7 +212,7 @@ pub(super) fn put_expirable(node: &Node, dataset: &ResolvedDataset) -> Result<(O
         ObjectCondition::Missing,
         &meta(created_secs, &[]),
     )?;
-    Ok((info, (created_secs + 40 * DAY_SECS) * 1000))
+    Ok((info.into_info(), (created_secs + 40 * DAY_SECS) * 1000))
 }
 
 fn image(dir: &Path) -> Result<PathBuf> {

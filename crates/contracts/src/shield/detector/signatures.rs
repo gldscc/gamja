@@ -3,9 +3,6 @@
 
 pub(super) const PPM_SCALE: u128 = 1_000_000;
 
-/// Maximum payload prefix length examined by [`estimate_compressed_bytes`].
-pub const COMPRESS_SAMPLE_BYTES: usize = 4096;
-
 /// Known pre-compressed or inherently high-entropy file extensions excluded from false-positive bursts.
 pub const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
     "jpg",
@@ -122,56 +119,5 @@ pub(super) fn ratio_to_ppm(ratio: f64) -> u64 {
         PPM_SCALE as u64
     } else {
         scaled as u64
-    }
-}
-
-/// Estimate compressed output size from a bounded payload prefix using zero heap allocations.
-///
-/// Uses a fast 4-byte repeat filter followed by Shannon byte entropy over at most
-/// [`COMPRESS_SAMPLE_BYTES`] bytes to distinguish incompressible/encrypted payloads
-/// from normal compressible data without invoking a compressor.
-pub fn estimate_compressed_bytes(raw_bytes: u64, sample: &[u8]) -> u64 {
-    if raw_bytes == 0 {
-        return 0;
-    }
-    let len = sample.len().min(COMPRESS_SAMPLE_BYTES);
-    if len < 32 {
-        return raw_bytes / 2;
-    }
-    let slice = &sample[..len];
-    let mut words = [0u64; 256];
-    let mut repeats = 0u32;
-    for word in slice.as_chunks::<4>().0 {
-        let val = u32::from_le_bytes(*word);
-        let slot = ((val.wrapping_mul(0x9e37_79b9)) >> 24) as usize;
-        let entry = u64::from(val) + 1;
-        if words[slot] == entry {
-            repeats += 1;
-            if repeats >= 2 {
-                return (raw_bytes.saturating_mul(65)) / 100;
-            }
-        } else {
-            words[slot] = entry;
-        }
-    }
-
-    let mut counts = [0u16; 256];
-    for &b in slice {
-        counts[usize::from(b)] = counts[usize::from(b)].saturating_add(1);
-    }
-    let n = len as f64;
-    let mut entropy = 0.0f64;
-    for &c in &counts {
-        if c > 0 {
-            let p = f64::from(c) / n;
-            entropy -= p * p.log2();
-        }
-    }
-    let max_bits = (len.min(256) as f64).log2();
-    let threshold = (0.90 * max_bits).min(7.2);
-    if entropy >= threshold {
-        raw_bytes
-    } else {
-        (raw_bytes.saturating_mul(65)) / 100
     }
 }

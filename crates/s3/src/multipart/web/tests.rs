@@ -187,7 +187,8 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
             model::ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert!(
         web.finish(tgt("owner", "cond.bin"), &s2.id, ck(small))
             .await

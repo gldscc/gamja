@@ -114,7 +114,7 @@ impl Preparation {
 mod tests {
     use super::*;
     use contracts::puts::{PutFuture, PutWorker, VerifiedPut};
-    use model::{Error, ObjectInfo, Result};
+    use model::{Error, Result};
     use parking_lot::Mutex;
     use std::sync::{
         Arc,
@@ -131,7 +131,7 @@ mod tests {
             self: Box<Self>,
             _: VerifiedPut,
             _: &'a dyn PutWorker,
-        ) -> PutFuture<'a, ObjectInfo> {
+        ) -> PutFuture<'a, model::PutOutcome> {
             Box::pin(async { Err(Error::InvalidArgument("never published".into())) })
         }
     }

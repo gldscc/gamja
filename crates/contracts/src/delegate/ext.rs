@@ -225,7 +225,7 @@ macro_rules! delegate_object_publication {
             &$this,
             request: &$crate::delegate::__private::PublicationRequest,
             input: &mut dyn $crate::delegate::__private::Read,
-        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::ObjectInfo> {
+        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::PutOutcome> {
             let $dataset = request.dataset_id;
             let $key: &str = request.key.as_str();
             let _ = ($dataset, $key);

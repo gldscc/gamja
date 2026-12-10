@@ -115,6 +115,56 @@ impl PartialEq for ObjectInfo {
 
 impl Eq for ObjectInfo {}
 
+/// Result of an object PUT. Only a local publication has a stored-byte total.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutOutcome {
+    Committed { info: ObjectInfo, stored_bytes: u64 },
+    Replayed { info: ObjectInfo },
+    Forwarded { info: ObjectInfo },
+}
+
+impl PutOutcome {
+    pub fn info(&self) -> &ObjectInfo {
+        match self {
+            Self::Committed { info, .. } | Self::Replayed { info } | Self::Forwarded { info } => {
+                info
+            }
+        }
+    }
+
+    pub fn into_info(self) -> ObjectInfo {
+        match self {
+            Self::Committed { info, .. } | Self::Replayed { info } | Self::Forwarded { info } => {
+                info
+            }
+        }
+    }
+
+    /// Translate a descriptor without losing the publication provenance or byte total.
+    pub fn map_info(self, map: impl FnOnce(ObjectInfo) -> Result<ObjectInfo>) -> Result<Self> {
+        Ok(match self {
+            Self::Committed { info, stored_bytes } => Self::Committed {
+                info: map(info)?,
+                stored_bytes,
+            },
+            Self::Replayed { info } => Self::Replayed { info: map(info)? },
+            Self::Forwarded { info } => Self::Forwarded { info: map(info)? },
+        })
+    }
+}
+
+impl AsRef<ObjectInfo> for PutOutcome {
+    fn as_ref(&self) -> &ObjectInfo {
+        self.info()
+    }
+}
+
+impl AsRef<ObjectInfo> for ObjectInfo {
+    fn as_ref(&self) -> &ObjectInfo {
+        self
+    }
+}
+
 impl ObjectInfo {
     /// Describe the object of one namespace commit call, stamping that call's outcome.
     pub fn committed(commit: ObjectCommit, application_metadata: Vec<u8>) -> Result<Self> {

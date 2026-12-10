@@ -152,25 +152,6 @@ fn alert_claim_allows_in_window_escalation_from_suspected_to_definite() {
     ));
 }
 
-#[test]
-fn estimate_compressed_bytes_distinguishes_zero_short_compressible_and_high_entropy() {
-    assert_eq!(estimate_compressed_bytes(0, b"anything"), 0);
-    assert_eq!(estimate_compressed_bytes(100, b"short"), 50);
-
-    let repeated = vec![b'A'; 1024];
-    assert_eq!(estimate_compressed_bytes(10_000, &repeated), 6_500);
-
-    let mut high_entropy = Vec::with_capacity(1024);
-    let mut state = 0x1234_5678_9abc_def0u64;
-    for _ in 0..1024 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        high_entropy.push((state >> 56) as u8);
-    }
-    assert_eq!(estimate_compressed_bytes(10_000, &high_entropy), 10_000);
-}
-
 fn colliding_principals(target_bucket: usize, bucket: &str, count: usize) -> Vec<String> {
     let mut found = Vec::with_capacity(count);
     let mut candidate = 0u64;

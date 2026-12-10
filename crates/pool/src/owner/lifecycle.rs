@@ -468,7 +468,8 @@ mod tests {
                 ObjectCondition::Missing,
                 b"user-meta-2",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         let mut got_post_user = Vec::new();
         user.get_range(&post_user, 0, post_user.size, &mut got_post_user)
             .unwrap();
@@ -482,7 +483,8 @@ mod tests {
                 ObjectCondition::Missing,
                 b"system-meta-2",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         let mut got_post_system = Vec::new();
         system
             .get_range(&post_system, 0, post_system.size, &mut got_post_system)

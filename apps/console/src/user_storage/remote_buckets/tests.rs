@@ -212,7 +212,7 @@ impl ObjectService for MemObjectStore {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut data = Vec::new();
         input.read_to_end(&mut data)?;
         let mut g = self.rows.write();
@@ -255,6 +255,10 @@ impl ObjectService for MemObjectStore {
             100,
             next_change,
         )
+        .map(|info| model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
 
     fn delete_object(&self, ds: DatasetId, key: &str, condition: ObjectCondition) -> Result<()> {

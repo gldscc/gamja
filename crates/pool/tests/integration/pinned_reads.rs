@@ -231,7 +231,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 ObjectCondition::Missing,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         let mut sink = CountingSink::default();
         objects
             .verified_frames(&obj)
@@ -253,7 +254,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 ObjectCondition::Missing,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         let before = pool.blob().frame_read_stats();
         let mut sink = CountingSink::default();
         shared
@@ -393,7 +395,8 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                     ObjectCondition::Missing,
                     b"original",
                 )
-                .unwrap();
+                .unwrap()
+                .into_info();
             let cloning = service.cloning().unwrap();
             let alias = cloning
                 .clone_object(
@@ -557,7 +560,8 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                 ObjectCondition::Missing,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         let model::ObjectReference::Blob(bad_receipt) = bad_obj.reference else {
             panic!()
         };

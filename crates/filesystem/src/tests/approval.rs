@@ -73,13 +73,13 @@ impl BlobPort for MockBlob {
     fn verified_frames(&self) -> Option<&dyn VerifiedBlobSource> {
         Some(self)
     }
-    fn prepare(
+    fn prepare_with_size(
         &self,
         d: DatasetId,
         o: OperationId,
         i: &mut dyn Read,
-    ) -> ::model::Result<PreparedReceipt> {
-        self.inner.prepare(d, o, i)
+    ) -> ::model::Result<contracts::PreparedBlob> {
+        self.inner.prepare_with_size(d, o, i)
     }
     fn read_range(
         &self,
@@ -133,8 +133,10 @@ impl AtomicBlockWriter for MockBlob {
         d: DatasetId,
         o: OperationId,
         i: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
-        self.inner.prepare(d, o, i).map_err(Error::Storage)
+    ) -> Result<contracts::PreparedBlob> {
+        self.inner
+            .prepare_with_size(d, o, i)
+            .map_err(Error::Storage)
     }
 }
 

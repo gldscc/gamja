@@ -75,7 +75,7 @@ impl SmallObjects {
         condition: ObjectCondition,
         metadata: &[u8],
         encode: impl Fn() -> Result<EncodedBlob>,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         for attempt in 0..RETRIES {
             let mut encoded = encode()?;
             let guard = match self.blob.materialize_encoded(&mut encoded) {
@@ -101,7 +101,13 @@ impl SmallObjects {
             match result {
                 Ok(NativeCommit::Published(object)) => {
                     guard.disarm();
-                    return ObjectInfo::committed(ObjectCommit::applied(object), metadata.to_vec());
+                    return Ok(PutOutcome::Committed {
+                        info: ObjectInfo::committed(
+                            ObjectCommit::applied(object),
+                            metadata.to_vec(),
+                        )?,
+                        stored_bytes: crate::blob::stored_bytes(guard.ptrs()),
+                    });
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
                     drop(guard);
@@ -240,7 +246,7 @@ impl ObjectService for SmallObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.check_put(d, k, condition, metadata)?;
         let (prefix, _memory) = read_bounded_prefix(input, self.threshold, self.blob.store())?;
         if prefix.len() <= self.threshold {
@@ -264,7 +270,7 @@ impl ObjectService for SmallObjects {
         mut bytes: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.check_put(d, k, condition, metadata)?;
         if bytes.len() > self.threshold {
             return self.inner.put_object(d, k, &mut bytes, condition, metadata);
@@ -280,7 +286,7 @@ impl ObjectService for SmallObjects {
         input: contracts::puts::VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let source = input.as_slice();
         let owned = source.len() <= self.threshold
             && input

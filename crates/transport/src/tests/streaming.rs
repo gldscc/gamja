@@ -56,13 +56,15 @@ fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()>
             Ok(n)
         }
     }
-    let obj = cli.put_object(
-        DatasetId(7),
-        "stream-3m",
-        &mut Gen(len),
-        ObjectCondition::Any,
-        &[],
-    )?;
+    let obj = cli
+        .put_object(
+            DatasetId(7),
+            "stream-3m",
+            &mut Gen(len),
+            ObjectCondition::Any,
+            &[],
+        )?
+        .into_info();
     assert_eq!(obj.size, len as u64);
     let mut count = 0u64;
     struct Sink<'a>(&'a mut u64);

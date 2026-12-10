@@ -5,7 +5,7 @@ use super::{
     keys, read, stream_fastcdc_with_sketch,
 };
 use contracts::{
-    BlobPort,
+    BlobPort, PreparedBlob,
     slab::{ExtentPtr, release_intent::build_release_intent_entry},
 };
 use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
@@ -74,9 +74,9 @@ impl NativeBlob {
         expected: &mut Stage,
         ptrs: &[ExtentPtr],
         final_hash: Option<ChunkId>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         if ptrs.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
         let current = transaction_stage(&mut tx, dataset, operation)?
@@ -107,7 +107,7 @@ impl NativeBlob {
         }
         tx.put(&keys::stage(dataset, operation), &expected.encode())?;
         tx.commit()?;
-        Ok(())
+        Ok(super::stored_bytes(ptrs))
     }
 
     fn finish(
@@ -227,7 +227,7 @@ impl NativeBlob {
         ptrs: &[ExtentPtr],
         position: u64,
         hash: ChunkId,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<PreparedBlob> {
         let tail_bytes = ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>();
         if state.logical.checked_add(tail_bytes) != Some(position) {
             return Err(Error::corruption(
@@ -235,11 +235,17 @@ impl NativeBlob {
             ));
         }
         if ptrs.is_empty() {
-            self.finish(dataset, operation, state, hash)
+            Ok(PreparedBlob {
+                receipt: self.finish(dataset, operation, state, hash)?,
+                stored_bytes: 0,
+            })
         } else {
             // Only clean EOF permits the final payload/Manifest and PREPARED proof in one root.
-            self.flush_batch(dataset, operation, state, ptrs, Some(hash))?;
-            state.receipt(dataset, operation)
+            let stored_bytes = self.flush_batch(dataset, operation, state, ptrs, Some(hash))?;
+            Ok(PreparedBlob {
+                receipt: state.receipt(dataset, operation)?,
+                stored_bytes,
+            })
         }
     }
 
@@ -248,7 +254,7 @@ impl NativeBlob {
         dataset: DatasetId,
         operation: OperationId,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<PreparedBlob> {
         let mut state = self.claim(dataset, operation)?;
         let snapshot = self.inner.store.snapshot()?;
         if super::gc::retired(&snapshot, dataset, operation)?.is_some() {
@@ -262,6 +268,7 @@ impl NativeBlob {
         let resume_chunks = state.chunks;
         let mut position = 0u64;
         let mut verified = 0u64;
+        let mut stored_bytes = 0u64;
         let mut hasher = blake3::Hasher::new();
         let mut batcher = StreamChunkBatcher::new();
         stream_fastcdc_with_sketch(input, |raw, sketch| {
@@ -275,12 +282,13 @@ impl NativeBlob {
                         "operation ID reused with different content".into(),
                     ));
                 }
-                self.compare_prefix(&snapshot, dataset, body, position, raw)?;
+                stored_bytes += self.compare_prefix(&snapshot, dataset, body, position, raw)?;
                 verified += 1;
             } else {
                 if batcher.should_flush_before(raw.len()) {
                     let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
-                    self.flush_batch(dataset, operation, &mut state, guard.extents(), None)?;
+                    stored_bytes +=
+                        self.flush_batch(dataset, operation, &mut state, guard.extents(), None)?;
                     let _ = guard.disarm_after_kv_commit();
                 }
                 batcher.push(raw, sketch);
@@ -312,12 +320,15 @@ impl NativeBlob {
                     "native operation changed during retry".into(),
                 ));
             }
-            return Ok(receipt);
+            return Ok(PreparedBlob {
+                receipt,
+                stored_bytes,
+            });
         }
         drop(snapshot);
         let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
         let hash = ChunkId(*hasher.finalize().as_bytes());
-        let receipt = self.finalize_pending_stream(
+        let mut prepared = self.finalize_pending_stream(
             dataset,
             operation,
             &mut state,
@@ -326,7 +337,8 @@ impl NativeBlob {
             hash,
         )?;
         let _ = guard.disarm_after_kv_commit();
-        Ok(receipt)
+        prepared.stored_bytes += stored_bytes;
+        Ok(prepared)
     }
 
     fn apply_committed(&self, object: &model::CommittedObject) -> Result<()> {
@@ -386,7 +398,7 @@ impl NativeBlob {
         operation: ManifestId,
         offset: u64,
         raw: &[u8],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let prefix = keys::manifest_prefix(dataset, operation);
         let before = keys::manifest_key_inclusive(dataset, operation, offset);
         let page = snapshot.scan_reverse(Some(&before), 1)?;
@@ -407,7 +419,7 @@ impl NativeBlob {
                         "operation ID reused with different content".into(),
                     ));
                 }
-                return Ok(());
+                return Ok(super::stored_bytes(std::slice::from_ref(ptr)));
             }
             at = at
                 .checked_add(u64::from(ptr.raw_len))
@@ -428,12 +440,12 @@ impl BlobPort for NativeBlob {
         (self.inner.store.limits().max_read_views >= 2).then_some(self)
     }
 
-    fn prepare(
+    fn prepare_with_size(
         &self,
         dataset: DatasetId,
         operation: OperationId,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<contracts::PreparedBlob> {
         let _active = self.enter()?;
         let _prepare = self.enter_prepare()?;
         let _stripe = self.stripe(dataset, operation)?;

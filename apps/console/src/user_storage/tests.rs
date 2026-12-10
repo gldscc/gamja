@@ -150,7 +150,7 @@ impl ObjectService for StubObjects {
             next_cursor,
         })
     }
-    stub_err! { Error::Unauthorized; fn put_object(DatasetId, &str, &mut dyn Read, ObjectCondition, &[u8]) -> Result<ObjectInfo>; fn delete_object(DatasetId, &str, ObjectCondition) -> Result<()>; fn rename_object(DatasetId, &str, &str) -> Result<()>; }
+    stub_err! { Error::Unauthorized; fn put_object(DatasetId, &str, &mut dyn Read, ObjectCondition, &[u8]) -> Result<model::PutOutcome>; fn delete_object(DatasetId, &str, ObjectCondition) -> Result<()>; fn rename_object(DatasetId, &str, &str) -> Result<()>; }
 }
 
 struct StubFiles {

@@ -184,7 +184,8 @@ fn resume_completing(
                         parts,
                     ),
                 )
-                .map_err(error)?,
+                .map_err(error)?
+                .into_info(),
         },
     };
     upload.value.session.metadata = read_meta(&object)?;
@@ -305,7 +306,8 @@ fn commit_and_publish(
                 &request,
                 &mut PartsReader::new(state.clone(), ctx.id, upload.value.dataset, ctx.parts),
             )
-            .map_err(error)?,
+            .map_err(error)?
+            .into_info(),
     };
     upload.value.session.metadata = read_meta(&object)?;
     finish(state, upload, ctx.signature, object.generation)?;
@@ -624,8 +626,12 @@ mod tests {
             reader: &mut dyn Read,
             condition: ObjectCondition,
             metadata: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             self.insert_object(dataset, key, reader, condition, metadata)
+                .map(|info| model::PutOutcome::Committed {
+                    stored_bytes: info.size,
+                    info,
+                })
         }
 
         fn get_range(
@@ -730,9 +736,9 @@ mod tests {
             &self,
             request: &PublicationRequest,
             input: &mut dyn Read,
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             if let Some(existing) = self.lookup_publication(request)? {
-                return Ok(existing);
+                return Ok(model::PutOutcome::Replayed { info: existing });
             }
             let info = self.insert_object(
                 request.dataset_id,
@@ -745,7 +751,10 @@ mod tests {
                 (request.dataset_id.0, request.request_id.0),
                 (request.signature, info.clone()),
             );
-            Ok(info)
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
         }
 
         fn put_composed_once(

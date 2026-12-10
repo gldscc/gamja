@@ -57,12 +57,15 @@ impl ObjectService for MemObjects {
         body: &mut dyn Read,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut buf = Vec::new();
         body.read_to_end(&mut buf)?;
         let info = test_object_info(ds, key.to_owned(), &buf);
         self.0.lock().insert((ds, key.to_owned()), buf);
-        Ok(info)
+        Ok(model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
     fn get_range(
         &self,

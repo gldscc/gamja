@@ -144,7 +144,8 @@ impl PoolTables {
                 ObjectCondition::Any,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         *self.disk_version.lock() = Some(info.version);
     }
 }
@@ -269,7 +270,7 @@ impl ObjectService for MemPartStore {
         reader: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
         let mut map = self.objects.lock();
@@ -304,7 +305,10 @@ impl ObjectService for MemPartStore {
             metadata.to_vec(),
         )?;
         map.insert((dataset.0, key.to_owned()), (info.clone(), bytes));
-        Ok(info)
+        Ok(model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
 
     fn get_range(

@@ -113,7 +113,9 @@ impl BufferedPut {
         if let Some(guard) = &guard {
             guard.check()?;
         }
-        let mut object = owner.put_verified_buffered(dataset, &key, input, condition, metadata)?;
+        let mut object = owner
+            .put_verified_buffered(dataset, &key, input, condition, metadata)?
+            .into_info();
         let mut expected = key.as_str();
         for (view, logical_key) in &views {
             published(&object, dataset, expected)?;
@@ -205,5 +207,5 @@ pub trait PreparingPut: Send {
         self: Box<Self>,
         put: VerifiedPut,
         worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo>;
+    ) -> PutFuture<'a, model::PutOutcome>;
 }

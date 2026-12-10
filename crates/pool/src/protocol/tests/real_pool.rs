@@ -64,7 +64,7 @@ impl ObjectService for CountingForwarder {
         input: &mut dyn Read,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_object_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.put_object(d, k, input, c, m)
     }
@@ -76,7 +76,7 @@ impl ObjectService for CountingForwarder {
         input: &[u8],
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_bytes_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.put_object_bytes(d, k, input, c, m)
     }
@@ -88,7 +88,7 @@ impl ObjectService for CountingForwarder {
         input: VerifiedBufferedPut,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_buffered_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.put_verified_buffered(d, k, input, c, m)
     }
@@ -205,7 +205,8 @@ fn scoped_real_pool_buffered_put_takes_native_path_and_persists_across_reopen() 
             ObjectCondition::Missing,
             b"bytes-meta",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(by_bytes.key, "bytes.bin");
     assert_eq!(forwarder.put_bytes_calls.load(Ordering::SeqCst), 1);
     assert_eq!(forwarder.put_object_calls.load(Ordering::SeqCst), 0);
@@ -274,7 +275,8 @@ fn scoped_native_compose_keeps_receipts_and_validation_without_metadata_copies()
     let metadata = vec![0xA5; MAX_META_BYTES];
     let a = scoped
         .put_object_bytes(dataset, "a", b"first", ObjectCondition::Missing, &metadata)
-        .unwrap();
+        .unwrap()
+        .into_info();
     scoped
         .put_object_bytes(
             dataset,
@@ -283,10 +285,12 @@ fn scoped_native_compose_keeps_receipts_and_validation_without_metadata_copies()
             ObjectCondition::Missing,
             &metadata,
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let b = scoped
         .put_object_bytes(dataset, "b", b"second", ObjectCondition::Any, &metadata)
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(a.mutation, Some(ObjectMutation::Created));
     assert_eq!(b.mutation, Some(ObjectMutation::Replaced));
     let clone = scoped.cloning().unwrap();

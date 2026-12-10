@@ -80,8 +80,8 @@ impl AtomicBlockWriter for Blocks {
         dataset: DatasetId,
         operation: model::OperationId,
         input: &mut dyn std::io::Read,
-    ) -> Result<PreparedReceipt> {
-        contracts::BlobPort::prepare(self.0.as_ref(), dataset, operation, input)
+    ) -> Result<contracts::PreparedBlob> {
+        contracts::BlobPort::prepare_with_size(self.0.as_ref(), dataset, operation, input)
             .map_err(Error::Storage)
     }
     fn encode(&self, dataset: DatasetId, blocks: &[&[u8]]) -> Result<Box<dyn AtomicBlockPlan>> {

@@ -57,7 +57,7 @@ impl SharedObjects {
         body: Bytes,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         for attempt in 0..3 {
             let completion = self
                 .runtime
@@ -88,7 +88,7 @@ impl SharedObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.runtime.require_writable()?;
         contracts::object_meta::validate_application_metadata(metadata)?;
         crate::objects::journal::validate_key(key)?;
@@ -202,7 +202,7 @@ impl ObjectService for SharedObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.runtime.require_healthy()?;
         self.check_put(dataset, key, condition, metadata)?;
         let (prefix, _memory) = crate::objects::read_bounded_prefix(
@@ -230,7 +230,7 @@ impl ObjectService for SharedObjects {
         mut bytes: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.runtime.require_healthy()?;
         self.check_put(dataset, key, condition, metadata)?;
         if bytes.len() > crate::blob::MAX_SMALL_BYTES {
@@ -248,7 +248,7 @@ impl ObjectService for SharedObjects {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.runtime.require_healthy()?;
         let source = input.as_slice();
         let owned = source.len() <= crate::blob::MAX_SMALL_BYTES
@@ -352,7 +352,7 @@ impl ObjectPublication for SharedObjects {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.runtime.require_healthy()?;
         self.runtime.bound.pool.objects.put_object_once_committing(
             request,

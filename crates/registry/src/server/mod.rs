@@ -436,7 +436,7 @@ mod tests {
             _: &mut dyn Read,
             _: ObjectCondition,
             _: &[u8],
-        ) -> DomainResult<ObjectInfo> {
+        ) -> DomainResult<model::PutOutcome> {
             Err(model::Error::NotFound)
         }
         fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> DomainResult<()> {

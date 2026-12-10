@@ -205,12 +205,12 @@ mod tests {
             self.verified.then_some(self)
         }
 
-        fn prepare(
+        fn prepare_with_size(
             &self,
             _: DatasetId,
             _: OperationId,
             _: &mut dyn Read,
-        ) -> Result<PreparedReceipt> {
+        ) -> Result<contracts::PreparedBlob> {
             panic!("projection reads do not prepare blobs");
         }
 

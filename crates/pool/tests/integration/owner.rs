@@ -20,7 +20,8 @@ fn one_raw_image_owns_objects_and_inode_blocks() {
                 ObjectCondition::Missing,
                 b"attributes",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         assert_eq!(object.application_metadata, b"attributes");
         let mut range = Vec::new();
         objects.get_range(&object, 65530, 40, &mut range).unwrap();

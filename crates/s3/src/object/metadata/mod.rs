@@ -67,6 +67,7 @@ pub(crate) fn publish_object(
     state
         .storage
         .put_object(dataset, key, input, condition, &bytes)
+        .map(model::PutOutcome::into_info)
         .map_err(storage_error)
 }
 

@@ -49,7 +49,8 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             .publication()
             .unwrap()
             .put_object_once(&request, &mut Cursor::new(&dead_bytes))
-            .unwrap();
+            .unwrap()
+            .into_info();
         let ObjectReference::Blob(receipt) = &original.reference else {
             panic!()
         };
@@ -75,7 +76,8 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 ObjectCondition::Any,
                 b"current attrs",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         objects
             .put_object(
                 DatasetId(1),
@@ -192,7 +194,8 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 .publication()
                 .unwrap()
                 .put_object_once(&request, &mut Unreadable)
-                .unwrap(),
+                .unwrap()
+                .into_info(),
             original
         );
         assert_eq!(
@@ -377,7 +380,8 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 ObjectCondition::Missing,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
             objs.put_object(
                 DatasetId(1),
                 live,
@@ -385,7 +389,8 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 ObjectCondition::Missing,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
             objs.delete_object(DatasetId(1), dead, ObjectCondition::Any)
                 .unwrap();
             pool
@@ -458,7 +463,8 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                     ObjectCondition::Missing,
                     &[],
                 )
-                .unwrap();
+                .unwrap()
+                .into_info();
             let ObjectReference::Blob(receipt) = &original.reference else {
                 panic!()
             };
@@ -633,7 +639,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                         &[],
                     ) {
                         Ok(info) => {
-                            assert_eq!(body(&wp, &info), payload);
+                            assert_eq!(body(&wp, info.info()), payload);
                             wc.fetch_add(1, Ordering::Relaxed);
                             seq += 1;
                         }

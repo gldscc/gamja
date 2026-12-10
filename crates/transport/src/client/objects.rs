@@ -219,13 +219,14 @@ impl ObjectService for ObjectClient {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.upload(
             put_request(dataset, key, condition, metadata)?,
             dataset,
             key,
             UploadInput::Stream(input),
         )
+        .map(|info| model::PutOutcome::Forwarded { info })
     }
 
     fn put_object_bytes(
@@ -235,13 +236,14 @@ impl ObjectService for ObjectClient {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.upload(
             put_request(dataset, key, condition, metadata)?,
             dataset,
             key,
             UploadInput::Bytes(input),
         )
+        .map(|info| model::PutOutcome::Forwarded { info })
     }
 
     fn get_range(
@@ -423,7 +425,7 @@ impl ObjectPublication for ObjectClient {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut e = Encoder::request(wire::WRITE_OBJECT_ONCE);
         e.publication_request(request)?;
         self.upload(
@@ -432,6 +434,7 @@ impl ObjectPublication for ObjectClient {
             &request.key,
             UploadInput::Stream(input),
         )
+        .map(|info| model::PutOutcome::Forwarded { info })
     }
 
     fn put_composed_once(

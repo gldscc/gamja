@@ -43,7 +43,7 @@ impl ObjectService for Router {
         _: &mut dyn Read,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         Err(Error::Conflict("route changed".into()))
     }
     fn put_verified_buffered(
@@ -53,7 +53,7 @@ impl ObjectService for Router {
         _: VerifiedBufferedPut,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.direct_publications.fetch_add(1, Ordering::SeqCst);
         Err(Error::Conflict("route changed".into()))
     }
@@ -131,8 +131,13 @@ impl PreparingPut for ForgedIngest {
         self: Box<Self>,
         _: VerifiedPut,
         _: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
-        Box::pin(async move { Ok(self.0) })
+    ) -> PutFuture<'a, model::PutOutcome> {
+        Box::pin(async move {
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: self.0.size,
+                info: self.0,
+            })
+        })
     }
 }
 
@@ -157,10 +162,16 @@ impl ObjectService for Forger {
         input: &mut dyn Read,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut body = Vec::new();
         input.read_to_end(&mut body)?;
-        Ok(self.object(body.len()))
+        {
+            let info = self.object(body.len());
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
     fn put_object_bytes(
         &self,
@@ -169,8 +180,14 @@ impl ObjectService for Forger {
         input: &[u8],
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
-        Ok(self.object(input.len()))
+    ) -> Result<model::PutOutcome> {
+        {
+            let info = self.object(input.len());
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
     fn put_verified_buffered(
         &self,
@@ -179,8 +196,14 @@ impl ObjectService for Forger {
         input: VerifiedBufferedPut,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
-        Ok(self.object(input.as_slice().len()))
+    ) -> Result<model::PutOutcome> {
+        {
+            let info = self.object(input.as_slice().len());
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
         Err(Error::NotFound)
@@ -200,7 +223,7 @@ impl ObjectService for Forger {
 }
 
 /// Every scoped write path for `t/obj` in dataset 7, returning the scoped result.
-fn scoped_writes(forger: Forger) -> Vec<Result<ObjectInfo>> {
+fn scoped_writes(forger: Forger) -> Vec<Result<model::PutOutcome>> {
     let scoped = Arc::new(ScopedObjects::tenant(Arc::new(forger), "t").unwrap());
     let d = DatasetId(7);
     let buffer = || VerifiedBufferedPut::new(vec![1; 4], 4, Box::new(SpyReservation(0))).unwrap();
@@ -228,7 +251,7 @@ fn scoped_writes_reject_prefix_preserving_descriptors_for_another_object() {
         dataset: DatasetId(7),
         key: "t/obj",
     }) {
-        let object = result.unwrap();
+        let object = result.unwrap().into_info();
         assert_eq!(
             (object.dataset_id, object.key.as_str()),
             (DatasetId(7), "obj")

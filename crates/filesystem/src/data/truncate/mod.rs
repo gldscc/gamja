@@ -36,7 +36,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     let mut buffer = [0; BLOCK_BYTES];
                     self.load_block(inode, block, &mut buffer)?;
                     buffer[(size % BLOCK_BYTES as u64) as usize..].fill(0);
-                    prepared.push((block, self.prepare_block(inode, block, &buffer)?));
+                    prepared.push((block, self.prepare_block(inode, block, &buffer)?.receipt));
                 }
             }
             self.publish_blocks(

@@ -173,7 +173,7 @@ impl ObjectPublication for SmallObjects {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.inner.put_object_once(request, input)
     }
 

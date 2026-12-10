@@ -42,16 +42,17 @@ impl BranchingObjectService {
     fn put_with_branch(
         &self,
         key: &str,
-        run: impl FnOnce(&str) -> Result<ObjectInfo>,
-    ) -> Result<ObjectInfo> {
+        run: impl FnOnce(&str) -> Result<model::PutOutcome>,
+    ) -> Result<model::PutOutcome> {
         let Some(sel) = active_selector() else {
             return run(key);
         };
         reject_if_as_of(&sel)?;
         let env_key = sel.encode_envelope(key)?;
-        let mut info = run(&env_key)?;
-        info.key = key.to_owned();
-        Ok(info)
+        run(&env_key)?.map_info(|mut info| {
+            info.key = key.to_owned();
+            Ok(info)
+        })
     }
 }
 
@@ -97,7 +98,7 @@ impl ObjectService for BranchingObjectService {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_with_branch(key, |k| {
             self.inner
                 .put_object(dataset, k, input, condition, metadata)
@@ -125,7 +126,7 @@ impl ObjectService for BranchingObjectService {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_with_branch(key, |k| {
             self.inner
                 .put_object_bytes(dataset, k, input, condition, metadata)
@@ -139,7 +140,7 @@ impl ObjectService for BranchingObjectService {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_with_branch(key, |k| {
             self.inner
                 .put_verified_buffered(dataset, k, input, condition, metadata)
@@ -236,7 +237,7 @@ impl ObjectPublication for BranchingObjectService {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
             "publication service unavailable".into(),
         ))?;
@@ -246,9 +247,12 @@ impl ObjectPublication for BranchingObjectService {
         reject_if_as_of(&sel)?;
         let mut encoded = request.clone();
         encoded.key = sel.encode_envelope(&request.key)?;
-        let mut info = pub_svc.put_object_once(&encoded, input)?;
-        info.key = request.key.clone();
-        Ok(info)
+        pub_svc
+            .put_object_once(&encoded, input)?
+            .map_info(|mut info| {
+                info.key = request.key.clone();
+                Ok(info)
+            })
     }
 
     fn put_composed_once(

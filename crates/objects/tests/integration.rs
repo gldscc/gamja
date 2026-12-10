@@ -36,7 +36,12 @@ impl TestBlob {
 }
 
 impl BlobPort for TestBlob {
-    fn prepare(&self, ds: DatasetId, op: OperationId, r: &mut dyn Read) -> Result<PreparedReceipt> {
+    fn prepare_with_size(
+        &self,
+        ds: DatasetId,
+        op: OperationId,
+        r: &mut dyn Read,
+    ) -> Result<contracts::PreparedBlob> {
         let mut data = Vec::new();
         r.read_to_end(&mut data)?;
         let (hash, len) = (ChunkId::from_bytes(&data), data.len() as u64);
@@ -46,11 +51,14 @@ impl BlobPort for TestBlob {
         }
         let mk = Self::key(b"\x81tb/m/", ds, op, None);
         self.tx(|tx| tx.put(&mk, &len.to_be_bytes()))?;
-        Ok(PreparedReceipt {
-            dataset_id: ds,
-            operation_id: op,
-            content_hash: hash,
-            logical_bytes: len,
+        Ok(contracts::PreparedBlob {
+            receipt: PreparedReceipt {
+                dataset_id: ds,
+                operation_id: op,
+                content_hash: hash,
+                logical_bytes: len,
+            },
+            stored_bytes: len,
         })
     }
     fn read_range(
@@ -143,6 +151,7 @@ fn read_all(svc: &dyn ObjectService, key: &str) -> Result<Vec<u8>> {
 fn put_any(svc: &dyn ObjectService, key: &str, body: &[u8], meta: &[u8]) -> ObjectInfo {
     svc.put_object(DATASET, key, &mut &body[..], ObjectCondition::Any, meta)
         .unwrap()
+        .into_info()
 }
 
 #[test]

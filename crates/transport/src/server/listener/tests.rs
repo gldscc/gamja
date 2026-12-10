@@ -33,7 +33,7 @@ impl ObjectService for ConcurrentObjects {
         input: &mut dyn Read,
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(cur, Ordering::SeqCst);
         let mut g = self.arrived.lock().unwrap();
@@ -76,6 +76,10 @@ impl ObjectService for ConcurrentObjects {
             },
             metadata.to_vec(),
         )
+        .map(|info| model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
         Err(Error::NotFound)
@@ -126,7 +130,8 @@ fn multithread_server_io_workers_and_concurrent_connections() -> Result<()> {
                             &mut p.as_bytes(),
                             ObjectCondition::Any,
                             &[],
-                        )?;
+                        )?
+                        .into_info();
                     assert_eq!(
                         (r.size, r.content_hash),
                         (

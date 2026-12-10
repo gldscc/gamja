@@ -1,5 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
-use ::model::{OperationDecision, PreparedReceipt, UploadRequest};
+use ::model::{OperationDecision, UploadRequest};
 use contracts::{BlobPort, NamespacePort};
 use std::io::Cursor;
 
@@ -28,7 +28,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         inode: u64,
         block: u64,
         bytes: &[u8],
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<contracts::PreparedBlob> {
         let operation = self.allocator.allocate_operation(self.dataset)?;
         let key = operation_key(self.dataset, operation);
         let tx = self.begin_write()?;
@@ -40,9 +40,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         tx.commit().map_err(uncertain)?;
         match self
             .blob
-            .prepare(self.dataset, operation, &mut Cursor::new(bytes))
+            .prepare_with_size(self.dataset, operation, &mut Cursor::new(bytes))
         {
-            Ok(receipt) => {
+            Ok(prepared) => {
+                let receipt = &prepared.receipt;
                 if receipt.dataset_id != self.dataset
                     || receipt.operation_id != operation
                     || receipt.logical_bytes != bytes.len() as u64
@@ -51,7 +52,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     let _ = self.abort_intent(&key);
                     return Err(corrupt("Blob prepared a mismatched filesystem block"));
                 }
-                Ok(receipt)
+                Ok(prepared)
             }
             Err(error) => {
                 let _ = self.abort_intent(&key);

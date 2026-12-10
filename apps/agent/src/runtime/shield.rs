@@ -12,11 +12,10 @@ use contracts::{
     security_shield::{
         QuarantineTarget, QuarantinedPrincipal, RANSOMWARE_EVENT, ShieldStatusReply,
     },
-    shield::estimate_compressed_bytes,
 };
-use model::{DatasetId, Error, ObjectInfo, ObjectMutation, ObjectReference, Result, time::now_ms};
+use model::{DatasetId, Error, ObjectMutation, PutOutcome, Result, time::now_ms};
 use parking_lot::{Condvar, Mutex};
-use pool::{MicroStoreRouter, blob::NativeBlob, shield::ShieldDetector};
+use pool::{MicroStoreRouter, shield::ShieldDetector};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
@@ -294,8 +293,11 @@ impl AgentShieldRuntime {
         dataset: DatasetId,
         key: &str,
         sample: &[u8],
-        info: &ObjectInfo,
+        outcome: &PutOutcome,
     ) {
+        let PutOutcome::Committed { info, stored_bytes } = outcome else {
+            return;
+        };
         // Classify from the committed outcome, never the request condition: `Any` may create,
         // and a replay commits nothing. An outcome the backend did not report fails closed.
         let is_overwrite = match info.mutation {
@@ -308,10 +310,7 @@ impl AgentShieldRuntime {
             return;
         }
         let magic = &sample[..sample.len().min(16)];
-        let compressed_bytes = match self.router.shard_for_dataset_healthy(dataset) {
-            Ok(shard) => committed_stored_bytes(shard.pool().blob().as_ref(), info, sample),
-            Err(_) => estimate_compressed_bytes(info.size, sample),
-        };
+        let compressed_bytes = *stored_bytes;
         let bucket = self.resolve_bucket(dataset);
         let now_ms = now_ms();
         if let Some(alert) = self
@@ -371,30 +370,6 @@ impl AgentShieldRuntime {
         if let Some(sink) = self.external_sink.load().as_deref() {
             let _ = sink.emit(&event);
         }
-    }
-}
-
-fn committed_stored_bytes(blob: &NativeBlob, info: &ObjectInfo, sample: &[u8]) -> u64 {
-    let ObjectReference::Blob(receipt) = &info.reference else {
-        return estimate_compressed_bytes(info.size, sample);
-    };
-    if receipt.logical_bytes == 0 {
-        return 0;
-    }
-    let Ok(mut cursor) = blob.manifest(receipt) else {
-        return estimate_compressed_bytes(info.size, sample);
-    };
-    let mut stored = 0u64;
-    while let Ok(Some((_, ptr))) = cursor.next_extent() {
-        match ptr {
-            Some(p) => stored = stored.saturating_add(u64::from(p.stored_len)),
-            None => return estimate_compressed_bytes(info.size, sample),
-        }
-    }
-    if stored == 0 {
-        estimate_compressed_bytes(info.size, sample)
-    } else {
-        stored
     }
 }
 

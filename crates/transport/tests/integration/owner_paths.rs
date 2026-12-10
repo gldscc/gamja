@@ -386,7 +386,9 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         cur.put_object_bytes(ds, "too-large", b"12345", ObjectCondition::Missing, &[]),
         Err(Error::ResourceExhausted(_))
     ));
-    let exact = cur.put_object_bytes(ds, "exact", b"1234", ObjectCondition::Missing, &[])?;
+    let exact = cur
+        .put_object_bytes(ds, "exact", b"1234", ObjectCondition::Missing, &[])?
+        .into_info();
     assert!(
         exact.size == 4
             && matches!(stale.head_object(ds, "exact"), Err(Error::Conflict(_)))

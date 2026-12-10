@@ -95,14 +95,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.write_with_generation(inode, Some(generation), offset, input, false)
     }
 
-    pub(crate) fn write_internal(
-        &self,
-        inode: u64,
-        offset: u64,
-        input: &[u8],
-        stage: bool,
-    ) -> Result<usize> {
-        self.write_with_generation(inode, None, offset, input, stage)
+    pub(crate) fn write_stage_block(&self, inode: u64, offset: u64, input: &[u8]) -> Result<u64> {
+        self.write_cow(inode, None, offset, input, true)
+            .map(|(_, stored_bytes)| stored_bytes)
     }
 
     fn write_with_generation(
@@ -137,19 +132,19 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     crate::ApprovedWriteOutcome::Written(written) => return Ok(written),
                     crate::ApprovedWriteOutcome::FallbackCow => {
                         return self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-                            self.write_cow(inode, generation, offset, input, false)
+                            self.write_cow_or_atomic(inode, generation, offset, input, false)
                         });
                     }
                 }
             }
             return self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-                self.write_cow(inode, generation, offset, input, false)
+                self.write_cow_or_atomic(inode, generation, offset, input, false)
             });
         }
-        self.write_cow(inode, generation, offset, input, stage)
+        self.write_cow_or_atomic(inode, generation, offset, input, stage)
     }
 
-    fn write_cow(
+    fn write_cow_or_atomic(
         &self,
         inode: u64,
         generation: Option<u64>,
@@ -160,6 +155,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if self.adapters.atomic_writer.is_some() {
             return self.write_atomic(inode, generation, offset, input, stage);
         }
+        self.write_cow(inode, generation, offset, input, stage)
+            .map(|(written, _)| written)
+    }
+
+    fn write_cow(
+        &self,
+        inode: u64,
+        generation: Option<u64>,
+        offset: u64,
+        input: &[u8],
+        stage: bool,
+    ) -> Result<(usize, u64)> {
         if input.len() > MAX_IO {
             return Err(Error::Invalid);
         }
@@ -178,8 +185,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         check_write_target(&node.attrs, generation)?;
         if input.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
+        let mut stored_bytes = 0u64;
         let mut prepared = Vec::with_capacity(input.len() / BLOCK_BYTES + 2);
         let mut buffer = [0; BLOCK_BYTES];
         let mut consumed = 0;
@@ -191,7 +199,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             self.load_block(inode, block, &mut buffer)?;
             buffer[within..within + count].copy_from_slice(&input[consumed..consumed + count]);
             match self.prepare_block(inode, block, &buffer) {
-                Ok(receipt) => prepared.push((block, receipt)),
+                Ok(blob) => {
+                    stored_bytes += blob.stored_bytes;
+                    prepared.push((block, blob.receipt));
+                }
                 Err(e) => {
                     for (_, r) in prepared {
                         let _ = self.abort_intent(&operation_key(r.dataset_id, r.operation_id));
@@ -203,7 +214,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         // An ambiguous DB commit must retain intents/decisions for restart recovery.
         self.publish_blocks(inode, &prepared, Some(node.attrs.size.max(end)), None, None)?;
-        Ok(input.len())
+        Ok((input.len(), stored_bytes))
     }
 }
 

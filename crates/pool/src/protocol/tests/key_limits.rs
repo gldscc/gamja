@@ -38,16 +38,17 @@ impl ObjectService for RecordingObjects {
         input: &mut dyn Read,
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut body = Vec::new();
         input.read_to_end(&mut body)?;
         self.keys.lock().push(k.to_owned());
-        Ok(object_info(
-            d,
-            k.to_owned(),
-            body.len() as u64,
-            metadata.to_vec(),
-        ))
+        {
+            let info = object_info(d, k.to_owned(), body.len() as u64, metadata.to_vec());
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
 
     fn put_object_bytes(
@@ -57,14 +58,15 @@ impl ObjectService for RecordingObjects {
         input: &[u8],
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.keys.lock().push(k.to_owned());
-        Ok(object_info(
-            d,
-            k.to_owned(),
-            input.len() as u64,
-            metadata.to_vec(),
-        ))
+        {
+            let info = object_info(d, k.to_owned(), input.len() as u64, metadata.to_vec());
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
 
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
@@ -130,11 +132,11 @@ fn scoped_object_key_boundaries_follow_canonical_limit() {
             &[],
         )
         .unwrap();
-    assert_eq!(put.key, exact);
+    assert_eq!(put.info().key, exact);
     let put_bytes = scoped
         .put_object_bytes(SYSTEM_DATASET, &exact, b"hi", ObjectCondition::Any, &[])
         .unwrap();
-    assert_eq!(put_bytes.key, exact);
+    assert_eq!(put_bytes.info().key, exact);
     scoped
         .delete_object(SYSTEM_DATASET, &exact, ObjectCondition::Any)
         .unwrap();

@@ -112,7 +112,7 @@ impl ObjectService for HookObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if let Some(hook) = self.during_publish.get() {
             hook();
         }
@@ -203,7 +203,8 @@ fn in_flight_object_publish_holds_quota_and_failures_release_it() -> Result<()> 
         }));
         assert!(installed.is_ok());
     }
-    svc.put_object_bytes(ds, "a", &[b'a'; 600], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "a", &[b'a'; 600], ObjectCondition::Missing, b"")?
+        .into_info();
     assert!(nested_rejected.load(Ordering::Acquire));
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 600);
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
@@ -250,7 +251,8 @@ fn in_flight_object_publish_holds_quota_and_failures_release_it() -> Result<()> 
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
 
     // Exact boundary: the remaining 400 bytes are admitted, one more byte is not.
-    svc.put_object_bytes(ds, "f", &[b'f'; 400], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "f", &[b'f'; 400], ObjectCondition::Missing, b"")?
+        .into_info();
     assert!(is_exhausted(&svc.put_object_bytes(
         ds,
         "g",
@@ -346,17 +348,20 @@ fn committed_write_does_not_double_count_its_own_reservation_for_soft_warning() 
     let fx = fixture("soft", "bucket:soft")?;
     let scope = QuotaScope::bucket("soft");
     let svc = fx.quota.wrap_objects(fx.owner.user_objects());
-    svc.put_object_bytes(fx.dataset, "a", &[b'a'; 300], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(fx.dataset, "a", &[b'a'; 300], ObjectCondition::Missing, b"")?
+        .into_info();
     svc.put_object(
         fx.dataset,
         "b",
         &mut io::Cursor::new(vec![b'b'; 300]),
         ObjectCondition::Missing,
         b"",
-    )?;
+    )?
+    .into_info();
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 600);
     assert_eq!(fx.quota.soft_warnings_total(), 0);
-    svc.put_object_bytes(fx.dataset, "c", &[b'c'; 300], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(fx.dataset, "c", &[b'c'; 300], ObjectCondition::Missing, b"")?
+        .into_info();
     assert_eq!(fx.quota.soft_warnings_total(), 1);
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
     Ok(())

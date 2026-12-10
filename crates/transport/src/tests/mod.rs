@@ -232,7 +232,7 @@ fn retry_put(client: &ObjectClient, key: &str, bytes: &[u8]) -> Result<model::Ob
     let mut last = model::Error::OutcomeUnknown("retry budget exhausted".into());
     for _ in 0..100 {
         match client.put_object_bytes(DatasetId(7), key, bytes, ObjectCondition::Any, &[]) {
-            Ok(info) => return Ok(info),
+            Ok(info) => return Ok(info.into_info()),
             Err(e @ (model::Error::ResourceExhausted(_) | model::Error::OutcomeUnknown(_))) => {
                 last = e;
                 std::thread::sleep(Duration::from_millis(10));

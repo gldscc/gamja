@@ -208,19 +208,22 @@ mod tests {
     struct MemoryBlob(Vec<u8>);
 
     impl BlobPort for MemoryBlob {
-        fn prepare(
+        fn prepare_with_size(
             &self,
             dataset_id: DatasetId,
             operation_id: OperationId,
             input: &mut dyn Read,
-        ) -> Result<PreparedReceipt> {
+        ) -> Result<contracts::PreparedBlob> {
             let mut buf = Vec::new();
             input.read_to_end(&mut buf)?;
-            Ok(PreparedReceipt {
-                dataset_id,
-                operation_id,
-                content_hash: ChunkId::from_bytes(&buf),
-                logical_bytes: buf.len() as u64,
+            Ok(contracts::PreparedBlob {
+                receipt: PreparedReceipt {
+                    dataset_id,
+                    operation_id,
+                    content_hash: ChunkId::from_bytes(&buf),
+                    logical_bytes: buf.len() as u64,
+                },
+                stored_bytes: buf.len() as u64,
             })
         }
 

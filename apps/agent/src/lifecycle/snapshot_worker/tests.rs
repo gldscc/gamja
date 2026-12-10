@@ -427,7 +427,7 @@ fn snapshot_fallback_capture_enforces_aggregate_byte_budget_boundary_and_failure
             input: &mut dyn Read,
             condition: ObjectCondition,
             application_metadata: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             self.inner
                 .put_object(dataset, key, input, condition, application_metadata)
         }

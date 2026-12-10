@@ -50,6 +50,7 @@ fn put(service: &dyn ObjectService, key: &str, body: &[u8]) -> ObjectInfo {
             b"source-meta",
         )
         .unwrap()
+        .into_info()
 }
 
 #[test]

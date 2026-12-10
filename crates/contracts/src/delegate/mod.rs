@@ -12,7 +12,8 @@
 #[doc(hidden)]
 pub mod __private {
     pub use model::{
-        DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
+        DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, PutOutcome,
+        Result,
     };
     pub use std::{
         io::{Read, Write},
@@ -338,7 +339,7 @@ macro_rules! delegate_object_service {
             input: &mut dyn $crate::delegate::__private::Read,
             condition: $crate::delegate::__private::ObjectCondition,
             application_metadata: &[u8],
-        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::ObjectInfo> {
+        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::PutOutcome> {
             $($prep)*
             $target.put_object($dataset, $key, input, condition, application_metadata)
         }
@@ -351,7 +352,7 @@ macro_rules! delegate_object_service {
             input: &[u8],
             condition: $crate::delegate::__private::ObjectCondition,
             application_metadata: &[u8],
-        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::ObjectInfo> {
+        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::PutOutcome> {
             $($prep)*
             $target.put_object_bytes($dataset, $key, input, condition, application_metadata)
         }
@@ -364,7 +365,7 @@ macro_rules! delegate_object_service {
             input: $crate::puts::VerifiedBufferedPut,
             condition: $crate::delegate::__private::ObjectCondition,
             application_metadata: &[u8],
-        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::ObjectInfo> {
+        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::PutOutcome> {
             $($prep)*
             $target.put_verified_buffered($dataset, $key, input, condition, application_metadata)
         }

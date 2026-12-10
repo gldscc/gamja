@@ -97,6 +97,7 @@ impl MemObjects {
         data: impl AsRef<[u8]>,
     ) -> Result<ObjectInfo> {
         self.put_object_bytes(dataset, key, data.as_ref(), ObjectCondition::Any, &[])
+            .map(model::PutOutcome::into_info)
     }
 
     /// Convenience helper to read raw payload bytes of a stored object.
@@ -292,7 +293,7 @@ impl ObjectService for MemObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut buf = Vec::new();
         input.read_to_end(&mut buf)?;
         self.put_object_bytes(dataset, key, &buf, condition, application_metadata)
@@ -305,7 +306,7 @@ impl ObjectService for MemObjects {
         input: &[u8],
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut state = self.lock();
         let current = self
             .resolve_stored(&state, dataset, key)
@@ -328,7 +329,10 @@ impl ObjectService for MemObjects {
                 (dataset.0, scope, inner.to_owned()),
                 BranchEntry::Live(Box::new(stored)),
             );
-            return Ok(info);
+            return Ok(model::PutOutcome::Committed {
+                info,
+                stored_bytes: input.len() as u64,
+            });
         }
 
         let main_key = self.normalize_main_key(key).to_owned();
@@ -346,7 +350,10 @@ impl ObjectService for MemObjects {
         state.main.insert((dataset.0, main_key), stored);
         let mut out = info;
         out.key = key.to_owned();
-        Ok(out)
+        Ok(model::PutOutcome::Committed {
+            info: out,
+            stored_bytes: input.len() as u64,
+        })
     }
 
     fn get_range(
@@ -485,9 +492,9 @@ impl ObjectPublication for MemObjects {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if let Some(existing) = self.lookup_publication(request)? {
-            return Ok(existing);
+            return Ok(model::PutOutcome::Replayed { info: existing });
         }
         let info = self.put_object(
             request.dataset_id,
@@ -496,9 +503,10 @@ impl ObjectPublication for MemObjects {
             request.condition,
             &request.application_metadata,
         )?;
-        self.lock()
-            .publications
-            .insert((request.dataset_id.0, request.request_id.0), info.clone());
+        self.lock().publications.insert(
+            (request.dataset_id.0, request.request_id.0),
+            info.info().clone(),
+        );
         Ok(info)
     }
 }

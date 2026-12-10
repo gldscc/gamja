@@ -25,12 +25,12 @@ impl BlobPort for NoRead {
     fn verified_frames(&self) -> Option<&dyn VerifiedBlobSource> {
         Some(self)
     }
-    fn prepare(
+    fn prepare_with_size(
         &self,
         _: DatasetId,
         _: OperationId,
         _: &mut dyn Read,
-    ) -> ::model::Result<PreparedReceipt> {
+    ) -> ::model::Result<contracts::PreparedBlob> {
         unreachable!()
     }
     fn read_range(

@@ -221,7 +221,8 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
             ObjectCondition::Missing,
             b"clean",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let ObjectReference::Blob(clean_receipt) = obj_info.reference else {
         panic!()
     };

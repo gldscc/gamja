@@ -544,13 +544,15 @@ fn mtls_objects_cloning_and_scope_spiffe_rbac() -> Result<()> {
 
     let ds10 = DatasetId(10);
     let s3u = gw_s3.obj(a, "user")?;
-    let obj = s3u.put_object_bytes(
-        ds10,
-        "src.bin",
-        b"hello-clone",
-        ObjectCondition::Missing,
-        b"m1",
-    )?;
+    let obj = s3u
+        .put_object_bytes(
+            ds10,
+            "src.bin",
+            b"hello-clone",
+            ObjectCondition::Missing,
+            b"m1",
+        )?
+        .into_info();
     let cl = s3u.cloning().unwrap();
     let cloned = cl.clone_object(
         cl.domain_id(),
@@ -1002,7 +1004,8 @@ fn backpressure_memory_reserve_streaming_bypass_and_qos_credits() -> Result<()> 
         b"hello",
         ObjectCondition::Missing,
         &[],
-    )?;
+    )?
+    .into_info();
     let cs = fx.credits.stats();
     let ctrl_acc = cs.classes[Class::Control as usize].accepted;
     let nfs_acc = cs.classes[Class::Nfs as usize].accepted;

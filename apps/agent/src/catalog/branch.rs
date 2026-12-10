@@ -210,10 +210,10 @@ impl ObjectService for BranchObjectRouter {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         match Self::split_key(key)? {
             Some((sel, inner_key)) => {
-                let mut info = self.backend.resolve(dataset)?.put_object_branch(
+                let outcome = self.backend.resolve(dataset)?.put_object_branch(
                     dataset,
                     inner_key,
                     input,
@@ -221,8 +221,10 @@ impl ObjectService for BranchObjectRouter {
                     metadata,
                     Some(&sel),
                 )?;
-                info.key = key.to_owned();
-                Ok(info)
+                outcome.map_info(|mut info| {
+                    info.key = key.to_owned();
+                    Ok(info)
+                })
             }
             None => self
                 .inner
@@ -237,7 +239,7 @@ impl ObjectService for BranchObjectRouter {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
             return self
                 .inner
@@ -254,7 +256,7 @@ impl ObjectService for BranchObjectRouter {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
             return self
                 .inner

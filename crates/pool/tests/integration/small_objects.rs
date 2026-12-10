@@ -34,7 +34,8 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
                 ObjectCondition::Missing,
                 b"attributes",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         assert_eq!(
             (
                 read(service.as_ref(), &object),
@@ -118,7 +119,8 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
                     ObjectCondition::Missing,
                     b"protocol-metadata",
                 )
-                .unwrap();
+                .unwrap()
+                .into_info();
             assert_eq!(read(svc.as_ref(), &obj), bytes);
             assert!(matches!(
                 pool.metadata()
@@ -198,13 +200,15 @@ fn protocol_publication_put_object_once_is_idempotent_and_durable_across_reopen(
         .publication()
         .unwrap()
         .put_object_once(&request, &mut Cursor::new(b"receiver-body"))
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(
         system
             .publication()
             .unwrap()
             .put_object_once(&request, &mut Unreadable)
-            .unwrap(),
+            .unwrap()
+            .into_info(),
         pub_obj
     );
     drop((system, pool));
@@ -271,14 +275,20 @@ fn verified_buffered_put_accepts_owned_or_foreign_lease_rejects_conflict_and_per
     let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
     let user = reopened.offline_user_objects();
     for expected in [own, borrowed] {
-        let obj = user.head_object(DatasetId(2), &expected.key).unwrap();
+        let obj = user
+            .head_object(DatasetId(2), &expected.info().key)
+            .unwrap();
         assert_eq!(
             (
                 obj.version,
                 obj.application_metadata.as_slice(),
                 read(user.as_ref(), &obj)
             ),
-            (expected.version, b"verified".as_slice(), buf_bytes.clone())
+            (
+                expected.info().version,
+                b"verified".as_slice(),
+                buf_bytes.clone()
+            )
         );
     }
 }
@@ -314,7 +324,8 @@ fn user_objects_reject_system_dataset_preserve_manual_pending_upload_and_enforce
             ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let ObjectReference::Blob(first_receipt) = &first.reference else {
         panic!()
     };
@@ -348,7 +359,8 @@ fn user_objects_reject_system_dataset_preserve_manual_pending_upload_and_enforce
             ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert!(
         first.version != recreated.version
             && service
@@ -375,7 +387,8 @@ fn concurrent_version_cas_put_conflicts_when_key_is_recreated_mid_stream() {
             ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let (entered, release) = (
         Arc::new(std::sync::Barrier::new(2)),
         Arc::new(std::sync::Barrier::new(2)),
@@ -412,7 +425,8 @@ fn concurrent_version_cas_put_conflicts_when_key_is_recreated_mid_stream() {
             ObjectCondition::Missing,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     release.wait();
     assert!(
         matches!(racer.join().unwrap(), Err(Error::Conflict(_)))
@@ -441,7 +455,8 @@ fn concurrent_four_workers_publish_small_objects_without_interference() {
                             ObjectCondition::Any,
                             &[],
                         )
-                        .unwrap();
+                        .unwrap()
+                        .into_info();
                     assert_eq!(read(svc.as_ref(), &obj), bytes);
                 }
             });
@@ -548,7 +563,8 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
                 ObjectCondition::Any,
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         {
             let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
             let mut w = store.begin_write().unwrap();

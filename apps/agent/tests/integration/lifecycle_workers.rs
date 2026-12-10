@@ -124,7 +124,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         &vec![b'e'; 400],
         ObjectCondition::Missing,
         &encode_meta(base_secs - 40 * day_secs, &[]),
-    )?;
+    )?
+    .into_info();
     // 2. Non-expired matching object (age 5d < 30d) -> must remain untouched.
     objs.put_object_bytes(
         ds_logs,
@@ -132,7 +133,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         b"fresh-log",
         ObjectCondition::Missing,
         &encode_meta(base_secs - 5 * day_secs, &[]),
-    )?;
+    )?
+    .into_info();
     // 3. Old non-matching object -> must remain untouched.
     objs.put_object_bytes(
         ds_logs,
@@ -140,15 +142,18 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         b"other-old",
         ObjectCondition::Missing,
         &encode_meta(base_secs - 40 * day_secs, &[]),
-    )?;
+    )?
+    .into_info();
     // 4. Cold-transition object (age 15d >= 7d) -> must remain readable + marked cold durably.
-    let cold_info = objs.put_object_bytes(
-        ds_logs,
-        "archive/data.parquet",
-        b"parquet-payload",
-        ObjectCondition::Missing,
-        &encode_meta(base_secs - 15 * day_secs, &[]),
-    )?;
+    let cold_info = objs
+        .put_object_bytes(
+            ds_logs,
+            "archive/data.parquet",
+            b"parquet-payload",
+            ObjectCondition::Missing,
+            &encode_meta(base_secs - 15 * day_secs, &[]),
+        )?
+        .into_info();
     // 5. Internal system key (age 90d) -> must be strictly skipped even under wildcard rule.
     objs.put_object_bytes(
         ds_logs,
@@ -156,7 +161,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         b"internal-ops",
         ObjectCondition::Missing,
         &encode_meta(base_secs - 90 * day_secs, &[]),
-    )?;
+    )?
+    .into_info();
     // 6. Active S3 Object Lock legal-hold object (age 40d) -> must remain untouched.
     objs.put_object_bytes(
         ds_logs,
@@ -167,7 +173,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
             base_secs - 40 * day_secs,
             &[("x-amz-object-lock-legal-hold", "ON")],
         ),
-    )?;
+    )?
+    .into_info();
     // 7. Timed object-level WORM retention (retains until now_ms + 1 day) -> skipped at now_ms,
     //    then expired once retention elapses.
     let retain_until_ms = now_ms + MS_PER_DAY;
@@ -180,7 +187,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
             base_secs - 40 * day_secs,
             &[("x-gamja-worm-retain-until-ms", &retain_until_ms.to_string())],
         ),
-    )?;
+    )?
+    .into_info();
     // 8. Prefix-scoped WormLockStore lock on `logs/worm-prefix/` (retains for 3600s).
     objs.put_object_bytes(
         ds_logs,
@@ -188,7 +196,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         b"worm-store-protected",
         ObjectCondition::Missing,
         &encode_meta(base_secs - 40 * day_secs, &[]),
-    )?;
+    )?
+    .into_info();
     // 9. Bucket-scoped WormLockStore lock on `vault` (retains for 7200s).
     objs.put_object_bytes(
         ds_vault,
@@ -196,7 +205,8 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         b"vault-protected",
         ObjectCondition::Missing,
         &encode_meta(base_secs - 40 * day_secs, &[]),
-    )?;
+    )?
+    .into_info();
 
     let worm = node.microstore_router().primary_shard().worm_lock_store();
     let base_gen = worm.capture_baseline_snapshot()?;
@@ -397,7 +407,8 @@ fn ilm_worker_paginates_bounded_batches_across_ticks() -> Result<()> {
             b"expired",
             ObjectCondition::Missing,
             &encode_meta(base_secs - 10 * 86_400, &[]),
-        )?;
+        )?
+        .into_info();
     }
 
     node.ilm_runtime().sync_policies(&[IlmPolicy {
@@ -479,7 +490,8 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
         b"v1-data",
         ObjectCondition::Missing,
         &encode_meta(1_700_000_000, &[]),
-    )?;
+    )?
+    .into_info();
 
     // Also seal a separate security WORM lock to prove scheduled retention never touches it.
     let worm = node.microstore_router().primary_shard().worm_lock_store();
@@ -566,7 +578,8 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
         b"v2-data",
         ObjectCondition::Any,
         &encode_meta(1_700_000_060, &[]),
-    )?;
+    )?
+    .into_info();
     let r2 = node.snapshot_runtime().tick_at(120_000, None)?;
     assert_eq!((r2.snapshots_created, r2.snapshots_pruned), (1, 0));
     assert_eq!(
@@ -583,7 +596,8 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
         b"v3-data",
         ObjectCondition::Any,
         &encode_meta(1_700_000_120, &[]),
-    )?;
+    )?
+    .into_info();
     let r3 = node.snapshot_runtime().tick_at(180_000, None)?;
     assert_eq!((r3.snapshots_created, r3.snapshots_pruned), (1, 1));
 
@@ -785,14 +799,16 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
         b"stale-payload",
         ObjectCondition::Missing,
         &encode_meta(now.saturating_sub(10 * 86_400), &[]),
-    )?;
+    )?
+    .into_info();
     objs.put_object_bytes(
         ds,
         "logs/current.log",
         b"current-payload",
         ObjectCondition::Missing,
         &encode_meta(now, &[]),
-    )?;
+    )?
+    .into_info();
 
     // Background ILM worker must automatically delete `logs/stale.log` while keeping `logs/current.log`.
     assert!(
