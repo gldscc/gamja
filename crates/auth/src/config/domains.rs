@@ -99,8 +99,8 @@ pub struct AuthSessionLimits {
 impl Default for AuthSessionLimits {
     fn default() -> Self {
         Self {
-            session_ttl: Duration::from_secs(3600),
-            credential_max_ttl: Duration::from_secs(3600),
+            session_ttl: Duration::from_secs(Self::DEFAULT_SESSION_TTL_SECS),
+            credential_max_ttl: Duration::from_secs(Self::DEFAULT_CREDENTIAL_MAX_TTL_SECS),
             max_sessions: 4096,
             max_credentials: 4096,
             max_flows: 1024,
@@ -110,6 +110,17 @@ impl Default for AuthSessionLimits {
 }
 
 impl AuthSessionLimits {
+    pub const DEFAULT_SESSION_TTL_SECS: u64 = 3600;
+    pub const DEFAULT_CREDENTIAL_MAX_TTL_SECS: u64 = 3600;
+
+    pub const fn default_session_ttl_secs() -> u64 {
+        Self::DEFAULT_SESSION_TTL_SECS
+    }
+
+    pub const fn default_credential_max_ttl_secs() -> u64 {
+        Self::DEFAULT_CREDENTIAL_MAX_TTL_SECS
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.session_ttl < Duration::from_secs(1)
             || self.session_ttl > Duration::from_secs(86400)
@@ -268,4 +279,66 @@ pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {
         return is_https || allow_loopback;
     }
     is_https
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AuthFileSettings;
+
+    #[test]
+    fn file_settings_ttl_defaults_match_session_limits_and_preserve_overrides() -> Result<()> {
+        let limits = AuthSessionLimits::default();
+        assert_eq!(
+            limits.session_ttl,
+            Duration::from_secs(AuthSessionLimits::DEFAULT_SESSION_TTL_SECS)
+        );
+        assert_eq!(
+            limits.credential_max_ttl,
+            Duration::from_secs(AuthSessionLimits::DEFAULT_CREDENTIAL_MAX_TTL_SECS)
+        );
+
+        let net = AuthNetworkConfig::new("https://console.gamja.local")?;
+        for settings in [
+            serde_json::from_str::<AuthFileSettings>("{}").unwrap(),
+            AuthFileSettings::default(),
+        ] {
+            assert_eq!(settings.session_ttl_seconds, limits.session_ttl.as_secs());
+            assert_eq!(
+                settings.credential_max_ttl_seconds,
+                limits.credential_max_ttl.as_secs()
+            );
+            assert_eq!(settings.to_auth_config(net.clone())?.limits, limits);
+        }
+
+        let only_session: AuthFileSettings =
+            serde_json::from_str(r#"{"session_ttl_seconds":1800}"#).unwrap();
+        let cfg = only_session.to_auth_config(net.clone())?;
+        assert_eq!(
+            (cfg.limits.session_ttl, cfg.limits.credential_max_ttl),
+            (Duration::from_secs(1800), limits.credential_max_ttl)
+        );
+
+        let only_cred: AuthFileSettings =
+            serde_json::from_str(r#"{"credential_max_ttl_seconds":900}"#).unwrap();
+        let cfg = only_cred.to_auth_config(net.clone())?;
+        assert_eq!(
+            (cfg.limits.session_ttl, cfg.limits.credential_max_ttl),
+            (limits.session_ttl, Duration::from_secs(900))
+        );
+
+        for invalid_json in [
+            r#"{"session_ttl_seconds":0}"#,
+            r#"{"session_ttl_seconds":86401}"#,
+            r#"{"credential_max_ttl_seconds":0}"#,
+            r#"{"credential_max_ttl_seconds":86401}"#,
+        ] {
+            let parsed: AuthFileSettings = serde_json::from_str(invalid_json).unwrap();
+            assert!(
+                parsed.to_auth_config(net.clone()).is_err(),
+                "{invalid_json}"
+            );
+        }
+        Ok(())
+    }
 }
