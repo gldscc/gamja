@@ -308,9 +308,29 @@ impl TableSplitPort for MockTableAgent {
     }
 }
 
-fn sample_schema(id: u64, name: &str) -> TableSchema {
+/// Raises the catalog watermark so this test's tables get the process-unique id `next`: the split
+/// in-flight guard is process-global per `TableId` and parallel tests each run a controller, while
+/// user ids are always catalog-assigned (#889).
+fn reserve_id_floor(node: &ControllerNode, next: u64) -> Result<()> {
+    use gamja_controller::store::ControllerCommand;
+    let record = serde_json::from_str(&format!(
+        r#"{{"version":"1","name":"_gamja.sqs.test_id_floor","table_id":{},"service":"sqs","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}}}}"#,
+        next - 1
+    ))
+    .map_err(|e| Error::InvalidArgument(e.to_string().into()))?;
+    node.consensus()
+        .propose(ControllerCommand::ReservePlatformTableIds {
+            records: vec![record],
+            audit: None,
+        })
+        .unwrap()
+        .into_result()?;
+    Ok(())
+}
+
+fn sample_spec(name: &str) -> TableSpec {
     de(&format!(
-        r#"{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"emb_idx","vector_attr":"embedding","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":4}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}}"#
+        r#"{{"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"emb_idx","vector_attr":"embedding","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":4}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}}"#
     ))
 }
 
@@ -362,16 +382,15 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     );
     let mocks = BTreeMap::from([(r1, m1.clone()), (r2, m2.clone())]);
 
-    let (s1, s2) = (
-        sample_schema(10, "alpha_orders"),
-        sample_schema(11, "beta_tbl"),
-    );
+    let (s1, s2) = (sample_spec("alpha_orders"), sample_spec("beta_tbl"));
+    reserve_id_floor(&node, 10)?;
     let created = admin.create_table(&CreateTableRequest {
-        schema: s1.clone(),
+        spec: s1.clone(),
         initial_partitions: 1,
     })?;
+    let t10 = created.schema.id;
     let c2 = admin.create_table(&CreateTableRequest {
-        schema: s2,
+        spec: s2,
         initial_partitions: 2,
     })?;
     c2.directory.validate()?;
@@ -385,17 +404,20 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
         limit: 10,
         scope: Default::default(),
     })?;
-    let expected_schema = TableSchema {
+    // Ids come from the controller catalog (#889), never from the caller.
+    let expected_schema = TableSpec {
         incarnation: created.schema.incarnation,
         ..s1.clone()
-    };
+    }
+    .into_schema(t10);
+    assert!(t10 < c2.schema.id);
     assert!(
         created.schema.incarnation != 0
             && created.schema == expected_schema
             && c2.directory.partitions.len() == 2
             && matches!(
                 admin.create_table(&CreateTableRequest {
-                    schema: s1,
+                    spec: s1,
                     initial_partitions: 1
                 }),
                 Err(Error::Conflict(_))
@@ -426,7 +448,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
         .collect();
 
     let sreq = |split_key| SplitPartitionRequest {
-        table_id: TableId(10),
+        table_id: t10,
         partition_id: part.id,
         split_key,
         expected_epoch: Some(1),
@@ -438,15 +460,11 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     ));
     assert!(
         admin
-            .table_directory(&TableDirectoryRequest::by_id(TableId(10)))?
+            .table_directory(&TableDirectoryRequest::by_id(t10))?
             .epoch
             == 1
             && src_m.0.lock().purged.is_empty()
-            && src_m.0.lock().sealed
-                == [
-                    (TableId(10), vec![], Some(b"m".to_vec())),
-                    (TableId(10), vec![], None)
-                ]
+            && src_m.0.lock().sealed == [(t10, vec![], Some(b"m".to_vec())), (t10, vec![], None)]
     );
 
     dst_m.0.lock().fail_on_seal = false;
@@ -461,7 +479,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     });
     let split = admin.split_partition(&sreq(None))?;
     split.directory.validate()?;
-    let sdir = node.store().get_partition_directory(TableId(10))?.unwrap();
+    let sdir = node.store().get_partition_directory(t10)?.unwrap();
     assert!(
         split.epoch == 2
             && split.split_key == b"m"
@@ -470,8 +488,8 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             && split.lower_partition.group_id != split.upper_partition.group_id
             && watcher.join().unwrap()?.revision > rev0
             && dst_m.0.lock().imported == 8
-            && dst_m.0.lock().sealed == [(TableId(10), b"m".to_vec(), None)]
-            && src_m.0.lock().purged == [(TableId(10), vec![], Some(b"m".to_vec()))]
+            && dst_m.0.lock().sealed == [(t10, b"m".to_vec(), None)]
+            && src_m.0.lock().purged == [(t10, vec![], Some(b"m".to_vec()))]
             && sdir.epoch == 2
             && sdir.locate(b"a")?.id == split.lower_partition.id
             && sdir.locate(b"m")?.id == split.upper_partition.id
@@ -482,7 +500,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     );
 
     let cmp = admin.compact_table_vectors(&CompactVectorsReq {
-        table_id: TableId(10),
+        table_id: t10,
         index_name: "emb_idx".into(),
         partition_id: None,
     })?;
@@ -493,17 +511,13 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             && src_m.0.lock().compactions.len() == 1
             && dst_m.0.lock().compactions.len() == 1
             && del.deleted
-            && del.table_id == TableId(10)
+            && del.table_id == t10
             && matches!(
                 admin.describe_table(&DescribeTableRequest::by_name("alpha_orders")),
                 Err(Error::NotFound)
             )
-            && [&m1, &m2]
-                .iter()
-                .any(|m| m.0.lock().synced.contains(&TableId(10)))
-            && [&m1, &m2]
-                .iter()
-                .any(|m| m.0.lock().dropped.contains(&TableId(10)))
+            && [&m1, &m2].iter().any(|m| m.0.lock().synced.contains(&t10))
+            && [&m1, &m2].iter().any(|m| m.0.lock().dropped.contains(&t10))
     );
     let _ = (srv1.shutdown(), srv2.shutdown());
     node.shutdown()
@@ -518,16 +532,18 @@ fn source_only_split_rejected_fail_closed_without_flip_or_purge() -> Result<()> 
     let admin = mk_admin(seeds.clone(), &init)?;
     let (src_m, srv1) = spawn_table_agent(&admin, &seeds, "solo-agent", replica_id(1))?;
 
+    reserve_id_floor(&node, 612)?;
     let created = admin.create_table(&CreateTableRequest {
-        schema: sample_schema(612, "solo_tbl"),
+        spec: sample_spec("solo_tbl"),
         initial_partitions: 1,
     })?;
+    let t612 = created.schema.id;
     let part_id = created.directory.partitions[0].id;
 
     // Single-node split MUST fail closed before flipping directory or purging the sole copy (B6).
     let err = admin
         .split_partition(&SplitPartitionRequest {
-            table_id: TableId(612),
+            table_id: t612,
             partition_id: part_id,
             split_key: Some(b"m".to_vec()),
             expected_epoch: Some(1),
@@ -539,7 +555,7 @@ fn source_only_split_rejected_fail_closed_without_flip_or_purge() -> Result<()> 
     );
 
     let dir_after = admin.table_directory(&TableDirectoryRequest {
-        table_id: Some(TableId(612)),
+        table_id: Some(t612),
         table_name: None,
     })?;
     assert_eq!(dir_after.epoch, 1);
@@ -552,7 +568,7 @@ fn source_only_split_rejected_fail_closed_without_flip_or_purge() -> Result<()> 
         src_m.0.lock().purged.is_empty(),
         "source must never be purged"
     );
-    assert!(node.store().get_table_split_op(TableId(612)).is_none());
+    assert!(node.store().get_table_split_op(t612).is_none());
 
     let _ = srv1.shutdown();
     node.shutdown()
@@ -573,10 +589,13 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
 
     // Table A: simulate OutcomeUnknown where FlipPartitionDirectory DID commit (Purging phase),
     // with multi-page purge continuation remaining (P2).
+    reserve_id_floor(&node, 613)?;
     let t_a = admin.create_table(&CreateTableRequest {
-        schema: sample_schema(613, "reconcile_committed"),
+        spec: sample_spec("reconcile_committed"),
         initial_partitions: 1,
     })?;
+    let t613 = t_a.schema.id;
+    assert_eq!(t613, TableId(613));
     let part_a = t_a.directory.partitions[0].clone();
     let src_grp_a = node
         .store()
@@ -599,7 +618,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
     let op_a = TableSplitOp {
         op_id: 701,
         owner_token: 701,
-        table_id: TableId(613),
+        table_id: t613,
         expected_epoch: 1,
         source_partition: part_a.clone(),
         source_group_id: part_a.group_id,
@@ -618,20 +637,19 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         .unwrap()
         .into_result()?;
     src_a.seal_split_range(
-        &SplitSealReq::conditional(TableId(613), vec![], Some(b"m".to_vec()), 0, 701)
-            .with_op_id(701),
+        &SplitSealReq::conditional(t613, vec![], Some(b"m".to_vec()), 0, 701).with_op_id(701),
     )?;
-    dst_a.0.lock().synced.push(TableId(613));
+    dst_a.0.lock().synced.push(t613);
     dst_a.import_range_snapshot(b"MOCKSNAP", 701)?;
     src_a.0.lock().purge_pages_remaining = 2; // 3 total purge pages required!
 
     let flipped_dir = PartitionDirectorySnapshot {
-        table_id: TableId(613),
+        table_id: t613,
         epoch: 2,
         partitions: vec![
             PartitionRange {
                 id: part_a.id,
-                table_id: TableId(613),
+                table_id: t613,
                 start_key: vec![],
                 end_key: Some(b"m".to_vec()),
                 group_id: part_a.group_id,
@@ -639,7 +657,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
             },
             PartitionRange {
                 id: op_a.new_partition_id,
-                table_id: TableId(613),
+                table_id: t613,
                 start_key: b"m".to_vec(),
                 end_key: None,
                 group_id: target_grp_a.group_id,
@@ -649,7 +667,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
     };
     node.consensus()
         .propose(ControllerCommand::FlipPartitionDirectory {
-            table_id: TableId(613),
+            table_id: t613,
             expected_epoch: 1,
             op_id: std::num::NonZeroU64::new(701),
             directory: Box::new(flipped_dir),
@@ -659,13 +677,13 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         .unwrap()
         .into_result()?;
     assert_eq!(
-        node.store().get_table_split_op(TableId(613)).unwrap().phase,
+        node.store().get_table_split_op(t613).unwrap().phase,
         TableSplitPhase::Purging
     );
 
     // Reconcile after OutcomeUnknown / failover: MUST resume forward, NEVER unfence source!
     assert_eq!(node.reconcile_table_splits().unwrap(), 1);
-    assert!(node.store().get_table_split_op(TableId(613)).is_none());
+    assert!(node.store().get_table_split_op(t613).is_none());
     assert_eq!(src_a.0.lock().owner_token, 0);
     assert_eq!(
         src_a.0.lock().current_range,
@@ -685,9 +703,11 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
 
     // Table B: simulate crash/OutcomeUnknown where FlipPartitionDirectory did NOT commit (Preparing).
     let t_b = admin.create_table(&CreateTableRequest {
-        schema: sample_schema(614, "reconcile_aborted"),
+        spec: sample_spec("reconcile_aborted"),
         initial_partitions: 1,
     })?;
+    let t614 = t_b.schema.id;
+    assert_eq!(t614, TableId(614));
     let part_b = t_b.directory.partitions[0].clone();
     let src_grp_b = node
         .store()
@@ -710,7 +730,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
     let op_b = TableSplitOp {
         op_id: 702,
         owner_token: 702,
-        table_id: TableId(614),
+        table_id: t614,
         expected_epoch: 1,
         source_partition: part_b.clone(),
         source_group_id: part_b.group_id,
@@ -726,7 +746,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         .unwrap()
         .into_result()?;
     src_b.seal_split_range(&SplitSealReq::conditional(
-        TableId(614),
+        t614,
         vec![],
         Some(b"m".to_vec()),
         0,
@@ -735,7 +755,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
 
     // Reconcile uncommitted split: MUST abort in Raft and conditionally unfence source (no permanent fence).
     assert_eq!(node.reconcile_table_splits().unwrap(), 1);
-    assert!(node.store().get_table_split_op(TableId(614)).is_none());
+    assert!(node.store().get_table_split_op(t614).is_none());
     assert_eq!(src_b.0.lock().owner_token, 0);
     assert_eq!(
         src_b.0.lock().current_range,
@@ -743,10 +763,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         "aborted split must conditionally restore full source range"
     );
     assert_eq!(
-        node.store()
-            .get_partition_directory(TableId(614))?
-            .unwrap()
-            .epoch,
+        node.store().get_partition_directory(t614)?.unwrap().epoch,
         1
     );
 
@@ -767,10 +784,12 @@ fn delayed_first_source_seal_rejected_after_leader_abort_and_complete() -> Resul
     let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
     let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
 
+    reserve_id_floor(&node, 615)?;
     let created = admin.create_table(&CreateTableRequest {
-        schema: sample_schema(615, "delayed_first_seal"),
+        spec: sample_spec("delayed_first_seal"),
         initial_partitions: 1,
     })?;
+    let t615 = created.schema.id;
     let part = created.directory.partitions[0].clone();
     let src_grp = node
         .store()
@@ -795,7 +814,7 @@ fn delayed_first_source_seal_rejected_after_leader_abort_and_complete() -> Resul
     let op = TableSplitOp {
         op_id: 710,
         owner_token: 710,
-        table_id: TableId(615),
+        table_id: t615,
         expected_epoch: 1,
         source_partition: part.clone(),
         source_group_id: part.group_id,
@@ -814,19 +833,14 @@ fn delayed_first_source_seal_rejected_after_leader_abort_and_complete() -> Resul
     // Source is still unfenced (`owner_token == 0`). New leader reconciles, aborts, retires op 710
     // on source, and completes the Raft operation.
     assert_eq!(node.reconcile_table_splits().unwrap(), 1);
-    assert!(node.store().get_table_split_op(TableId(615)).is_none());
+    assert!(node.store().get_table_split_op(t615).is_none());
     assert_eq!(src_agent.0.lock().owner_token, 0);
     assert_eq!(src_agent.0.lock().retired_op_watermark, 710);
 
     // Delayed first source seal from old leader arrives AFTER Raft op 710 is gone -> MUST FAIL CLOSED!
-    let delayed_seal = SplitSealReq::conditional(
-        TableId(615),
-        part.start_key.clone(),
-        Some(b"m".to_vec()),
-        0,
-        710,
-    )
-    .with_op_id(710);
+    let delayed_seal =
+        SplitSealReq::conditional(t615, part.start_key.clone(), Some(b"m".to_vec()), 0, 710)
+            .with_op_id(710);
     assert!(
         matches!(
             src_agent.seal_split_range(&delayed_seal),
@@ -858,10 +872,12 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
     let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
 
+    reserve_id_floor(&node, 616)?;
     let created = admin.create_table(&CreateTableRequest {
-        schema: sample_schema(616, "paused_reconcile_superseded"),
+        spec: sample_spec("paused_reconcile_superseded"),
         initial_partitions: 1,
     })?;
+    let t616 = created.schema.id;
     let part = created.directory.partitions[0].clone();
     let src_grp = node
         .store()
@@ -886,7 +902,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     let op1 = TableSplitOp {
         op_id: 801,
         owner_token: 801,
-        table_id: TableId(616),
+        table_id: t616,
         expected_epoch: 1,
         source_partition: part.clone(),
         source_group_id: part.group_id,
@@ -904,18 +920,17 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
         .unwrap()
         .into_result()?;
     src_agent.seal_split_range(
-        &SplitSealReq::conditional(TableId(616), vec![], Some(b"m".to_vec()), 0, 801)
-            .with_op_id(801),
+        &SplitSealReq::conditional(t616, vec![], Some(b"m".to_vec()), 0, 801).with_op_id(801),
     )?;
-    dst_agent.0.lock().synced.push(TableId(616));
+    dst_agent.0.lock().synced.push(t616);
     dst_agent.import_range_snapshot(b"MOCKSNAP", 801)?;
     let dir2 = PartitionDirectorySnapshot {
-        table_id: TableId(616),
+        table_id: t616,
         epoch: 2,
         partitions: vec![
             PartitionRange {
                 id: part.id,
-                table_id: TableId(616),
+                table_id: t616,
                 start_key: vec![],
                 end_key: Some(b"m".to_vec()),
                 group_id: part.group_id,
@@ -923,7 +938,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
             },
             PartitionRange {
                 id: op1.new_partition_id,
-                table_id: TableId(616),
+                table_id: t616,
                 start_key: b"m".to_vec(),
                 end_key: None,
                 group_id: target_grp.group_id,
@@ -933,7 +948,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     };
     node.consensus()
         .propose(ControllerCommand::FlipPartitionDirectory {
-            table_id: TableId(616),
+            table_id: t616,
             expected_epoch: 1,
             op_id: std::num::NonZeroU64::new(801),
             directory: Box::new(dir2),
@@ -945,7 +960,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
 
     // Former leader pauses right before reconciling op 801. New leader reconciles & finishes op 801.
     assert_eq!(node.reconcile_table_splits().unwrap(), 1);
-    assert!(node.store().get_table_split_op(TableId(616)).is_none());
+    assert!(node.store().get_table_split_op(t616).is_none());
     assert_eq!(dst_agent.0.lock().retired_op_watermark, 801);
     assert_eq!(
         dst_agent.0.lock().current_range,
@@ -954,7 +969,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
 
     // New leader starts Split 2 (op 802) on the OLD TARGET (`dst_agent`) -> fences [b"m", b"s").
     dst_agent.seal_split_range(
-        &SplitSealReq::conditional(TableId(616), b"m".to_vec(), Some(b"s".to_vec()), 0, 802)
+        &SplitSealReq::conditional(t616, b"m".to_vec(), Some(b"s".to_vec()), 0, 802)
             .with_op_id(802),
     )?;
     assert_eq!(dst_agent.0.lock().owner_token, 802);
@@ -962,12 +977,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     // Former leader resumes paused reconciliation for op 801:
     // 1. Delayed target seal on `dst_agent` MUST fail closed and NEVER overwrite op 802's fence.
     assert!(matches!(
-        dst_agent.seal_split_range(&SplitSealReq::target_seal(
-            TableId(616),
-            b"m".to_vec(),
-            None,
-            801,
-        )),
+        dst_agent.seal_split_range(&SplitSealReq::target_seal(t616, b"m".to_vec(), None, 801,)),
         Err(Error::Conflict(_))
     ));
     assert_eq!(dst_agent.0.lock().owner_token, 802);
@@ -982,12 +992,11 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     ));
     // 3. Once `src_agent` starts a newer split op 803, delayed purge for op 801 MUST fail closed.
     src_agent.seal_split_range(
-        &SplitSealReq::conditional(TableId(616), vec![], Some(b"f".to_vec()), 0, 803)
-            .with_op_id(803),
+        &SplitSealReq::conditional(t616, vec![], Some(b"f".to_vec()), 0, 803).with_op_id(803),
     )?;
     assert!(matches!(
         src_agent.purge_fenced_out_split_range(&SplitPurgeReq {
-            table_id: TableId(616),
+            table_id: t616,
             keep_start_pk: vec![],
             keep_end_pk: Some(b"m".to_vec()),
             after_row_key: None,

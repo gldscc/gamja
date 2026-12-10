@@ -9,10 +9,92 @@ use crate::table::{
     schema::{
         AttributeType, DistanceMetric, KeyAttribute, KeySchema, PayloadFieldType, Projection,
         QuantizationKind, SparseMetric, SparseTokenizerMode, TableOwnership, TableSchema,
+        TableSpec,
     },
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
+
+/// Writes every field shared by [`TableSchema`] and [`TableSpec`] (all but `id`/`incarnation`).
+macro_rules! write_schema_fields {
+    ($w:expr, $s:expr) => {{
+        $w.str(&$s.name)?;
+        match $s.ownership {
+            TableOwnership::User => $w.u8(0),
+            TableOwnership::PlatformManaged { service } => {
+                $w.u8(1);
+                $w.u8(service.to_tag());
+            }
+        }
+        $w.write_key_schema(&$s.key_schema)?;
+        $w.vec(&$s.lsis, |w, lsi| {
+            w.str(&lsi.name)?;
+            w.write_key_attr(&lsi.sort_key)?;
+            w.write_projection(&lsi.projection)
+        })?;
+        $w.vec(&$s.gsis, |w, gsi| {
+            w.str(&gsi.name)?;
+            w.write_key_schema(&gsi.key_schema)?;
+            w.write_projection(&gsi.projection)
+        })?;
+        $w.vec(&$s.vector_indexes, |w, vi| {
+            w.str(&vi.name)?;
+            w.str(&vi.vector_attr)?;
+            w.u16(vi.dimension);
+            w.write_distance_metric(vi.metric);
+            w.write_quantization(vi.quantization);
+            w.u16(vi.nlist);
+            Ok(())
+        })?;
+        $w.vec(&$s.sparse_indexes, |w, si| {
+            w.str(&si.name)?;
+            w.str(&si.attribute)?;
+            match si.metric {
+                SparseMetric::Bm25 {
+                    k1_millis,
+                    b_millis,
+                } => {
+                    w.u8(0);
+                    w.u16(k1_millis);
+                    w.u16(b_millis);
+                }
+                SparseMetric::DotProduct => w.u8(1),
+            }
+            w.u8(match si.tokenizer {
+                SparseTokenizerMode::UnicodeWordCjk2Gram => 0,
+                SparseTokenizerMode::PreTokenizedSparse => 1,
+            });
+            Ok(())
+        })?;
+        $w.vec(&$s.payload_indexes, |w, pi| {
+            w.str(&pi.name)?;
+            w.str(&pi.attribute)?;
+            w.u8(match pi.field_type {
+                PayloadFieldType::Keyword => 0,
+                PayloadFieldType::Numeric => 1,
+                PayloadFieldType::Bool => 2,
+                PayloadFieldType::TagSet => 3,
+            });
+            Ok(())
+        })?;
+        $w.vec(&$s.multi_vector_indexes, |w, mvi| {
+            w.str(&mvi.name)?;
+            w.str(&mvi.attribute)?;
+            w.u16(mvi.dimensions);
+            w.write_distance_metric(mvi.metric);
+            w.write_quantization(mvi.compression);
+            Ok(())
+        })?;
+        $w.opt($s.ttl.as_ref(), |w, ttl| {
+            w.str(&ttl.attr_name)?;
+            w.bool(ttl.enabled);
+            Ok(())
+        })?;
+        $w.u64($s.throughput.read_capacity_units);
+        $w.u64($s.throughput.write_capacity_units);
+        $w.u64($s.created_at_ms);
+    }};
+}
 
 impl Writer<'_> {
     pub(crate) fn write_map_entries(
@@ -170,81 +252,14 @@ impl Writer<'_> {
 
     fn write_schema_body(&mut self, s: &TableSchema) -> Result<()> {
         self.u64(s.id.0);
-        self.str(&s.name)?;
-        match s.ownership {
-            TableOwnership::User => self.u8(0),
-            TableOwnership::PlatformManaged { service } => {
-                self.u8(1);
-                self.u8(service.to_tag());
-            }
-        }
-        self.write_key_schema(&s.key_schema)?;
-        self.vec(&s.lsis, |w, lsi| {
-            w.str(&lsi.name)?;
-            w.write_key_attr(&lsi.sort_key)?;
-            w.write_projection(&lsi.projection)
-        })?;
-        self.vec(&s.gsis, |w, gsi| {
-            w.str(&gsi.name)?;
-            w.write_key_schema(&gsi.key_schema)?;
-            w.write_projection(&gsi.projection)
-        })?;
-        self.vec(&s.vector_indexes, |w, vi| {
-            w.str(&vi.name)?;
-            w.str(&vi.vector_attr)?;
-            w.u16(vi.dimension);
-            w.write_distance_metric(vi.metric);
-            w.write_quantization(vi.quantization);
-            w.u16(vi.nlist);
-            Ok(())
-        })?;
-        self.vec(&s.sparse_indexes, |w, si| {
-            w.str(&si.name)?;
-            w.str(&si.attribute)?;
-            match si.metric {
-                SparseMetric::Bm25 {
-                    k1_millis,
-                    b_millis,
-                } => {
-                    w.u8(0);
-                    w.u16(k1_millis);
-                    w.u16(b_millis);
-                }
-                SparseMetric::DotProduct => w.u8(1),
-            }
-            w.u8(match si.tokenizer {
-                SparseTokenizerMode::UnicodeWordCjk2Gram => 0,
-                SparseTokenizerMode::PreTokenizedSparse => 1,
-            });
-            Ok(())
-        })?;
-        self.vec(&s.payload_indexes, |w, pi| {
-            w.str(&pi.name)?;
-            w.str(&pi.attribute)?;
-            w.u8(match pi.field_type {
-                PayloadFieldType::Keyword => 0,
-                PayloadFieldType::Numeric => 1,
-                PayloadFieldType::Bool => 2,
-                PayloadFieldType::TagSet => 3,
-            });
-            Ok(())
-        })?;
-        self.vec(&s.multi_vector_indexes, |w, mvi| {
-            w.str(&mvi.name)?;
-            w.str(&mvi.attribute)?;
-            w.u16(mvi.dimensions);
-            w.write_distance_metric(mvi.metric);
-            w.write_quantization(mvi.compression);
-            Ok(())
-        })?;
-        self.opt(s.ttl.as_ref(), |w, ttl| {
-            w.str(&ttl.attr_name)?;
-            w.bool(ttl.enabled);
-            Ok(())
-        })?;
-        self.u64(s.throughput.read_capacity_units);
-        self.u64(s.throughput.write_capacity_units);
-        self.u64(s.created_at_ms);
+        write_schema_fields!(self, s);
+        Ok(())
+    }
+
+    /// Encodes an id-less [`TableSpec`]: every schema field (including `incarnation`) but the id.
+    pub(crate) fn write_table_spec(&mut self, s: &TableSpec) -> Result<()> {
+        write_schema_fields!(self, s);
+        self.u64(s.incarnation);
         Ok(())
     }
 

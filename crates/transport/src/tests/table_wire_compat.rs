@@ -194,12 +194,14 @@ impl PartitionDirectoryPort for InMemoryTableBackend {
 }
 
 impl TableDdlPort for InMemoryTableBackend {
-    fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        self.schemas
-            .lock()
-            .unwrap()
-            .insert(schema.id, schema.clone());
-        Ok(())
+    fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+        let mut schemas = self.schemas.lock().unwrap();
+        let max_assigned = schemas.keys().next_back().map_or(0, |id| id.get());
+        let schema = spec
+            .clone()
+            .into_schema(TableIdCatalog::next_id(0, max_assigned)?);
+        schemas.insert(schema.id, schema.clone());
+        Ok(schema)
     }
     fn list_tables(&self) -> Result<Vec<TableSchema>> {
         Ok(self.schemas.lock().unwrap().values().cloned().collect())
@@ -261,15 +263,30 @@ fn old_client_v1_to_new_server_negotiates_v1_responses_and_new_client_gets_v2() 
     // Old v1 client connection: does NOT attach `x-gamja-table-wire-version`.
     let old_conn = Connection::peer(ClientConfig::new(addr, TEST_TOKEN), None)?;
 
-    // 1. Old v1 client sends v1 CreateTable (tag 23).
-    let created = sample_schema(TableId(11), "legacy_created", 0);
-    let create_v1 = encode_rpc_request_versioned(
-        &TableRpcRequest::CreateTable(Box::new(created.clone())),
+    // 1. Hard cut (#889): the id-carrying CreateTable tag 23 is rejected, and the id-less spec
+    //    (tag 29) gets its id from the server-side table catalog, never from the caller.
+    let spec = TableSpec::from(sample_schema(TableId(1), "legacy_created", 0));
+    let mut create_req = encode_rpc_request_versioned(
+        &TableRpcRequest::CreateTable(Box::new(spec)),
         TableWireVersion::V1,
     )?;
-    assert_eq!(create_v1[7], 23);
-    let raw = old_conn.raw_binary(wire::table::PATH_OP, create_v1, MAX_WIRE_FRAME_BYTES)?;
-    assert_eq!(decode_strict_v1_response(&raw)?, TableRpcResponse::Ack);
+    assert_eq!(create_req[7], 29);
+    let mut legacy_req = create_req.clone();
+    legacy_req[7] = 23;
+    assert!(
+        old_conn
+            .raw_binary(wire::table::PATH_OP, legacy_req, MAX_WIRE_FRAME_BYTES)
+            .is_err()
+    );
+    let raw = old_conn.raw_binary(
+        wire::table::PATH_OP,
+        create_req.split_off(0),
+        MAX_WIRE_FRAME_BYTES,
+    )?;
+    let TableRpcResponse::TableSchema(created) = decode_strict_v1_response(&raw)? else {
+        panic!("CreateTable must reply with the catalog-assigned schema");
+    };
+    assert_eq!(created.id, TableId(11));
 
     // 2. Old v1 client sends GetTableSchema (tag 14) -> new server emits v1 tag 13.
     let get_req = encode_rpc_request_versioned(
@@ -304,7 +321,7 @@ fn old_client_v1_to_new_server_negotiates_v1_responses_and_new_client_gets_v2() 
     assert_eq!(raw[7], 20, "old client must receive v1 TableList tag 20");
     assert_eq!(
         decode_strict_v1_response(&raw)?,
-        TableRpcResponse::TableList(vec![expected_v1, created])
+        TableRpcResponse::TableList(vec![expected_v1, *created])
     );
 
     // 5. Malformed or duplicate x-gamja-table-wire-version headers fail closed with 400.
@@ -364,16 +381,17 @@ fn send_mux_frame(
 struct MockOldV1Server {
     addr: SocketAddr,
     seen_tags: Arc<Mutex<Vec<u8>>>,
+    schemas: Arc<Mutex<BTreeMap<TableId, TableSchema>>>,
     stop: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
 }
 
 /// Spawns a mock pre-upgrade v1 `GJRPC01` TCP mux server that:
 /// - ignores unknown headers (including `x-gamja-table-wire-version`),
-/// - rejects v2-only request tags `27` (`Fenced`) and `28` (`CreateTableV2`) with the exact
-///   pre-upgrade `Error::Corruption("unknown table RPC request tag")`,
-/// - handles v1 `CreateTable` (tag 23), `GetTableSchema` (14), `GetTableSchemaByName` (15),
-///   `ListTables` (24), and `GetItem` (1), always replying with v1 response tags `13` / `20`.
+/// - rejects request tags it predates, `27` (`Fenced`) and `29` (id-less `CreateTable`), with the
+///   exact pre-upgrade `Error::Corruption("unknown table RPC request tag")`,
+/// - handles `GetTableSchema` (14), `GetTableSchemaByName` (15), `ListTables` (24), and
+///   `GetItem` (1) over the `schemas` seeded by the test, replying with v1 tags `13` / `20`.
 fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -437,7 +455,7 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
                     let req_tag = body.get(7).copied().unwrap_or(255);
                     seen_conn.lock().unwrap().push(req_tag);
 
-                    let (status, resp_body) = if matches!(req_tag, 27 | 28) {
+                    let (status, resp_body) = if matches!(req_tag, 27 | 29) {
                         let err = Error::corruption("unknown table RPC request tag");
                         (err.kind().rpc_status(), wire::error_response(&err))
                     } else {
@@ -447,11 +465,6 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
                             decode_rpc_request(&body).unwrap()
                         };
                         let resp = match decoded {
-                            TableRpcRequest::CreateTable(mut s) => {
-                                s.incarnation = 0;
-                                schemas_conn.lock().unwrap().insert(s.id, *s);
-                                TableRpcResponse::Ack
-                            }
                             TableRpcRequest::GetTableSchema(id) => {
                                 let s = schemas_conn.lock().unwrap().get(&id).cloned().unwrap();
                                 TableRpcResponse::TableSchema(Box::new(s))
@@ -507,17 +520,18 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
     MockOldV1Server {
         addr,
         seen_tags,
+        schemas,
         stop,
         handle,
     }
 }
 
 #[test]
-fn new_client_to_old_server_downgrades_unfenced_create_and_fails_closed_on_fenced_ops() -> Result<()>
-{
+fn new_client_to_old_server_fails_closed_on_create_and_fenced_ops() -> Result<()> {
     let MockOldV1Server {
         addr,
         seen_tags,
+        schemas,
         stop,
         handle: server_thread,
     } = spawn_mock_old_v1_mux_server();
@@ -525,11 +539,15 @@ fn new_client_to_old_server_downgrades_unfenced_create_and_fails_closed_on_fence
     cfg.timeout = Duration::from_secs(3);
     let client = TableClient::with_config(cfg.clone())?;
 
-    // 1. Unfenced CreateTable tries v2 tag 28, receives unknown-tag from old server,
-    //    and cleanly downgrades to v1 tag 23.
-    let schema = sample_schema(TableId(77), "rolling_table", 0xdead_beef_cafe_0001);
-    client.create_table(&schema)?;
-    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[28, 23]);
+    // 1. Hard cut (#889): an id-less CreateTable (tag 29) against a server that predates it fails
+    //    closed; there is no downgrade to the id-carrying tag 23.
+    let schema = sample_schema(TableId(77), "rolling_table", 0);
+    let err = client
+        .create_table(&TableSpec::from(schema.clone()))
+        .expect_err("id-less CreateTable against an old server must fail closed");
+    assert_eq!(err.kind(), ErrorKind::Corruption);
+    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[29]);
+    schemas.lock().unwrap().insert(schema.id, schema);
 
     // 2. DescribeTable / ListTables decode old server's v1 tags 13 & 20 with incarnation == 0.
     let by_id = client.get_table_schema(TableId(77))?;
@@ -575,13 +593,20 @@ fn new_client_to_old_server_downgrades_unfenced_create_and_fails_closed_on_fence
         "fenced op must not retry unfenced after old server rejects tag 27"
     );
 
-    // 5. Platform TableClient (/v1/platform-table/rpc) also downgrades unfenced CreateTable
-    //    and fails closed on Fenced ops.
+    // 5. Platform TableClient (/v1/platform-table/rpc) fails closed on both as well.
     seen_tags.lock().unwrap().clear();
     let plat_client = TableClient::platform_with_config(cfg)?;
-    let plat_schema = sample_schema(TableId(78), "rolling_plat", 0x1234_5678);
-    plat_client.create_table(&plat_schema)?;
-    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[28, 23]);
+    let plat_schema = sample_schema(TableId(78), "rolling_plat", 0);
+    assert!(
+        plat_client
+            .create_table(&TableSpec::from(plat_schema.clone()))
+            .is_err()
+    );
+    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[29]);
+    schemas
+        .lock()
+        .unwrap()
+        .insert(plat_schema.id, plat_schema.clone());
 
     seen_tags.lock().unwrap().clear();
     let fenced_plat = TablePort::with_schema_fences(

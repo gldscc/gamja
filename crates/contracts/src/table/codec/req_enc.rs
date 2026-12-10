@@ -237,18 +237,11 @@ impl Writer<'_> {
                 self.u8(22);
                 self.write_multi_vector_query_req(r)
             }
-            TableRpcRequest::CreateTable(schema) => {
-                schema.validate()?;
-                match version {
-                    TableWireVersion::V1 => {
-                        self.u8(23);
-                        self.write_schema_v1(schema)
-                    }
-                    TableWireVersion::V2 => {
-                        self.u8(28);
-                        self.write_schema_v2(schema)
-                    }
-                }
+            TableRpcRequest::CreateTable(spec) => {
+                // Id-less spec (#889): the receiving table catalog assigns the `TableId`.
+                spec.validate()?;
+                self.u8(29);
+                self.write_table_spec(spec)
             }
             TableRpcRequest::ListTables => {
                 self.u8(24);

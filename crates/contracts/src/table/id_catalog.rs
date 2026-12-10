@@ -133,6 +133,12 @@ impl TableIdCatalog {
         watermark.max(id.get().saturating_add(1))
     }
 
+    /// Watermark seeded above every id already held by the catalog owner's store, so ids minted
+    /// before the catalog existed (e.g. former client-derived ids) are never handed out again.
+    pub fn seed_watermark(watermark: u64, held: impl IntoIterator<Item = TableId>) -> u64 {
+        held.into_iter().fold(watermark, Self::advance_watermark)
+    }
+
     /// Decides whether `requested` may be committed, given the binding already held under its
     /// name (`by_name`) and the current owner of its id (`id_holder`, any table kind).
     pub fn reserve(

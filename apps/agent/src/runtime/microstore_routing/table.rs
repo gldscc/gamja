@@ -151,9 +151,31 @@ impl MicroStoreTableRouter {
     }
 
     /// Create `schema` deterministically on the healthy shard owning `schema.id`.
-    pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        schema.validate()?;
+    /// Creates a user table from an id-less `spec`. In direct mode this agent's table catalog is
+    /// the id authority (#889): the id comes from [`TableIdCatalog`] over every table it holds.
+    pub fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+        spec.validate()?;
         let _ddl = self.ddl_lock.lock();
+        let max_assigned = self.list_tables()?.last().map_or(0, |s| s.id.get());
+        let mut schema = spec
+            .clone()
+            .into_schema(TableIdCatalog::next_id(0, max_assigned)?);
+        if schema.incarnation == 0 {
+            schema.incarnation = allocate_table_incarnation();
+        }
+        self.install_table(&schema)?;
+        Ok(schema)
+    }
+
+    /// Installs `schema` at a fixed id, for fixtures that need a table on a specific shard.
+    #[cfg(test)]
+    pub(crate) fn create_table_with_id(&self, schema: &TableSchema) -> Result<()> {
+        let _ddl = self.ddl_lock.lock();
+        self.install_table(schema)
+    }
+
+    fn install_table(&self, schema: &TableSchema) -> Result<()> {
+        schema.validate()?;
         let name = TableName::parse(&schema.name)?;
         match self.lookup_schema_by_name_inner(&name) {
             Ok(existing) => {
@@ -523,8 +545,8 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
 }
 
 impl TableDdlPort for MicroStoreTableRouter {
-    fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        MicroStoreTableRouter::create_table(self, schema)
+    fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+        MicroStoreTableRouter::create_table(self, spec)
     }
 
     fn list_tables(&self) -> Result<Vec<TableSchema>> {

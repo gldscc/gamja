@@ -256,3 +256,37 @@ fn reserve_batch_is_all_or_nothing() {
     assert_eq!(store.allocate_table_id().unwrap(), TableId(23));
     assert_parity(&store);
 }
+
+/// Reopen seeds the `TableId` watermark above every id already in the store, even when the
+/// persisted watermark lags (ids minted before the catalog, e.g. former client-derived ids).
+#[test]
+fn reopen_seeds_watermark_above_every_stored_table_id() {
+    let dir = tempdir().unwrap();
+    let store = leader(dir.path());
+    apply_raw(&store, &create_user_json(1000, "legacy_hashed")).unwrap();
+    apply_raw(&store, &reserve_json("_gamja.sqs.queues", 1500, "pk")).unwrap();
+    {
+        let tx = store.db.begin_write().unwrap();
+        let mut meta = super::read_raft_meta(&store.db).unwrap();
+        meta.next_table_id = 0;
+        super::save_raft_meta(&tx, &meta).unwrap();
+        tx.commit().unwrap();
+    }
+    drop(store);
+
+    let reopened = leader(dir.path());
+    assert_eq!(reopened.raft_meta().next_table_id, 1501);
+    assert_eq!(
+        reopened.snapshot.load_full().topology.meta.next_table_id,
+        1501
+    );
+    assert_eq!(reopened.allocate_table_id().unwrap(), TableId(1501));
+    assert_parity(&reopened);
+
+    // The seeded watermark is persisted by the next apply and survives another restart.
+    apply_raw(&reopened, &create_user_json(1501, "fresh")).unwrap();
+    drop(reopened);
+    let again = leader(dir.path());
+    assert_eq!(again.raft_meta().next_table_id, 1502);
+    assert_eq!(again.allocate_table_id().unwrap(), TableId(1502));
+}

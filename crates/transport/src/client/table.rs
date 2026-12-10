@@ -12,9 +12,9 @@ use contracts::table::{
     PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp,
     PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq,
     ScanResp, StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName,
-    TablePort, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableWireVersion,
-    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-    VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
+    TablePort, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSpec,
+    TableWireVersion, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    VectorQueryReq, VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
     decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
     encode_platform_rpc_request_versioned, encode_rpc_request, encode_rpc_request_versioned,
 };
@@ -83,19 +83,7 @@ impl TableClient {
             };
             &fenced
         };
-        match self.send_op_versioned(wire_req, TableWireVersion::V2) {
-            Ok(resp) => Ok(resp),
-            Err(err)
-                if matches!(wire_req, TableRpcRequest::CreateTable(_))
-                    && is_unknown_request_tag_error(&err) =>
-            {
-                // Rolling upgrade compatibility: retry unfenced CreateTable once using v1 tag 23
-                // when an older server rejects v2 CreateTable tag 28 at decode time.
-                // Fenced requests (`TableRpcRequest::Fenced`) are never downgraded and fail closed.
-                self.send_op_versioned(wire_req, TableWireVersion::V1)
-            }
-            Err(err) => Err(err),
-        }
+        self.send_op_versioned(wire_req, TableWireVersion::V2)
     }
 
     fn send_op_versioned(
@@ -147,10 +135,6 @@ impl TableClient {
             .raw_binary(table_wire::PATH_SPLIT, payload, limit)?;
         table_wire::decode_split_response(&raw)
     }
-}
-
-fn is_unknown_request_tag_error(err: &Error) -> bool {
-    matches!(err, Error::Corruption(msg) if msg.as_ref() == "unknown table RPC request tag")
 }
 
 fn unexpected_resp() -> Error {
@@ -470,10 +454,10 @@ impl PlatformTableEnsurePort for TableClient {
 }
 
 impl TableDdlPort for TableClient {
-    fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        schema.validate()?;
-        match self.call_op(&TableRpcRequest::CreateTable(Box::new(schema.clone())))? {
-            TableRpcResponse::Ack => Ok(()),
+    fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+        spec.validate()?;
+        match self.call_op(&TableRpcRequest::CreateTable(Box::new(spec.clone())))? {
+            TableRpcResponse::TableSchema(schema) if schema.name == spec.name => Ok(*schema),
             _ => Err(unexpected_resp()),
         }
     }

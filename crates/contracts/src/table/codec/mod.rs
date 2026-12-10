@@ -32,7 +32,7 @@ use super::{
     },
     item::{AttributeValue, Item, MAX_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
-    schema::{TableId, TableName, TableSchema},
+    schema::{TableId, TableName, TableSchema, TableSpec},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,8 @@ pub enum TableRpcRequest {
     GetMetrics(TableId),
     HybridQuery(HybridQueryReq),
     MultiVectorQuery(MultiVectorQueryReq),
-    CreateTable(Box<TableSchema>),
+    /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
+    CreateTable(Box<TableSpec>),
     ListTables,
     DeleteTable(TableId),
     ApplyGsiBatch(ApplyGsiBatchReq),

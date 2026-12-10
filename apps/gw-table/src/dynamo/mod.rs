@@ -2,7 +2,7 @@
 
 use crate::error::{DynamoError, DynamoErrorMapper};
 use contracts::table::{
-    AttributeValue, Item, KeySchema, ReturnValues, TableKey, TableSchema, json_codec,
+    AttributeValue, Item, KeySchema, ReturnValues, TableKey, TableSpec, json_codec,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,6 +49,6 @@ pub fn decode_return_values(val: Option<&Value>) -> Result<ReturnValues, DynamoE
     json_codec::decode_return_values(val).map_err(DynamoErrorMapper::from_model_error)
 }
 
-pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usize), DynamoError> {
+pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize), DynamoError> {
     json_codec::decode_create_table(val, now_ms).map_err(DynamoErrorMapper::from_model_error)
 }

@@ -16,7 +16,7 @@ use crate::table::{
         MAX_SPARSE_IDX, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MultiVectorIndexSpec,
         PayloadFieldType, PayloadIndexSpec, PlatformService, Projection, ProvisionedThroughput,
         QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId,
-        TableOwnership, TableSchema, TtlSpec, VectorIndexSpec,
+        TableOwnership, TableSchema, TableSpec, TtlSpec, VectorIndexSpec,
     },
 };
 use model::{Error, Result};
@@ -205,6 +205,15 @@ impl<'a> Reader<'a> {
 
     fn read_schema_versioned(&mut self, with_incarnation: bool) -> Result<TableSchema> {
         let id = TableId(self.u64()?);
+        Ok(self.read_spec_fields(with_incarnation)?.into_schema(id))
+    }
+
+    /// Decodes an id-less [`TableSpec`] (every schema field including `incarnation`, no id).
+    pub(crate) fn read_table_spec(&mut self) -> Result<TableSpec> {
+        self.read_spec_fields(true)
+    }
+
+    fn read_spec_fields(&mut self, with_incarnation: bool) -> Result<TableSpec> {
         let name = self.str(255)?;
         let ownership = match self.u8()? {
             0 => TableOwnership::User,
@@ -213,8 +222,7 @@ impl<'a> Reader<'a> {
             },
             _ => return Err(Error::corruption("unknown table ownership tag")),
         };
-        Ok(TableSchema {
-            id,
+        Ok(TableSpec {
             name,
             ownership,
             key_schema: self.read_key_schema()?,

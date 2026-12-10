@@ -160,7 +160,7 @@ impl<'a> Reader<'a> {
             tag @ 6..=7 => self.read_batch_req(tag),
             tag @ 8..=11 => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
-            tag @ (14..=17 | 20 | 23..=25 | 28) => self.read_directory_metrics_req(tag),
+            tag @ (14..=17 | 20 | 24..=25 | 29) => self.read_directory_metrics_req(tag),
             tag @ (18..=19 | 26) => self.read_cdc_req(tag),
             27 => self.read_fenced_req(),
             _ => Err(Error::corruption("unknown table RPC request tag")),
@@ -411,15 +411,10 @@ impl<'a> Reader<'a> {
                 id.validate()?;
                 Ok(TableRpcRequest::GetMetrics(id))
             }
-            23 => {
-                let schema = self.read_schema_v1()?;
-                schema.validate()?;
-                Ok(TableRpcRequest::CreateTable(Box::new(schema)))
-            }
-            28 => {
-                let schema = self.read_schema_v2()?;
-                schema.validate()?;
-                Ok(TableRpcRequest::CreateTable(Box::new(schema)))
+            29 => {
+                let spec = self.read_table_spec()?;
+                spec.validate()?;
+                Ok(TableRpcRequest::CreateTable(Box::new(spec)))
             }
             24 => Ok(TableRpcRequest::ListTables),
             25 => {

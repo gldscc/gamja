@@ -10,8 +10,8 @@ use contracts::table::{
     AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
     CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
-    TableName, TableRpcRequest, TableRpcResponse, TableSchema, TableWireVersion,
-    TransactWriteAction, TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request,
+    TableName, TableRpcRequest, TableRpcResponse, TableSpec, TableWireVersion, TransactWriteAction,
+    TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request,
     encode_rpc_response_versioned, is_platform_table_name,
 };
 use hyper::Response;
@@ -88,7 +88,7 @@ enum CrudOp {
         table_id: TableId,
         pk_bytes: Vec<u8>,
     },
-    CreateTable(Box<TableSchema>),
+    CreateTable(Box<TableSpec>),
     ListTables,
     DeleteTable(TableId),
 }
@@ -209,18 +209,18 @@ impl OpContext<'_> {
                     .and_then(|d| d.route_key(table_id, &pk_bytes))
                     .map(TableRpcResponse::PartitionRange),
             ),
-            CrudOp::CreateTable(schema) => (
+            CrudOp::CreateTable(spec) => (
                 OpKind::Write,
                 if !self.allow_platform
-                    && (schema.is_platform_managed() || is_platform_table_name(&schema.name))
+                    && (spec.is_platform_managed() || is_platform_table_name(&spec.name))
                 {
                     Err(Error::Unauthorized)
                 } else {
                     require_ddl(services)
                         .and_then(|ddl| {
-                            model::io::with_class(Class::Control, || ddl.create_table(&schema))
+                            model::io::with_class(Class::Control, || ddl.create_table(&spec))
                         })
-                        .map(|()| TableRpcResponse::Ack)
+                        .map(|schema| TableRpcResponse::TableSchema(Box::new(schema)))
                 },
             ),
             CrudOp::ListTables => (
@@ -420,7 +420,8 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::PollCdc(r) => vec![(r.table_id, false)],
         TableRpcRequest::AckCdc(r) => vec![(r.table_id, true)],
         TableRpcRequest::ApplyGsiBatch(r) => vec![(r.table_id, true)],
-        TableRpcRequest::CreateTable(s) => vec![(s.id, true)],
+        // Id-less: the target id does not exist until the DDL port's catalog assigns it.
+        TableRpcRequest::CreateTable(_) => Vec::new(),
         TableRpcRequest::ListTables => Vec::new(),
         TableRpcRequest::DeleteTable(id) => vec![(*id, true)],
         TableRpcRequest::Fenced { inner, .. } => collect_request_targets(inner),
@@ -437,8 +438,8 @@ fn reject_platform_managed_on_user_path(
     {
         return Err(Error::Unauthorized);
     }
-    if let TableRpcRequest::CreateTable(schema) = req
-        && (schema.is_platform_managed() || is_platform_table_name(&schema.name))
+    if let TableRpcRequest::CreateTable(spec) = req
+        && (spec.is_platform_managed() || is_platform_table_name(&spec.name))
     {
         return Err(Error::Unauthorized);
     }

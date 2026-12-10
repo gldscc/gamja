@@ -22,8 +22,8 @@ use contracts::{
     storage::{KvBatchOp, encode_tkv1_ops},
     table::{
         AttributeType, AttributeValue, GetItemReq, KeyAttribute, KeyScalar, KeySchema,
-        LocalSecondaryIndex, Projection, ProvisionedThroughput, PutItemReq, ReturnValues, TableId,
-        TableKey, TableOwnership, TablePort, TableSchema, TtlSpec,
+        LocalSecondaryIndex, Projection, ProvisionedThroughput, PutItemReq, ReturnValues, TableKey,
+        TableOwnership, TablePort, TableSpec, TtlSpec,
     },
 };
 use gamja_agent::{AgentConfig, AgentNode};
@@ -627,22 +627,17 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
     let mut harness = K4AgentNode::start("w18c-tbl-agent")?;
     let mut table_ids = Vec::with_capacity(DEFAULT_TEST_SHARD_COUNT);
     let mut covered_shards = std::collections::BTreeSet::new();
+    let mut fillers = Vec::new();
 
     // Allocate 4 user tables covering ALL 4 shards {0, 1, 2, 3}.
     {
         let tbl_router = harness.node().table_router().expect("table router enabled");
         let ms_router = harness.node().microstore_router();
         for idx in 1..=64u64 {
-            let tid = TableId(18_800 + idx);
-            let shard_id = ms_router
-                .shard_for_dataset_healthy(DatasetId(tid.get()))?
-                .shard_id;
-            if !covered_shards.insert(shard_id) {
-                continue;
-            }
-            let schema = TableSchema {
-                id: tid,
-                name: format!("w18c_tbl_s{shard_id}"),
+            // The agent's table catalog assigns ids (#889): tables landing on an already covered
+            // shard are kept as fillers (so the next id differs) and dropped after the loop.
+            let spec = TableSpec {
+                name: format!("w18c_tbl_{idx}"),
                 ownership: TableOwnership::User,
                 key_schema: KeySchema {
                     partition_key: KeyAttribute {
@@ -675,7 +670,14 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
                 created_at_ms: 1_700_000_000_000,
                 incarnation: 0,
             };
-            tbl_router.create_table(&schema)?;
+            let tid = tbl_router.create_table(&spec)?.id;
+            let shard_id = ms_router
+                .shard_for_dataset_healthy(DatasetId(tid.get()))?
+                .shard_id;
+            if !covered_shards.insert(shard_id) {
+                fillers.push(tid);
+                continue;
+            }
             let rt = tbl_router.engine_for_table(tid)?;
             let item = BTreeMap::from([
                 ("pk".into(), AttributeValue::S(format!("k-s{shard_id}"))),
@@ -700,6 +702,12 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
         }
     }
     assert_eq!(table_ids.len(), DEFAULT_TEST_SHARD_COUNT);
+    {
+        let tbl_router = harness.node().table_router().expect("table router enabled");
+        for &tid in &fillers {
+            tbl_router.delete_table(tid)?;
+        }
+    }
     assert!(harness.node().slab_fabric().cas_index().live_bytes() > 0);
 
     // Restart the K=4 AgentNode and verify every table item survived across all 4 shards.
@@ -735,7 +743,9 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
 
     let prefixes: Vec<Vec<u8>> = table_ids
         .iter()
-        .map(|&(_, tid)| table::keys::table_prefix(tid))
+        .map(|&(_, tid)| tid)
+        .chain(fillers.iter().copied())
+        .map(table::keys::table_prefix)
         .collect::<Result<Vec<_>>>()?;
     let prefix_slices: Vec<&[u8]> = prefixes.iter().map(Vec::as_slice).collect();
     assert_zero_residual_storage(harness.node(), &prefix_slices)?;

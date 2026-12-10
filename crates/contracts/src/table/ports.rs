@@ -11,7 +11,9 @@ use super::{
         TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
         VectorQueryResp,
     },
-    schema::{PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema},
+    schema::{
+        PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema, TableSpec,
+    },
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -117,7 +119,9 @@ pub trait PlatformTableEnsurePort: Send + Sync {
 
 /// Direct-agent user-table DDL port (`CreateTable`, `ListTables`, `DeleteTable`) for controller-less topologies.
 pub trait TableDdlPort: Send + Sync {
-    fn create_table(&self, schema: &TableSchema) -> Result<()>;
+    /// Creates a table from an id-less spec; the port's table catalog assigns the id through
+    /// [`TableIdCatalog`](super::TableIdCatalog) and returns the stored schema (#889).
+    fn create_table(&self, spec: &TableSpec) -> Result<TableSchema>;
     fn list_tables(&self) -> Result<Vec<TableSchema>>;
     fn delete_table(&self, table_id: TableId) -> Result<()>;
 }

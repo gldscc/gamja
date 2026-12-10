@@ -8,7 +8,7 @@ use contracts::{
     table::{
         AttributeType, FusionStrategy, HybridQueryReq, KeyAttribute, KeySchema,
         MultiVectorQueryReq, PayloadPredicate, ProvisionedThroughput, TableId, TableName,
-        TableSchema,
+        TableSpec,
     },
     validation::{parse_f32_json_array, parse_f32_vec},
 };
@@ -21,7 +21,6 @@ pub(in crate::table_cmd) fn build_create_table_request(
     args: &[OsString],
 ) -> Result<(CreateTableRequest, bool)> {
     TableName::validate_str(table)?;
-    let mut table_id = TableId(1);
     let mut pk = KeyAttribute {
         name: "pk".to_owned(),
         kind: AttributeType::String,
@@ -37,9 +36,6 @@ pub(in crate::table_cmd) fn build_create_table_request(
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         match flag {
-            "--table-id" => {
-                table_id = TableId(cursor.next_num("--table-id requires a positive integer")?);
-            }
             "--pk" => {
                 pk = cursor.next_parsed(
                     "--pk requires <attr[:string|number|binary]>",
@@ -81,8 +77,8 @@ pub(in crate::table_cmd) fn build_create_table_request(
     }
 
     let now_ms = model::time::now_ms().max(1);
-    let schema = TableSchema {
-        id: table_id,
+    // Id-less (#889): the controller's table catalog assigns the `TableId`.
+    let spec = TableSpec {
         name: table.to_owned(),
         ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
@@ -101,7 +97,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
         incarnation: 0,
     };
     let req = CreateTableRequest {
-        schema,
+        spec,
         initial_partitions,
     };
     req.validate()?;

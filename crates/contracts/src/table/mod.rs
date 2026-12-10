@@ -115,10 +115,10 @@ pub use schema::{
     MAX_SPARSE_IDX, MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST,
     MultiVectorIndexSpec, PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec,
     PlatformService, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
-    SparseMetric, SparseTokenizerMode, TableId, TableName, TableOwnership, TableSchema, TtlSpec,
-    VectorCompression, VectorIndexSpec, allocate_table_incarnation, is_platform_table_name,
-    platform_table_arn, validate_platform_table_name, validate_table_selector,
-    validate_table_selector_str,
+    SparseMetric, SparseTokenizerMode, TableId, TableName, TableOwnership, TableSchema, TableSpec,
+    TtlSpec, VectorCompression, VectorIndexSpec, allocate_table_incarnation,
+    is_platform_table_name, platform_table_arn, validate_platform_table_name,
+    validate_table_selector, validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{

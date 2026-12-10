@@ -3,7 +3,8 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, validate_table_selector,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSpec,
+    validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -22,14 +23,15 @@ const fn default_list_tables_limit() -> usize {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTableRequest {
-    pub schema: TableSchema,
+    /// Id-less table definition; the controller catalog assigns the `TableId` (#889).
+    pub spec: TableSpec,
     #[serde(default = "default_initial_partitions")]
     pub initial_partitions: usize,
 }
 
 impl CreateTableRequest {
     pub fn validate(&self) -> Result<()> {
-        self.schema.validate()?;
+        self.spec.validate()?;
         if self.initial_partitions == 0 || self.initial_partitions > MAX_PARTITIONS_PER_TABLE {
             return Err(Error::InvalidArgument(
                 "initial_partitions must be within 1..=4096".into(),
@@ -288,5 +290,56 @@ impl ControllerClient {
             request,
             Some(Duration::from_secs(30)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::table::{AttributeType, KeyAttribute, KeySchema, TableOwnership};
+
+    #[test]
+    fn create_request_is_closed_and_carries_no_id() {
+        let req = CreateTableRequest {
+            spec: TableSpec {
+                name: "orders".into(),
+                ownership: TableOwnership::User,
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "pk".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                lsis: Vec::new(),
+                gsis: Vec::new(),
+                vector_indexes: Vec::new(),
+                sparse_indexes: Vec::new(),
+                payload_indexes: Vec::new(),
+                multi_vector_indexes: Vec::new(),
+                ttl: None,
+                throughput: Default::default(),
+                created_at_ms: 1,
+                incarnation: 1,
+            },
+            initial_partitions: 1,
+        };
+        req.validate().unwrap();
+        let raw = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CreateTableRequest>(raw.clone()).unwrap(),
+            req
+        );
+        let mut legacy = raw.clone();
+        legacy["schema"] = legacy["spec"].clone();
+        assert!(serde_json::from_value::<CreateTableRequest>(legacy).is_err());
+        for field in ["id", "table_id"] {
+            let mut raw = raw.clone();
+            raw["spec"][field] = 7.into();
+            assert!(
+                serde_json::from_value::<CreateTableRequest>(raw).is_err(),
+                "spec.{field} must be rejected"
+            );
+        }
     }
 }

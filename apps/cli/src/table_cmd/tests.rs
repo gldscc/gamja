@@ -95,9 +95,9 @@ fn table_cmd_parsing_specs_and_output_matrix() -> Result<()> {
         ),
     )?;
     assert!(
-        dry && req.schema.sparse_indexes.len() == 1
-            && req.schema.payload_indexes.len() == 1
-            && req.schema.multi_vector_indexes.len() == 1
+        dry && req.spec.sparse_indexes.len() == 1
+            && req.spec.payload_indexes.len() == 1
+            && req.spec.multi_vector_indexes.len() == 1
     );
 
     let mut ha = os(
