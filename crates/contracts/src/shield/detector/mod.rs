@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use model::Result;
 use parking_lot::Mutex;
 use signatures::{PPM_SCALE, ratio_to_ppm};
-use slots::{ClaimOutcome, SLOT_TABLE_LEN, Slot, SlotState, hash_principal_bucket};
+use slots::{BUCKET_COUNT, ClaimOutcome, SlotBucket, SlotState, hash_principal_bucket};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -27,7 +27,7 @@ use std::sync::{
 /// Consumes `(raw_bytes, compressed_bytes)` already produced by the FastCDC/Zstd pipeline
 /// with zero heap allocations and zero mutexes on the normal write path.
 pub struct ShieldDetector {
-    slots: Box<[Slot; SLOT_TABLE_LEN]>,
+    buckets: Box<[SlotBucket; BUCKET_COUNT]>,
     policy: ArcSwap<ShieldPolicy>,
     policy_lock: Mutex<()>,
     enabled: AtomicBool,
@@ -64,24 +64,24 @@ impl ShieldDetector {
     /// Create a detector initialized with validated [`ShieldPolicy`].
     pub fn new(policy: ShieldPolicy) -> Result<Self> {
         policy.validate()?;
-        let slots = slots::try_alloc_slot_table()?;
-        Ok(Self::from_parts(slots, policy))
+        let buckets = slots::try_alloc_slot_table()?;
+        Ok(Self::from_parts(buckets, policy))
     }
 
     /// Create a detector using [`ShieldPolicy::default()`].
     pub fn with_defaults() -> Self {
         let policy = ShieldPolicy::default();
-        let slots = slots::alloc_slot_table_infallible();
-        Self::from_parts(slots, policy)
+        let buckets = slots::alloc_slot_table_infallible();
+        Self::from_parts(buckets, policy)
     }
 
-    fn from_parts(slots: Box<[Slot; SLOT_TABLE_LEN]>, policy: ShieldPolicy) -> Self {
+    fn from_parts(buckets: Box<[SlotBucket; BUCKET_COUNT]>, policy: ShieldPolicy) -> Self {
         let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
         let window_ms = policy.window_secs.saturating_mul(1000).max(1);
         let has_exemptions =
             !policy.exempt_principals.is_empty() || !policy.exempt_buckets.is_empty();
         Self {
-            slots,
+            buckets,
             enabled: AtomicBool::new(policy.enabled),
             has_exemptions: AtomicBool::new(has_exemptions),
             ratio_floor_ppm: AtomicU64::new(floor_ppm),
@@ -165,7 +165,7 @@ impl ShieldDetector {
 
     /// Number of active `(principal, bucket)` sliding-window slots currently claimed.
     pub fn active_slot_count(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_occupied()).count()
+        self.buckets.iter().map(SlotBucket::occupied_count).sum()
     }
 
     /// Record an object deletion in the `(principal, bucket)` sliding window.
@@ -178,7 +178,7 @@ impl ShieldDetector {
         let window_ms = self.window_ms.load(Ordering::Relaxed);
         let tag = hash_principal_bucket(principal, bucket);
         if matches!(
-            slots::with_claimed_slot(&self.slots, tag, now_ms, window_ms, |slot| {
+            slots::with_claimed_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
                 slot.delete_ops = slot.delete_ops.saturating_add(1);
             }),
             ClaimOutcome::TableSaturated
@@ -251,7 +251,7 @@ impl ShieldDetector {
         let tag = hash_principal_bucket(principal, bucket);
         match eval.event.lookup_mode() {
             SlotLookupMode::RequirePriorDestructiveActivity => {
-                slots::with_active_slot(&self.slots, tag, eval.now_ms, eval.window_ms, |slot| {
+                slots::with_active_slot(&self.buckets, tag, eval.now_ms, eval.window_ms, |slot| {
                     if slot.delete_ops == 0 && slot.overwrite_ops == 0 {
                         return None;
                     }
@@ -260,7 +260,7 @@ impl ShieldDetector {
             }
             SlotLookupMode::LocateOrClaim => {
                 match slots::with_claimed_slot(
-                    &self.slots,
+                    &self.buckets,
                     tag,
                     eval.now_ms,
                     eval.window_ms,

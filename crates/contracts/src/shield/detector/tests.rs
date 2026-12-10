@@ -171,18 +171,54 @@ fn estimate_compressed_bytes_distinguishes_zero_short_compressible_and_high_entr
     assert_eq!(estimate_compressed_bytes(10_000, &high_entropy), 10_000);
 }
 
-fn colliding_principals(target_base: usize, bucket: &str, count: usize) -> Vec<String> {
+fn colliding_principals(target_bucket: usize, bucket: &str, count: usize) -> Vec<String> {
     let mut found = Vec::with_capacity(count);
     let mut candidate = 0u64;
     while found.len() < count {
         let principal = format!("user:collide-{candidate}");
         let tag = hash_principal_bucket(&principal, bucket);
-        if ((tag as usize) & (SLOT_TABLE_LEN - 1)) == target_base {
+        if slots::bucket_index(tag) == target_bucket {
             found.push(principal);
         }
         candidate += 1;
     }
     found
+}
+
+fn assert_unique_slot_ownership(detector: &ShieldDetector) {
+    let mut seen = std::collections::HashSet::new();
+    for (bucket_idx, bucket) in detector.buckets.iter().enumerate() {
+        for slot in bucket.snapshot() {
+            if slot.tag != 0 {
+                assert_eq!(
+                    slots::bucket_index(slot.tag),
+                    bucket_idx,
+                    "tag {} stored outside its authoritative bucket",
+                    slot.tag
+                );
+                assert!(
+                    seen.insert(slot.tag),
+                    "duplicate slot ownership detected for tag {}",
+                    slot.tag
+                );
+            }
+        }
+    }
+}
+
+fn count_slots_for_identity(detector: &ShieldDetector, principal: &str, bucket: &str) -> usize {
+    let tag = hash_principal_bucket(principal, bucket);
+    detector
+        .buckets
+        .iter()
+        .map(|slot_bucket| {
+            slot_bucket
+                .snapshot()
+                .iter()
+                .filter(|slot| slot.tag == tag)
+                .count()
+        })
+        .sum()
 }
 
 fn test_policy(min_burst_ops: u32, min_burst_bytes: u64, window_secs: u64) -> ShieldPolicy {
@@ -579,4 +615,420 @@ fn stale_out_of_order_and_zero_timestamp_observations_stay_window_coherent() {
             ))
             .is_none()
     );
+}
+
+#[test]
+fn rollover_boundary_rejects_prior_window_observations_on_both_lookup_paths() {
+    let bucket = "rollover-boundary";
+    let chunk_bytes = 1024;
+    let detector = ShieldDetector::new(test_policy(3, 3 * chunk_bytes, 10)).unwrap();
+
+    // Path 1 (`with_claimed_slot`): Window 1 is [10_000, 20_000); Window 2 starts at 20_000.
+    let claim_principal = "user:boundary-claim";
+    assert!(
+        detector
+            .record_write(write_obs(
+                claim_principal,
+                bucket,
+                "w1-a.bin",
+                chunk_bytes,
+                true,
+                10_000,
+            ))
+            .is_none()
+    );
+    assert!(
+        detector
+            .record_write(write_obs(
+                claim_principal,
+                bucket,
+                "w1-b.bin",
+                chunk_bytes,
+                true,
+                19_999,
+            ))
+            .is_none()
+    );
+    // Exact rollover boundary starts Window 2 [20_000, 30_000) with 1 op.
+    assert!(
+        detector
+            .record_write(write_obs(
+                claim_principal,
+                bucket,
+                "w2-1.bin",
+                chunk_bytes,
+                true,
+                20_000,
+            ))
+            .is_none()
+    );
+
+    // Prior-window observations arriving just 1ms..50ms before rollover must be rejected.
+    assert!(
+        detector
+            .record_write(write_obs(
+                claim_principal,
+                bucket,
+                "late-prior.locked",
+                chunk_bytes,
+                true,
+                19_999,
+            ))
+            .is_none()
+    );
+    assert!(
+        detector
+            .record_write(write_obs(
+                claim_principal,
+                bucket,
+                "README_DECRYPT.txt",
+                chunk_bytes,
+                false,
+                19_999,
+            ))
+            .is_none()
+    );
+    detector.record_delete(claim_principal, bucket, "late-prior.pdf", 19_950);
+
+    // Window 2 still needs 2 more in-window writes (including exact upper inclusive boundary 29_999).
+    assert!(
+        detector
+            .record_write(write_obs(
+                claim_principal,
+                bucket,
+                "w2-2.bin",
+                chunk_bytes,
+                true,
+                20_001,
+            ))
+            .is_none()
+    );
+    let claim_alert = detector
+        .record_write(write_obs(
+            claim_principal,
+            bucket,
+            "w2-3.bin",
+            chunk_bytes,
+            true,
+            29_999,
+        ))
+        .expect("3rd in-window write at window_start + window_ms - 1 must alert");
+    assert_eq!(claim_alert.burst_ops, 3);
+    assert_eq!(claim_alert.overwrite_ops, 3);
+    assert_eq!(claim_alert.delete_ops, 0);
+    assert_eq!(claim_alert.extension_mutated_ops, 0);
+    assert!(!claim_alert.ransom_note_detected);
+
+    // Path 2 (`with_active_slot` / RequirePriorDestructiveActivity): non-overwrite .locked create.
+    let active_detector = ShieldDetector::new(test_policy(2, 2 * chunk_bytes, 10)).unwrap();
+    let active_principal = "user:boundary-active";
+    active_detector.record_delete(active_principal, bucket, "old.pdf", 10_000);
+    // Roll into Window 2 [20_000, 30_000) with fresh destructive activity (1 op shy of alert).
+    active_detector.record_delete(active_principal, bucket, "new.pdf", 20_000);
+    assert!(
+        active_detector
+            .record_write(write_obs(
+                active_principal,
+                bucket,
+                "new-overwrite.bin",
+                chunk_bytes,
+                true,
+                20_001,
+            ))
+            .is_none()
+    );
+    // Out-of-order prior-window .locked create 1ms before rollover must be rejected.
+    assert!(
+        active_detector
+            .record_write(write_obs(
+                active_principal,
+                bucket,
+                "late-prior.pdf.locked",
+                chunk_bytes,
+                false,
+                19_999,
+            ))
+            .is_none()
+    );
+    // Exact expiry boundary (window_start + window_ms == 30_000) must also be rejected.
+    assert!(
+        active_detector
+            .record_write(write_obs(
+                active_principal,
+                bucket,
+                "expired-edge.pdf.locked",
+                chunk_bytes,
+                false,
+                30_000,
+            ))
+            .is_none()
+    );
+    // An in-window .locked create at 29_999 triggers the alert with zero leaked counts.
+    let active_alert = active_detector
+        .record_write(write_obs(
+            active_principal,
+            bucket,
+            "in-window.pdf.locked",
+            chunk_bytes,
+            false,
+            29_999,
+        ))
+        .expect("in-window non-overwrite .locked create must alert");
+    assert_eq!(active_alert.burst_ops, 2);
+    assert_eq!(active_alert.overwrite_ops, 1);
+    assert_eq!(active_alert.delete_ops, 1);
+    assert_eq!(active_alert.extension_mutated_ops, 1);
+    assert!(!active_alert.ransom_note_detected);
+}
+
+#[test]
+fn concurrent_claim_with_divergent_timestamps_preserves_single_authoritative_slot() {
+    let bucket = "probe-coherence";
+    let chunk_bytes = 1024;
+    let late_workers = 4usize;
+    let early_workers = 3usize;
+    let detector = Arc::new(
+        ShieldDetector::new(test_policy(
+            late_workers as u32,
+            (late_workers as u64) * chunk_bytes,
+            1,
+        ))
+        .unwrap(),
+    );
+    // All colliding principals map into the same bucket (PROBE_LEN == 4 slots).
+    let target_bucket = 23usize;
+    let principals = colliding_principals(target_bucket, bucket, slots::PROBE_LEN + 1);
+    let target = &principals[0];
+    let fillers = &principals[1..];
+    let rounds = 40u64;
+    let total_workers = late_workers + early_workers;
+    let barrier = Barrier::new(total_workers);
+    let round_alerts = AtomicU64::new(0);
+
+    thread::scope(|scope| {
+        for worker_id in 0..total_workers {
+            let det = Arc::clone(&detector);
+            let b = &barrier;
+            let alerts = &round_alerts;
+            scope.spawn(move || {
+                for round in 0..rounds {
+                    let base_ts = 10_000 + round * 5_000;
+                    // `early_ts` sees filler[0] as active (< base_ts + 1_000), while `late_ts`
+                    // sees filler[0] as expired and is also >= 1 full window past `early_ts`.
+                    let early_ts = base_ts + 100;
+                    let late_ts = base_ts + 1_200;
+
+                    if worker_id == 0 {
+                        alerts.store(0, Ordering::Relaxed);
+                        det.buckets[target_bucket].clear();
+                        // Alternate between leaving one empty slot and filling all PROBE_LEN slots
+                        // with staggered expiries so reclamation races against empty-slot claims.
+                        let filler_count = if round % 2 == 0 {
+                            slots::PROBE_LEN - 1
+                        } else {
+                            slots::PROBE_LEN
+                        };
+                        for (idx, filler) in fillers.iter().take(filler_count).enumerate() {
+                            let ts = if idx == 0 { base_ts } else { base_ts + 500 };
+                            assert!(
+                                det.record_write(write_obs(
+                                    filler,
+                                    bucket,
+                                    &format!("filler-{round}-{idx}.bin"),
+                                    chunk_bytes,
+                                    true,
+                                    ts,
+                                ))
+                                .is_none()
+                            );
+                        }
+                    }
+
+                    b.wait();
+
+                    if worker_id < late_workers {
+                        if let Some(alert) = det.record_write(write_obs(
+                            target,
+                            bucket,
+                            &format!("late-{round}-{worker_id}.bin"),
+                            chunk_bytes,
+                            true,
+                            late_ts,
+                        )) {
+                            alerts.fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(alert.principal_id, *target);
+                            assert_eq!(alert.burst_ops, late_workers as u32);
+                            assert_eq!(alert.overwrite_ops, late_workers as u32);
+                            assert_eq!(alert.delete_ops, 0);
+                            assert_eq!(alert.extension_mutated_ops, 0);
+                            assert!(!alert.ransom_note_detected);
+                        }
+                    } else if worker_id == late_workers {
+                        det.record_delete(
+                            target,
+                            bucket,
+                            &format!("early-del-{round}.pdf"),
+                            early_ts,
+                        );
+                    } else if worker_id == late_workers + 1 {
+                        assert!(
+                            det.record_write(write_obs(
+                                target,
+                                bucket,
+                                "README_DECRYPT.txt",
+                                chunk_bytes,
+                                false,
+                                early_ts,
+                            ))
+                            .is_none()
+                        );
+                    } else {
+                        assert!(
+                            det.record_write(write_obs(
+                                target,
+                                bucket,
+                                &format!("early-create-{round}.locked"),
+                                chunk_bytes,
+                                false,
+                                early_ts,
+                            ))
+                            .is_none()
+                        );
+                    }
+
+                    b.wait();
+
+                    if worker_id == 0 {
+                        assert_unique_slot_ownership(&det);
+                        assert_eq!(
+                            count_slots_for_identity(&det, target, bucket),
+                            1,
+                            "target must own exactly one authoritative slot after round {round}"
+                        );
+                        assert_eq!(
+                            alerts.load(Ordering::Relaxed),
+                            1,
+                            "all late-window observations must coalesce into exactly one alert in round {round}"
+                        );
+                    }
+
+                    b.wait();
+                }
+            });
+        }
+    });
+    assert_eq!(detector.suspected_alerts_total(), rounds);
+}
+
+#[test]
+fn concurrent_rollover_rejects_near_boundary_prior_window_observations() {
+    let bucket = "concurrent-boundary";
+    let principal = "user:boundary-race";
+    let chunk_bytes = 1024;
+    let new_window_workers = 4usize;
+    let prior_window_workers = 3usize;
+    let detector = Arc::new(
+        ShieldDetector::new(test_policy(
+            new_window_workers as u32,
+            (new_window_workers as u64) * chunk_bytes,
+            1,
+        ))
+        .unwrap(),
+    );
+    let rounds = 40u64;
+    let barrier = Barrier::new(new_window_workers + prior_window_workers);
+    let round_alerts = AtomicU64::new(0);
+
+    thread::scope(|scope| {
+        for worker_id in 0..(new_window_workers + prior_window_workers) {
+            let det = Arc::clone(&detector);
+            let b = &barrier;
+            let alerts = &round_alerts;
+            scope.spawn(move || {
+                for round in 0..rounds {
+                    let seed_ts = 10_000 + round * 5_000;
+                    let prior_edge_ts = seed_ts + 999;
+                    let rollover_ts = seed_ts + 1_000;
+
+                    if worker_id == 0 {
+                        alerts.store(0, Ordering::Relaxed);
+                        // Seed active Window 1 [seed_ts, seed_ts + 1_000).
+                        assert!(
+                            det.record_write(write_obs(
+                                principal,
+                                bucket,
+                                &format!("seed-{round}.bin"),
+                                chunk_bytes,
+                                true,
+                                seed_ts,
+                            ))
+                            .is_none()
+                        );
+                    }
+
+                    b.wait();
+
+                    if worker_id < new_window_workers {
+                        if let Some(alert) = det.record_write(write_obs(
+                            principal,
+                            bucket,
+                            &format!("new-{round}-{worker_id}.bin"),
+                            chunk_bytes,
+                            true,
+                            rollover_ts,
+                        )) {
+                            alerts.fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(alert.burst_ops, new_window_workers as u32);
+                            assert_eq!(alert.overwrite_ops, new_window_workers as u32);
+                            assert_eq!(alert.delete_ops, 0);
+                            assert_eq!(alert.extension_mutated_ops, 0);
+                            assert!(!alert.ransom_note_detected);
+                        }
+                    } else if worker_id == new_window_workers {
+                        det.record_delete(
+                            principal,
+                            bucket,
+                            &format!("prior-del-{round}.pdf"),
+                            prior_edge_ts,
+                        );
+                    } else if worker_id == new_window_workers + 1 {
+                        assert!(
+                            det.record_write(write_obs(
+                                principal,
+                                bucket,
+                                "README_DECRYPT.txt",
+                                chunk_bytes,
+                                false,
+                                prior_edge_ts,
+                            ))
+                            .is_none()
+                        );
+                    } else {
+                        assert!(
+                            det.record_write(write_obs(
+                                principal,
+                                bucket,
+                                &format!("prior-ext-{round}.locked"),
+                                chunk_bytes,
+                                false,
+                                prior_edge_ts,
+                            ))
+                            .is_none()
+                        );
+                    }
+
+                    b.wait();
+
+                    if worker_id == 0 {
+                        assert_unique_slot_ownership(&det);
+                        assert_eq!(count_slots_for_identity(&det, principal, bucket), 1);
+                        assert_eq!(alerts.load(Ordering::Relaxed), 1);
+                    }
+
+                    b.wait();
+                }
+            });
+        }
+    });
+    assert_eq!(detector.suspected_alerts_total(), rounds);
 }
