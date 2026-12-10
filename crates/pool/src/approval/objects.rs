@@ -47,7 +47,7 @@ impl SharedObjects {
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        crate::objects::journal::check_condition(condition, current.as_ref())
+        crate::storage::check_condition(condition, current.as_ref())
     }
 
     fn put_approved(

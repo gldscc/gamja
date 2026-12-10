@@ -10,6 +10,7 @@ mod read;
 mod recovery;
 mod upload;
 mod validation;
+pub(crate) use validation::check_condition;
 
 use contracts::{BlobPort, MetadataPort};
 use model::{

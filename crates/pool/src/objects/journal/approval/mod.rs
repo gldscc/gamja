@@ -3,7 +3,6 @@ mod view;
 pub use view::View;
 
 use super::{
-    check_condition,
     entry::{self, DESCRIPTOR_MEMORY, Entry, MUTATION_BYTES, encode_descriptor, key_hash},
     validate_key,
 };
@@ -11,6 +10,7 @@ use crate::{
     Pool,
     approval::{Footprint, ObjectKey, Resource},
     blob::{MAX_SMALL_BYTES, MaterializedGuard, journal},
+    storage::check_condition,
 };
 use bytes::Bytes;
 use model::{

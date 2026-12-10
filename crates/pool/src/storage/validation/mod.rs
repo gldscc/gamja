@@ -1,8 +1,26 @@
 use contracts::validation::validate_object_key_len;
 use model::{
-    CommittedObject, DatasetId, Error, OperationCursor, OperationDecision, OperationId,
-    PreparedReceipt, Result, UploadRequest,
+    CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, OperationCursor,
+    OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
 };
+
+pub(crate) fn check_condition(
+    condition: ObjectCondition,
+    current: Option<&ObjectInfo>,
+) -> Result<()> {
+    match condition {
+        ObjectCondition::Any => Ok(()),
+        ObjectCondition::Missing if current.is_some() => {
+            Err(Error::Conflict("object exists".into()))
+        }
+        ObjectCondition::Version(version)
+            if current.is_none_or(|object| object.version != version) =>
+        {
+            Err(Error::Conflict("object version changed".into()))
+        }
+        ObjectCondition::Missing | ObjectCondition::Version(_) => Ok(()),
+    }
+}
 
 pub(crate) fn validate_key(key: &str) -> Result<()> {
     validate_object_key_len(key)

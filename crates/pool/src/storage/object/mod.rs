@@ -23,6 +23,16 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
         input: &mut dyn Read,
         commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<ObjectCommit>,
     ) -> Result<model::PutOutcome> {
+        contracts::object_meta::validate_application_metadata(params.metadata)?;
+        self.put_object_committing_validated(params, input, commit)
+    }
+
+    fn put_object_committing_validated(
+        &self,
+        params: ObjectCommitParams<'_>,
+        input: &mut dyn Read,
+        commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<ObjectCommit>,
+    ) -> Result<model::PutOutcome> {
         let ObjectCommitParams {
             dataset,
             key,
@@ -30,20 +40,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
             metadata,
             current,
         } = params;
-        contracts::object_meta::validate_application_metadata(metadata)?;
-        match condition {
-            ObjectCondition::Any => {}
-            ObjectCondition::Missing => {
-                if current.is_some() {
-                    return Err(Error::Conflict("object exists".into()));
-                }
-            }
-            ObjectCondition::Version(version) => {
-                if current.is_none_or(|object| object.version != version) {
-                    return Err(Error::Conflict("object version changed".into()));
-                }
-            }
-        }
+        super::check_condition(condition, current)?;
         let request = UploadRequest {
             dataset_id: dataset,
             operation_id: self.metadata.allocate_operation(dataset)?,
@@ -196,7 +193,7 @@ where
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        self.put_object_committing(
+        self.put_object_committing_validated(
             ObjectCommitParams {
                 dataset,
                 key,
