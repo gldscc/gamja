@@ -64,12 +64,7 @@ impl MultiShardQuorumReplica {
         replica.validate()?;
         let mut map = HashMap::new();
         for (group, applier) in initial_lanes {
-            group.validate()?;
-            if applier.group() != group {
-                return Err(Error::InvalidArgument(
-                    "MultiShardQuorumReplica lane group_id disagrees with ReplicaApplier".into(),
-                ));
-            }
+            Self::validate_lane(replica, group, &applier)?;
             if map.insert(group, applier).is_some() {
                 return Err(Error::InvalidArgument(
                     "duplicate ReplicaGroupId in MultiShardQuorumReplica".into(),
@@ -90,12 +85,7 @@ impl MultiShardQuorumReplica {
 
     /// Dynamically register an additional shard consensus lane (e.g. after live hot-disk addition).
     pub fn register_lane(&self, group: ReplicaGroupId, applier: Arc<ReplicaApplier>) -> Result<()> {
-        group.validate()?;
-        if applier.group() != group {
-            return Err(Error::InvalidArgument(
-                "MultiShardQuorumReplica lane group_id disagrees with ReplicaApplier".into(),
-            ));
-        }
+        Self::validate_lane(self.replica, group, &applier)?;
         let _guard = self.write_lock.lock();
         let current = self.lanes.load();
         if current.contains_key(&group) {
@@ -112,6 +102,25 @@ impl MultiShardQuorumReplica {
     /// Return the number of registered shard consensus lanes.
     pub fn lane_count(&self) -> usize {
         self.lanes.load().len()
+    }
+
+    fn validate_lane(
+        replica: ReplicaId,
+        group: ReplicaGroupId,
+        applier: &ReplicaApplier,
+    ) -> Result<()> {
+        group.validate()?;
+        if applier.group() != group {
+            return Err(Error::InvalidArgument(
+                "MultiShardQuorumReplica lane group_id disagrees with ReplicaApplier".into(),
+            ));
+        }
+        if applier.replica_id() != replica {
+            return Err(Error::InvalidArgument(
+                "MultiShardQuorumReplica lane replica_id disagrees with ReplicaApplier".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn applier_for(&self, group: ReplicaGroupId) -> Result<Arc<ReplicaApplier>> {
@@ -148,7 +157,65 @@ impl QuorumReplica for MultiShardQuorumReplica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ReplState,
+        test_support::{MemoryJournal, create_store, grp_id, rep_id},
+    };
     use std::collections::BTreeSet;
+
+    #[test]
+    fn rejects_wrong_replica_before_accepting_lane() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let make_applier = |shard_id, replica_number| -> Result<_> {
+            let group = derive_shard_group_id(grp_id(1), shard_id);
+            let name = format!("{shard_id}-{replica_number}");
+            let store = create_store(dir.path(), &name, 32 << 20, volume::Limits::default())?;
+            let archive = CatchupLog::open(
+                dir.path().join(format!("{name}-archive")),
+                Arc::clone(&store),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?;
+            let applier = ReplicaApplier::new(
+                group,
+                rep_id(replica_number),
+                Arc::new(MemoryJournal::default()),
+                Arc::new(ReplState::new(store)),
+                Arc::new(archive),
+            )?;
+            Ok((group, Arc::new(applier)))
+        };
+
+        let replica = rep_id(1);
+        let first = make_applier(0, 1)?;
+        let second = make_applier(1, 1)?;
+        let third = make_applier(2, 1)?;
+        let fourth = make_applier(3, 1)?;
+        let wrong_replica = make_applier(3, 2)?;
+
+        assert!(matches!(
+            MultiShardQuorumReplica::new(
+                replica,
+                [first.clone(), second.clone(), third.clone(), wrong_replica.clone()],
+            ),
+            Err(Error::InvalidArgument(message)) if message.contains("replica_id")
+        ));
+
+        let router =
+            MultiShardQuorumReplica::new(replica, [first.clone(), second.clone(), third.clone()])?;
+        assert!(matches!(
+            router.register_lane(wrong_replica.0, wrong_replica.1),
+            Err(Error::InvalidArgument(message)) if message.contains("replica_id")
+        ));
+        assert_eq!(router.lane_count(), 3);
+        assert!(router.applier_for(wrong_replica.0).is_err());
+
+        router.register_lane(fourth.0, Arc::clone(&fourth.1))?;
+        assert_eq!(router.lane_count(), 4);
+        for (group, applier) in [first, second, third, fourth] {
+            assert!(Arc::ptr_eq(&router.applier_for(group)?, &applier));
+        }
+        Ok(())
+    }
 
     #[test]
     fn derive_shard_group_id_is_deterministic_identity_for_zero_and_unique_across_shards() {
