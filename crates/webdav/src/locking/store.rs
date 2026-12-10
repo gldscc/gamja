@@ -355,9 +355,9 @@ pub(super) fn query_subtree(
 /// Query all lock rows in `scope_key` (excluding per-path fences).
 pub(super) fn query_scope_locks(
     tables: &PlatformTableClient,
+    tid: TableId,
     scope_key: &str,
 ) -> Result<LockSlice> {
-    let tid = table_id(tables)?;
     let mut slice = LockSlice {
         active: Vec::new(),
         expired: Vec::new(),
@@ -417,6 +417,7 @@ pub(super) fn load_with_rev(
     resp.item.as_ref().map(decode_item).transpose()
 }
 
+#[cfg(test)]
 pub(super) fn load_by_token(
     tables: &PlatformTableClient,
     scope_key: &str,
@@ -457,54 +458,29 @@ pub(super) fn load_by_token(
 
 pub(super) fn prune_expired(
     tables: &PlatformTableClient,
+    tid: TableId,
     scope_key: &str,
-    keys_or_tokens: &[String],
+    expired: &[(String, ChunkId)],
 ) -> Result<()> {
-    if keys_or_tokens.is_empty() {
+    if expired.is_empty() {
         return Ok(());
     }
-    let tid = table_id(tables)?;
-    let cutoff = now();
-    let mut actions = Vec::new();
-    for entry in keys_or_tokens.iter().take(MAX_PRUNE_PER_SCAN) {
-        let resolved = if entry.starts_with(LOCK_SK_PREFIX) {
-            let resp = tables.tables().get_item(&GetItemReq {
-                table_id: tid,
-                key: path_key(scope_key, entry),
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })?;
-            resp.item
-                .as_ref()
-                .map(|it| decode_item(it).map(|(r, rev)| (entry.clone(), r, rev)))
-                .transpose()?
-        } else {
-            load_by_token(tables, scope_key, entry)?
-        };
-        let Some((sk, record, rev)) = resolved else {
-            continue;
-        };
-        if record.expires > cutoff {
-            continue;
-        }
-        actions.push(TransactWriteAction::Delete {
+    let items: Vec<TransactWriteAction> = expired
+        .iter()
+        .take(MAX_PRUNE_PER_SCAN.min(MAX_TRANSACT_WRITE_ITEMS))
+        .map(|(sk, rev)| TransactWriteAction::Delete {
             table_id: tid,
-            key: path_key(scope_key, &sk),
-            condition: Some(rev_condition(rev)),
-        });
-        if actions.len() >= MAX_TRANSACT_WRITE_ITEMS {
-            break;
-        }
-    }
-    if actions.is_empty() {
-        return Ok(());
-    }
-    tables.tables().transact_write(&TransactWriteReq {
+            key: path_key(scope_key, sk),
+            condition: Some(rev_condition(*rev)),
+        })
+        .collect();
+    match tables.tables().transact_write(&TransactWriteReq {
         client_request_token: None,
-        items: actions,
-    })?;
-    Ok(())
+        items,
+    }) {
+        Ok(_) | Err(Error::Conflict(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 impl Locks {
@@ -528,29 +504,16 @@ impl Locks {
     pub(super) async fn scan(&self) -> Result<Vec<Record>> {
         let state = self.scope.state().clone();
         let scope_key = self.scope_key.to_string();
-        let (result, expired) = self
-            .scope
+        self.scope
             .state()
             .work(move || {
-                let scanned = query_scope_locks(&state.tables, &scope_key)?;
-                let result = scanned.active.into_iter().map(|(_, rec, _)| rec).collect();
-                let expired_keys = scanned
-                    .expired
-                    .into_iter()
-                    .map(|(k, _)| k)
-                    .collect::<Vec<_>>();
-                Ok((result, expired_keys))
+                let tid = table_id(&state.tables)?;
+                let scanned = query_scope_locks(&state.tables, tid, &scope_key)?;
+                if !scanned.expired.is_empty() {
+                    let _ = prune_expired(&state.tables, tid, &scope_key, &scanned.expired);
+                }
+                Ok(scanned.active.into_iter().map(|(_, rec, _)| rec).collect())
             })
-            .await?;
-        if !expired.is_empty() {
-            let state = self.scope.state().clone();
-            let scope_key = self.scope_key.to_string();
-            let _ = self
-                .scope
-                .state()
-                .work(move || prune_expired(&state.tables, &scope_key, &expired))
-                .await;
-        }
-        Ok(result)
+            .await
     }
 }

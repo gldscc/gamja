@@ -52,6 +52,9 @@ struct Records {
     released: Mutex<bool>,
     changed: Condvar,
     race_barrier: Mutex<Option<Arc<OneShotBarrier>>>,
+    get_item_calls: std::sync::atomic::AtomicUsize,
+    transact_write_calls: std::sync::atomic::AtomicUsize,
+    before_prune_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 struct OneShotBarrier {
     remaining: std::sync::atomic::AtomicUsize,
@@ -170,6 +173,7 @@ impl TablePort for Records {
         self.inner.put_item(req)
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.get_item_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.get_item(req)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
@@ -188,8 +192,17 @@ impl TablePort for Records {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        self.transact_write_calls.fetch_add(1, Ordering::AcqRel);
         if self.fail_apply.load(Ordering::Acquire) {
             return Err(Error::backend_message("injected"));
+        }
+        let is_delete_only = !req.items.is_empty()
+            && req
+                .items
+                .iter()
+                .all(|item| matches!(item, TransactWriteAction::Delete { .. }));
+        if is_delete_only && let Some(hook) = self.before_prune_delete.lock().unwrap().take() {
+            hook();
         }
         let is_lock_put = req.items.iter().any(|item| match item {
             TransactWriteAction::Put { item, .. } => matches!(
@@ -484,9 +497,16 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
         (1, active.as_str(), 6)
     );
 
-    let ref_tok = seed(&r, &bl, total + 2, "refreshed", future);
+    let ref_tok = seed(&r, &bl, total + 2, "refreshed", past);
     let ref_id = bl.token_id(&ref_tok).unwrap();
-    prune_expired(&r.client(), bl.scope_key(), std::slice::from_ref(&ref_id)).unwrap();
+    let (ref_sk, mut ref_rec, stale_rev) =
+        store::load_by_token(&r.client(), bl.scope_key(), &ref_id)
+            .unwrap()
+            .unwrap();
+    ref_rec.expires = future;
+    r.save_rec(&bl, &ref_tok, &ref_rec);
+    let tid = store::table_id(&r.client()).unwrap();
+    prune_expired(&r.client(), tid, bl.scope_key(), &[(ref_sk, stale_rev)]).unwrap();
     assert!(r.load_rec(&bl, &ref_tok).is_some());
 
     r.fail_apply.store(true, Ordering::Release);
@@ -636,4 +656,116 @@ async fn distributed_locks_enforce_cas_fencing_across_replicas_and_restarts() {
     gw_1.quiesce(Duration::from_secs(2)).await.unwrap();
     gw_2.quiesce(Duration::from_secs(2)).await.unwrap();
     gw_b.quiesce(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_lock_pruning_reuses_observed_revisions_without_point_reads() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "prune-rev");
+    let past = now().saturating_sub(10);
+    let future = now() + 600;
+    let tid = store::table_id(&r.client()).unwrap();
+
+    // 1. check() prunes expired locks directly via observed revisions with zero get_item reads.
+    let exp_check = seed(&r, &l, 1, "check-path", past);
+    let active_sibling = seed(&r, &l, 2, "active-path", future);
+    r.get_item_calls.store(0, Ordering::Release);
+    l.check(
+        &DavPath::new("/check-path").unwrap(),
+        Some("owner"),
+        false,
+        false,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.get_item_calls.load(Ordering::Acquire),
+        0,
+        "check() must not issue redundant get_item point reads during expired-lock pruning"
+    );
+    assert!(r.load_rec(&l, &exp_check).is_none());
+    assert!(r.load_rec(&l, &active_sibling).is_some());
+
+    // 2. discover() prunes expired locks directly via observed revisions with zero get_item reads.
+    let exp_discover = seed(&r, &l, 3, "discover-path", past);
+    r.get_item_calls.store(0, Ordering::Release);
+    let discovered = l.discover(&DavPath::new("/discover-path").unwrap()).await;
+    assert!(discovered.is_empty());
+    assert_eq!(
+        r.get_item_calls.load(Ordering::Acquire),
+        0,
+        "discover() must not issue redundant get_item point reads during expired-lock pruning"
+    );
+    assert!(r.load_rec(&l, &exp_discover).is_none());
+
+    // 3. lock() prunes expired locks directly via observed revisions with zero get_item reads.
+    let exp_lock = seed(&r, &l, 4, "lock-path", past);
+    r.get_item_calls.store(0, Ordering::Release);
+    let created = acq(&l, "/lock-path", "owner", Some(60), false).await;
+    assert_eq!(
+        r.get_item_calls.load(Ordering::Acquire),
+        0,
+        "lock() must not issue redundant get_item point reads during expired-lock pruning"
+    );
+    assert!(r.load_rec(&l, &exp_lock).is_none());
+    assert!(r.load_rec(&l, &created.token).is_some());
+
+    // 4. Concurrently renewed lock racing between check() scan and conditional delete is preserved.
+    let race_tok = seed(&r, &l, 5, "race-check", past);
+    let r_hook = Arc::clone(&r);
+    let l_hook = l.clone();
+    let tok_hook = race_tok.clone();
+    *r.before_prune_delete.lock().unwrap() = Some(Box::new(move || {
+        let mut rec = r_hook.load_rec(&l_hook, &tok_hook).unwrap();
+        rec.expires = future;
+        r_hook.save_rec(&l_hook, &tok_hook, &rec);
+    }));
+    r.get_item_calls.store(0, Ordering::Release);
+    l.check(
+        &DavPath::new("/race-check").unwrap(),
+        Some("owner"),
+        false,
+        false,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.get_item_calls.load(Ordering::Acquire),
+        0,
+        "conditional prune after concurrent renewal must not perform point reads"
+    );
+    let surviving = r
+        .load_rec(&l, &race_tok)
+        .expect("concurrently renewed lock must be skipped by revision check");
+    assert_eq!(surviving.expires, future);
+
+    // 5. Boundary checks: empty slice is a no-op; oversized batch is capped at MAX_PRUNE_PER_SCAN.
+    r.get_item_calls.store(0, Ordering::Release);
+    r.transact_write_calls.store(0, Ordering::Release);
+    prune_expired(&r.client(), tid, l.scope_key(), &[]).unwrap();
+    assert_eq!(r.get_item_calls.load(Ordering::Acquire), 0);
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 0);
+
+    let bl = bound(&g, "owner", "prune-bound");
+    let total = MAX_PRUNE_PER_SCAN + 5;
+    let mut pairs = Vec::with_capacity(total);
+    for i in 1..=total {
+        let tok = seed(&r, &bl, 100 + i, &format!("b/{i}"), past);
+        let id = bl.token_id(&tok).unwrap();
+        let (sk, _, rev) = store::load_by_token(&r.client(), bl.scope_key(), &id)
+            .unwrap()
+            .unwrap();
+        pairs.push((sk, rev));
+    }
+    r.get_item_calls.store(0, Ordering::Release);
+    r.transact_write_calls.store(0, Ordering::Release);
+    prune_expired(&r.client(), tid, bl.scope_key(), &pairs).unwrap();
+    assert_eq!(r.get_item_calls.load(Ordering::Acquire), 0);
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 1);
+    assert_eq!(r.lock_count_in(Some(bl.scope_key())), 5);
+
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
