@@ -3,8 +3,10 @@
 use super::{
     FRAME_HEADER_BYTES,
     codec::parse_frame_header,
+    matching::{FrameCheck, classify_against_inner},
     retention::{PendingDeletions, evict_excess_segments},
 };
+use bytes::Bytes;
 use contracts::replication::{AuthorityTerm, ReplicatedBatch, codec::decode_batch};
 use model::binary::frame::{self, FrameScanStep, TailPolicy};
 pub(super) use model::fs::sync_dir;
@@ -98,11 +100,6 @@ impl EncodedFrame<'_> {
     }
 }
 
-pub(super) enum FrameCheck {
-    Duplicate,
-    Append,
-}
-
 pub(super) struct BatchWriteOutcome {
     pub committed_count: usize,
     pub error: Option<Error>,
@@ -163,54 +160,6 @@ pub(super) fn load_segments_from_dir(
     };
 
     Ok((segments, total_bytes, active_file))
-}
-
-pub(super) fn classify_against_inner(
-    inner: &Inner,
-    first_order: u64,
-    last_order: u64,
-    digest: ChunkId,
-) -> Result<FrameCheck> {
-    if inner.last_order != 0 && last_order <= inner.last_order {
-        for seg in inner.segments.iter().rev() {
-            if last_order < seg.first_order || first_order > seg.last_order {
-                continue;
-            }
-            if let Ok(pos) = seg
-                .frames
-                .binary_search_by_key(&first_order, |f| f.first_order)
-            {
-                let existing = &seg.frames[pos];
-                if existing.last_order == last_order && existing.digest == digest {
-                    return Ok(FrameCheck::Duplicate);
-                }
-                return Err(Error::Corruption(
-                    "catchup log append conflicts with existing batch digest".into(),
-                ));
-            }
-        }
-        // Only an exact, digest-verified frame may be re-appended; any other overlap names
-        // history the archive cannot verify and is never silently accepted.
-        return Err(Error::Conflict(
-            format!(
-                "catchup log append [{first_order}..={last_order}] overlaps archived history \
-                 without matching a stored frame"
-            )
-            .into(),
-        ));
-    }
-
-    if inner.last_order != 0 && first_order != inner.last_order + 1 {
-        return Err(Error::Conflict(
-            format!(
-                "catchup log gap: expected order {}, got {first_order}",
-                inner.last_order + 1
-            )
-            .into(),
-        ));
-    }
-
-    Ok(FrameCheck::Append)
 }
 
 fn write_and_sync_frames(
@@ -432,7 +381,7 @@ pub(super) fn append_single_frame(
     let (active_file, active_tail) = {
         let mut inner = inner_mutex.lock();
         match classify_against_inner(&inner, frame.first_order, frame.last_order, frame.digest)? {
-            FrameCheck::Duplicate => return Ok(()),
+            FrameCheck::Duplicate(()) => return Ok(()),
             FrameCheck::Append => {}
         }
         let active_file = inner.active_file.take();
@@ -483,22 +432,15 @@ fn scan_next_clog_frame(
         return frame::on_tail(tail_policy, offset, "truncated catchup log frame body");
     }
 
-    let _mem = store.reserve_memory(body_len as usize)?;
-    let mut body = vec![0u8; body_len as usize];
-    file.read_exact(&mut body)?;
-    if !frame::verify(
-        &header_buf[..FRAME_HEADER_BYTES - 32],
-        &body,
-        &expected_hash,
-    ) {
+    let Some(body) = read_verified_body(file, &header_buf, body_len, &expected_hash, store)? else {
         return frame::on_tail(
             tail_policy,
             offset,
             "catchup log frame BLAKE3 checksum mismatch",
         );
-    }
+    };
 
-    let batch = decode_batch(&body)?;
+    let batch = decode_batch(body)?;
     if batch.first_order() != first_order
         || batch.last_order() != last_order
         || batch.entry_term != entry_term
@@ -593,13 +535,45 @@ pub(super) fn read_verified_frame_from_file(
             "catchup log index disagrees with on-disk frame header".into(),
         ));
     }
-    let _mem = store.reserve_memory(body_len as usize)?;
+    let body =
+        read_verified_body(file, &header, body_len, &expected_hash, store)?.ok_or_else(|| {
+            Error::Corruption("catchup log frame failed BLAKE3 verification on read".into())
+        })?;
+    decode_batch(body)
+}
+
+/// Verified frame body whose memory lease stays held while any decoded payload slice lives.
+struct LeasedFrameBody {
+    body: Vec<u8>,
+    _lease: MemoryLease,
+}
+
+impl AsRef<[u8]> for LeasedFrameBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+/// Read one frame body, verify its BLAKE3 seal, and return those exact verified bytes as the
+/// zero-copy decode backing (`None` on checksum mismatch).
+///
+/// Verification always precedes decoding, and the decoder slices payloads out of this same
+/// allocation, so the admitted memory lease covers the backing for its full lifetime.
+fn read_verified_body(
+    file: &mut File,
+    header: &[u8; FRAME_HEADER_BYTES],
+    body_len: u32,
+    expected_hash: &[u8; 32],
+    store: &Store,
+) -> Result<Option<Bytes>> {
+    let lease = store.reserve_memory(body_len as usize)?;
     let mut body = vec![0u8; body_len as usize];
     file.read_exact(&mut body)?;
-    if !frame::verify(&header[..FRAME_HEADER_BYTES - 32], &body, &expected_hash) {
-        return Err(Error::Corruption(
-            "catchup log frame failed BLAKE3 verification on read".into(),
-        ));
+    if !frame::verify(&header[..FRAME_HEADER_BYTES - 32], &body, expected_hash) {
+        return Ok(None);
     }
-    decode_batch(&body)
+    Ok(Some(Bytes::from_owner(LeasedFrameBody {
+        body,
+        _lease: lease,
+    })))
 }

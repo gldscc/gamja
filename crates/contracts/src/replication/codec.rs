@@ -71,8 +71,12 @@ pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
 }
 
 /// Decode and validate one [`ReplicatedBatch`] from its deterministic big-endian binary encoding.
-pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
-    let mut cursor = ByteCursor::new(bytes);
+///
+/// Payloads are zero-copy slices of `bytes`: every decoded entry shares the caller's backing
+/// allocation, so callers that verify a frame checksum first decode from those same bytes
+/// without a second payload copy. The backing lives until the last payload slice is dropped.
+pub fn decode_batch(bytes: Bytes) -> Result<ReplicatedBatch> {
+    let mut cursor = ByteCursor::new(bytes.as_ref());
     let group = ReplicaGroupId(cursor.read_bytes::<16>()?);
     let term = AuthorityTerm(cursor.read_u64_be()?);
     let leader = ReplicaId(cursor.read_bytes::<16>()?);
@@ -107,7 +111,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
             ));
         }
         let payload_hash = ChunkId(cursor.read_bytes::<32>()?);
-        let payload = Bytes::copy_from_slice(cursor.read_slice(payload_len)?);
+        let payload = bytes.slice_ref(cursor.read_slice(payload_len)?);
         entries.push(ReplicatedEntry {
             shard_id,
             order,
@@ -178,25 +182,38 @@ mod tests {
     fn encode_decode_batch_roundtrip_and_fail_closed_checks() -> Result<()> {
         let batch = sample_batch();
         let encoded = encode_batch(&batch)?;
-        let decoded = decode_batch(&encoded)?;
+        let backing = Bytes::from(encoded.clone());
+        let decoded = decode_batch(backing.clone())?;
         assert_eq!(decoded, batch);
+        // Payloads are zero-copy views into the decoded backing buffer.
+        let range = backing.as_ptr_range();
+        for entry in &decoded.entries {
+            let payload = entry.payload.as_ptr_range();
+            assert!(range.start <= payload.start && payload.end <= range.end);
+        }
 
         let mut trailing = encoded.clone();
         trailing.push(0);
-        assert!(matches!(decode_batch(&trailing), Err(Error::Corruption(_))));
+        assert!(matches!(
+            decode_batch(Bytes::from(trailing)),
+            Err(Error::Corruption(_))
+        ));
 
         assert!(matches!(
-            decode_batch(&encoded[..encoded.len() - 1]),
+            decode_batch(backing.slice(..backing.len() - 1)),
             Err(Error::Corruption(_))
         ));
 
         let mut bad_hash = encoded.clone();
         let last = bad_hash.len() - 1;
         bad_hash[last] ^= 0xFF;
-        assert!(matches!(decode_batch(&bad_hash), Err(Error::Corruption(_))));
+        assert!(matches!(
+            decode_batch(Bytes::from(bad_hash)),
+            Err(Error::Corruption(_))
+        ));
 
         assert!(matches!(
-            decode_batch(br#"{"group":"legacy"}"#),
+            decode_batch(Bytes::from_static(br#"{"group":"legacy"}"#)),
             Err(Error::Corruption(_))
         ));
         Ok(())
