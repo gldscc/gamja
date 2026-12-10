@@ -1,5 +1,6 @@
 //! #991: a projection becomes visible only after its COW branch and inode tree are usable,
-//! and every failure between branch creation and catalog publish converges on same-id retry.
+//! every failure between branch creation and catalog publish converges on same-id retry, and
+//! a visible catalog row always makes a repeated create a `Conflict`.
 
 use super::*;
 use contracts::{
@@ -210,12 +211,15 @@ fn branch_create_failure_publishes_nothing_and_same_id_retry_converges_after_res
     let rows = staged_rows(&pool, &pid)?;
     assert!(rows > pool.raw_store().limits().max_write_operations);
 
-    // Same-id retry of a published projection converges to the published record unchanged.
-    let again = pool.projection_store().create_projection(&req)?;
-    assert_eq!(again, created);
+    // A repeated create of a published projection is a Conflict and leaves it unchanged.
+    assert!(matches!(
+        pool.projection_store().create_projection(&req),
+        Err(Error::Conflict(ref m)) if m.contains("already exists")
+    ));
+    assert_eq!(pool.projection_store().get_projection(&pid)?, created);
     assert_eq!(staged_rows(&pool, &pid)?, rows);
 
-    // A different spec under the same id still conflicts.
+    // A different spec under the same id conflicts too.
     let other = cow_req(
         "branch-fail",
         "proj/branch-fail",
@@ -283,15 +287,16 @@ fn lost_catalog_publish_retains_staging_and_same_id_retry_converges_after_restar
 
     let restarted = reopen(&img)?;
     assert!(assert_visible_implies_usable(&restarted, &pid)?);
-    assert_eq!(
-        restarted.projection_store().create_projection(&req)?,
-        created
-    );
+    assert_eq!(restarted.projection_store().get_projection(&pid)?, created);
+    assert!(matches!(
+        restarted.projection_store().create_projection(&req),
+        Err(Error::Conflict(_))
+    ));
     Ok(())
 }
 
 #[test]
-fn landed_catalog_publish_with_unknown_ack_is_usable_and_retry_returns_it() -> Result<()> {
+fn landed_catalog_publish_with_unknown_ack_is_usable_and_retry_conflicts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("publish-landed.img");
     let pid = ProjectionId::parse("publish-landed")?;
@@ -318,7 +323,12 @@ fn landed_catalog_publish_with_unknown_ack_is_usable_and_retry_returns_it() -> R
         "proj/publish-landed",
         multi_batch_entries(&pool),
     );
-    assert_eq!(pool.projection_store().create_projection(&req)?, published);
+    // The landed row is the existence authority: a retry reports Conflict, never a rebuild.
+    assert!(matches!(
+        pool.projection_store().create_projection(&req),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(pool.projection_store().get_projection(&pid)?, published);
     assert_eq!(staged_rows(&pool, &pid)?, rows);
     Ok(())
 }
@@ -354,6 +364,44 @@ fn rejected_atomic_publish_discards_staging_and_retry_converges() -> Result<()> 
     assert!(assert_visible_implies_usable(&pool, &pid)?);
     // root + docs + a.txt inodes, two dentries, next_inode.
     assert_eq!(staged_rows(&pool, &pid)?, 6);
-    assert_eq!(proj.create_projection(&req)?, created);
+    assert!(matches!(
+        proj.create_projection(&req),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(proj.get_projection(&pid)?, created);
+    Ok(())
+}
+
+#[test]
+fn duplicate_create_conflicts_for_every_published_mode_without_mutating_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(dir.path().join("dup.img"), 128 << 20, Limits::default())?;
+    let proj = pool.projection_store();
+    let cow = cow_req(
+        "dup-cow",
+        "proj/dup-cow",
+        vec![entry("docs/a.txt", 0, Vec::new())],
+    );
+    let read_only = mount_spec(
+        "dup-ro",
+        "/dup-ro",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![entry("b.txt", 0, Vec::new())],
+    );
+    for req in [cow, read_only] {
+        let pid = req.spec.projection_id.clone();
+        let created = proj.create_projection(&req)?;
+        let rows = staged_rows(&pool, &pid)?;
+        for _ in 0..2 {
+            assert!(matches!(
+                proj.create_projection(&req),
+                Err(Error::Conflict(ref m)) if m.contains("already exists")
+            ));
+        }
+        assert_eq!(proj.get_projection(&pid)?, created);
+        assert_eq!(staged_rows(&pool, &pid)?, rows);
+        assert!(assert_visible_implies_usable(&pool, &pid)?);
+    }
     Ok(())
 }

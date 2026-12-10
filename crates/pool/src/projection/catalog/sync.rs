@@ -84,9 +84,9 @@ impl ProjectionStore {
     ///
     /// Publish order: the COW branch is made usable first, the inode tree is staged under the
     /// invisible `\x82proj_inode/` prefix next, and the `\x82proj/` catalog row is written last.
-    /// A visible projection therefore always has a usable branch and a complete tree, and a
-    /// same-id retry converges: an identical published row is returned as-is, while an
-    /// unpublished attempt's staging is reconciled and rebuilt.
+    /// A visible projection therefore always has a usable branch and a complete tree. The
+    /// catalog row is the single existence authority: any visible row (identical spec or not)
+    /// is a `Conflict`, while an unpublished attempt's staging is reconciled and rebuilt.
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
         req.validate()?;
         let spec = &req.spec;
@@ -110,12 +110,15 @@ impl ProjectionStore {
         };
 
         let meta_key = keys::proj_meta_key(&spec.projection_id);
-        if let Some(published) = self
+        if self
             .store
             .snapshot()?
-            .get_with(&meta_key, keys::decode_projection_ref)?
+            .get_with(&meta_key, |_| Ok(()))?
+            .is_some()
         {
-            return self.converge_published(published, &projection_ref);
+            return Err(Error::Conflict(
+                format!("projection '{}' already exists", spec.projection_id).into(),
+            ));
         }
 
         // No catalog row is visible, so any `\x82proj_inode/` rows under this id are staging
@@ -138,26 +141,6 @@ impl ProjectionStore {
                 .into(),
             )),
         }
-    }
-
-    /// Same-id retry convergence: an identical published projection is returned unchanged
-    /// (after re-proving its read path), any other published row is a conflict.
-    fn converge_published(
-        &self,
-        published: ProjectionRef,
-        requested: &ProjectionRef,
-    ) -> Result<ProjectionRef> {
-        let same_spec = ProjectionRef {
-            created_at_ms: published.created_at_ms,
-            ..requested.clone()
-        } == published;
-        if !same_spec {
-            return Err(Error::Conflict(
-                format!("projection '{}' already exists", published.projection_id).into(),
-            ));
-        }
-        overlay::verify_readable(&self.store, &published.mode)?;
-        Ok(published)
     }
 
     /// Make the projection's read path usable before anything is staged or published.
