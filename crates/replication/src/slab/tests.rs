@@ -1791,3 +1791,120 @@ fn wave17b_meta_wal_auto_checkpoint_above_50_pct_and_logged_slabs_compaction() -
     );
     Ok(())
 }
+
+#[test]
+fn reconstruct_probed_stripe_reuses_verified_inputs_and_rejects_mismatched_record() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTransport {
+        inner: Arc<BlockTransport>,
+        reads: AtomicUsize,
+    }
+
+    impl ShardTransport for CountingTransport {
+        fn append_stripe(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            segment_header: &[u8],
+            stripe_header: &[u8],
+            data: &[u8],
+        ) -> Result<u64> {
+            self.inner.append_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
+        }
+
+        fn read_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .read_range(replica, slab_id, shard_index, offset, len)
+        }
+
+        fn repair_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<()> {
+            self.inner
+                .repair_range(replica, slab_id, shard_index, offset, data)
+        }
+
+        fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+            self.inner.delete_shard(replica, slab_id, shard_index)
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let targets: Vec<ReplicaTarget> = (1..=3u8)
+        .map(|i| {
+            let mut target = make_target(i, 100 - i, false);
+            target.zone = Some("zone-a".into());
+            target
+        })
+        .collect();
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
+    let transport = Arc::new(CountingTransport {
+        inner: Arc::clone(&local),
+        reads: AtomicUsize::new(0),
+    });
+    let mut cfg = SlabConfig::new(targets);
+    cfg.fault_tolerance = 1;
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+    fabric.put(&pseudo_random(11, 60 * 1024))?;
+    fabric.put(&pseudo_random(29, 60 * 1024))?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 2);
+
+    let victim_off = stripes[0].shard_disk_offsets[1].unwrap();
+    let shard_len = stripes[0].header.shard_bytes as usize;
+    let rep1 = ReplicaId(stripes[0].location.shards[1].replica);
+    local.repair_range(rep1, slab_id, 1, victim_off, &vec![0x5A; shard_len])?;
+
+    transport.reads.store(0, Ordering::Relaxed);
+    let probed = fabric.probe_stripe_shards(&stripes[0])?;
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        probed.states(),
+        &[
+            ShardProbeState::Healthy,
+            ShardProbeState::Corrupt,
+            ShardProbeState::Healthy,
+        ]
+    );
+
+    // Mismatched stripe record must fail closed without touching transport.
+    transport.reads.store(0, Ordering::Relaxed);
+    let mismatch = fabric.reconstruct_probed_stripe(&stripes[1], probed);
+    assert!(matches!(mismatch, Err(Error::InvalidArgument(_))));
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 0);
+
+    // Matching stripe reconstructs using verified probe buffers with zero extra reads.
+    let probed = fabric.probe_stripe_shards(&stripes[0])?;
+    transport.reads.store(0, Ordering::Relaxed);
+    let recon = fabric.reconstruct_probed_stripe(&stripes[0], probed)?;
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(recon.originally_valid, vec![true, false, true]);
+    assert_eq!(
+        model::ChunkId::from_bytes(&recon.shards[1]),
+        stripes[0].shard_digests[1]
+    );
+    Ok(())
+}
