@@ -188,7 +188,9 @@ fn paginated_create_retains_duplicate_precedence_and_exact_quota() {
 #[cfg(feature = "scim-admin")]
 #[tokio::test]
 async fn http_creates_query_each_directory_only_once_and_preserve_outcomes() {
-    use crate::{Authority, ScimConfig, test_support::loopback_cfg};
+    use crate::{
+        Authority, ScimConfig, http::front_door::FrontDoorTransport, test_support::loopback_cfg,
+    };
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
@@ -216,7 +218,10 @@ async fn http_creates_query_each_directory_only_once_and_preserve_outcomes() {
             .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
             .unwrap();
         let response = auth
-            .handle_buffered_http_request(request, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .handle_buffered_http_request(
+                request,
+                FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            )
             .await;
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(table.query_calls.load(Ordering::Acquire) - before, queries);
