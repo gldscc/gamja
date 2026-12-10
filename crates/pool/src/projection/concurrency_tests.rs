@@ -176,7 +176,7 @@ fn create_waits_for_branch_mutation_section_and_never_reuses_reserved_id() -> Re
         });
         started_rx.recv().expect("worker started");
         let after = (reserved + 1).to_be_bytes();
-        mutation.write_batch(&[(nkey.as_slice(), Some(after.as_slice()))])?;
+        mutation.write_batch(&[volume::KvOp::Put(nkey.as_slice(), after.as_slice())])?;
         drop(mutation);
         worker.join().expect("worker panicked")
     })?;

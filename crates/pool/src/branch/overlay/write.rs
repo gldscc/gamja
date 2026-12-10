@@ -56,9 +56,10 @@ impl BranchOverlayView {
         self.begin_mutation()
             .write_batch_inner(
                 [(key, Some(payload.as_slice()))].into_iter(),
-                false,
+                BatchMode::Atomic,
                 |view| inspect(view.get_bytes(key)?.as_deref()),
             )?
+            .inspected
             .ok_or_else(|| Error::Corruption("empty receipt publication".into()))
     }
 
@@ -69,7 +70,9 @@ impl BranchOverlayView {
 
     /// Atomically apply a batch of puts (`Some(bytes)`) and deletes (`None`) into this branch's overlay.
     pub fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.begin_mutation().write_batch(ops)
+        self.begin_mutation()
+            .write_batch_inner(ops.iter().copied(), BatchMode::Atomic, |_| Ok(()))
+            .map(|_| ())
     }
 
     /// Preflight a replayable batch of distinct user keys before materializing any entries.
@@ -79,7 +82,7 @@ impl BranchOverlayView {
         ops: impl ExactSizeIterator<Item = ([u8; N], Option<&'a [u8]>)> + Clone,
     ) -> Result<()> {
         self.begin_mutation()
-            .write_batch_inner(ops, true, |_| Ok(()))
+            .write_batch_inner(ops, BatchMode::Distinct, |_| Ok(()))
             .map(|_| ())
     }
 
@@ -105,10 +108,62 @@ pub(crate) struct OverlayMutation<'v> {
 }
 
 impl OverlayMutation<'_> {
-    /// Atomically publish a batch of puts (`Some(bytes)`) and deletes (`None`) under this section.
-    pub(crate) fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.write_batch_inner(ops.iter().copied(), false, |_| Ok(()))
-            .map(|_| ())
+    /// Atomically publish a batch of [`KvOp`] puts and deletes under this section.
+    pub(crate) fn write_batch(&self, ops: &[KvOp<'_>]) -> Result<()> {
+        self.write_batch_inner(
+            ops.iter().copied().map(kv_op_parts),
+            BatchMode::Atomic,
+            |_| Ok(()),
+        )
+        .map(|_| ())
+    }
+
+    /// Commit the largest nonempty prefix of distinct keys that fits the encoded write budget.
+    /// A single key that cannot fit fails before publication.
+    pub(crate) fn write_batch_prefix(&self, ops: &[KvOp<'_>]) -> Result<usize> {
+        self.write_batch_inner(
+            ops.iter().copied().map(kv_op_parts),
+            BatchMode::Prefix { required: 1 },
+            |_| Ok(()),
+        )
+        .map(|outcome| outcome.accepted)
+    }
+
+    /// Commit fixed namespace operations and as much cleanup as fits. If cleanup must continue,
+    /// the deferred operation is included in the same atomic batch when it fits alongside the
+    /// required operations; otherwise it is committed first in its own batch before the required
+    /// operations so restart-safe discoverability never requires spare capacity in a full batch.
+    /// Every key, including the deferred key, must be distinct.
+    pub(crate) fn write_batch_with_deferred<'a>(
+        &self,
+        ops: &[KvOp<'a>],
+        required: usize,
+        deferred: KvOp<'a>,
+        more: bool,
+    ) -> Result<bool> {
+        let outcome = self.write_batch_inner(
+            ops.iter().copied().map(kv_op_parts),
+            BatchMode::Deferred {
+                required,
+                deferred: kv_op_parts(deferred),
+                more,
+            },
+            |_| Ok(()),
+        )?;
+        if outcome.needs_precommit {
+            self.write_batch_inner(
+                std::iter::once(kv_op_parts(deferred)),
+                BatchMode::Distinct,
+                |_| Ok(()),
+            )?;
+            self.write_batch_inner(
+                ops.iter().copied().map(kv_op_parts),
+                BatchMode::Prefix { required },
+                |_| Ok(()),
+            )?;
+            return Ok(true);
+        }
+        Ok(outcome.deferred)
     }
 
     /// `inspect` reads the merged pre-write view under the overlay lock, from the same snapshot
@@ -116,9 +171,9 @@ impl OverlayMutation<'_> {
     fn write_batch_inner<'a, K: AsRef<[u8]> + Copy + Eq + Hash, T>(
         &self,
         ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)> + Clone,
-        check_distinct_budget: bool,
+        mode: BatchMode<'a, K>,
         inspect: impl FnOnce(&OverlaySnapshot<'_>) -> Result<T>,
-    ) -> Result<Option<T>> {
+    ) -> Result<BatchOutcome<T>> {
         let view = self.view;
         let branch_id = view.inner.branch_id();
         if branch_id.is_main() {
@@ -127,9 +182,14 @@ impl OverlayMutation<'_> {
             ));
         }
         if ops.len() == 0 {
-            return Ok(None);
+            return Ok(BatchOutcome {
+                accepted: 0,
+                deferred: false,
+                needs_precommit: false,
+                inspected: None,
+            });
         }
-        if !check_distinct_budget {
+        if matches!(mode, BatchMode::Atomic) {
             for (key, _) in ops.clone() {
                 validate_user_key(key.as_ref())?;
             }
@@ -155,25 +215,49 @@ impl OverlayMutation<'_> {
         let has_children = has_active_child_branch_snap(snap, &branch_id)?;
         let meta_key = keys::branch_meta_key(&branch_id);
         let tombstone = keys::encode_tombstone();
-        if check_distinct_budget {
-            // The overlay count is a fixed-width field in the encoded catalog entry.
-            let catalog_bytes =
-                meta_key.len() + encode_ref(&meta)?.len() + state_key.len() + State::ENCODED_BYTES;
-            check_batch_budget(
-                snap,
-                &branch_id,
-                ops.clone(),
-                has_children,
-                catalog_bytes,
-                store.limits().write_limit(),
-                view.bridge.tkv1_transfer_limit(),
-            )?;
-        }
+        // The overlay count is a fixed-width field in the encoded catalog entry.
+        let catalog_bytes =
+            meta_key.len() + encode_ref(&meta)?.len() + state_key.len() + State::ENCODED_BYTES;
+        let budget = BatchBudget {
+            snap,
+            branch_id: &branch_id,
+            has_children,
+            catalog_bytes,
+            limit: store.limits().write_limit(),
+            tkv1_limit: view.bridge.tkv1_transfer_limit(),
+        };
+        let (accepted, deferred) = match mode {
+            BatchMode::Atomic => (ops.len(), None),
+            BatchMode::Distinct => (budget.fit(ops.clone(), ops.len(), None)?, None),
+            BatchMode::Prefix { required } => (budget.fit(ops.clone(), required, None)?, None),
+            BatchMode::Deferred {
+                required,
+                deferred,
+                more,
+            } => {
+                let all_fit = !more && budget.fit(ops.clone(), required, None)? == ops.len();
+                if all_fit {
+                    (ops.len(), None)
+                } else if let Ok(accepted) =
+                    budget.fit_budget(ops.clone(), required, Some(deferred))?
+                {
+                    (accepted, Some(deferred))
+                } else {
+                    budget.fit(std::iter::once(deferred), 1, None)?;
+                    return Ok(BatchOutcome {
+                        accepted: 0,
+                        deferred: false,
+                        needs_precommit: true,
+                        inspected: None,
+                    });
+                }
+            }
+        };
         let mut added_keys = 0u64;
         let mut seen_new_keys = HashSet::new();
         let mut recorded_hist = HashSet::new();
-        let mut encoded_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ops.len());
-        for (key, value_opt) in ops {
+        let mut encoded_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(accepted);
+        for (key, value_opt) in ops.take(accepted).chain(deferred) {
             let user_key = key.as_ref();
             let okey = keys::branch_overlay_key(&branch_id, user_key)?;
             let existing = if has_children && recorded_hist.insert(key) {
@@ -221,7 +305,19 @@ impl OverlayMutation<'_> {
         kv_ops.push(KvOp::Put(state_key.as_slice(), encoded_state.as_slice()));
 
         commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)?;
-        Ok(Some(inspected))
+        Ok(BatchOutcome {
+            accepted,
+            deferred: deferred.is_some(),
+            needs_precommit: false,
+            inspected: Some(inspected),
+        })
+    }
+}
+
+fn kv_op_parts(op: KvOp<'_>) -> (&[u8], Option<&[u8]>) {
+    match op {
+        KvOp::Put(key, value) => (key, Some(value)),
+        KvOp::Delete(key) => (key, None),
     }
 }
 
@@ -234,57 +330,111 @@ fn validate_user_key(key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn check_batch_budget<'a, K: AsRef<[u8]>>(
-    snap: &Snapshot,
-    branch_id: &contracts::branch::BranchId,
-    ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)>,
+enum BatchMode<'a, K> {
+    Atomic,
+    Distinct,
+    Prefix {
+        required: usize,
+    },
+    Deferred {
+        required: usize,
+        deferred: (K, Option<&'a [u8]>),
+        more: bool,
+    },
+}
+
+struct BatchOutcome<T> {
+    accepted: usize,
+    deferred: bool,
+    needs_precommit: bool,
+    inspected: Option<T>,
+}
+
+struct BatchBudget<'a> {
+    snap: &'a Snapshot,
+    branch_id: &'a contracts::branch::BranchId,
     has_children: bool,
     catalog_bytes: usize,
     limit: WriteCost,
     tkv1_limit: Option<usize>,
-) -> Result<()> {
-    // Two fixed puts update branch metadata and state. Each distinct key adds an overlay put
-    // and, when a child exists, one pre-image put even when the previous overlay value is absent.
-    let mut cost = WriteCost {
-        operations: ops
-            .len()
-            .saturating_mul(1 + usize::from(has_children))
-            .saturating_add(2),
-        bytes: catalog_bytes,
-    };
-    check_cost(cost, limit, tkv1_limit)?;
+}
 
-    let mut overlay_key = keys::branch_overlay_prefix(branch_id);
-    let overlay_prefix_len = overlay_key.len();
-    // Both live values and tombstones use a one-byte overlay tag.
-    let value_tag_bytes = keys::encode_tombstone().len();
-    let history_key_overhead = if has_children {
-        keys::branch_ohist_key(branch_id, &[], 0)?.len()
-    } else {
-        0
-    };
-    for (user_key, value) in ops {
-        let user_key = user_key.as_ref();
-        validate_user_key(user_key)?;
-        cost.bytes = cost.bytes.saturating_add(
-            overlay_prefix_len + user_key.len() + value_tag_bytes + value.map_or(0, <[u8]>::len),
-        );
-        if has_children {
-            overlay_key.truncate(overlay_prefix_len);
-            overlay_key.extend_from_slice(user_key);
-            let previous_bytes = snap
-                .get_with(&overlay_key, |raw| {
-                    keys::decode_overlay_value(raw)?;
-                    Ok(raw.len())
-                })?
-                .unwrap_or(keys::encode_absent().len());
-            cost.bytes = cost
-                .bytes
-                .saturating_add(history_key_overhead + user_key.len() + previous_bytes);
-        }
-        check_cost(cost, limit, tkv1_limit)?;
+impl BatchBudget<'_> {
+    /// Preflight distinct puts against the same snapshot used for history and publication.
+    /// Required operations and an optional durable continuation must fit; only the trailing
+    /// optional operations may be omitted. Cost includes the exact previous overlay values.
+    fn fit<'a, K: AsRef<[u8]>>(
+        &self,
+        ops: impl Iterator<Item = (K, Option<&'a [u8]>)>,
+        required: usize,
+        deferred: Option<(K, Option<&'a [u8]>)>,
+    ) -> Result<usize> {
+        self.fit_budget(ops, required, deferred)?
     }
-    Ok(())
+
+    /// Distinguish write/transfer budget exhaustion (`Ok(Err(limit_err))`) from key validation
+    /// or snapshot read errors (`Err(e)`).
+    fn fit_budget<'a, K: AsRef<[u8]>>(
+        &self,
+        ops: impl Iterator<Item = (K, Option<&'a [u8]>)>,
+        required: usize,
+        deferred: Option<(K, Option<&'a [u8]>)>,
+    ) -> Result<Result<usize>> {
+        let mut cost = WriteCost {
+            operations: 2,
+            bytes: self.catalog_bytes,
+        };
+        let mut overlay_key = keys::branch_overlay_prefix(self.branch_id);
+        let overlay_prefix_len = overlay_key.len();
+        let history_key_overhead = if self.has_children {
+            keys::branch_ohist_key(self.branch_id, &[], 0)?.len()
+        } else {
+            0
+        };
+        let mut key_cost = |user_key: &[u8], value: Option<&[u8]>| -> Result<WriteCost> {
+            validate_user_key(user_key)?;
+            let mut bytes = overlay_prefix_len
+                + user_key.len()
+                + keys::encode_tombstone().len()
+                + value.map_or(0, <[u8]>::len);
+            if self.has_children {
+                overlay_key.truncate(overlay_prefix_len);
+                overlay_key.extend_from_slice(user_key);
+                let previous_bytes = self
+                    .snap
+                    .get_with(&overlay_key, |raw| {
+                        keys::decode_overlay_value(raw)?;
+                        Ok(raw.len())
+                    })?
+                    .unwrap_or(keys::encode_absent().len());
+                bytes =
+                    bytes.saturating_add(history_key_overhead + user_key.len() + previous_bytes);
+            }
+            Ok(WriteCost {
+                operations: 1 + usize::from(self.has_children),
+                bytes,
+            })
+        };
+        if let Some((key, value)) = deferred {
+            cost = cost + key_cost(key.as_ref(), value)?;
+        }
+        if let Err(e) = check_cost(cost, self.limit, self.tkv1_limit) {
+            return Ok(Err(e));
+        }
+        let mut accepted = 0;
+        for (key, value) in ops {
+            let next = cost + key_cost(key.as_ref(), value)?;
+            if let Err(e) = check_cost(next, self.limit, self.tkv1_limit) {
+                if accepted < required {
+                    return Ok(Err(e));
+                }
+                break;
+            }
+            cost = next;
+            accepted += 1;
+        }
+        Ok(Ok(accepted))
+    }
 }
 
 fn check_cost(cost: WriteCost, limit: WriteCost, tkv1_limit: Option<usize>) -> Result<()> {

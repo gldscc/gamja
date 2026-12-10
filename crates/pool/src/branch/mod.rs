@@ -27,3 +27,4 @@ pub use gc_roots::{
     visit_branch_block_references, visit_branch_live_receipts,
 };
 pub use overlay::BranchOverlayView;
+pub(crate) use overlay::OverlayMutation;

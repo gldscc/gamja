@@ -3,6 +3,8 @@
 
 mod write;
 
+pub(crate) use write::OverlayMutation;
+
 use crate::approval::Runtime;
 use contracts::{
     branch::{AsOfPoint, BranchId},
