@@ -15,9 +15,12 @@
 #      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); S3 PUT+GET,
 #      a /v2/ manifest read and a WebDAV PROPFIND answered by their gateways (protocol-shaped
 #      bodies/statuses, never the Edge's 404 deny); the User Portal entry redirect (/console/ ->
-#      303 /console/user/) and shell (/console/user/) on the data host; the Admin Console shell and
-#      an admin API on the admin host; an admin API on the data
-#      host that edge-control demonstrably served (its request counter rises, deny counter flat);
+#      303 /console/user/) and shell (/console/user/) on the data host; the Admin Console shell, an
+#      admin API, and a local login + cookie/CSRF mutation under the admin origin (the data origin is
+#      rejected) on the admin host; signed and presigned S3 on control-path keys answered by gw-s3;
+#      internal-only id-vault management rejected on both hosts (404 data, 403 admin); an admin API
+#      and SCIM `/scim/v2/*` on the data host that edge-control demonstrably served (its request
+#      counter rises, deny counter flat);
 #      the edge-data mTLS upstream metric is > 0; direct plaintext from inside the Compose network
 #      to every Edge-fronted listener is rejected.
 #
@@ -175,6 +178,7 @@ write_env() {
   set_env GAMJA_BOOTSTRAP_PASSWORD_FILE "${WORK}/secrets/admin-password"
   set_env GAMJA_HTTPS_PORT "${HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
+  set_env GAMJA_ADMIN_ORIGIN "${ADMIN_ORIGIN}"
 }
 
 # Compose silently falls back to a pull, then a full in-Dockerfile build, for a missing
@@ -241,6 +245,7 @@ internal_wget() {
 }
 
 ADMIN_HOST="admin.localhost"
+ADMIN_ORIGIN="https://${ADMIN_HOST}$([[ "${HTTPS_PORT}" == 443 ]] || echo ":${HTTPS_PORT}")"
 RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1" --resolve "${ADMIN_HOST}:${HTTPS_PORT}:127.0.0.1")
 
 # route NAME CODE_RE BODY_RE curl-args...: the status must match CODE_RE and, when BODY_RE is
@@ -284,11 +289,44 @@ assert_routes() {
   # Consoles: User Portal on the data host (edge-data: /console/ -> 303 /console/user/, shell at
   # /console/user/), Admin Console on the admin host (edge-control: shell at /console/).
   route user-console-entry 303 '' "${base}/console/"
-  tr -d '\r' <"${WORK}/user-console-entry.headers" | grep -Eiq '^location:[[:space:]]*/console/user/$' \
+  grep -Eiq '^location:[[:space:]]*/console/user/$' < <(tr -d '\r' <"${WORK}/user-console-entry.headers") \
     || fail "user-console-entry missing Location: /console/user/: $(tr '\r\n' ' ' <"${WORK}/user-console-entry.headers" 2>/dev/null)"
   route user-console-shell 200 '<html' "${base}/console/user/"
   route admin-console-shell 200 '<html' "${admin}/console/"
   route admin-api-admin-host 401 '' "${admin}/console/api/cluster/snapshot"
+  # Path-style S3 keys that spell a control path keep S3 precedence (signed and presigned).
+  local cred amz_date
+  cred="AKIASMOKEEDGE0000000%2F$(date -u +%Y%m%d)%2Fus-east-1%2Fs3%2Faws4_request"
+  amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
+  route s3-signed-control-key "${ok}" '<Code>[A-Za-z]+</Code>' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    -X PUT --data-binary 'smoke' "${base}/console/api/admin/object.txt"
+  route s3-presigned-control-key "${ok}" '<Code>[A-Za-z]+</Code>' \
+    "${base}/console/api/admin/object.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=${cred}&X-Amz-Date=${amz_date}&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=00"
+  # Internal-only id-vault management is rejected on both public hosts: edge-data denies it on
+  # the data host (404), edge-control refuses it without an id-vault admin entry point (403).
+  local path
+  for path in /v1/sys/init /v1/sys/seal /v1/idp/tenants /v1/idp/users /v1/idp/settings/email; do
+    route "idvault-mgmt-data-host${path//\//-}" 404 'denied on data role' -X POST "${base}${path}"
+    route "idvault-mgmt-admin-host${path//\//-}" 403 'forbidden' -X POST "${admin}${path}"
+  done
+}
+
+# #647: the Admin Console runs with its own origin (GAMJA_ADMIN_ORIGIN): a local login and a
+# cookie + CSRF authenticated mutation succeed through the admin host, and the data-host origin
+# is rejected there.
+assert_admin_login_and_mutation() {
+  local admin="https://${ADMIN_HOST}:${HTTPS_PORT}" jar="${WORK}/admin.cookies" pw csrf login
+  pw="$(cat "${WORK}/secrets/admin-password")"
+  login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
+  route admin-login-data-origin '401|403' '' -H "Origin: https://localhost" \
+    -H 'Content-Type: application/json' --data "${login}" "${admin}/auth/local/login"
+  route admin-login 200 'csrf_token' -c "${jar}" -H "Origin: ${ADMIN_ORIGIN}" \
+    -H 'Content-Type: application/json' --data "${login}" "${admin}/auth/local/login"
+  csrf="$(jq -r .csrf_token "${WORK}/admin-login.body")"
+  [[ -n "${csrf}" && "${csrf}" != null ]] || fail "admin login returned no csrf_token"
+  route admin-mutation 200 '' -b "${jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" -H "X-CSRF-Token: ${csrf}" \
+    -H 'Content-Type: application/json' --data '{"display_name":"Smoke"}' \
+    "${admin}/auth/v1/authz/namespaces/smoke-admin"
 }
 
 edge_counter() {
@@ -297,19 +335,26 @@ edge_counter() {
   awk -v m="$2" '$1 == m { s += $2 } END { print s + 0 }' <<<"${metrics}"
 }
 
-# An admin API on the DATA host must be split off by gamja-proxy to edge-control (#647): it is
-# answered by console-admin (401, not the Edge's 404 deny) and edge-control counts the request.
-assert_data_host_admin_api() {
+# A control path on the DATA host must be split off by gamja-proxy to edge-control (#647): it is
+# answered by console-admin (not the Edge's 404 deny) and edge-control counts the request.
+# via_edge_control NAME CODE_RE URL
+via_edge_control() {
   local before denied_before after denied_after
   before="$(edge_counter gamja-edge-control gamja_edge_requests_total)"
   denied_before="$(edge_counter gamja-edge-control gamja_edge_denied_total)"
-  route admin-api-data-host 401 '' "https://localhost:${HTTPS_PORT}/console/api/cluster/snapshot"
+  route "$1" "$2" '' "$3"
   after="$(edge_counter gamja-edge-control gamja_edge_requests_total)"
   denied_after="$(edge_counter gamja-edge-control gamja_edge_denied_total)"
-  log "gamja-edge-control requests_total ${before} -> ${after}, denied_total ${denied_before} -> ${denied_after}"
-  awk -v a="${after}" -v b="${before}" 'BEGIN { exit !(a > b) }' \
-    || fail "data-host admin API did not reach gamja-edge-control"
-  [[ "${denied_after}" == "${denied_before}" ]] || fail "gamja-edge-control denied the data-host admin API"
+  log "$1: gamja-edge-control requests_total ${before} -> ${after}, denied_total ${denied_before} -> ${denied_after}"
+  awk -v a="${after}" -v b="${before}" 'BEGIN { exit !(a > b) }' || fail "$1 did not reach gamja-edge-control"
+  [[ "${denied_after}" == "${denied_before}" ]] || fail "gamja-edge-control denied $1"
+}
+
+assert_data_host_control_paths() {
+  via_edge_control admin-api-data-host 401 "https://localhost:${HTTPS_PORT}/console/api/cluster/snapshot"
+  # SCIM 2.0 provisioning (`/scim/v2/*`) reaches console-admin on both hosts.
+  via_edge_control scim-data-host '[1-4][0-9][0-9]' "https://localhost:${HTTPS_PORT}/scim/v2/Users"
+  via_edge_control scim-admin-host '[1-4][0-9][0-9]' "https://${ADMIN_HOST}:${HTTPS_PORT}/scim/v2/Users"
 }
 
 assert_edge_metric() {
@@ -332,15 +377,17 @@ assert_plaintext_rejected() {
 
 main() {
   command -v docker >/dev/null || fail "docker is required"
+  command -v jq >/dev/null || fail "jq is required"
   write_env
   [[ "${GAMJA_SMOKE_SKIP_BUILD:-0}" == 1 ]] || build_images
   check_images
   start_stack
   assert_routes
-  assert_data_host_admin_api
+  assert_admin_login_and_mutation
+  assert_data_host_control_paths
   assert_edge_metric
   assert_plaintext_rejected
-  log "PASS: API, S3, registry, WebDAV and both console routes via gamja-proxy -> gamja-edge-{data,control} mTLS, metric > 0, plaintext rejected"
+  log "PASS: API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-proxy -> gamja-edge-{data,control} mTLS; id-vault management rejected; metric > 0; plaintext rejected"
 }
 
 main "$@"

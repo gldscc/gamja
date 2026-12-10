@@ -180,6 +180,16 @@ def check_console_split(docs):
         assert {"key": "app.kubernetes.io/component", "operator": "NotIn", "values": ["console-user"]} in sel["matchExpressions"], sel
 
 
+def check_console_origins(docs, data_origin: str, admin_origin: str):
+    """#647: each console surface is origin-checked against the host the Ingress serves it on:
+    console-user keeps `auth.publicOrigin` (console.toml), console-admin overrides it with its own
+    admin host, so admin login and cookie mutations through `adminConsoleHost` pass."""
+    assert tomllib.loads(config_map(docs)["console.toml"])["public_origin"] == data_origin
+    for comp, want in (("console-user", None), ("console-admin", admin_origin)):
+        env = {e["name"]: e.get("value") for e in one(docs, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]["containers"][0]["env"]}
+        assert env.get("GAMJA_PUBLIC_ORIGIN") == want, (comp, env.get("GAMJA_PUBLIC_ORIGIN"))
+
+
 def check_controller_chart(bin_dir: Path) -> int:
     client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/part-of": "gamja"}}
     base_values = {"networkPolicy": {"ingressClients": [client]}}
@@ -531,6 +541,8 @@ def check_edge_control(docs, admin_host):
     """#647: the Admin Console host and the data host's control paths -> edge-control -> console-admin / gamja-id."""
     cfg = check_edge_role(docs, "control", config_key="edge-control.toml")
     assert cfg["router"] == {"admin_console_host": admin_host}, cfg["router"]
+    # Restricted id-vault management entry point: empty by default -> 403 for every client.
+    assert cfg["id_vault_admin_cidrs"] == [], cfg.get("id_vault_admin_cidrs")
     assert cfg["upstreams"] == {
         upstream_key: {"addr": f"test-gamja-{comp}:{port}", "sni": f"test-gamja-{comp}"}
         for comp, (port, upstream_key) in EDGE_CONTROL_ROUTES.items()
@@ -828,8 +840,11 @@ def main():
     assert data_paths[-1] == ("/", "Prefix", edge_data_be), data_paths
     assert ("/auth/v1/authz/capabilities", "Exact", edge_data_be) in data_paths, data_paths
     control_on_data = {(path, kind) for path, kind, be in data_paths if be == edge_control_be}
-    assert ("/v1/sys", "Prefix") in control_on_data and ("/console/api/admin", "Prefix") in control_on_data, control_on_data
+    assert ("/console/api/admin", "Prefix") in control_on_data and ("/scim", "Prefix") in control_on_data, control_on_data
     assert ("/auth/v1/authz", "Prefix") in control_on_data, control_on_data
+    # Internal-only id-vault management is never forwarded to edge-control by the public Ingress:
+    # on the data host it falls through to edge-data, whose router denies it.
+    assert not any(p.startswith(("/v1/sys", "/v1/idp")) for p, _ in control_on_data), control_on_data
     assert {path for path, _, be in data_paths if be == edge_data_be} == {"/auth/v1/authz/capabilities", "/"}, data_paths
     dedicated_hosts = {
         "s3_host": "s3.gamja.example.com", "registry_host": "registry.example.com",
@@ -843,6 +858,7 @@ def main():
     check_edge_data(production, dedicated_hosts, "admin.gamja.example.com")
     check_edge_control(production, "admin.gamja.example.com")
     check_console_split(production)
+    check_console_origins(production, "https://gamja.example.com", "https://admin.gamja.example.com")
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
     id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
     assert ("/verify-email", "Exact") in id_vault_paths, id_vault_paths

@@ -78,6 +78,12 @@ spec:
                   fieldPath: metadata.name
             {{- include "gamja.k8sEnrollEnv" $root | nindent 12 }}
             {{- include "gamja.certDnsEnv" (list $root $component) | nindent 12 }}
+            {{- if and (eq $component "console-admin") $root.Values.ingress.enabled }}
+            # #647: the Admin Console is served on its own host, so its login and cookie
+            # mutations are origin-checked against that host, not `auth.publicOrigin`.
+            - name: GAMJA_PUBLIC_ORIGIN
+              value: {{ include "gamja.adminConsoleOrigin" $root | quote }}
+            {{- end }}
             {{- if and $autopilotProxy $root.Values.autopilot.enabled }}
             - name: GAMJA_AUTOPILOT_URL
               value: {{ printf "https://%s-autopilot:%d" $fullname (int $root.Values.autopilot.port) | quote }}
