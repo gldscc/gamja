@@ -505,7 +505,15 @@ impl CasIndex {
     }
 
     /// Mark a drained slab retired in `O(K_slab)` and remove its `SlabUsage` from `slabs`.
+    ///
+    /// Callers must first close `slab_id` through the shared slab write-pin gate
+    /// ([`Self::begin_drain_slab`] for compaction, `try_close_unpinned_slab` for GC/healer
+    /// retirement) or run during `MetaWal` replay before any writer exists.
     pub fn mark_slab_retired(&self, slab_id: SlabId) {
+        debug_assert!(
+            !self.base_pins.slab_pinned(slab_id),
+            "retired slab {slab_id:?} under an in-flight write pin"
+        );
         let removed = self.slabs[slab_shard(slab_id)].write().remove(&slab_id);
         let Some(mut usage) = removed else {
             return;

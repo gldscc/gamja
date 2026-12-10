@@ -13,13 +13,16 @@
 //! and drains only through [`CasIndex::begin_drain_slab`], which waits for these pins, so a slab
 //! with an in-flight stripe can neither become `Draining` (failing publication after the durable
 //! frame and fencing `MetaWal`) nor be retired and physically unlinked under committed extents.
+//! GC/healer retirement ([`CasIndex::try_close_unpinned_slab`]) uses the same table and closes a
+//! slab only when no pin is held, without waiting, so drain and retire share one gate.
 //!
 //! Lock-ordering invariants:
 //! - `base_pins.state` may be held while taking `cas.entries[shard]` and `cas.slabs[slab_shard]`
 //!   reads (`base_pins -> entries -> slabs`).
-//! - Target-slab write pins: `SlabFabric::packer -> base_pins.state`. `begin_drain_slab` waits on
-//!   `base_pins.cv` holding neither `packer` nor `wal.state`, and pinned writers never wait for a
-//!   drainer, so the order is acyclic.
+//! - Target-slab write pins: `SlabFabric::packer -> base_pins.state -> cas.slabs`.
+//!   `begin_drain_slab` waits on `base_pins.cv` holding neither `packer` nor `wal.state`, and
+//!   pinned writers never wait for a drainer, so the order is acyclic. Retirement checks pins
+//!   under `packer` and never waits, returning instead.
 //! - `wal.state` is **NEVER** acquired while holding `base_pins.state`, and no thread ever waits
 //!   on `base_pins.cv` while holding `wal.state`, `cas.release_tokens`, `cas.entries`, or
 //!   `cas.slabs`.
@@ -72,6 +75,18 @@ impl BasePinTable {
             state.waiting_drainers -= 1;
         }
         f()
+    }
+
+    /// Non-waiting form of [`Self::wait_slab_unpinned_and`]: execute `f` under
+    /// `base_pins.state` only if no in-flight stripe or delta publication pins `slab_id`.
+    pub(super) fn if_slab_unpinned<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> Option<R> {
+        let state = self.state.lock();
+        (!state.pinned_slabs.contains_key(&slab_id)).then(f)
+    }
+
+    /// Whether an in-flight stripe or delta publication currently pins `slab_id`.
+    pub(super) fn slab_pinned(&self, slab_id: SlabId) -> bool {
+        self.state.lock().pinned_slabs.contains_key(&slab_id)
     }
 
     #[cfg(test)]
@@ -192,6 +207,24 @@ impl CasIndex {
             cas: self,
             slabs: Vec::new(),
         }
+    }
+
+    /// Retirement gate shared with [`CasIndex::begin_drain_slab`]: if no in-flight stripe or delta
+    /// publication pins `slab_id`, mark its usage `draining` under `base_pins.state` and return
+    /// `true`; otherwise return `false` without waiting. A closed slab can take no new pin (only
+    /// the packer's active slab or a freshly minted slab is write-pinned, and delta bases pin only
+    /// open slabs), so the caller may then retire it. Callers hold `SlabFabric::packer` and have
+    /// verified `slab_id` is not the active slab (`packer -> base_pins.state -> cas.slabs`).
+    pub(super) fn try_close_unpinned_slab(&self, slab_id: SlabId) -> bool {
+        self.base_pins
+            .if_slab_unpinned(slab_id, || {
+                if let Some(usage) = self.slabs[slab_shard(slab_id)].read().get(&slab_id) {
+                    usage
+                        .draining
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .is_some()
     }
 
     /// Whether `slab_id` is `Draining` or retired (absent slabs are fresh, hence open).

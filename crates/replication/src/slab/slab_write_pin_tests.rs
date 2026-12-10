@@ -5,6 +5,7 @@
 //! durable (the CAS publication then failed and fenced `MetaWal`), or drain, retire and physically
 //! unlink a slab whose packed stripe was not pinned yet, so the stripe later committed `Live`
 //! extents into unlinked shards. Remapped stripes must pin their freshly minted slab too.
+//! GC/healer retirement shares the same gate: a write-pinned slab is never retired.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -140,10 +141,19 @@ fn open_fabric(
     img: &std::path::Path,
     transport: Arc<dyn ShardTransport>,
 ) -> Result<SlabFabric> {
+    open_fabric_with_wal(block, img, transport, true)
+}
+
+fn open_fabric_with_wal(
+    block: &Arc<BlockTransport>,
+    img: &std::path::Path,
+    transport: Arc<dyn ShardTransport>,
+    meta_wal: bool,
+) -> Result<SlabFabric> {
     let target = target();
     let ring = block.open_or_format_disk(target.replica, img, 32 << 20, "disk-21")?;
     let mut cfg = SlabConfig::new(vec![target]);
-    cfg.meta_ring = Some(ring);
+    cfg.meta_ring = meta_wal.then_some(ring);
     cfg.cache_budget_bytes = 0;
     SlabFabric::new(cfg, transport)
 }
@@ -367,4 +377,76 @@ fn remapped_stripe_pins_its_fresh_slab_through_meta_wal_publication() -> Result<
     assert_eq!(reopened.cas.refcount_of(second_ptr.content_id), Some(1));
     assert_eq!(reopened.get(&second_ptr)?.as_ref(), second.as_slice());
     Ok(())
+}
+
+/// A writer holds a packed stripe for slab `S`; the packer rotates and GC/healer retirement of `S`
+/// runs before that stripe publishes. Retirement must skip `S` (`Ok(None)`) without closing it,
+/// the stripe must publish into `S` without fencing `MetaWal`, and a later retire succeeds.
+fn gc_retire_skips_write_pinned_slab(meta_wal: bool) -> Result<()> {
+    let dir = TempDir::new()?;
+    let img = dir.path().join("slab-retire-pin-race.img");
+    let (first, second, third) = (payload(9), payload(10), payload(11));
+    let block = Arc::new(BlockTransport::new());
+    let fabric = Arc::new(open_fabric_with_wal(
+        &block,
+        &img,
+        Arc::clone(&block) as Arc<dyn ShardTransport>,
+        meta_wal,
+    )?);
+    assert_eq!(fabric.wal.is_some(), meta_wal);
+    let first_ptr = fabric.put(&first)?;
+    let slab = first_ptr.slab_id;
+    fabric.release(&first_ptr)?;
+
+    let retired = Arc::new(Mutex::new(None));
+    let (hook_fabric, hook_retired) = (Arc::clone(&fabric), Arc::clone(&retired));
+    let second_ptr = with_before_commit_hook(
+        move |_| {
+            if hook_retired.lock().is_some() {
+                return;
+            }
+            assert_eq!(hook_fabric.seal_active_slab().expect("seal"), slab);
+            let outcome = hook_fabric
+                .retire_slab_for_gc(slab)
+                .expect("retire must not fail");
+            *hook_retired.lock() = Some(outcome.is_some());
+        },
+        || fabric.put(&second),
+    )?;
+    assert_eq!(
+        retired.lock().take(),
+        Some(false),
+        "GC retired the target slab of an in-flight, unpublished stripe"
+    );
+    assert_eq!(second_ptr.slab_id, slab, "the packed stripe commits to `S`");
+    assert!(fabric.directory().locate(slab).is_some(), "`S` stays live");
+    assert!(
+        !fabric.cas.slab_is_closed(slab),
+        "a skipped retire leaves `S` open"
+    );
+    assert!(!fabric.retired_slabs.read().contains(&slab));
+    assert_eq!(fabric.cas.refcount_of(second_ptr.content_id), Some(1));
+    assert_eq!(fabric.get(&second_ptr)?.as_ref(), second.as_slice());
+
+    // `MetaWal` is not fenced: a later write publishes normally.
+    let third_ptr = fabric.put(&third)?;
+    assert_eq!(fabric.get(&third_ptr)?.as_ref(), third.as_slice());
+
+    // Once the writer has published and `S` is empty again, a later pass retires it.
+    fabric.release(&second_ptr)?;
+    assert!(fabric.retire_slab_for_gc(slab)?.is_some());
+    assert!(fabric.directory().locate(slab).is_none());
+    assert!(fabric.retired_slabs.read().contains(&slab));
+    assert!(fabric.retire_slab_for_gc(slab)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn gc_retire_skips_write_pinned_slab_with_meta_wal() -> Result<()> {
+    gc_retire_skips_write_pinned_slab(true)
+}
+
+#[test]
+fn gc_retire_skips_write_pinned_slab_without_meta_wal() -> Result<()> {
+    gc_retire_skips_write_pinned_slab(false)
 }
