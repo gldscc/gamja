@@ -590,30 +590,10 @@ fn b8_enroll_retry_with_same_pubkey_is_idempotent_while_different_pubkey_fails_4
 
 #[test]
 fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use gamja_controller::enroll_k8s::{DEFAULT_K8S_ENROLL_AUDIENCE, K8sEnrollConfig};
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use pki::{generate_keypair_and_pop, now_secs};
-
-    fn b64url(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(n & 0x3f) as usize] as char);
-            }
-        }
-        out
-    }
 
     let dir = tempfile::tempdir()?;
     let (cfg, init) = build_single_node_cluster(dir.path(), "k8s-e2e-cluster")?;
@@ -626,8 +606,8 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
             "kty": "EC",
             "crv": "P-256",
             "kid": "k8s-e2e-1",
-            "x": b64url(&issuer_kp.pubkey_sec1[1..33]),
-            "y": b64url(&issuer_kp.pubkey_sec1[33..65]),
+            "x": URL_SAFE_NO_PAD.encode(&issuer_kp.pubkey_sec1[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&issuer_kp.pubkey_sec1[33..65]),
         }]
     })
     .to_string();

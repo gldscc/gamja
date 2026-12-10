@@ -1,26 +1,7 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use pki::generate_keypair_and_pop;
-
-fn b64url(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
 
 fn sign_k8s_jwt(
     kid: &str,
@@ -48,8 +29,8 @@ fn sign_k8s_jwt(
 
 fn test_issuer() -> (K8sEnrollConfig, EncodingKey) {
     let issuer_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("issuer keygen");
-    let x = b64url(&issuer_kp.pubkey_sec1[1..33]);
-    let y = b64url(&issuer_kp.pubkey_sec1[33..65]);
+    let x = URL_SAFE_NO_PAD.encode(&issuer_kp.pubkey_sec1[1..33]);
+    let y = URL_SAFE_NO_PAD.encode(&issuer_kp.pubkey_sec1[33..65]);
     let jwks = serde_json::json!({
         "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k8s-sa-1", "x": x, "y": y }]
     })
