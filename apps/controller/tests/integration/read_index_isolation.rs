@@ -10,6 +10,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct StopReadersOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopReadersOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn reader_stop_guard_signals_before_unwind_joins_readers() {
+    let stop = AtomicBool::new(false);
+    let reader_observed_stop = AtomicBool::new(false);
+    let failure = std::panic::catch_unwind(|| {
+        thread::scope(|scope| {
+            let _stop_readers = StopReadersOnDrop(&stop);
+            let _reader = scope.spawn(|| {
+                // Bound the regression itself even if the stop guard is broken.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                reader_observed_stop.store(stop.load(Ordering::Relaxed), Ordering::Relaxed);
+            });
+            panic!("injected write failure");
+        });
+    });
+    assert!(failure.is_err());
+    assert!(reader_observed_stop.load(Ordering::Relaxed));
+}
+
 #[test]
 fn concurrent_linearizable_reads_through_real_transport_preserve_raft_progress() {
     let tmp = tempfile::tempdir().unwrap();
@@ -39,6 +69,9 @@ fn concurrent_linearizable_reads_through_real_transport_preserve_raft_progress()
     let rejected_reads = Arc::new(AtomicUsize::new(0));
 
     thread::scope(|scope| {
+        // Drop within the scope closure, before thread::scope implicitly joins
+        // readers on unwind (e.g. when a leader write fails).
+        let stop_readers = StopReadersOnDrop(&stop);
         let mut readers = Vec::new();
         for i in 0..24 {
             let client = if i % 2 == 0 {
@@ -104,7 +137,7 @@ fn concurrent_linearizable_reads_through_real_transport_preserve_raft_progress()
             thread::sleep(Duration::from_millis(20));
         }
 
-        stop.store(true, Ordering::Relaxed);
+        drop(stop_readers);
         for reader in readers {
             reader.join().unwrap();
         }

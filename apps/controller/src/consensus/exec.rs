@@ -159,6 +159,13 @@ impl ConsensusExecutor {
     }
 
     fn ensure_workers_started(&self) -> Result<(), ConsensusExecError> {
+        self.ensure_workers_started_with(|idx| self.spawn_progress_worker(idx))
+    }
+
+    fn ensure_workers_started_with(
+        &self,
+        mut spawn: impl FnMut(usize) -> model::Result<SupervisedWorker>,
+    ) -> Result<(), ConsensusExecError> {
         if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -171,24 +178,25 @@ impl ConsensusExecutor {
                 "controller consensus executor stopped",
             ));
         }
-        for idx in 0..CONSENSUS_PROGRESS_WORKERS {
-            let shared = Arc::clone(&self.shared);
-            let name = format!("gamja-ctrl-cons-{}-{idx}", self.node_id);
-            let worker = SupervisedWorker::spawn_with_signal(
-                name,
-                self.shutdown_signal.clone(),
-                move |_signal| {
-                    progress_worker_loop(&shared);
-                    Ok(())
-                },
-            )
-            .map_err(|_| {
+        // Successful spawns already own their slots, even if a later spawn fails.
+        // Resume from the first missing slot on retry, under the same workers lock.
+        for idx in workers.len()..CONSENSUS_PROGRESS_WORKERS {
+            let worker = spawn(idx).map_err(|_| {
                 ConsensusExecError::Unavailable("failed to spawn consensus progress worker")
             })?;
             workers.push(worker);
         }
         self.started.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn spawn_progress_worker(&self, idx: usize) -> model::Result<SupervisedWorker> {
+        let shared = Arc::clone(&self.shared);
+        let name = format!("gamja-ctrl-cons-{}-{idx}", self.node_id);
+        SupervisedWorker::spawn_with_signal(name, self.shutdown_signal.clone(), move |_signal| {
+            progress_worker_loop(&shared);
+            Ok(())
+        })
     }
 
     pub(super) fn shutdown(&self) {
@@ -238,5 +246,69 @@ fn progress_worker_loop(shared: &ProgressShared) {
             // `ConsensusExecError::WorkerFailed`.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn partial_worker_startup_retries_only_missing_slots() {
+        let executor =
+            ConsensusExecutor::new("partial-startup".into(), DEFAULT_MAX_LINEARIZABLE_READS);
+
+        // Fail after two actual workers start, then fail again at the same slot,
+        // then fail after one more worker starts. None may duplicate existing slots.
+        for (failed_slot, expected_attempts) in
+            [(2, &[0, 1, 2][..]), (2, &[2][..]), (3, &[2, 3][..])]
+        {
+            let mut attempts = Vec::new();
+            let result = executor.ensure_workers_started_with(|idx| {
+                attempts.push(idx);
+                if idx == failed_slot {
+                    return Err(model::Error::ResourceExhausted(
+                        "injected spawn failure".into(),
+                    ));
+                }
+                executor.spawn_progress_worker(idx)
+            });
+            assert_eq!(
+                result,
+                Err(ConsensusExecError::Unavailable(
+                    "failed to spawn consensus progress worker"
+                ))
+            );
+            assert_eq!(attempts, expected_attempts);
+            assert_eq!(executor.workers.lock().len(), failed_slot);
+            assert!(!executor.started.load(Ordering::Acquire));
+        }
+
+        // Recover via the real task admission path and prove the pool is usable.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.run_consensus_progress("startup-recovery", || 42),
+        )
+        .await
+        .expect("consensus progress task must complete after startup recovery");
+        assert_eq!(result, Ok(42));
+        assert!(executor.started.load(Ordering::Acquire));
+        {
+            let workers = executor.workers.lock();
+            assert_eq!(workers.len(), CONSENSUS_PROGRESS_WORKERS);
+            for (idx, worker) in workers.iter().enumerate() {
+                assert_eq!(
+                    worker.name(),
+                    format!("gamja-ctrl-cons-partial-startup-{idx}")
+                );
+                assert!(!worker.is_finished());
+            }
+        }
+        executor
+            .ensure_workers_started_with(|_| panic!("completed pool must not spawn more workers"))
+            .unwrap();
+        executor.shutdown();
+        assert!(executor.workers.lock().is_empty());
     }
 }
