@@ -9,14 +9,11 @@ use contracts::table::{FilterExpr, Item, KeyScalar, QueryResp, ScanResp, TableKe
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeMap};
 
-const MAX_FILTER_SCAN_FACTOR: usize = 32;
-
 pub(crate) type KeyRangeBounds<'a> = (Cow<'a, [u8]>, Option<Vec<u8>>);
 
-/// Bounded page accumulator handling `limit`, filter evaluation cap, `FilterExpr`, and projection.
+/// Collects a page of items under a pre-filter evaluation budget.
 pub(crate) struct PageCollector<'a> {
     limit: usize,
-    eval_cap: usize,
     filter: Option<&'a CompiledFilter<'a>>,
     proj: Option<&'a CompiledProjection>,
     items: Vec<Item>,
@@ -31,10 +28,8 @@ impl<'a> PageCollector<'a> {
         filter: Option<&'a CompiledFilter<'a>>,
         proj: Option<&'a CompiledProjection>,
     ) -> Self {
-        let eval_cap = limit.saturating_mul(MAX_FILTER_SCAN_FACTOR).max(limit);
         Self {
             limit,
-            eval_cap,
             filter,
             proj,
             items: Vec::with_capacity(limit.min(128)),
@@ -44,29 +39,33 @@ impl<'a> PageCollector<'a> {
         }
     }
 
+    pub(crate) fn is_full(&self) -> bool {
+        self.scanned_count >= self.limit
+    }
+
     #[inline]
     pub(crate) fn has_budget(&mut self) -> bool {
-        if self.items.len() >= self.limit || self.scanned_count >= self.eval_cap {
+        if self.is_full() {
             self.has_more = true;
             return false;
         }
         true
     }
 
-    pub(crate) fn accept(&mut self, key: TableKey, item: Item) -> Result<bool> {
+    pub(crate) fn accept(&mut self, key: TableKey, item: Item) -> Result<()> {
         self.scanned_count += 1;
         self.last_key = Some(key);
         if let Some(f) = self.filter
             && !f.eval(&item)?
         {
-            return Ok(true);
+            return Ok(());
         }
         let projected = match self.proj {
             Some(p) => p.apply(&item)?,
             None => item,
         };
         self.items.push(projected);
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) fn into_query_resp(self) -> QueryResp {
@@ -78,9 +77,11 @@ impl<'a> PageCollector<'a> {
     }
 
     pub(crate) fn into_scan_resp(self) -> ScanResp {
+        // A full partition page can be followed by rows in a later partition.
+        let last_evaluated_key = if self.is_full() { self.last_key } else { None };
         ScanResp {
             items: self.items,
-            last_evaluated_key: if self.has_more { self.last_key } else { None },
+            last_evaluated_key,
             scanned_count: self.scanned_count,
         }
     }
@@ -193,4 +194,63 @@ pub(crate) fn pk_segment(pk_ord: &[u8], total_segments: u32) -> u32 {
     let bytes = digest.as_bytes();
     let val = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     val % total_segments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::table::AttributeValue;
+
+    #[test]
+    fn filtered_pages_count_rejected_items_and_keep_their_cursor() -> Result<()> {
+        let key = |n: &str| TableKey {
+            pk: KeyScalar::String(n.into()),
+            sk: None,
+        };
+        let candidates = [
+            (
+                key("1"),
+                BTreeMap::from([("active".into(), AttributeValue::Bool(true))]),
+            ),
+            (
+                key("2"),
+                BTreeMap::from([("active".into(), AttributeValue::Bool(false))]),
+            ),
+            (
+                key("3"),
+                BTreeMap::from([("active".into(), AttributeValue::Bool(true))]),
+            ),
+        ];
+
+        for (attribute, matches) in [("active", 1), ("missing", 0)] {
+            let expr = FilterExpr {
+                expression: format!("{attribute} = :yes"),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":yes".into(), AttributeValue::Bool(true))]),
+            };
+            let filter = CompiledFilter::compile(&expr)?;
+            let mut query = PageCollector::new(2, Some(&filter), None);
+            let mut scan = PageCollector::new(2, Some(&filter), None);
+
+            for (key, item) in &candidates {
+                if !query.has_budget() {
+                    break;
+                }
+                query.accept(key.clone(), item.clone())?;
+            }
+            for (key, item) in &candidates[..2] {
+                assert!(!scan.is_full());
+                scan.accept(key.clone(), item.clone())?;
+            }
+            assert!(scan.is_full());
+
+            let query = query.into_query_resp();
+            let scan = scan.into_scan_resp();
+            assert_eq!((query.scanned_count, query.items.len()), (2, matches));
+            assert_eq!(query.last_evaluated_key, Some(key("2")));
+            assert_eq!((scan.scanned_count, scan.items.len()), (2, matches));
+            assert_eq!(scan.last_evaluated_key, Some(key("2")));
+        }
+        Ok(())
+    }
 }

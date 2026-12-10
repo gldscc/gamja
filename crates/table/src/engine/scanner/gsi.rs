@@ -135,7 +135,8 @@ pub(super) fn execute_lsi_query(
                     sk: Some(lsi_sk),
                 },
                 item,
-            )
+            )?;
+            Ok(true)
         },
     )?;
 
@@ -189,7 +190,8 @@ pub(super) fn execute_gsi_query(
                     sk: gsi_sk,
                 },
                 item,
-            )
+            )?;
+            Ok(true)
         },
     )?;
 

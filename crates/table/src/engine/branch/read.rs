@@ -149,12 +149,10 @@ impl TableEngine {
                         return Ok(true);
                     }
                 }
-                if !page.has_budget() {
-                    return Ok(false);
-                }
                 let key = keys::decode_row_key(req.table_id, k)?;
                 let item = view.decode_row(&snap, self.slab_port().as_ref(), v)?;
-                page.accept(key, item)
+                page.accept(key, item)?;
+                Ok(!page.is_full())
             },
         )?;
 
@@ -193,7 +191,8 @@ fn scan_branch_primary(ctx: &BranchQueryCtx<'_>, page: &mut PageCollector<'_>) -
             }
             let key = keys::decode_row_key(ctx.req.table_id, k)?;
             let item = ctx.view.decode_row(ctx.snap, ctx.slab, v)?;
-            page.accept(key, item)
+            page.accept(key, item)?;
+            Ok(true)
         },
     )
 }
@@ -245,7 +244,8 @@ fn scan_branch_lsi(
                     sk: Some(lsi_sk),
                 },
                 item,
-            )
+            )?;
+            Ok(true)
         },
     )
 }
@@ -295,7 +295,8 @@ fn scan_branch_gsi(
                     sk: gsi_sk,
                 },
                 item,
-            )
+            )?;
+            Ok(true)
         },
     )
 }
