@@ -2,7 +2,8 @@
 //! Read-only and COW-branch-merged virtual POSIX metadata lookup and `readdir` traversal.
 
 use super::{MAX_MERGED_SCAN, decode_inode_id};
-use crate::{branch::BranchOverlayView, projection::keys};
+use crate::projection::keys;
+use branch::view::OverlaySnapshot;
 use contracts::files::FilesError;
 use contracts::unified_view::{
     ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
@@ -15,10 +16,10 @@ use volume::Store;
 const MAX_SCAN: usize = volume::tree::MAX_SCAN;
 
 /// Adapter unifying read-only snapshot access and copy-on-write branch overlay views so
-/// directory traversal and inode resolution share a single open handle (preventing N+1 opens).
+/// branch resolution, directory traversal, and inode resolution share a single pinned snapshot.
 enum ProjectionReader {
     ReadOnly(volume::Snapshot),
-    CowBranch(BranchOverlayView),
+    CowBranch(OverlaySnapshot<'static>),
 }
 
 struct DentryScanBatch {
@@ -31,7 +32,7 @@ impl ProjectionReader {
         match mode {
             ProjectionMode::ReadOnly => Ok(Self::ReadOnly(store.snapshot()?)),
             ProjectionMode::CowBranchOverlay { branch_id } => Ok(Self::CowBranch(
-                BranchOverlayView::open(Arc::clone(store), branch_id, None)?,
+                OverlaySnapshot::open(store, branch_id, None)?,
             )),
         }
     }
@@ -262,4 +263,268 @@ fn collect_dentries(reader: &ProjectionReader, prefix: &[u8]) -> Result<Vec<(Str
         cursor = batch.next_after;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Pool;
+    use crate::projection::overlay::{
+        OverlayRename, OverlayStoreContext, create_entry_overlay, rename_entry_overlay,
+        unlink_entry_overlay,
+    };
+    use contracts::{
+        branch::BranchId,
+        files::ROOT_INODE,
+        storage::{KvDurabilityPort, NoopKvDurabilityPort},
+        unified_view::{
+            CreateProjectionReq, MountProjectionSpec, ProjectedSourceObject, ProjectionRbacScope,
+            ProjectionSource,
+        },
+    };
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use volume::Limits;
+
+    fn test_cow_projection(
+        pool: &Pool,
+        id: &str,
+        branch: &str,
+        names: &[&str],
+    ) -> Result<ProjectionRef> {
+        pool.projection_store()
+            .create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+                projection_id: ProjectionId::parse(id)?,
+                export_path: format!("/{id}"),
+                source: ProjectionSource::S3Bucket {
+                    bucket: "b".into(),
+                    prefix: "p/".into(),
+                },
+                mode: ProjectionMode::CowBranchOverlay {
+                    branch_id: BranchId::parse(branch)?,
+                },
+                rbac: ProjectionRbacScope {
+                    owner_principal: "alice".into(),
+                    allowed_principals: Vec::new(),
+                    allow_read_roles: Vec::new(),
+                    allow_write_roles: Vec::new(),
+                    read_only_for_non_owners: true,
+                },
+                entries: names
+                    .iter()
+                    .map(|name| ProjectedSourceObject {
+                        logical_path: (*name).to_owned(),
+                        size_bytes: 0,
+                        chunks: Vec::new(),
+                    })
+                    .collect(),
+            }))
+    }
+
+    #[test]
+    fn cow_lookup_and_listing_pin_one_snapshot_across_interleaved_unlink_and_rename() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let pool = Pool::create_image(
+            dir.path().join("cow-pinned-read.img"),
+            64 << 20,
+            Limits::default(),
+        )?;
+        let store = pool.raw_store();
+        let durability: Arc<dyn KvDurabilityPort> = Arc::new(NoopKvDurabilityPort);
+        let record = test_cow_projection(
+            &pool,
+            "cow-pinned-read",
+            "cow-pinned-read-b1",
+            &["alpha.txt", "beta.txt", "gamma.txt"],
+        )?;
+
+        // 1. Lookup interleaving: open reader, resolve dentry, then unlink & rename before inode load.
+        let lookup_reader = ProjectionReader::open(&store, &record.mode)?;
+        assert_eq!(store.activity().read_views, 1);
+        let alpha_dkey = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "alpha.txt")?;
+        let beta_dkey = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "beta.txt")?;
+        let alpha_id = decode_inode_id(&lookup_reader.get(&alpha_dkey)?.ok_or(Error::NotFound)?)?;
+        let beta_id = decode_inode_id(&lookup_reader.get(&beta_dkey)?.ok_or(Error::NotFound)?)?;
+
+        // 2. Listing interleaving: open a second pinned reader and scan dentries BEFORE mutations.
+        let list_reader = ProjectionReader::open(&store, &record.mode)?;
+        assert_eq!(store.activity().read_views, 2);
+        let prefix = keys::proj_dentry_prefix(&record.projection_id, ROOT_INODE);
+        let scanned_all = collect_dentries(&list_reader, &prefix)?;
+        assert_eq!(scanned_all.len(), 3);
+        let (page_ids, page_eof) = collect_dentries_page(&list_reader, &prefix, None, 2)?;
+        assert_eq!(page_ids.len(), 2);
+        assert!(!page_eof);
+
+        // Mutate concurrently in the branch overlay: unlink alpha.txt and rename beta.txt -> delta.txt.
+        let ctx = OverlayStoreContext {
+            store: &store,
+            durability: &durability,
+        };
+        unlink_entry_overlay(ctx, &record, ROOT_INODE, "alpha.txt")?;
+        rename_entry_overlay(
+            ctx,
+            &record,
+            OverlayRename {
+                src_parent: ROOT_INODE,
+                src_name: "beta.txt",
+                dst_parent: ROOT_INODE,
+                dst_name: "delta.txt",
+            },
+            201,
+        )?;
+
+        // Both pinned readers still resolve the coherent pre-mutation inodes without NotFound or torn names.
+        let alpha_inode = lookup_reader.load_inode(&record.projection_id, alpha_id)?;
+        let beta_inode = lookup_reader.load_inode(&record.projection_id, beta_id)?;
+        assert_eq!(alpha_inode.name, "alpha.txt");
+        assert_eq!(beta_inode.name, "beta.txt");
+
+        let mut listed_names = Vec::with_capacity(scanned_all.len());
+        for (dentry_name, child_id) in &scanned_all {
+            let inode = list_reader.load_inode(&record.projection_id, *child_id)?;
+            assert_eq!(inode.name, *dentry_name);
+            listed_names.push(inode.name);
+        }
+        assert_eq!(listed_names, vec!["alpha.txt", "beta.txt", "gamma.txt"]);
+
+        let page_names: Vec<String> = page_ids
+            .iter()
+            .map(|id| Ok(list_reader.load_inode(&record.projection_id, *id)?.name))
+            .collect::<Result<_>>()?;
+        assert_eq!(page_names, vec!["alpha.txt", "beta.txt"]);
+
+        // Second page on the same pinned reader still observes gamma.txt (not delta.txt).
+        let after_key = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "beta.txt")?;
+        let (tail_ids, tail_eof) =
+            collect_dentries_page(&list_reader, &prefix, Some(&after_key), 2)?;
+        assert!(tail_eof);
+        let tail_names: Vec<String> = tail_ids
+            .iter()
+            .map(|id| Ok(list_reader.load_inode(&record.projection_id, *id)?.name))
+            .collect::<Result<_>>()?;
+        assert_eq!(tail_names, vec!["gamma.txt"]);
+
+        drop(list_reader);
+        drop(lookup_reader);
+        assert_eq!(store.activity().read_views, 0);
+
+        // Fresh lookups and listings observe the coherent post-mutation state.
+        assert!(matches!(
+            lookup_child(&store, &record, ROOT_INODE, "alpha.txt"),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            lookup_child(&store, &record, ROOT_INODE, "beta.txt"),
+            Err(Error::NotFound)
+        ));
+        let delta = lookup_child(&store, &record, ROOT_INODE, "delta.txt")?;
+        assert_eq!(delta.name, "delta.txt");
+        let post_names: Vec<String> = list_dir(&store, &record, ROOT_INODE)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(post_names, vec!["delta.txt", "gamma.txt"]);
+        let post_page = list_dir_page(&store, &record, ROOT_INODE, None, 10)?;
+        assert!(post_page.eof);
+        assert_eq!(
+            post_page
+                .entries
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>(),
+            vec!["delta.txt", "gamma.txt"]
+        );
+        assert_eq!(store.activity().read_views, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cow_concurrent_lookup_and_listing_return_coherent_views_under_mutation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = Pool::create_image(
+            dir.path().join("cow-concurrent-read.img"),
+            64 << 20,
+            Limits::default(),
+        )?;
+        let store = pool.raw_store();
+        let durability: Arc<dyn KvDurabilityPort> = Arc::new(NoopKvDurabilityPort);
+        let record = test_cow_projection(
+            &pool,
+            "cow-concurrent-read",
+            "cow-concurrent-read-b1",
+            &["stable.txt"],
+        )?;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_store = Arc::clone(&store);
+        let writer_durability = Arc::clone(&durability);
+        let writer_record = record.clone();
+        let writer_done = Arc::clone(&done);
+
+        let writer = std::thread::spawn(move || -> Result<()> {
+            let ctx = OverlayStoreContext {
+                store: &writer_store,
+                durability: &writer_durability,
+            };
+            for i in 0..32u64 {
+                create_entry_overlay(
+                    ctx,
+                    &writer_record,
+                    ROOT_INODE,
+                    "ephemeral-a.txt",
+                    ProjectedInodeKind::File,
+                    0o644,
+                    100 + i,
+                )?;
+                rename_entry_overlay(
+                    ctx,
+                    &writer_record,
+                    OverlayRename {
+                        src_parent: ROOT_INODE,
+                        src_name: "ephemeral-a.txt",
+                        dst_parent: ROOT_INODE,
+                        dst_name: "ephemeral-b.txt",
+                    },
+                    200 + i,
+                )?;
+                unlink_entry_overlay(ctx, &writer_record, ROOT_INODE, "ephemeral-b.txt")?;
+            }
+            writer_done.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        while !done.load(Ordering::Acquire) {
+            for target in ["ephemeral-a.txt", "ephemeral-b.txt", "stable.txt"] {
+                match lookup_child(&store, &record, ROOT_INODE, target) {
+                    Ok(inode) => assert_eq!(inode.name, target),
+                    Err(Error::NotFound) if target != "stable.txt" => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            let entries = list_dir(&store, &record, ROOT_INODE)?;
+            let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains("stable.txt"));
+            assert_eq!(names.len(), entries.len());
+            assert!(
+                !(names.contains("ephemeral-a.txt") && names.contains("ephemeral-b.txt")),
+                "torn rename visible in list_dir: {names:?}"
+            );
+
+            let page = list_dir_page(&store, &record, ROOT_INODE, None, 10)?;
+            assert!(page.eof);
+            let page_names: HashSet<&str> = page.entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(page_names.contains("stable.txt"));
+            assert!(
+                !(page_names.contains("ephemeral-a.txt") && page_names.contains("ephemeral-b.txt")),
+                "torn rename visible in list_dir_page: {page_names:?}"
+            );
+        }
+
+        writer.join().expect("writer thread panicked")?;
+        assert_eq!(store.activity().read_views, 0);
+        Ok(())
+    }
 }
