@@ -60,6 +60,7 @@ pub struct Authority {
     pub(crate) authorizer: Arc<authz::Authorizer>,
     pub(crate) last_security_sync_ms: Arc<AtomicU64>,
     pub(crate) master: Zeroizing<[u8; 32]>,
+    pub(crate) policy_gens: records::PolicyGenerations,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
     pub(crate) attempts: [CachePadded<Mutex<cache::Attempts>>; ATTEMPT_SHARDS],
@@ -82,8 +83,8 @@ impl Authority {
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
-        let master = records::initialize(records.clone(), config.limits).await?;
-        Self::assemble(tables, config, records, master).await
+        let (master, policy_gens) = records::initialize(records.clone(), config.limits).await?;
+        Self::assemble(tables, config, records, master, policy_gens).await
     }
 
     /// Stateless-gateway verifier boot: never writes `_gamja.auth.sessions` (no master/counter
@@ -100,7 +101,14 @@ impl Authority {
         }
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let master = records::load_master(records.clone()).await?;
-        Self::assemble(tables, config, records, master).await
+        Self::assemble(
+            tables,
+            config,
+            records,
+            master,
+            records::PolicyGenerations::readonly(),
+        )
+        .await
     }
 
     async fn assemble(
@@ -108,6 +116,7 @@ impl Authority {
         mut config: Config,
         records: AuthTable,
         master: [u8; 32],
+        policy_gens: records::PolicyGenerations,
     ) -> Result<Arc<Self>> {
         let idp_oidc = Arc::new(oidc::IdpOidcStore::new(tables.clone()));
         let idp_directory = Arc::new(scim::IdpDirectoryStore::new(tables.clone()));
@@ -185,6 +194,7 @@ impl Authority {
             authorizer,
             last_security_sync_ms,
             master: Zeroizing::new(master),
+            policy_gens,
             requests: Arc::new(Semaphore::new(REQUEST_SLOTS as usize)),
             argon: Arc::new(Semaphore::new(ARGON_SLOTS as usize)),
             attempts: std::array::from_fn(|_| {

@@ -1055,20 +1055,23 @@ async fn exact_capacity_limits_expiry_restart_and_failover() -> Result<()> {
 #[tokio::test]
 async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants() -> Result<()> {
     let table = Arc::new(ShardedMemTable::default());
-    let auth = Authority::new(table.into_client(), test_cfg(17, 4, 4)).await?;
+    let old_auth = Authority::new(table.into_client(), test_cfg(17, 4, 4)).await?;
+    assert_eq!(old_auth.policy_generation(Kind::Session), 1);
     let future = crate::now()? + 3600;
 
     let mut keys = Vec::new();
     for i in 0..17usize {
         let id = format!("cr_{i:02}");
         let key = format!("auth/v1/session/{id}");
-        auth.create_counted(Kind::Session, key.clone(), &rec(&id, future), 17)
+        old_auth
+            .create_counted(Kind::Session, key.clone(), &rec(&id, future), 17)
             .await?;
         keys.push(key);
     }
 
-    // Overlap 4 concurrent Authority::new startups lowering limit 17 -> 10 with concurrent
-    // deletes (draining 17 -> 12, still above limit 10) and concurrent create probes.
+    // Phase 1: Overlap 4 concurrent Authority::new startups lowering limit 17 -> 10 with
+    // concurrent deletes (draining 17 -> 12, still above limit 10 but below old limit 17)
+    // AND concurrent stale admission writers from `old_auth` (limit 17, gen 1).
     let mut boot_handles = Vec::new();
     for _ in 0..4usize {
         let client = table.into_client();
@@ -1078,7 +1081,7 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
     }
 
     let drain_keys: Vec<String> = keys.drain(..5).collect();
-    let delete_auth = Arc::clone(&auth);
+    let delete_auth = Arc::clone(&old_auth);
     let delete_handle = tokio::spawn(async move {
         for key in drain_keys {
             let (_, raw) = delete_auth
@@ -1092,8 +1095,10 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
         Ok::<(), Error>(())
     });
 
+    let mut booted_new = Vec::new();
     for handle in boot_handles {
         let booted = handle.await.expect("boot task panicked")?;
+        assert_eq!(booted.policy_generation(Kind::Session), 2);
         // With >= 12 sessions live against new limit 10, every create MUST fail closed.
         assert!(matches!(
             booted
@@ -1106,17 +1111,197 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
                 .await,
             Err(Error::ResourceExhausted(_))
         ));
+        booted_new.push(booted);
     }
     delete_handle.await.expect("delete task panicked")?;
 
-    let final_auth = Authority::new(table.into_client(), test_cfg(10, 4, 4)).await?;
-    let stripes = final_auth.load_stripes(Kind::Session).await?;
-    assert!(stripes.iter().all(|s| s.draining && s.limit == 10));
-    assert_eq!(total_stripe_count(&final_auth, Kind::Session).await?, 12);
-    assert_eq!(live_record_count(&final_auth, Kind::Session).await?, 12);
+    // Stale live authority (`limit=17, gen=1`) sees total=12 < 17, but MUST be rejected
+    // fail-closed and MUST NOT rewrite the persisted `(lim=10, draining=true, gen=2)` policy.
+    for i in 0..4usize {
+        assert!(matches!(
+            old_auth
+                .create_counted(
+                    Kind::Session,
+                    format!("auth/v1/session/stale_during_drain_{i}"),
+                    &rec("stale", future),
+                    17
+                )
+                .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    let current_new = Arc::clone(&booted_new[0]);
+    let stripes = current_new.load_stripes(Kind::Session).await?;
+    assert!(
+        stripes
+            .iter()
+            .all(|s| s.draining && s.limit == 10 && s.generation == 2)
+    );
+    assert_eq!(total_stripe_count(&current_new, Kind::Session).await?, 12);
+    assert_eq!(live_record_count(&current_new, Kind::Session).await?, 12);
     assert_eq!(
         table.assert_replica_parity_and_row_count()?,
         EXPECTED_BASE_ROWS + 12
+    );
+
+    // Phase 2: Drain below 10 (12 -> 9). Stale writer must still be rejected before and after
+    // drain-exit; normal drain-exit reconciliation must preserve `(lim=10, gen=2)`.
+    for key in keys.drain(..3) {
+        let (_, raw) = current_new
+            .json::<TestRecord>(key.clone())
+            .await?
+            .expect("session exists");
+        current_new
+            .delete_counted(Kind::Session, &key, &raw)
+            .await?;
+    }
+    assert_eq!(total_stripe_count(&current_new, Kind::Session).await?, 9);
+
+    assert!(matches!(
+        old_auth
+            .create_counted(
+                Kind::Session,
+                "auth/v1/session/stale_before_exit".into(),
+                &rec("stale_before_exit", future),
+                17
+            )
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    let still_draining = current_new.load_stripes(Kind::Session).await?;
+    assert!(
+        still_draining
+            .iter()
+            .all(|s| s.draining && s.limit == 10 && s.generation == 2)
+    );
+
+    let replacement = "auth/v1/session/drain_exit_replacement".to_owned();
+    current_new
+        .create_counted(
+            Kind::Session,
+            replacement.clone(),
+            &rec("drain_exit_replacement", future),
+            10,
+        )
+        .await?;
+    keys.push(replacement);
+    let after_exit = current_new.load_stripes(Kind::Session).await?;
+    assert!(
+        after_exit
+            .iter()
+            .all(|s| !s.draining && s.limit == 10 && s.generation == 2)
+    );
+    assert!(matches!(
+        booted_new[1]
+            .create_counted(
+                Kind::Session,
+                "auth/v1/session/peer_over_10".into(),
+                &rec("peer_over_10", future),
+                10
+            )
+            .await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        old_auth
+            .create_counted(
+                Kind::Session,
+                "auth/v1/session/stale_after_exit".into(),
+                &rec("stale_after_exit", future),
+                17
+            )
+            .await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Phase 3: Raise limit back to 17 (`gen=3`). BOTH `current_new` (`lim=10, gen=2`) AND
+    // `old_auth` (`lim=17, gen=1` — same numeric limit, stale generation!) MUST be rejected.
+    let raised = Authority::new(table.into_client(), test_cfg(17, 4, 4)).await?;
+    assert_eq!(raised.policy_generation(Kind::Session), 3);
+    assert!(matches!(
+        current_new
+            .create_counted(
+                Kind::Session,
+                "auth/v1/session/stale_gen2".into(),
+                &rec("stale_gen2", future),
+                10
+            )
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        old_auth
+            .create_counted(
+                Kind::Session,
+                "auth/v1/session/stale_gen1_same_limit".into(),
+                &rec("stale_gen1_same_limit", future),
+                17
+            )
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    let eleventh = "auth/v1/session/gen3_eleventh".to_owned();
+    raised
+        .create_counted(
+            Kind::Session,
+            eleventh.clone(),
+            &rec("gen3_eleventh", future),
+            17,
+        )
+        .await?;
+    keys.push(eleventh);
+    assert_eq!(total_stripe_count(&raised, Kind::Session).await?, 11);
+    assert_eq!(live_record_count(&raised, Kind::Session).await?, 11);
+
+    // Phase 4: Overlapping startups with differing configurations (10 vs 17) racing concurrently.
+    // Exactly one persisted `(durable_limit, durable_gen)` wins; every instance from any other
+    // generation is rejected fail-closed and cannot rewrite the policy.
+    let mut mixed_handles = Vec::new();
+    for (idx, lim) in [10u64, 17, 10, 17].into_iter().enumerate() {
+        let client = table.into_client();
+        mixed_handles.push(tokio::spawn(async move {
+            let auth = Authority::new(client, test_cfg(lim, 4, 4)).await?;
+            Ok::<(usize, u64, Arc<Authority>), Error>((idx, lim, auth))
+        }));
+    }
+    let mut mixed = Vec::new();
+    for handle in mixed_handles {
+        mixed.push(handle.await.expect("mixed boot task panicked")?);
+    }
+    let final_stripes = raised.load_stripes(Kind::Session).await?;
+    let final_policy = durable_policy(&final_stripes)?.expect("consistent final policy");
+    let durable_limit = final_policy.limit;
+    let durable_gen = final_policy.generation;
+    assert!(durable_gen >= 3);
+    for (idx, lim, auth) in &mixed {
+        let inst_gen = auth.policy_generation(Kind::Session);
+        if *lim != durable_limit || inst_gen != durable_gen {
+            assert!(
+                matches!(
+                    auth.create_counted(
+                        Kind::Session,
+                        format!("auth/v1/session/mixed_stale_{idx}"),
+                        &rec("mixed_stale", future),
+                        *lim
+                    )
+                    .await,
+                    Err(Error::Conflict(_))
+                ),
+                "stale mixed instance idx={idx} (lim={lim}, gen={inst_gen}) must be rejected against durable (lim={durable_limit}, gen={durable_gen})"
+            );
+        }
+    }
+    let after_probes = raised.load_stripes(Kind::Session).await?;
+    assert_eq!(
+        durable_policy(&after_probes)?,
+        durable_policy(&final_stripes)?
+    );
+    assert_eq!(total_stripe_count(&raised, Kind::Session).await?, 11);
+    assert_eq!(live_record_count(&raised, Kind::Session).await?, 11);
+    assert_eq!(
+        table.assert_replica_parity_and_row_count()?,
+        EXPECTED_BASE_ROWS + 11
     );
     Ok(())
 }
@@ -1205,6 +1390,37 @@ async fn incompatible_existing_state_is_refused_at_initialization() -> Result<()
         );
     }
 
+    // Case 3b: Existing MASTER + stripe row missing `policy_gen` metadata.
+    {
+        let table = Arc::new(ShardedMemTable::default());
+        let _auth = Authority::new(table.into_client(), test_cfg(10, 4, 4)).await?;
+        let table_id = table.session_table_id()?;
+        table.put_item(&PutItemReq {
+            table_id,
+            item: BTreeMap::from([
+                (
+                    "pk".to_owned(),
+                    AttributeValue::S(stripe_pk(Kind::Session, 0)),
+                ),
+                ("sk".to_owned(), AttributeValue::S("v1".to_owned())),
+                ("cnt".to_owned(), AttributeValue::N("0".to_owned())),
+                ("lim".to_owned(), AttributeValue::N("10".to_owned())),
+                ("draining".to_owned(), AttributeValue::N("0".to_owned())),
+            ]),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+
+        let err = Authority::new(table.into_client(), test_cfg(10, 4, 4))
+            .await
+            .err()
+            .expect("stripe missing policy_gen metadata must be refused");
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
     // Case 4: Orphaned counter stripe present without MASTER.
     {
         let table = Arc::new(ShardedMemTable::default());
@@ -1213,7 +1429,11 @@ async fn incompatible_existing_state_is_refused_at_initialization() -> Result<()
             crate::table_store::AuthTableKind::Sessions,
         );
         auth_table.apply_with_counters(
-            &[CounterStripeUpdate::init(stripe_pk(Kind::Session, 0), 10)],
+            &[CounterStripeUpdate::init(
+                stripe_pk(Kind::Session, 0),
+                10,
+                INITIAL_POLICY_GENERATION,
+            )],
             &[],
         )?;
 
@@ -1314,34 +1534,58 @@ fn stripe_caps_and_reconcile_preserve_exact_totals() -> Result<()> {
         assert_eq!(cap_sum, limit);
     }
 
-    let make_stripes = |counts: [u64; COUNTER_STRIPES], old_limit: u64, draining: bool| {
-        counts.map(|count| CounterStripeState {
-            count,
-            limit: old_limit,
-            draining,
-        })
-    };
+    let make_stripes =
+        |counts: [u64; COUNTER_STRIPES], old_limit: u64, draining: bool, generation: u64| {
+            counts.map(|count| CounterStripeState {
+                count,
+                limit: old_limit,
+                draining,
+                generation,
+            })
+        };
 
-    for (initial, new_limit) in [
+    for (initial, new_limit, expected_gen) in [
         (
-            make_stripes([10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 16, false),
+            make_stripes(
+                [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                16,
+                false,
+                1,
+            ),
             10u64,
+            2u64,
         ),
         (
-            make_stripes([10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5], 16, false),
+            make_stripes(
+                [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
+                16,
+                false,
+                1,
+            ),
             12u64,
+            2u64,
         ),
         (
-            make_stripes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4], 16, true),
+            make_stripes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4], 4, true, 2),
             4u64,
+            2u64,
         ),
         (
-            make_stripes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 16, false),
+            make_stripes(
+                [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                16,
+                false,
+                1,
+            ),
             0u64,
+            2u64,
         ),
-        (make_stripes([0; COUNTER_STRIPES], 16, true), 0u64),
+        (make_stripes([0; COUNTER_STRIPES], 16, true, 3), 0u64, 4u64),
     ] {
-        let updates = plan_reconcile(Kind::Session, &initial, new_limit)?;
+        let policy = durable_policy(&initial)?.expect("consistent test policy");
+        let (target_gen, updates) =
+            plan_policy_transition(Kind::Session, &initial, policy, new_limit)?;
+        assert_eq!(target_gen, expected_gen);
         assert_eq!(updates.len(), COUNTER_STRIPES);
         let mut pks = BTreeSet::new();
         let mut after = initial;
@@ -1363,7 +1607,31 @@ fn stripe_caps_and_reconcile_preserve_exact_totals() -> Result<()> {
         }
         let total = sum_stripes(&after)?;
         assert_eq!(sum_stripes(&initial)?, total);
-        assert!(is_valid_for_limit(&after, new_limit, total));
+        assert!(is_valid_for_policy(&after, new_limit, target_gen, total));
     }
+
+    // Drain-exit reconciliation preserves `(limit, generation)` and rejects stale callers.
+    let draining = make_stripes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3], 4, true, 2);
+    assert!(matches!(
+        plan_drain_exit(Kind::Session, &draining, 16, 1),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        plan_drain_exit(Kind::Session, &draining, 4, 1),
+        Err(Error::Conflict(_))
+    ));
+    let exit_updates = plan_drain_exit(Kind::Session, &draining, 4, 2)?;
+    assert_eq!(exit_updates.len(), COUNTER_STRIPES);
+    let mut after_exit = draining;
+    for update in &exit_updates {
+        let CounterStripeUpdate::Reconcile { pk, target, .. } = update else {
+            panic!("expected Reconcile update");
+        };
+        let idx = (0..COUNTER_STRIPES)
+            .find(|&s| stripe_pk(Kind::Session, s) == *pk)
+            .unwrap();
+        after_exit[idx] = *target;
+    }
+    assert!(is_valid_for_policy(&after_exit, 4, 2, 3));
     Ok(())
 }

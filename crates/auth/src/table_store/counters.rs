@@ -12,6 +12,9 @@ const COUNTER_SK: &str = "v1";
 const COUNTER_ATTR: &str = "cnt";
 const LIMIT_ATTR: &str = "lim";
 const DRAINING_ATTR: &str = "draining";
+const POLICY_GEN_ATTR: &str = "policy_gen";
+
+pub(crate) const INITIAL_POLICY_GENERATION: u64 = 1;
 
 /// Durable per-stripe counter and quota-transition state stored on `(pk, sk = "v1")`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +22,7 @@ pub(crate) struct CounterStripeState {
     pub count: u64,
     pub limit: u64,
     pub draining: bool,
+    pub generation: u64,
 }
 
 impl CounterStripeState {
@@ -34,18 +38,23 @@ impl CounterStripeState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CounterStripeUpdate {
     /// Fresh-boot creation of a stripe row (`attribute_not_exists(pk)`).
-    Init { pk: String, limit: u64 },
+    Init {
+        pk: String,
+        limit: u64,
+        generation: u64,
+    },
     /// Fast-path / slow-path admission increment:
-    /// `ADD cnt 1` conditioned on `cnt <= max_pre AND lim = limit AND draining = 0`.
+    /// `ADD cnt 1` conditioned on `cnt <= max_pre AND lim = limit AND draining = 0 AND policy_gen = generation`.
     Increment {
         pk: String,
         max_pre: u64,
         limit: u64,
+        generation: u64,
     },
     /// Release decrement: `ADD cnt -1` conditioned on `cnt >= 1`.
     Decrement { pk: String },
     /// Exact CAS transition for quota reconciliation across all stripes of a kind.
-    /// Unchanged stripes emit a `ConditionCheck` verifying exact `(cnt, lim, draining)`.
+    /// Unchanged stripes emit a `ConditionCheck` verifying exact `(cnt, lim, draining, policy_gen)`.
     Reconcile {
         pk: String,
         expected: CounterStripeState,
@@ -54,18 +63,25 @@ pub(crate) enum CounterStripeUpdate {
 }
 
 impl CounterStripeUpdate {
-    pub(crate) fn init(pk: impl Into<String>, limit: u64) -> Self {
+    pub(crate) fn init(pk: impl Into<String>, limit: u64, generation: u64) -> Self {
         Self::Init {
             pk: pk.into(),
             limit,
+            generation,
         }
     }
 
-    pub(crate) fn increment(pk: impl Into<String>, max_pre: u64, limit: u64) -> Self {
+    pub(crate) fn increment(
+        pk: impl Into<String>,
+        max_pre: u64,
+        limit: u64,
+        generation: u64,
+    ) -> Self {
         Self::Increment {
             pk: pk.into(),
             max_pre,
             limit,
+            generation,
         }
     }
 
@@ -100,7 +116,11 @@ impl AuthTable {
         update: &CounterStripeUpdate,
     ) -> TransactWriteAction {
         match update {
-            CounterStripeUpdate::Init { pk, limit } => TransactWriteAction::Put {
+            CounterStripeUpdate::Init {
+                pk,
+                limit,
+                generation,
+            } => TransactWriteAction::Put {
                 table_id,
                 item: BTreeMap::from([
                     ("pk".to_owned(), AttributeValue::S(pk.clone())),
@@ -108,6 +128,10 @@ impl AuthTable {
                     (COUNTER_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
                     (LIMIT_ATTR.to_owned(), AttributeValue::N(limit.to_string())),
                     (DRAINING_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
+                    (
+                        POLICY_GEN_ATTR.to_owned(),
+                        AttributeValue::N(generation.to_string()),
+                    ),
                 ]),
                 condition: Some(ConditionExpr {
                     expression: "attribute_not_exists(pk)".to_owned(),
@@ -115,7 +139,12 @@ impl AuthTable {
                     expr_attr_values: BTreeMap::new(),
                 }),
             },
-            CounterStripeUpdate::Increment { pk, max_pre, limit } => TransactWriteAction::Update {
+            CounterStripeUpdate::Increment {
+                pk,
+                max_pre,
+                limit,
+                generation,
+            } => TransactWriteAction::Update {
                 table_id,
                 key: Self::counter_key(pk),
                 update: UpdateExpr {
@@ -128,13 +157,14 @@ impl AuthTable {
                 },
                 condition: Some(ConditionExpr {
                     expression: format!(
-                        "{COUNTER_ATTR} <= :max AND {LIMIT_ATTR} = :lim AND {DRAINING_ATTR} = :zero"
+                        "{COUNTER_ATTR} <= :max AND {LIMIT_ATTR} = :lim AND {DRAINING_ATTR} = :zero AND {POLICY_GEN_ATTR} = :gen"
                     ),
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: BTreeMap::from([
                         (":max".to_owned(), AttributeValue::N(max_pre.to_string())),
                         (":lim".to_owned(), AttributeValue::N(limit.to_string())),
                         (":zero".to_owned(), AttributeValue::N("0".to_owned())),
+                        (":gen".to_owned(), AttributeValue::N(generation.to_string())),
                     ]),
                 }),
             },
@@ -165,7 +195,7 @@ impl AuthTable {
             } => {
                 let condition = ConditionExpr {
                     expression: format!(
-                        "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain"
+                        "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain AND {POLICY_GEN_ATTR} = :exp_gen"
                     ),
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: BTreeMap::from([
@@ -181,6 +211,10 @@ impl AuthTable {
                             ":exp_drain".to_owned(),
                             AttributeValue::N(expected.draining_num().to_owned()),
                         ),
+                        (
+                            ":exp_gen".to_owned(),
+                            AttributeValue::N(expected.generation.to_string()),
+                        ),
                     ]),
                 };
                 if expected == target {
@@ -195,7 +229,7 @@ impl AuthTable {
                         key: Self::counter_key(pk),
                         update: UpdateExpr {
                             expression: format!(
-                                "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain"
+                                "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain, {POLICY_GEN_ATTR} = :gen"
                             ),
                             expr_attr_names: BTreeMap::new(),
                             expr_attr_values: BTreeMap::from([
@@ -210,6 +244,10 @@ impl AuthTable {
                                 (
                                     ":drain".to_owned(),
                                     AttributeValue::N(target.draining_num().to_owned()),
+                                ),
+                                (
+                                    ":gen".to_owned(),
+                                    AttributeValue::N(target.generation.to_string()),
                                 ),
                             ]),
                         },
@@ -290,7 +328,7 @@ impl AuthTable {
                         keys: pending,
                         consistent_read: true,
                         projection_expr: Some(format!(
-                            "pk, {COUNTER_ATTR}, {LIMIT_ATTR}, {DRAINING_ATTR}"
+                            "pk, {COUNTER_ATTR}, {LIMIT_ATTR}, {DRAINING_ATTR}, {POLICY_GEN_ATTR}"
                         )),
                         expr_attr_names: BTreeMap::new(),
                     }],
@@ -343,12 +381,19 @@ impl AuthTable {
                 ));
             }
         };
+        let generation = Self::take_u64_attr(&mut item, POLICY_GEN_ATTR)?;
+        if generation < INITIAL_POLICY_GENERATION {
+            return Err(Error::Corruption(
+                "auth counter stripe has invalid 'policy_gen' state".into(),
+            ));
+        }
         Ok((
             pk,
             CounterStripeState {
                 count,
                 limit,
                 draining,
+                generation,
             },
         ))
     }

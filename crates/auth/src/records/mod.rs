@@ -1,7 +1,8 @@
 use crate::{
     AuthSessionLimits, Authority,
     table_store::{
-        AuthRecordMutation, AuthTable, CounterStripeState, CounterStripeUpdate, RecordCondition,
+        AuthRecordMutation, AuthTable, CounterStripeState, CounterStripeUpdate,
+        INITIAL_POLICY_GENERATION, RecordCondition,
     },
 };
 use model::{ChunkId, Error, Result};
@@ -43,12 +44,43 @@ impl Kind {
         }
     }
 
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Kind::Session => 0,
+            Kind::Credential => 1,
+            Kind::DavCredential => 2,
+            Kind::Flow => 3,
+        }
+    }
+
     pub(crate) fn limit(self, limits: &AuthSessionLimits) -> u64 {
         match self {
             Kind::Session => limits.max_sessions,
             Kind::Credential | Kind::DavCredential => limits.max_credentials,
             Kind::Flow => limits.max_flows,
         }
+    }
+}
+
+/// Authoritative per-kind quota policy generations learned at [`initialize`] time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyGenerations([u64; Kind::ALL.len()]);
+
+impl PolicyGenerations {
+    pub(crate) const fn initial() -> Self {
+        Self([INITIAL_POLICY_GENERATION; Kind::ALL.len()])
+    }
+
+    pub(crate) const fn readonly() -> Self {
+        Self([0; Kind::ALL.len()])
+    }
+
+    pub(crate) const fn get(self, kind: Kind) -> u64 {
+        self.0[kind.index()]
+    }
+
+    pub(crate) fn set(&mut self, kind: Kind, generation: u64) {
+        self.0[kind.index()] = generation;
     }
 }
 
@@ -100,6 +132,7 @@ fn extract_kind_stripes(
         count: 0,
         limit: 0,
         draining: false,
+        generation: 0,
     }; COUNTER_STRIPES];
     for (idx, slot) in out.iter_mut().enumerate() {
         let pk = stripe_pk(kind, idx);
@@ -129,31 +162,68 @@ fn sum_stripes(stripes: &[CounterStripeState; COUNTER_STRIPES]) -> Result<u64> {
     })
 }
 
-fn is_valid_for_limit(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DurablePolicy {
+    limit: u64,
+    generation: u64,
+    draining: bool,
+}
+
+/// Returns `Ok(Some(policy))` when all 16 stripes agree on `(limit, generation, draining)`,
+/// `Ok(None)` on a transient torn cross-shard `BatchGet` during an in-flight 2PC commit,
+/// or `Err(Corruption)` if any stripe has an invalid generation (`< 1`).
+fn durable_policy(
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
+) -> Result<Option<DurablePolicy>> {
+    if stripes
+        .iter()
+        .any(|s| s.generation < INITIAL_POLICY_GENERATION)
+    {
+        return Err(Error::Corruption(
+            "auth counter stripe has invalid 'policy_gen' state".into(),
+        ));
+    }
+    let first = stripes[0];
+    if stripes.iter().all(|s| {
+        s.limit == first.limit && s.generation == first.generation && s.draining == first.draining
+    }) {
+        Ok(Some(DurablePolicy {
+            limit: first.limit,
+            generation: first.generation,
+            draining: first.draining,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn is_valid_for_policy(
     stripes: &[CounterStripeState; COUNTER_STRIPES],
     limit: u64,
+    generation: u64,
     total: u64,
 ) -> bool {
     let active = active_stripes(limit);
     if total <= limit {
-        stripes.iter().all(|s| s.limit == limit && !s.draining)
+        stripes
+            .iter()
+            .all(|s| s.limit == limit && s.generation == generation && !s.draining)
             && (0..active).all(|s| stripes[s].count <= stripe_cap(limit, active, s))
             && (active..COUNTER_STRIPES).all(|s| stripes[s].count == 0)
     } else {
-        stripes.iter().all(|s| s.limit == limit && s.draining)
+        stripes
+            .iter()
+            .all(|s| s.limit == limit && s.generation == generation && s.draining)
     }
 }
 
-fn plan_reconcile(
+fn build_reconcile_updates(
     kind: Kind,
     stripes: &[CounterStripeState; COUNTER_STRIPES],
     limit: u64,
-) -> Result<Vec<CounterStripeUpdate>> {
-    let total = sum_stripes(stripes)?;
-    if is_valid_for_limit(stripes, limit, total) {
-        return Ok(Vec::new());
-    }
-
+    generation: u64,
+    total: u64,
+) -> Vec<CounterStripeUpdate> {
     let active = active_stripes(limit);
     let mut target = *stripes;
     if total <= limit {
@@ -183,6 +253,7 @@ fn plan_reconcile(
         for slot in &mut target {
             slot.limit = limit;
             slot.draining = false;
+            slot.generation = generation;
         }
     } else {
         // Aggregate exceeds new limit: keep exact per-stripe counts and mark ALL stripes
@@ -190,14 +261,74 @@ fn plan_reconcile(
         for slot in &mut target {
             slot.limit = limit;
             slot.draining = true;
+            slot.generation = generation;
         }
     }
 
-    // Verify exact observed `(cnt, lim, draining)` across ALL 16 stripes in one atomic tx
-    // so concurrent creates, deletes, or overlapping startups cannot slip past this snapshot.
-    Ok((0..COUNTER_STRIPES)
+    // Verify exact observed `(cnt, lim, draining, policy_gen)` across ALL 16 stripes in one
+    // atomic tx so concurrent creates, deletes, or overlapping startups cannot slip past this
+    // snapshot.
+    (0..COUNTER_STRIPES)
         .map(|s| CounterStripeUpdate::reconcile(stripe_pk(kind, s), stripes[s], target[s]))
-        .collect())
+        .collect()
+}
+
+/// Boot-time quota policy transition planner.
+///
+/// Advances the monotonic `policy_gen` whenever `limit` changes so stale authority instances
+/// from prior generations are fenced off on admission; preserves `policy_gen` when `limit`
+/// already matches the durable policy.
+fn plan_policy_transition(
+    kind: Kind,
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
+    policy: DurablePolicy,
+    limit: u64,
+) -> Result<(u64, Vec<CounterStripeUpdate>)> {
+    let total = sum_stripes(stripes)?;
+    let target_gen = if policy.limit == limit {
+        policy.generation
+    } else {
+        policy
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::Corruption("authority policy generation overflow".into()))?
+    };
+    if is_valid_for_policy(stripes, limit, target_gen, total) {
+        return Ok((target_gen, Vec::new()));
+    }
+    Ok((
+        target_gen,
+        build_reconcile_updates(kind, stripes, limit, target_gen, total),
+    ))
+}
+
+/// Create-path drain-exit reconciliation planner.
+///
+/// Rejects stale writers whose `(limit, generation)` does not match the persisted policy and
+/// preserves `(limit, generation)` unchanged when exiting the draining state.
+fn plan_drain_exit(
+    kind: Kind,
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
+    limit: u64,
+    generation: u64,
+) -> Result<Vec<CounterStripeUpdate>> {
+    let Some(policy) = durable_policy(stripes)? else {
+        return Err(Error::Conflict(
+            "concurrent auth counter policy transition in progress".into(),
+        ));
+    };
+    if policy.limit != limit || policy.generation != generation {
+        return Err(Error::Conflict(
+            "stale authority quota policy generation; restart required".into(),
+        ));
+    }
+    let total = sum_stripes(stripes)?;
+    if total >= limit || is_valid_for_policy(stripes, limit, generation, total) {
+        return Ok(Vec::new());
+    }
+    Ok(build_reconcile_updates(
+        kind, stripes, limit, generation, total,
+    ))
 }
 
 fn reconcile_kind(
@@ -205,18 +336,27 @@ fn reconcile_kind(
     kind: Kind,
     limit: u64,
     mut initial: Option<[CounterStripeState; COUNTER_STRIPES]>,
-) -> Result<()> {
+) -> Result<u64> {
     for attempt in 0..MAX_RECONCILE_RETRIES {
         let stripes = match initial.take() {
             Some(arr) => arr,
             None => load_kind_stripes(store, kind)?,
         };
-        let updates = plan_reconcile(kind, &stripes, limit)?;
+        let Some(policy) = durable_policy(&stripes)? else {
+            if attempt + 1 < MAX_RECONCILE_RETRIES {
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(Error::Corruption(
+                "inconsistent auth counter stripe policy metadata".into(),
+            ));
+        };
+        let (target_gen, updates) = plan_policy_transition(kind, &stripes, policy, limit)?;
         if updates.is_empty() {
-            return Ok(());
+            return Ok(target_gen);
         }
         match store.apply_with_counters(&updates, &[]) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(target_gen),
             Err(Error::Conflict(_)) if attempt + 1 < MAX_RECONCILE_RETRIES => continue,
             Err(error) => return Err(error),
         }
@@ -226,7 +366,7 @@ fn reconcile_kind(
     ))
 }
 
-fn reconcile_limits(store: &AuthTable, limits: &AuthSessionLimits) -> Result<()> {
+fn reconcile_limits(store: &AuthTable, limits: &AuthSessionLimits) -> Result<PolicyGenerations> {
     let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
     let initial = store.load_counter_stripes(&all_pks)?;
     if initial.len() != all_pks.len() {
@@ -236,16 +376,21 @@ fn reconcile_limits(store: &AuthTable, limits: &AuthSessionLimits) -> Result<()>
         ));
     }
 
+    let mut gens = PolicyGenerations::readonly();
     for kind in Kind::ALL {
         let stripes = extract_kind_stripes(&initial, kind)?;
-        reconcile_kind(store, kind, kind.limit(limits), Some(stripes))?;
+        let generation = reconcile_kind(store, kind, kind.limit(limits), Some(stripes))?;
+        gens.set(kind, generation);
     }
-    Ok(())
+    Ok(gens)
 }
 
 /// Credential-authority boot: atomically create the master secret and all striped counter rows
 /// on first start, or verify the current layout and reconcile quota limits across restarts/failovers.
-pub(crate) async fn initialize(store: AuthTable, limits: AuthSessionLimits) -> Result<[u8; 32]> {
+pub(crate) async fn initialize(
+    store: AuthTable,
+    limits: AuthSessionLimits,
+) -> Result<([u8; 32], PolicyGenerations)> {
     tokio::task::spawn_blocking(move || {
         let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
         if store.load(MASTER)?.is_none() {
@@ -267,7 +412,11 @@ pub(crate) async fn initialize(store: AuthTable, limits: AuthSessionLimits) -> R
             for kind in Kind::ALL {
                 let limit = kind.limit(&limits);
                 for stripe in 0..COUNTER_STRIPES {
-                    init_stripes.push(CounterStripeUpdate::init(stripe_pk(kind, stripe), limit));
+                    init_stripes.push(CounterStripeUpdate::init(
+                        stripe_pk(kind, stripe),
+                        limit,
+                        INITIAL_POLICY_GENERATION,
+                    ));
                 }
             }
             let changes = [AuthRecordMutation::put(
@@ -276,15 +425,15 @@ pub(crate) async fn initialize(store: AuthTable, limits: AuthSessionLimits) -> R
                 record,
             )];
             match store.apply_with_counters(&init_stripes, &changes) {
-                Ok(()) => return Ok(key),
+                Ok(()) => return Ok((key, PolicyGenerations::initial())),
                 Err(Error::Conflict(_)) => {}
                 Err(error) => return Err(error),
             }
         }
         let master = read_master(&store)?
             .ok_or_else(|| Error::Corruption("authority master key unavailable".into()))?;
-        reconcile_limits(&store, &limits)?;
-        Ok(master)
+        let gens = reconcile_limits(&store, &limits)?;
+        Ok((master, gens))
     })
     .await
     .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?
@@ -380,13 +529,18 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
 
-    async fn reconcile_kind_once(
+    pub(crate) fn policy_generation(&self, kind: Kind) -> u64 {
+        self.policy_gens.get(kind)
+    }
+
+    async fn reconcile_drain_exit_once(
         &self,
         kind: Kind,
         stripes: [CounterStripeState; COUNTER_STRIPES],
         limit: u64,
+        generation: u64,
     ) -> Result<()> {
-        let updates = plan_reconcile(kind, &stripes, limit)?;
+        let updates = plan_drain_exit(kind, &stripes, limit, generation)?;
         if updates.is_empty() {
             return Ok(());
         }
@@ -407,12 +561,18 @@ impl Authority {
                 "authority record limit reached".into(),
             ));
         }
+        let expected_gen = self.policy_generation(kind);
+        if expected_gen < INITIAL_POLICY_GENERATION {
+            return Err(Error::Conflict(
+                "stale authority quota policy generation; restart required".into(),
+            ));
+        }
 
         let preferred = stripe_for_key(kind, &key, active);
         let mut pruned_expired = false;
 
         // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
-        // Enforces `cnt <= fast_cap - 1 AND lim = limit AND draining = 0`.
+        // Enforces `cnt <= fast_cap - 1 AND lim = limit AND draining = 0 AND policy_gen = expected_gen`.
         let fast_cap = stripe_cap(limit, active, preferred);
         match self
             .apply_with_counters(
@@ -420,6 +580,7 @@ impl Authority {
                     stripe_pk(kind, preferred),
                     fast_cap - 1,
                     limit,
+                    expected_gen,
                 )],
                 vec![AuthRecordMutation::put(
                     key.clone(),
@@ -445,10 +606,25 @@ impl Authority {
         }
 
         // Slow/contention/drain-exit path: read all stripes for `kind` in one consistent BatchGet,
+        // verify our policy generation is still authoritative (rejecting stale writers fail-closed),
         // enforce exact total capacity, prune expired records once if full, atomically exit
-        // draining state once total < limit, and charge a free stripe.
+        // draining state while preserving `(limit, expected_gen)`, and charge a free stripe.
         for attempt in 0..MAX_COUNTER_RETRIES {
             let stripes = self.load_stripes(kind).await?;
+            let Some(policy) = durable_policy(&stripes)? else {
+                if stripes.iter().any(|s| s.generation > expected_gen) {
+                    return Err(Error::Conflict(
+                        "stale authority quota policy generation; restart required".into(),
+                    ));
+                }
+                tokio::task::yield_now().await;
+                continue;
+            };
+            if policy.limit != limit || policy.generation != expected_gen {
+                return Err(Error::Conflict(
+                    "stale authority quota policy generation; restart required".into(),
+                ));
+            }
             let total = sum_stripes(&stripes)?;
             if total >= limit {
                 if !pruned_expired && kind.ttl_prefix().is_some() {
@@ -461,8 +637,11 @@ impl Authority {
                     "authority record limit reached".into(),
                 ));
             }
-            if !is_valid_for_limit(&stripes, limit, total) {
-                match self.reconcile_kind_once(kind, stripes, limit).await {
+            if !is_valid_for_policy(&stripes, limit, expected_gen, total) {
+                match self
+                    .reconcile_drain_exit_once(kind, stripes, limit, expected_gen)
+                    .await
+                {
                     Ok(()) | Err(Error::Conflict(_)) => continue,
                     Err(error) => return Err(error),
                 }
@@ -482,6 +661,7 @@ impl Authority {
                         stripe_pk(kind, chosen),
                         cap - 1,
                         limit,
+                        expected_gen,
                     )],
                     vec![AuthRecordMutation::put(
                         key.clone(),
