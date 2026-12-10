@@ -7,10 +7,11 @@ use contracts::table::{
     TransactWriteResp, UpdateItemReq, UpdateItemResp,
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -55,7 +56,7 @@ impl MockParticipant {
     }
 
     fn snapshot(&self) -> (usize, usize, usize, usize) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock();
         (
             st.prepare_calls,
             st.commit_calls,
@@ -67,32 +68,32 @@ impl MockParticipant {
 
 impl TablePort for MockParticipant {
     fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
     fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.prepare_calls += 1;
         match self.prepare_behavior {
             PrepareBehavior::Ok => {
@@ -115,12 +116,12 @@ impl TablePort for MockParticipant {
     }
 
     fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        self.state.lock().unwrap().commit_calls += 1;
+        self.state.lock().commit_calls += 1;
         Ok(())
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.abort_calls += 1;
         match self.abort_behavior {
             AbortBehavior::Ok => {
@@ -135,7 +136,7 @@ impl TablePort for MockParticipant {
     }
 
     fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
-        unimplemented!()
+        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
 }
 
