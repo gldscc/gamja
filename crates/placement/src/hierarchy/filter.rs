@@ -121,7 +121,7 @@ pub(super) fn validate_override_member<'a>(
         || target.unhealthy
         || target.free_bytes() < required_bytes
         || !matches_required_labels(target, policy)
-        || (policy.strict_tier && target.tier_role != policy.target_tier)
+        || !policy.allows_tier(target.tier_role)
         || !used_nodes.insert(target.node.as_str())
         || target
             .backing_devices

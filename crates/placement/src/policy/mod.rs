@@ -125,6 +125,14 @@ pub struct PlacementPolicy {
 }
 
 impl PlacementPolicy {
+    /// Whether a target's tier role is eligible, independently of media preference.
+    /// Strict policies require an exact role match; relaxed policies accept every role.
+    #[must_use]
+    #[inline]
+    pub fn allows_tier(&self, role: TierRole) -> bool {
+        !self.strict_tier || role == self.target_tier
+    }
+
     /// Validate policy bounds and label key/value identifiers.
     pub fn validate(&self) -> Result<()> {
         if self.primary_affinity_min > 100 {
@@ -243,48 +251,23 @@ pub(crate) fn build_tier_passes(
     policy: &PlacementPolicy,
     root_tier_mask: u16,
 ) -> ([u16; 9], usize) {
+    // Group eligible inventory bits by the same priority used by fallback.
+    // Hybrid has rank zero for every media class, so its eligible bits share
+    // one pass without introducing a media preference.
     let mut passes = [0u16; 9];
-    let mut len = 0usize;
-    if root_tier_mask == 0 {
-        return (passes, 0);
+    for role in [TierRole::Hot, TierRole::Hybrid, TierRole::Cold] {
+        if !policy.allows_tier(role) {
+            continue;
+        }
+        for media in [MediaClass::Nvme, MediaClass::Ssd, MediaClass::Hdd] {
+            let mask = tier_bit(media, role) & root_tier_mask;
+            let rank = tier_priority_rank(media, role, policy.target_tier);
+            passes[usize::from(rank)] |= mask;
+        }
     }
-    let ordered: &[u16] = match policy.target_tier {
-        TierRole::Hybrid => &[root_tier_mask],
-        TierRole::Hot if policy.strict_tier => &[
-            tier_bit(MediaClass::Nvme, TierRole::Hot),
-            tier_bit(MediaClass::Ssd, TierRole::Hot),
-            tier_bit(MediaClass::Hdd, TierRole::Hot),
-        ],
-        TierRole::Hot => &[
-            tier_bit(MediaClass::Nvme, TierRole::Hot),
-            tier_bit(MediaClass::Ssd, TierRole::Hot),
-            tier_bit(MediaClass::Hdd, TierRole::Hot),
-            tier_bit(MediaClass::Nvme, TierRole::Hybrid),
-            tier_bit(MediaClass::Ssd, TierRole::Hybrid),
-            tier_bit(MediaClass::Hdd, TierRole::Hybrid),
-            tier_bit(MediaClass::Nvme, TierRole::Cold),
-            tier_bit(MediaClass::Ssd, TierRole::Cold),
-            tier_bit(MediaClass::Hdd, TierRole::Cold),
-        ],
-        TierRole::Cold if policy.strict_tier => &[
-            tier_bit(MediaClass::Hdd, TierRole::Cold),
-            tier_bit(MediaClass::Ssd, TierRole::Cold),
-            tier_bit(MediaClass::Nvme, TierRole::Cold),
-        ],
-        TierRole::Cold => &[
-            tier_bit(MediaClass::Hdd, TierRole::Cold),
-            tier_bit(MediaClass::Ssd, TierRole::Cold),
-            tier_bit(MediaClass::Nvme, TierRole::Cold),
-            tier_bit(MediaClass::Hdd, TierRole::Hybrid),
-            tier_bit(MediaClass::Ssd, TierRole::Hybrid),
-            tier_bit(MediaClass::Nvme, TierRole::Hybrid),
-            tier_bit(MediaClass::Hdd, TierRole::Hot),
-            tier_bit(MediaClass::Ssd, TierRole::Hot),
-            tier_bit(MediaClass::Nvme, TierRole::Hot),
-        ],
-    };
-    for &mask in ordered {
-        if (mask & root_tier_mask) != 0 {
+    let mut len = 0;
+    for mask in std::mem::take(&mut passes) {
+        if mask != 0 {
             passes[len] = mask;
             len += 1;
         }
