@@ -223,7 +223,7 @@ fn online_gc_closed_segment_reclaim_bounds_scratch_memory_and_classifies_live_vs
     let store = pool.raw_store();
 
     // Allocate 4 closed data segments + live KV rows, then pin them with a COW branch so
-    // `max_pinned_generation` retains all 4 closed segments while post-branch segments stay eligible.
+    // `PinBounds::max_generation` retains all 4 closed segments while post-branch segments stay eligible.
     let mut live_keys = Vec::new();
     for i in 0..4u8 {
         let key = format!("live-key-{i}").into_bytes();

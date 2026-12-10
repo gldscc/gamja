@@ -5,6 +5,10 @@ use model::{DatasetId, Error, PreparedReceipt, Result};
 use crate::filesystem::{CATALOGUE, namespace, read_registration};
 pub use crate::projection::visit_projection_live_receipts;
 
+mod pinned;
+pub use pinned::{PinBounds, PinDomains, visit_pinned_stage_receipts};
+pub(crate) use pinned::visit_pinned_committed_stages;
+
 /// Decode and validate a single filesystem catalogue `(key, value)` entry.
 ///
 /// Rejects the bare prefix key (missing dataset identity), malformed key lengths,
@@ -77,6 +81,7 @@ pub struct RootReference {
 
 /// Stream only current namespace objects, all persisted inode bases/dirty blocks, and replay
 /// notifications. Historical operation/publication result pointers do not retain object bodies.
+/// Committed base stages retained by branch and WORM pins are classified in one stage scan.
 /// Pending Blob manifests are a separate collector responsibility. `source` must stay admitted
 /// for this call; bounded clones share its fixed generation, even after ordinary admission closes.
 pub fn visit_live_receipts(
@@ -89,8 +94,10 @@ pub fn visit_live_receipts(
     {
         format::check(None)?;
     }
-    crate::branch::visit_branch_live_receipts(source, emit)?;
-    crate::backup::visit_worm_live_receipts(source, emit)?;
+    let pins = PinBounds::read(source)?;
+    crate::branch::visit_branch_owned_receipts(source, pins.branch.is_some(), emit)?;
+    crate::backup::worm::roots::visit_worm_lock_receipts(source, emit)?;
+    visit_pinned_stage_receipts(source, pins, emit)?;
     visit_projection_live_receipts(source, emit)?;
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
         let transaction = kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;

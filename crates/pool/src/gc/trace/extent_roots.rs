@@ -3,7 +3,7 @@
 
 use super::super::*;
 use crate::{
-    roots::{RootReason, RootReference},
+    roots::{PinBounds, RootReason, RootReference, visit_pinned_committed_stages},
     scan_prefix_paged,
 };
 use branch::keys::{self as bkeys, OverlayEntry, OverlayHistoryEntry};
@@ -133,9 +133,27 @@ pub fn visit_block_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink
     Ok(())
 }
 
-/// Trace all live `ExtentPtr`s retained by COW `Branch` overlays, history, and cold block overlays.
+/// Trace all live `ExtentPtr`s retained by COW `Branch` overlays, history, cold block overlays,
+/// and committed base stages pinned by active branch pins.
 pub fn visit_branch_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
-    crate::branch::visit_branch_live_receipts(source, &mut |root| {
+    let pins = PinBounds::branch(source)?;
+    visit_branch_owned_extent_roots(source, pins.branch.is_some(), sink)?;
+    visit_pinned_stage_extent_roots(source, pins, sink)
+}
+
+/// Trace all live `ExtentPtr`s retained by `Worm` snapshot/retention locks and pinned base stages.
+pub fn visit_worm_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
+    visit_worm_lock_extent_roots(source, sink)?;
+    visit_pinned_stage_extent_roots(source, PinBounds::worm(source)?, sink)
+}
+
+/// Trace branch-owned overlay/history receipts and cold block frames (no pinned base stages).
+fn visit_branch_owned_extent_roots(
+    source: &Snapshot,
+    pinned: bool,
+    sink: &mut dyn ExtentRootSink,
+) -> Result<()> {
+    crate::branch::visit_branch_owned_receipts(source, pinned, &mut |root| {
         emit_receipt_extents(source, ExtentRootDomain::Branch, root, sink)
     })?;
     // Also trace cold block frame ExtentPtrs residing inside `\x82br/`, `\x82branch_hist/`, `\x82branch_ohist/`.
@@ -181,10 +199,36 @@ pub fn visit_branch_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSin
     Ok(())
 }
 
-/// Trace all live `ExtentPtr`s retained by `Worm` snapshot/retention locks.
-pub fn visit_worm_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
-    crate::backup::visit_worm_live_receipts(source, &mut |root| {
+fn visit_worm_lock_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
+    crate::backup::worm::roots::visit_worm_lock_receipts(source, &mut |root| {
         emit_receipt_extents(source, ExtentRootDomain::Worm, root, sink)
+    })
+}
+
+/// Trace pinned committed base stages in one stage scan, attributing each stage's extents to every
+/// pin domain (`Branch`, `Worm`) whose bound retains it.
+fn visit_pinned_stage_extent_roots(
+    source: &Snapshot,
+    pins: PinBounds,
+    sink: &mut dyn ExtentRootSink,
+) -> Result<()> {
+    visit_pinned_committed_stages(source, pins, &mut |pinned| {
+        for (retained, domain) in [
+            (pinned.domains.branch, ExtentRootDomain::Branch),
+            (pinned.domains.worm, ExtentRootDomain::Worm),
+        ] {
+            if retained {
+                emit_stage_extents(
+                    source,
+                    domain,
+                    pinned.dataset,
+                    pinned.operation,
+                    &pinned.stage,
+                    sink,
+                )?;
+            }
+        }
+        Ok(())
     })
 }
 
@@ -278,8 +322,10 @@ pub fn trace_snapshot_extent_roots(
     visit_objects_extent_roots(source, &mut checked_sink)?;
     visit_files_extent_roots(source, &mut checked_sink)?;
     visit_block_extent_roots(source, &mut checked_sink)?;
-    visit_branch_extent_roots(source, &mut checked_sink)?;
-    visit_worm_extent_roots(source, &mut checked_sink)?;
+    let pins = PinBounds::read(source)?;
+    visit_branch_owned_extent_roots(source, pins.branch.is_some(), &mut checked_sink)?;
+    visit_worm_lock_extent_roots(source, &mut checked_sink)?;
+    visit_pinned_stage_extent_roots(source, pins, &mut checked_sink)?;
 
     let store_id = Some(source.id());
     for visitor in extra_visitors {
