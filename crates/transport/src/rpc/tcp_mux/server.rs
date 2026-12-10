@@ -2,7 +2,7 @@
 
 use super::{
     MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS,
-    ingress::{Ingress, IngressFrame, MAX_PENDING_INGRESS_FRAMES},
+    ingress::{Ingress, IngressSender},
     run_writer,
     writer::TCP_FRAME_ERRORS,
 };
@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Semaphore, mpsc, watch},
+    sync::{mpsc, watch},
 };
 
 /// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`, matching `MAX_WRITE_GROUP_BYTES`),
@@ -71,7 +71,6 @@ pub(crate) async fn serve_connection<S>(
         state,
         peer: peer.map(Arc::new),
         active_streams: ServerStreams::new(),
-        ingress_slots: Arc::new(Semaphore::new(MAX_PENDING_INGRESS_FRAMES)),
         response_aborts: Arc::new(Mutex::new(HashMap::new())),
         request_tasks: tokio::task::JoinSet::new(),
     };
@@ -85,7 +84,7 @@ pub(crate) async fn serve_connection<S>(
 
 #[derive(Clone)]
 enum StreamSink {
-    Open { tx: mpsc::Sender<IngressFrame> },
+    Open { tx: IngressSender },
     Discarding,
 }
 
@@ -117,7 +116,7 @@ impl ServerStreams {
         self.entries.get(&stream_id).cloned()
     }
 
-    fn insert_open(&mut self, stream_id: u32, tx: mpsc::Sender<IngressFrame>) {
+    fn insert_open(&mut self, stream_id: u32, tx: IngressSender) {
         if let Some(prev) = self.entries.insert(stream_id, StreamSink::Open { tx }) {
             if matches!(prev, StreamSink::Discarding) {
                 self.discarding_count -= 1;
@@ -192,7 +191,6 @@ struct ServerMuxConn {
     state: Arc<ServerState>,
     peer: Option<Arc<PeerConnection>>,
     active_streams: ServerStreams,
-    ingress_slots: Arc<Semaphore>,
     response_aborts: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
     request_tasks: tokio::task::JoinSet<()>,
 }
@@ -225,8 +223,7 @@ impl ServerMuxConn {
             if !self.reap_finished_tasks() || self.sched.is_closed() {
                 return false;
             }
-            let has_pending =
-                || self.ingress_slots.available_permits() < MAX_PENDING_INGRESS_FRAMES;
+            let has_pending = || self.credit_gate.has_pending_receive();
             let mut was_pending = has_pending();
             let frame = tokio::select! {
                 biased;
@@ -263,15 +260,6 @@ impl ServerMuxConn {
                 }
                 continue;
             }
-            let Ok(lease) = self.credit_gate.try_reserve(payload.len()) else {
-                if !self
-                    .reject_overloaded_stream(&hdr, "GJRPC01 receive window exhausted")
-                    .await
-                {
-                    return false;
-                }
-                continue;
-            };
             // The connection reader never waits on an individual body consumer.
             let keep_open = tokio::select! {
                 biased;
@@ -279,9 +267,13 @@ impl ServerMuxConn {
                 _ = sched.closed() => return false,
                 keep_open = async {
                     if let Some(sink) = self.active_streams.get(hdr.stream_id) {
-                        self.handle_existing_stream_frame(sink, &hdr, payload, lease).await
+                        self.handle_existing_stream_frame(sink, &hdr, payload).await
                     } else {
-                        self.handle_new_stream_frame(hdr, payload, lease).await
+                        if let Ok(lease) = self.credit_gate.try_reserve(payload.len()) {
+                            self.handle_new_stream_frame(hdr, payload, lease).await
+                        } else {
+                            self.reject_overloaded_stream(&hdr, "GJRPC01 receive window exhausted").await
+                        }
                     }
                 } => keep_open,
             };
@@ -328,7 +320,6 @@ impl ServerMuxConn {
         sink: StreamSink,
         hdr: &FrameHeader,
         payload: Bytes,
-        lease: CreditLease,
     ) -> bool {
         let StreamSink::Open { tx } = sink else {
             if hdr.is_fin() {
@@ -337,30 +328,21 @@ impl ServerMuxConn {
             return true;
         };
 
-        if !payload.is_empty() && !tx.is_closed() {
-            let Ok(slot) = self.ingress_slots.clone().try_acquire_owned() else {
-                drop(lease);
-                return self
-                    .reject_overloaded_stream(hdr, "GJRPC01 pending ingress frame limit exceeded")
-                    .await;
-            };
-            match tx.try_send(IngressFrame::new(payload, lease, slot)) {
-                Ok(()) => {
+        if !tx.is_closed() {
+            match tx.try_send(payload) {
+                Ok(true) => {
                     if hdr.is_fin() {
                         self.active_streams.remove(hdr.stream_id);
                     }
                     return true;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Both the channel and the connection-wide slot budget are bounded.
+                Ok(false) => {}
+                Err(_) => {
                     return self
-                        .reject_overloaded_stream(hdr, "GJRPC01 pending ingress queue exhausted")
+                        .reject_overloaded_stream(hdr, "GJRPC01 receive window exhausted")
                         .await;
                 }
             }
-        } else if !hdr.is_fin() && !tx.is_closed() {
-            return true;
         }
 
         if hdr.is_fin() {
@@ -603,6 +585,61 @@ mod tests {
     use super::*;
     use crate::rpc::frame::QosTier;
 
+    #[test]
+    fn pending_ingress_packs_one_byte_frames_and_releases_exact_credit() {
+        use crate::rpc::frame::CREDIT_UNIT_BYTES;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MemoryLease(Arc<AtomicUsize>);
+        impl Drop for MemoryLease {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let live = Arc::new(AtomicUsize::new(0));
+        let denied = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(CreditGate::new(
+            2 * CREDIT_UNIT_BYTES,
+            Some(Arc::new({
+                let live = live.clone();
+                let denied = denied.clone();
+                move |bytes| {
+                    assert_eq!(bytes, CREDIT_UNIT_BYTES);
+                    if denied.load(Ordering::Acquire) {
+                        return Err(Error::ResourceExhausted("memory reserve denied".into()));
+                    }
+                    live.fetch_add(1, Ordering::AcqRel);
+                    Ok(Box::new(MemoryLease(live.clone())))
+                }
+            })),
+        ));
+        let (tx, _rx) = mpsc::channel(1);
+        let (_control, upload) = watch::channel(None);
+        let (sender, ingress) =
+            Ingress::new(tx, upload, Arc::new(response_scheduler()), gate.clone());
+        let chunk = Bytes::from_static(b"x");
+        assert!(sender.try_send(chunk.clone()).is_err());
+        assert_eq!(gate.window_units(), 2);
+        denied.store(false, Ordering::Release);
+        assert!(sender.try_send(Bytes::new()).unwrap());
+        assert_eq!(gate.available_bytes(), 2 * CREDIT_UNIT_BYTES);
+        assert_eq!(live.load(Ordering::Acquire), 0);
+        assert!(sender.try_send(chunk.clone()).unwrap());
+        assert_eq!(gate.available_bytes(), 2 * CREDIT_UNIT_BYTES - 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        for _ in 1..2 * CREDIT_UNIT_BYTES {
+            assert!(sender.try_send(chunk.clone()).unwrap());
+        }
+        assert_eq!(gate.available_bytes(), 0);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert!(sender.try_send(chunk.clone()).is_err());
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        drop(ingress);
+        assert_eq!(gate.window_units(), 2);
+        assert_eq!(live.load(Ordering::Acquire), 0);
+        assert!(!sender.try_send(chunk).unwrap());
+    }
+
     #[tokio::test]
     async fn server_streams_bounds_and_backpressure_isolation() {
         let mut streams = ServerStreams::new();
@@ -693,12 +730,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn paced_ingress_backpressure_isolates_rpcs_and_releases_on_reset() -> Result<()> {
+    async fn paced_ingress_backpressure_completes_small_chunks_and_releases_on_reset() -> Result<()>
+    {
         use crate::{
             ServerConfig,
             control::Request as Ctrl,
             rpc::{
-                frame::{RequestHead, opcode},
+                frame::{CREDIT_UNIT_BYTES, RequestHead, opcode},
                 tcp_mux::TcpMuxClient,
             },
             server::{MultiplexServices, ObjectServices},
@@ -720,6 +758,8 @@ mod tests {
             inner: MemObjects,
             started: mpsc::Sender<UploadControl>,
             canceled: mpsc::Sender<io::ErrorKind>,
+            resume: Option<Arc<Notify>>,
+            drained: Arc<Notify>,
         }
         impl ObjectService for PacedObjects {
             contracts::delegate_object_service!(self => self.inner;
@@ -728,15 +768,33 @@ mod tests {
 
             fn put_object(
                 &self,
-                _: DatasetId,
-                _: &str,
+                dataset: DatasetId,
+                key: &str,
                 input: &mut dyn Read,
-                _: ObjectCondition,
-                _: &[u8],
+                condition: ObjectCondition,
+                metadata: &[u8],
             ) -> Result<model::PutOutcome> {
-                input.read_exact(&mut [0; 1])?;
+                let mut first = [0; 1];
+                input.read_exact(&mut first)?;
                 let control = UploadControl::current();
                 self.started.try_send(control.clone()).unwrap();
+                if let Some(resume) = &self.resume {
+                    tokio::runtime::Handle::current().block_on(control.run(resume.notified()))?;
+                    // Allow one quota-sized grant to drain, then pace again.
+                    // The ingress must release delivered slab credit while
+                    // retaining the remaining small frames in wire order.
+                    let mut partial = vec![0; 8 * FRAME];
+                    input.read_exact(&mut partial)?;
+                    self.drained.notify_one();
+                    tokio::runtime::Handle::current().block_on(control.run(resume.notified()))?;
+                    return self.inner.put_object(
+                        dataset,
+                        key,
+                        &mut first.as_slice().chain(partial.as_slice()).chain(input),
+                        condition,
+                        metadata,
+                    );
+                }
                 let error = tokio::runtime::Handle::current()
                     .block_on(control.run(std::future::pending::<()>()))
                     .unwrap_err();
@@ -747,7 +805,10 @@ mod tests {
 
         const TOKEN: &str = "0123456789abcdef0123456789abcdef";
         const FRAME: usize = 1024;
-        const FRAME_COUNT: usize = SERVER_STREAM_CHANNEL_CAPACITY + 16;
+        // Even if every four 1 KiB frames are packed into a slab, the
+        // downstream body queue must fill before the second burst arrives.
+        const FRAME_COUNT: usize =
+            (SERVER_STREAM_CHANNEL_CAPACITY + 32) * CREDIT_UNIT_BYTES / FRAME;
 
         #[derive(Default)]
         struct Leases {
@@ -763,9 +824,11 @@ mod tests {
             }
         }
 
-        // Exercise both reset paths: an open stream and a stream whose FIN
-        // has reached the reader but whose pending data have not drained.
-        for fin in [false, true] {
+        // Exercise both reset paths (before and after FIN), then a successful
+        // upload with more small frames than the former metadata cap.
+        for reset_after_fin in [Some(false), Some(true), None] {
+            let fin = reset_after_fin == Some(true);
+            let resume = reset_after_fin.is_none().then(|| Arc::new(Notify::new()));
             let leases = Arc::new(Leases::default());
             let (started_tx, mut started) = mpsc::channel(1);
             let (canceled_tx, mut canceled) = mpsc::channel(1);
@@ -777,7 +840,7 @@ mod tests {
             config.memory_reserve = Some(Arc::new({
                 let leases = leases.clone();
                 move |bytes| -> Result<Box<dyn Send + Sync>> {
-                    if bytes == FRAME {
+                    if bytes == CREDIT_UNIT_BYTES {
                         leases.live.fetch_add(1, Ordering::AcqRel);
                         leases.acquired.fetch_add(1, Ordering::AcqRel);
                         leases.changed.notify_one();
@@ -791,11 +854,16 @@ mod tests {
                 inner: MemObjects::new(),
                 started: started_tx,
                 canceled: canceled_tx,
+                resume: resume.clone(),
+                drained: Arc::new(Notify::new()),
             });
             let server = start_multiplex(
                 config,
                 MultiplexServices::default()
-                    .with_objects(ObjectServices::single(service, NonZeroU64::new(7).unwrap()))
+                    .with_objects(ObjectServices::single(
+                        service.clone(),
+                        NonZeroU64::new(7).unwrap(),
+                    ))
                     .with_control(Arc::new(|r| {
                         assert!(matches!(r, Ctrl::Probe));
                         Ok(())
@@ -861,7 +929,8 @@ mod tests {
             // The real downstream queue and pump are full: the remaining
             // frames must be retained in bounded ingress, not consumed or lost.
             tokio::time::timeout(Duration::from_secs(2), async {
-                while leases.acquired.load(Ordering::Acquire) != FRAME_COUNT
+                while leases.acquired.load(Ordering::Acquire)
+                    < FRAME_COUNT * FRAME / CREDIT_UNIT_BYTES
                     || leases.live.load(Ordering::Acquire) < 8
                 {
                     leases.changed.notified().await;
@@ -883,7 +952,7 @@ mod tests {
                 .execute(
                     opcode::OBJECTS_ACTIVATION,
                     QosTier::P1,
-                    activation,
+                    activation.clone(),
                     None,
                     None,
                     Duration::from_secs(1),
@@ -916,6 +985,97 @@ mod tests {
                         .status,
                     200,
                 );
+            }
+
+            if let Some(resume) = resume {
+                // More legal wire frames than the former metadata cap, but
+                // still much less than the advertised byte credit. The first
+                // burst has already saturated the downstream body queue.
+                let additional = DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES - 1;
+                let sender = upload_tx.take().unwrap();
+                let mut expected = vec![0xAC; FRAME_COUNT * FRAME];
+                for i in 0..additional {
+                    let data = vec![(i % 251) as u8; FRAME];
+                    expected.extend_from_slice(&data);
+                    sender.send(Ok(Bytes::from(data))).await.unwrap();
+                }
+                drop(sender);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while leases.live.load(Ordering::Acquire)
+                        < additional * FRAME / CREDIT_UNIT_BYTES
+                    {
+                        leases.changed.notified().await;
+                    }
+                })
+                .await
+                .expect("small chunks must remain admissible within the advertised byte credit");
+                for _ in 0..4 {
+                    tokio::time::sleep(READER_BACKPRESSURE_TIMEOUT * 2).await;
+                    control.progress().unwrap();
+                    assert!(
+                        leases.live.load(Ordering::Acquire)
+                            >= additional * FRAME / CREDIT_UNIT_BYTES
+                    );
+                    assert!(!upload.is_finished());
+                }
+                // Even beyond the old metadata cap, unrelated control and
+                // ordinary RPCs still progress within the payload window.
+                assert_eq!(
+                    client
+                        .execute(
+                            opcode::CONTROL,
+                            QosTier::P0,
+                            probe_head.clone(),
+                            None,
+                            Some(probe.clone()),
+                            Duration::from_secs(1),
+                        )
+                        .await?
+                        .status,
+                    200,
+                );
+                assert_eq!(
+                    client
+                        .execute(
+                            opcode::OBJECTS_ACTIVATION,
+                            QosTier::P1,
+                            activation,
+                            None,
+                            None,
+                            Duration::from_secs(1),
+                        )
+                        .await?
+                        .status,
+                    200,
+                );
+                let before_grant = leases.live.load(Ordering::Acquire);
+                resume.notify_one();
+                tokio::time::timeout(Duration::from_secs(2), service.drained.notified())
+                    .await
+                    .expect("one quota grant must let the consumer progress");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while leases.live.load(Ordering::Acquire) >= before_grant {
+                        leases.changed.notified().await;
+                    }
+                })
+                .await
+                .expect("one quota grant must release packed receive credit");
+                control.progress().unwrap();
+                assert!(!upload.is_finished());
+                resume.notify_one();
+                let response = upload.await.unwrap()?;
+                assert_eq!(response.status, 200);
+                let object = service.inner.head_object(DatasetId(1), "paced")?;
+                let mut data = Vec::new();
+                assert_eq!(object.size, expected.len() as u64);
+                service
+                    .inner
+                    .get_range(&object, 0, object.size, &mut data)?;
+                assert_eq!(data, expected);
+                assert_eq!(leases.live.load(Ordering::Acquire), 0);
+                client.close();
+                server.shutdown()?;
+                continue;
             }
 
             // Dropping the client request sends the normal FIN|ERROR reset.

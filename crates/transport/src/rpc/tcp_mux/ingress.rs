@@ -2,33 +2,128 @@
 
 use super::READER_BACKPRESSURE_TIMEOUT;
 use crate::rpc::{
-    frame::{CREDIT_UNIT_BYTES, DEFAULT_WINDOW_BYTES, FrameHeader, QosTier},
+    frame::{CREDIT_UNIT_BYTES, FrameHeader, QosTier},
     protocol::FrameParts,
     qos::{CreditGate, CreditLease, QosScheduler},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use contracts::upload::UploadControl;
 use model::Result;
-use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use parking_lot::Mutex;
+use std::{collections::LinkedList, sync::Arc};
+use tokio::sync::{mpsc, watch};
 
-/// Bound queued frame metadata as well as payload bytes, across all streams.
-/// Each pending frame holds one slot and its original receive-window lease.
-pub(super) const MAX_PENDING_INGRESS_FRAMES: usize = DEFAULT_WINDOW_BYTES / CREDIT_UNIT_BYTES;
+enum IngressPayload {
+    Frame(Bytes),
+    Slab(BytesMut),
+}
 
-pub(super) struct IngressFrame {
-    payload: Bytes,
+struct IngressFrame {
+    payload: IngressPayload,
     lease: CreditLease,
-    slot: OwnedSemaphorePermit,
 }
 
 impl IngressFrame {
-    pub(super) fn new(payload: Bytes, lease: CreditLease, slot: OwnedSemaphorePermit) -> Self {
-        Self {
-            payload,
-            lease,
-            slot,
+    fn new(payload: Bytes, gate: &Arc<CreditGate>) -> Result<Self> {
+        let bytes = payload.len();
+        if bytes >= CREDIT_UNIT_BYTES {
+            Ok(Self {
+                lease: gate.try_reserve(bytes)?,
+                payload: IngressPayload::Frame(payload),
+            })
+        } else {
+            let lease = gate.try_reserve_buffer(bytes, CREDIT_UNIT_BYTES)?;
+            let mut slab = BytesMut::with_capacity(CREDIT_UNIT_BYTES);
+            slab.extend_from_slice(&payload);
+            Ok(Self {
+                payload: IngressPayload::Slab(slab),
+                lease,
+            })
         }
+    }
+
+    fn try_append(&mut self, payload: &Bytes) -> Result<bool> {
+        let IngressPayload::Slab(slab) = &mut self.payload else {
+            return Ok(false);
+        };
+        if payload.len() > CREDIT_UNIT_BYTES - slab.len() {
+            return Ok(false);
+        }
+        self.lease.try_extend(payload.len())?;
+        slab.extend_from_slice(payload);
+        Ok(true)
+    }
+
+    fn into_parts(self) -> (Bytes, CreditLease) {
+        let payload = match self.payload {
+            IngressPayload::Frame(frame) => frame,
+            IngressPayload::Slab(slab) => slab.freeze(),
+        };
+        (payload, self.lease)
+    }
+}
+
+/// Pack adjacent sub-unit frames into a single pending slab. Every adjacent
+/// pair of queue entries then contains at least one credit unit of payload, so the
+/// connection-wide byte window bounds metadata too (at most two entries per
+/// unit plus a partial tail and in-flight entry per active stream).
+/// The single-slot channel carries wakeups and sender lifetime, not payloads.
+#[derive(Clone)]
+pub(super) struct IngressSender {
+    pending: Arc<Mutex<LinkedList<IngressFrame>>>,
+    ready: mpsc::Sender<()>,
+    gate: Arc<CreditGate>,
+}
+
+impl IngressSender {
+    pub(super) fn is_closed(&self) -> bool {
+        self.ready.is_closed()
+    }
+
+    /// Nonblocking admission. False means the consumer has closed.
+    pub(super) fn try_send(&self, payload: Bytes) -> Result<bool> {
+        let mut pending = self.pending.lock();
+        if self.is_closed() {
+            return Ok(false);
+        }
+        if payload.is_empty() {
+            return Ok(true);
+        }
+        if let Some(tail) = pending.back_mut()
+            && tail.try_append(&payload)?
+        {
+            return Ok(true);
+        }
+        pending.push_back(IngressFrame::new(payload, &self.gate)?);
+        // A full signal channel already has a wakeup queued.
+        let _ = self.ready.try_send(());
+        Ok(true)
+    }
+}
+
+struct IngressReceiver {
+    pending: Arc<Mutex<LinkedList<IngressFrame>>>,
+    ready: mpsc::Receiver<()>,
+}
+
+impl IngressReceiver {
+    async fn recv(&mut self) -> Option<IngressFrame> {
+        loop {
+            if let Some(frame) = self.pending.lock().pop_front() {
+                return Some(frame);
+            }
+            self.ready.recv().await?;
+        }
+    }
+}
+
+impl Drop for IngressReceiver {
+    fn drop(&mut self) {
+        // Close first to fence any racing sender, then release all leases
+        // before the owning IngressCredit advertises the restored window.
+        self.ready.close();
+        let frames = std::mem::take(&mut *self.pending.lock());
+        drop(frames);
     }
 }
 
@@ -57,7 +152,7 @@ impl Drop for IngressCredit {
 pub(super) struct Ingress {
     // Keep the receiver before the credit guard: cancellation drops queued
     // leases before advertising the newly available receive window.
-    pending: mpsc::Receiver<IngressFrame>,
+    pending: IngressReceiver,
     tx: mpsc::Sender<Result<Bytes>>,
     upload: watch::Receiver<Option<UploadControl>>,
     credit: IngressCredit,
@@ -69,12 +164,20 @@ impl Ingress {
         upload: watch::Receiver<Option<UploadControl>>,
         sched: Arc<QosScheduler<FrameParts>>,
         gate: Arc<CreditGate>,
-    ) -> (mpsc::Sender<IngressFrame>, Self) {
-        let (sender, pending) = mpsc::channel(MAX_PENDING_INGRESS_FRAMES);
+    ) -> (IngressSender, Self) {
+        let (ready_tx, ready_rx) = mpsc::channel(1);
+        let pending = Arc::new(Mutex::new(LinkedList::new()));
         (
-            sender,
+            IngressSender {
+                pending: pending.clone(),
+                ready: ready_tx,
+                gate: gate.clone(),
+            },
             Self {
-                pending,
+                pending: IngressReceiver {
+                    pending,
+                    ready: ready_rx,
+                },
                 tx,
                 upload,
                 credit: IngressCredit { sched, gate },
@@ -87,15 +190,10 @@ impl Ingress {
     /// Returns true only when a delivery timed out.
     pub(super) async fn forward(mut self) -> bool {
         while let Some(frame) = self.pending.recv().await {
-            let IngressFrame {
-                payload,
-                lease,
-                slot,
-            } = frame;
+            let (payload, lease) = frame.into_parts();
             let delivered =
                 deliver_server_stream_frame(&self.tx, payload, self.upload.clone()).await;
             drop(lease);
-            drop(slot);
             match delivered {
                 Ok(()) => self.credit.advertise(),
                 Err(timed_out) => return timed_out,

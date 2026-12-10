@@ -500,10 +500,11 @@ fn file_stream_paces_to_eof_and_hard_quota_refusal_does_not_wait() -> Result<()>
 fn real_tcp_mux_upload_survives_saturated_ingress_during_quota_progress() -> Result<()> {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
     const FRAME: usize = 1024;
-    // 160 frames exceed the 128-frame TCP ingress queue, even after the
+    // 640 small wire frames exceed the 128-entry TCP body queue even
+    // when ingress packs adjacent frames into 4 KiB slabs, after the
     // initial 8-frame bandwidth burst and the storage pump's buffered frames.
     const RATE: u64 = 8 * FRAME as u64;
-    let payload = vec![0xAC; 160 * FRAME];
+    let payload = vec![0xAC; 640 * FRAME];
     let mut rule = bw_quota("bucket:mux-paced", 100, RATE);
     rule.limits.hard_bytes = 2 * payload.len() as u64;
     let fix = fixture("mux-paced", &[rule])?;
@@ -517,7 +518,7 @@ fn real_tcp_mux_upload_survives_saturated_ingress_during_quota_progress() -> Res
         }
     }
 
-    // The mux holds each frame's receive lease until its ingress send
+    // The mux holds each pending buffer's receive lease until its ingress send
     // completes. Observe a real send blocked beyond the old 50 ms limit
     // while the quota clock advances through successful refill/grant steps.
     struct IngressLease {
@@ -549,7 +550,7 @@ fn real_tcp_mux_upload_survives_saturated_ingress_during_quota_progress() -> Res
         let clock = fix.clock.clone();
         let observed = observed.clone();
         move |bytes| -> Result<Box<dyn Send + Sync>> {
-            if bytes == FRAME {
+            if bytes >= FRAME {
                 Ok(Box::new(IngressLease {
                     clock: clock.clone(),
                     observed: observed.clone(),
@@ -578,7 +579,7 @@ fn real_tcp_mux_upload_survives_saturated_ingress_during_quota_progress() -> Res
         observed.load(Ordering::Acquire),
         "ingress queue never blocked across the old timeout"
     );
-    assert_eq!(fix.clock.now_ms() - start, 19_000);
+    assert_eq!(fix.clock.now_ms() - start, 79_000);
     assert_published(&fix, committed.info(), &payload, &scope)?;
     assert_eq!(
         fix.quota.enforcer().usage(&scope)?.logical_bytes,
