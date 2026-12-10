@@ -6,6 +6,7 @@ use pool::{
     QuotaRule, QuotaScope, RateLimitDecision, RollupResolution, SnapshotRecord,
     SnapshotScheduleEvaluator, SnapshotSchedulePolicy, TELEMETRY_RING_CAPACITY_BYTES,
     TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample,
+    telemetry_rollup::encode_rollup_key,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -50,16 +51,35 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         (1, 1, 1)
     );
 
+    let expected_buckets = [
+        RollupResolution::OneMinute,
+        RollupResolution::FiveMinutes,
+        RollupResolution::OneHour,
+    ]
+    .map(|resolution| {
+        encode_rollup_key(resolution, resolution.align_ts(120_000), "pool_ops_bytes")
+    });
     let snap = store.snapshot().unwrap();
     let mut rows = snap.export(Some(OPS_KEY_PREFIX)).unwrap();
     let mut ops_keys = 0usize;
+    let mut bucket_keys = 0usize;
     while let Some(row) = rows.next_row().unwrap() {
         if !row.key().starts_with(OPS_KEY_PREFIX) {
             break;
         }
         ops_keys += 1;
+        if expected_buckets
+            .iter()
+            .any(|key| key.as_slice() == row.key())
+        {
+            bucket_keys += 1;
+        }
     }
-    assert_eq!(ops_keys, 3);
+    assert_eq!(bucket_keys, expected_buckets.len());
+    // The completed v2 retirement marker is durable even on a fresh Store
+    // and lives outside the resolution prefixes. An empty ring has no replay
+    // checkpoint, so there is exactly one additional ops metadata key.
+    assert_eq!(ops_keys, expected_buckets.len() + 1);
     drop(rows);
     assert_eq!(
         pool::BitRotScrubber::new(store)
