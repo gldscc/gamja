@@ -167,7 +167,7 @@ impl AuthzStore {
         )
     }
 
-    fn validate_and_normalize_role_refs(
+    pub(in crate::authz) fn validate_and_normalize_role_refs(
         &self,
         actor: &ActorAuthority,
         input: &UpsertRoleInput,
