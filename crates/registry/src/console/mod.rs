@@ -13,7 +13,7 @@ use contracts::{
 };
 use model::{ChunkId, Error, Result};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, Weak},
 };
 
@@ -119,9 +119,7 @@ fn append_tag_page(
     if digests.is_empty() {
         return Ok(());
     }
-    let records: HashMap<String, Record> = storage::batch_get_manifests(state, repo, &digests)?
-        .into_iter()
-        .collect();
+    let records = storage::batch_get_manifests(state, repo, &digests)?;
     for (tag, rev) in tags {
         if let Some(record) = records.get(&tag.digest)
             && record.incarnation == tag.incarnation
@@ -311,12 +309,24 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    enum BatchGetFault {
+        #[default]
+        None,
+        UnprocessedTrailing {
+            remaining: usize,
+        },
+        AlwaysUnprocessed,
+        UnexpectedTableId,
+    }
+
     #[derive(Default)]
     struct CountingTables {
         inner: MemTable,
         get_calls: Mutex<Vec<String>>,
         query_calls: Mutex<usize>,
         batch_calls: Mutex<Vec<usize>>,
+        batch_fault: Mutex<BatchGetFault>,
     }
 
     impl CountingTables {
@@ -327,6 +337,9 @@ mod tests {
             self.get_calls.lock().clear();
             *self.query_calls.lock() = 0;
             self.batch_calls.lock().clear();
+        }
+        fn set_batch_fault(&self, fault: BatchGetFault) {
+            *self.batch_fault.lock() = fault;
         }
     }
 
@@ -351,7 +364,62 @@ mod tests {
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();
             self.batch_calls.lock().push(total);
-            self.inner.batch_get(req)
+            let mut fault = self.batch_fault.lock();
+            match &mut *fault {
+                BatchGetFault::None => self.inner.batch_get(req),
+                BatchGetFault::UnprocessedTrailing { remaining } => {
+                    if *remaining == 0 {
+                        return self.inner.batch_get(req);
+                    }
+                    *remaining -= 1;
+                    let mut partial_req = req.clone();
+                    let mut held = Vec::new();
+                    for table in &mut partial_req.tables {
+                        if let Some(last) = table.keys.pop() {
+                            held.push((table.table_id, last));
+                        }
+                    }
+                    let mut resp = if partial_req.tables.iter().any(|t| !t.keys.is_empty()) {
+                        self.inner.batch_get(&partial_req)?
+                    } else {
+                        BatchGetResp {
+                            tables: req
+                                .tables
+                                .iter()
+                                .map(|t| contracts::table::BatchGetTableItems {
+                                    table_id: t.table_id,
+                                    items: Vec::new(),
+                                    unprocessed_keys: Vec::new(),
+                                })
+                                .collect(),
+                        }
+                    };
+                    for (tid, key) in held {
+                        if let Some(entry) = resp.tables.iter_mut().find(|e| e.table_id == tid) {
+                            entry.unprocessed_keys.push(key);
+                        }
+                    }
+                    Ok(resp)
+                }
+                BatchGetFault::AlwaysUnprocessed => Ok(BatchGetResp {
+                    tables: req
+                        .tables
+                        .iter()
+                        .map(|t| contracts::table::BatchGetTableItems {
+                            table_id: t.table_id,
+                            items: Vec::new(),
+                            unprocessed_keys: t.keys.clone(),
+                        })
+                        .collect(),
+                }),
+                BatchGetFault::UnexpectedTableId => {
+                    let mut resp = self.inner.batch_get(req)?;
+                    for entry in &mut resp.tables {
+                        entry.table_id = TableId(entry.table_id.0.wrapping_add(1));
+                    }
+                    Ok(resp)
+                }
+            }
         }
         fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
             self.inner.batch_write(req)
@@ -623,5 +691,192 @@ mod tests {
         assert_eq!(page.items[0].digest, d_valid);
         assert_eq!(tables.get_calls.lock().len(), 1);
         assert_eq!(tables.batch_calls.lock().as_slice(), &[2]);
+    }
+
+    fn seed_raw_manifest_item(
+        tables: &Arc<CountingTables>,
+        repo: &str,
+        digest: &str,
+        val: Option<AttributeValue>,
+    ) {
+        let tid = tables
+            .client()
+            .ensure_table(&registry_manifests_spec())
+            .unwrap();
+        let sk = storage::manifest_sk(digest);
+        let mut item = BTreeMap::from([
+            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
+            ("digest".to_owned(), AttributeValue::S(sk.clone())),
+            ("kind".to_owned(), AttributeValue::S("manifest".to_owned())),
+            (
+                "repo_digest".to_owned(),
+                AttributeValue::S(format!("{repo}\0{sk}")),
+            ),
+        ]);
+        if let Some(val) = val {
+            item.insert("val".to_owned(), val);
+        }
+        tables
+            .inner
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn console_batch_retries_transient_unprocessed_keys_and_preserves_all_tags() {
+        let tables = Arc::new(CountingTables::default());
+        let console = Console::new(
+            Arc::new(EmptyObjects),
+            tables.client(),
+            Config::stateless(DatasetId::SYSTEM),
+        )
+        .unwrap();
+        let repo = "team/retry";
+        console.create_repository(repo).unwrap();
+
+        for i in 0..3usize {
+            let digest = format!("sha256:{i:064x}");
+            seed_manifest_record(&tables, repo, &digest, "inc-1");
+            seed_tag_record(&tables, repo, &format!("v{i}"), &digest, "inc-1");
+        }
+
+        tables.reset_counts();
+        tables.set_batch_fault(BatchGetFault::UnprocessedTrailing { remaining: 2 });
+        let page = console.images(repo, false, None, 10).unwrap();
+        let refs: Vec<&str> = page.items.iter().map(|i| i.reference.as_str()).collect();
+        assert_eq!(refs, vec!["v0", "v1", "v2"]);
+        assert_eq!(tables.batch_calls.lock().as_slice(), &[3, 1, 1]);
+    }
+
+    #[test]
+    fn console_batch_fails_closed_when_unprocessed_keys_exhaust_retries() {
+        let tables = Arc::new(CountingTables::default());
+        let console = Console::new(
+            Arc::new(EmptyObjects),
+            tables.client(),
+            Config::stateless(DatasetId::SYSTEM),
+        )
+        .unwrap();
+        let repo = "team/incomplete";
+        console.create_repository(repo).unwrap();
+
+        for i in 0..2usize {
+            let digest = format!("sha256:{i:064x}");
+            seed_manifest_record(&tables, repo, &digest, "inc-1");
+            seed_tag_record(&tables, repo, &format!("v{i}"), &digest, "inc-1");
+        }
+
+        tables.reset_counts();
+        tables.set_batch_fault(BatchGetFault::AlwaysUnprocessed);
+        let err = console
+            .images(repo, false, None, 10)
+            .err()
+            .expect("expected incomplete batch read error");
+        assert_eq!(err.kind(), model::ErrorKind::Backend);
+        assert!(
+            err.to_string().contains("unprocessed keys"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(tables.batch_calls.lock().as_slice(), &[2, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn console_batch_propagates_decode_errors_and_unexpected_table_id() {
+        let tables = Arc::new(CountingTables::default());
+        let console = Console::new(
+            Arc::new(EmptyObjects),
+            tables.client(),
+            Config::stateless(DatasetId::SYSTEM),
+        )
+        .unwrap();
+        let repo = "team/corrupt";
+        console.create_repository(repo).unwrap();
+
+        let d_valid = format!("sha256:{:064x}", 1);
+        let d_bad = format!("sha256:{:064x}", 2);
+        seed_manifest_record(&tables, repo, &d_valid, "inc-1");
+        seed_raw_manifest_item(
+            &tables,
+            repo,
+            &d_bad,
+            Some(AttributeValue::B(b"{not-valid-json".to_vec())),
+        );
+        seed_tag_record(&tables, repo, "a-valid", &d_valid, "inc-1");
+        seed_tag_record(&tables, repo, "b-corrupt", &d_bad, "inc-1");
+
+        let err = console
+            .images(repo, false, None, 10)
+            .err()
+            .expect("expected decode error");
+        assert_eq!(err.kind(), model::ErrorKind::Backend);
+        assert!(
+            err.to_string().contains("invalid registry state record"),
+            "unexpected error: {err}"
+        );
+
+        // Missing payload attribute also fails closed instead of omitting the tag.
+        seed_raw_manifest_item(&tables, repo, &d_bad, None);
+        let err = console
+            .images(repo, false, None, 10)
+            .err()
+            .expect("expected missing payload error");
+        assert_eq!(err.kind(), model::ErrorKind::Backend);
+        assert!(
+            err.to_string().contains("registry row missing payload"),
+            "unexpected error: {err}"
+        );
+
+        // Unexpected table_id in batch_get response fails closed as Corruption.
+        seed_manifest_record(&tables, repo, &d_bad, "inc-1");
+        tables.set_batch_fault(BatchGetFault::UnexpectedTableId);
+        let err = console
+            .images(repo, false, None, 10)
+            .err()
+            .expect("expected table_id corruption error");
+        assert_eq!(err.kind(), model::ErrorKind::Corruption);
+    }
+
+    #[test]
+    fn console_tag_pagination_filters_absent_and_stale_across_cursors() {
+        let tables = Arc::new(CountingTables::default());
+        let console = Console::new(
+            Arc::new(EmptyObjects),
+            tables.client(),
+            Config::stateless(DatasetId::SYSTEM),
+        )
+        .unwrap();
+        let repo = "team/paged";
+        console.create_repository(repo).unwrap();
+
+        let d0 = format!("sha256:{:064x}", 10);
+        let d_missing = format!("sha256:{:064x}", 11);
+        let d3 = format!("sha256:{:064x}", 13);
+        let d4 = format!("sha256:{:064x}", 14);
+        seed_manifest_record(&tables, repo, &d0, "inc-live");
+        seed_manifest_record(&tables, repo, &d3, "inc-live");
+        seed_manifest_record(&tables, repo, &d4, "inc-live");
+
+        seed_tag_record(&tables, repo, "t0", &d0, "inc-live");
+        seed_tag_record(&tables, repo, "t1", &d_missing, "inc-live");
+        seed_tag_record(&tables, repo, "t2", &d0, "inc-stale");
+        seed_tag_record(&tables, repo, "t3", &d3, "inc-live");
+        seed_tag_record(&tables, repo, "t4", &d4, "inc-live");
+
+        let page1 = console.images(repo, false, None, 2).unwrap();
+        let refs1: Vec<&str> = page1.items.iter().map(|i| i.reference.as_str()).collect();
+        assert_eq!(refs1, vec!["t0", "t3"]);
+        assert_eq!(page1.next_cursor.as_deref(), Some("t3"));
+
+        let page2 = console
+            .images(repo, false, page1.next_cursor.as_deref(), 2)
+            .unwrap();
+        let refs2: Vec<&str> = page2.items.iter().map(|i| i.reference.as_str()).collect();
+        assert_eq!(refs2, vec!["t4"]);
+        assert!(page2.next_cursor.is_none());
     }
 }
