@@ -118,9 +118,9 @@ impl Gateway {
             files,
             tables,
             config,
-            requests: Arc::new(Semaphore::new(4)),
-            workers: Arc::new(Semaphore::new(2)),
-            transfers: Arc::new(Semaphore::new(2)),
+            requests: Arc::new(Semaphore::new(State::REQUEST_LANE_CAPACITY as usize)),
+            workers: Arc::new(Semaphore::new(State::WORKER_LANE_CAPACITY as usize)),
+            transfers: Arc::new(Semaphore::new(State::TRANSFER_LANE_CAPACITY as usize)),
             closing: AtomicBool::new(false),
             lock_stripes: (0..64)
                 .map(|_| Arc::new(tokio::sync::Mutex::new(())))
@@ -133,6 +133,10 @@ impl Gateway {
     }
 }
 impl State {
+    const REQUEST_LANE_CAPACITY: u32 = 4;
+    const WORKER_LANE_CAPACITY: u32 = 2;
+    const TRANSFER_LANE_CAPACITY: u32 = 2;
+
     fn lock_stripe(&self, scope_key: &str, path: &str) -> Arc<tokio::sync::Mutex<()>> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -179,21 +183,21 @@ impl Service for Gateway {
                     .0
                     .requests
                     .clone()
-                    .acquire_many_owned(4)
+                    .acquire_many_owned(State::REQUEST_LANE_CAPACITY)
                     .await
                     .map_err(|_| Error::ResourceExhausted("DAV request lane closed".into()))?;
                 let _transfers = self
                     .0
                     .transfers
                     .clone()
-                    .acquire_many_owned(2)
+                    .acquire_many_owned(State::TRANSFER_LANE_CAPACITY)
                     .await
                     .map_err(|_| Error::ResourceExhausted("DAV transfer lane closed".into()))?;
                 let _workers = self
                     .0
                     .workers
                     .clone()
-                    .acquire_many_owned(2)
+                    .acquire_many_owned(State::WORKER_LANE_CAPACITY)
                     .await
                     .map_err(|_| Error::ResourceExhausted("DAV metadata lane closed".into()))?;
                 Ok(())
@@ -225,6 +229,77 @@ fn response(status: u16, text: impl Into<Bytes>) -> auth::webdav::Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use auth::user::storage::{Directory, MoveOutcome, Share};
+    use contracts::test_support::MemTable;
+    use std::io::{Read, Write};
+
+    struct UnusedStorage;
+
+    impl Storage for UnusedStorage {
+        fn shares(&self) -> Vec<Share> {
+            Vec::new()
+        }
+        fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn stat(&self, _: &str, _: &str) -> Result<Node> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn download(&self, _: &str, _: &str, _: &str, _: &mut dyn Write) -> Result<()> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn upload(&self, _: &str, _: &str, _: &mut dyn Read) -> Result<Node> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn replace(&self, _: &str, _: &str, _: &str, _: &mut dyn Read, _: &str) -> Result<Node> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn mkdir(&self, _: &str, _: &str) -> Result<()> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn copy(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &AtomicBool,
+        ) -> Result<Node> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+        fn move_item(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &AtomicBool,
+        ) -> Result<MoveOutcome> {
+            Err(Error::InvalidArgument("unused".into()))
+        }
+    }
+
+    fn test_gateway() -> Gateway {
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        Gateway::new(Arc::new(UnusedStorage), tables, Config::default()).unwrap()
+    }
+
+    fn acquire_all_permits(
+        lane: &Arc<Semaphore>,
+        capacity: u32,
+    ) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let permits: Vec<_> = (0..capacity)
+            .map(|_| lane.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert_eq!(lane.available_permits(), 0);
+        assert!(lane.clone().try_acquire_owned().is_err());
+        permits
+    }
 
     fn node(kind: &str) -> Node {
         Node {
@@ -258,5 +333,119 @@ mod tests {
         let other = FileKind::of(&node("fifo"));
         assert_eq!(other, FileKind::Other);
         assert!(!other.is_dir() && !other.is_file() && !other.is_symlink());
+    }
+
+    #[tokio::test]
+    async fn quiesce_waits_for_all_occupied_lanes_before_completing() {
+        let gw = test_gateway();
+        let mut req_permits = acquire_all_permits(&gw.0.requests, State::REQUEST_LANE_CAPACITY);
+        let mut transfer_permits =
+            acquire_all_permits(&gw.0.transfers, State::TRANSFER_LANE_CAPACITY);
+        let mut worker_permits = acquire_all_permits(&gw.0.workers, State::WORKER_LANE_CAPACITY);
+
+        let quiesce = gw.quiesce(Duration::from_secs(5));
+        tokio::pin!(quiesce);
+        assert!(gw.0.closing.load(Ordering::Acquire));
+        assert!(matches!(
+            gw.0.work(|| Ok(())).await,
+            Err(Error::ResourceExhausted(ref msg)) if msg.contains("DAV is draining")
+        ));
+        assert!(futures_util::poll!(&mut quiesce).is_pending());
+
+        // Partial release of request permits must not satisfy drain.
+        req_permits.drain(..(State::REQUEST_LANE_CAPACITY as usize - 1));
+        assert!(futures_util::poll!(&mut quiesce).is_pending());
+        req_permits.clear();
+        assert!(futures_util::poll!(&mut quiesce).is_pending());
+        assert_eq!(gw.0.requests.available_permits(), 0);
+
+        // Partial release of transfer permits must not satisfy drain.
+        transfer_permits.drain(..(State::TRANSFER_LANE_CAPACITY as usize - 1));
+        assert!(futures_util::poll!(&mut quiesce).is_pending());
+        transfer_permits.clear();
+        assert!(futures_util::poll!(&mut quiesce).is_pending());
+        assert_eq!(gw.0.transfers.available_permits(), 0);
+
+        // Partial release of worker permits must not satisfy drain.
+        worker_permits.drain(..(State::WORKER_LANE_CAPACITY as usize - 1));
+        assert!(futures_util::poll!(&mut quiesce).is_pending());
+        worker_permits.clear();
+
+        quiesce.await.unwrap();
+        assert_eq!(
+            gw.0.requests.available_permits(),
+            State::REQUEST_LANE_CAPACITY as usize
+        );
+        assert_eq!(
+            gw.0.transfers.available_permits(),
+            State::TRANSFER_LANE_CAPACITY as usize
+        );
+        assert_eq!(
+            gw.0.workers.available_permits(),
+            State::WORKER_LANE_CAPACITY as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn quiesce_cancellation_releases_acquired_lane_permits() {
+        let gw = test_gateway();
+        let worker_permit = gw.0.workers.clone().try_acquire_owned().unwrap();
+
+        {
+            let quiesce = gw.quiesce(Duration::from_secs(5));
+            tokio::pin!(quiesce);
+            assert!(futures_util::poll!(&mut quiesce).is_pending());
+            // Request and transfer lanes were drained and held while waiting on workers.
+            assert_eq!(gw.0.requests.available_permits(), 0);
+            assert_eq!(gw.0.transfers.available_permits(), 0);
+        }
+
+        // Dropping the in-flight quiesce future must release every permit it acquired.
+        assert_eq!(
+            gw.0.requests.available_permits(),
+            State::REQUEST_LANE_CAPACITY as usize
+        );
+        assert_eq!(
+            gw.0.transfers.available_permits(),
+            State::TRANSFER_LANE_CAPACITY as usize
+        );
+        assert_eq!(
+            gw.0.workers.available_permits(),
+            State::WORKER_LANE_CAPACITY as usize - 1
+        );
+
+        drop(worker_permit);
+        gw.quiesce(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(
+            gw.0.workers.available_permits(),
+            State::WORKER_LANE_CAPACITY as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn quiesce_times_out_when_lane_remains_occupied() {
+        let gw = test_gateway();
+        let transfer_permit = gw.0.transfers.clone().try_acquire_owned().unwrap();
+
+        let err = gw.quiesce(Duration::from_millis(10)).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ResourceExhausted(ref msg) if msg.contains("DAV work did not drain")
+        ));
+        assert_eq!(
+            gw.0.requests.available_permits(),
+            State::REQUEST_LANE_CAPACITY as usize
+        );
+        assert_eq!(
+            gw.0.transfers.available_permits(),
+            State::TRANSFER_LANE_CAPACITY as usize - 1
+        );
+        assert_eq!(
+            gw.0.workers.available_permits(),
+            State::WORKER_LANE_CAPACITY as usize
+        );
+
+        drop(transfer_permit);
+        gw.quiesce(Duration::from_millis(50)).await.unwrap();
     }
 }
