@@ -16,13 +16,26 @@ use transport::TableTelemetryMetrics;
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
 
 impl MicroStoreTableRouter {
-    /// Return the `TableRuntime` for Shard `0` (or the first healthy shard).
+    /// Return the `TableRuntime` for the canonical primary shard (Shard `0`).
+    ///
+    /// Authority is pinned to Shard `0` by identity, never by current shard health: if
+    /// Shard `0` is fenced or unavailable, this fails closed with a retryable
+    /// [`model::Error::ResourceExhausted`] instead of falling back to a sibling shard.
     pub fn primary_engine(&self) -> Result<Arc<TableRuntime>> {
-        let shards = self.router.healthy_shards();
-        let shard = shards.first().ok_or_else(|| {
-            model::Error::ResourceExhausted("no healthy micro-store shard available".into())
-        })?;
-        self.resolve_shard_engine(shard)
+        let shard = self.router.primary_shard();
+        if shard.is_fenced() {
+            let reason = shard
+                .fence_reason()
+                .unwrap_or_else(|| "primary micro-store shard is fenced".into());
+            return Err(model::Error::ResourceExhausted(
+                format!(
+                    "primary micro-store shard {} unavailable: {reason}",
+                    shard.shard_id
+                )
+                .into(),
+            ));
+        }
+        self.resolve_shard_engine(&shard)
     }
 
     /// Return `TableRuntime` handles for every currently healthy [`pool::MicroStoreShard`].
@@ -128,11 +141,27 @@ impl MicroStoreTableRouter {
             let wake_signal = self.auto_rag_wake.clone();
             supervisor.spawn_with_signal("gamja-tbl-rag", wake_signal, move |signal| {
                 run_sharded_loop(signal, rag_interval, lease, || {
-                    router.step_all_shards(|rt| rt.auto_rag_step())
+                    router.step_primary_shard(|rt| rt.auto_rag_step())
                 })
             })?;
         }
         Ok(())
+    }
+
+    fn step_primary_shard(
+        &self,
+        mut f: impl FnMut(&TableRuntime) -> Result<usize>,
+    ) -> Result<usize> {
+        let rt = match self.primary_engine() {
+            Ok(rt) => rt,
+            Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        match f(&rt) {
+            Ok(n) => Ok(n),
+            Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => Ok(0),
+            Err(err) => Err(err),
+        }
     }
 
     fn step_all_shards(&self, mut f: impl FnMut(&TableRuntime) -> Result<usize>) -> Result<usize> {

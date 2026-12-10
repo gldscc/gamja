@@ -321,9 +321,9 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
+                let authority = self.authority_engine()?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
-                let authority = self.authority_engine()?;
                 authority.upsert_auto_rag_policy(&policy)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)

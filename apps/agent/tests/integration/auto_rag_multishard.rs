@@ -103,7 +103,7 @@ fn create_on_non_primary_shard(
     table_router: &MicroStoreTableRouter,
     spec: &TableSpec,
 ) -> Result<TableId> {
-    let primary_id = router.healthy_shards()[0].shard_id;
+    let primary_id = router.primary_shard().shard_id;
     for pad in 0..64 {
         let tid = table_router.create_table(spec)?.id;
         if router.shard_for_key_healthy(&tid.0.to_be_bytes())?.shard_id != primary_id {
@@ -343,6 +343,201 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         }
         assert_eq!(remaining, 0);
         assert!(table_router.get_table_schema(target_tid).is_ok());
+
+        table_router.shutdown();
+    }
+    Ok(())
+}
+
+fn assert_retryable_unavailable(err: Error, context: &str) {
+    assert_eq!(
+        err.kind(),
+        model::ErrorKind::ResourceExhausted,
+        "{context}: expected retryable ResourceExhausted when primary shard is fenced, got {err:?}"
+    );
+    assert!(
+        volume::fault::is_transient(&err),
+        "{context}: expected transient/retryable error, got {err:?}"
+    );
+}
+
+#[test]
+fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_recovers()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let req_v1: CreateAutoRagPolicyReq = serde_json::from_str(
+        r#"{"policy_id":"pol-authority","source_bucket":"kb-docs","prefix_filter":"guides/","target_table":"kb_auth_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
+    )
+    .unwrap();
+    let policy_v1 = req_v1.into_policy(1_700_000_000_000)?;
+    let mut policy_v2 = policy_v1.clone();
+    policy_v2.chunk_tokens = 256;
+    let req_other: CreateAutoRagPolicyReq = serde_json::from_str(
+        r#"{"policy_id":"pol-while-fenced","source_bucket":"kb-docs","prefix_filter":"notes/","target_table":"kb_fenced_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
+    )
+    .unwrap();
+    let policy_fenced = req_other.into_policy(1_700_000_000_100)?;
+
+    {
+        let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
+        let primary_shard = router.primary_shard();
+        assert_eq!(primary_shard.shard_id, 0);
+        let primary_before = table_router.primary_engine()?;
+
+        // Persist canonical policy on Shard 0.
+        rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v1.clone()))?;
+
+        // Fencing a non-primary sibling shard must leave primary authority unchanged.
+        let sibling_replica = router.shards()[1].replica_id;
+        assert!(router.fence_replica(sibling_replica, "simulated sibling fence"));
+        let primary_after_sibling_fence = table_router.primary_engine()?;
+        assert!(Arc::ptr_eq(&primary_before, &primary_after_sibling_fence));
+        let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(p) => p,
+            other => panic!("unexpected list resp: {other:?}"),
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].policy_id, "pol-authority");
+
+        // Pick a TableId that routes to a healthy non-primary shard for EnsureTableAndUpsertPolicy.
+        let sibling_tid = (5000..5128)
+            .map(TableId)
+            .find(|tid| {
+                router
+                    .shard_for_key_healthy(&tid.0.to_be_bytes())
+                    .is_ok_and(|s| s.shard_id != primary_shard.shard_id)
+            })
+            .expect("expected a TableId hashing to a healthy non-primary shard");
+
+        // Fence Shard 0 so healthy_shards().first() shifts to a healthy sibling shard.
+        assert!(router.fence_replica(primary_shard.replica_id, "simulated primary disk fault"));
+        let first_healthy = router
+            .healthy_shards()
+            .first()
+            .expect("healthy sibling shards must remain")
+            .shard_id;
+        assert_ne!(
+            first_healthy, primary_shard.shard_id,
+            "first healthy shard must have moved off Shard 0"
+        );
+
+        // primary_engine and every Auto-RAG metadata RPC must fail closed with a retryable error.
+        let primary_err = table_router
+            .primary_engine()
+            .err()
+            .expect("primary_engine must fail closed while Shard 0 is fenced");
+        assert_retryable_unavailable(primary_err, "primary_engine");
+        assert_retryable_unavailable(
+            rag_rpc.handle(AutoRagRpcReq::ListPolicies).unwrap_err(),
+            "ListPolicies",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::GetStatus {
+                    policy_id: "pol-authority".into(),
+                })
+                .unwrap_err(),
+            "GetStatus",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::ListDlq { policy_id: None })
+                .unwrap_err(),
+            "ListDlq",
+        );
+        assert_retryable_unavailable(
+            rag_rpc.handle(AutoRagRpcReq::QueueStats).unwrap_err(),
+            "QueueStats",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::UpsertPolicy(policy_v2.clone()))
+                .unwrap_err(),
+            "UpsertPolicy(update)",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::UpsertPolicy(policy_fenced.clone()))
+                .unwrap_err(),
+            "UpsertPolicy(new)",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+                    table_id: sibling_tid,
+                    policy: policy_fenced.clone(),
+                })
+                .unwrap_err(),
+            "EnsureTableAndUpsertPolicy",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::DeletePolicy {
+                    policy_id: "pol-authority".into(),
+                })
+                .unwrap_err(),
+            "DeletePolicy",
+        );
+        assert_retryable_unavailable(
+            rag_rpc
+                .handle(AutoRagRpcReq::EnqueueEvent {
+                    event: make_put_event(
+                        "evt-fenced",
+                        "kb-docs",
+                        "guides/fenced.md",
+                        1_700_000_005_000,
+                    ),
+                    dataset_hint_id: None,
+                })
+                .unwrap_err(),
+            "EnqueueEvent",
+        );
+        assert_retryable_unavailable(
+            rag_rpc.handle(AutoRagRpcReq::DrainNow).unwrap_err(),
+            "DrainNow",
+        );
+
+        // Zero metadata or table writes may have landed on any healthy sibling shard.
+        for rt in table_router.all_shard_engines()? {
+            assert!(
+                rt.auto_rag().list_policies_masked()?.is_empty(),
+                "sibling shard must contain 0 Auto-RAG policies while primary is fenced"
+            );
+        }
+        assert!(
+            table_router.get_table_schema(sibling_tid).is_err(),
+            "EnsureTableAndUpsertPolicy must not create target table on sibling when primary is fenced"
+        );
+
+        table_router.shutdown();
+    }
+
+    // Recover Shard 0 (reopen all K=4 shards): original canonical state is intact and writable.
+    {
+        let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
+        assert_eq!(router.primary_shard().shard_id, 0);
+
+        let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(p) => p,
+            other => panic!("unexpected list resp after recovery: {other:?}"),
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].policy_id, "pol-authority");
+        assert_eq!(listed[0].chunk_tokens, 64);
+
+        rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v2))?;
+        let updated = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(p) => p,
+            other => panic!("unexpected list resp after update: {other:?}"),
+        };
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].chunk_tokens, 256);
+
+        let mut total_policies = 0usize;
+        for rt in table_router.all_shard_engines()? {
+            total_policies += rt.auto_rag().list_policies_masked()?.len();
+        }
+        assert_eq!(total_policies, 1);
 
         table_router.shutdown();
     }
