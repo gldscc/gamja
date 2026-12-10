@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 
 mod backfill;
+mod migrate;
+
+pub use migrate::PROJECTION_ROUTE_MIGRATION_KEY;
 
 pub(crate) use backfill::{
     bootstrap_topology_and_routes, discover_unpinned_routes, persist_discovered_routes,
@@ -376,6 +379,22 @@ impl MicroStoreRouter {
         updated.dataset_routes.insert(id, target.shard_id);
         self.topology.store(Arc::new(updated));
         Ok(target)
+    }
+
+    /// Rebuild durable routes from every mounted shard's own `Store` after this node gains write
+    /// authority (Tier-1 Follower -> Primary promotion).
+    ///
+    /// Route pins are node-local, so a promoted Follower holds none of the old Primary's pins
+    /// while it already holds their replicated data. This re-runs the startup rebuild under
+    /// `route_lock`: persisted pins are reloaded, legacy raw projection pins migrated, and every
+    /// unpinned dataset/key backfill-pinned durably on the shard that owns its data, so committed
+    /// entities keep failing closed on their owning shard instead of drifting to rendezvous.
+    pub fn reconcile_routes(&self) -> Result<()> {
+        let _route_guard = self.lock_routes()?;
+        let shards = self.topology.load().shards.clone();
+        let rebuilt = backfill::rebuild_routes(shards)?;
+        self.topology.store(Arc::new(rebuilt));
+        Ok(())
     }
 
     /// Returns `true` if `key` currently has a durable route pin in the router topology.

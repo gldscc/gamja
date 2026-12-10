@@ -97,7 +97,10 @@ impl ReplicationCluster {
                         return Err(error);
                     }
                 };
-                self.install_primary_lanes(all_coords, None);
+                if let Err(error) = self.install_primary_lanes(all_coords, None) {
+                    self.fence_local_at_term(target_term)?;
+                    return Err(error);
+                }
                 OutcomeParams {
                     epoch: epoch.epoch,
                     new_term: target_term,

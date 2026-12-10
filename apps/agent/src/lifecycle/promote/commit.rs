@@ -90,11 +90,15 @@ impl ReplicationCluster {
 
     /// Expose `ReplicationRole::Primary` behind the verified per-shard `coordinators` map
     /// (`0..K-1`), atomically installing each coordinator onto its owning shard `Runtime`.
+    ///
+    /// Node-local MicroStore route pins are rebuilt from the replicated shard data
+    /// ([`pool::MicroStoreRouter::reconcile_routes`]) before the Primary role is exposed; on
+    /// failure every shard is demoted back to Follower and the new coordinators are shut down.
     pub(super) fn install_primary_lanes(
         &self,
         coordinators: BTreeMap<u32, Arc<QuorumCoordinator>>,
         quorum_endpoints: Option<Vec<PeerEndpoint>>,
-    ) {
+    ) -> Result<()> {
         let mut prev_rt_coords = Vec::new();
         for lane in &self.engines.lanes {
             if let Some(coord) = coordinators.get(&lane.shard_id)
@@ -102,6 +106,19 @@ impl ReplicationCluster {
             {
                 prev_rt_coords.push(old);
             }
+        }
+        if let Err(err) = self.engines.microstore_router.reconcile_routes() {
+            let _ = self
+                .engines
+                .microstore_router
+                .demote_all_shards_to_follower();
+            for coord in coordinators.values() {
+                coord.shutdown();
+            }
+            for old in prev_rt_coords {
+                self.retire_coordinator(old);
+            }
+            return Err(err);
         }
         let prev_role_coords: Vec<Arc<QuorumCoordinator>> = {
             let _write = self.role.role_state_lock.lock();
@@ -128,6 +145,7 @@ impl ReplicationCluster {
             self.retire_coordinator(old);
         }
         self.wake_heartbeat();
+        Ok(())
     }
 
     pub(super) fn build_promotion_outcome(

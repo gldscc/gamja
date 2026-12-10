@@ -257,14 +257,19 @@ mod tests {
         }
 
         fn open(shard_count: usize) -> Result<Self> {
-            let dir = TempDir::new()?;
+            Self::open_at(TempDir::new()?, shard_count)
+        }
+
+        fn open_at(dir: TempDir, shard_count: usize) -> Result<Self> {
             let limits = volume::Limits::default();
             let primary_img = dir.path().join("primary.img");
-            drop(pool::Pool::create_image(
-                &primary_img,
-                16 << 20,
-                limits.clone(),
-            )?);
+            if !primary_img.exists() {
+                drop(pool::Pool::create_image(
+                    &primary_img,
+                    16 << 20,
+                    limits.clone(),
+                )?);
+            }
             let owner = Arc::new(pool::approval::Owner::open_for_serving(
                 std::slice::from_ref(&primary_img),
                 limits.clone(),
@@ -305,6 +310,15 @@ mod tests {
                 dir,
                 shard_count,
             })
+        }
+
+        /// Restart the whole node (catalog, router, approval workers, RPC) on the same disks.
+        fn reopen(mut self) -> Result<Self> {
+            let _ = self.workers.shutdown();
+            let shard_count = self.shard_count;
+            let dir = std::mem::replace(&mut self.dir, TempDir::new()?);
+            drop(self);
+            Self::open_at(dir, shard_count)
         }
 
         fn reopen_router(mut self) -> Result<(TempDir, MicroStoreRouter)> {
@@ -663,6 +677,179 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn k4_legacy_raw_projection_pins_migrate_once_and_delete_with_zero_projection_residue()
+    -> Result<()> {
+        let env = TestEnv::open(4)?;
+        let block_router = Arc::new(MicroStoreBlockRouter::new(
+            Arc::clone(&env.router),
+            MicroStoreBlockRouterConfig {
+                pool_id: [0x22; 16],
+                cold: None,
+                standalone_attachment_recovery: false,
+            },
+        ));
+
+        // Pre-upgrade state: projections pinned their raw `projection_id` bytes.
+        const NON_COLLIDING: &str = "legacy-proj-noncolliding";
+        const INDETERMINATE: &str = "legacy-proj-indeterminate";
+        const TABLE_WIDTH: &str = "proj-8ch";
+        const SHARED_BLOCK: &str = "shared-vol-id-16";
+        const UNKNOWN_OWNER: &str = "indet-16-bytes-x";
+        assert_eq!(TABLE_WIDTH.len(), 8);
+        assert_eq!(UNKNOWN_OWNER.len(), 16);
+
+        // Genuine block volume sharing the raw 16-byte route pin with a legacy projection.
+        let vol_id = VolumeId(SHARED_BLOCK.as_bytes().try_into().expect("16-byte id"));
+        block_router.stripe_admin(ShardId(1)).create(
+            vol_id,
+            OwnerEpoch(1),
+            (SECTOR_BYTES * 8) as u64,
+        )?;
+        let mut legacy_owner = BTreeMap::new();
+        for id in [
+            NON_COLLIDING,
+            INDETERMINATE,
+            TABLE_WIDTH,
+            SHARED_BLOCK,
+            UNKNOWN_OWNER,
+        ] {
+            let shard = env.router.pin_key_healthy(id.as_bytes())?;
+            if id != INDETERMINATE && id != UNKNOWN_OWNER {
+                let _ = AgentProjectionRpc::store_for_shard(&shard)
+                    .create_projection(&make_create_req(id, ProjectionMode::ReadOnly))?;
+            }
+            legacy_owner.insert(id, shard.shard_id);
+        }
+        assert_eq!(
+            block_router.shard_for_volume(vol_id)?.shard_id,
+            legacy_owner[SHARED_BLOCK]
+        );
+        // Strip the per-shard migration markers so the stores look exactly pre-upgrade.
+        for shard in env.router.shards().iter() {
+            shard.raw_store().commit_kv_ops(
+                &[volume::KvOp::Delete(
+                    pool::microstore::PROJECTION_ROUTE_MIGRATION_KEY,
+                )],
+                Duration::from_secs(10),
+            )?;
+        }
+        assert_eq!(env.router.pinned_route_count(), 5);
+        assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 5);
+        drop(block_router);
+
+        let assert_migrated = |env: &TestEnv| -> Result<()> {
+            // Projection-only raw pins (non-shared width, shared width without foreign data,
+            // and an indeterminate create without catalog metadata) are retired and re-pinned
+            // in the projection namespace on their legacy owner without consuming extra slots.
+            for id in [NON_COLLIDING, INDETERMINATE, TABLE_WIDTH] {
+                assert!(!env.router.is_key_pinned(id.as_bytes()), "{id} raw pin");
+                let ns = projection_route_key(id.as_bytes());
+                assert!(env.router.is_key_pinned(&ns), "{id} namespaced pin");
+                assert_eq!(
+                    env.router.shard_for_key_healthy(&ns)?.shard_id,
+                    legacy_owner[id]
+                );
+            }
+            // Shared-width raw pins whose owner is a genuine block volume or cannot be proven
+            // projection-only stay pinned, and the projection namespace mirrors the legacy owner.
+            for id in [SHARED_BLOCK, UNKNOWN_OWNER] {
+                assert!(env.router.is_key_pinned(id.as_bytes()), "{id} raw pin");
+                assert_eq!(
+                    env.router.shard_for_key_healthy(id.as_bytes())?.shard_id,
+                    legacy_owner[id]
+                );
+                let ns = projection_route_key(id.as_bytes());
+                assert_eq!(
+                    env.router.shard_for_key_healthy(&ns)?.shard_id,
+                    legacy_owner[id]
+                );
+            }
+            assert_eq!(env.router.pinned_route_count(), 7);
+            assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 7);
+            for id in [NON_COLLIDING, TABLE_WIDTH, SHARED_BLOCK] {
+                match env
+                    .rpc
+                    .handle(ProjectionRpcReq::Get(ProjectionId::parse(id)?))?
+                {
+                    ProjectionRpcResp::Get(Some(proj)) => {
+                        assert_eq!(proj.projection_id.as_str(), id)
+                    }
+                    other => panic!("expected migrated projection {id}, got {other:?}"),
+                }
+            }
+            Ok(())
+        };
+
+        // Upgrade restart migrates; a second restart is an idempotent no-op.
+        let env = env.reopen()?;
+        assert_migrated(&env)?;
+        let env = env.reopen()?;
+        assert_migrated(&env)?;
+
+        for id in [NON_COLLIDING, TABLE_WIDTH, SHARED_BLOCK] {
+            env.rpc
+                .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+                    projection_id: ProjectionId::parse(id)?,
+                }))?;
+        }
+        for id in [INDETERMINATE, UNKNOWN_OWNER] {
+            assert!(matches!(
+                env.rpc
+                    .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+                        projection_id: ProjectionId::parse(id)?,
+                    })),
+                Err(Error::NotFound)
+            ));
+        }
+
+        let assert_deleted = |env: &TestEnv| -> Result<()> {
+            for id in [
+                NON_COLLIDING,
+                INDETERMINATE,
+                TABLE_WIDTH,
+                SHARED_BLOCK,
+                UNKNOWN_OWNER,
+            ] {
+                assert!(
+                    !env.router
+                        .is_key_pinned(&projection_route_key(id.as_bytes()))
+                );
+            }
+            for id in [NON_COLLIDING, INDETERMINATE, TABLE_WIDTH] {
+                assert!(!env.router.is_key_pinned(id.as_bytes()));
+            }
+            // Only the genuine shared block pin and the unknown-owner reservation remain.
+            assert!(env.router.is_key_pinned(&vol_id.0));
+            assert_eq!(
+                env.router.shard_for_key_healthy(&vol_id.0)?.shard_id,
+                legacy_owner[SHARED_BLOCK]
+            );
+            assert!(env.router.is_key_pinned(UNKNOWN_OWNER.as_bytes()));
+            assert_eq!(env.router.pinned_route_count(), 2);
+            assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 2);
+            assert_eq!(
+                count_prefix_keys(&env.router, pool::projection::PROJ_PREFIX)?,
+                0
+            );
+            let block_router = MicroStoreBlockRouter::new(
+                Arc::clone(&env.router),
+                MicroStoreBlockRouterConfig {
+                    pool_id: [0x22; 16],
+                    cold: None,
+                    standalone_attachment_recovery: false,
+                },
+            );
+            assert!(block_router.get_volume(Some(ShardId(1)), vol_id)?.is_some());
+            Ok(())
+        };
+        assert_deleted(&env)?;
+        // Reopen never resurrects migrated or deleted projection routes.
+        let env = env.reopen()?;
+        assert_deleted(&env)?;
+        Ok(())
+    }
+
     struct K4ReplReplica {
         workers: Option<crate::lifecycle::ApprovalWorkers>,
         rpc: AgentProjectionRpc,
@@ -927,6 +1114,12 @@ mod tests {
             let _ = follower.router.replace_quorum_all(&coord2);
             follower.start_all_shard_workers()?;
 
+            // Live promotion: before promotion the Follower holds the replicated projection but
+            // none of the old Primary's node-local route pins; the promotion route rebuild
+            // (`install_primary_lanes` -> `reconcile_routes`) pins it on its actual owner.
+            assert_eq!(follower.router.pinned_route_count(), 0);
+            follower.router.reconcile_routes()?;
+
             // Old Primary is fenced at Term 2.
             assert!(matches!(
                 primary
@@ -953,7 +1146,15 @@ mod tests {
                     ProjectionRpcResp::Get(None)
                 ));
             }
-            assert_eq!(count_prefix_keys(&follower.router, ROUTE_KV_PREFIX)?, 0);
+            assert!(follower.router.is_key_pinned(&indet_rk));
+            assert_eq!(follower.router.pinned_route_count(), 1);
+            assert_eq!(count_prefix_keys(&follower.router, ROUTE_KV_PREFIX)?, 1);
+            let owner_on_follower = follower
+                .router
+                .shard_by_id(owner_id)
+                .expect("owning shard mounted on promoted follower");
+            let pin_kv = [ROUTE_KV_PREFIX, b"k/", indet_rk.as_slice()].concat();
+            assert!(owner_on_follower.snapshot()?.get(&pin_kv)?.is_some());
             assert_eq!(
                 follower.rpc.shard_for_projection(&indet_pid)?.shard_id,
                 owner_id
@@ -965,6 +1166,27 @@ mod tests {
                 ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, indet_pid),
                 other => panic!("expected committed projection after failover, got {other:?}"),
             }
+
+            // The retained pin fails closed when the owning shard becomes unavailable instead of
+            // resolving the committed projection to a healthy sibling via rendezvous.
+            assert!(owner_on_follower.fence("simulated owner shard fault after promotion"));
+            assert!(follower.rpc.shard_for_projection(&indet_pid).is_err());
+            assert!(
+                follower
+                    .rpc
+                    .handle(ProjectionRpcReq::Get(indet_pid.clone()))
+                    .is_err()
+            );
+            assert!(
+                follower
+                    .rpc
+                    .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+                        projection_id: indet_pid.clone(),
+                    }))
+                    .is_err()
+            );
+            assert!(follower.router.is_key_pinned(&indet_rk));
+            drop(owner_on_follower);
 
             follower.shutdown_workers();
             coord2.shutdown();
