@@ -1,17 +1,16 @@
 //! SigV4-authenticated STS `AssumeRole` (with role chaining & trust checks) and `GetCallerIdentity`.
 
 use super::{
-    DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, trust, validate_session_name,
+    DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, ValidatedAssumeRoleInput,
+    trust,
 };
 use crate::{
     Authority,
-    authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
+    authz::RoleRecord,
     identity::{Identity, IdentityProvider},
     sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
 };
-use contracts::authz::{
-    PolicyKind, canonical_role_key, compile_policy, format_assumed_role_user_arn,
-};
+use contracts::authz::format_assumed_role_user_arn;
 use http::HeaderMap;
 use model::{Error, Result, crypto::ct_eq};
 use std::collections::BTreeMap;
@@ -166,58 +165,32 @@ impl Authority {
         params: AssumeRoleRequest<'_>,
         now_secs: u64,
     ) -> Result<AssumedRoleCredentials> {
-        if canonical_role_key(params.role_arn).is_err() {
-            return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
-        }
-        validate_session_name(params.role_session_name)?;
-        if let Some(policy_json) = params.policy_json {
-            compile_policy(policy_json, PolicyKind::Session)?;
-        }
-        if let Some(ext) = params.external_id
-            && (ext.is_empty() || ext.len() > 1224 || ext.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument("invalid STS ExternalId".into()));
-        }
-
-        let role = self
-            .authz_store
-            .resolve_role_by_arn(params.role_arn)?
-            .ok_or(Error::Unauthorized)?;
-        if !role.enabled {
-            return Err(Error::Unauthorized);
-        }
-        let requested = params
-            .duration_seconds
-            .unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
-        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
-            return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name".into(),
-            ));
-        }
-        let effective_duration = requested.min(role.max_session_secs);
+        let validated = ValidatedAssumeRoleInput::from_assume_role(params)?;
+        let role = self.resolve_enabled_role(validated.role_arn)?;
+        let effective_duration = validated.effective_duration(&role)?;
         let merged = trust::validate_and_merge_tags(
             &BTreeMap::new(),
             &[],
-            params.tags,
-            params.transitive_tag_keys,
+            validated.tags,
+            validated.transitive_tag_keys,
         )?;
         let trust_caller = trust::build_service_trust_caller(
             service_principal,
-            params.source_identity,
+            validated.source_identity,
             &merged.request,
         )?;
         let require_tag_session =
-            !merged.request.is_empty() || !params.transitive_tag_keys.is_empty();
+            !merged.request.is_empty() || !validated.transitive_tag_keys.is_empty();
         trust::evaluate_role_trust(
             &self.authorizer,
             &role,
             &trust_caller,
             &trust::TrustEvalParams {
                 action: contracts::iam_actions::sts::ASSUME_ROLE,
-                role_arn: params.role_arn,
+                role_arn: validated.role_arn,
                 now_secs,
                 request_tags: &merged.request,
-                external_id: params.external_id,
+                external_id: validated.external_id,
                 email_verified: None,
                 require_tag_session,
             },
@@ -226,12 +199,12 @@ impl Authority {
         let mut next_identity = Identity {
             provider: IdentityProvider::Local,
             issuer: service_principal.to_owned(),
-            subject: params.role_session_name.to_owned(),
+            subject: validated.role_session_name.to_owned(),
             ..Identity::default()
         };
         next_identity.tags = merged.merged;
         next_identity.transitive_tag_keys = merged.transitive;
-        next_identity.source_identity = params.source_identity.map(str::to_owned);
+        next_identity.source_identity = validated.source_identity.map(str::to_owned);
         next_identity.validate()?;
 
         let expires = now_secs
@@ -240,26 +213,19 @@ impl Authority {
         let credentials = self
             .persist_issued_credentials(Issued {
                 identity: next_identity,
-                role_arn: params.role_arn.to_owned(),
-                session_name: params.role_session_name.to_owned(),
+                role_arn: validated.role_arn.to_owned(),
+                session_name: validated.role_session_name.to_owned(),
                 expires,
                 revoked: false,
                 inline_policy_json: None,
-                session_policy_json: params.policy_json.map(str::to_owned),
+                session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: 0,
                 revocation_epoch: None,
                 email_verified: None,
             })
             .await?;
 
-        let assumed_role_id = format!("{}:{}", credentials.access_key_id, params.role_session_name);
-        let assumed_role_arn =
-            format_assumed_role_user_arn(params.role_arn, params.role_session_name)?;
-        Ok(AssumedRoleCredentials {
-            credentials,
-            assumed_role_id,
-            assumed_role_arn,
-        })
+        validated.into_assumed_role_credentials(credentials)
     }
 
     async fn assume_role_with_session_at(
@@ -270,34 +236,18 @@ impl Authority {
         now_secs: u64,
     ) -> Result<AssumedRoleCredentials> {
         caller.check_quarantine(contracts::iam_actions::sts::ASSUME_ROLE)?;
-
-        if canonical_role_key(params.role_arn).is_err() {
-            return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
-        }
-        validate_session_name(params.role_session_name)?;
-
-        if let Some(policy_json) = params.policy_json {
-            compile_policy(policy_json, PolicyKind::Session)?;
-        }
-        if let Some(ext) = params.external_id
-            && (ext.is_empty() || ext.len() > 1224 || ext.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument("invalid STS ExternalId".into()));
-        }
+        let validated = ValidatedAssumeRoleInput::from_assume_role(params)?;
 
         if caller.chain_depth >= MAX_ROLE_CHAIN_DEPTH {
             return Err(Error::Unauthorized);
         }
 
-        if !caller.allows(contracts::iam_actions::sts::ASSUME_ROLE, params.role_arn)? {
+        if !caller.allows(contracts::iam_actions::sts::ASSUME_ROLE, validated.role_arn)? {
             return Err(Error::Unauthorized);
         }
 
-        let role = self
-            .authz_store
-            .resolve_role_by_arn(params.role_arn)?
-            .ok_or(Error::Unauthorized)?;
-        self.assume_role_with_session_authz(caller_access_key, caller, params, now_secs, role)
+        let role = self.resolve_enabled_role(validated.role_arn)?;
+        self.assume_role_with_session_authz(caller_access_key, caller, validated, now_secs, role)
             .await
     }
 
@@ -305,28 +255,17 @@ impl Authority {
         &self,
         caller_access_key: &str,
         caller: &SigningSession,
-        params: AssumeRoleRequest<'_>,
+        validated: ValidatedAssumeRoleInput<'_>,
         now_secs: u64,
         role: RoleRecord,
     ) -> Result<AssumedRoleCredentials> {
-        if !role.enabled {
-            return Err(Error::Unauthorized);
-        }
-        let requested = params
-            .duration_seconds
-            .unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
-        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
-            return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name".into(),
-            ));
-        }
-        let effective_duration = requested.min(role.max_session_secs);
+        let effective_duration = validated.effective_duration(&role)?;
         let caller_identity = caller.identity.as_deref();
         let mut inherited_tags = BTreeMap::new();
         let mut inherited_transitive = Vec::new();
         if let Some(cid) = caller_identity {
             for k in &cid.transitive_tag_keys {
-                if params.tags.iter().any(|(ek, _)| ek == k) {
+                if validated.tags.iter().any(|(ek, _)| ek == k) {
                     return Err(Error::Unauthorized);
                 }
                 if let Some(v) = cid.tags.get(k) {
@@ -335,10 +274,10 @@ impl Authority {
                 }
             }
         }
-        if params.source_identity.is_some()
+        if validated.source_identity.is_some()
             && !caller.allows(
                 contracts::iam_actions::sts::SET_SOURCE_IDENTITY,
-                params.role_arn,
+                validated.role_arn,
             )?
         {
             return Err(Error::Unauthorized);
@@ -346,11 +285,11 @@ impl Authority {
         let merged = trust::validate_and_merge_tags(
             &inherited_tags,
             &inherited_transitive,
-            params.tags,
-            params.transitive_tag_keys,
+            validated.tags,
+            validated.transitive_tag_keys,
         )?;
         let caller_src = caller_identity.and_then(|c| c.source_identity.clone());
-        let final_source_identity = match (caller_src, params.source_identity) {
+        let final_source_identity = match (caller_src, validated.source_identity) {
             (Some(existing), Some(explicit)) if existing != explicit => {
                 return Err(Error::Unauthorized);
             }
@@ -366,17 +305,17 @@ impl Authority {
         )?;
         let require_tag_session = !merged.request.is_empty()
             || !inherited_tags.is_empty()
-            || !params.transitive_tag_keys.is_empty();
+            || !validated.transitive_tag_keys.is_empty();
         trust::evaluate_role_trust(
             &self.authorizer,
             &role,
             &trust_caller,
             &trust::TrustEvalParams {
                 action: contracts::iam_actions::sts::ASSUME_ROLE,
-                role_arn: params.role_arn,
+                role_arn: validated.role_arn,
                 now_secs,
                 request_tags: &merged.request,
-                external_id: params.external_id,
+                external_id: validated.external_id,
                 email_verified: caller.email_verified,
                 require_tag_session,
             },
@@ -400,26 +339,19 @@ impl Authority {
         let credentials = self
             .persist_issued_credentials(Issued {
                 identity: next_identity,
-                role_arn: params.role_arn.to_owned(),
-                session_name: params.role_session_name.to_owned(),
+                role_arn: validated.role_arn.to_owned(),
+                session_name: validated.role_session_name.to_owned(),
                 expires,
                 revoked: false,
                 inline_policy_json: None,
-                session_policy_json: params.policy_json.map(str::to_owned),
+                session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 revocation_epoch: None,
                 email_verified: caller.email_verified,
             })
             .await?;
 
-        let assumed_role_id = format!("{}:{}", credentials.access_key_id, params.role_session_name);
-        let assumed_role_arn =
-            format_assumed_role_user_arn(params.role_arn, params.role_session_name)?;
-        Ok(AssumedRoleCredentials {
-            credentials,
-            assumed_role_id,
-            assumed_role_arn,
-        })
+        validated.into_assumed_role_credentials(credentials)
     }
 
     /// Authenticate a SigV4 `service="sts"` request and return the caller's identity metadata.
@@ -1371,5 +1303,328 @@ mod tests {
         auth.revoke_service_sts_credential("lambda.amazonaws.com", access)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_assume_role_input_validation_parity_across_sts_entry_points() {
+        let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
+        let trust = r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"},
+                {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "sts:AssumeRole"},
+                {"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRoleWithWebIdentity"}
+            ]
+        }"#;
+        let policy = r#"{
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": ["sts:AssumeRole", "s3:GetObject"], "Resource": "*"}]
+        }"#;
+        let actor = crate::authz::ActorAuthority::root();
+        let _ = auth.authz_store().upsert_namespace(
+            &actor,
+            crate::authz::UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        );
+        for (name, max_session_secs, enabled) in
+            [("capped-role", 1800, true), ("disabled-role", 3600, false)]
+        {
+            auth.authz_store()
+                .upsert_role(
+                    &actor,
+                    crate::authz::UpsertRoleInput {
+                        namespace: "root".into(),
+                        name: name.into(),
+                        description: None,
+                        trust_policy_json: trust.into(),
+                        attached_policies: vec![],
+                        inline_policy_json: Some(policy.into()),
+                        permission_boundary: None,
+                        max_session_secs,
+                        allow_console_admin: false,
+                        enabled,
+                    },
+                )
+                .unwrap();
+        }
+        let capped_arn = "arn:gamja:iam::root:role/capped-role";
+        let disabled_arn = "arn:gamja:iam::root:role/disabled-role";
+
+        let now = crate::now().unwrap();
+        let base = auth
+            .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+                identity: Identity {
+                    provider: IdentityProvider::Oidc,
+                    issuer: "https://idp.example.test".into(),
+                    subject: "alice".into(),
+                    ..Identity::default()
+                },
+                token_exp: now + 7200,
+                email_verified: Some(true),
+                role_arn: capped_arn,
+                session_name: "base-sess",
+                duration_seconds: Some(3600),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await
+            .unwrap();
+        // Web-identity duration > role.max_session_secs is clamped to 1800s.
+        assert!(base.credentials.expiration <= now + 1805);
+        assert!(base.credentials.expiration >= now + 1795);
+
+        let caller_session = auth
+            .signing_session(&base.credentials.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Service & signed-caller duration > role.max_session_secs are clamped identically.
+        let svc_clamped = auth
+            .assume_role_as_service_at(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: capped_arn,
+                    role_session_name: "svc-clamped",
+                    duration_seconds: Some(3600),
+                    ..AssumeRoleRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(svc_clamped.credentials.expiration, now + 1800);
+
+        let signed_clamped = auth
+            .assume_role_with_session_at(
+                &base.credentials.access_key_id,
+                &caller_session,
+                AssumeRoleRequest {
+                    role_arn: capped_arn,
+                    role_session_name: "signed-clamped",
+                    duration_seconds: Some(3600),
+                    ..AssumeRoleRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(signed_clamped.credentials.expiration, now + 1800);
+
+        // Shared validation errors match across service, signed-caller, and web-identity paths.
+        struct InvalidCase {
+            role_arn: &'static str,
+            session_name: &'static str,
+            duration_seconds: Option<u64>,
+            policy_json: Option<&'static str>,
+            expected_msg: &'static str,
+        }
+        let cases = [
+            InvalidCase {
+                role_arn: "not-a-role",
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                policy_json: None,
+                expected_msg: "invalid STS RoleArn",
+            },
+            InvalidCase {
+                role_arn: capped_arn,
+                session_name: "x",
+                duration_seconds: Some(900),
+                policy_json: None,
+                expected_msg: "invalid STS duration or role session name",
+            },
+            InvalidCase {
+                role_arn: capped_arn,
+                session_name: "valid-sess",
+                duration_seconds: Some(crate::authz::MIN_SESSION_SECS - 1),
+                policy_json: None,
+                expected_msg: "invalid STS duration or role session name",
+            },
+            InvalidCase {
+                role_arn: capped_arn,
+                session_name: "valid-sess",
+                duration_seconds: Some(crate::authz::MAX_SESSION_SECS + 1),
+                policy_json: None,
+                expected_msg: "invalid STS duration or role session name",
+            },
+            InvalidCase {
+                role_arn: capped_arn,
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                policy_json: Some("{bad"),
+                expected_msg: "",
+            },
+        ];
+
+        for InvalidCase {
+            role_arn,
+            session_name,
+            duration_seconds,
+            policy_json,
+            expected_msg,
+        } in cases
+        {
+            let svc_err = auth
+                .assume_role_as_service_at(
+                    "lambda.amazonaws.com",
+                    AssumeRoleRequest {
+                        role_arn,
+                        role_session_name: session_name,
+                        duration_seconds,
+                        policy_json,
+                        ..AssumeRoleRequest::default()
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err();
+            let signed_err = auth
+                .assume_role_with_session_at(
+                    &base.credentials.access_key_id,
+                    &caller_session,
+                    AssumeRoleRequest {
+                        role_arn,
+                        role_session_name: session_name,
+                        duration_seconds,
+                        policy_json,
+                        ..AssumeRoleRequest::default()
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err();
+            let web_err = auth
+                .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+                    identity: Identity {
+                        provider: IdentityProvider::Oidc,
+                        issuer: "https://idp.example.test".into(),
+                        subject: "alice".into(),
+                        ..Identity::default()
+                    },
+                    token_exp: now + 7200,
+                    email_verified: Some(true),
+                    role_arn,
+                    session_name,
+                    duration_seconds,
+                    session_policy_json: policy_json,
+                    tags: &[],
+                    transitive_tag_keys: &[],
+                    source_identity: None,
+                })
+                .await
+                .unwrap_err();
+
+            for (label, err) in [
+                ("service", svc_err),
+                ("signed-caller", signed_err),
+                ("web-identity", web_err),
+            ] {
+                match err {
+                    Error::InvalidArgument(msg) => {
+                        if !expected_msg.is_empty() {
+                            assert_eq!(msg, expected_msg, "{label} error message mismatch");
+                        }
+                    }
+                    other => panic!("expected InvalidArgument for {label}, got {other:?}"),
+                }
+            }
+        }
+
+        // ExternalId validation parity between service and signed-caller paths.
+        for bad_ext in ["", "bad\nid"] {
+            let svc_err = auth
+                .assume_role_as_service_at(
+                    "lambda.amazonaws.com",
+                    AssumeRoleRequest {
+                        role_arn: capped_arn,
+                        role_session_name: "valid-sess",
+                        external_id: Some(bad_ext),
+                        ..AssumeRoleRequest::default()
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err();
+            let signed_err = auth
+                .assume_role_with_session_at(
+                    &base.credentials.access_key_id,
+                    &caller_session,
+                    AssumeRoleRequest {
+                        role_arn: capped_arn,
+                        role_session_name: "valid-sess",
+                        external_id: Some(bad_ext),
+                        ..AssumeRoleRequest::default()
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(svc_err, Error::InvalidArgument(ref msg) if msg == "invalid STS ExternalId")
+            );
+            assert!(
+                matches!(signed_err, Error::InvalidArgument(ref msg) if msg == "invalid STS ExternalId")
+            );
+        }
+
+        // Disabled role returns Unauthorized across all three entry points.
+        assert!(matches!(
+            auth.assume_role_as_service_at(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: disabled_arn,
+                    role_session_name: "valid-sess",
+                    ..AssumeRoleRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap_err(),
+            Error::Unauthorized
+        ));
+        assert!(matches!(
+            auth.assume_role_with_session_at(
+                &base.credentials.access_key_id,
+                &caller_session,
+                AssumeRoleRequest {
+                    role_arn: disabled_arn,
+                    role_session_name: "valid-sess",
+                    ..AssumeRoleRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap_err(),
+            Error::Unauthorized
+        ));
+        assert!(matches!(
+            auth.issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+                identity: Identity {
+                    provider: IdentityProvider::Oidc,
+                    issuer: "https://idp.example.test".into(),
+                    subject: "alice".into(),
+                    ..Identity::default()
+                },
+                token_exp: now + 7200,
+                email_verified: Some(true),
+                role_arn: disabled_arn,
+                session_name: "valid-sess",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await
+            .unwrap_err(),
+            Error::Unauthorized
+        ));
     }
 }
