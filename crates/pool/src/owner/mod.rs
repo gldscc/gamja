@@ -186,6 +186,7 @@ pub struct Pool {
     pub(super) protocol_service: Arc<dyn contracts::ObjectService>,
     pub(super) files: ShardedWeakRegistry<DatasetId, Files>,
     pub(super) files_approval: CachePadded<ArcSwapOption<FilesApprovalFactory>>,
+    pub(super) publication_retry: crate::storage::PublicationRetry,
 }
 
 #[cfg(test)]

@@ -379,9 +379,45 @@ fn checkpoint_loop(
             failed.store(true, Ordering::Release);
             break;
         }
+        retry_deferred_publications(&runtime);
         runtime.wait_checkpoint(CHECKPOINT_WAIT);
     }
     guard.disarm();
+}
+
+/// Drive the owner's bounded live outbox retry so deferred publication notifications and
+/// acknowledgements clear without an owner restart; failures back off inside the Pool.
+fn retry_deferred_publications(runtime: &Runtime) {
+    let pool = runtime.pool();
+    let Some(attempt) = io::with_class(io::Class::Background, || {
+        pool.retry_deferred_publications(Instant::now())
+    }) else {
+        return;
+    };
+    let progress = pool.publication_retry_progress();
+    let applied = model::log::Field::usize("applied", attempt.applied);
+    let total = model::log::Field::u64("total_applied", progress.applied);
+    let failures = model::log::Field::u64("failures", progress.failures);
+    let pending = model::log::Field::bool("pending", attempt.pending);
+    match &attempt.error {
+        Some(error) => model::log::warn(
+            "gamja-agent",
+            "deferred publication retry failed",
+            &[
+                applied,
+                total,
+                failures,
+                pending,
+                model::log::Field::display("error", error),
+            ],
+        ),
+        None if attempt.applied > 0 => model::log::info(
+            "gamja-agent",
+            "deferred publications reconciled",
+            &[applied, total, failures, pending],
+        ),
+        None => {}
+    }
 }
 
 #[cfg(test)]
