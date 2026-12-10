@@ -198,6 +198,69 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any(pipeline.REPORT_ARTIFACT_YML in e and "retention-days" in e for e in errors))
         self.assertTrue(any(pipeline.BUILD_REPORT_ARTIFACT_YML in e and "retention-days" in e for e in errors))
 
+    def _errors(self, text: str) -> str:
+        return "\n".join(pipeline.validate_workflow_ssot(text))
+
+    def test_pr_event_cannot_save_a_compiler_cache(self) -> None:
+        # (a) #976: only a `main` push writes compiler caches.
+        guard = f"&& {pipeline.CACHE_WRITE_GUARD} && steps.sccache-cache"
+        self.assertEqual(CI_YML.count(guard), 2)
+        ungated = CI_YML.replace(guard, "&& steps.sccache-cache", 1)
+        self.assertIn("actions/cache/save must be gated", self._errors(ungated))
+        combined = CI_YML.replace(
+            "        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: ${{ env.SCCACHE_DIR }}",
+            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
+            "        with:\n          path: ${{ env.SCCACHE_DIR }}",
+            1,
+        )
+        self.assertNotEqual(combined, CI_YML)
+        self.assertIn("not a combined actions/cache step", self._errors(combined))
+        gha = CI_YML.replace("      RUSTC_WRAPPER: sccache\n", '      RUSTC_WRAPPER: sccache\n      SCCACHE_GHA_ENABLED: "true"\n', 1)
+        self.assertIn("SCCACHE_GHA_ENABLED", self._errors(gha))
+        widened = CI_YML.replace(pipeline.CACHE_WRITE_EXPR, "${{ true }}")
+        self.assertIn(f"must define `{pipeline.CACHE_WRITE_ENV}", self._errors(widened))
+        rederived = CI_YML.replace(
+            f"steps.metrics-ready.outputs.ready == 'true' && {pipeline.CACHE_WRITE_GUARD}",
+            "steps.metrics-ready.outputs.ready == 'true' && github.ref == 'refs/heads/main'",
+        )
+        self.assertNotEqual(rederived, CI_YML)
+        self.assertIn("instead of redefining it", self._errors(rederived))
+
+    def test_compiling_jobs_share_one_compile_fingerprint(self) -> None:
+        # (b) #976: lint and build must hash identically in sccache.
+        wrapper = "      RUSTC_WRAPPER: sccache\n"
+        self.assertEqual(CI_YML.count(wrapper), len(pipeline.COMPILE_JOBS))
+        for override in (
+            '      RUSTFLAGS: "-C target-cpu=native"\n',
+            '      CARGO_INCREMENTAL: "1"\n',
+            "      CARGO_PROFILE_DEV_DEBUG: \"0\"\n",
+        ):
+            diverged = CI_YML.replace(wrapper, wrapper + override, 1)
+            self.assertIn("compile fingerprint lives only in the workflow `env`", self._errors(diverged), override)
+        inline = CI_YML.replace("cargo fetch --locked", "export RUSTFLAGS=-g\n          cargo fetch --locked")
+        self.assertIn("must not set `RUSTFLAGS`", self._errors(inline))
+        dropped = CI_YML.replace('  CARGO_INCREMENTAL: "0"\n', "", 1)
+        self.assertIn("compile fingerprint `CARGO_INCREMENTAL", self._errors(dropped))
+        toolchain = CI_YML.replace(
+            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        with:\n          components: clippy",
+            "dtolnay/rust-toolchain@0000000000000000000000000000000000000000 # 1.98.0\n        with:\n          components: clippy",
+        )
+        self.assertIn("exactly one Rust toolchain", self._errors(toolchain))
+        unwrapped = CI_YML.replace(wrapper, "", 1)
+        self.assertIn("must set `RUSTC_WRAPPER: sccache`", self._errors(unwrapped))
+
+    def test_lint_has_no_serial_compile_tail(self) -> None:
+        # #976: the console audit and Compose smoke run inside the one lint fan-out.
+        tail = CI_YML.replace(
+            "      - name: Restore cache ownership",
+            "      - name: Console audit\n        run: bash scripts/ci/console_binary_audit.sh\n\n"
+            "      - name: Restore cache ownership",
+        )
+        self.assertIn("console_binary_audit.sh` exactly once, inside", self._errors(tail))
+        serial = CI_YML.replace("            --cmd 'console=bash scripts/ci/console_binary_audit.sh'\n", "")
+        self.assertIn("console=bash scripts/ci/console_binary_audit.sh", self._errors(serial))
+
     def test_metrics_partition_rejects_dead_override_and_durability_overlap(self) -> None:
         errors = pipeline.validate_metrics_partition(
             f'filter = "{pipeline.METRICS_TEST_FILTER}"', "package(bench) & binary(ci_metrics)"

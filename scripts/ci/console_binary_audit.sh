@@ -13,7 +13,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 PKG="gamja-console"
-TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+# Dedicated target dir: CI runs this audit concurrently with the workspace-wide clippy in the
+# lint fan-out (#976), and the shared `target/` build lock would serialize the two.
+export CARGO_TARGET_DIR="${REPO_ROOT}/target/console-audit"
+TARGET_DIR="${CARGO_TARGET_DIR}"
 
 # Admin Console route strings and UI components that must never ship in `gamja-console-user`.
 USER_FORBIDDEN=(

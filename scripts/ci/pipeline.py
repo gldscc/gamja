@@ -144,6 +144,22 @@ UI_DIST_DIRS = ("crates/dashboard/ui/dist-user", "crates/dashboard/ui/dist-admin
 
 # Tokens that mean Rust compilation; none may appear in the `test` job or in run-job commands.
 COMPILE_TOKENS = ("cargo build", "cargo test", "cargo nextest archive", "cargo clippy", "sccache", "RUSTC_WRAPPER")
+# Compiler-cache write authority and compile fingerprint (#976). CACHE_WRITE_ENV is defined once
+# in the workflow `env:` as CACHE_WRITE_EXPR; every `actions/cache/save` step is gated on
+# CACHE_WRITE_GUARD, and combined restore+save `actions/cache` steps may not hold compiler
+# output (any event could write them). COMPILE_JOBS share the workflow-level FINGERPRINT_ENV and
+# one pinned toolchain; no job or step may set a fingerprint variable of its own.
+CACHE_WRITE_ENV = "CI_CACHE_WRITE"
+CACHE_WRITE_EXPR = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
+COMPILER_CACHE_MARKERS = ("target", "sccache")
+BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
+COMPILE_JOBS = ("lint", "build")
+FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=lld"', "CARGO_INCREMENTAL": '"0"'}
+FINGERPRINT_VAR_RE = re.compile(
+    r"\b(RUSTFLAGS|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTUP_TOOLCHAIN"
+    r"|CARGO_PROFILE_[A-Z0-9_]+)\s*[:=]"
+)
 RUSTC_GUARD_MESSAGE = "test jobs must not compile Rust: run tests from the shared `build` archive (#934)"
 
 # run-job / build-archive report artifacts. Producer (ci.yml upload) and consumer
@@ -587,8 +603,88 @@ def _block_lines(blocks: dict[str, str], ci_yml_text: str) -> dict[int, str]:
     return owner
 
 
-def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
+def workflow_env(ci_yml_text: str) -> dict[str, str]:
+    """The top-level `env:` mapping of a workflow as raw `{key: value}` strings."""
+    env: dict[str, str] = {}
+    inside = False
+    for line in ci_yml_text.splitlines():
+        if re.match(r"^env:\s*$", line):
+            inside = True
+            continue
+        if inside:
+            if line and not line.startswith(" ") and not line.startswith("#"):
+                break
+            m = re.match(r"^  ([A-Za-z0-9_]+):\s*(.*?)\s*$", line)
+            if m:
+                env[m.group(1)] = m.group(2)
+    return env
+
+
+def workflow_steps(ci_yml_text: str) -> list[tuple[int, str]]:
+    """(1-based line, full text) of every job step (`      - ` items) in the `jobs:` mapping."""
+    lines = ci_yml_text.splitlines()
+    steps: list[tuple[int, list[str]]] = []
+    current: list[str] | None = None
+    for idx, line in enumerate(lines, start=1):
+        if re.match(r"^      - ", line):
+            current = [line]
+            steps.append((idx, current))
+        elif line.strip() and not line.startswith("       "):
+            current = None
+        elif current is not None:
+            current.append(line)
+    return [(n, "\n".join(body)) for n, body in steps]
+
+
+def validate_compiler_cache(ci_yml_text: str) -> list[str]:
+    """(a) only `main` pushes write caches; (b) compiling jobs share one compile fingerprint."""
     errors: list[str] = []
+    env = workflow_env(ci_yml_text)
+    if env.get(CACHE_WRITE_ENV) != CACHE_WRITE_EXPR:
+        errors.append(f"ci.yml workflow `env` must define `{CACHE_WRITE_ENV}: {CACHE_WRITE_EXPR}`")
+    jobs_text = ci_yml_text[ci_yml_text.find("\njobs:") :]
+    if re.search(rf"\b{CACHE_WRITE_ENV}\s*:", jobs_text) or jobs_text.count("refs/heads/main"):
+        errors.append(
+            f"ci.yml jobs must consume `{CACHE_WRITE_ENV}` instead of redefining it or testing `refs/heads/main`"
+        )
+    for token in BANNED_CACHE_WRITERS:
+        if token in ci_yml_text:
+            errors.append(f"ci.yml must not use `{token}`: it writes compiler caches from every event")
+    for line, step in workflow_steps(ci_yml_text):
+        if re.search(r"uses:\s*actions/cache/save@", step):
+            guard = re.search(r"^\s+if:\s*(.*)$", step, re.MULTILINE)
+            if not guard or CACHE_WRITE_GUARD not in guard.group(1):
+                errors.append(f"ci.yml line {line}: actions/cache/save must be gated on `{CACHE_WRITE_GUARD}`")
+        elif re.search(r"uses:\s*actions/cache@", step):
+            body = step.split("with:", 1)[-1]
+            if any(marker in body for marker in COMPILER_CACHE_MARKERS):
+                errors.append(
+                    f"ci.yml line {line}: compiler output must be cached via actions/cache/restore plus a "
+                    f"`{CACHE_WRITE_GUARD}`-gated actions/cache/save, not a combined actions/cache step"
+                )
+
+    for var, value in FINGERPRINT_ENV.items():
+        if env.get(var) != value:
+            errors.append(f"ci.yml workflow `env` must set the compile fingerprint `{var}: {value}`")
+    for m in FINGERPRINT_VAR_RE.finditer(jobs_text):
+        errors.append(
+            f"ci.yml jobs must not set `{m.group(1)}`: the compile fingerprint lives only in the "
+            "workflow `env` (debug info in Cargo.toml profiles)"
+        )
+    blocks = job_blocks(ci_yml_text)
+    for job_id in COMPILE_JOBS:
+        if not re.search(r"^      RUSTC_WRAPPER:\s*sccache\s*$", blocks.get(job_id, ""), re.MULTILINE):
+            errors.append(f"ci.yml compiling job `{job_id}` must set `RUSTC_WRAPPER: sccache`")
+    toolchains = set(re.findall(r"uses:\s*dtolnay/rust-toolchain@(\S+)", ci_yml_text))
+    if len(toolchains) != 1:
+        errors.append(f"ci.yml must pin exactly one Rust toolchain, found {sorted(toolchains)}")
+    if re.search(r"^\s+toolchain:", jobs_text, re.MULTILINE):
+        errors.append("ci.yml must not override the pinned toolchain with a `toolchain:` input")
+    return errors
+
+
+def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
+    errors: list[str] = validate_compiler_cache(ci_yml_text)
     blocks = job_blocks(ci_yml_text)
     counts = expanded_job_counts(ci_yml_text)
     line_owner = _block_lines(blocks, ci_yml_text)
@@ -674,12 +770,18 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         "bash scripts/ci/sync_nextest_filters.sh --check",
         "cargo audit",
         "cargo deny check advisories licenses bans sources",
-        "bash scripts/ci/smoke_edge.sh",
+        "--cmd 'console=bash scripts/ci/console_binary_audit.sh'",
+        "cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')",
     ):
         if needle not in lint:
             errors.append(f"ci.yml `lint` must run `{needle}`")
     if lint.count("cargo clippy") != 1:
         errors.append("ci.yml `lint` must run exactly one workspace-wide clippy")
+    # No serial tail (#976): the console audit and Compose smoke run inside the one fan-out step.
+    fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if "pipeline.py parallel" in step]
+    for script in ("console_binary_audit.sh", "smoke_edge.sh"):
+        if lint.count(script) != 1 or not fanouts or script not in fanouts[0]:
+            errors.append(f"ci.yml `lint` must run `{script}` exactly once, inside the `pipeline.py parallel` fan-out")
 
     uploads: dict[str, list[tuple[int, dict[str, str]]]] = {}
     for line, fields in _action_steps(ci_yml_text, "actions/upload-artifact"):

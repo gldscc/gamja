@@ -17,6 +17,21 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Compiler-cache write authority (#976): the single read/write switch for every cache save in
+  # this workflow. Only a `push` to `main` writes; every other event restores `main`'s entries
+  # read-only, so a PR run creates no compiler-cache entries in its own `refs/pull/<n>/merge`
+  # scope. Steps gate saves on `env.CI_CACHE_WRITE == 'true'` and never re-derive the event.
+  CI_CACHE_WRITE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  # Compile fingerprint (#976): one value set for every compiling job (`lint`, `build`) so they
+  # hash identically in sccache. Debug info stays in Cargo.toml's profiles (dev:
+  # line-tables-only, deps: false); no job may override RUSTFLAGS, CARGO_INCREMENTAL or
+  # CARGO_PROFILE_* (`pipeline.py check-workflow`).
+  RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  CARGO_INCREMENTAL: "0"
+  # sccache local-disk backend persisted by actions/cache: restored on every event, saved only
+  # under CI_CACHE_WRITE. The sccache GHA backend writes from every event and is banned.
+  SCCACHE_DIR: /home/runner/.cache/sccache
+  SCCACHE_CACHE_SIZE: 3G
 
 # Exactly 12 checks per pull_request run (enforced by `pipeline.py check-workflow`):
 # review-signal-reset, fmt, web, lint, build, test (1..5), test-and-deploy, review-signal.
@@ -106,10 +121,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,27 +177,20 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      - id: sccache-cache
+        name: Restore sccache (main scope, read-only off main)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            sccache-${{ github.job }}-${{ runner.os }}-
+
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      - name: Workspace clippy, DAG, workflow SSOT, nextest filter sync and supply-chain checks (concurrent)
-        run: |
-          set -euo pipefail
-          cargo fetch --locked
-          python3 scripts/ci/pipeline.py parallel \
-            --cmd 'clippy=cargo clippy --locked --workspace --all-targets -- -D warnings' \
-            --cmd 'dag=bash scripts/ci/dag.sh' \
-            --cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow' \
-            --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check' \
-            --cmd 'audit=cargo audit' \
-            --cmd 'deny=cargo deny check advisories licenses bans sources'
-
-      - name: Audit feature-isolated console binaries (clippy + 0-byte cross-leak)
-        run: bash scripts/ci/console_binary_audit.sh
-
-      # The Compose edge-data smoke compiles its own bookworm release binaries in a container, so
-      # it lives here instead of in a `test (N)` job (test jobs never compile Rust, #934). It runs
-      # last and alone: smoke_edge.sh mounts $HOME/.cargo/registry into a root container build.
+      # The Compose edge-data smoke compiles its own bookworm release binaries in a container (test
+      # jobs never compile Rust, #934), so it joins the lint fan-out when its paths change.
       - id: compose-filter
         name: Compose smoke path filter (always on main pushes)
         run: |
@@ -204,44 +209,71 @@ jobs:
             echo "No edge-data smoke paths changed; skipping Compose smoke."
           fi
 
-      - name: Cache bookworm smoke build
+      - id: smoke-cache
+        name: Restore bookworm smoke build (main scope, read-only off main)
         if: steps.compose-filter.outputs.run == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            target/smoke-bookworm
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
+          path: target/smoke-bookworm
           key: smoke-bookworm-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'deploy/docker/*/Dockerfile') }}
           restore-keys: |
             smoke-bookworm-${{ runner.os }}-
 
-      - name: Compose edge-data smoke (path-filtered)
-        if: steps.compose-filter.outputs.run == 'true'
+      # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
+      # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it.
+      - name: Workspace clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
         env:
           GAMJA_SMOKE_TARGET_DIR: ${{ github.workspace }}/target/smoke-bookworm
-        run: bash scripts/ci/smoke_edge.sh
+          RUN_SMOKE: ${{ steps.compose-filter.outputs.run }}
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cmds=(
+            --cmd 'clippy=cargo clippy --locked --workspace --all-targets -- -D warnings'
+            --cmd 'console=bash scripts/ci/console_binary_audit.sh'
+            --cmd 'dag=bash scripts/ci/dag.sh'
+            --cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow'
+            --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
+            --cmd 'audit=cargo audit'
+            --cmd 'deny=cargo deny check advisories licenses bans sources'
+          )
+          if [[ "${RUN_SMOKE}" == true ]]; then
+            cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')
+          fi
+          python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
 
       - name: Restore cache ownership (containerized smoke build writes as root)
         if: always() && steps.compose-filter.outputs.run == 'true'
         run: sudo chown -R "$(id -u):$(id -g)" target/smoke-bookworm "$HOME/.cargo/registry" || true
+
+      - name: Save bookworm smoke build (main push only)
+        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.smoke-cache.outcome == 'success' && steps.smoke-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/smoke-bookworm
+          key: ${{ steps.smoke-cache.outputs.cache-primary-key }}
 
       - name: Show sccache statistics
         if: always()
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+            sccache --stop-server >/dev/null 2>&1 || true
           fi
+
+      - name: Save sccache (main push only)
+        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   build:
     name: Build test archive (nextest)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      CARGO_INCREMENTAL: "0"
     steps:
       - name: Free preinstalled runner disk space (conditional)
         run: |
@@ -301,6 +333,15 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      - id: sccache-cache
+        name: Restore sccache (main scope, read-only off main)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            sccache-${{ github.job }}-${{ runner.os }}-
+
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
@@ -339,7 +380,15 @@ jobs:
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+            sccache --stop-server >/dev/null 2>&1 || true
           fi
+
+      - name: Save sccache (main push only)
+        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   test:
     needs: [build]
@@ -447,14 +496,14 @@ jobs:
 
       - id: stage-metrics-baseline
         name: Stage main CI metrics baseline
-        if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && env.CI_CACHE_WRITE == 'true' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/metrics-baseline"
           cp "$RUNNER_TEMP/gamja-ci/metrics-current.json" "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"
 
       - name: Save main CI metrics baseline to cache
-        if: ${{ !cancelled() && steps.stage-metrics-baseline.outcome == 'success' }}
+        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.stage-metrics-baseline.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/metrics-baseline
