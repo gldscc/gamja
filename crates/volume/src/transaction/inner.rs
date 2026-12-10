@@ -191,6 +191,9 @@ impl Inner {
 
 pub(crate) struct Admission {
     pub draining: bool,
+    /// Terminal drain settlement (overlay apply + Group commit) completed. The only proof
+    /// that offline maintenance may run; `draining` alone means admission is merely closed.
+    pub(super) drained: bool,
     pub(super) collecting: bool,
     pub(super) last_capacity_sweep: Option<u64>,
     pub writers: usize,
@@ -210,6 +213,7 @@ impl Admission {
     pub(super) fn new(read_views: Arc<ReadViewRegistry>) -> Self {
         Self {
             draining: false,
+            drained: false,
             collecting: false,
             last_capacity_sweep: None,
             writers: 0,
