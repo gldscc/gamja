@@ -12,6 +12,7 @@ use contracts::{
     security_shield::{
         QuarantineTarget, QuarantinedPrincipal, RANSOMWARE_EVENT, ShieldStatusReply,
     },
+    shield::EvaluatedShieldAlert,
 };
 use model::{DatasetId, Error, ObjectMutation, PutOutcome, Result, time::now_ms};
 use parking_lot::{Condvar, Mutex};
@@ -97,6 +98,31 @@ fn check_quarantine_read(quarantine: &QuarantineSet, principal_id: &str) -> Resu
         return Err(QuarantineSet::denied_error());
     }
     Ok(())
+}
+
+/// Apply the enforcement decision carried by the evaluated alert, never the current policy.
+fn quarantine_alert(
+    quarantine: &QuarantineSet,
+    alert: &EvaluatedShieldAlert,
+    event_id: &str,
+    source: &str,
+) {
+    let payload = &alert.payload;
+    if alert.auto_quarantine_principal() && payload.principal_id != DEFAULT_AGENT_PRINCIPAL {
+        let _ = quarantine.quarantine(QuarantinedPrincipal {
+            target: QuarantineTarget {
+                principal_id: payload.principal_id.clone(),
+                reason: format!(
+                    "auto-quarantined on ransomware alert (bucket={}, burst_ops={})",
+                    payload.bucket, payload.burst_ops
+                ),
+                worm_lock_id: None,
+            },
+            incident_id: event_id.to_owned(),
+            quarantined_at_ms: payload.detected_at_ms,
+            quarantined_by: source.to_owned(),
+        });
+    }
 }
 
 /// Agent-local ransomware shield runtime combining `ShieldDetector`, wait-free
@@ -329,24 +355,8 @@ impl AgentShieldRuntime {
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
             let event_id = format!("shield-agent-{now_ms:013}-{seq:06}");
             let source = format!("gamja/agent/{}", self.node_id);
-            if self.detector.policy().auto_quarantine_principal
-                && principal != DEFAULT_AGENT_PRINCIPAL
-            {
-                let _ = self.quarantine.quarantine(QuarantinedPrincipal {
-                    target: QuarantineTarget {
-                        principal_id: principal.to_owned(),
-                        reason: format!(
-                            "auto-quarantined on ransomware alert (bucket={bucket}, burst_ops={})",
-                            alert.burst_ops
-                        ),
-                        worm_lock_id: None,
-                    },
-                    incident_id: event_id.clone(),
-                    quarantined_at_ms: now_ms,
-                    quarantined_by: source.clone(),
-                });
-            }
-            if let Ok(event) = alert.to_cloud_event(event_id, source) {
+            quarantine_alert(&self.quarantine, &alert, &event_id, &source);
+            if let Ok(event) = alert.payload.to_cloud_event(event_id, source) {
                 self.publish_event(event);
             }
         }
@@ -388,6 +398,57 @@ mod tests {
             incident_id: inc.into(),
             quarantined_at_ms: 1_700_000_000_000,
             quarantined_by: "engine".into(),
+        }
+    }
+
+    #[test]
+    fn alert_enforcement_retains_the_evaluated_policy_after_publication() {
+        use contracts::shield::{ShieldPolicy, WriteObservation};
+
+        // Test both directions of the policy change, as well as the special internal principal.
+        for (principal, auto_quarantine, expected) in [
+            ("user:enabled", true, true),
+            ("user:disabled", false, false),
+            (DEFAULT_AGENT_PRINCIPAL, true, false),
+        ] {
+            let policy = ShieldPolicy {
+                min_burst_ops: 1,
+                min_burst_bytes: 100,
+                auto_quarantine_principal: auto_quarantine,
+                ..ShieldPolicy::default()
+            };
+            let detector = ShieldDetector::new(policy.clone()).unwrap();
+            let quarantine = QuarantineSet::new();
+            let evaluated = detector
+                .record_write(WriteObservation {
+                    principal,
+                    bucket: "records",
+                    key: "sample.bin",
+                    magic: &[],
+                    raw_bytes: 100,
+                    compressed_bytes: 100,
+                    is_overwrite_or_delete: true,
+                    now_ms: 1_700_000_000_000,
+                })
+                .unwrap();
+
+            detector
+                .update_policy(ShieldPolicy {
+                    auto_quarantine_principal: !auto_quarantine,
+                    ..policy
+                })
+                .unwrap();
+            assert_eq!(
+                detector.policy().auto_quarantine_principal,
+                !auto_quarantine
+            );
+            quarantine_alert(&quarantine, &evaluated, "inc-1", "gamja/agent/node");
+            assert_eq!(quarantine.is_quarantined(principal), expected);
+            if expected {
+                let record = quarantine.get(principal).unwrap();
+                assert_eq!(record.incident_id, "inc-1");
+                assert_eq!(record.quarantined_at_ms, evaluated.payload.detected_at_ms);
+            }
         }
     }
 

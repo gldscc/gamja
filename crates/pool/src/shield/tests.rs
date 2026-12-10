@@ -168,13 +168,13 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
     let alert = emitted.expect("expected ransomware alert on 10th burst write");
     assert_eq!(
         (
-            alert.principal_id.as_str(),
-            alert.bucket.as_str(),
-            alert.burst_ops,
-            alert.burst_bytes,
-            alert.observed_ratio_pct,
-            alert.pre_infection_generation,
-            alert.sample_keys.as_slice()
+            alert.payload.principal_id.as_str(),
+            alert.payload.bucket.as_str(),
+            alert.payload.burst_ops,
+            alert.payload.burst_bytes,
+            alert.payload.observed_ratio_pct,
+            alert.payload.pre_infection_generation,
+            alert.payload.sample_keys.as_slice()
         ),
         (
             "user:mallory",
@@ -273,7 +273,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
             3_010_000 + i,
         ));
     }
-    assert!(post_ex.unwrap().has_ransomware_signal());
+    assert!(post_ex.unwrap().payload.has_ransomware_signal());
 
     // Extension + ransom-note classification + delete->create chain + ransom-note escalation.
     for ext in [
@@ -324,11 +324,11 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
     let chain = chain.unwrap();
     assert_eq!(
         (
-            chain.delete_ops,
-            chain.overwrite_ops,
-            chain.extension_mutated_ops,
-            chain.ransom_note_detected,
-            chain.has_ransomware_signal()
+            chain.payload.delete_ops,
+            chain.payload.overwrite_ops,
+            chain.payload.extension_mutated_ops,
+            chain.payload.ransom_note_detected,
+            chain.payload.has_ransomware_signal()
         ),
         (6, 0, 6, false, true)
     );
@@ -347,7 +347,10 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
         ));
     }
     let ov = ov.unwrap();
-    assert_eq!((ov.overwrite_ops, ov.has_ransomware_signal()), (6, false));
+    assert_eq!(
+        (ov.payload.overwrite_ops, ov.payload.has_ransomware_signal()),
+        (6, false)
+    );
     let esc = d
         .record_write(obs(
             "user:evil2",
@@ -360,7 +363,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
             4_100_050,
         ))
         .unwrap();
-    assert!(esc.ransom_note_detected && esc.has_ransomware_signal());
+    assert!(esc.payload.ransom_note_detected && esc.payload.has_ransomware_signal());
 }
 
 #[test]

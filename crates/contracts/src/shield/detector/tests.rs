@@ -48,6 +48,145 @@ fn concurrent_policy_updates_and_waitfree_exempt_reads_stay_consistent() {
 }
 
 #[test]
+fn in_flight_observation_retains_one_compiled_revision() {
+    let principal = "user:sample";
+    let bucket = "records";
+    let old = ShieldPolicy {
+        compression_ratio_floor: 0.75,
+        auto_quarantine_principal: false,
+        ..test_policy(2, 200, 10)
+    };
+    let detector = ShieldDetector::new(old.clone()).unwrap();
+
+    let mut first = write_obs(principal, bucket, "sample.bin", 100, true, 10_000);
+    first.compressed_bytes = 75;
+    assert!(detector.record_write(first).is_none());
+    detector.record_delete(principal, bucket, "sample.bin", 10_001);
+
+    // Hold the entry snapshot while another thread publishes a revision with different
+    // thresholds, exemptions, window and enforcement. Evaluation must finish on the old view.
+    let captured = detector.policy.load();
+    let next = ShieldPolicy {
+        enabled: false,
+        compression_ratio_floor: 1.0,
+        min_burst_ops: 3,
+        min_burst_bytes: 201,
+        window_secs: 1,
+        auto_quarantine_principal: true,
+        exempt_principals: vec![principal.into()],
+        exempt_buckets: vec![bucket.into()],
+        ..old.clone()
+    };
+    thread::scope(|scope| {
+        scope
+            .spawn(|| detector.update_policy(next.clone()).unwrap())
+            .join()
+            .unwrap();
+    });
+    assert_eq!(detector.policy(), next);
+    assert!(!detector.is_enabled());
+    assert!(detector.is_exempt(principal, "other"));
+    assert!(detector.is_exempt("user:other", bucket));
+
+    // The retained 10-second window still contains the initial sample at its last millisecond.
+    // Both the per-write and aggregate ratio are exactly at the old floor, and the count and
+    // byte totals exactly meet the old thresholds.
+    detector.record_delete_with_policy(principal, bucket, 19_998, &captured);
+    let mut last = write_obs(principal, bucket, "sample.bin", 100, true, 19_999);
+    last.compressed_bytes = 75;
+    let alert = detector.record_write_with_policy(last, &captured).unwrap();
+    assert!(Arc::ptr_eq(&alert.policy, &captured));
+    assert_eq!(alert.payload.window_secs, old.window_secs);
+    assert_eq!(alert.payload.burst_ops, 2);
+    assert_eq!(alert.payload.burst_bytes, 200);
+    assert_eq!(alert.payload.observed_ratio_pct, 75);
+    assert_eq!(alert.payload.delete_ops, 2);
+    assert!(!alert.auto_quarantine_principal());
+
+    // Newly started observations and window queries see the new revision.
+    assert_eq!(
+        detector.observed_window_totals(principal, bucket, 19_999),
+        None
+    );
+    detector.record_delete("user:new", "new", "sample.bin", 20_000);
+    assert!(
+        detector
+            .record_write(write_obs(
+                "user:new",
+                "new",
+                "sample.bin",
+                1000,
+                true,
+                20_000
+            ))
+            .is_none()
+    );
+    assert_eq!(detector.active_slot_count(), 1);
+    assert_eq!(detector.suspected_alerts_total(), 1);
+}
+
+#[test]
+fn retained_disabled_or_exempt_revision_does_not_record_observations() {
+    let principal = "user:sample";
+    let bucket = "records";
+    let enabled = test_policy(1, 100, 1);
+    for old in [
+        ShieldPolicy {
+            enabled: false,
+            ..enabled.clone()
+        },
+        ShieldPolicy {
+            exempt_principals: vec![principal.into()],
+            ..enabled.clone()
+        },
+        ShieldPolicy {
+            exempt_buckets: vec![bucket.into()],
+            ..enabled.clone()
+        },
+    ] {
+        let detector = ShieldDetector::new(old).unwrap();
+        let captured = detector.policy.load();
+        thread::scope(|scope| {
+            scope
+                .spawn(|| detector.update_policy(enabled.clone()).unwrap())
+                .join()
+                .unwrap();
+        });
+        detector.record_delete_with_policy(principal, bucket, 1_000, &captured);
+        assert!(
+            detector
+                .record_write_with_policy(
+                    write_obs(principal, bucket, "sample.bin", 100, true, 1_000),
+                    &captured,
+                )
+                .is_none()
+        );
+        assert_eq!(detector.active_slot_count(), 0);
+        assert_eq!(detector.suspected_alerts_total(), 0);
+
+        let alert = detector
+            .record_write(write_obs(principal, bucket, "sample.bin", 100, true, 1_000))
+            .unwrap();
+        assert_eq!(alert.payload.delete_ops, 0);
+        assert!(alert.auto_quarantine_principal());
+    }
+}
+
+#[test]
+fn rejected_policy_update_leaves_the_published_revision_unchanged() {
+    let detector = ShieldDetector::new(test_policy(2, 200, 10)).unwrap();
+    let captured = detector.policy.load();
+    let invalid = ShieldPolicy {
+        enabled: false,
+        window_secs: 0,
+        ..detector.policy()
+    };
+    assert!(detector.update_policy(invalid).is_err());
+    assert!(Arc::ptr_eq(&captured, &detector.policy.load()));
+    assert!(detector.is_enabled());
+}
+
+#[test]
 fn slot_write_event_lookup_mode_and_counter_updates() {
     let create_ext = SlotWriteEvent {
         raw_bytes: 4096,
@@ -326,14 +465,14 @@ fn controlled_saturation_has_zero_cross_identity_contributions_and_reclaims_afte
                 10_500,
             ))
             .expect("active identity should alert on its own 5th write");
-        assert_eq!(alert.principal_id, *p);
-        assert_eq!(alert.bucket, bucket);
-        assert_eq!(alert.burst_ops, 5);
-        assert_eq!(alert.burst_bytes, 5 * chunk_bytes);
-        assert_eq!(alert.overwrite_ops, 5);
-        assert_eq!(alert.delete_ops, 0);
-        assert_eq!(alert.extension_mutated_ops, 0);
-        assert!(!alert.ransom_note_detected);
+        assert_eq!(alert.payload.principal_id, *p);
+        assert_eq!(alert.payload.bucket, bucket);
+        assert_eq!(alert.payload.burst_ops, 5);
+        assert_eq!(alert.payload.burst_bytes, 5 * chunk_bytes);
+        assert_eq!(alert.payload.overwrite_ops, 5);
+        assert_eq!(alert.payload.delete_ops, 0);
+        assert_eq!(alert.payload.extension_mutated_ops, 0);
+        assert!(!alert.payload.ransom_note_detected);
     }
 
     // Once the active window expires, sat_a reclaims a stale slot with clean counters and no cooldown carryover.
@@ -357,11 +496,11 @@ fn controlled_saturation_has_zero_cross_identity_contributions_and_reclaims_afte
         }
     }
     let reclaimed = reclaimed_alert.expect("reclaimed slot must alert without stale cooldown");
-    assert_eq!(reclaimed.principal_id, *sat_a);
-    assert_eq!(reclaimed.burst_ops, 5);
-    assert_eq!(reclaimed.delete_ops, 0);
-    assert_eq!(reclaimed.extension_mutated_ops, 0);
-    assert!(!reclaimed.ransom_note_detected);
+    assert_eq!(reclaimed.payload.principal_id, *sat_a);
+    assert_eq!(reclaimed.payload.burst_ops, 5);
+    assert_eq!(reclaimed.payload.delete_ops, 0);
+    assert_eq!(reclaimed.payload.extension_mutated_ops, 0);
+    assert!(!reclaimed.payload.ransom_note_detected);
 }
 
 #[test]
@@ -414,17 +553,17 @@ fn concurrent_rollover_and_reclaim_produce_zero_cross_identity_contributions() {
                                 true,
                                 base_ts + 1 + i,
                             )) {
-                                assert_eq!(alert.principal_id, *principal);
-                                assert_eq!(alert.bucket, bucket);
+                                assert_eq!(alert.payload.principal_id, *principal);
+                                assert_eq!(alert.payload.bucket, bucket);
                                 assert!(
-                                    alert.burst_ops <= 5,
+                                    alert.payload.burst_ops <= 5,
                                     "burst_ops {} exceeded single-window writes",
-                                    alert.burst_ops
+                                    alert.payload.burst_ops
                                 );
                                 assert!(
-                                    alert.delete_ops <= 1,
+                                    alert.payload.delete_ops <= 1,
                                     "delete_ops {} leaked from another identity or window",
-                                    alert.delete_ops
+                                    alert.payload.delete_ops
                                 );
                             }
                         }
@@ -436,9 +575,9 @@ fn concurrent_rollover_and_reclaim_produce_zero_cross_identity_contributions() {
                             false,
                             base_ts + 10,
                         )) {
-                            assert_eq!(alert.principal_id, *principal);
-                            assert!(alert.burst_ops <= 5);
-                            assert!(alert.delete_ops <= 1);
+                            assert_eq!(alert.payload.principal_id, *principal);
+                            assert!(alert.payload.burst_ops <= 5);
+                            assert!(alert.payload.delete_ops <= 1);
                         }
                     }
                 }
@@ -489,11 +628,11 @@ fn concurrent_same_identity_rollover_never_leaks_previous_window_counters() {
                         true,
                         rollover_ts,
                     )) {
-                        assert_eq!(alert.burst_ops, 4);
-                        assert_eq!(alert.burst_bytes, 4 * chunk_bytes);
-                        assert_eq!(alert.overwrite_ops, 4);
+                        assert_eq!(alert.payload.burst_ops, 4);
+                        assert_eq!(alert.payload.burst_bytes, 4 * chunk_bytes);
+                        assert_eq!(alert.payload.overwrite_ops, 4);
                         assert!(
-                            !alert.ransom_note_detected,
+                            !alert.payload.ransom_note_detected,
                             "previous window ransom note leaked across concurrent rollover"
                         );
                     }
@@ -525,7 +664,7 @@ fn stale_out_of_order_and_zero_timestamp_observations_stay_window_coherent() {
     let zero_alert = detector
         .record_write(write_obs(principal, bucket, "c.bin", chunk_bytes, true, 2))
         .expect("window starting at timestamp 0 must alert on 3rd op");
-    assert_eq!(zero_alert.burst_ops, 3);
+    assert_eq!(zero_alert.payload.burst_ops, 3);
 
     // Advance into a fresh window and verify stale observations from an expired window are ignored.
     assert!(
@@ -577,9 +716,9 @@ fn stale_out_of_order_and_zero_timestamp_observations_stay_window_coherent() {
             50_020,
         ))
         .expect("3rd in-window write should alert");
-    assert_eq!(w2_alert.burst_ops, 3);
-    assert_eq!(w2_alert.delete_ops, 0);
-    assert_eq!(w2_alert.extension_mutated_ops, 0);
+    assert_eq!(w2_alert.payload.burst_ops, 3);
+    assert_eq!(w2_alert.payload.delete_ops, 0);
+    assert_eq!(w2_alert.payload.extension_mutated_ops, 0);
 
     // Expired prior destructive activity must not authorize a later non-overwrite .locked create.
     let other = "user:expired-delete";
@@ -694,11 +833,11 @@ fn rollover_boundary_rejects_prior_window_observations_on_both_lookup_paths() {
             29_999,
         ))
         .expect("3rd in-window write at window_start + window_ms - 1 must alert");
-    assert_eq!(claim_alert.burst_ops, 3);
-    assert_eq!(claim_alert.overwrite_ops, 3);
-    assert_eq!(claim_alert.delete_ops, 0);
-    assert_eq!(claim_alert.extension_mutated_ops, 0);
-    assert!(!claim_alert.ransom_note_detected);
+    assert_eq!(claim_alert.payload.burst_ops, 3);
+    assert_eq!(claim_alert.payload.overwrite_ops, 3);
+    assert_eq!(claim_alert.payload.delete_ops, 0);
+    assert_eq!(claim_alert.payload.extension_mutated_ops, 0);
+    assert!(!claim_alert.payload.ransom_note_detected);
 
     // Path 2 (`with_active_slot` / RequirePriorDestructiveActivity): non-overwrite .locked create.
     let active_detector = ShieldDetector::new(test_policy(2, 2 * chunk_bytes, 10)).unwrap();
@@ -755,11 +894,11 @@ fn rollover_boundary_rejects_prior_window_observations_on_both_lookup_paths() {
             29_999,
         ))
         .expect("in-window non-overwrite .locked create must alert");
-    assert_eq!(active_alert.burst_ops, 2);
-    assert_eq!(active_alert.overwrite_ops, 1);
-    assert_eq!(active_alert.delete_ops, 1);
-    assert_eq!(active_alert.extension_mutated_ops, 1);
-    assert!(!active_alert.ransom_note_detected);
+    assert_eq!(active_alert.payload.burst_ops, 2);
+    assert_eq!(active_alert.payload.overwrite_ops, 1);
+    assert_eq!(active_alert.payload.delete_ops, 1);
+    assert_eq!(active_alert.payload.extension_mutated_ops, 1);
+    assert!(!active_alert.payload.ransom_note_detected);
 }
 
 #[test]
@@ -837,12 +976,12 @@ fn concurrent_claim_with_divergent_timestamps_preserves_single_authoritative_slo
                             late_ts,
                         )) {
                             alerts.fetch_add(1, Ordering::Relaxed);
-                            assert_eq!(alert.principal_id, *target);
-                            assert_eq!(alert.burst_ops, late_workers as u32);
-                            assert_eq!(alert.overwrite_ops, late_workers as u32);
-                            assert_eq!(alert.delete_ops, 0);
-                            assert_eq!(alert.extension_mutated_ops, 0);
-                            assert!(!alert.ransom_note_detected);
+                            assert_eq!(alert.payload.principal_id, *target);
+                            assert_eq!(alert.payload.burst_ops, late_workers as u32);
+                            assert_eq!(alert.payload.overwrite_ops, late_workers as u32);
+                            assert_eq!(alert.payload.delete_ops, 0);
+                            assert_eq!(alert.payload.extension_mutated_ops, 0);
+                            assert!(!alert.payload.ransom_note_detected);
                         }
                     } else if worker_id == late_workers {
                         det.record_delete(
@@ -959,11 +1098,11 @@ fn concurrent_rollover_rejects_near_boundary_prior_window_observations() {
                             rollover_ts,
                         )) {
                             alerts.fetch_add(1, Ordering::Relaxed);
-                            assert_eq!(alert.burst_ops, new_window_workers as u32);
-                            assert_eq!(alert.overwrite_ops, new_window_workers as u32);
-                            assert_eq!(alert.delete_ops, 0);
-                            assert_eq!(alert.extension_mutated_ops, 0);
-                            assert!(!alert.ransom_note_detected);
+                            assert_eq!(alert.payload.burst_ops, new_window_workers as u32);
+                            assert_eq!(alert.payload.overwrite_ops, new_window_workers as u32);
+                            assert_eq!(alert.payload.delete_ops, 0);
+                            assert_eq!(alert.payload.extension_mutated_ops, 0);
+                            assert!(!alert.payload.ransom_note_detected);
                         }
                     } else if worker_id == new_window_workers {
                         det.record_delete(
