@@ -6,19 +6,20 @@
 use super::{
     cache::{CacheStats, ReadCache},
     cas::CasIndex,
+    cas_pins::SlabWritePinGuard,
     codec::DeltaIndex,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{ReadOpts, ReadStats, Reader},
     topology::{PlacementPlan, plan_placement_with_policy},
     transport::ShardTransport,
     wal::MetaWal,
-    writer::{StripeDir, StripeRecord, write_packed_stripes_batch},
+    writer::{StripeDir, StripeRecord},
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc},
+    slab::{ExtentPtr, SlabId, SlabLoc},
 };
 use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
 use parking_lot::{Mutex, RwLock};
@@ -84,11 +85,11 @@ pub struct SlabStats {
 }
 
 #[derive(Default)]
-struct WriteMetrics {
-    zero_extents: AtomicU64,
-    delta_extents: AtomicU64,
-    zstd_extents: AtomicU64,
-    raw_extents: AtomicU64,
+pub(super) struct WriteMetrics {
+    pub(super) zero_extents: AtomicU64,
+    pub(super) delta_extents: AtomicU64,
+    pub(super) zstd_extents: AtomicU64,
+    pub(super) raw_extents: AtomicU64,
 }
 
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
@@ -109,7 +110,7 @@ pub struct SlabFabric {
     cache: Arc<ReadCache>,
     pub(super) reader: Reader,
     pub(super) wal: Option<MetaWal>,
-    metrics: WriteMetrics,
+    pub(super) metrics: WriteMetrics,
 }
 
 impl SlabFabric {
@@ -255,10 +256,11 @@ impl SlabFabric {
                 "SlabFabric targets cannot be empty".into(),
             ));
         }
+        let mut slab_pins = self.cas.slab_write_pins();
         let maybe_packed = {
             let mut packer = self.packer.lock();
             let active = packer.active_slab_id();
-            let packed = self.take_packer_flush(&mut packer)?;
+            let packed = self.take_packer_flush(&mut packer, &mut slab_pins)?;
             self.retired_slabs.write().insert(active);
             packer.rotate_slab();
             packed
@@ -277,7 +279,8 @@ impl SlabFabric {
         drop(cfg);
         self.slab_plans.lock().clear();
         if let Some(packed) = maybe_packed {
-            self.commit_packed_stripe(packed, self.cas.epoch(), self.effective_max_slab_bytes())?;
+            let max_bytes = self.effective_max_slab_bytes();
+            self.commit_packed_stripe(packed, self.cas.epoch(), max_bytes, slab_pins)?;
         }
         Ok(())
     }
@@ -357,15 +360,16 @@ impl SlabFabric {
 
     /// Seal the currently active slab so it becomes eligible for compaction.
     pub fn seal_active_slab(&self) -> Result<SlabId> {
+        let mut slab_pins = self.cas.slab_write_pins();
         let (current, maybe_packed) = {
             let mut packer = self.packer.lock();
             let current = packer.active_slab_id();
-            let packed = self.take_packer_flush(&mut packer)?;
+            let packed = self.take_packer_flush(&mut packer, &mut slab_pins)?;
             packer.rotate_slab();
             (current, packed)
         };
         if let Some(packed) = maybe_packed {
-            self.commit_packed_stripe(packed, self.cas.epoch(), None)?;
+            self.commit_packed_stripe(packed, self.cas.epoch(), None, slab_pins)?;
         }
         Ok(current)
     }
@@ -454,158 +458,22 @@ impl SlabFabric {
         Ok(plan)
     }
 
+    /// Flush the packer tail, write-pinning its slab while `packer` is still held.
     pub(super) fn take_packer_flush(
         &self,
         packer: &mut StripePacker,
+        slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<Option<PackedStripe>> {
         if !packer.has_pending() {
             return Ok(None);
         }
         let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
-        packer.flush_with_profile(plan.profile)
-    }
-
-    pub(super) fn commit_packed_stripe(
-        &self,
-        packed: PackedStripe,
-        epoch: u64,
-        max_slab_bytes: Option<u64>,
-    ) -> Result<Vec<ExtentPtr>> {
-        let mut resolved = Vec::new();
-        let mut committed_ptrs = Vec::new();
-        self.commit_packed_stripes_batch(
-            vec![packed],
-            &[],
-            epoch,
-            max_slab_bytes,
-            &mut resolved,
-            &mut committed_ptrs,
-        )?;
-        Ok(committed_ptrs.into_iter().map(|(ptr, _)| ptr).collect())
-    }
-
-    pub(super) fn commit_packed_stripes_batch(
-        &self,
-        packed_stripes: Vec<PackedStripe>,
-        pinned_hits: &[(ContentId, u64)],
-        epoch: u64,
-        max_slab_bytes: Option<u64>,
-        resolved: &mut [Option<ExtentPtr>],
-        committed_ptrs: &mut Vec<(ExtentPtr, u64)>,
-    ) -> Result<()> {
-        let total_payload: u64 = packed_stripes
-            .iter()
-            .map(|p| u64::from(p.header.payload_bytes))
-            .sum();
-        self.enforce_slab_capacity(max_slab_bytes, total_payload)?;
-
-        let mut direct_batch: Vec<(PackedStripe, Arc<PlacementPlan>)> =
-            Vec::with_capacity(packed_stripes.len());
-        let mut remap_stripes: Vec<PackedStripe> = Vec::new();
-        {
-            let retired = self.retired_slabs.read();
-            for packed in packed_stripes {
-                let slab_id = packed.header.slab_id;
-                let plan = self.ensure_plan_for_slab(slab_id)?;
-                if retired.contains(&slab_id) || plan.profile != packed.header.profile {
-                    remap_stripes.push(packed);
-                } else {
-                    direct_batch.push((packed, plan));
-                }
-            }
+        let packed = packer.flush_with_profile(plan.profile)?;
+        if let Some(packed) = &packed {
+            slab_pins.pin(packed.header.slab_id);
         }
-
-        type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
-        let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
-        let mut ready: Vec<ReadyStripe> = Vec::with_capacity(
-            outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
-        );
-        ready.extend(outcome.committed);
-        for failure in outcome.failures {
-            ready.push(self.degrade_write_failure(failure, epoch)?);
-        }
-        for packed in remap_stripes {
-            ready.push(self.remap_to_fresh_slab(packed, epoch)?);
-        }
-
-        let mut acc = StripeCommitAcc {
-            epoch,
-            resolved,
-            committed_ptrs,
-        };
-        if let Some(wal) = &self.wal {
-            wal.apply_committed_stripes(
-                || {
-                    let mut batch_seen = HashMap::new();
-                    let mut records = Vec::with_capacity(ready.len());
-                    let mut committed = Vec::new();
-                    for (record, extents, meta) in &ready {
-                        records.push(Arc::clone(record));
-                        for (ext, &(_, refs)) in extents.iter().zip(meta.iter()) {
-                            let saved = self.cas.preview_insert_live(*ext, &mut batch_seen)?;
-                            committed.push((saved, u64::from(refs.max(1))));
-                        }
-                    }
-                    Ok((ready, records, committed, pinned_hits.to_vec()))
-                },
-                |ready| {
-                    for (record, extents, meta) in ready {
-                        self.record_committed_stripe(record, extents, meta, &mut acc)?;
-                    }
-                    Ok(())
-                },
-            )?;
-            self.checkpoint_wal_if_needed()?;
-        } else {
-            for (record, extents, meta) in ready {
-                self.record_committed_stripe(record, extents, meta, &mut acc)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn record_committed_stripe(
-        &self,
-        record: Arc<StripeRecord>,
-        extents: Vec<ExtentPtr>,
-        meta: Vec<(u32, u32)>,
-        acc: &mut StripeCommitAcc<'_>,
-    ) -> Result<()> {
-        let record = self.directory.insert_arc(record);
-        self.cas.register_slab_bytes(
-            record.header.slab_id,
-            u64::from(record.header.payload_bytes),
-        );
-        for (ext, (unique_idx, refs)) in extents.into_iter().zip(meta) {
-            let refs_u64 = u64::from(refs.max(1));
-            let saved = self.cas.insert_live(ext, Some(acc.epoch), refs_u64)?;
-            match saved.codec {
-                Codec::Zero => {
-                    self.metrics.zero_extents.fetch_add(1, Ordering::Relaxed);
-                }
-                Codec::Raw => {
-                    self.metrics.raw_extents.fetch_add(1, Ordering::Relaxed);
-                }
-                Codec::Zstd => {
-                    self.metrics.zstd_extents.fetch_add(1, Ordering::Relaxed);
-                }
-                Codec::Delta => {
-                    self.metrics.delta_extents.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            if let Some(slot) = acc.resolved.get_mut(unique_idx as usize) {
-                *slot = Some(saved);
-            }
-            acc.committed_ptrs.push((saved, refs_u64));
-        }
-        Ok(())
+        Ok(packed)
     }
 }
 
 pub(super) use super::degrade::{query_volume_capacity, resolve_cluster_map};
-
-struct StripeCommitAcc<'a> {
-    epoch: u64,
-    resolved: &'a mut [Option<ExtentPtr>],
-    committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
-}

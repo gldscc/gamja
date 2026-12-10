@@ -5,9 +5,21 @@
 //! check-to-publication window (`batch.rs` validation -> physical shard append ->
 //! `MetaWal::apply_committed_stripes`) **without** mutating durable CAS/WAL refcounts.
 //!
+//! The same `pinned_slabs` table also pins the **target** slab of every in-flight stripe
+//! ([`SlabWritePinGuard`]) from the moment the stripe is packed through
+//! `MetaWal::apply_committed_stripes`. Packed stripes are pinned while `SlabFabric::packer` is
+//! still held (the slab is the packer's active slab), and remapped/degraded stripes pin their
+//! freshly minted slab before any shard append. Compaction never drains the packer's active slab
+//! and drains only through [`CasIndex::begin_drain_slab`], which waits for these pins, so a slab
+//! with an in-flight stripe can neither become `Draining` (failing publication after the durable
+//! frame and fencing `MetaWal`) nor be retired and physically unlinked under committed extents.
+//!
 //! Lock-ordering invariants:
 //! - `base_pins.state` may be held while taking `cas.entries[shard]` and `cas.slabs[slab_shard]`
 //!   reads (`base_pins -> entries -> slabs`).
+//! - Target-slab write pins: `SlabFabric::packer -> base_pins.state`. `begin_drain_slab` waits on
+//!   `base_pins.cv` holding neither `packer` nor `wal.state`, and pinned writers never wait for a
+//!   drainer, so the order is acyclic.
 //! - `wal.state` is **NEVER** acquired while holding `base_pins.state`, and no thread ever waits
 //!   on `base_pins.cv` while holding `wal.state`, `cas.release_tokens`, `cas.entries`, or
 //!   `cas.slabs`.
@@ -25,6 +37,8 @@ struct BasePinState {
     active_releases: HashMap<ContentId, usize>,
     #[cfg(test)]
     waiting_releasers: usize,
+    #[cfg(test)]
+    waiting_drainers: usize,
 }
 
 /// Lightweight in-memory pin table holding only `(ContentId, SlabId)` dependency pins.
@@ -44,10 +58,25 @@ impl BasePinTable {
     /// [`CasIndex::try_pin_live_bases`].
     pub(super) fn wait_slab_unpinned_and<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> R {
         let mut state = self.state.lock();
+        #[cfg(test)]
+        let waited = state.pinned_slabs.contains_key(&slab_id);
+        #[cfg(test)]
+        if waited {
+            state.waiting_drainers += 1;
+        }
         while state.pinned_slabs.contains_key(&slab_id) {
             self.cv.wait(&mut state);
         }
+        #[cfg(test)]
+        if waited {
+            state.waiting_drainers -= 1;
+        }
         f()
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_drainers(&self) -> usize {
+        self.state.lock().waiting_drainers
     }
 
     #[cfg(test)]
@@ -76,6 +105,52 @@ impl Drop for DeltaBasePinGuard<'_> {
             if !slab_id.is_zero() {
                 decrement_count(&mut state.pinned_slabs, slab_id);
             }
+        }
+        self.cas.base_pins.cv.notify_all();
+    }
+}
+
+/// RAII guard pinning the target slabs of in-flight stripes from packing (under
+/// `SlabFabric::packer`) or fresh-slab minting through `MetaWal` publication;
+/// [`CasIndex::begin_drain_slab`] waits for it.
+pub(super) struct SlabWritePinGuard<'a> {
+    cas: &'a CasIndex,
+    slabs: Vec<SlabId>,
+}
+
+impl SlabWritePinGuard<'_> {
+    /// Pin `slab_id` until this guard drops. Callers pin either the packer's active slab while
+    /// still holding `SlabFabric::packer` or a freshly minted slab before its first shard append;
+    /// neither can be `Draining` or retired yet, and once pinned it cannot start draining.
+    pub(super) fn pin(&mut self, slab_id: SlabId) {
+        if slab_id.is_zero() || self.slabs.contains(&slab_id) {
+            return;
+        }
+        *self
+            .cas
+            .base_pins
+            .state
+            .lock()
+            .pinned_slabs
+            .entry(slab_id)
+            .or_default() += 1;
+        self.slabs.push(slab_id);
+    }
+
+    /// Whether this guard holds a write pin on `slab_id`.
+    pub(super) fn holds(&self, slab_id: SlabId) -> bool {
+        slab_id.is_zero() || self.slabs.contains(&slab_id)
+    }
+}
+
+impl Drop for SlabWritePinGuard<'_> {
+    fn drop(&mut self) {
+        if self.slabs.is_empty() {
+            return;
+        }
+        let mut state = self.cas.base_pins.state.lock();
+        for &slab_id in &self.slabs {
+            decrement_count(&mut state.pinned_slabs, slab_id);
         }
         self.cas.base_pins.cv.notify_all();
     }
@@ -111,6 +186,23 @@ fn decrement_count<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: K)
 }
 
 impl CasIndex {
+    /// Start an empty target-slab write pin set for one stripe batch.
+    pub(super) fn slab_write_pins(&self) -> SlabWritePinGuard<'_> {
+        SlabWritePinGuard {
+            cas: self,
+            slabs: Vec::new(),
+        }
+    }
+
+    /// Whether `slab_id` is `Draining` or retired (absent slabs are fresh, hence open).
+    pub(super) fn slab_is_closed(&self, slab_id: SlabId) -> bool {
+        !slab_id.is_zero()
+            && self.slabs[slab_shard(slab_id)]
+                .read()
+                .get(&slab_id)
+                .is_some_and(SlabUsage::is_closed)
+    }
+
     /// Atomically verify that every base in `bases` is `Live` in an open slab and not undergoing
     /// a concurrent release, then pin them in memory until the returned guard is dropped.
     pub(super) fn try_pin_live_bases(

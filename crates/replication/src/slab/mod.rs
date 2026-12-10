@@ -30,6 +30,7 @@ mod reader_repair;
 pub mod slicer;
 pub mod store;
 mod store_port;
+mod stripe_commit;
 pub mod topology;
 pub mod transport;
 mod wal;
@@ -43,6 +44,8 @@ mod base_pin_tests;
 mod durability_tests;
 #[cfg(test)]
 mod publication_tests;
+#[cfg(test)]
+mod slab_write_pin_tests;
 #[cfg(test)]
 mod tests;
 
