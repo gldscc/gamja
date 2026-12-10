@@ -74,6 +74,17 @@ class TestPipelineHelpers(unittest.TestCase):
         overwrite_errors = "\n".join(pipeline.validate_workflow_ssot(bad_overwrite))
         self.assertIn("must set `overwrite: true`", overwrite_errors)
 
+    def test_validate_workflow_ssot_enforces_metrics_only_archive(self) -> None:
+        ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        metrics_idx = ci_yml.index("\n  metrics:\n")
+        bad_metrics = (
+            ci_yml[:metrics_idx]
+            + ci_yml[metrics_idx:].replace("name: nextest-archive-metrics", "name: nextest-archive", 1)
+        )
+        errors = "\n".join(pipeline.validate_workflow_ssot(bad_metrics))
+        self.assertIn("must download `nextest-archive-metrics`", errors)
+        self.assertIn("must not download full workspace `nextest-archive`", errors)
+
     def test_validate_metrics_partition_passes_on_real_configs(self) -> None:
         nextest_toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
         dur_filter = (pipeline.REPO_ROOT / ".config/nextest.durability.filter").read_text(

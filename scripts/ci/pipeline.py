@@ -288,9 +288,16 @@ def validate_workflow_ssot(
     # Verify all artifact uploads/downloads use stable per-run names (no run_attempt
     # or `-attempt-` suffix) and every upload-artifact sets `overwrite: true` so
     # `gh run rerun --failed` resolves artifacts from earlier attempts and full
-    # reruns replace them cleanly.
+    # reruns replace them cleanly. Also track per-job downloads so the metrics job
+    # consumes only `nextest-archive-metrics` (never the full workspace archive).
     lines = ci_yml_text.splitlines()
+    current_job: str | None = None
+    uploaded_artifacts: set[str] = set()
+    metrics_downloads: list[str] = []
     for idx, line in enumerate(lines):
+        job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if job_match:
+            current_job = job_match.group(1)
         m = re.match(r"^(\s*)uses:\s*actions/(upload|download)-artifact@", line)
         if not m:
             continue
@@ -313,10 +320,24 @@ def validate_workflow_ssot(
                 f"ci.yml line {idx + 1}: {action}-artifact uses attempt-scoped name "
                 f"`{artifact_name}`; use one stable per-run artifact name"
             )
-        if action == "upload" and not re.search(r"^\s+overwrite:\s*true\s*$", block, re.MULTILINE):
-            errors.append(
-                f"ci.yml line {idx + 1}: upload-artifact `{artifact_name}` must set `overwrite: true`"
-            )
+        if action == "upload":
+            uploaded_artifacts.add(artifact_name)
+            if not re.search(r"^\s+overwrite:\s*true\s*$", block, re.MULTILINE):
+                errors.append(
+                    f"ci.yml line {idx + 1}: upload-artifact `{artifact_name}` must set `overwrite: true`"
+                )
+        elif action == "download" and current_job == "metrics":
+            metrics_downloads.append(artifact_name)
+
+    if "nextest-archive-metrics" not in uploaded_artifacts:
+        errors.append("ci.yml build-tests must upload `nextest-archive-metrics`")
+    if "nextest-archive-metrics" not in metrics_downloads:
+        errors.append("ci.yml metrics job must download `nextest-archive-metrics`")
+    if "nextest-archive" in metrics_downloads:
+        errors.append(
+            "ci.yml metrics job must not download full workspace `nextest-archive`; "
+            "use `nextest-archive-metrics` only"
+        )
 
     return errors
 

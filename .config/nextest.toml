@@ -279,3 +279,8 @@ default-filter = """
 test(/heavy/)
 | (package(registry) & binary(integration) & test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget))
 """
+
+[profile.metrics]
+archive.include = [
+  { path = "debug/gamja-ci-metrics", relative-to = "target", on-missing = "error" },
+]
