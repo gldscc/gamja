@@ -93,13 +93,30 @@ mod tests {
             &mtls.srv_key,
             &mtls.ca,
         )?;
+        let make_cfg = || -> Result<auth::Config> {
+            let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
+            cfg.network.allow_insecure_loopback = true;
+            Ok(cfg)
+        };
+
+        // Seed `_gamja.auth.sessions` through the Console-owned credential-authority writer
+        // (`Authority::new`), then open the read-only gateway handle (`Authority::open_readonly`)
+        // under the `GatewayS3` peer cert—matching the production stateless-gateway contract (#968).
+        let (console_cert, console_key) =
+            mtls.issue_client(12, pki::PeerRole::Console, "console-1")?;
+        let console_pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::mtls(&mtls.ca, &console_cert, &console_key)?,
+        )?;
+        let seeder = Authority::new(console_pool.platform_tables(), make_cfg()?).await?;
+        drop(seeder);
+        drop(console_pool);
+
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
             AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
         )?;
-        let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
-        cfg.network.allow_insecure_loopback = true;
-        let authority = Authority::new(pool.platform_tables(), cfg).await?;
+        let authority = Authority::open_readonly(pool.platform_tables(), make_cfg()?).await?;
         Ok(AuthoritySyncFixture {
             _agent: agent,
             shield_table,
@@ -143,11 +160,12 @@ mod tests {
         assert!(tracker.last_sync_at_ms() > 0);
         assert!(fx.authority.last_security_sync_ms() > before_auth_sync_ms);
 
-        // One pass performs: quarantine rev before + rev after (2), revocation epoch (1), authz epoch (1) = 4 gets.
+        // One pass performs: quarantine rev before + rev after (2), revocation epoch (1), and the
+        // authz epoch = policy epoch + resource epoch (2) = 5 gets.
         let get_calls_delta =
             fx.shield_table.get_item_calls.load(Ordering::Acquire) - get_calls_before;
         assert_eq!(
-            get_calls_delta, 4,
+            get_calls_delta, 5,
             "expected exactly one revocation and one authz epoch sync (no double sync)"
         );
         Ok(())
