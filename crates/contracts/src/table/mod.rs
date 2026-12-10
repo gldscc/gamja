@@ -86,7 +86,7 @@ pub use expr::{
 };
 pub use id_catalog::{
     MAX_PLATFORM_TABLE_IDS, PlatformTableIdRecord, PlatformTableIdRecordV1, TableIdCatalog,
-    TableIdReservation,
+    TableIdReservation, USER_TABLE_ID_BASE,
 };
 pub use item::{
     AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN,

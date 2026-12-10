@@ -311,8 +311,10 @@ impl TableSplitPort for MockTableAgent {
 /// Raises the catalog watermark so this test's tables get the process-unique id `next`: the split
 /// in-flight guard is process-global per `TableId` and parallel tests each run a controller, while
 /// user ids are always catalog-assigned (#889).
+/// Raises the catalog watermark so the next user table gets `USER_TABLE_ID_BASE + next` (#889).
 fn reserve_id_floor(node: &ControllerNode, next: u64) -> Result<()> {
     use gamja_controller::store::ControllerCommand;
+    let next = USER_TABLE_ID_BASE + next;
     let record = serde_json::from_str(&format!(
         r#"{{"version":"1","name":"_gamja.sqs.test_id_floor","table_id":{},"service":"sqs","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}}}}"#,
         next - 1
@@ -595,7 +597,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         initial_partitions: 1,
     })?;
     let t613 = t_a.schema.id;
-    assert_eq!(t613, TableId(613));
+    assert_eq!(t613, TableId(USER_TABLE_ID_BASE + 613));
     let part_a = t_a.directory.partitions[0].clone();
     let src_grp_a = node
         .store()
@@ -707,7 +709,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         initial_partitions: 1,
     })?;
     let t614 = t_b.schema.id;
-    assert_eq!(t614, TableId(614));
+    assert_eq!(t614, TableId(USER_TABLE_ID_BASE + 614));
     let part_b = t_b.directory.partitions[0].clone();
     let src_grp_b = node
         .store()

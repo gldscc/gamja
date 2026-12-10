@@ -159,7 +159,7 @@ impl MicroStoreTableRouter {
         let max_assigned = self.list_tables()?.last().map_or(0, |s| s.id.get());
         let mut schema = spec
             .clone()
-            .into_schema(TableIdCatalog::next_id(0, max_assigned)?);
+            .into_schema(TableIdCatalog::next_user_id(0, max_assigned)?);
         if schema.incarnation == 0 {
             schema.incarnation = allocate_table_incarnation();
         }
@@ -497,14 +497,9 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
 
         let _ddl = self.ddl_lock.lock();
         model::io::with_class(Class::Control, || {
-            let mut next_id = self
-                .list_tables()?
-                .iter()
-                .map(|s| s.id.get())
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1)
-                .max(1);
+            // Agent-local platform ids stay below the catalog's user range (#889).
+            let mut next_id =
+                TableIdCatalog::next_local_platform_id(self.list_tables()?.iter().map(|s| s.id))?;
             let mut ensured = Vec::with_capacity(req.tables.len());
 
             for spec in &req.tables {
@@ -521,8 +516,8 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
                         });
                     }
                     Err(Error::NotFound) => {
-                        let table_id = TableId(next_id);
-                        next_id = next_id.saturating_add(1);
+                        let table_id = next_id;
+                        next_id = TableIdCatalog::next_local_platform_id([table_id])?;
                         let schema = spec.to_table_schema(table_id, model::time::now_ms())?;
                         let shard = self.router.pin_key_healthy(&table_id.0.to_be_bytes())?;
                         let eng = self.resolve_shard_engine(&shard)?;

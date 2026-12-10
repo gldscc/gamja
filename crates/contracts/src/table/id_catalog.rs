@@ -20,6 +20,12 @@ use serde::{Deserialize, Serialize};
 /// Upper bound on platform-table id bindings held by one catalog.
 pub const MAX_PLATFORM_TABLE_IDS: usize = 4096;
 
+/// First id of the user-table range. User DDL ids ([`TableIdCatalog::next_user_id`]) start here,
+/// while platform tables that agents still create locally
+/// ([`TableIdCatalog::next_local_platform_id`], replaced by #889 part 3) stay strictly below it,
+/// so a catalog-assigned user id can never collide with an agent-held platform table.
+pub const USER_TABLE_ID_BASE: u64 = 1 << 32;
+
 /// Version 1 payload of a durable platform-table id binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +134,29 @@ impl TableIdCatalog {
         Ok(TableId(watermark.max(above_assigned).max(1)))
     }
 
+    /// Next user-table id: [`Self::next_id`] floored at [`USER_TABLE_ID_BASE`].
+    pub fn next_user_id(watermark: u64, max_assigned: u64) -> Result<TableId> {
+        Self::next_id(watermark.max(USER_TABLE_ID_BASE), max_assigned)
+    }
+
+    /// Next agent-local platform-table id: above every `held` id below [`USER_TABLE_ID_BASE`] and
+    /// never inside the user range, failing closed once the platform range is exhausted.
+    pub fn next_local_platform_id(held: impl IntoIterator<Item = TableId>) -> Result<TableId> {
+        let max_platform = held
+            .into_iter()
+            .map(TableId::get)
+            .filter(|id| *id < USER_TABLE_ID_BASE)
+            .max()
+            .unwrap_or(0);
+        let id = Self::next_id(0, max_platform)?;
+        if id.get() >= USER_TABLE_ID_BASE {
+            return Err(Error::ResourceExhausted(
+                "platform table id range exhausted".into(),
+            ));
+        }
+        Ok(id)
+    }
+
     /// Watermark after `id` is committed, so no later [`Self::next_id`] can return it again.
     pub fn advance_watermark(watermark: u64, id: TableId) -> u64 {
         watermark.max(id.get().saturating_add(1))
@@ -207,8 +236,40 @@ mod tests {
         assert_eq!(TableIdCatalog::next_id(20, 7).unwrap(), TableId(20));
         assert_eq!(TableIdCatalog::advance_watermark(20, TableId(31)), 32);
         assert_eq!(TableIdCatalog::advance_watermark(20, TableId(3)), 20);
+        let base = USER_TABLE_ID_BASE;
+        assert_eq!(TableIdCatalog::next_user_id(0, 0).unwrap(), TableId(base));
+        assert_eq!(TableIdCatalog::next_user_id(0, 7).unwrap(), TableId(base));
+        assert_eq!(
+            TableIdCatalog::next_user_id(base + 5, base + 9).unwrap(),
+            TableId(base + 10)
+        );
         assert!(matches!(
             TableIdCatalog::next_id(0, u64::MAX),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+
+    /// Regression (#889 part 2 CI): agents hold platform tables at local ids 1..N that the
+    /// controller catalog never saw; a user id minted from 1 collided with them on schema sync
+    /// ("table id already exists with a different schema"). The two ranges must stay disjoint in
+    /// both directions, including when an agent already holds user tables.
+    #[test]
+    fn user_and_agent_local_platform_ids_are_disjoint() {
+        let base = USER_TABLE_ID_BASE;
+        let platform: Vec<TableId> = (1..=12).map(TableId).collect();
+        let user = TableIdCatalog::next_user_id(0, 0).unwrap();
+        assert!(!platform.contains(&user));
+        assert!(user.get() >= base);
+
+        let held = platform.iter().copied().chain([user, TableId(base + 40)]);
+        let next_platform = TableIdCatalog::next_local_platform_id(held).unwrap();
+        assert_eq!(next_platform, TableId(13));
+        assert_eq!(
+            TableIdCatalog::next_local_platform_id(std::iter::empty()).unwrap(),
+            TableId(1)
+        );
+        assert!(matches!(
+            TableIdCatalog::next_local_platform_id([TableId(base - 1)]),
             Err(Error::ResourceExhausted(_))
         ));
     }

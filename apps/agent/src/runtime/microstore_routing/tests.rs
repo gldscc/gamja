@@ -212,7 +212,7 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
     let max_held = [tid0, tid1, tid2].into_iter().max().unwrap();
     let a = TableDdlPort::create_table(&router, &user_schema(TableId(1), "direct_a").into())?;
     let b = TableDdlPort::create_table(&router, &user_schema(TableId(1), "direct_b").into())?;
-    assert_eq!(a.id, TableIdCatalog::next_id(0, max_held.get())?);
+    assert_eq!(a.id, TableIdCatalog::next_user_id(0, max_held.get())?);
     assert!(b.id > a.id);
     assert_eq!(router.get_table_schema(b.id)?, b);
     assert!(matches!(

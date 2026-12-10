@@ -38,7 +38,7 @@ struct ListTablesReplyRef<'a> {
 }
 
 /// Creates a user table from an id-less `spec`. The id comes from the single catalog allocator
-/// ([`ControllerStore::allocate_table_id`](crate::store::ControllerStore)); when a concurrent
+/// ([`ControllerStore::allocate_user_table_id`](crate::store::ControllerStore)); when a concurrent
 /// commit takes it first, the replicated apply rejects the proposal and a fresh id is allocated.
 pub(super) fn create_and_sync_table(
     consensus: &ConsensusEngine,
@@ -52,7 +52,7 @@ pub(super) fn create_and_sync_table(
     for _ in 0..MAX_ALLOCATION_ATTEMPTS {
         let table_id = consensus
             .store()
-            .allocate_table_id()
+            .allocate_user_table_id()
             .map_err(error_response)?;
         let schema = spec.clone().into_schema(table_id);
         schema.validate().map_err(error_response)?;
