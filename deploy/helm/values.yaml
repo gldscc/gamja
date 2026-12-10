@@ -147,14 +147,11 @@ storage:
   accessMode: ReadWriteOncePod
   storageClass: null # null: cluster default; "": no dynamic provisioner
 
-# Shared authentication / OIDC / proxy trust settings consumed by Console & HTTP gateways.
+# Shared authentication / OIDC settings consumed by Console & HTTP gateways. Every edge-fronted
+# upstream (console, s3/registry/webdav/table/sqs/function/rdb, id-vault) trusts X-Forwarded-*
+# solely from verified PeerRole::Edge mTLS peers; there is no proxy IP/CIDR trust setting (#989).
 auth:
   publicOrigin: https://gamja.example.invalid
-  trustedProxyIPs: ["127.0.0.1", "::1"]
-  # Actual TLS proxy/Ingress Pod CIDRs only; never trust all cluster Pods. gamja-edge-data applies
-  # them to its own inbound hop only; table/sqs/function/rdb/id-vault trust X-Forwarded-* solely
-  # from verified PeerRole::Edge mTLS peers and ignore these CIDRs.
-  trustedProxyCIDRs: []
   bootstrapAdminPasswordEnv: "" # Optional singleton recovery admin; source value from secrets.environment.
   sessionTTLSeconds: 3600
   credentialMaxTTLSeconds: 3600
@@ -343,8 +340,6 @@ registry:
   port: 5000
   metricsPort: 9090
   publicOrigin: https://registry.example.invalid
-  trustedProxyIPs: []
-  trustedProxyCIDRs: [] # Actual TLS proxy peers only; required when enabled.
   maxConnections: 16
   maxActiveRequests: 4
   storageWorkers: 2
@@ -701,9 +696,8 @@ networkPolicy:
 # | s3/registry/webdav/table/sqs/function/rdbData    | edge-data                  |
 # | idVaultHost public OIDC/OAuth2/STS paths         | edge-data                  |
 #
-# `auth.trustedProxyCIDRs` must cover the Ingress controller (edge `trusted_outer_cidrs`) and the
-# gamja-edge pod CIDR (the hop that now forwards to console/gw-s3/gw-webdav), as must
-# `registry.trustedProxyCIDRs` for gw-registry.
+# `ingress.trustedOuterCIDRs` must cover the Ingress controller Pods (edge `trusted_outer_cidrs`):
+# only that hop's X-Forwarded-For is trusted. Upstreams trust only the verified Edge mTLS peer.
 ingress:
   enabled: false
   className: ""
@@ -719,6 +713,9 @@ ingress:
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: "" # Existing TLS Secret (tls.crt/tls.key) for HTTP Ingress only.
+  # Ingress controller Pod CIDRs trusted by gamja-edge for the outer X-Forwarded-For hop only;
+  # never all cluster Pods. Required when enabled.
+  trustedOuterCIDRs: []
 
 # Data-plane edge (#646/#647/#648): rendered whenever the Ingress or RDB gateway is enabled. The Ingress controller
 # terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a

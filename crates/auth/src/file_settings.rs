@@ -1,7 +1,10 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
 use crate::{AuthNetworkConfig, AuthSessionLimits, Config, OidcConfig, SamlConfig, SamlCore, oidc};
-use contracts::{ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin};
+use contracts::{
+    ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin,
+    validation::reject_trusted_proxies,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, net::IpAddr, path::PathBuf, time::Duration};
@@ -89,8 +92,10 @@ pub struct ScimFileSettings {
     pub bearer_token_env: Option<String>,
 }
 
-/// Self-contained `[auth]` settings block carrying origin and trusted-proxy fields
-/// directly inside `[auth]` (`gw-s3`, `gw-table`).
+/// Self-contained `[auth]` settings block carrying origin fields directly inside `[auth]`
+/// (`gw-s3`, `gw-table`, `gw-sqs`, `gw-function`, `gw-rdb`). `trusted_proxy_ips` /
+/// `trusted_proxy_cidrs` exist only to fail boot closed when set, including at direct
+/// config validation: edge-fronted gateways trust forwarded headers only from `PeerRole::Edge`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OriginAuthFileSettings {
@@ -118,13 +123,9 @@ impl Default for OriginAuthFileSettings {
 impl OriginAuthFileSettings {
     /// Validate and build a [`Config`] from this self-contained `[auth]` block.
     pub fn to_auth_config(&self) -> Result<Config> {
-        let network = AuthNetworkConfig::from_parts(
-            &self.public_origin,
-            self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-            None,
-        )?;
+        reject_trusted_proxies(&self.trusted_proxy_ips, &self.trusted_proxy_cidrs, false)?;
+        let network =
+            AuthNetworkConfig::from_parts(&self.public_origin, self.allow_insecure_loopback, None)?;
         build_auth_config_inner(network, AuthConfigParts::default())
     }
 }
@@ -422,6 +423,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn origin_auth_conversion_rejects_retired_proxy_settings() {
+        for json in [
+            r#"{"trusted_proxy_ips":["192.0.2.1"]}"#,
+            r#"{"trusted_proxy_cidrs":["192.0.2.0/24"]}"#,
+        ] {
+            let settings: OriginAuthFileSettings = serde_json::from_str(json).unwrap();
+            let Err(err) = settings.to_auth_config() else {
+                panic!("retired proxy settings accepted");
+            };
+            assert!(matches!(err, Error::InvalidArgument(_)));
+            assert!(err.to_string().contains("PeerRole::Edge"));
+        }
+    }
+
+    #[test]
     fn serde_defaults_and_to_auth_config_validation() -> Result<()> {
         assert!(serde_json::from_str::<OriginAuthFileSettings>(r#"{"unknown": true}"#).is_err());
         assert!(serde_json::from_str::<RegistryAuthFileSettings>(r#"{"saml": {}}"#).is_err());
@@ -466,14 +482,6 @@ mod tests {
                 .unwrap()
                 .allowed_algorithms,
             vec![oidc::JwtAlgorithm::ES256]
-        );
-        assert!(
-            OriginAuthFileSettings {
-                trusted_proxy_cidrs: vec!["not-a-cidr".into()],
-                ..Default::default()
-            }
-            .to_auth_config()
-            .is_err()
         );
 
         let full = AuthFileSettings {
@@ -549,22 +557,6 @@ mod tests {
 
     #[test]
     fn config_parse_errors_preserve_underlying_causes() -> Result<()> {
-        let cidr_err = AuthNetworkConfig::from_parts(
-            "http://127.0.0.1:8080",
-            true,
-            &[],
-            &["not-a-cidr".into()],
-            None,
-        )
-        .and_then(|net| AuthFileSettings::default().to_auth_config(net))
-        .err()
-        .expect("invalid CIDR must fail");
-        assert!(matches!(cidr_err, Error::InvalidArgument(_)));
-        assert!(
-            cidr_err.to_string().contains("invalid trusted proxy CIDR:"),
-            "{cidr_err}"
-        );
-
         let saml_cfg = SamlConfig {
             core: SamlCore::new("https://idp.example.com", "://bad-url"),
             idp_certificate_pem: String::new(),

@@ -32,8 +32,9 @@ EDGE_DATA_GATEWAYS = {
     "gamja-gw-table": "8000", "gamja-gw-sqs": "8085", "gamja-gw-function": "8087",
     "gamja-gw-rdb": "8086", "gamja-id": "8084",
 }
-# #647: Edge-fronted services that still pin the trusted forwarding hop by IP (the Edge's own IPs).
-EDGE_IP_TRUSTING = {
+# #647/#989: streaming gateways and consoles fronted by one Edge role; like EDGE_DATA_GATEWAYS
+# they trust X-Forwarded-* only from the verified PeerRole::Edge peer (no GAMJA_TRUSTED_PROXY_*).
+EDGE_FRONTED_SERVICES = {
     "gamja-console-user": "gamja-edge-data", "gamja-gw-s3": "gamja-edge-data",
     "gamja-gw-registry": "gamja-edge-data", "gamja-gw-webdav": "gamja-edge-data",
     "gamja-console-admin": "gamja-edge-control",
@@ -50,10 +51,6 @@ def control_path_rules(bin_dir: Path) -> list[tuple[str, str, str]]:
     if not rules or any(len(r) != 3 or r[0] not in ("include", "exclude") or r[1] not in ("exact", "under") for r in rules):
         raise SystemExit(f"gamja-edge control-paths printed an unexpected rule set: {out.stdout!r}")
     return rules
-
-
-def service_ips(svc: dict) -> list[str]:
-    return [n["ipv4_address"] for n in (svc.get("networks") or {}).values() if n and n.get("ipv4_address")]
 
 
 def check_edge_services(label: str, services: dict, published_ports=None,
@@ -108,20 +105,17 @@ def check_edge_services(label: str, services: dict, published_ports=None,
     volumes = [tuple(sorted(str(v.get("source")) for v in services[n].get("volumes") or [])) for n in EDGE_ROLES]
     if volumes[0] == volumes[1]:
         raise SystemExit(f"Compose {label}: gamja-edge-data and gamja-edge-control must not share a PKI volume")
-    for name in EDGE_DATA_GATEWAYS:
+    for name in [*EDGE_DATA_GATEWAYS, *EDGE_FRONTED_SERVICES]:
         gw_env = (services.get(name) or {}).get("environment") or {}
         trusted = sorted(k for k in gw_env if k.startswith("GAMJA_TRUSTED_PROXY_"))
         if trusted:
             raise SystemExit(f"Compose {label}: {name} trusts only verified PeerRole::Edge peers; drop {trusted}")
-    for name, edge in EDGE_IP_TRUSTING.items():
+    for name in EDGE_FRONTED_SERVICES:
         if name not in services:
             continue
         env = services[name].get("environment") or {}
         if env.get("GAMJA_CERT_DNS") != name:
             raise SystemExit(f"Compose {label}: {name} must request its service name as DNS SAN (GAMJA_CERT_DNS={name})")
-        trusted = sorted(filter(None, str(env.get("GAMJA_TRUSTED_PROXY_IPS", "")).split(",")))
-        if trusted != sorted(service_ips(services[edge])) or "GAMJA_TRUSTED_PROXY_CIDRS" in env:
-            raise SystemExit(f"Compose {label}: {name} must trust only {edge} ({service_ips(services[edge])}), got {trusted}")
 
 
 def check_edge_data_only_ingress(by_id: dict, component: str, port: int):
@@ -154,7 +148,7 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
         "--set", "rdb.pgwireTlsSecretName=gamja-pgwire-tls",
         "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
-        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+        "--set", "ingress.trustedOuterCIDRs[0]=10.240.10.0/24",
         "--set", "idVault.externalEgressCIDRs[0]=198.51.100.0/24",
         "--set", "networkPolicy.enabled=true",
         "--set", "networkPolicy.httpCIDRs[0]=10.240.10.0/24",
@@ -180,7 +174,7 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
         if f'addr = "test-gamja-{svc}:' not in edge_toml:
             raise SystemExit(f"Helm edge-data.toml missing mTLS upstream for test-gamja-{svc}")
     gateway_cm = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "test-gamja-config")
-    for name in ("gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
+    for name in ("console.toml", "gw-s3.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
         if "trusted_proxy" in gateway_cm.get(name, ""):
             raise SystemExit(f"Helm {name} must not trust proxy CIDRs (forwarded headers come only from PeerRole::Edge)")
     check_helm_control_paths(rules, bin_dir)

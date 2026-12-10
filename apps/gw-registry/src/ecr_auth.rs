@@ -27,10 +27,10 @@ use model::{
     time::now_secs,
 };
 use registry::{
-    EcrAuthzRequest, EcrGrant,
+    ClientPeer, EcrAuthzRequest, EcrGrant,
     ecr::{AuthorizationData, EcrError, EcrHook, EcrRequestContext},
 };
-use std::{net::IpAddr, sync::Arc};
+use std::sync::Arc;
 
 const ALLOWED_SERVICES: &[&str] = &["ecr"];
 const MAX_CLOCK_SKEW_SECS: u64 = 300;
@@ -169,8 +169,7 @@ impl EcrAuth {
             MAX_CLOCK_SKEW_SECS,
             Some(authority),
         )
-        .with_sync_tracker(sync_tracker)
-        .with_trusted_proxy(front_door.proxy().clone());
+        .with_sync_tracker(sync_tracker);
         let host = front_door.host().to_owned();
         Self {
             sigv4,
@@ -182,7 +181,7 @@ impl EcrAuth {
     }
 
     /// Cheap pre-body admission: fresh security state and an active SigV4 credential.
-    pub(crate) async fn admit(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
+    pub(crate) async fn admit(&self, peer: &ClientPeer, headers: &HeaderMap) -> Result<bool> {
         self.front_door.transport(peer, headers)?;
         if self.sigv4.check_sync_freshness().is_err() {
             return Ok(false);
@@ -249,7 +248,7 @@ impl EcrAuth {
     /// SigV4-authenticate and `ecr:*`-authorize one ECR JSON 1.1 operation.
     pub(crate) async fn authorize_ecr(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         request: &EcrAuthzRequest<'_>,
     ) -> Result<Option<EcrGrant>> {
@@ -315,7 +314,7 @@ impl EcrAuth {
 
     async fn mint(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         body: &[u8],
     ) -> std::result::Result<AuthorizationData, EcrError> {
@@ -422,7 +421,7 @@ impl EcrHook for EcrAuth {
 
     async fn get_authorization_token(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         body: &[u8],
         _registry_ids: Option<&[String]>,

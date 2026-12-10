@@ -1,4 +1,5 @@
 use crate::{EnvReader, default_public_origin, default_security_max_staleness_secs};
+use contracts::validation::reject_trusted_proxies;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,8 +114,10 @@ impl RoleClaimAuthzSettings {
     }
 }
 
-/// Shared public-origin, loopback-override, and reverse-proxy trust settings
-/// composed by HTTP-facing gateways and the management console.
+/// Shared public-origin and loopback-override settings composed by the edge-fronted streaming
+/// gateways (`gw-registry`, `gw-webdav`) and the management console. `trusted_proxy_ips` /
+/// `trusted_proxy_cidrs` exist only to fail boot closed when set: forwarded headers are trusted
+/// only from verified `PeerRole::Edge` mTLS peers (`crate::http::forwarded`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OriginSecurity {
@@ -160,7 +163,8 @@ impl OriginSecurity {
         }
     }
 
-    /// Apply `origin_keys`, `GAMJA_ALLOW_INSECURE_LOOPBACK`, and trusted proxy env overrides.
+    /// Apply `origin_keys` and `GAMJA_ALLOW_INSECURE_LOOPBACK` through
+    /// [`EnvReader::apply_edge_origin_env`] (configured proxy IPs/CIDRs fail closed).
     pub fn apply_env<F>(&mut self, env: &EnvReader<F>, origin_keys: &[&str]) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
@@ -173,9 +177,9 @@ impl OriginSecurity {
         self.as_view().parse_origin(bind)
     }
 
-    /// Reject non-loopback listener bindings that lack trusted reverse-proxy IPs or CIDRs.
-    pub fn validate_proxy_exposure(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
-        self.as_view().validate_proxy_exposure(bind, err_msg)
+    /// See [`OriginSecurityView::check_edge_origin`].
+    pub fn check_edge_origin(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
+        self.as_view().check_edge_origin(bind, err_msg)
     }
 }
 
@@ -229,26 +233,16 @@ impl OriginSecurityView<'_> {
         Ok(origin)
     }
 
-    /// Reject non-loopback listener bindings that lack trusted reverse-proxy IPs or CIDRs.
-    pub fn validate_proxy_exposure(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
-        if !bind.ip().is_loopback()
-            && self.trusted_proxy_ips.is_empty()
-            && self.trusted_proxy_cidrs.is_empty()
-        {
-            return Err(Error::InvalidArgument(err_msg.into()));
-        }
-        Ok(())
-    }
-
-    /// Reject non-loopback listener bindings without both HTTPS `public_origin` and trusted proxies.
-    pub fn check_https_proxy(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
+    /// Edge-fronted listener check: any configured proxy IP/CIDR fails closed
+    /// ([`reject_trusted_proxies`]) and non-loopback binds require an HTTPS `public_origin`.
+    pub fn check_edge_origin(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
+        reject_trusted_proxies(self.trusted_proxy_ips, self.trusted_proxy_cidrs, false)?;
         if !bind.ip().is_loopback() {
             let origin = url::Url::parse(self.public_origin)
                 .map_err(|_| Error::InvalidArgument("invalid public_origin URL".into()))?;
             if origin.scheme() != "https" {
                 return Err(Error::InvalidArgument(err_msg.into()));
             }
-            self.validate_proxy_exposure(bind, err_msg)?;
         }
         Ok(())
     }
@@ -263,12 +257,13 @@ pub struct OriginSecurityViewMut<'a> {
 }
 
 impl OriginSecurityViewMut<'_> {
-    /// Apply `origin_keys`, `GAMJA_ALLOW_INSECURE_LOOPBACK`, and trusted proxy env overrides.
+    /// Apply `origin_keys` and `GAMJA_ALLOW_INSECURE_LOOPBACK` through
+    /// [`EnvReader::apply_edge_origin_env`] (configured proxy IPs/CIDRs fail closed).
     pub fn apply_env<F>(&mut self, env: &EnvReader<F>, origin_keys: &[&str]) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
     {
-        env.apply_origin_security_env(
+        env.apply_edge_origin_env(
             origin_keys,
             self.public_origin,
             self.allow_insecure_loopback,

@@ -33,7 +33,7 @@ use transport::AgentPool;
 mod authority;
 
 #[cfg(feature = "sigv4")]
-pub use auth::http::front_door::{FrontDoorTransport, TrustedProxy};
+pub use auth::http::front_door::FrontDoorTransport;
 #[cfg(feature = "authority")]
 pub use authority::{spawn_authority_security_sync, sync_authority_security_state};
 

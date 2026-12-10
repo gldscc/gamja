@@ -1,3 +1,4 @@
+use super::front_door::FrontDoorTransport;
 use crate::{Authority, Config};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -23,30 +24,8 @@ fn dav_dispatch_and_deadline_match_the_mount_segment() {
     }
 }
 
-#[test]
-fn proxy_networks_are_explicit_and_still_require_forwarded_https() {
-    let mut config = Config::new("https://storage.example.com").unwrap();
-    let ingress = "10.244.4.19".parse().unwrap();
-    assert!(!config.accepts_transport(ingress, Some("https")));
-    config.network.trusted_proxy_cidrs = vec![
-        "10.244.4.0/24".parse().unwrap(),
-        "fd00:42::/64".parse().unwrap(),
-    ];
-    config.validate().unwrap();
-    assert!(config.accepts_transport(ingress, Some("https")));
-    assert!(!config.accepts_transport(ingress, None));
-    assert!(!config.accepts_transport(ingress, Some("http")));
-    assert!(!config.accepts_transport("10.244.5.19".parse().unwrap(), Some("https")));
-    assert!(config.accepts_transport("fd00:42::3".parse().unwrap(), Some("https")));
-    assert!(!config.accepts_transport("fd00:43::3".parse().unwrap(), Some("https")));
-    let local = "127.0.0.1".parse().unwrap();
-    assert!(config.accepts_transport(local, None));
-    config.network.trusted_proxy_ips.push(local);
-    assert!(!config.accepts_transport(local, None));
-    assert!(config.accepts_transport(local, Some("https")));
-    config.network.trusted_proxy_cidrs = vec!["10.244.4.0/24".parse().unwrap(); 17];
-    assert!(config.validate().is_err());
-}
+const LOOPBACK: FrontDoorTransport =
+    FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
 #[tokio::test]
 async fn in_process_buffered_http_request_preserves_transport_origin_and_status() {
@@ -56,16 +35,59 @@ async fn in_process_buffered_http_request_preserves_transport_origin_and_status(
         .await
         .unwrap();
 
-    // Untrusted non-loopback peer is rejected with 403.
+    // A plaintext non-loopback peer is rejected with 403; so is an unresolved transport.
     let untrusted = Request::builder()
         .method(Method::GET)
         .uri("/auth/status")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = authority
-        .handle_buffered_http_request(untrusted, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
+        .handle_buffered_http_request(
+            untrusted,
+            FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+        )
         .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let unresolved = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/status")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(unresolved, FrontDoorTransport::default())
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // A resolved policy context alone cannot admit a local plaintext fixture.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/status")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(
+            req,
+            FrontDoorTransport::resolved(LOOPBACK.source_ip, Some(false)),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // A resolved HTTPS transport (verified Edge `X-Forwarded-Proto: https`) is admitted.
+    let https = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/status")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = authority
+        .handle_buffered_http_request(
+            https,
+            FrontDoorTransport::resolved(
+                Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))),
+                Some(true),
+            ),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
 
     // Loopback GET /auth/status succeeds in-process with security headers intact.
     let ok_req = Request::builder()
@@ -74,7 +96,7 @@ async fn in_process_buffered_http_request_preserves_transport_origin_and_status(
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = authority
-        .handle_buffered_http_request(ok_req, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .handle_buffered_http_request(ok_req, LOOPBACK)
         .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -95,7 +117,7 @@ async fn in_process_buffered_http_request_preserves_transport_origin_and_status(
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = authority
-        .handle_buffered_http_request(bad_origin, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .handle_buffered_http_request(bad_origin, LOOPBACK)
         .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
@@ -119,9 +141,7 @@ async fn scim_v2_dispatch_is_gated_behind_scim_admin_feature() {
             .header("authorization", "Bearer scim-test-bearer-token-123456")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let resp = authority
-            .handle_buffered_http_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST))
-            .await;
+        let resp = authority.handle_buffered_http_request(req, LOOPBACK).await;
         #[cfg(feature = "scim-admin")]
         assert_eq!(
             resp.status(),

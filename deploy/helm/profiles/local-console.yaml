@@ -3,8 +3,6 @@ console:
   loopbackOnly: true
 auth:
   publicOrigin: http://127.0.0.1:8080
-  trustedProxyIPs: []
-  trustedProxyCIDRs: []
   oidc:
     enabled: false
   bootstrapAdminPasswordEnv: GAMJA_ADMIN_BOOTSTRAP_PASSWORD

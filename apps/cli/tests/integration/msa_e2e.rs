@@ -313,7 +313,7 @@ fn hmac256(k: &[u8], m: &[u8]) -> Vec<u8> {
 /// ALPN, which every such listener serves next to `h2`.
 #[derive(Clone)]
 pub(crate) struct EdgePeerClient {
-    pub(crate) http: HttpClient,
+    http: HttpClient,
 }
 
 impl EdgePeerClient {
@@ -360,6 +360,18 @@ impl EdgePeerClient {
         format!("https://{addr}")
     }
 
+    /// Send one request over the verified `PeerRole::Edge` mTLS hop, declaring HTTPS ingress
+    /// (`x-forwarded-proto: https`) unless the caller overrides it (#989).
+    pub(crate) async fn send(
+        &self,
+        mut req: HttpRequest,
+    ) -> std::result::Result<HttpResponse, transport::http_client::HttpClientError> {
+        if !req.headers.contains_key("x-forwarded-proto") {
+            req = req.header("x-forwarded-proto", "https").unwrap();
+        }
+        self.http.send(req).await
+    }
+
     /// Send one SigV4-signed request to a cluster mTLS gateway listener at `addr`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn sigv4(
@@ -374,7 +386,7 @@ impl EdgePeerClient {
         body: &[u8],
     ) -> (u16, Vec<u8>) {
         let r = sigv4_send(
-            &self.http,
+            self,
             "https",
             addr,
             svc,
@@ -404,7 +416,7 @@ impl EdgePeerClient {
         body: &[u8],
     ) -> HttpResponse {
         sigv4_send(
-            &self.http, "https", addr, "s3", ak, sk, method, path, None, headers, body,
+            self, "https", addr, "s3", ak, sk, method, path, None, headers, body,
         )
         .await
     }
@@ -412,7 +424,7 @@ impl EdgePeerClient {
 
 #[allow(clippy::too_many_arguments)]
 async fn sigv4_send(
-    c: &HttpClient,
+    c: &EdgePeerClient,
     scheme: &str,
     addr: SocketAddr,
     svc: &str,
@@ -521,7 +533,7 @@ async fn s3(
 }
 
 async fn create_sa(
-    c: &HttpClient,
+    c: &EdgePeerClient,
     con_o: &str,
     ck: &str,
     csrf: &str,
@@ -576,16 +588,8 @@ pub(crate) async fn provision_e2e_sa(
 ) -> (String, String) {
     let mut conp = spawn_console("gamja-console-admin", dir, tag, a_bind, a_met, auth, logs);
     let con_o = EdgePeerClient::origin(a_bind);
-    let (ck, csrf) = login_admin(&edge.http, &con_o).await;
-    let creds = create_sa(
-        &edge.http,
-        &con_o,
-        &ck,
-        &csrf,
-        &format!("sa-{tag}"),
-        policy_json,
-    )
-    .await;
+    let (ck, csrf) = login_admin(edge, &con_o).await;
+    let creds = create_sa(edge, &con_o, &ck, &csrf, &format!("sa-{tag}"), policy_json).await;
     conp.terminate_and_wait();
     creds
 }
@@ -852,7 +856,7 @@ impl Drop for MockIdp {
     }
 }
 
-async fn login_admin(c: &HttpClient, o: &str) -> (String, String) {
+async fn login_admin(c: &EdgePeerClient, o: &str) -> (String, String) {
     let r = c
         .send(
             HttpRequest::post(format!("{o}/auth/local/login"))
@@ -876,7 +880,7 @@ async fn login_admin(c: &HttpClient, o: &str) -> (String, String) {
     (ck, v["csrf_token"].as_str().unwrap().into())
 }
 
-async fn exec_2step(c: &HttpClient, o: &str, ck: &str, csrf: &str, op: Value) -> Value {
+async fn exec_2step(c: &EdgePeerClient, o: &str, ck: &str, csrf: &str, op: Value) -> Value {
     let post = |path: &str, b: Value| {
         c.send(
             HttpRequest::post(format!("{o}{path}"))
@@ -1137,7 +1141,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let con_o = EdgePeerClient::origin(a[12]);
         let conp = spawn_console("gamja-console-admin", dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
         let edge = EdgePeerClient::enroll(&ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap(), &co, "edge-1");
-        let http = edge.http.clone();
+        let http = edge.clone();
         let (cc, ccs) = login_admin(&http, &con_o).await;
         for (path, body) in [
             ("/auth/v1/authz/namespaces/root", json!({"display_name": "Root"})),
@@ -1297,7 +1301,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let mut conp = spawn_console("gamja-console-admin", dir.path(), "v1", a[6], a[7], &da_con, &logs);
         let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da_s3, &logs);
         let edge = EdgePeerClient::from_pem(&edge_cert, &edge_key, &ca_pem, HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() });
-        let http = edge.http.clone();
+        let http = edge.clone();
         let con_o = EdgePeerClient::origin(a[6]);
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
@@ -1430,7 +1434,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let mut conp = spawn_console("gamja-console-admin", dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
         let mut s3p = spawn_s3(dir.path(), "t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
         let edge = EdgePeerClient::enroll(&cc, &co, "edge-1");
-        let (http, con_o) = (edge.http.clone(), EdgePeerClient::origin(a[10]));
+        let (http, con_o) = (edge.clone(), EdgePeerClient::origin(a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
         let (s3_ak, s3_sk) = create_sa(&http, &con_o, &ck, &csrf, "tier1-s3", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
@@ -1528,7 +1532,7 @@ fn msa_sf25_sf27_three_node_slab_failover_rpo0_degrades_to_rs11() {
         let mut conp = spawn_console("gamja-console-admin", dir.path(), "sf25", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-sf25"), &dir.path().join("pki-con")), &logs);
         let mut s3p = spawn_s3(dir.path(), "sf25", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-sf25"), &dir.path().join("pki-s3")), &logs);
         let edge = EdgePeerClient::enroll(&cc, &co, "edge-1");
-        let (http, con_o) = (edge.http.clone(), EdgePeerClient::origin(a[10]));
+        let (http, con_o) = (edge.clone(), EdgePeerClient::origin(a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
         let (s3_ak, s3_sk) = create_sa(&http, &con_o, &ck, &csrf, "sf25-s3", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;

@@ -118,7 +118,7 @@ impl WebdavGatewayConfig {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
-    /// Borrow the shared origin/TLS and trusted-proxy security fields.
+    /// Borrow the shared origin/TLS fields (proxy IPs/CIDRs are reject-only).
     pub fn origin_view(&self) -> OriginSecurityView<'_> {
         OriginSecurityView {
             public_origin: &self.public_origin,
@@ -189,8 +189,6 @@ impl WebdavGatewayConfig {
         let network = auth::AuthNetworkConfig::from_parts(
             &self.public_origin,
             self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
             None,
         )?;
         self.auth.to_auth_config(network)
@@ -205,9 +203,9 @@ impl WebdavGatewayConfig {
         self.authz
             .validate("invalid gamja-gw-webdav authz configuration")?;
         self.build_auth_config()?;
-        self.origin_view().check_https_proxy(
+        self.origin_view().check_edge_origin(
             self.bind,
-            "non-loopback gamja-gw-webdav requires HTTPS public_origin and trusted proxy networks",
+            "non-loopback gamja-gw-webdav requires an HTTPS public_origin",
         )?;
         if self.max_file_bytes == 0 || self.max_file_bytes > i64::MAX as u64 {
             return Err(Error::InvalidArgument(
@@ -248,6 +246,26 @@ mod tests {
                 ..WebdavGatewayConfig::default()
             };
             assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_ips_or_cidrs_fail_boot_from_env_or_file() {
+        for key in ["GAMJA_TRUSTED_PROXY_IPS", "GAMJA_TRUSTED_PROXY_CIDRS"] {
+            let err = WebdavGatewayConfig::from_env_with(|k| (k == key).then(|| "10.0.0.0".into()))
+                .expect_err("edge-fronted gw-webdav must reject GAMJA_TRUSTED_PROXY_*");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{key}: {err}");
+        }
+        for file in [
+            "trusted_proxy_ips = [\"10.0.0.1\"]\n",
+            "trusted_proxy_cidrs = [\"10.0.0.0/8\"]\n",
+        ] {
+            let mut cfg: WebdavGatewayConfig = toml::from_str(file).expect("legacy keys parse");
+            assert!(cfg.validate().is_err(), "{file}");
+            let err = cfg
+                .apply_env_with(|_| None)
+                .expect_err("edge-fronted gw-webdav must reject file trusted proxies");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
         }
     }
 }

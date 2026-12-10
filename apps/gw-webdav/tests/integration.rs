@@ -217,7 +217,9 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     let req = transport::http_client::HttpRequest::new(
         transport::http_client::Method::from_bytes(b"PROPFIND").unwrap(),
         format!("https://{}/dav/docs/", gw.webdav_addr()),
-    );
+    )
+    .header("x-forwarded-proto", "https")
+    .unwrap();
     let res = client.send(req).await.unwrap();
     assert!(res.status == 401 && res.headers.contains_key("www-authenticate"));
 
@@ -422,6 +424,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     let basic = format!("Basic {}", STANDARD.encode(format!("tenant-dav:{jwt}")));
     let bearer = format!("Bearer {jwt}");
 
+    // The verified Edge hop must explicitly describe the HTTPS client transport.
     let client = mtls.edge_client();
     let base = format!("https://{}", gw.webdav_addr());
     for (idx, auth_hdr) in [&basic, &bearer].into_iter().enumerate() {
@@ -432,6 +435,8 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
                     transport::http_client::Method::from_bytes(b"MKCOL").unwrap(),
                     format!("{base}{dir_path}"),
                 )
+                .header("x-forwarded-proto", "https")
+                .unwrap()
                 .header("authorization", auth_hdr)
                 .unwrap(),
             )
@@ -445,6 +450,8 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
                     transport::http_client::Method::from_bytes(b"MKCOL").unwrap(),
                     format!("{base}/dav/beta/denied-{idx}"),
                 )
+                .header("x-forwarded-proto", "https")
+                .unwrap()
                 .header("authorization", auth_hdr)
                 .unwrap(),
             )
@@ -526,6 +533,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     })
     .await?;
 
+    // The verified Edge hop must explicitly describe the HTTPS client transport.
     let client = mtls.edge_client();
     let base = format!("https://{}", gw.webdav_addr());
 
@@ -533,6 +541,8 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     let login = client
         .send(
             transport::http_client::HttpRequest::post(format!("{base}/auth/local/login"))
+                .header("x-forwarded-proto", "https")
+                .unwrap()
                 .header("content-type", "application/json")
                 .unwrap()
                 .header("origin", origin)
@@ -564,6 +574,8 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
             transport::http_client::Method::from_bytes(b"MKCOL").unwrap(),
             format!("{base}{path}"),
         )
+        .header("x-forwarded-proto", "https")
+        .unwrap()
         .header("cookie", &cookie)
         .unwrap()
         .header("origin", origin)

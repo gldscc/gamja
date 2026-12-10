@@ -212,9 +212,8 @@ impl IdVaultService {
         remote_ip: Option<IpAddr>,
         principal: Option<&pki::PeerPrincipal>,
     ) -> Response<Full<Bytes>> {
-        let remote = auth::http::front_door::TrustedProxy::resolve_edge_transport(
-            remote_ip, principal, headers,
-        );
+        let remote =
+            gateway_kit::http::forwarded::resolve_edge_transport(remote_ip, principal, headers);
         self.handle_resolved(method, path_and_query, headers, body, remote)
             .await
     }

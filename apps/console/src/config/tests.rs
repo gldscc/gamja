@@ -22,7 +22,7 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
                 == Some("https://10.96.0.1:443/openid/v1/jwks")
     );
 
-    let bad: ConsoleConfig = toml::from_str("allow_insecure_loopback = false\npublic_origin = \"https://console.example.com\"\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\n[[auth.workload_oidc_issuers]]\nname = \"insecure-k8s\"\nissuer_url = \"http://kubernetes.default.svc.cluster.local\"\naudiences = [\"gamja-sts\"]\nenabled = true\n").unwrap();
+    let bad: ConsoleConfig = toml::from_str("allow_insecure_loopback = false\npublic_origin = \"https://console.example.com\"\n[[auth.workload_oidc_issuers]]\nname = \"insecure-k8s\"\nissuer_url = \"http://kubernetes.default.svc.cluster.local\"\naudiences = [\"gamja-sts\"]\nenabled = true\n").unwrap();
     assert!(bad.validate().is_err());
 
     let def = ConsoleConfig::default();
@@ -78,7 +78,6 @@ fn console_domain_sub_configs_validate_and_round_trip() {
 
     let origin = gateway_kit::OriginSecurity {
         public_origin: "https://console.example.com".into(),
-        trusted_proxy_cidrs: vec!["10.0.0.0/8".into()],
         ..gateway_kit::OriginSecurity::default()
     };
     let cfg = ConsoleConfig::default()
@@ -113,4 +112,25 @@ fn console_config_preserves_toml_and_env_parse_context() {
         int_msg.contains("invalid GAMJA_CONSOLE_INTERVAL_SECS:"),
         "{int_msg}"
     );
+}
+
+#[test]
+fn trusted_proxy_ips_or_cidrs_fail_boot_from_env_or_file() {
+    for key in [gamja_env::TRUSTED_PROXY_IPS, gamja_env::TRUSTED_PROXY_CIDRS] {
+        let err = ConsoleConfig::from_env_with(|k| (k == key).then(|| "10.0.0.0".into()))
+            .expect_err("edge-fronted console must reject GAMJA_TRUSTED_PROXY_*");
+        assert!(err.to_string().contains("PeerRole::Edge"), "{key}: {err}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, file) in [
+        ("ips.toml", "trusted_proxy_ips = [\"10.0.0.1\"]\n"),
+        ("cidrs.toml", "trusted_proxy_cidrs = [\"10.0.0.0/8\"]\n"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, file).unwrap();
+        let err = ConsoleConfig::read(&path).expect_err("file trusted proxies must fail boot");
+        assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
+        let parsed: ConsoleConfig = toml::from_str(file).unwrap();
+        assert!(parsed.validate().is_err(), "{file}");
+    }
 }

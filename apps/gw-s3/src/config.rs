@@ -282,12 +282,12 @@ impl S3GatewayConfig {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BaseSpec::S3)?;
         self.authz.apply_env(&env)?;
-        env.apply_origin_security_env(
+        env.apply_edge_origin_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.access.auth.public_origin,
             &mut self.access.auth.allow_insecure_loopback,
-            &mut self.access.auth.trusted_proxy_ips,
-            &mut self.access.auth.trusted_proxy_cidrs,
+            &self.access.auth.trusted_proxy_ips,
+            &self.access.auth.trusted_proxy_cidrs,
         )?;
         env.set_parsed(
             "GAMJA_S3_MAX_CONNECTIONS",
@@ -438,5 +438,29 @@ mod tests {
             .unwrap_or_else(|e| panic!("endpoint {ok_endpoint} should validate: {e:?}"));
             assert_eq!(cfg.kms.endpoint.as_deref(), Some(ok_endpoint));
         }
+    }
+
+    #[test]
+    fn trusted_proxy_ips_or_cidrs_fail_boot_from_env_or_file() {
+        for key in ["GAMJA_TRUSTED_PROXY_IPS", "GAMJA_TRUSTED_PROXY_CIDRS"] {
+            let err = S3GatewayConfig::from_env_with(|k| (k == key).then(|| "10.0.0.0".into()))
+                .expect_err("edge-fronted gw-s3 must reject GAMJA_TRUSTED_PROXY_*");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{key}: {err}");
+        }
+        for file in [
+            "[auth]\ntrusted_proxy_ips = [\"10.0.0.1\"]\n",
+            "[auth]\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\n",
+        ] {
+            let mut cfg: S3GatewayConfig = toml::from_str(file).unwrap();
+            let err = cfg
+                .validate()
+                .expect_err("edge-fronted gw-s3 must reject parsed file trusted proxies");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
+            let err = cfg
+                .apply_env_with(|_| None)
+                .expect_err("edge-fronted gw-s3 must reject file trusted proxies");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
+        }
+        S3GatewayConfig::from_env_with(|_| None).unwrap();
     }
 }

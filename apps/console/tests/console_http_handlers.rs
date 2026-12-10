@@ -11,6 +11,7 @@
 use auth::{
     Authority, Config, OidcConfig, PlatformTableClient,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    http::front_door::FrontDoorTransport,
     oidc::JwtAlgorithm,
     user::storage::{Directory, MoveOutcome, Node, Share, Storage},
 };
@@ -282,10 +283,11 @@ async fn serve_console(handler: Arc<ConsoleHttpHandler>) -> (TestServer, Http) {
                     let h = h.clone();
                     async move {
                         let path = req.uri().path();
+                        let transport = FrontDoorTransport::direct_plaintext(peer.ip());
                         let resp = if ConsoleHttpHandler::handles_path(path) {
-                            h.handle_http_request(req, peer.ip()).await
+                            h.handle_http_request(req, transport).await
                         } else {
-                            h.authority.handle_http_request(req, peer.ip()).await
+                            h.authority.handle_http_request(req, transport).await
                         };
                         Ok::<_, std::convert::Infallible>(resp)
                     }

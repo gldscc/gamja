@@ -100,14 +100,14 @@ pub use runtime::{
     log_gateway_ready, run_async, run_async_gateway, run_sync_gateway, serve_async_gateway,
     serve_sync_gateway, spawn_periodic_blocking_task, wait_shutdown_signal,
 };
+#[cfg(feature = "sigv4")]
+pub use security::FrontDoorTransport;
 pub use security::{
     DEFAULT_SECURITY_SYNC_INTERVAL, MAX_QUARANTINE_BYTES, MAX_QUARANTINE_RECORDS,
     MAX_QUARANTINE_SCAN_PAGES, MAX_QUARANTINE_SCANNED_ROWS, QuarantineSyncBudget,
     SecuritySyncStatus, SecuritySyncTracker, open_gateway_authority, sync_security_state,
     sync_security_state_tracked,
 };
-#[cfg(feature = "sigv4")]
-pub use security::{FrontDoorTransport, TrustedProxy};
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };

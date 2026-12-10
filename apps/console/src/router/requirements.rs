@@ -473,8 +473,6 @@ mod tests {
             .unwrap();
         let make_cfg = |tracker: SecuritySyncTracker| RouterConfig {
             public_origin: origin.to_owned(),
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
             security_sync: Arc::new(tracker),
         };
         let authed_req = || {

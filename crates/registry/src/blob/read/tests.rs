@@ -12,7 +12,7 @@ struct Allow;
 impl crate::Authorizer for Allow {
     async fn authorize(
         &self,
-        _: std::net::IpAddr,
+        _: &crate::ClientPeer,
         _: &http::HeaderMap,
         _: Option<&str>,
         _: crate::Action,

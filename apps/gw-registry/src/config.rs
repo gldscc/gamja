@@ -250,8 +250,6 @@ impl RegistryGatewayConfig {
         let network = auth::AuthNetworkConfig::from_parts(
             &self.origin.public_origin,
             self.origin.allow_insecure_loopback,
-            &self.origin.trusted_proxy_ips,
-            &self.origin.trusted_proxy_cidrs,
             None,
         )?;
         self.auth.to_auth_config(network)
@@ -286,9 +284,9 @@ impl RegistryGatewayConfig {
             BaseSpec::REGISTRY.invalid_limits_err,
         )?;
         self.build_registry_config().validate()?;
-        self.origin.validate_proxy_exposure(
+        self.origin.check_edge_origin(
             self.base.bind,
-            "non-loopback gamja-gw-registry requires trusted_proxy_ips or trusted_proxy_cidrs",
+            "non-loopback gamja-gw-registry requires an HTTPS public_origin",
         )?;
         self.runtime
             .validate(64, BaseSpec::REGISTRY.invalid_limits_err)?;
@@ -351,7 +349,6 @@ mod tests {
         };
         let origin = OriginSecurity {
             public_origin: "https://reg.example.com".to_owned(),
-            trusted_proxy_cidrs: vec!["10.0.0.0/8".to_owned()],
             ..OriginSecurity::default()
         };
         let cfg = RegistryGatewayConfig {
@@ -366,5 +363,29 @@ mod tests {
         let reparsed: RegistryGatewayConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.origin, origin);
         assert_eq!(reparsed.limits, limits);
+    }
+
+    #[test]
+    fn trusted_proxy_ips_or_cidrs_fail_boot_from_env_or_file() {
+        for key in ["GAMJA_TRUSTED_PROXY_IPS", "GAMJA_TRUSTED_PROXY_CIDRS"] {
+            let err = RegistryGatewayConfig::from_env_with(|k| match k {
+                "GAMJA_REGISTRY_PUBLIC_ORIGIN" => Some("https://reg.example.com".into()),
+                k if k == key => Some("10.0.0.0".into()),
+                _ => None,
+            })
+            .expect_err("edge-fronted gw-registry must reject GAMJA_TRUSTED_PROXY_*");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{key}: {err}");
+        }
+        for file in [
+            "public_origin = \"https://reg.example.com\"\ntrusted_proxy_ips = [\"10.0.0.1\"]\n",
+            "public_origin = \"https://reg.example.com\"\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\n",
+        ] {
+            let mut cfg: RegistryGatewayConfig = toml::from_str(file).unwrap();
+            assert!(cfg.validate().is_err(), "{file}");
+            let err = cfg
+                .apply_env_with(|_| None)
+                .expect_err("edge-fronted gw-registry must reject file trusted proxies");
+            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
+        }
     }
 }

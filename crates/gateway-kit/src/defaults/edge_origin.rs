@@ -1,7 +1,8 @@
-//! Origin and proxy-trust overrides for edge-fronted cluster mTLS gateways (#646).
+//! Origin and proxy-trust overrides for edge-fronted cluster mTLS gateways (#646, #989).
 
 use super::EnvReader;
-use model::{Error, Result, env};
+use contracts::validation::reject_trusted_proxies;
+use model::{Result, env};
 use std::net::IpAddr;
 
 impl<F> EnvReader<F>
@@ -9,8 +10,8 @@ where
     F: Fn(&str) -> Option<String>,
 {
     /// Apply `origin_keys` and `GAMJA_ALLOW_INSECURE_LOOPBACK` for an edge-fronted cluster mTLS
-    /// gateway. Such gateways trust forwarded headers only from verified `PeerRole::Edge` peers,
-    /// so any configured trusted proxy IP/CIDR (file or `GAMJA_TRUSTED_PROXY_*`) fails closed.
+    /// gateway. Any configured trusted proxy IP/CIDR (file settings or `GAMJA_TRUSTED_PROXY_*`)
+    /// fails closed through [`reject_trusted_proxies`].
     pub fn apply_edge_origin_env(
         &self,
         origin_keys: &[&str],
@@ -23,13 +24,6 @@ where
         self.set_bool(env::ALLOW_INSECURE_LOOPBACK, allow_insecure_loopback)?;
         let env_set = self.get(env::TRUSTED_PROXY_IPS).is_some()
             || self.get(env::TRUSTED_PROXY_CIDRS).is_some();
-        if env_set || !trusted_proxy_ips.is_empty() || !trusted_proxy_cidrs.is_empty() {
-            return Err(Error::InvalidArgument(
-                "trusted proxy IPs/CIDRs are not supported on edge-fronted gateways; \
-                 forwarded headers are trusted only from PeerRole::Edge mTLS peers"
-                    .into(),
-            ));
-        }
-        Ok(())
+        reject_trusted_proxies(trusted_proxy_ips, trusted_proxy_cidrs, env_set)
     }
 }

@@ -10,8 +10,6 @@ impl ConsoleConfig {
         let network = auth::AuthNetworkConfig::from_parts(
             &self.public_origin,
             self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
             self.s3_endpoint.as_deref(),
         )?;
         self.auth.to_auth_config(network)

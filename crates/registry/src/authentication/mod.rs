@@ -1,6 +1,27 @@
+use gateway_kit::http::{PeerPrincipal, verified_peer};
 use http::HeaderMap;
 use model::Result;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+
+/// Direct connection identity of one registry request: the TLS socket address plus the
+/// verified cluster mTLS principal attached by the listener (`None` on loopback plaintext test
+/// listeners). Authorizers resolve forwarded headers from it only through the forwarded-trust
+/// SSOT (`gateway_kit::http::forwarded`), which honors them solely from `PeerRole::Edge`.
+#[derive(Clone, Debug)]
+pub struct ClientPeer {
+    pub ip: IpAddr,
+    pub principal: Option<PeerPrincipal>,
+}
+
+impl ClientPeer {
+    /// Capture the socket `peer` and the listener-verified principal of `request`.
+    pub fn from_request<B>(request: &http::Request<B>, peer: Option<IpAddr>) -> Self {
+        Self {
+            ip: peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            principal: verified_peer(request.extensions()).cloned(),
+        }
+    }
+}
 /// Discover is authentication/ping, distinct from repository/catalog enumeration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -20,7 +41,7 @@ pub trait Authorizer: Send + Sync {
     /// Return a stable principal (1..=256 UTF8 bytes) or None to deny. No implicit anonymous grant.
     async fn authorize(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         repository: Option<&str>,
         action: Action,
@@ -29,7 +50,7 @@ pub trait Authorizer: Send + Sync {
 
     /// Cheap fail-closed admission check for an AWS ECR JSON 1.1 request before its body is
     /// buffered. Signature-bound authorizers verify the full request in [`Self::authorize_ecr`].
-    async fn admit_ecr(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
+    async fn admit_ecr(&self, peer: &ClientPeer, headers: &HeaderMap) -> Result<bool> {
         Ok(self
             .authorize(peer, headers, None, Action::Discover)
             .await?
@@ -40,7 +61,7 @@ pub trait Authorizer: Send + Sync {
     /// `Ok(None)` means unauthenticated; `Err` means authenticated but denied.
     async fn authorize_ecr(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         request: &EcrAuthzRequest<'_>,
     ) -> Result<Option<EcrGrant>> {

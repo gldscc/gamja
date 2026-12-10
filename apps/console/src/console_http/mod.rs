@@ -26,7 +26,9 @@ use crate::user_storage::{Catalog, registry::Registry, uploads::Uploads};
 use auth::{
     Authority,
     http::{
-        HttpReply, boxed_reply, front_door, gateway_denial,
+        HttpReply, boxed_reply, front_door,
+        front_door::FrontDoorTransport,
+        gateway_denial,
         wire::{body_json, catalog_json, field, form, json, request_cookie, text},
     },
     user::storage::Storage,
@@ -44,7 +46,7 @@ use model::{Error, Result};
 #[cfg(feature = "user")]
 use serde::Deserialize;
 #[cfg(feature = "user")]
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 #[cfg(feature = "user")]
 /// User Portal HTTP handler state owning the user shell assets and storage/catalog/upload/registry ports.
@@ -92,26 +94,35 @@ impl ConsoleHttpHandler {
     }
 
     /// Dispatch a streaming Console HTTP request with bounded concurrency, deadline, Origin, and IAM checks.
-    pub async fn handle_http_request(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    /// `transport` is the client transport resolved by `gateway_kit::http::forwarded`.
+    pub async fn handle_http_request(
+        &self,
+        request: Request<Incoming>,
+        transport: FrontDoorTransport,
+    ) -> HttpReply {
         let timeout = Self::request_timeout(request.uri().path());
-        tokio::time::timeout(timeout, self.handle(request, peer))
+        tokio::time::timeout(timeout, self.handle(request, transport))
             .await
             .unwrap_or_else(|_| boxed_reply(text(503, "request deadline exceeded")))
     }
 
-    async fn handle(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    async fn handle(&self, request: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
         if matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
             && matches!(
                 request.uri().path(),
                 "/console/api/user/files/download" | "/console/api/user/objects/download"
             )
         {
-            return self.handle_file_download(request, peer).await;
+            return self.handle_file_download(request, transport).await;
         }
-        boxed_reply(self.handle_buffered(request, peer).await)
+        boxed_reply(self.handle_buffered(request, transport).await)
     }
 
-    async fn handle_buffered<B>(&self, request: Request<B>, peer: IpAddr) -> Response<Full<Bytes>>
+    async fn handle_buffered<B>(
+        &self,
+        request: Request<B>,
+        transport: FrontDoorTransport,
+    ) -> Response<Full<Bytes>>
     where
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
@@ -119,10 +130,7 @@ impl ConsoleHttpHandler {
         let Ok(_permit) = self.authority.try_acquire_http_slot() else {
             return text(503, "busy");
         };
-        if !self.authority.accepts_transport(
-            peer,
-            front_door::single_header(request.headers(), "x-forwarded-proto"),
-        ) {
+        if transport.require_https_or_loopback(true).is_err() {
             return text(403, "untrusted transport");
         }
         match self.route(request).await {

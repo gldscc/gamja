@@ -96,13 +96,12 @@ async fn edge_h2_webdav_propfind_put_get_through_live_edge() -> Result<()> {
         &mtls.srv_key,
         &mtls.ca,
     )?;
-    // The gateway trusts the edge's loopback hop for `X-Forwarded-*`, as production trusts the
-    // edge pod CIDR; the h2c client plays the outer TLS-terminating ingress.
+    // The gateway trusts `X-Forwarded-*` only because the edge dials it as a verified
+    // `PeerRole::Edge` mTLS peer (no proxy IP/CIDR trust); the h2c client plays the ingress.
     let gw = WebdavGatewayNode::start(WebdavGatewayConfig {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         metrics_bind: None,
         public_origin: ORIGIN.into(),
-        trusted_proxy_cidrs: vec!["127.0.0.1/32".into()],
         bootstrap: Some(BootstrapSettings {
             controller_seeds: vec![],
             join_token: None,

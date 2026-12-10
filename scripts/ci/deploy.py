@@ -624,7 +624,7 @@ def check_helm_autopilot(bin_dir: Path):
         "--set", "ingress.tlsSecretName=gamja-tls",
         "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
-        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+        "--set", "ingress.trustedOuterCIDRs[0]=10.240.10.0/24",
     )
     enabled_by_id = {(d["kind"], d["metadata"]["name"]): d for d in enabled_docs}
     ap_dep = enabled_by_id.get(("Deployment", "test-gamja-autopilot"))
@@ -715,7 +715,7 @@ def check_helm_id_vault(bin_dir: Path):
         "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "ingress.idVaultHost=id.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
-        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+        "--set", "ingress.trustedOuterCIDRs[0]=10.240.10.0/24",
     )
     enabled_by_id = {(d["kind"], d["metadata"]["name"]): d for d in enabled_docs}
     if ("Deployment", "test-gamja-id-vault") not in enabled_by_id or ("Service", "test-gamja-id-vault") not in enabled_by_id:
@@ -821,7 +821,7 @@ def check_helm_function(bin_dir: Path):
         "--set", "ingress.tlsSecretName=gamja-tls",
         "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "ingress.functionHost=function.gamja.example.invalid",
-        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+        "--set", "ingress.trustedOuterCIDRs[0]=10.240.10.0/24",
     )
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     for kind in ("Deployment", "Service", "ServiceAccount", "PodDisruptionBudget", "HorizontalPodAutoscaler"):

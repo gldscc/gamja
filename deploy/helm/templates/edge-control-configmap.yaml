@@ -18,7 +18,7 @@ data:
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.edgeControl.metricsPort) | quote }}
     upstream_tls = true
     # Only the Ingress hop is CIDR-trusted; X-Forwarded-For is collapsed to one client IP.
-    trusted_outer_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    trusted_outer_cidrs = {{ .Values.ingress.trustedOuterCIDRs | toJson }}
     # Restricted entry point for internal-only id-vault management (vault lifecycle, IdP
     # directory/settings, IAM): empty (default) rejects it with 403 for every client.
     id_vault_admin_cidrs = {{ .Values.edgeControl.idVaultAdminCIDRs | toJson }}

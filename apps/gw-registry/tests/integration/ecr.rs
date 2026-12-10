@@ -3,6 +3,8 @@
 
 #[path = "edge.rs"]
 mod edge;
+#[path = "forwarded.rs"]
+mod forwarded;
 
 use super::{MemObjects, mount_tables, seed_credential_authority, test_mtls};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
@@ -244,6 +246,19 @@ impl Harness {
     }
 
     async fn ecr(&self, key: &Key, op: &str, payload: Value) -> (u16, Value) {
+        // The Edge-role client simulates a request received over HTTPS at ingress.
+        self.ecr_with(key, op, payload, &[("x-forwarded-proto", "https")])
+            .await
+    }
+
+    /// [`Self::ecr`] over the Edge HTTP/1.1 client with unsigned `extra` request headers.
+    async fn ecr_with(
+        &self,
+        key: &Key,
+        op: &str,
+        payload: Value,
+        extra: &[(&str, &str)],
+    ) -> (u16, Value) {
         let body = serde_json::to_vec(&payload).unwrap();
         let date = model::time::format_amz_date(model::time::now_secs());
         let hash = sha256_hex(&body);
@@ -267,6 +282,9 @@ impl Harness {
         let signature = sign_v4(creds, "POST", "/", "", &headers, &date, &hash);
         let mut req = HttpRequest::post(format!("https://{}/", self.gw.registry_addr()));
         for (k, v) in headers {
+            req = req.header(k, v).unwrap();
+        }
+        for (k, v) in extra {
             req = req.header(k, v).unwrap();
         }
         let req = req.header("authorization", &signature).unwrap().body(body);
@@ -293,6 +311,8 @@ impl Harness {
         };
         let mut req = req
             .header("host", HOST)
+            .unwrap()
+            .header("x-forwarded-proto", "https")
             .unwrap()
             .header("authorization", basic)
             .unwrap();
@@ -518,6 +538,8 @@ async fn ecr_policies_in_aws_canonical_and_legacy_arn_forms_authorize_consistent
         .send(
             HttpRequest::post(format!("https://{}/", h.gw.registry_addr()))
                 .header("host", HOST)
+                .unwrap()
+                .header("x-forwarded-proto", "https")
                 .unwrap()
                 .header(amz::TARGET, &format!("{TARGET}DescribeRepositories"))
                 .unwrap()

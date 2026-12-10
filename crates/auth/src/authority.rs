@@ -355,15 +355,6 @@ impl Authority {
         &self.authorizer
     }
 
-    /// Return the configured [`crate::http::front_door::TrustedProxy`] set for resolving
-    /// `X-Forwarded-For` (`aws:SourceIp`) and `X-Forwarded-Proto` (`aws:SecureTransport`).
-    pub fn trusted_proxy(&self) -> crate::http::front_door::TrustedProxy {
-        crate::http::front_door::TrustedProxy::from_slices(
-            &self.config.network.trusted_proxy_ips,
-            &self.config.network.trusted_proxy_cidrs,
-        )
-    }
-
     /// Acquire a top-level request admission permit while the authority is open.
     pub fn enter_http_request(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         self.enter()
@@ -392,11 +383,6 @@ impl Authority {
     /// Optional configured public S3 endpoint advertised to console users.
     pub fn s3_endpoint(&self) -> Option<&str> {
         self.config.network.s3_endpoint.as_deref()
-    }
-
-    /// Check whether `peer` and optional `X-Forwarded-Proto` satisfy configured transport trust.
-    pub fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
-        self.config.accepts_transport(peer, forwarded_proto)
     }
 
     /// Return `true` when an embedded WebDAV service port is mounted on this authority.

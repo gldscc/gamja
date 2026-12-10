@@ -1,7 +1,8 @@
 mod upload;
 use super::*;
 use crate::Action;
-use std::{collections::BTreeMap, net::IpAddr};
+use crate::ClientPeer;
+use std::collections::BTreeMap;
 enum Route {
     Ping,
     Catalog,
@@ -57,7 +58,7 @@ fn query(value: Option<&str>) -> Result<BTreeMap<String, String>> {
 pub(super) async fn route(
     gateway: &Gateway,
     request: Request<Incoming>,
-    peer: IpAddr,
+    peer: &ClientPeer,
 ) -> Result<Reply> {
     if let Some(action) = crate::ecr::extract_target_action(&request) {
         return Ok(crate::ecr::handle(gateway, &action, request, peer).await);

@@ -29,7 +29,7 @@ impl Gateway {
                 let gateway = gateway.clone();
                 async move {
                     let deadline = tokio::time::Instant::now() + timeout;
-                    let peer = peer.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |p| p.ip());
+                    let peer = crate::ClientPeer::from_request(&request, peer.map(|p| p.ip()));
                     gateway.handle(request, peer, deadline).await
                 }
             },
@@ -102,7 +102,7 @@ impl Gateway {
     async fn handle(
         &self,
         request: Request<Incoming>,
-        peer: std::net::IpAddr,
+        peer: crate::ClientPeer,
         deadline: tokio::time::Instant,
     ) -> Reply {
         if self.state.is_closed() {
@@ -128,7 +128,7 @@ impl Gateway {
         // The admission permit lives until the response body is fully sent, the stream is
         // reset, or the deadline watchdog fires; the deadline bounds the response body as well
         // as routing. A handler timeout is a generated payload with its own write budget.
-        match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await {
+        match tokio::time::timeout_at(deadline, router::route(self, request, &peer)).await {
             Ok(Ok(reply)) => wire::with_deadline(reply, deadline, permit),
             Ok(Err(error)) => wire::with_deadline(error.response(), deadline, permit),
             Err(_) => {

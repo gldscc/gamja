@@ -15,6 +15,7 @@ fn h2_get(authority: &str, path: &str, sess: &Session) -> Request<Full<Bytes>> {
         .method(Method::GET)
         .version(Version::HTTP_2)
         .uri(format!("https://{authority}{path}"))
+        .header("x-forwarded-proto", "https")
         .header(header::COOKIE, &sess.cookie)
         .header(header::ORIGIN, &sess.origin)
         .header("x-csrf-token", &sess.csrf)

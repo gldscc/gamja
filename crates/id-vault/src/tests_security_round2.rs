@@ -14,7 +14,7 @@ mod round2_tests {
             vault_token::RECENT_SESSION_MAX_AGE_SECS,
             verify_email::{SendVerificationReq, VerifyEmailReq},
         },
-        tests::{TestVaultHandle, open_test_vault_with_proxy},
+        tests::{TestVaultHandle, open_test_vault_with_guard},
     };
     use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -36,13 +36,9 @@ mod round2_tests {
     };
     use tokio::io::{AsyncWriteExt, BufReader};
 
-    async fn open_vault(
-        trusted_proxies: Vec<IpAddr>,
-        pw_cfg: Option<PasswordGuardConfig>,
-    ) -> Result<TestVaultHandle> {
-        let h = open_test_vault_with_proxy(
+    async fn open_vault(pw_cfg: Option<PasswordGuardConfig>) -> Result<TestVaultHandle> {
+        let h = open_test_vault_with_guard(
             Arc::new(StaticAutoUnseal::from_bytes([0x5au8; 32])),
-            trusted_proxies,
             pw_cfg,
         )
         .await?;
@@ -141,7 +137,7 @@ mod round2_tests {
 
     #[tokio::test]
     async fn r1_and_r2_vault_tag_session_separation_and_source_aud_preservation() -> Result<()> {
-        let h = open_vault(Vec::new(), None).await?;
+        let h = open_vault(None).await?;
         let svc = &h.svc;
         let root = ActorAuthority::root();
         let store = svc.authority.authz_store();
@@ -253,7 +249,7 @@ mod round2_tests {
 
     #[tokio::test]
     async fn r3_session_boundary_auth_time_preserved_across_refresh_and_exchange() -> Result<()> {
-        let h = open_vault(Vec::new(), None).await?;
+        let h = open_vault(None).await?;
         let svc = &h.svc;
         seed_user_and_client(
             svc,
@@ -333,7 +329,7 @@ mod round2_tests {
 
     #[tokio::test]
     async fn r4_directory_iam_actions_registered_with_tenant_scope() -> Result<()> {
-        let h = open_vault(Vec::new(), None).await?;
+        let h = open_vault(None).await?;
         let svc = &h.svc;
         let root = ActorAuthority::root();
         let store = svc.authority.authz_store();
@@ -461,14 +457,11 @@ mod round2_tests {
         };
         let edge = principal(pki::PeerRole::Edge);
         let rdb = principal(pki::PeerRole::GatewayRdb);
-        let h = open_vault(
-            Vec::new(),
-            Some(PasswordGuardConfig {
-                max_concurrency: 4,
-                per_account_per_min: 100,
-                per_source_ip_per_min: 1,
-            }),
-        )
+        let h = open_vault(Some(PasswordGuardConfig {
+            max_concurrency: 4,
+            per_account_per_min: 100,
+            per_source_ip_per_min: 1,
+        }))
         .await?;
         let svc = &h.svc;
         seed_user_and_client(
@@ -600,7 +593,7 @@ mod round2_tests {
 
     #[tokio::test]
     async fn r9_legacy_rows_cas_and_r10_r11_r12_email_and_smtp_deadline() -> Result<()> {
-        let h = open_vault(Vec::new(), None).await?;
+        let h = open_vault(None).await?;
         let svc = &h.svc;
         seed_user_and_client(
             svc,

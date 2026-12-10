@@ -147,8 +147,7 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
-      # X-Forwarded-* is trusted from that Edge hop only.
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-console-user
       GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
@@ -194,8 +193,7 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_ADMIN_ORIGIN:-https://${GAMJA_ADMIN_HOST:-admin.localhost}:${GAMJA_EDGE_CONTROL_HTTPS_PORT:-8445}}
       # Edge-fronted (#647): only gamja-edge-control reaches this listener (cluster mTLS, PeerRole::Edge);
-      # X-Forwarded-* is trusted from that Edge hop only.
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_CONTROL_PUBLIC_IP:-172.30.94.22},${GAMJA_EDGE_CONTROL_INTERNAL_IP:-172.30.95.52}
+      # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-console-admin
       GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
@@ -240,8 +238,7 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
-      # X-Forwarded-* is trusted from that Edge hop only.
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-gw-s3
       GAMJA_S3_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
@@ -429,8 +426,7 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_REGISTRY_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
-      # X-Forwarded-* is trusted from that Edge hop only.
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-gw-registry
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_REGISTRY_JOIN_TOKEN:-}
@@ -470,8 +466,7 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
-      # X-Forwarded-* is trusted from that Edge hop only.
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
+      # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-gw-webdav
       GAMJA_WEBDAV_READ_ONLY: ${GAMJA_WEBDAV_READ_ONLY:-false}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
