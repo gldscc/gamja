@@ -350,14 +350,9 @@ impl TelemetryRollupStore {
                 .entry((target_ts, bucket.metric.clone()))
                 .and_modify(|acc| acc.merge(bucket))
                 .or_insert_with(|| RollupBucket {
-                    metric: bucket.metric.clone(),
                     resolution: target,
                     bucket_start_ms: target_ts,
-                    count: bucket.count,
-                    sum: bucket.sum,
-                    min: bucket.min,
-                    max: bucket.max,
-                    last: bucket.last,
+                    ..bucket.clone()
                 });
         }
         let to_write: Vec<RollupBucket> = aggregated.into_values().collect();
@@ -640,6 +635,87 @@ mod tests {
         assert_eq!((replay.flushed_to_store, replay.spilled_to_ring), (1, 0));
         assert_eq!(rollups.flush_pending()?, Default::default());
         assert_eq!(rollup_count(&rollups)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn last_observation_survives_delayed_spill_replay_downsampling_and_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("rollup.img");
+        let ring_dir = dir.path().join("ring");
+        let assert_bucket =
+            |rollups: &TelemetryRollupStore, resolution, start, expected| -> Result<()> {
+                let rows = rollups.query(resolution, Some("m"), start, start, 2)?;
+                assert_eq!(rows.len(), 1);
+                let b = &rows[0];
+                assert_eq!(
+                    (b.count, b.sum, b.min, b.max, b.last, b.last_observed_at_ms),
+                    expected
+                );
+                Ok(())
+            };
+        let minute = RollupResolution::OneMinute;
+        let five_minutes = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+
+        {
+            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            // A newer, smaller value arrives before an older, larger one.
+            rollups.record_sample(TelemetrySample::point("m", 119_999, 7))?;
+            rollups.record_sample(TelemetrySample::point("m", 60_000, 100))?;
+            assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+            assert_bucket(&rollups, minute, 60_000, (2, 107, 7, 100, 7, 119_999))?;
+
+            // Both spills are older than the durable observation and arrive in
+            // reverse timestamp order. The second REFUSE also prevents replay
+            // of the first spill until the next open.
+            for (timestamp, value) in [(65_000, 200), (60_100, 300)] {
+                rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+                rollups.record_sample(TelemetrySample::point("m", timestamp, value))?;
+                assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+            }
+            assert_bucket(&rollups, minute, 60_000, (2, 107, 7, 100, 7, 119_999))?;
+        }
+
+        {
+            let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            assert_eq!(rollups.flush_pending()?.flushed_to_store, 2);
+            assert_bucket(&rollups, minute, 60_000, (4, 607, 7, 300, 7, 119_999))?;
+            assert_eq!(rollups.flush_pending()?, Default::default());
+
+            // Late direct writes and ties must obey the same merge invariant.
+            for (timestamp, value) in [(61_000, 400), (119_999, 8), (119_999, 1)] {
+                rollups.record_sample(TelemetrySample::point("m", timestamp, value))?;
+                assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+            }
+            assert_bucket(&rollups, minute, 60_000, (7, 1016, 1, 400, 8, 119_999))?;
+
+            // Cross both the minute and five-minute boundaries. The winner
+            // at each coarser tier must retain its unaligned observation time.
+            for (timestamp, value) in [(179_999, 2), (120_000, 3), (359_999, 1), (300_000, 88)] {
+                rollups.record_sample(TelemetrySample::point("m", timestamp, value))?;
+            }
+            let report = rollups.downsample_and_prune(360_000)?;
+            assert_eq!((report.written_5m, report.written_1h), (2, 1));
+            assert_bucket(&rollups, five_minutes, 0, (9, 1021, 1, 400, 2, 179_999))?;
+            assert_bucket(&rollups, five_minutes, 300_000, (2, 89, 1, 88, 1, 359_999))?;
+            assert_bucket(&rollups, hour, 0, (11, 1110, 1, 400, 1, 359_999))?;
+        }
+
+        {
+            let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            assert_eq!(rollups.flush_pending()?, Default::default());
+            assert_bucket(&rollups, minute, 60_000, (7, 1016, 1, 400, 8, 119_999))?;
+            assert_bucket(&rollups, five_minutes, 0, (9, 1021, 1, 400, 2, 179_999))?;
+            assert_bucket(&rollups, five_minutes, 300_000, (2, 89, 1, 88, 1, 359_999))?;
+            assert_bucket(&rollups, hour, 0, (11, 1110, 1, 400, 1, 359_999))?;
+        }
         Ok(())
     }
 
