@@ -9,6 +9,11 @@ publish.workspace = true
 name = "gamja-edge"
 path = "src/main.rs"
 
+[features]
+default = []
+# `test_support::EdgeUnderTest` for gateway edge <-> gateway HTTP/2 + mTLS E2E suites.
+test-support = []
+
 [dependencies]
 arc-swap = { workspace = true }
 async-trait = { workspace = true }

@@ -13,7 +13,7 @@ use model::time::Clock;
 use parking_lot::Mutex;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
 
@@ -238,6 +238,7 @@ impl QueueRuntime {
             ready_count: AtomicUsize::new(ready_cnt),
             inflight_count: AtomicUsize::new(inflight_cnt),
             delayed_count: AtomicUsize::new(delayed_cnt),
+            fenced: AtomicBool::new(false),
             write_fence: parking_lot::RwLock::new(false),
         })
     }

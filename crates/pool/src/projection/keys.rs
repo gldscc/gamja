@@ -14,11 +14,7 @@ use model::{
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
-/// Projection catalog metadata key prefix: `\x82proj/<projection_id>`.
-pub const PROJ_PREFIX: &[u8] = b"\x82proj/";
-
-/// Projection virtual POSIX inode & dentry prefix: `\x82proj_inode/<projection_id>\0...`.
-pub const PROJ_INODE_PREFIX: &[u8] = b"\x82proj_inode/";
+pub use contracts::storage::{PROJ_INODE_PREFIX, PROJ_PREFIX};
 
 const PROJ_REF_MAGIC: &[u8; 8] = &Magic::PoolProjectionRef.as_8();
 const PROJ_REF_VERSION: u16 = 1;
@@ -452,4 +448,70 @@ pub fn decode_inode(bytes: &[u8]) -> Result<ProjectedInode> {
         mtime_secs,
         spans,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use contracts::storage::{
+        KvBatchOp, Tkv1Limits, decode_tkv1_ops, encode_tkv1_ops, is_authoritative_kv_key,
+    };
+
+    use super::*;
+
+    #[test]
+    fn projection_keys_keep_persisted_bytes_and_replicated_admission() -> Result<()> {
+        let id = ProjectionId::parse("p1")?;
+        let inode = 0x0102_0304_0506_0708;
+        let op_id = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let persisted: [(Vec<u8>, &[u8]); 5] = [
+            (proj_meta_key(&id), b"\x82proj/p1"),
+            (
+                proj_inode_key(&id, inode),
+                b"\x82proj_inode/p1\0i\x01\x02\x03\x04\x05\x06\x07\x08",
+            ),
+            (
+                proj_dentry_key(&id, inode, "file")?,
+                b"\x82proj_inode/p1\0d\x01\x02\x03\x04\x05\x06\x07\x08\0file",
+            ),
+            (proj_next_inode_key(&id), b"\x82proj_inode/p1\0n"),
+            (
+                proj_overlay_receipt_key(&id, inode, op_id),
+                b"\x82proj_inode/p1\0r\x01\x02\x03\x04\x05\x06\x07\x08\0\
+                  \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
+            ),
+        ];
+        for (key, expected) in &persisted {
+            assert_eq!(key.as_slice(), *expected);
+        }
+
+        assert_eq!(proj_inode_prefix(&id), b"\x82proj_inode/p1\0");
+        assert_eq!(
+            proj_dentry_prefix(&id, inode),
+            b"\x82proj_inode/p1\0d\x01\x02\x03\x04\x05\x06\x07\x08\0",
+        );
+        assert_eq!(
+            proj_overlay_receipt_prefix(&id, inode),
+            b"\x82proj_inode/p1\0r\x01\x02\x03\x04\x05\x06\x07\x08\0",
+        );
+
+        let ops = persisted
+            .each_ref()
+            .map(|(key, _)| KvBatchOp::Put(key, b"value"));
+        let batch = encode_tkv1_ops(ops, 0)?;
+        let limits = Tkv1Limits::default();
+        assert_eq!(
+            decode_tkv1_ops(&batch, &limits, is_authoritative_kv_key)?,
+            ops
+        );
+
+        for key in [b"\x82proj".as_slice(), b"\x82proj_inode".as_slice()] {
+            let batch = encode_tkv1_ops([KvBatchOp::Delete(key)], 0)?;
+            assert!(matches!(
+                decode_tkv1_ops(&batch, &limits, is_authoritative_kv_key),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+
+        Ok(())
+    }
 }

@@ -150,6 +150,7 @@ async fn build_s3_config(
 fn spawn_s3_listener_task(
     gateway: s3::Gateway,
     listener: TcpListener,
+    tls: Option<gateway_kit::http::ClusterTlsSlot>,
     mut stopping: watch::Receiver<bool>,
     exited_tx: oneshot::Sender<()>,
 ) -> JoinHandle<Result<()>> {
@@ -158,6 +159,7 @@ fn spawn_s3_listener_task(
         let res = gateway
             .serve_with_middleware(
                 listener,
+                tls,
                 async move {
                     if !*stopping.borrow() {
                         let _ = stopping.changed().await;
@@ -179,8 +181,8 @@ impl S3GatewayNode {
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        // The `:9000` listener stays plaintext until #647; the cluster slot drives the mTLS
-        // clients to `gamja-id` (KMS) and `gw-function` (S3 triggers).
+        // One cluster slot drives the `:9000` HTTP/2 + mTLS listener and the mTLS clients to
+        // `gamja-id` (KMS) and `gw-function` (S3 triggers).
         let (bootstrap_handle, cluster_tls) =
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
@@ -232,7 +234,8 @@ impl S3GatewayNode {
                 apply_quarantine_targets(&quarantine_state, Some(authority), records)
             },
         );
-        let task = spawn_s3_listener_task(gateway.clone(), listener, stopping, exited_tx);
+        let task =
+            spawn_s3_listener_task(gateway.clone(), listener, cluster_tls, stopping, exited_tx);
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =

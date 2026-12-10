@@ -1,342 +1,111 @@
-//! Per-request watchdogs include body/backpressure and transport flush, never connection age.
-use hyper::body::{Body as HttpBody, Frame, SizeHint};
+//! Per-request (per-HTTP/2-stream) deadline token: one deadline bounds admission, the request
+//! body, the handler, and the streamed response body. The response body is the shared
+//! [`gateway_kit::http::DeadlineBody`] watchdog, so the admission permit and request I/O lease
+//! are released exactly when the body ends, fails, its stream is reset, or the deadline passes
+//! (even while hyper never polls it). Generated error payloads get their own write budget.
+use gateway_kit::http::{DeadlineBody, DeadlineLease};
 use model::io::trace::{RESPONSE_ID_HEADER, Stage, Trace};
 use parking_lot::Mutex;
 use s3s::Body;
-use std::{
-    collections::VecDeque,
-    io,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll},
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
-    sync::watch,
-    time::Instant,
-};
-#[derive(Clone)]
-pub(super) struct Deadlines {
-    state: Arc<Mutex<Pending>>,
-    changed: watch::Sender<Option<Instant>>,
-    timeout: Duration,
-}
-#[derive(Default)]
-struct Pending {
-    tokens: VecDeque<Arc<Token>>,
-    overflow: Option<Instant>,
-    served: bool,
-    retiring: bool,
-    closed: bool,
-}
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+/// S3 response body bounded by its request [`Token`].
+pub(super) type ResponseBody = DeadlineBody<Body>;
+
 pub(super) struct Token {
-    ended: AtomicBool,
     pub(super) at: Instant,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     io: Mutex<Option<Arc<super::request::RequestIo>>>,
     trace: Option<Arc<Trace>>,
 }
-pub(super) struct ConnectionGuard(Deadlines);
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
-impl Deadlines {
-    pub(super) fn new(timeout: Duration) -> Self {
-        let (changed, _) = watch::channel(None);
-        Self {
-            state: Arc::new(Mutex::new(Pending::default())),
-            changed,
-            timeout,
-        }
-    }
-    pub(super) fn begin(&self, trace: Option<Arc<Trace>>) -> Arc<Token> {
-        let mut state = self.state.lock();
-        let now = Instant::now();
-        state.served = true;
-        // HTTP/1 has one service future; retain its preceding unflushed response too.
-        // Excess pipelining fails closed rather than replacing an earlier watchdog.
-        let full = state.tokens.len() >= 2;
-        let token = Arc::new(Token {
-            ended: AtomicBool::new(false),
-            at: if full { now } else { now + self.timeout },
+
+impl Token {
+    pub(super) fn begin(timeout: Duration, trace: Option<Arc<Trace>>) -> Arc<Self> {
+        Arc::new(Self {
+            at: Instant::now() + timeout,
             permit: Mutex::new(None),
             io: Mutex::new(None),
             trace,
-        });
-        if full {
-            state.overflow = Some(now);
-        } else {
-            state.tokens.push_back(token.clone());
-        }
-        self.changed.send_replace(
-            state
-                .overflow
-                .or_else(|| state.tokens.front().map(|token| token.at)),
-        );
-        token
+        })
     }
-    fn flushed(&self) {
-        let mut state = self.state.lock();
-        while state
-            .tokens
-            .front()
-            .is_some_and(|token| token.ended.load(Ordering::Acquire))
-        {
-            if let Some(token) = state.tokens.pop_front() {
-                token.release(true);
-            }
-        }
-        self.changed.send_replace(
-            state
-                .overflow
-                .or_else(|| state.tokens.front().map(|token| token.at)),
-        );
-    }
-    pub(super) fn connection_guard(&self) -> ConnectionGuard {
-        ConnectionGuard(self.clone())
-    }
-    #[cfg(test)]
-    pub(super) fn is_closed(&self) -> bool {
-        self.state.lock().closed
-    }
-    pub(super) fn is_retiring(&self) -> bool {
-        self.state.lock().retiring
-    }
-    pub(super) fn retire(&self) {
-        let mut state = self.state.lock();
-        if state.retiring {
-            return;
-        }
-        state.retiring = true;
-        let at = state
-            .overflow
-            .or_else(|| state.tokens.front().map(|token| token.at));
-        self.changed.send_replace(at);
-    }
-    pub(super) async fn retired(&self) {
-        let mut changed = self.changed.subscribe();
-        loop {
-            {
-                let state = self.state.lock();
-                // A pressure notification never discards a connection's first request or active body.
-                if state.closed || state.retiring && state.served && state.tokens.is_empty() {
-                    return;
-                }
-            }
-            if changed.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-    fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        for token in state.tokens.drain(..) {
-            token.release(false);
-        }
-        state.overflow = None;
-        self.changed.send_replace(None);
-    }
-    pub(super) async fn expired(&self) {
-        let mut changed = self.changed.subscribe();
-        loop {
-            let deadline = *changed.borrow_and_update();
-            if let Some(at) = deadline {
-                tokio::select! {_ = tokio::time::sleep_until(at)=>{if *changed.borrow()==Some(at){return;}},result=changed.changed()=>{if result.is_err(){return;}}}
-            } else if changed.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-}
-impl Token {
+
     pub(super) fn hold_io(&self, io: Arc<super::request::RequestIo>) {
         *self.io.lock() = Some(io);
     }
 
-    fn release(&self, flushed: bool) {
-        if flushed && let Some(trace) = &self.trace {
-            trace.mark(Stage::ReplySent);
-        }
-        self.io.lock().take();
-        drop(self.permit.lock().take());
-    }
-}
-pub(super) struct Io {
-    socket: TcpStream,
-    deadlines: Deadlines,
-}
-impl Io {
-    pub(super) fn new(socket: TcpStream, deadlines: Deadlines) -> Self {
-        Self { socket, deadlines }
-    }
-}
-impl AsyncRead for Io {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_read(cx, buffer)
-    }
-}
-impl AsyncWrite for Io {
-    fn is_write_vectored(&self) -> bool {
-        self.socket.is_write_vectored()
-    }
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffers: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write_vectored(cx, buffers)
-    }
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write(cx, bytes)
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let result = Pin::new(&mut this.socket).poll_flush(cx);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            this.deadlines.flushed();
-        }
-        result
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_shutdown(cx)
-    }
-}
-pub(super) struct ResponseBody {
-    inner: Pin<Box<Body>>,
-    token: Arc<Token>,
-}
-impl ResponseBody {
-    pub(super) fn wrap(
-        mut response: http::Response<Body>,
-        token: Arc<Token>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> http::Response<Self> {
-        if let Some(trace) = &token.trace {
+    fn mark_reply(&self, response: &mut http::Response<Body>) {
+        if let Some(trace) = &self.trace {
             trace.set_status(u32::from(response.status().as_u16()));
             trace.mark(Stage::ReplyReady);
             if let Ok(value) = http::HeaderValue::from_str(&trace.id().to_string()) {
                 response.headers_mut().insert(RESPONSE_ID_HEADER, value);
             }
         }
-        response.map(|inner| Self::new(inner, token, permit))
     }
 
-    pub(super) fn new(
-        inner: Body,
-        token: Arc<Token>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Self {
-        *token.permit.lock() = permit;
-        Self {
-            inner: Box::pin(inner),
-            token,
-        }
+    /// Bound a handler response by the request deadline; `permit` is held until the body
+    /// ends, fails, is reset, or expires.
+    pub(super) fn respond(
+        self: Arc<Self>,
+        mut response: http::Response<Body>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> http::Response<ResponseBody> {
+        self.mark_reply(&mut response);
+        *self.permit.lock() = Some(permit);
+        let at = self.at;
+        response.map(|body| DeadlineBody::new(body, at, self))
+    }
+
+    /// A bounded, gateway-generated error (deadline timeout, overload, middleware rejection):
+    /// request resources are released now and the payload gets its own write budget, so a
+    /// timeout built after the request deadline still reaches the client.
+    pub(super) fn respond_generated(
+        self: Arc<Self>,
+        mut response: http::Response<Body>,
+    ) -> http::Response<ResponseBody> {
+        self.mark_reply(&mut response);
+        response.map(|body| DeadlineBody::generated(body, self))
     }
 }
-impl HttpBody for ResponseBody {
-    type Data = bytes::Bytes;
-    type Error = <Body as HttpBody>::Error;
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let this = self.get_mut();
-        let result = this.inner.as_mut().poll_frame(cx);
-        if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_))))
-            || this.inner.is_end_stream()
-        {
-            this.token.ended.store(true, Ordering::Release);
+
+impl DeadlineLease for Token {
+    fn release(&self, completed: bool) {
+        if completed && let Some(trace) = &self.trace {
+            trace.mark(Stage::ReplySent);
         }
-        result
-    }
-    fn is_end_stream(&self) -> bool {
-        let ended = self.inner.is_end_stream();
-        if ended {
-            self.token.ended.store(true, Ordering::Release);
-        }
-        ended
-    }
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-impl Drop for ResponseBody {
-    fn drop(&mut self) {
-        self.token.ended.store(true, Ordering::Release);
+        self.io.lock().take();
+        drop(self.permit.lock().take());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
+
     #[tokio::test]
-    async fn deadlines_preserve_watchdogs_flush_permits_close_and_retirement() {
-        let d = Deadlines::new(Duration::from_secs(1));
-        let (first, second) = (d.begin(None), d.begin(None));
-        assert_eq!(*d.changed.borrow(), Some(first.at));
-        first.ended.store(true, Ordering::Release);
-        d.flushed();
-        assert_eq!(*d.changed.borrow(), Some(second.at));
-        let (_t3, _t4) = (d.begin(None), d.begin(None));
-        assert_eq!(d.state.lock().tokens.len(), 2);
-        tokio::time::timeout(Duration::from_millis(50), d.expired())
-            .await
-            .unwrap();
-
-        let d = Deadlines::new(Duration::from_secs(1));
-        d.retire();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), d.retired())
-                .await
-                .is_err()
-        );
-        let guard = d.connection_guard();
+    async fn token_releases_permit_on_end_and_generated_errors_outlive_the_deadline() {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let tok = d.begin(None);
-        d.flushed();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), d.retired())
-                .await
-                .is_err()
-        );
-        let body = ResponseBody::new(
-            Body::empty(),
-            tok,
-            Some(slots.clone().acquire_owned().await.unwrap()),
-        );
-        assert!(body.is_end_stream());
-        drop(body);
-        assert_eq!(slots.available_permits(), 0);
-        d.flushed();
-        assert_eq!(slots.available_permits(), 1);
-        tokio::time::timeout(Duration::from_millis(50), d.retired())
-            .await
-            .unwrap();
 
-        let body = ResponseBody::new(
-            Body::from("pending".to_owned()),
-            d.begin(None),
-            Some(slots.clone().acquire_owned().await.unwrap()),
+        // A handler response holds the permit until its body is fully streamed.
+        let resp = Token::begin(Duration::from_secs(5), None).respond(
+            http::Response::new(Body::from("done".to_owned())),
+            slots.clone().acquire_owned().await.unwrap(),
         );
-        drop(guard);
+        assert_eq!(slots.available_permits(), 0);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"done");
         assert_eq!(slots.available_permits(), 1);
-        drop(body);
-        assert!(d.is_closed());
+
+        // A timeout generated after the request deadline expired is still delivered whole.
+        let token = Token::begin(Duration::from_millis(1), None);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(Instant::now() > token.at);
+        let resp = token.respond_generated(http::Response::new(Body::from(
+            "<Error><Code>RequestTimeout</Code></Error>".to_owned(),
+        )));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"<Error><Code>RequestTimeout</Code></Error>");
     }
 }

@@ -11,13 +11,23 @@ pub enum PutPreparation {
 }
 
 /// A bound local destination and its exact body reservation, acquired before receiving the body.
+///
+/// The publisher (`owner`) and its physical `key` are fixed at preparation: outer translating
+/// services stack [`BufferedPutView`]s instead of re-resolving the destination at publication.
 pub struct BufferedPut {
     owner: Arc<dyn ObjectService>,
     dataset: DatasetId,
     key: String,
+    views: Vec<(Arc<dyn BufferedPutView>, String)>,
     length: usize,
     memory: Box<dyn Any + Send>,
     guard: Option<Box<dyn BufferedPutGuard>>,
+}
+
+/// Outer key translation stacked over a prepared [`BufferedPut`].
+pub trait BufferedPutView: Send + Sync {
+    /// Translate the inner layer's exact published descriptor into this layer's logical one.
+    fn descriptor(&self, object: ObjectInfo) -> Result<ObjectInfo>;
 }
 
 /// Final admission check attached to a [`BufferedPut`] prior to durable publication.
@@ -41,14 +51,20 @@ impl BufferedPut {
             owner,
             dataset,
             key,
+            views: Vec::new(),
             length,
             memory,
             guard: None,
         }
     }
 
+    /// The key seen by the outermost service that prepared this PUT.
+    fn logical_key(&self) -> &str {
+        self.views.last().map_or(&self.key, |(_, key)| key)
+    }
+
     pub fn matches(&self, dataset: DatasetId, key: &str, length: usize) -> bool {
-        self.dataset == dataset && self.key == key && self.length == length
+        self.dataset == dataset && self.logical_key() == key && self.length == length
     }
 
     pub fn guarded(mut self, guard: Box<dyn BufferedPutGuard>) -> Result<Self> {
@@ -56,6 +72,25 @@ impl BufferedPut {
             return Err(Error::Corruption("buffered PUT is already admitted".into()));
         }
         self.guard = Some(guard);
+        Ok(self)
+    }
+
+    /// Expose a prepared PUT under an outer translating service's logical key. The original
+    /// publisher, physical key, reservation and admission guard stay bound to the plan.
+    pub fn viewed(
+        mut self,
+        view: Arc<dyn BufferedPutView>,
+        dataset: DatasetId,
+        expected_key: &str,
+        logical_key: String,
+        length: usize,
+    ) -> Result<Self> {
+        if !self.matches(dataset, expected_key, length) {
+            return Err(Error::Corruption(
+                "prepared PUT belongs to another request".into(),
+            ));
+        }
+        self.views.push((view, logical_key));
         Ok(self)
     }
 
@@ -69,6 +104,7 @@ impl BufferedPut {
             owner,
             dataset,
             key,
+            views,
             length,
             memory,
             guard,
@@ -77,14 +113,25 @@ impl BufferedPut {
         if let Some(guard) = &guard {
             guard.check()?;
         }
-        let object = owner.put_verified_buffered(dataset, &key, input, condition, metadata)?;
-        if object.dataset_id != dataset || object.key != key {
-            return Err(Error::Corruption(
-                "buffered PUT returned another object".into(),
-            ));
+        let mut object = owner.put_verified_buffered(dataset, &key, input, condition, metadata)?;
+        let mut expected = key.as_str();
+        for (view, logical_key) in &views {
+            published(&object, dataset, expected)?;
+            object = view.descriptor(object)?;
+            expected = logical_key;
         }
+        published(&object, dataset, expected)?;
         Ok(object)
     }
+}
+
+fn published(object: &ObjectInfo, dataset: DatasetId, key: &str) -> Result<()> {
+    if object.dataset_id != dataset || object.key != key {
+        return Err(Error::Corruption(
+            "buffered PUT returned another object".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Complete bytes from a protocol's verified PUT, with the original bounded reservation.
