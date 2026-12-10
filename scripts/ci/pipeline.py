@@ -355,11 +355,26 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     return 0
 
 
+def shard_test_threads(cpu_count: int | None = None) -> int:
+    """Derive bounded per-shard nextest concurrency from runner vCPUs.
+
+    Nextest's `test-threads = "num-cpus"` runs 4 test processes simultaneously
+    on 4-vCPU CI shard runners while multi-threaded Tokio tests spawn their own
+    worker pools and cold extracted binaries page-fault from disk. Capping
+    shards to `max(2, cpus // 2)` gives each concurrent test >= 2 vCPUs
+    (matching durability's `threads-required = 2` headroom) without blanket
+    serialization.
+    """
+    cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
+    return max(2, cpus // 2)
+
+
 def cmd_run_shard(args: argparse.Namespace) -> int:
     extract_dir = pathlib.Path(args.extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
     workspace_dir = pathlib.Path(args.workspace)
     junit_path = workspace_dir / "target" / "nextest" / args.profile / "junit.xml"
+    test_threads = args.test_threads if args.test_threads is not None else shard_test_threads()
     cmd = [
         args.nextest_bin,
         "nextest",
@@ -375,6 +390,8 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         args.config_file,
         "--profile",
         args.profile,
+        "--test-threads",
+        str(test_threads),
         "--partition",
         f"hash:{args.shard}/{args.total_shards}",
         "--no-fail-fast",
@@ -402,6 +419,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         "profile": args.profile,
         "shard": args.shard,
         "total_shards": args.total_shards,
+        "test_threads": test_threads,
         "exit_code": proc.returncode,
         "wall_secs": wall_secs,
         "cpu_util_pct": cpu_util_pct,
@@ -422,6 +440,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         lines = [
             f"### Nextest `{args.profile}` shard {args.shard}/{args.total_shards}",
             f"- Wall time: **{wall_secs:.2f}s** | Tests: **{len(timings)}** | "
+            f"Test threads: **{test_threads}** | "
             f"Sum unit time: **{sum_unit_secs:.2f}s** | CPU util: **{cpu_util_pct}%**",
         ]
         if sorted_tests:
@@ -463,6 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--shard", type=int, required=True)
     p_rs.add_argument("--total-shards", type=int, required=True)
     p_rs.add_argument("--report-out", required=True)
+    p_rs.add_argument("--test-threads", type=int, default=None)
     p_rs.add_argument("--nextest-bin", default="cargo-nextest")
     p_rs.set_defaults(func=cmd_run_shard)
 

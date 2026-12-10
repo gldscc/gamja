@@ -97,10 +97,12 @@ test-group = "multi-node-durability"
 threads-required = 2
 
 [[profile.default.overrides]]
-# Wall-clock budget test (`< 3s` per `gamja-ci-metrics` debug invocation) must run
-# without concurrent CPU/I/O contention from sibling nextest tests on 4-vCPU runners.
+# Wall-clock budget test (`< 3s` per `gamja-ci-metrics` cold debug invocation):
+# `threads-required = 2` reserves 2 slots, which runs exclusively on 4-vCPU CI
+# shards (`pipeline.py run-shard` sets `--test-threads = max(2, vcpus // 2) = 2`)
+# without stalling all cores on larger developer machines.
 filter = "package(bench) & binary(ci_metrics)"
-threads-required = "num-test-threads"
+threads-required = 2
 
 [profile.fast]
 slow-timeout = { period = "5s", terminate-after = 20 }

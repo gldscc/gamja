@@ -75,6 +75,13 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertIn("missing workspace binaries: b", joined)
         self.assertIn("unknown binaries not in workspace: ghost", joined)
 
+    def test_shard_test_threads_scales_with_vcpus(self) -> None:
+        self.assertEqual(pipeline.shard_test_threads(1), 2)
+        self.assertEqual(pipeline.shard_test_threads(2), 2)
+        self.assertEqual(pipeline.shard_test_threads(4), 2)
+        self.assertEqual(pipeline.shard_test_threads(8), 4)
+        self.assertEqual(pipeline.shard_test_threads(16), 8)
+
     def test_run_shard_creates_extract_dir_and_reads_workspace_junit(self) -> None:
         import json
         from unittest import mock
@@ -91,6 +98,9 @@ class TestPipelineHelpers(unittest.TestCase):
                 self.assertIn("--extract-to", cmd)
                 self.assertIn(str(extract_dir), cmd)
                 self.assertIn("--extract-overwrite", cmd)
+                self.assertIn("--test-threads", cmd)
+                tt_idx = cmd.index("--test-threads")
+                self.assertEqual(cmd[tt_idx + 1], str(pipeline.shard_test_threads()))
                 junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
                 junit.parent.mkdir(parents=True, exist_ok=True)
                 junit.write_text(
@@ -128,6 +138,7 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertEqual(rc, 0)
             report = json.loads(report_out.read_text(encoding="utf-8"))
             self.assertEqual(report["test_count"], 1)
+            self.assertEqual(report["test_threads"], pipeline.shard_test_threads())
             self.assertEqual(report["tests"], {"model::t::ok": 0.25})
 
 
