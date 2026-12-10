@@ -18,6 +18,7 @@ struct StubCatalog {
     shares: RwLock<Vec<Container>>,
     fail_enter: RwLock<BTreeSet<u64>>,
     conflict_enter: RwLock<BTreeSet<u64>>,
+    fail_share_list: AtomicBool,
     bucket_calls: AtomicUsize,
     share_calls: AtomicUsize,
 }
@@ -29,6 +30,7 @@ impl StubCatalog {
             shares: RwLock::new(shares),
             fail_enter: Default::default(),
             conflict_enter: Default::default(),
+            fail_share_list: AtomicBool::new(false),
             bucket_calls: 0.into(),
             share_calls: 0.into(),
         }
@@ -51,6 +53,9 @@ impl ContainerDirectory for StubCatalog {
             }
             CK::Share => {
                 self.share_calls.fetch_add(1, Ordering::AcqRel);
+                if self.fail_share_list.load(Ordering::Acquire) {
+                    return Err(Error::ResourceExhausted("share catalog unavailable".into()));
+                }
                 self.shares.read().clone()
             }
         })
@@ -291,6 +296,32 @@ fn ctr(kind: CK, name: &str, dataset: u64, slot: u32, read_only: bool) -> Contai
         read_only,
         creation_token: None,
     }
+}
+
+#[test]
+fn mkdir_refuses_when_root_share_lookup_fails() {
+    let catalog = Arc::new(StubCatalog::new(
+        vec![ctr(CK::Bucket, "bucket", 1, 0, false)],
+        vec![ctr(CK::Share, "root", 1, 0, false)],
+    ));
+    catalog.fail_share_list.store(true, Ordering::Release);
+    let objects = Arc::new(MemObjectStore::default());
+    let storage = RemoteBucketStorage::new(Arc::clone(&catalog) as _, Arc::clone(&objects) as _);
+
+    assert!(!storage.supports_mkdir("bucket"));
+    assert!(matches!(
+        storage.mkdir("bucket", "folder"),
+        Err(Error::ResourceExhausted(message)) if message == "share catalog unavailable"
+    ));
+    assert!(objects.rows.read().is_empty());
+
+    catalog.fail_share_list.store(false, Ordering::Release);
+    assert!(!storage.supports_mkdir("bucket"));
+    assert!(matches!(
+        storage.mkdir("bucket", "folder"),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(objects.rows.read().is_empty());
 }
 
 #[test]
