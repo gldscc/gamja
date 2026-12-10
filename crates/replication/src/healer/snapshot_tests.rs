@@ -255,14 +255,56 @@ fn probes_only_demote_and_unknown_replicas_are_unreachable() -> Result<()> {
 }
 
 #[test]
-fn cached_map_with_foreign_membership_is_rejected() {
+fn cached_map_with_foreign_membership_is_rejected() -> Result<()> {
     let targets = six_targets();
-    let foreign = ClusterMap::build(3, targets[..5].to_vec(), BTreeMap::new())
+    let full_map =
+        ClusterMap::build(3, targets.clone(), BTreeMap::new()).expect("valid six-target map");
+
+    // Different length: five-target cached map for six-target inventory.
+    let shorter = ClusterMap::build(3, targets[..5].to_vec(), BTreeMap::new())
         .expect("valid five-target map");
-    let mut config = SlabConfig::new(targets);
-    config.cluster_map = Some(foreign);
+    let mut config = SlabConfig::new(targets.clone());
+    config.cluster_map = Some(shorter);
     assert!(matches!(
         fabric_with(config),
         Err(Error::InvalidArgument(_))
     ));
+
+    // Equal-length inventory with a duplicate replica omitting another cached member.
+    let mut duplicate_missing = targets.clone();
+    duplicate_missing[5] = targets[0].clone();
+    let mut config = SlabConfig::new(duplicate_missing);
+    config.cluster_map = Some(full_map.clone());
+    assert!(matches!(
+        fabric_with(config),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Equal-length inventory with a distinct foreign replica.
+    let mut distinct_foreign = targets.clone();
+    distinct_foreign[5] = make_target(7, "rack-7");
+    let mut config = SlabConfig::new(distinct_foreign);
+    config.cluster_map = Some(full_map.clone());
+    assert!(matches!(
+        fabric_with(config),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Equal-length inventory with a node mismatch for an existing replica.
+    let mut node_mismatch = targets.clone();
+    node_mismatch[5].node = "other-node".to_string();
+    let mut config = SlabConfig::new(node_mismatch);
+    config.cluster_map = Some(full_map.clone());
+    assert!(matches!(
+        fabric_with(config),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Reordered valid membership is accepted.
+    let mut reordered = targets;
+    reordered.reverse();
+    let mut config = SlabConfig::new(reordered);
+    config.cluster_map = Some(full_map);
+    let (_fabric, _transport) = fabric_with(config)?;
+    Ok(())
 }
