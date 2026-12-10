@@ -5,6 +5,7 @@ Subcommands:
   clippy-groups --group <name>   Print `-p <pkg>` args for a clippy crate group.
   check-workflow                 Verify workspace crate-group coverage and ci.yml matrix/env SSOT.
   run-shard                      Run a single nextest archive shard, sample CPU util, parse JUnit XML.
+  run-metrics-tests              Extract archive, collect hotpath metrics, and run CI-metrics tests.
   plan-lpt                       Compute longest-processing-time (LPT) shard plan from a timing manifest.
 """
 from __future__ import annotations
@@ -91,6 +92,32 @@ CLIPPY_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 UI_CLIPPY_GROUP = "ui-apps"
+
+# Single Source of Truth (SSOT) for tests owned by the dedicated `metrics` job
+# instead of `test-fast` shards.
+#
+# Partition Invariant (enforced by `check-workflow` + `sync_nextest_filters.sh --check`):
+#   - `test-fast` shards run `profile.fast` with `-E "default() - (<METRICS_TEST_FILTER>)"`
+#   - `metrics` job runs `profile.fast` with `-E "default() & (<METRICS_TEST_FILTER>)"`
+#   - `test-durability` shards run `profile.durability` (`all() - profile.fast`)
+# Thus `test-fast ⊔ metrics ⊔ test-durability == all()` with zero overlap and zero gaps.
+METRICS_TEST_FILTER = "package(bench) & binary(ci_metrics)"
+
+
+def shard_filter_expr(profile: str) -> str | None:
+    """Return the explicit nextest `-E` filter for a CI shard profile, if any.
+
+    `fast` shards exclude `METRICS_TEST_FILTER`, which is executed exclusively
+    by the dedicated `metrics` job via `metrics_filter_expr()`.
+    """
+    if profile == "fast":
+        return f"default() - ({METRICS_TEST_FILTER})"
+    return None
+
+
+def metrics_filter_expr() -> str:
+    """Return the exact complement of `shard_filter_expr('fast')` inside `profile.fast`."""
+    return f"default() & ({METRICS_TEST_FILTER})"
 
 # Binaries staged from `build-tests` into `msa-bins` for metrics and deploy checks.
 STAGED_BINARIES: tuple[str, ...] = (
@@ -241,14 +268,49 @@ def validate_workflow_ssot(
     if f"--group {UI_CLIPPY_GROUP}" not in ci_yml_text:
         errors.append(f"ci.yml missing `--group {UI_CLIPPY_GROUP}` invocation for clippy-ui")
 
-    # Verify shard jobs extract into $GITHUB_WORKSPACE (so compile-time env!("CARGO_BIN_EXE_*")
-    # paths match the extracted target/debug/* binaries) and restore dashboard UI dist assets.
+    # Verify shard and metrics jobs extract into $GITHUB_WORKSPACE (so compile-time
+    # env!("CARGO_BIN_EXE_*") paths match the extracted target/debug/* binaries).
     extract_ws_count = ci_yml_text.count('--extract-dir "$GITHUB_WORKSPACE"')
-    if extract_ws_count < 2:
+    if extract_ws_count < 3:
         errors.append(
-            f"ci.yml must pass `--extract-dir \"$GITHUB_WORKSPACE\"` in both test-fast and test-durability (found {extract_ws_count})"
+            "ci.yml must pass `--extract-dir \"$GITHUB_WORKSPACE\"` in test-fast, "
+            f"test-durability, and metrics (found {extract_ws_count})"
         )
 
+    # Verify the dedicated metrics job executes `pipeline.py run-metrics-tests`
+    # so `METRICS_TEST_FILTER` excluded from `test-fast` is covered by exactly one job.
+    if "scripts/ci/pipeline.py run-metrics-tests" not in ci_yml_text:
+        errors.append(
+            "ci.yml metrics job must invoke `scripts/ci/pipeline.py run-metrics-tests` "
+            f"to cover `{METRICS_TEST_FILTER}` excluded from test-fast shards"
+        )
+
+    return errors
+
+
+def validate_metrics_partition(
+    nextest_toml_text: str,
+    durability_filter_text: str,
+) -> list[str]:
+    """Verify the `test-fast ⊔ metrics ⊔ test-durability == all()` partition invariants."""
+    errors: list[str] = []
+    fast_expr = shard_filter_expr("fast")
+    metrics_expr = metrics_filter_expr()
+    expected_fast = f"default() - ({METRICS_TEST_FILTER})"
+    expected_metrics = f"default() & ({METRICS_TEST_FILTER})"
+    if fast_expr != expected_fast or metrics_expr != expected_metrics:
+        errors.append(
+            f"fast/metrics filters are not exact complements: fast={fast_expr!r}, metrics={metrics_expr!r}"
+        )
+    if METRICS_TEST_FILTER in durability_filter_text or "binary(ci_metrics)" in durability_filter_text:
+        errors.append(
+            f".config/nextest.durability.filter must not overlap METRICS_TEST_FILTER (`{METRICS_TEST_FILTER}`)"
+        )
+    if METRICS_TEST_FILTER in nextest_toml_text:
+        errors.append(
+            f".config/nextest.toml must not keep a dead override for `{METRICS_TEST_FILTER}` "
+            "(owned exclusively by the dedicated metrics job)"
+        )
     return errors
 
 
@@ -341,7 +403,9 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     errors: list[str] = []
     errors.extend(validate_clippy_groups(workspace_packages(repo_root)))
     nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
+    durability_filter = (repo_root / ".config/nextest.durability.filter").read_text(encoding="utf-8")
     errors.extend(validate_archive_includes(workspace_binaries(repo_root), nextest_toml))
+    errors.extend(validate_metrics_partition(nextest_toml, durability_filter))
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     errors.extend(validate_workflow_ssot(ci_yml))
     if errors:
@@ -396,6 +460,9 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         f"hash:{args.shard}/{args.total_shards}",
         "--no-fail-fast",
     ]
+    filter_expr = shard_filter_expr(args.profile)
+    if filter_expr is not None:
+        cmd.extend(["-E", filter_expr])
     cpu_start = read_proc_stat_cpu()
     t0 = time.monotonic()
     proc = subprocess.run(cmd)
@@ -453,6 +520,83 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def cmd_run_metrics_tests(args: argparse.Namespace) -> int:
+    """Extract the nextest archive once, collect hotpath metrics, and run `METRICS_TEST_FILTER`.
+
+    Extracting once via `cargo nextest list`, running the extracted `gamja-ci-metrics`
+    binary for CI metrics collection (mirroring the pre-shard pipeline order), and then
+    running `bench::ci_metrics` against the extracted metadata ensures the `< 3s` budget
+    test executes on a quiet dedicated runner without cold-archive extraction churn.
+    """
+    extract_dir = pathlib.Path(args.extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    filter_expr = metrics_filter_expr()
+
+    list_cmd = [
+        args.nextest_bin,
+        "nextest",
+        "list",
+        "--archive-file",
+        args.archive,
+        "--workspace-remap",
+        args.workspace,
+        "--extract-to",
+        str(extract_dir),
+        "--extract-overwrite",
+        "--config-file",
+        args.config_file,
+        "--profile",
+        "fast",
+        "-E",
+        filter_expr,
+    ]
+    list_proc = subprocess.run(list_cmd, capture_output=True, text=True)
+    if list_proc.returncode != 0:
+        if list_proc.stdout:
+            sys.stdout.write(list_proc.stdout)
+        if list_proc.stderr:
+            sys.stderr.write(list_proc.stderr)
+        return list_proc.returncode
+
+    matched_tests = [line.strip() for line in list_proc.stdout.splitlines() if line.strip()]
+    if not matched_tests:
+        print(
+            f"ERROR: metrics filter `{filter_expr}` matched 0 tests in archive `{args.archive}`",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.hotpath_out:
+        ci_metrics_bin = extract_dir / "target" / "debug" / "gamja-ci-metrics"
+        collect_proc = subprocess.run([str(ci_metrics_bin), "--json-out", args.hotpath_out])
+        if collect_proc.returncode != 0:
+            return collect_proc.returncode
+
+    target_dir = extract_dir / "target"
+    run_cmd = [
+        args.nextest_bin,
+        "nextest",
+        "run",
+        "--cargo-metadata",
+        str(target_dir / "nextest" / "cargo-metadata.json"),
+        "--binaries-metadata",
+        str(target_dir / "nextest" / "binaries-metadata.json"),
+        "--workspace-remap",
+        args.workspace,
+        "--target-dir-remap",
+        str(target_dir),
+        "--config-file",
+        args.config_file,
+        "--profile",
+        "fast",
+        "-E",
+        filter_expr,
+        "--no-fail-fast",
+    ]
+    run_proc = subprocess.run(run_cmd)
+    return run_proc.returncode
+
+
 def cmd_plan_lpt(args: argparse.Namespace) -> int:
     manifest = json.loads(pathlib.Path(args.manifest).read_text(encoding="utf-8"))
     units = json.loads(pathlib.Path(args.units).read_text(encoding="utf-8"))
@@ -485,6 +629,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--test-threads", type=int, default=None)
     p_rs.add_argument("--nextest-bin", default="cargo-nextest")
     p_rs.set_defaults(func=cmd_run_shard)
+
+    p_rm = sub.add_parser(
+        "run-metrics-tests",
+        help="Extract archive once, collect hotpath metrics, and run CI-metrics tests",
+    )
+    p_rm.add_argument("--archive", required=True)
+    p_rm.add_argument("--workspace", required=True)
+    p_rm.add_argument("--extract-dir", required=True)
+    p_rm.add_argument("--config-file", default=".config/nextest.toml")
+    p_rm.add_argument("--hotpath-out", default=None)
+    p_rm.add_argument("--nextest-bin", default="cargo-nextest")
+    p_rm.set_defaults(func=cmd_run_metrics_tests)
 
     p_lpt = sub.add_parser("plan-lpt", help="Compute LPT shard plan from timing manifest")
     p_lpt.add_argument("--manifest", required=True)

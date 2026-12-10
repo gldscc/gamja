@@ -58,6 +58,33 @@ class TestPipelineHelpers(unittest.TestCase):
         ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual(pipeline.validate_workflow_ssot(ci_yml), [])
 
+    def test_validate_metrics_partition_passes_on_real_configs(self) -> None:
+        nextest_toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
+        dur_filter = (pipeline.REPO_ROOT / ".config/nextest.durability.filter").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(pipeline.validate_metrics_partition(nextest_toml, dur_filter), [])
+
+    def test_validate_metrics_partition_detects_dead_override_and_durability_overlap(self) -> None:
+        errors = pipeline.validate_metrics_partition(
+            f'filter = "{pipeline.METRICS_TEST_FILTER}"\n',
+            f"| ({pipeline.METRICS_TEST_FILTER})\n",
+        )
+        joined = "\n".join(errors)
+        self.assertIn("dead override", joined)
+        self.assertIn("must not overlap", joined)
+
+    def test_shard_and_metrics_filters_are_exact_complements(self) -> None:
+        self.assertEqual(
+            pipeline.shard_filter_expr("fast"),
+            f"default() - ({pipeline.METRICS_TEST_FILTER})",
+        )
+        self.assertEqual(
+            pipeline.metrics_filter_expr(),
+            f"default() & ({pipeline.METRICS_TEST_FILTER})",
+        )
+        self.assertIsNone(pipeline.shard_filter_expr("durability"))
+
     def test_validate_archive_includes_covers_workspace_binaries(self) -> None:
         bins = pipeline.workspace_binaries()
         nextest_toml = (pipeline.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
@@ -101,6 +128,9 @@ class TestPipelineHelpers(unittest.TestCase):
                 self.assertIn("--test-threads", cmd)
                 tt_idx = cmd.index("--test-threads")
                 self.assertEqual(cmd[tt_idx + 1], str(pipeline.shard_test_threads()))
+                self.assertIn("-E", cmd)
+                e_idx = cmd.index("-E")
+                self.assertEqual(cmd[e_idx + 1], pipeline.shard_filter_expr("fast"))
                 junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
                 junit.parent.mkdir(parents=True, exist_ok=True)
                 junit.write_text(
@@ -140,6 +170,88 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertEqual(report["test_count"], 1)
             self.assertEqual(report["test_threads"], pipeline.shard_test_threads())
             self.assertEqual(report["tests"], {"model::t::ok": 0.25})
+
+    def test_run_metrics_tests_extracts_collects_and_runs_exact_complement(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            workspace = root / "ws"
+            workspace.mkdir()
+            extract_dir = root / "extract"
+            hotpath_out = root / "hotpath.json"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+                calls.append(cmd)
+                res = mock.Mock()
+                res.returncode = 0
+                res.stderr = ""
+                if len(calls) == 1:
+                    self.assertEqual(cmd[1:3], ["nextest", "list"])
+                    self.assertIn("--archive-file", cmd)
+                    self.assertIn("--extract-to", cmd)
+                    self.assertIn(str(extract_dir), cmd)
+                    self.assertEqual(cmd[cmd.index("-E") + 1], pipeline.metrics_filter_expr())
+                    res.stdout = (
+                        "bench::ci_metrics "
+                        "consecutive_runs_are_deterministic_and_complete_under_three_seconds\n"
+                    )
+                elif len(calls) == 2:
+                    self.assertEqual(
+                        cmd,
+                        [
+                            str(extract_dir / "target" / "debug" / "gamja-ci-metrics"),
+                            "--json-out",
+                            str(hotpath_out),
+                        ],
+                    )
+                elif len(calls) == 3:
+                    self.assertEqual(cmd[1:3], ["nextest", "run"])
+                    self.assertNotIn("--archive-file", cmd)
+                    self.assertIn("--cargo-metadata", cmd)
+                    self.assertIn("--binaries-metadata", cmd)
+                    self.assertIn("--target-dir-remap", cmd)
+                    self.assertEqual(cmd[cmd.index("-E") + 1], pipeline.metrics_filter_expr())
+                return res
+
+            with mock.patch.object(pipeline.subprocess, "run", side_effect=fake_run):
+                rc = pipeline.main(
+                    [
+                        "run-metrics-tests",
+                        "--archive",
+                        str(root / "a.tar.zst"),
+                        "--workspace",
+                        str(workspace),
+                        "--extract-dir",
+                        str(extract_dir),
+                        "--hotpath-out",
+                        str(hotpath_out),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 3)
+
+    def test_run_metrics_tests_fails_closed_when_filter_matches_zero_tests(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            res = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(pipeline.subprocess, "run", return_value=res):
+                rc = pipeline.main(
+                    [
+                        "run-metrics-tests",
+                        "--archive",
+                        str(root / "a.tar.zst"),
+                        "--workspace",
+                        str(root),
+                        "--extract-dir",
+                        str(root),
+                    ]
+                )
+            self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":
