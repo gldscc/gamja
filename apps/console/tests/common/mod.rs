@@ -2071,6 +2071,8 @@ pub struct TlsClusterHarness {
     pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
+    /// Controller transactional outbox served on `/v1/ctrl/events/outbox` (Console SSE source).
+    pub outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>>,
     pub ap_handle: Option<tokio::task::JoinHandle<()>>,
 }
 impl TlsClusterHarness {
@@ -2196,8 +2198,11 @@ impl TlsClusterHarness {
                 .ensure_table(&contracts::table::platform_specs::shield_quarantine_spec())?;
         let quarantine_table = Arc::clone(&platform_tables);
         let dlq_c = dlq.clone();
+        let outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>> = Arc::default();
+        let outbox_c = Arc::clone(&outbox);
         let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
             let quarantine_table = Arc::clone(&quarantine_table);
+            let outbox = Arc::clone(&outbox_c);
             let (agents, groups, ts, hooks, dlq, auth_cfg, shield) = (
                 agents_list.clone(),
                 groups_list.clone(),
@@ -2232,6 +2237,7 @@ impl TlsClusterHarness {
                 let z32 = [0u8; 32];
                 match req.path.as_str() {
                     "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &agents, &groups).unwrap()),
+                    "/v1/ctrl/events/outbox" => { let p: transport::control::OutboxListRequest = js(&req.body); ok(&outbox.lock().unwrap().iter().filter(|r| r.seq > p.since_seq).take(p.limit).cloned().collect::<Vec<_>>()) }
                     "/v1/ctrl/cluster/snapshot" => ok(&json!({"cluster_id":"tls-cluster","revision":1,"term":1,"committed_order":1,"applied_order":1,"leader_id":rep1,"leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":agents,"replica_groups":groups,"ca_sha256_pin":z32,"active_join_tokens":0,"issued_certs_count":3,"audit_head_seq":1,"audit_head_hash":z32,"captured_at_ms":1700000000000u64})),
                     "/v1/ctrl/tables/create" => { let p: CreateTableRequest = js(&req.body); let mut g = ts.lock().unwrap(); let tid = TableId(g.next_id); g.next_id += 1; let schema = p.spec.into_schema(tid); g.by_name.insert(schema.name.clone(), schema.clone()); g.by_id.insert(tid.0, schema.clone()); ok(&json!({"schema": schema, "directory": mk_dir(tid)})) }
                     "/v1/ctrl/tables/describe" => { let p: DescribeTableRequest = js(&req.body); let g = ts.lock().unwrap(); p.table_id.and_then(|id| g.by_id.get(&id.0).cloned()).or_else(|| p.table_name.as_deref().and_then(|n| g.by_name.get(n).cloned())).map_or_else(nf, |s| ok(&json!({"directory": mk_dir(s.id), "schema": s}))) }
@@ -2376,6 +2382,7 @@ impl TlsClusterHarness {
             branch_state,
             files,
             dlq,
+            outbox,
             ap_handle,
         })
     }

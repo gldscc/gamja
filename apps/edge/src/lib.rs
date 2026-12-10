@@ -9,6 +9,8 @@ pub mod router;
 pub mod security;
 pub mod tcp_config;
 pub mod tcp_frontdoor;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod tls;
 pub mod upstream_tls;
 

@@ -1,6 +1,9 @@
 //! #631 E2E: ECR SigV4 JSON 1.1 + `GetAuthorizationToken` -> OCI v2 `Basic AWS:<token>`
 //! bridge over a live `gamja-gw-registry` with a real `auth::Authority`.
 
+#[path = "edge.rs"]
+mod edge;
+
 use super::{MemObjects, mount_tables, seed_credential_authority, test_mtls};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use auth::{
@@ -53,6 +56,10 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Result<Self> {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(adjust: impl FnOnce(&mut RegistryGatewayConfig)) -> Result<Self> {
         let objs = Arc::new(MemObjects::default());
         let mem = Arc::new(MemTable::new());
         let platform = PlatformTableClient::from_unified(Arc::clone(&mem));
@@ -84,6 +91,7 @@ impl Harness {
             cert_dns: Vec::new(),
             cert_ips: Vec::new(),
         });
+        adjust(&mut cfg);
         seed_credential_authority(&mem).await?;
         let gw = RegistryGatewayNode::start(cfg).await?;
         Ok(Self {

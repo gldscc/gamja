@@ -94,6 +94,10 @@ impl AsyncGateway for S3GatewayNode {
 mod integration_tests;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod kms_cluster_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

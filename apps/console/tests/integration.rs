@@ -4,6 +4,8 @@
     clippy::disallowed_types
 )]
 mod common;
+#[path = "integration/sse_edge.rs"]
+mod sse_edge;
 #[path = "integration/sse_h2.rs"]
 mod sse_h2;
 

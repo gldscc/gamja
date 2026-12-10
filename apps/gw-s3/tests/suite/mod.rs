@@ -1,3 +1,4 @@
+mod edge;
 mod shield_and_outbox;
 
 use crate::{S3GatewayConfig, S3GatewayNode, config::BootstrapSettings};
@@ -43,6 +44,13 @@ impl TestMtls {
             &self.edge_key,
             &self.ca,
         )
+    }
+
+    /// `PeerRole::Edge` cluster TLS slot a live `gamja-edge` dials the gateway with.
+    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
+        gateway_kit::http::ClusterTlsReloader::new()
+            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
+            .unwrap()
     }
 }
 
@@ -411,6 +419,7 @@ struct Harness {
     gw: S3GatewayNode,
     seed_auth: Arc<auth::Authority>,
     client: transport::http_client::HttpClient,
+    edge_tls: gateway_kit::http::ClusterTlsSlot,
     outbox: Arc<MemAutoRag>,
     objects: Arc<PrincipalRecordingObjects>,
     tables: Arc<MemTable>,
@@ -463,6 +472,7 @@ impl Harness {
             gw,
             seed_auth,
             client: mtls.edge_client(),
+            edge_tls: mtls.edge_slot(),
             outbox,
             objects,
             tables,

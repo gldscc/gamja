@@ -25,6 +25,9 @@ use transport::{
     ServerConfig, TableServices, bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
+#[path = "integration/edge.rs"]
+mod edge;
+
 struct TestMtls {
     _dir: tempfile::TempDir,
     ca: Vec<u8>,
@@ -45,6 +48,13 @@ impl TestMtls {
             &self.edge_key,
             &self.ca,
         )
+    }
+
+    /// `PeerRole::Edge` cluster TLS slot a live `gamja-edge` dials the gateway with.
+    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
+        gateway_kit::http::ClusterTlsReloader::new()
+            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
+            .unwrap()
     }
 }
 
