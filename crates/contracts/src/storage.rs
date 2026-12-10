@@ -18,7 +18,9 @@ pub const TKV1_OP_ASSERT_ABSENT: u8 = 3;
 /// Wire operation tag for `TKV1` precondition asserting a key equals expected bytes.
 pub const TKV1_OP_ASSERT_EQ: u8 = 4;
 const TKV1_HEADER_BYTES: usize = TKV1_MAGIC.len() + size_of::<u32>();
-const TKV1_PUT_PREFIX_BYTES: usize = size_of::<u8>() + 2 * size_of::<u32>();
+const TKV1_OP_PREFIX_BYTES: usize = size_of::<u8>() + size_of::<u32>();
+const TKV1_PUT_PREFIX_BYTES: usize = TKV1_OP_PREFIX_BYTES + size_of::<u32>();
+const TKV1_MAX_OPS: usize = 65_536;
 
 /// Reserved `volume::Store` keyspace prefix for all table engine records.
 pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
@@ -209,7 +211,7 @@ impl Default for Tkv1Limits {
     fn default() -> Self {
         Self {
             max_transfer_bytes: 16 * 1024 * 1024,
-            max_ops: 65_536,
+            max_ops: TKV1_MAX_OPS,
             max_write_bytes: 16 * 1024 * 1024,
             max_key_bytes: 8192,
             max_value_bytes: 65_536,
@@ -288,89 +290,113 @@ pub fn encode_tkv1_owned(ops: &[OwnedKvBatchOp]) -> Result<Vec<u8>> {
     encode_tkv1_ops(ops.iter().map(OwnedKvBatchOp::as_borrowed), 64)
 }
 
-/// Single-pass `TKV1` decoder mapping directly into caller-owned operation values.
+/// A `TKV1` decoder with a bounded operation count available before visiting the body.
+pub struct Tkv1Decoder<'a> {
+    reader: BinaryReader<'a>,
+    count: usize,
+    limits: Tkv1Limits,
+}
+
+impl<'a> Tkv1Decoder<'a> {
+    pub fn new(bytes: &'a [u8], limits: Tkv1Limits) -> Result<Self> {
+        check_tkv1_transfer(bytes.len(), limits.max_transfer_bytes)?;
+        let mut reader = BinaryReader::new(bytes, "TKV1 batch");
+        reader.expect_magic(TKV1_MAGIC)?;
+        let count = reader.read_u32_be()? as usize;
+        if count > limits.max_ops.min(TKV1_MAX_OPS) {
+            return Err(Error::InvalidArgument(
+                "TKV1 batch operation count exceeds store write limit".into(),
+            ));
+        }
+        if count > reader.len() / TKV1_OP_PREFIX_BYTES {
+            return Err(Error::Corruption(
+                "TKV1 operation count exceeds available frame bytes".into(),
+            ));
+        }
+        Ok(Self {
+            reader,
+            count,
+            limits,
+        })
+    }
+
+    /// The bounded declared count. Use it to size scratch space before visiting operations.
+    pub fn operation_count(&self) -> usize {
+        self.count
+    }
+
+    /// Validate the entire batch while visiting each operation without allocating.
+    /// Visitors may stage descriptors, but must wait for success before applying mutations.
+    pub fn visit(
+        self,
+        is_allowed_kv_key: impl Fn(&[u8]) -> bool,
+        mut on_op: impl FnMut(KvBatchOp<'a>),
+    ) -> Result<()> {
+        let Self {
+            mut reader,
+            count,
+            limits,
+        } = self;
+        let mut write_bytes = 0usize;
+        for _ in 0..count {
+            let tag = reader.read_u8()?;
+            let klen = reader.read_u32_be()? as usize;
+            if klen > limits.max_key_bytes {
+                return Err(Error::InvalidArgument(
+                    "TKV1 key exceeds max key bytes".into(),
+                ));
+            }
+            let key = reader.read_slice(klen)?;
+            if !is_allowed_kv_key(key) {
+                return Err(Error::InvalidArgument(
+                    "TKV1 key outside authoritative pure-KV engine namespaces".into(),
+                ));
+            }
+            write_bytes = write_bytes.saturating_add(key.len());
+
+            let op = match tag {
+                TKV1_OP_PUT | TKV1_OP_ASSERT_EQ => {
+                    let vlen = reader.read_u32_be()? as usize;
+                    if vlen > limits.max_value_bytes {
+                        return Err(Error::InvalidArgument(
+                            "TKV1 value exceeds max value bytes".into(),
+                        ));
+                    }
+                    let val = reader.read_slice(vlen)?;
+                    write_bytes = write_bytes.saturating_add(vlen);
+                    if tag == TKV1_OP_PUT {
+                        KvBatchOp::Put(key, val)
+                    } else {
+                        KvBatchOp::AssertEq(key, val)
+                    }
+                }
+                TKV1_OP_DELETE => KvBatchOp::Delete(key),
+                TKV1_OP_ASSERT_ABSENT => KvBatchOp::AssertAbsent(key),
+                _ => return Err(Error::Corruption("unknown TKV1 operation tag".into())),
+            };
+            on_op(op);
+        }
+
+        reader.finish()?;
+        if write_bytes > limits.max_write_bytes {
+            return Err(Error::InvalidArgument(
+                "TKV1 batch write cost exceeds store write limit".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a `TKV1` batch into caller-owned operation values.
 pub fn decode_tkv1_with<'a, T>(
     bytes: &'a [u8],
     limits: &Tkv1Limits,
     is_allowed_kv_key: impl Fn(&[u8]) -> bool,
     mut on_op: impl FnMut(KvBatchOp<'a>) -> T,
 ) -> Result<Vec<T>> {
-    check_tkv1_transfer(bytes.len(), limits.max_transfer_bytes)?;
-    let mut reader = BinaryReader::new(bytes, "TKV1 batch");
-    reader.expect_magic(TKV1_MAGIC)?;
-    let count = reader.read_u32_be()? as usize;
-    if count > limits.max_ops {
-        return Err(Error::InvalidArgument(
-            "TKV1 batch operation count exceeds store write limit".into(),
-        ));
-    }
-
-    let mut ops = Vec::with_capacity(count.min(256));
-    let mut write_ops = 0usize;
-    let mut write_bytes = 0usize;
-
-    for _ in 0..count {
-        let tag = reader.read_u8()?;
-        let klen = reader.read_u32_be()? as usize;
-        if klen > limits.max_key_bytes {
-            return Err(Error::InvalidArgument(
-                "TKV1 key exceeds max key bytes".into(),
-            ));
-        }
-        let key = reader.read_slice(klen)?;
-        if !is_allowed_kv_key(key) {
-            return Err(Error::InvalidArgument(
-                "TKV1 key outside authoritative pure-KV engine namespaces".into(),
-            ));
-        }
-        write_bytes = write_bytes.saturating_add(key.len());
-
-        let mapped = match tag {
-            TKV1_OP_PUT => {
-                let vlen = reader.read_u32_be()? as usize;
-                if vlen > limits.max_value_bytes {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 value exceeds max value bytes".into(),
-                    ));
-                }
-                let val = reader.read_slice(vlen)?;
-                write_ops = write_ops.saturating_add(1);
-                write_bytes = write_bytes.saturating_add(vlen);
-                on_op(KvBatchOp::Put(key, val))
-            }
-            TKV1_OP_DELETE => {
-                write_ops = write_ops.saturating_add(1);
-                on_op(KvBatchOp::Delete(key))
-            }
-            TKV1_OP_ASSERT_ABSENT => {
-                write_ops = write_ops.saturating_add(1);
-                on_op(KvBatchOp::AssertAbsent(key))
-            }
-            TKV1_OP_ASSERT_EQ => {
-                let vlen = reader.read_u32_be()? as usize;
-                if vlen > limits.max_value_bytes {
-                    return Err(Error::InvalidArgument(
-                        "TKV1 value exceeds max value bytes".into(),
-                    ));
-                }
-                let val = reader.read_slice(vlen)?;
-                write_ops = write_ops.saturating_add(1);
-                write_bytes = write_bytes.saturating_add(vlen);
-                on_op(KvBatchOp::AssertEq(key, val))
-            }
-            _ => {
-                return Err(Error::Corruption("unknown TKV1 operation tag".into()));
-            }
-        };
-        ops.push(mapped);
-    }
-
-    reader.finish()?;
-    if write_ops > limits.max_ops || write_bytes > limits.max_write_bytes {
-        return Err(Error::InvalidArgument(
-            "TKV1 batch write cost exceeds store write limit".into(),
-        ));
-    }
+    let decoder = Tkv1Decoder::new(bytes, *limits)?;
+    let mut ops = Vec::with_capacity(decoder.operation_count());
+    decoder.visit(is_allowed_kv_key, |op| ops.push(on_op(op)))?;
     Ok(ops)
 }
 

@@ -18,10 +18,16 @@ use crate::{
     store::ControllerCommand,
 };
 use contracts::controller::{EnrollK8sRequest, EnrollReply, PeerRole};
-use model::{Error, Result, fs::read_text};
+use model::{
+    Error, Result,
+    fs::{read_bounded, read_text},
+};
 use pki::{
     LEAF_CERT_TTL_SECS, LeafCertSpec, enroll_k8s_pop_message,
-    jwks::{AudClaim, JwksDoc, verify_jwt_with_jwks},
+    jwks::{
+        AudClaim, DecodedJwk, MAX_JWKS_BYTES, SUPPORTED_JWKS_ALGORITHMS, parse_jwks,
+        verify_jwt_with_jwks,
+    },
     now_secs, verify_pop,
 };
 use serde::{Deserialize, Serialize};
@@ -425,16 +431,20 @@ fn insert_k8s_service_dns(allowed: &mut BTreeSet<String>, host: &str, ns: &str) 
     allowed.insert(format!("{host}.{ns}.svc.cluster.local"));
 }
 
-fn load_jwks(cfg: &K8sEnrollConfig) -> Result<JwksDoc> {
-    let raw = if let Some(json) = &cfg.jwks_json {
-        json.clone()
-    } else if let Some(path) = &cfg.jwks_file {
-        read_text(path, 512 * 1024)?
-    } else if let Some(url) = &cfg.jwks_url {
+fn load_jwks(cfg: &K8sEnrollConfig) -> Result<Vec<DecodedJwk>> {
+    if let Some(json) = &cfg.jwks_json {
+        return parse_jwks(json.as_bytes(), SUPPORTED_JWKS_ALGORITHMS);
+    }
+    if let Some(path) = &cfg.jwks_file {
+        let raw = read_bounded(path, MAX_JWKS_BYTES)?;
+        return parse_jwks(&raw, SUPPORTED_JWKS_ALGORITHMS);
+    }
+    if let Some(url) = &cfg.jwks_url {
         contracts::ssrf::validate_external_url(url, cfg.allow_loopback_jwks)?;
         let client = HttpClient::new(HttpClientConfig {
             tls: TlsMode::WebPki,
             https_only: !cfg.allow_loopback_jwks,
+            max_response_bytes: MAX_JWKS_BYTES,
             ..HttpClientConfig::default()
         })?;
         let resp = client
@@ -443,11 +453,9 @@ fn load_jwks(cfg: &K8sEnrollConfig) -> Result<JwksDoc> {
         if !resp.status.is_success() {
             return Err(Error::Unauthorized);
         }
-        String::from_utf8(resp.body.to_vec()).map_err(|_| Error::Unauthorized)?
-    } else {
-        return Err(Error::Unauthorized);
-    };
-    serde_json::from_str(&raw).map_err(|_| Error::Unauthorized)
+        return parse_jwks(&resp.body, SUPPORTED_JWKS_ALGORITHMS);
+    }
+    Err(Error::Unauthorized)
 }
 
 #[cfg(test)]

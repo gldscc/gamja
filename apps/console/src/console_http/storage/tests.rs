@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    console_http::{ConsoleAsset, ConsoleHttpHandler, ConsoleUi},
-    shared::tests::test_tables,
-};
+use crate::{console_http::ConsoleHttpHandler, shared::tests::test_tables};
 use auth::{
     Authority, Config, OidcConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
@@ -32,18 +29,6 @@ use std::{
 };
 
 const ORIGIN: &str = "http://127.0.0.1:33334";
-
-struct EmptyUi;
-impl ConsoleUi for EmptyUi {
-    fn asset(&self, _name: &str) -> Option<ConsoleAsset> {
-        None
-    }
-    fn snapshot(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send>> {
-        Box::pin(async { Err(Error::NotFound) })
-    }
-}
 
 struct StoredFile {
     bytes: Vec<u8>,
@@ -334,7 +319,6 @@ fn upsert_role(auth: &Authority, name: &str, trust_json: &str, policy_json: &str
 fn build_handler(auth: Arc<Authority>, storage: Arc<MemFileStorage>) -> ConsoleHttpHandler {
     ConsoleHttpHandler {
         authority: auth,
-        console_ui: Arc::new(EmptyUi),
         containers: None,
         user_catalog: None,
         user_objects: Some(storage.clone()),
