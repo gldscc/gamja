@@ -2103,10 +2103,7 @@ impl TlsClusterHarness {
             sign(PeerRole::Console, "console-tls")?,
         );
         let pki_dir = dir.path().join("pki");
-        std::fs::create_dir_all(&pki_dir)?;
-        for (f, b) in [("ca.crt", &ca_pem), ("tls.crt", &nc), ("tls.key", &nk)] {
-            std::fs::write(pki_dir.join(f), b)?;
-        }
+        write_pki_files_atomic(&pki_dir, &ca_pem, &nc, &nk)?;
 
         let (objects, platform_tables) =
             (Arc::new(MemObjects::default()), new_platform_mem_table());

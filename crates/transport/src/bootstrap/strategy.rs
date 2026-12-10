@@ -3,8 +3,8 @@
 use super::{
     ActiveBootstrapMode, BootstrapHandle, BootstrapMode, BootstrapWorkers, ClusterMapState,
     DEFAULT_K8S_SA_TOKEN_FILE, ENV_K8S_SA_TOKEN_FILE, PkiMaterial, SharedClusterMap,
-    TlsReloadCallback, config::resolve_ca_pin_with, parse_direct_agent_endpoint,
-    pki_files::load_existing_pki, renew_and_reload, resolve_first_addr, sleep_interruptible,
+    TlsReloadCallback, config::resolve_ca_pin_with, load_committed_pki,
+    parse_direct_agent_endpoint, renew_and_reload, resolve_first_addr, sleep_interruptible,
     write_pki_files_atomic,
 };
 use crate::{
@@ -226,7 +226,7 @@ impl BootstrapStrategy for ClusterStrategy {
 
 impl ClusterStrategy {
     fn load_or_enroll_pki(&self) -> Result<PkiMaterial> {
-        if let Some(existing) = load_existing_pki(&self.pki_dir)? {
+        if let Some(existing) = load_committed_pki(&self.pki_dir)? {
             return Ok(existing);
         }
         if let Some(raw_token) = self.join_token.as_ref() {
@@ -236,7 +236,7 @@ impl ClusterStrategy {
             return self.enroll_with_k8s_sa_token(&token_path);
         }
         Err(Error::InvalidArgument(
-            "missing persisted PKI files in GAMJA_PKI_DIR and neither K8s SA token nor GAMJA_JOIN_TOKEN provided"
+            "no committed, usable PKI generation in GAMJA_PKI_DIR and neither K8s SA token nor GAMJA_JOIN_TOKEN provided"
                 .into(),
         ))
     }

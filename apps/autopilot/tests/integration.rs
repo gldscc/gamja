@@ -45,6 +45,7 @@ use std::{
 use transport::{
     BootstrapSettings, ControllerClient, ControllerHttpRequest, ControllerHttpResponse as Chr,
     MultiplexServices, ServerConfig, ServerHandle, TableServices,
+    bootstrap::write_pki_files_atomic,
     control::{OutboxListRequest, RebalanceThrottleRecord, ScrubIopsLimitRecord},
     http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode},
     probe_loopback, start_controller_tls, start_multiplex_tls,
@@ -596,14 +597,13 @@ fn start_mock_controller(
 
     let ca_arc = Arc::new(ca);
     let pki_dir = tempfile::tempdir().unwrap();
-    model::fs::atomic_write(
-        &pki_dir.path().join("ca.crt"),
+    write_pki_files_atomic(
+        pki_dir.path(),
         ca_arc.cert_pem().as_bytes(),
-        None,
+        apc.as_bytes(),
+        apk.as_bytes(),
     )
     .unwrap();
-    model::fs::atomic_write(&pki_dir.path().join("tls.crt"), apc.as_bytes(), None).unwrap();
-    model::fs::atomic_write(&pki_dir.path().join("tls.key"), apk.as_bytes(), Some(0o600)).unwrap();
     let grp_rec: ReplicaGroupRecord = de(&format!(
         r#"{{"group_id":"{}","leader_replica":"{}","term":2,"members":["{}","{}","{}"],"erasure":null,"last_promotion_ms":0,"sub_quorum_fail_closed":false}}"#,
         grp(9).to_hex(),
