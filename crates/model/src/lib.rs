@@ -161,12 +161,6 @@ pub enum OperationDecision {
 
 pub type OperationCursor = (DatasetId, OperationId);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NamespacePage {
-    pub objects: Vec<CommittedObject>,
-    pub next_cursor: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

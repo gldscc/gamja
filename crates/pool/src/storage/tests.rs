@@ -7,7 +7,7 @@ use std::{
 use super::{validation::decision_cursor, *};
 use contracts::{DecisionOutbox, MAX_DECISION_BATCH, NamespacePort, NamespacePublication};
 use model::{
-    ChunkId, DatasetId, NamespacePage, ObjectCommit, ObjectCondition, ObjectInfo, ObjectMutation,
+    ChunkId, DatasetId, ObjectCommit, ObjectCondition, ObjectInfo, ObjectMutation, ObjectPage,
     OperationId, PreparedReceipt, PublicationRequest, Result, UploadRequest,
 };
 
@@ -28,6 +28,7 @@ struct Fixture {
     acknowledgement_failures: usize,
     publication: Option<ObjectInfo>,
     reserved: Option<UploadRequest>,
+    listing: Option<ObjectPage>,
 }
 
 type Shared = Arc<Mutex<Fixture>>;
@@ -185,7 +186,8 @@ impl NamespacePort for Metadata {
         self.commit_upload(req, receipt)
     }
     fn object_metadata(&self, _: DatasetId, _: OperationId) -> Result<Vec<u8>> {
-        Ok(Vec::new())
+        self.0.lock().unwrap().events.push("object_metadata");
+        Err(Error::NotFound)
     }
     fn allocate_operation(&self, _: DatasetId) -> Result<OperationId> {
         let mut s = self.0.lock().unwrap();
@@ -196,17 +198,13 @@ impl NamespacePort for Metadata {
     fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
         Ok(())
     }
-    fn list_objects(
-        &self,
-        _: DatasetId,
-        _: &str,
-        _: Option<&str>,
-        _: usize,
-    ) -> Result<NamespacePage> {
-        Ok(NamespacePage {
+    fn list_objects(&self, _: DatasetId, _: &str, _: Option<&str>, _: usize) -> Result<ObjectPage> {
+        let mut s = self.0.lock().unwrap();
+        s.events.push("list");
+        Ok(s.listing.clone().unwrap_or(ObjectPage {
             objects: Vec::new(),
             next_cursor: None,
-        })
+        }))
     }
     fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
         Ok(())
@@ -579,4 +577,39 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
         .unwrap();
     assert!(matches!(raced, model::PutOutcome::Replayed { .. }));
     assert_eq!(raced.info().mutation, Some(ObjectMutation::Replayed));
+}
+
+#[test]
+fn list_objects_returns_namespace_page_without_operation_history_reads() {
+    use contracts::ObjectService;
+    let (st, s) = setup();
+    let object = |op: u128, key: &str, meta: &[u8]| {
+        let request = UploadRequest {
+            key: key.into(),
+            ..req(op)
+        };
+        let receipt = PreparedReceipt {
+            dataset_id: request.dataset_id,
+            operation_id: request.operation_id,
+            content_hash: ChunkId::from_bytes(key.as_bytes()),
+            logical_bytes: key.len() as u64,
+        };
+        let committed = CommittedObject {
+            dataset_id: request.dataset_id,
+            key: request.key,
+            generation: 1,
+            receipt,
+        };
+        ObjectInfo::from_blob(committed, meta.to_vec()).unwrap()
+    };
+    let page = ObjectPage {
+        objects: vec![object(9, "a/1", b"meta-1"), object(4, "a/2", b"")],
+        next_cursor: Some("a/2".into()),
+    };
+    s.lock().unwrap().listing = Some(page.clone());
+    assert_eq!(st.list_objects(DatasetId(3), "a/", None, 2).unwrap(), page);
+    s.lock().unwrap().listing = None;
+    let empty = st.list_objects(DatasetId(3), "b/", None, 1).unwrap();
+    assert!(empty.objects.is_empty() && empty.next_cursor.is_none());
+    assert_eq!(s.lock().unwrap().events, ["list", "list"]);
 }

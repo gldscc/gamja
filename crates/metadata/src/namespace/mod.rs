@@ -8,12 +8,17 @@ use model::*;
 
 use crate::{MetadataStore, format::*};
 
-fn validate_list_bounds(
+/// Decode one ordered namespace page with each row's committed application attributes.
+///
+/// The single owner of namespace listing: every caller pins one read transaction, so keys,
+/// generations, and attributes come from the same snapshot with zero operation-history reads.
+fn list_page(
+    tx: &kv::ReadTransaction,
     dataset: DatasetId,
     prefix: &str,
     after: Option<&str>,
     limit: usize,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+) -> Result<ObjectPage> {
     if prefix.len() > MAX_OBJECT_KEY_BYTES
         || after.is_some_and(|v| v.len() > MAX_OBJECT_KEY_BYTES)
         || limit == 0
@@ -26,7 +31,37 @@ fn validate_list_bounds(
     let mut beginning = dataset.0.to_be_bytes().to_vec();
     beginning.extend_from_slice(prefix.as_bytes());
     let after_key = after.map(|key| object_key(dataset, key)).transpose()?;
-    Ok((beginning, after_key))
+    let lower = match &after_key {
+        Some(after) if after.as_slice() >= beginning.as_slice() => {
+            Bound::Excluded(after.as_slice())
+        }
+        _ => Bound::Included(beginning.as_slice()),
+    };
+    let table = tx.open_table(OBJECTS)?;
+    let mut objects = Vec::with_capacity(limit + 1);
+    for row in table.range::<&[u8]>((lower, Bound::Unbounded))? {
+        let (key, value) = row?;
+        if !key.value().starts_with(&beginning) {
+            break;
+        }
+        let key = std::str::from_utf8(&key.value()[8..])
+            .map_err(|_| Error::corruption("invalid namespace key"))?;
+        let (object, metadata) = decode_description(value.value(), dataset, key)?;
+        objects.push(ObjectInfo::from_blob(object, metadata)?);
+        if objects.len() > limit {
+            break;
+        }
+    }
+    let next_cursor = if objects.len() > limit {
+        objects.pop();
+        objects.last().map(|v| v.key.clone())
+    } else {
+        None
+    };
+    Ok(ObjectPage {
+        objects,
+        next_cursor,
+    })
 }
 
 impl MetadataStore {
@@ -59,39 +94,8 @@ impl MetadataStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let (beginning, after_key) = validate_list_bounds(dataset, prefix, after, limit)?;
-        let lower = match &after_key {
-            Some(after) if after.as_slice() >= beginning.as_slice() => {
-                Bound::Excluded(after.as_slice())
-            }
-            _ => Bound::Included(beginning.as_slice()),
-        };
         let tx = self.database.begin_read_at(snapshot.try_clone()?)?;
-        let table = tx.open_table(OBJECTS)?;
-        let mut objects = Vec::with_capacity(limit + 1);
-        for row in table.range::<&[u8]>((lower, Bound::Unbounded))? {
-            let (key, value) = row?;
-            if !key.value().starts_with(&beginning) {
-                break;
-            }
-            let key = std::str::from_utf8(&key.value()[8..])
-                .map_err(|_| Error::corruption("invalid namespace key"))?;
-            let (object, metadata) = decode_description(value.value(), dataset, key)?;
-            objects.push(ObjectInfo::from_blob(object, metadata)?);
-            if objects.len() > limit {
-                break;
-            }
-        }
-        let next_cursor = if objects.len() > limit {
-            objects.pop();
-            objects.last().map(|v| v.key.clone())
-        } else {
-            None
-        };
-        Ok(ObjectPage {
-            objects,
-            next_cursor,
-        })
+        list_page(&tx, dataset, prefix, after, limit)
     }
 }
 impl NamespacePort for MetadataStore {
@@ -228,39 +232,8 @@ impl NamespacePort for MetadataStore {
         prefix: &str,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<NamespacePage> {
-        let (beginning, after_key) = validate_list_bounds(dataset, prefix, after, limit)?;
-        let lower = match &after_key {
-            Some(after) if after.as_slice() >= beginning.as_slice() => {
-                Bound::Excluded(after.as_slice())
-            }
-            _ => Bound::Included(beginning.as_slice()),
-        };
-        let tx = self.database.begin_read()?;
-        let table = tx.open_table(OBJECTS)?;
-        let mut objects = Vec::with_capacity(limit + 1);
-        for row in table.range::<&[u8]>((lower, Bound::Unbounded))? {
-            let (key, value) = row?;
-            if !key.value().starts_with(&beginning) {
-                break;
-            }
-            let key = std::str::from_utf8(&key.value()[8..])
-                .map_err(|_| Error::corruption("invalid namespace key"))?;
-            objects.push(decode_object(value.value(), dataset, key)?);
-            if objects.len() > limit {
-                break;
-            }
-        }
-        let next_cursor = if objects.len() > limit {
-            objects.pop();
-            objects.last().map(|v| v.key.clone())
-        } else {
-            None
-        };
-        Ok(NamespacePage {
-            objects,
-            next_cursor,
-        })
+    ) -> Result<ObjectPage> {
+        list_page(&self.database.begin_read()?, dataset, prefix, after, limit)
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
