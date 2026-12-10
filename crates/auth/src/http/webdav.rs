@@ -25,9 +25,9 @@ impl Authority {
     pub(super) async fn dav_response(
         &self,
         request: Request<Incoming>,
-        peer: IpAddr,
+        transport: FrontDoorTransport,
     ) -> crate::webdav::Reply {
-        let result = self.dav_authorized(request, peer).await;
+        let result = self.dav_authorized(request, transport).await;
         match result {
             Ok(response) => response,
             Err(error) => {
@@ -54,16 +54,11 @@ impl Authority {
     async fn dav_authorized(
         &self,
         request: Request<Incoming>,
-        peer: IpAddr,
+        transport: FrontDoorTransport,
     ) -> Result<crate::webdav::Reply> {
         let admission = self.enter()?;
         let service = self.config.ports.webdav.clone().ok_or(Error::NotFound)?;
-        if !self
-            .config
-            .accepts_transport(peer, single_header(request.headers(), "x-forwarded-proto"))
-        {
-            return Err(Error::Unauthorized);
-        }
+        transport.require_https_or_loopback(true)?;
         let headers = request.headers();
         let origin_guard = CsrfOriginGuard::new(
             &self

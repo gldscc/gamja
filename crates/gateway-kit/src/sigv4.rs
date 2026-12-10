@@ -4,7 +4,7 @@
 use crate::security::SecuritySyncTracker;
 use auth::{
     authz::{Authorizer, AuthzRequest, LazyResourceContext, LazyTagLoader},
-    http::front_door::{FrontDoorTransport, TrustedProxy},
+    http::front_door::FrontDoorTransport,
     sigv4::{SigV4Error, SigV4Request},
     sts::{SigV4SessionError, SigningSession},
 };
@@ -101,7 +101,7 @@ pub enum QuarantineMode {
     AlwaysBlock,
 }
 
-/// Single canonical SigV4 + IAM Authorizer + TrustedProxy verifier shared across gateways.
+/// Single canonical SigV4 + IAM Authorizer verifier shared across gateways.
 #[derive(Clone)]
 pub struct GatewaySigV4Authorizer {
     region: String,
@@ -109,7 +109,6 @@ pub struct GatewaySigV4Authorizer {
     max_clock_skew_secs: u64,
     authority: Option<Arc<auth::Authority>>,
     sync_tracker: Option<Arc<SecuritySyncTracker>>,
-    trusted_proxy: TrustedProxy,
 }
 
 impl GatewaySigV4Authorizer {
@@ -119,16 +118,12 @@ impl GatewaySigV4Authorizer {
         max_clock_skew_secs: u64,
         authority: Option<Arc<auth::Authority>>,
     ) -> Self {
-        let trusted_proxy = authority
-            .as_deref()
-            .map_or_else(TrustedProxy::default, auth::Authority::trusted_proxy);
         Self {
             region: region.into(),
             allowed_services,
             max_clock_skew_secs,
             authority,
             sync_tracker: None,
-            trusted_proxy,
         }
     }
 
@@ -137,33 +132,13 @@ impl GatewaySigV4Authorizer {
         self
     }
 
-    pub fn with_trusted_proxy(mut self, proxy: TrustedProxy) -> Self {
-        self.trusted_proxy = proxy;
-        self
-    }
-
     pub fn region(&self) -> &str {
         &self.region
     }
 
-    pub fn trusted_proxy(&self) -> &TrustedProxy {
-        &self.trusted_proxy
-    }
-
-    /// Resolve effective `aws:SourceIp` and `aws:SecureTransport` from peer IP + headers.
-    pub fn resolve_transport(
-        &self,
-        peer: Option<IpAddr>,
-        headers: &HeaderMap,
-        direct_tls: bool,
-    ) -> FrontDoorTransport {
-        self.trusted_proxy
-            .resolve_transport(peer, headers, direct_tls)
-    }
-
     /// Resolve `aws:SourceIp` and `aws:SecureTransport` on an edge-fronted cluster mTLS
     /// listener: forwarded headers are trusted only from a verified `PeerRole::Edge` principal
-    /// (see [`TrustedProxy::resolve_edge_transport`]); configured proxy IPs/CIDRs are ignored.
+    /// (see [`crate::http::forwarded::resolve_edge_transport`], the forwarded-trust SSOT).
     #[cfg(feature = "http-mtls")]
     pub fn resolve_edge_transport(
         &self,
@@ -171,7 +146,7 @@ impl GatewaySigV4Authorizer {
         principal: Option<&pki::PeerPrincipal>,
         headers: &HeaderMap,
     ) -> FrontDoorTransport {
-        TrustedProxy::resolve_edge_transport(peer, principal, headers)
+        crate::http::forwarded::resolve_edge_transport(peer, principal, headers)
     }
 
     /// Check fail-closed security sync staleness gate.

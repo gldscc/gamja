@@ -217,14 +217,12 @@ fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
         origin.parse_origin(lo).unwrap().as_str(),
         "https://gamja.local/"
     );
-    origin.validate_proxy_exposure(lo, "proxy").unwrap();
-    assert!(origin.validate_proxy_exposure(public, "proxy").is_err());
+    origin.check_edge_origin(lo, "edge").unwrap();
+    origin.check_edge_origin(public, "edge").unwrap();
 
     let env = EnvReader::new(|k| match k {
         "GAMJA_TEST_ORIGIN" => Some("http://127.0.0.1:8080".into()),
         model::env::ALLOW_INSECURE_LOOPBACK => Some("true".into()),
-        model::env::TRUSTED_PROXY_IPS => Some("10.0.0.1".into()),
-        model::env::TRUSTED_PROXY_CIDRS => Some("10.0.0.0/8".into()),
         _ => None,
     });
     origin
@@ -232,19 +230,34 @@ fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
         .unwrap();
     assert_eq!(origin.parse_origin(lo).unwrap().scheme(), "http");
     assert!(origin.parse_origin(public).is_err());
-    assert!(
-        origin
-            .as_view()
-            .check_https_proxy(public, "https proxy")
-            .is_err()
-    );
-    origin.validate_proxy_exposure(public, "proxy").unwrap();
+    origin.check_edge_origin(lo, "edge").unwrap();
+    assert!(origin.check_edge_origin(public, "edge").is_err());
 
     origin.public_origin = "https://gateway.example.com".into();
-    origin
-        .as_view()
-        .check_https_proxy(public, "https proxy")
-        .unwrap();
+    origin.check_edge_origin(public, "edge").unwrap();
+
+    // Edge-fronted origins fail closed on any trusted proxy IP/CIDR, from env or file settings.
+    for (key, value) in [
+        (model::env::TRUSTED_PROXY_IPS, "10.0.0.1"),
+        (model::env::TRUSTED_PROXY_CIDRS, "10.0.0.0/8"),
+    ] {
+        let env = EnvReader::new(|k| (k == key).then(|| value.to_owned()));
+        let mut probe = origin.clone();
+        assert!(probe.apply_env(&env, &[model::env::PUBLIC_ORIGIN]).is_err());
+    }
+    let mut file_ips = origin.clone();
+    file_ips.trusted_proxy_ips = vec!["10.0.0.1".parse().unwrap()];
+    assert!(file_ips.apply_env(&EnvReader::new(|_| None), &[]).is_err());
+    assert!(file_ips.check_edge_origin(lo, "edge").is_err());
+    let mut file_cidrs = origin.clone();
+    file_cidrs.trusted_proxy_cidrs = vec!["10.0.0.0/8".into()];
+    assert!(
+        file_cidrs
+            .apply_env(&EnvReader::new(|_| None), &[])
+            .is_err()
+    );
+    assert!(file_cidrs.check_edge_origin(lo, "edge").is_err());
+
     origin.public_origin = "https://gateway.example.com/path".into();
     assert!(origin.parse_origin(lo).is_err());
 

@@ -351,16 +351,15 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
   {{- $_ := set $paths .devicePath true -}}{{- $_ := set $claims .claimName true -}}
 {{- end -}}
 {{- if .Values.console.loopbackOnly -}}
-  {{- if or .Values.ingress.enabled .Values.auth.oidc.enabled .Values.auth.trustedProxyIPs .Values.auth.trustedProxyCIDRs (empty .Values.auth.bootstrapAdminPasswordEnv) (not (regexMatch "^http://127[.]0[.]0[.]1(:[0-9]+)?/?$" .Values.auth.publicOrigin)) }}{{ fail "loopback console requires a local bootstrap admin, HTTP 127.0.0.1 origin, and no Ingress, OIDC or trusted proxies" }}{{ end -}}
+  {{- if or .Values.ingress.enabled .Values.auth.oidc.enabled (empty .Values.auth.bootstrapAdminPasswordEnv) (not (regexMatch "^http://127[.]0[.]0[.]1(:[0-9]+)?/?$" .Values.auth.publicOrigin)) }}{{ fail "loopback console requires a local bootstrap admin, HTTP 127.0.0.1 origin, and no Ingress or OIDC" }}{{ end -}}
 {{- else -}}
-  {{- if or (not (hasPrefix "https://" .Values.auth.publicOrigin)) (and (empty .Values.auth.trustedProxyIPs) (empty .Values.auth.trustedProxyCIDRs)) }}{{ fail "non-loopback console/gateways require HTTPS auth.publicOrigin and explicit trustedProxyIPs or trustedProxyCIDRs" }}{{ end -}}
+  {{- if not (hasPrefix "https://" .Values.auth.publicOrigin) }}{{ fail "non-loopback console/gateways require HTTPS auth.publicOrigin" }}{{ end -}}
 {{- end -}}
 {{- if .Values.webdav.enabled -}}
-  {{- if .Values.console.loopbackOnly }}{{ fail "webdav requires non-loopback HTTPS publicOrigin and trusted proxy networks" }}{{ end -}}
+  {{- if .Values.console.loopbackOnly }}{{ fail "webdav requires a non-loopback HTTPS publicOrigin" }}{{ end -}}
 {{- end -}}
 {{- if .Values.registry.enabled -}}
   {{- if not .Values.auth.oidc.enabled }}{{ fail "registry requires external OIDC" }}{{ end -}}
-  {{- if and (empty .Values.registry.trustedProxyIPs) (empty .Values.registry.trustedProxyCIDRs) }}{{ fail "registry requires explicit actual TLS proxy peers" }}{{ end -}}
   {{- $registryOrigin := urlParse .Values.registry.publicOrigin -}}
   {{- if or (ne (get $registryOrigin "scheme") "https") (not (has (get $registryOrigin "path") (list "" "/"))) }}{{ fail "registry.publicOrigin requires HTTPS root origin" }}{{ end -}}
   {{- if gt (add (int .Values.registry.requestTimeoutSeconds) 2) (int .Values.registry.drainTimeoutSeconds) }}{{ fail "registry.drainTimeoutSeconds must exceed registry.requestTimeoutSeconds by at least 2" }}{{ end -}}
@@ -395,9 +394,7 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
   {{- $origin := urlParse .Values.auth.publicOrigin -}}
   {{- if or (ne (get $origin "scheme") "https") (ne (get $origin "hostname") .Values.ingress.consoleHost) (not (has (get $origin "path") (list "" "/"))) }}{{ fail "auth.publicOrigin must be the HTTPS root origin of ingress.consoleHost" }}{{ end -}}
   {{- if and .Values.s3.enabled (eq .Values.ingress.consoleHost .Values.ingress.s3Host) }}{{ fail "Ingress console and S3 hosts must be distinct" }}{{ end -}}
-  {{- $trusted := not (empty .Values.auth.trustedProxyCIDRs) -}}
-  {{- range .Values.auth.trustedProxyIPs }}{{- if not (has . (list "127.0.0.1" "::1")) }}{{- $trusted = true -}}{{ end }}{{ end -}}
-  {{- if not $trusted }}{{ fail "Ingress requires actual trusted TLS proxy IPs/CIDRs; loopback defaults do not trust ingress Pods" }}{{ end -}}
+  {{- if empty .Values.ingress.trustedOuterCIDRs }}{{ fail "Ingress requires ingress.trustedOuterCIDRs covering the Ingress controller Pods (gamja-edge outer hop)" }}{{ end -}}
   {{- range $annotation := list "nginx.ingress.kubernetes.io/rewrite-target" "ingress.kubernetes.io/rewrite-target" "nginx.ingress.kubernetes.io/upstream-vhost" "haproxy.org/path-rewrite" -}}
     {{- if hasKey $.Values.ingress.annotations $annotation }}{{ fail "Ingress Host/path rewrite annotations break S3 SigV4 and are not supported" }}{{ end -}}
   {{- end -}}

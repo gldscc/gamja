@@ -35,7 +35,6 @@ struct HttpRuntime {
     ingress: Option<Arc<Semaphore>>,
     credits: Option<Arc<contracts::admission::Credits>>,
     middleware: Option<Arc<dyn HttpMiddleware>>,
-    trusted_proxy: auth::http::front_door::TrustedProxy,
     timeout: Duration,
     window: usize,
 }
@@ -157,24 +156,12 @@ fn build_http_runtime(
                     .min(cfg.limits.max_active_requests),
             ))
         });
-    let trusted_proxy = auth::http::front_door::TrustedProxy::parse(
-        cfg.security.trusted_proxy_ips.clone(),
-        &cfg.security.trusted_proxy_cidrs,
-        "invalid S3 trusted proxy CIDR",
-    )
-    .unwrap_or_else(|_| {
-        auth::http::front_door::TrustedProxy::new(
-            cfg.security.trusted_proxy_ips.clone(),
-            Vec::new(),
-        )
-    });
     HttpRuntime {
         service,
         requests,
         ingress,
         credits: cfg.admission.node_credits.clone(),
         middleware,
-        trusted_proxy,
         timeout: cfg.limits.request_timeout,
         window: cfg.limits.stream_buffer_bytes * cfg.limits.stream_buffer_count,
     }
@@ -236,9 +223,9 @@ async fn handle_http_request(
     if let Some(io) = &request_io {
         token.hold_io(io.clone());
     }
-    let transport_meta = runtime
-        .trusted_proxy
-        .resolve_transport(peer_ip, request.headers(), false);
+    // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge` peer; any
+    // other admitted peer (e.g. `GatewayFunction`) resolves to its TLS socket address.
+    let transport_meta = gateway_kit::http::forwarded::request_edge_transport(&request, peer_ip);
     request.extensions_mut().insert(transport_meta);
     let call = runtime.service.call(request.map(Body::from));
     let scope = decision.scope;

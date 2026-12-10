@@ -446,7 +446,7 @@ mod mtls_tests {
 
     #[cfg(feature = "sigv4")]
     #[tokio::test]
-    async fn h2_mtls_authority_without_host_passes_sigv4_trusted_proxy_and_origin_guard() {
+    async fn h2_mtls_authority_without_host_passes_sigv4_edge_transport_and_origin_guard() {
         use crate::sigv4::{GatewaySigV4Authorizer, QuarantineMode};
         use auth::{
             Authority, Config,
@@ -517,7 +517,7 @@ mod mtls_tests {
                         // 1. OriginGuard Host check succeeds using :authority-normalized Host.
                         guard.verify_host(req.headers()).unwrap();
 
-                        // 2. TrustedProxy trusts PeerRole::Edge cryptographically without IP allowlist.
+                        // 2. Forwarded-trust SSOT trusts PeerRole::Edge cryptographically (no IP allowlist).
                         let transport = authz.resolve_edge_transport(
                             Some(peer.ip()),
                             Some(&principal),

@@ -24,7 +24,7 @@ use sha2::Digest;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -39,7 +39,7 @@ pub struct TestAuth;
 impl Authorizer for TestAuth {
     async fn authorize(
         &self,
-        _: IpAddr,
+        _: &registry::ClientPeer,
         h: &http::HeaderMap,
         repo: Option<&str>,
         act: Action,

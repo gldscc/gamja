@@ -9,7 +9,6 @@ pub use domains::{
 
 use crate::authz::AuthzConfig;
 use model::Result;
-use std::net::IpAddr;
 
 pub struct Config {
     pub network: AuthNetworkConfig,
@@ -48,10 +47,6 @@ impl Config {
         self.providers
             .validate(self.network.allow_insecure_loopback)
     }
-
-    pub(crate) fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
-        self.network.accepts_transport(peer, forwarded_proto)
-    }
 }
 
 #[cfg(test)]
@@ -61,13 +56,8 @@ mod tests {
 
     #[test]
     fn auth_config_domain_sub_configs_validate_and_compose() {
-        let mut net = AuthNetworkConfig::new("https://console.example.com").unwrap();
-        net.trusted_proxy_ips
-            .push("10.0.0.1".parse::<IpAddr>().unwrap());
+        let net = AuthNetworkConfig::new("https://console.example.com").unwrap();
         net.validate().unwrap();
-        assert!(net.trusts_proxy("10.0.0.1".parse().unwrap()));
-        assert!(net.accepts_transport("10.0.0.1".parse().unwrap(), Some("https")));
-        assert!(!net.accepts_transport("10.0.0.1".parse().unwrap(), Some("http")));
 
         let mut limits = AuthSessionLimits::default();
         limits.validate().unwrap();

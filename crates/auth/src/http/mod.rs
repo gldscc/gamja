@@ -1,5 +1,7 @@
 //! Bounded HTTP/1 management, OIDC/SAML/SCIM, static-key, STS, and WebDAV endpoint.
-//! TLS terminates at an explicit trusted proxy.
+//! Embedding gateways resolve the client [`front_door::FrontDoorTransport`] (forwarded headers are
+//! trusted only from verified `PeerRole::Edge` mTLS peers via `gateway_kit::http::forwarded`);
+//! the standalone [`Authority::serve`] listener is loopback-only plaintext.
 //!
 //! All `/console/*` and `/console/api/*` Console UI & user-storage handlers live in `apps/console`
 //! so stateless gateways (`gw-s3`, `gw-table`, `gw-sqs`, `gw-rdb`, `gw-registry`, `gw-webdav`,
@@ -25,6 +27,7 @@ pub use wire::text_plain_response;
 
 use crate::Authority;
 use bytes::Bytes;
+use front_door::FrontDoorTransport;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -84,13 +87,9 @@ impl Authority {
         address: SocketAddr,
         shutdown_timeout: Duration,
     ) -> Result<RunningServer> {
-        if !address.ip().is_loopback()
-            && (self.config.network.public_origin.scheme() != "https"
-                || (self.config.network.trusted_proxy_ips.is_empty()
-                    && self.config.network.trusted_proxy_cidrs.is_empty()))
-        {
+        if !address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "nonloopback authority listener requires HTTPS origin and trusted proxy networks"
+                "standalone authority listener is loopback-only; serve it behind gamja-edge mTLS"
                     .into(),
             ));
         }
@@ -113,7 +112,12 @@ impl Authority {
                                 let authority = authority.clone();
                                 async move {
                                     Ok::<_, Infallible>(
-                                        authority.handle_http_request(request, peer.ip()).await,
+                                        authority
+                                            .handle_http_request(
+                                                request,
+                                                FrontDoorTransport::direct_plaintext(peer.ip()),
+                                            )
+                                            .await,
                                     )
                                 }
                             });
@@ -152,9 +156,14 @@ impl Authority {
 
     /// Dispatch a single HTTP/1.1 request in-process with identical transport, admission,
     /// per-route deadline, CSRF, Origin, IAM, and security-header semantics as [`Self::serve`].
-    pub async fn handle_http_request(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    /// `transport` is the caller-resolved client transport; it must be HTTPS or loopback.
+    pub async fn handle_http_request(
+        &self,
+        request: Request<Incoming>,
+        transport: FrontDoorTransport,
+    ) -> HttpReply {
         let timeout = Self::request_timeout(request.uri().path());
-        tokio::time::timeout(timeout, self.handle(request, peer))
+        tokio::time::timeout(timeout, self.handle(request, transport))
             .await
             .unwrap_or_else(|_| boxed_reply(text(503, "request deadline exceeded")))
     }
@@ -163,22 +172,26 @@ impl Authority {
     pub async fn handle_buffered_http_request(
         &self,
         request: Request<Full<Bytes>>,
-        peer: IpAddr,
+        transport: FrontDoorTransport,
     ) -> Response<Full<Bytes>> {
         let timeout = Self::request_timeout(request.uri().path());
-        tokio::time::timeout(timeout, self.handle_buffered(request, peer))
+        tokio::time::timeout(timeout, self.handle_buffered(request, transport))
             .await
             .unwrap_or_else(|_| text(503, "request deadline exceeded"))
     }
 
-    async fn handle(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    async fn handle(&self, request: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
         if is_dav_path(request.uri().path()) {
-            return self.dav_response(request, peer).await;
+            return self.dav_response(request, transport).await;
         }
-        boxed_reply(self.handle_buffered(request, peer).await)
+        boxed_reply(self.handle_buffered(request, transport).await)
     }
 
-    async fn handle_buffered<B>(&self, request: Request<B>, peer: IpAddr) -> Response<Full<Bytes>>
+    async fn handle_buffered<B>(
+        &self,
+        request: Request<B>,
+        transport: FrontDoorTransport,
+    ) -> Response<Full<Bytes>>
     where
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
@@ -186,12 +199,12 @@ impl Authority {
         let Ok(_permit) = self.http_slots.clone().try_acquire_owned() else {
             return text(503, "busy");
         };
-        if !self.config.accepts_transport(
-            peer,
-            front_door::single_header(request.headers(), "x-forwarded-proto"),
-        ) {
+        let Ok(transport) = transport.require_https_or_loopback(true) else {
             return text(403, "untrusted transport");
-        }
+        };
+        let peer = transport
+            .source_ip
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         match self.route(request, peer).await {
             Ok(response) => response,
             Err(error) => {
@@ -232,11 +245,10 @@ impl Authority {
                 .handle_static_key_route(&method, &path, &cookie, &csrf, request)
                 .await;
         }
-        let client_peer = self.trusted_proxy().client_ip(peer, request.headers());
         self.handle_auth_route(
             request,
             routes::AuthRouteContext {
-                peer: client_peer,
+                peer,
                 method: &method,
                 path: &path,
                 query: &query,

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 const STREAMS: usize = 8;
 
-fn ecr_request(key: &Key, op: &str, payload: &Value) -> Request<Full<Bytes>> {
+pub(super) fn ecr_request(key: &Key, op: &str, payload: &Value) -> Request<Full<Bytes>> {
     let body = serde_json::to_vec(payload).unwrap();
     let date = model::time::format_amz_date(model::time::now_secs());
     let hash = sha256_hex(&body);
@@ -86,12 +86,9 @@ async fn ecr(sender: &mut SendRequest<Full<Bytes>>, key: &Key, op: &str, payload
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_h2_multiplexes_oci_v2_push_pull_and_ecr_sigv4_streams() -> Result<()> {
-    // The gateway trusts the edge's loopback hop for `X-Forwarded-*`, as production trusts the
-    // edge pod CIDR; the client is the outer TLS-terminating ingress.
-    let h = Harness::start_with(|cfg| {
-        cfg.origin.trusted_proxy_cidrs = vec!["127.0.0.1/32".to_owned()];
-    })
-    .await?;
+    // The gateway trusts `X-Forwarded-*` only because the edge dials it as a verified
+    // `PeerRole::Edge` mTLS peer (no proxy IP/CIDR trust); the client is the outer ingress.
+    let h = Harness::start().await?;
     let key = h
         .key(
             "ecr-edge",

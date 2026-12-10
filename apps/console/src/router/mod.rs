@@ -54,19 +54,18 @@ use crate::{
         error_mapper::{ApiResult, ConsoleErrorMapper},
     },
 };
-use auth::{Authority, http::HttpReply};
-use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
+use auth::{
+    Authority,
+    http::{HttpReply, front_door::FrontDoorTransport},
+};
+use gateway_kit::http::{
+    ClusterTlsSlot, HttpServerConfig, PeerRole, forwarded::request_edge_transport, serve_api_http,
+};
 use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use ipnet::IpNet;
 use model::{Error, Result};
-use std::{
-    future::Future,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 use codec::{
@@ -87,8 +86,6 @@ const CONSOLE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct RouterConfig {
     pub public_origin: String,
-    pub trusted_proxy_ips: Vec<IpAddr>,
-    pub trusted_proxy_cidrs: Vec<IpNet>,
     /// Canonical gateway security-sync freshness tracker shared with the `security-sync` task.
     /// It starts at `0` (never synced), so authenticated requests fail closed until the first
     /// successful quarantine + revocation + authz-epoch pass and again once the pass is staler
@@ -105,22 +102,11 @@ impl RouterConfig {
                 .public_origin
                 .origin()
                 .ascii_serialization(),
-            trusted_proxy_ips: cfg.trusted_proxy_ips.clone(),
-            trusted_proxy_cidrs: auth_cfg.network.trusted_proxy_cidrs,
             security_sync: Arc::new(gateway_kit::security::SecuritySyncTracker::new(
                 0,
                 gateway_kit::security::DEFAULT_SECURITY_MAX_STALENESS_MS,
             )),
         })
-    }
-
-    fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
-        auth::http::front_door::TrustedProxy::accepts_transport_for(
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-            peer,
-            forwarded_proto,
-        )
     }
 }
 
@@ -144,9 +130,14 @@ impl ConsoleHttpServer {
 }
 
 /// One console surface (user portal or admin console) served by the shared accept loop.
+/// `transport` is resolved by the forwarded-trust SSOT: `X-Forwarded-*` is honored only from
+/// the verified `PeerRole::Edge` mTLS peer (`edge-control` / `edge-data`).
 pub(super) trait SurfaceRouter: Send + Sync + 'static {
-    fn route(&self, req: Request<Incoming>, peer: IpAddr)
-    -> impl Future<Output = HttpReply> + Send;
+    fn route(
+        &self,
+        req: Request<Incoming>,
+        transport: FrontDoorTransport,
+    ) -> impl Future<Output = HttpReply> + Send;
 }
 
 /// Bind `bind` and serve `build(stopping)` as HTTP/2 (`h2`) + HTTP/1.1 over hot-reloadable
@@ -178,7 +169,10 @@ where
             let ctx = Arc::clone(&ctx);
             async move {
                 match peer {
-                    Some(peer) => ctx.route(req, peer.ip()).await,
+                    Some(peer) => {
+                        let transport = request_edge_transport(&req, Some(peer.ip()));
+                        ctx.route(req, transport).await
+                    }
                     None => not_found_reply(),
                 }
             }
@@ -201,10 +195,10 @@ fn not_found_reply() -> HttpReply {
     into_http_reply(boxed_text(404, "not found"))
 }
 
-/// Reject requests arriving over an untrusted transport (`403`).
-fn reject_untrusted_transport(cfg: &RouterConfig, req: &Request<Incoming>, peer: IpAddr) -> bool {
-    let forwarded_proto = auth::http::front_door::single_header(req.headers(), "x-forwarded-proto");
-    !cfg.accepts_transport(peer, forwarded_proto)
+/// Reject requests arriving over an untrusted transport (`403`): only HTTPS via the verified
+/// Edge hop (or direct mTLS) or a loopback fixture is admitted.
+fn reject_untrusted_transport(transport: FrontDoorTransport) -> bool {
+    transport.require_https_or_loopback(true).is_err()
 }
 
 /// Enforce the static IAM route requirement for an already-authenticated caller; unknown

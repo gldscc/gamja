@@ -35,7 +35,6 @@ hyper-util = { workspace = true, features = ["tokio"] }
 http.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
-ipnet.workspace = true
 ring.workspace = true
 parking_lot.workspace = true
 

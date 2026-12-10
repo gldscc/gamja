@@ -12,6 +12,7 @@ use transport::{BootstrapConfig, BootstrapSettings};
 
 #[path = "defaults/edge_origin.rs"]
 mod edge_origin;
+pub use edge_origin::reject_trusted_proxies;
 
 /// Default Prometheus metrics / health-probe port (`127.0.0.1:9090`).
 pub const DEFAULT_METRICS_PORT: u16 = 9090;
@@ -308,34 +309,6 @@ where
         Ok(())
     }
 
-    /// Apply `GAMJA_TRUSTED_PROXY_IPS` and `GAMJA_TRUSTED_PROXY_CIDRS` overrides.
-    pub fn apply_trusted_proxy_env(
-        &self,
-        trusted_proxy_ips: &mut Vec<IpAddr>,
-        trusted_proxy_cidrs: &mut Vec<String>,
-    ) -> Result<()> {
-        self.set_csv_mapped(env::TRUSTED_PROXY_IPS, trusted_proxy_ips, |s| {
-            s.parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS".into()))
-        })?;
-        self.set_csv(env::TRUSTED_PROXY_CIDRS, trusted_proxy_cidrs);
-        Ok(())
-    }
-
-    /// Apply `origin_keys`, `GAMJA_ALLOW_INSECURE_LOOPBACK`, and trusted proxy env overrides.
-    pub fn apply_origin_security_env(
-        &self,
-        origin_keys: &[&str],
-        public_origin: &mut String,
-        allow_insecure_loopback: &mut bool,
-        trusted_proxy_ips: &mut Vec<IpAddr>,
-        trusted_proxy_cidrs: &mut Vec<String>,
-    ) -> Result<()> {
-        self.set_str_any(origin_keys, public_origin);
-        self.set_bool(env::ALLOW_INSECURE_LOOPBACK, allow_insecure_loopback)?;
-        self.apply_trusted_proxy_env(trusted_proxy_ips, trusted_proxy_cidrs)
-    }
-
     /// Apply `GAMJA_DRAIN_TIMEOUT_SECS` and `GAMJA_AGENT_WAIT_SECS` overrides.
     pub fn apply_drain_and_agent_wait(
         &self,
@@ -445,50 +418,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_proxy_ips_preserve_override_and_error_behavior() -> Result<()> {
-        let default_ips: Vec<IpAddr> = vec![Ipv4Addr::LOCALHOST.into()];
-        let default_cidrs = vec!["192.0.2.0/24".to_owned()];
-        for (raw, expected) in [
-            (None, default_ips.as_slice()),
-            (Some(" \t "), default_ips.as_slice()),
-            (Some(" , , "), &[][..]),
-            (
-                Some(" 192.0.2.1, , 2001:db8::1,\u{2003}192.0.2.1, "),
-                &[
-                    "192.0.2.1".parse().unwrap(),
-                    "2001:db8::1".parse().unwrap(),
-                    "192.0.2.1".parse().unwrap(),
-                ],
-            ),
-        ] {
-            let env = EnvReader::new(|key| match key {
-                env::TRUSTED_PROXY_IPS => raw.map(str::to_owned),
-                _ => None,
-            });
-            let mut ips = default_ips.clone();
-            let mut cidrs = default_cidrs.clone();
-            env.apply_trusted_proxy_env(&mut ips, &mut cidrs)?;
-            assert_eq!(ips, expected, "input {raw:?}");
-            assert_eq!(cidrs, default_cidrs);
-        }
-
-        let env = EnvReader::new(|key| match key {
-            env::TRUSTED_PROXY_IPS => Some("192.0.2.1, invalid-ip, 2001:db8::1".into()),
-            env::TRUSTED_PROXY_CIDRS => Some("198.51.100.0/24".into()),
-            _ => None,
-        });
-        let mut ips = default_ips.clone();
-        let mut cidrs = default_cidrs.clone();
-        assert!(matches!(
-            env.apply_trusted_proxy_env(&mut ips, &mut cidrs),
-            Err(Error::InvalidArgument(msg)) if msg == "invalid GAMJA_TRUSTED_PROXY_IPS"
-        ));
-        assert_eq!(ips, default_ips);
-        assert_eq!(cidrs, default_cidrs);
-        Ok(())
-    }
-
-    #[test]
     fn insert_u64_map_keeps_prior_inserts_and_reports_the_first_error() -> Result<()> {
         let env = EnvReader::new(|key| match key {
             "BLANK" => Some(" \t ".into()),
@@ -571,8 +500,6 @@ mod tests {
             "A_NUM" => Some(" 42 ".into()),
             "A_BOOL" => Some("Yes".into()),
             env::METRICS_BIND => Some("disabled".into()),
-            env::TRUSTED_PROXY_IPS => Some("127.0.0.1, ::1".into()),
-            env::TRUSTED_PROXY_CIDRS => Some("10.0.0.0/8, , 192.168.0.0/16".into()),
             "MAP" => Some("b1 = 10, b2=20".into()),
             "BAD_NUM" => Some("abc".into()),
             "BAD_BOOL" => Some("maybe".into()),
@@ -582,38 +509,15 @@ mod tests {
             (env.get("A_STR").as_deref(), env.get("A_EMPTY")),
             (Some("hello"), None)
         );
-        let (mut num, mut flag, mut metrics, mut ips, mut cidrs, mut map) = (
-            0usize,
-            false,
-            default_metrics_bind(),
-            vec![],
-            vec![],
-            BTreeMap::new(),
-        );
+        let (mut num, mut flag, mut metrics, mut map) =
+            (0usize, false, default_metrics_bind(), BTreeMap::new());
         env.set_parsed("A_NUM", &mut num, "bad")?;
         env.set_bool("A_BOOL", &mut flag)?;
         env.set_metrics_bind(&mut metrics)?;
-        env.apply_trusted_proxy_env(&mut ips, &mut cidrs)?;
         env.insert_u64_map("MAP", &mut map, "fmt", "id")?;
         assert_eq!(
-            (
-                num,
-                flag,
-                metrics,
-                ips.len(),
-                cidrs,
-                map.get("b1"),
-                map.get("b2")
-            ),
-            (
-                42,
-                true,
-                None,
-                2,
-                vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
-                Some(&10),
-                Some(&20)
-            )
+            (num, flag, metrics, map.get("b1"), map.get("b2")),
+            (42, true, None, Some(&10), Some(&20))
         );
         assert!(matches!(
             env.parse::<u64>("BAD_NUM", "bad"),

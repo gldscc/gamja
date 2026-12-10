@@ -26,8 +26,6 @@ pub struct S3SecurityConfig {
     pub notification_sink: Option<Arc<dyn crate::notification::SqsEventDispatcher>>,
     pub function_dispatcher: Option<Arc<dyn crate::notification::FunctionEventDispatcher>>,
     pub sse_kms: Option<Arc<dyn crate::SseKmsPort>>,
-    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
-    pub trusted_proxy_cidrs: Vec<String>,
 }
 
 impl S3SecurityConfig {
@@ -40,8 +38,6 @@ impl S3SecurityConfig {
             notification_sink: None,
             function_dispatcher: None,
             sse_kms: None,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
         }
     }
 }
@@ -129,11 +125,7 @@ impl Config {
 }
 
 pub(super) fn validate(config: &Config, internal: bool) -> Result<()> {
-    validate_limits(config, internal)?;
-    for cidr in &config.security.trusted_proxy_cidrs {
-        contracts::authz::CidrBlock::parse(cidr)?;
-    }
-    Ok(())
+    validate_limits(config, internal)
 }
 
 fn validate_limits(config: &Config, internal: bool) -> Result<()> {

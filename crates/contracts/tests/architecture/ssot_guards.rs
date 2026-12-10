@@ -4487,7 +4487,7 @@ fn scan_wave11b_auth_gateway_crypto_source(rel: &str, content: &str) -> Vec<Stri
             && trimmed.contains("secure_transport: Some(false)")
         {
             violations.push(format!(
-                "{rel}:{line_no}: hardcoded `secure_transport: Some(false)` in `gw-table` (resolve via `gateway_kit::security::TrustedProxy::resolve_transport`)"
+                "{rel}:{line_no}: hardcoded `secure_transport: Some(false)` in `gw-table` (resolve via `gateway_kit::http::forwarded::resolve_edge_transport`)"
             ));
         }
     }
@@ -8575,4 +8575,62 @@ fn no_client_supplied_table_id_derivations() {
         "probe",
     );
     assert_eq!(hits.len(), 1, "{hits:?}");
+}
+
+/// Purged proxy IP/CIDR forwarded-header trust (#989): edge-fronted gateways honor
+/// `X-Forwarded-*` only from verified `PeerRole::Edge` peers via `gateway_kit::http::forwarded`.
+const PURGED_CIDR_FORWARDED_TRUST: &[&str] = &[
+    "TrustedProxy",
+    "trusts_peer_slices",
+    "accepts_transport_for",
+    "verify_transport_or_loopback",
+    "verify_host_and_resolve_transport",
+    "is_trusted_edge_principal",
+    "apply_trusted_proxy_env",
+    "apply_origin_security_env",
+    "validate_proxy_exposure",
+    "check_https_proxy",
+];
+
+fn scan_purged_cidr_forwarded_trust(rel: &str, content: &str) -> Vec<String> {
+    scan_forbidden_identifiers(
+        rel,
+        content,
+        PURGED_CIDR_FORWARDED_TRUST,
+        "proxy IP/CIDR forwarded trust is hard-cut; use `gateway_kit::http::forwarded`",
+    )
+}
+
+#[test]
+fn forwarded_header_trust_is_edge_pinned_ssot() {
+    let synthetic = "use auth::http::front_door::TrustedProxy;\n// TrustedProxy in a comment\n";
+    assert_eq!(
+        scan_purged_cidr_forwarded_trust("apps/demo/src/lib.rs", synthetic).len(),
+        1
+    );
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_purged_cidr_forwarded_trust(&rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "CIDR forwarded-trust violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
 }

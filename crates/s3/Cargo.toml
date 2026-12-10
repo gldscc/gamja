@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-gateway-kit = { path = "../gateway-kit", features = ["http-mtls"] }
+gateway-kit = { path = "../gateway-kit", features = ["authority", "http-mtls"] }
 auth = { path = "../auth" }
 contracts = { path = "../contracts", features = ["object", "control", "async-admission", "sqs", "table"] }
 model = { path = "../model" }

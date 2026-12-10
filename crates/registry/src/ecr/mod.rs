@@ -10,10 +10,11 @@ pub use types::{
     LayerFailure,
 };
 
+use crate::ClientPeer;
 use crate::{Action, EcrAuthzRequest, server::Gateway, wire::Reply};
 use hyper::{Request, body::Body as _, body::Incoming};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{net::IpAddr, sync::Arc};
+use std::sync::Arc;
 use types::{
     BatchCheckLayerAvailabilityReq, BatchDeleteImageReq, BatchGetImageReq, CreateRepositoryReq,
     DeleteRepositoryReq, DescribeImagesReq, DescribeRepositoriesReq, GetAuthorizationTokenReq,
@@ -41,7 +42,7 @@ pub trait EcrHook: Send + Sync {
     /// payload) and mint registry login tokens bound to the verified caller session.
     async fn get_authorization_token(
         &self,
-        _peer: IpAddr,
+        _peer: &ClientPeer,
         _headers: &http::HeaderMap,
         _body: &[u8],
         _registry_ids: Option<&[String]>,
@@ -102,7 +103,7 @@ pub(crate) async fn handle(
     gateway: &Gateway,
     action: &str,
     request: Request<Incoming>,
-    peer: IpAddr,
+    peer: &ClientPeer,
 ) -> Reply {
     match dispatch(gateway, action, request, peer).await {
         Ok(reply) => reply,
@@ -114,7 +115,7 @@ pub(crate) async fn handle(
 /// context for the authorized registry account.
 struct EcrCall<'a> {
     gateway: &'a Gateway,
-    peer: IpAddr,
+    peer: &'a ClientPeer,
     headers: &'a http::HeaderMap,
     operation: &'a str,
     body: &'a [u8],
@@ -171,7 +172,7 @@ async fn dispatch(
     gateway: &Gateway,
     action: &str,
     request: Request<Incoming>,
-    peer: IpAddr,
+    peer: &ClientPeer,
 ) -> Result<Reply, EcrError> {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;

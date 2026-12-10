@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Shared HTTP front-door trust primitives: trusted proxy peer/XFF resolution,
+//! Shared HTTP front-door trust primitives: resolved client transport admission,
 //! HTTP Basic/Bearer authorization header parsing, and Origin/Referer/Host/CSRF validation.
 
 use ::http::{
@@ -8,7 +8,6 @@ use ::http::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::SecretString;
-use ipnet::IpNet;
 use model::{Error, Result, crypto::ct_eq};
 use std::net::IpAddr;
 
@@ -26,7 +25,8 @@ pub fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     }
 }
 
-/// Resolved client transport metadata extracted via [`TrustedProxy`] for IAM
+/// Resolved client transport metadata (forwarded-trust SSOT:
+/// `gateway_kit::http::forwarded`) for IAM
 /// `aws:SourceIp` and `aws:SecureTransport` policy condition evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrontDoorTransport {
@@ -34,265 +34,28 @@ pub struct FrontDoorTransport {
     pub secure_transport: Option<bool>,
 }
 
-/// Trusted reverse-proxy peer set governing `X-Forwarded-*` transport and client IP resolution.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrustedProxy {
-    ips: Vec<IpAddr>,
-    cidrs: Vec<IpNet>,
-}
-
-impl TrustedProxy {
-    pub fn new(ips: Vec<IpAddr>, cidrs: Vec<IpNet>) -> Self {
-        Self { ips, cidrs }
-    }
-
-    pub fn parse(
-        ips: Vec<IpAddr>,
-        cidrs: &[String],
-        invalid_cidr_err: &'static str,
-    ) -> Result<Self> {
-        let parsed = cidrs
-            .iter()
-            .map(|c| {
-                c.parse()
-                    .map_err(|_| Error::InvalidArgument(invalid_cidr_err.into()))
-            })
-            .collect::<Result<Vec<IpNet>>>()?;
-        Ok(Self::new(ips, parsed))
-    }
-
-    pub fn from_slices(ips: &[IpAddr], cidrs: &[IpNet]) -> Self {
+impl FrontDoorTransport {
+    /// Transport of a direct plaintext socket peer (no mTLS principal, no forwarded headers).
+    pub const fn direct_plaintext(peer: IpAddr) -> Self {
         Self {
-            ips: ips.to_vec(),
-            cidrs: cidrs.to_vec(),
+            source_ip: Some(peer),
+            secure_transport: Some(false),
         }
     }
 
-    /// Return `true` iff `peer` matches an explicit trusted proxy IP or CIDR.
-    pub fn trusts_peer(&self, peer: IpAddr) -> bool {
-        Self::trusts_peer_slices(&self.ips, &self.cidrs, peer)
-    }
-
-    /// Return `true` iff `peer` matches `ips` or `cidrs`.
-    pub fn trusts_peer_slices(ips: &[IpAddr], cidrs: &[IpNet], peer: IpAddr) -> bool {
-        ips.contains(&peer) || cidrs.iter().any(|net| net.contains(&peer))
-    }
-
-    /// Accept direct loopback peers, or trusted proxies asserting `x-forwarded-proto: https`.
-    pub fn accepts_transport_for(
-        ips: &[IpAddr],
-        cidrs: &[IpNet],
-        peer: IpAddr,
-        forwarded_proto: Option<&str>,
-    ) -> bool {
-        if Self::trusts_peer_slices(ips, cidrs, peer) {
-            forwarded_proto.is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    /// Admit a credential-bearing request over this resolved transport: HTTPS (a verified
+    /// `PeerRole::Edge` hop asserting `X-Forwarded-Proto: https`, or a direct cluster mTLS hop)
+    /// or, only when `allow_loopback`, a plaintext loopback client. Anything else is
+    /// [`Error::Unauthorized`]. Resolve the transport with
+    /// `gateway_kit::http::forwarded::resolve_edge_transport` (the forwarded-trust SSOT).
+    pub fn require_https_or_loopback(self, allow_loopback: bool) -> Result<Self> {
+        let loopback = self.source_ip.is_some_and(|ip| ip.is_loopback());
+        if self.secure_transport == Some(true) || (allow_loopback && loopback) {
+            Ok(self)
         } else {
-            peer.is_loopback()
+            Err(Error::Unauthorized)
         }
     }
-
-    /// Accept direct loopback peers, or trusted proxies asserting `x-forwarded-proto: https`.
-    pub fn accepts_transport(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
-        Self::accepts_transport_for(
-            &self.ips,
-            &self.cidrs,
-            peer,
-            single_header(headers, "x-forwarded-proto"),
-        )
-    }
-
-    /// Validate `Host` against `(expected_host, default_port)` and verify trusted HTTPS or
-    /// explicitly allowed loopback transport; returns `Ok(true)` when proxied over HTTPS.
-    pub fn verify_host_and_transport(
-        &self,
-        peer: IpAddr,
-        expected_host: &str,
-        default_port: u16,
-        allow_insecure_loopback: bool,
-        headers: &HeaderMap,
-    ) -> Result<bool> {
-        let host = single_header(headers, HOST.as_str())
-            .ok_or_else(|| Error::InvalidArgument("Host header is required".into()))?;
-        if !matches!(
-            (host_port(host, default_port), host_port(expected_host, default_port)),
-            (Some(actual), Some(expected)) if actual == expected
-        ) {
-            return Err(Error::InvalidArgument(
-                "Host does not match public origin".into(),
-            ));
-        }
-        let trusted = self.trusts_peer(peer);
-        let proxied_https = trusted && forwarded_proto_is_https(headers);
-        let https = if trusted {
-            proxied_https
-        } else {
-            allow_insecure_loopback
-                && peer.is_loopback()
-                && !headers.contains_key("x-forwarded-proto")
-        };
-        if !https {
-            return Err(Error::InvalidArgument(
-                "credentials require a trusted HTTPS transport".into(),
-            ));
-        }
-        Ok(proxied_https)
-    }
-
-    /// Validate `Host` and transport, returning [`FrontDoorTransport`] for IAM policy evaluation.
-    pub fn verify_host_and_resolve_transport(
-        &self,
-        peer: IpAddr,
-        expected_host: &str,
-        default_port: u16,
-        allow_insecure_loopback: bool,
-        headers: &HeaderMap,
-    ) -> Result<FrontDoorTransport> {
-        let secure_proxy = self.verify_host_and_transport(
-            peer,
-            expected_host,
-            default_port,
-            allow_insecure_loopback,
-            headers,
-        )?;
-        Ok(FrontDoorTransport {
-            source_ip: Some(self.client_ip(peer, headers)),
-            secure_transport: Some(secure_proxy),
-        })
-    }
-
-    /// Verify trusted HTTPS proxy or explicitly allowed direct loopback transport, returning
-    /// [`FrontDoorTransport`] (`aws:SourceIp` + `aws:SecureTransport`).
-    pub fn verify_transport_or_loopback(
-        &self,
-        peer: IpAddr,
-        headers: &HeaderMap,
-        allow_insecure_loopback: bool,
-    ) -> Result<FrontDoorTransport> {
-        let trusted = self.trusts_peer(peer);
-        if trusted {
-            if !forwarded_proto_is_https(headers) {
-                return Err(Error::Unauthorized);
-            }
-            return Ok(FrontDoorTransport {
-                source_ip: Some(self.client_ip(peer, headers)),
-                secure_transport: Some(true),
-            });
-        }
-        if allow_insecure_loopback
-            && peer.is_loopback()
-            && !headers.contains_key("x-forwarded-proto")
-        {
-            return Ok(FrontDoorTransport {
-                source_ip: Some(peer),
-                secure_transport: Some(false),
-            });
-        }
-        Err(Error::Unauthorized)
-    }
-
-    /// Resolve effective client `source_ip` (`X-Forwarded-For` right-to-left stripping trusted
-    /// proxy hops) and `aws:SecureTransport` (`X-Forwarded-Proto: https` when peer is a trusted
-    /// proxy, or `direct_tls` when the gateway terminated TLS directly).
-    ///
-    /// Untrusted peers can never spoof `X-Forwarded-For` or `X-Forwarded-Proto`: their headers
-    /// are ignored and `(peer, Some(direct_tls))` is returned verbatim.
-    pub fn resolve_transport(
-        &self,
-        peer: Option<IpAddr>,
-        headers: &HeaderMap,
-        direct_tls: bool,
-    ) -> FrontDoorTransport {
-        let Some(peer_ip) = peer else {
-            return FrontDoorTransport {
-                source_ip: None,
-                secure_transport: Some(direct_tls),
-            };
-        };
-        if !self.trusts_peer(peer_ip) {
-            return FrontDoorTransport {
-                source_ip: Some(peer_ip),
-                secure_transport: Some(direct_tls),
-            };
-        }
-        let source_ip = Some(self.client_ip(peer_ip, headers));
-        let secure_transport = Some(direct_tls || forwarded_proto_is_https(headers));
-        FrontDoorTransport {
-            source_ip,
-            secure_transport,
-        }
-    }
-
-    /// Return `true` iff `principal` is a cryptographically verified mTLS `PeerRole::Edge` proxy.
-    pub fn is_trusted_edge_principal(principal: Option<&pki::PeerPrincipal>) -> bool {
-        principal.is_some_and(|p| p.role == pki::PeerRole::Edge)
-    }
-
-    /// Resolve `aws:SourceIp` / `aws:SecureTransport` for an edge-fronted cluster mTLS listener.
-    ///
-    /// Forwarded headers are trusted ONLY from a verified `PeerRole::Edge` principal (no IP/CIDR
-    /// trust): the edge sanitizes `X-Forwarded-For` to exactly one end-client IP and sets
-    /// `X-Forwarded-Proto`. Any other peer (another mTLS role, or a loopback test listener) is
-    /// resolved from its socket address, with `secure_transport` reflecting the direct mTLS hop.
-    pub fn resolve_edge_transport(
-        peer: Option<IpAddr>,
-        principal: Option<&pki::PeerPrincipal>,
-        headers: &HeaderMap,
-    ) -> FrontDoorTransport {
-        if !Self::is_trusted_edge_principal(principal) {
-            return FrontDoorTransport {
-                source_ip: peer,
-                secure_transport: Some(principal.is_some()),
-            };
-        }
-        let forwarded = single_header(headers, "x-forwarded-for")
-            .filter(|v| !v.contains(','))
-            .and_then(|v| v.trim().parse::<IpAddr>().ok());
-        FrontDoorTransport {
-            source_ip: forwarded.or(peer),
-            secure_transport: Some(forwarded_proto_is_https(headers)),
-        }
-    }
-
-    /// Resolve the immediate client IP from `X-Forwarded-For` ONLY when `peer` is a trusted proxy.
-    ///
-    /// Untrusted direct peers cannot spoof `X-Forwarded-For`: their headers are ignored and `peer`
-    /// is returned verbatim. Trusted proxy chains are walked right-to-left, stripping known
-    /// trusted proxy hops until the first untrusted client address is found.
-    pub fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-        if !self.trusts_peer(peer) {
-            return peer;
-        }
-        self.client_ip_from_trusted_hop(peer, headers)
-    }
-
-    fn client_ip_from_trusted_hop(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-        let mut last_trusted = peer;
-        for value in headers.get_all("x-forwarded-for").iter().rev() {
-            let Ok(raw) = value.to_str() else {
-                return peer;
-            };
-            for part in raw.rsplit(',') {
-                let candidate = part.trim();
-                if candidate.is_empty() {
-                    continue;
-                }
-                let Ok(ip) = candidate.parse::<IpAddr>() else {
-                    return peer;
-                };
-                if !self.trusts_peer(ip) {
-                    return ip;
-                }
-                last_trusted = ip;
-            }
-        }
-        last_trusted
-    }
-}
-
-fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
-    single_header(headers, "x-forwarded-proto")
-        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
 /// Parsed HTTP `Authorization: Basic ...` credentials with redacted secret storage.
@@ -529,39 +292,6 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn trusted_proxy_ignores_spoofed_xff_from_untrusted_peers() {
-        let proxy_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-        let untrusted_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
-        let guard = TrustedProxy::new(vec![proxy_ip], vec!["10.244.0.0/16".parse().unwrap()]);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.77, 10.244.1.2"),
-        );
-
-        // Untrusted peer sending spoofed X-Forwarded-For gets its raw socket IP back.
-        assert_eq!(guard.client_ip(untrusted_peer, &headers), untrusted_peer);
-
-        // Trusted proxy strips trailing trusted hops and recovers the real untrusted client IP.
-        assert_eq!(
-            guard.client_ip(proxy_ip, &headers),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))
-        );
-
-        // Spoofed leftmost entry ahead of real client IP is NOT selected when walking right-to-left.
-        let mut spoofed_chain = HeaderMap::new();
-        spoofed_chain.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("1.2.3.4, 203.0.113.88, 10.244.1.2"),
-        );
-        assert_eq!(
-            guard.client_ip(proxy_ip, &spoofed_chain),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))
-        );
-    }
-
-    #[test]
     fn csrf_origin_guard_validates_origin_referer_host_and_csrf() {
         let guard = CsrfOriginGuard::new("https://console.example.test:8443/app").unwrap();
         assert_eq!(guard.public_origin(), "https://console.example.test:8443");
@@ -631,115 +361,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_transport_extracts_source_ip_and_secure_transport_safely() {
-        let proxy_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10));
-        let untrusted_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
-        let proxy = TrustedProxy::new(vec![proxy_ip], vec!["10.244.0.0/16".parse().unwrap()]);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("1.1.1.1, 203.0.113.55, 10.244.0.8"),
-        );
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-
-        // Trusted proxy resolves real client IP and aws:SecureTransport = true.
-        let resolved = proxy.resolve_transport(Some(proxy_ip), &headers, false);
-        assert_eq!(
-            resolved,
-            FrontDoorTransport {
-                source_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))),
-                secure_transport: Some(true),
-            }
-        );
-
-        // Untrusted peer cannot spoof XFF or X-Forwarded-Proto.
-        let spoofed = proxy.resolve_transport(Some(untrusted_peer), &headers, false);
-        assert_eq!(
-            spoofed,
-            FrontDoorTransport {
-                source_ip: Some(untrusted_peer),
-                secure_transport: Some(false),
-            }
-        );
-
-        // Duplicate X-Forwarded-Proto fails closed to false.
-        let mut dup_proto = headers.clone();
-        dup_proto.append("x-forwarded-proto", HeaderValue::from_static("http"));
-        assert_eq!(
-            proxy
-                .resolve_transport(Some(proxy_ip), &dup_proto, false)
-                .secure_transport,
-            Some(false)
-        );
-
-        // Direct TLS sets aws:SecureTransport = true even without proxy headers.
-        assert_eq!(
-            proxy
-                .resolve_transport(Some(untrusted_peer), &HeaderMap::new(), true)
-                .secure_transport,
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn edge_mtls_principal_trusts_forwarded_headers_without_ip_allowlist() {
-        let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
-        let edge = pki::PeerPrincipal {
-            fingerprint: [0x11; 16],
-            role: pki::PeerRole::Edge,
-            node_id: "edge-01".into(),
-        };
-        let agent = pki::PeerPrincipal {
-            fingerprint: [0x22; 16],
-            role: pki::PeerRole::Agent,
-            node_id: "agent-01".into(),
-        };
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.77"));
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-
-        assert!(TrustedProxy::is_trusted_edge_principal(Some(&edge)));
-        assert!(!TrustedProxy::is_trusted_edge_principal(Some(&agent)));
-        assert!(!TrustedProxy::is_trusted_edge_principal(None));
-
-        // Verified PeerRole::Edge is the only forwarded-header authority (no IP/CIDR trust).
-        assert_eq!(
-            TrustedProxy::resolve_edge_transport(Some(peer), Some(&edge), &headers),
-            FrontDoorTransport {
-                source_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))),
-                secure_transport: Some(true),
-            }
-        );
-
-        // Non-Edge mTLS roles cannot spoof XFF or X-Forwarded-Proto; their hop is direct mTLS.
-        assert_eq!(
-            TrustedProxy::resolve_edge_transport(Some(peer), Some(&agent), &headers),
-            FrontDoorTransport {
-                source_ip: Some(peer),
-                secure_transport: Some(true),
-            }
-        );
-
-        // A trusted-proxy IP/CIDR peer without an Edge principal is not trusted either.
+    fn transport_admission_requires_https_or_opt_in_loopback() {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let remote = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let https = FrontDoorTransport {
+            source_ip: Some(remote),
+            secure_transport: Some(true),
+        };
+        assert_eq!(https.require_https_or_loopback(false).unwrap(), https);
+        let plain_remote = FrontDoorTransport::direct_plaintext(remote);
+        assert!(plain_remote.require_https_or_loopback(true).is_err());
+        let plain_loopback = FrontDoorTransport::direct_plaintext(loopback);
+        assert!(plain_loopback.require_https_or_loopback(false).is_err());
         assert_eq!(
-            TrustedProxy::resolve_edge_transport(Some(loopback), None, &headers),
-            FrontDoorTransport {
-                source_ip: Some(loopback),
-                secure_transport: Some(false),
-            }
+            plain_loopback.require_https_or_loopback(true).unwrap(),
+            plain_loopback
         );
-
-        // An edge forwarding a multi-hop chain is not trusted for the client IP (edge sanitizes).
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("1.2.3.4, 203.0.113.77"),
-        );
-        assert_eq!(
-            TrustedProxy::resolve_edge_transport(Some(peer), Some(&edge), &headers).source_ip,
-            Some(peer)
-        );
+        let unknown = FrontDoorTransport::default();
+        assert!(unknown.require_https_or_loopback(true).is_err());
     }
 }

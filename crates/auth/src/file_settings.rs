@@ -89,8 +89,10 @@ pub struct ScimFileSettings {
     pub bearer_token_env: Option<String>,
 }
 
-/// Self-contained `[auth]` settings block carrying origin and trusted-proxy fields
-/// directly inside `[auth]` (`gw-s3`, `gw-table`).
+/// Self-contained `[auth]` settings block carrying origin fields directly inside `[auth]`
+/// (`gw-s3`, `gw-table`, `gw-sqs`, `gw-function`, `gw-rdb`). `trusted_proxy_ips` /
+/// `trusted_proxy_cidrs` exist only so `EnvReader::apply_edge_origin_env` can fail boot closed
+/// when they are set: edge-fronted gateways trust forwarded headers only from `PeerRole::Edge`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OriginAuthFileSettings {
@@ -118,13 +120,8 @@ impl Default for OriginAuthFileSettings {
 impl OriginAuthFileSettings {
     /// Validate and build a [`Config`] from this self-contained `[auth]` block.
     pub fn to_auth_config(&self) -> Result<Config> {
-        let network = AuthNetworkConfig::from_parts(
-            &self.public_origin,
-            self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-            None,
-        )?;
+        let network =
+            AuthNetworkConfig::from_parts(&self.public_origin, self.allow_insecure_loopback, None)?;
         build_auth_config_inner(network, AuthConfigParts::default())
     }
 }
@@ -467,14 +464,6 @@ mod tests {
                 .allowed_algorithms,
             vec![oidc::JwtAlgorithm::ES256]
         );
-        assert!(
-            OriginAuthFileSettings {
-                trusted_proxy_cidrs: vec!["not-a-cidr".into()],
-                ..Default::default()
-            }
-            .to_auth_config()
-            .is_err()
-        );
 
         let full = AuthFileSettings {
             bootstrap_admin_password: Some("console-test-password-123".into()),
@@ -549,22 +538,6 @@ mod tests {
 
     #[test]
     fn config_parse_errors_preserve_underlying_causes() -> Result<()> {
-        let cidr_err = AuthNetworkConfig::from_parts(
-            "http://127.0.0.1:8080",
-            true,
-            &[],
-            &["not-a-cidr".into()],
-            None,
-        )
-        .and_then(|net| AuthFileSettings::default().to_auth_config(net))
-        .err()
-        .expect("invalid CIDR must fail");
-        assert!(matches!(cidr_err, Error::InvalidArgument(_)));
-        assert!(
-            cidr_err.to_string().contains("invalid trusted proxy CIDR:"),
-            "{cidr_err}"
-        );
-
         let saml_cfg = SamlConfig {
             core: SamlCore::new("https://idp.example.com", "://bad-url"),
             idp_certificate_pem: String::new(),

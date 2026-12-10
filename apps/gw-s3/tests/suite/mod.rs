@@ -1,4 +1,5 @@
 mod edge;
+mod forwarded;
 mod shield_and_outbox;
 
 use crate::{S3GatewayConfig, S3GatewayNode, config::BootstrapSettings};
@@ -33,6 +34,8 @@ struct TestMtls {
     srv_key: Vec<u8>,
     edge_cert: Vec<u8>,
     edge_key: Vec<u8>,
+    function_cert: Vec<u8>,
+    function_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
 }
 
@@ -50,6 +53,22 @@ impl TestMtls {
     fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
         gateway_kit::http::ClusterTlsReloader::new()
             .install_material(&self.edge_cert, &self.edge_key, &self.ca)
+            .unwrap()
+    }
+
+    /// Admitted non-Edge `PeerRole::GatewayFunction` HTTP/1.1 client (`gw-function` -> `gw-s3`).
+    fn function_client(&self) -> transport::http_client::HttpClient {
+        gateway_kit::http::test_support::cluster_peer_http_client(
+            &self.function_cert,
+            &self.function_key,
+            &self.ca,
+        )
+    }
+
+    /// Admitted non-Edge `PeerRole::GatewayFunction` cluster TLS slot for HTTP/2 connections.
+    fn function_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
+        gateway_kit::http::ClusterTlsReloader::new()
+            .install_material(&self.function_cert, &self.function_key, &self.ca)
             .unwrap()
     }
 }
@@ -77,6 +96,7 @@ fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
     let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
+    let (function_cert, function_key) = issue(13, pki::PeerRole::GatewayFunction, "gw-function-1")?;
     let client_tls_dir = dir.join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
@@ -85,6 +105,8 @@ fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
         srv_key,
         edge_cert,
         edge_key,
+        function_cert,
+        function_key,
         client_tls_dir,
     })
 }
@@ -420,6 +442,8 @@ struct Harness {
     seed_auth: Arc<auth::Authority>,
     client: transport::http_client::HttpClient,
     edge_tls: gateway_kit::http::ClusterTlsSlot,
+    function_client: transport::http_client::HttpClient,
+    function_tls: gateway_kit::http::ClusterTlsSlot,
     outbox: Arc<MemAutoRag>,
     objects: Arc<PrincipalRecordingObjects>,
     tables: Arc<MemTable>,
@@ -473,6 +497,8 @@ impl Harness {
             seed_auth,
             client: mtls.edge_client(),
             edge_tls: mtls.edge_slot(),
+            function_client: mtls.function_client(),
+            function_tls: mtls.function_slot(),
             outbox,
             objects,
             tables,

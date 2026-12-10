@@ -47,15 +47,12 @@ impl ConsoleHttpHandler {
     pub(in crate::console_http) async fn handle_file_download(
         &self,
         request: Request<Incoming>,
-        peer: IpAddr,
+        transport: FrontDoorTransport,
     ) -> HttpReply {
         let Ok(_http) = self.authority.try_acquire_http_slot() else {
             return boxed_reply(text(503, "busy"));
         };
-        if !self.authority.accepts_transport(
-            peer,
-            front_door::single_header(request.headers(), "x-forwarded-proto"),
-        ) {
+        if transport.require_https_or_loopback(true).is_err() {
             return boxed_reply(text(403, "untrusted transport"));
         }
         match self.file_download(request).await {

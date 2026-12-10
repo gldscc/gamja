@@ -4,7 +4,7 @@ use crate::config::WebdavGatewayConfig;
 use auth::{
     authz::AuthzRequest,
     http::{
-        front_door::{CsrfOriginGuard, ParsedAuthorization, TrustedProxy},
+        front_door::{CsrfOriginGuard, FrontDoorTransport, ParsedAuthorization},
         is_dav_path,
         role_session::RoleSessionResolver,
         text_plain_response,
@@ -25,7 +25,6 @@ pub(crate) struct WebdavRoleGateway {
     dav: Arc<dyn DavService>,
     origin_guard: CsrfOriginGuard,
     allow_insecure_loopback: bool,
-    proxy: TrustedProxy,
     sync_tracker: Arc<SecuritySyncTracker>,
     requests: Arc<Semaphore>,
 }
@@ -37,11 +36,6 @@ impl WebdavRoleGateway {
         config: &WebdavGatewayConfig,
         sync_tracker: Arc<SecuritySyncTracker>,
     ) -> Result<Self> {
-        let proxy = TrustedProxy::parse(
-            config.trusted_proxy_ips.clone(),
-            &config.trusted_proxy_cidrs,
-            "invalid webdav proxy CIDR",
-        )?;
         let origin_guard = CsrfOriginGuard::new(&config.public_origin)
             .map_err(|_| Error::InvalidArgument("invalid webdav public_origin".into()))?;
         Ok(Self {
@@ -53,7 +47,6 @@ impl WebdavRoleGateway {
             dav,
             origin_guard,
             allow_insecure_loopback: config.allow_insecure_loopback,
-            proxy,
             sync_tracker,
             requests: Arc::new(Semaphore::new(32)),
         })
@@ -75,9 +68,9 @@ impl WebdavRoleGateway {
     pub(crate) async fn handle_role_dav(
         &self,
         request: Request<Incoming>,
-        peer: IpAddr,
+        transport: FrontDoorTransport,
     ) -> DavReply {
-        match self.handle_role_dav_inner(request, peer).await {
+        match self.handle_role_dav_inner(request, transport).await {
             Ok(resp) => resp,
             Err(Error::Unauthorized) => {
                 if self.sync_tracker.is_stale_configured(now_ms()) {
@@ -109,18 +102,14 @@ impl WebdavRoleGateway {
     async fn handle_role_dav_inner(
         &self,
         request: Request<Incoming>,
-        peer: IpAddr,
+        transport: FrontDoorTransport,
     ) -> Result<DavReply> {
         let permit = self
             .requests
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("WebDAV request limit reached".into()))?;
-        let transport = self.proxy.verify_transport_or_loopback(
-            peer,
-            request.headers(),
-            self.allow_insecure_loopback,
-        )?;
+        let transport = transport.require_https_or_loopback(self.allow_insecure_loopback)?;
         if self.sync_tracker.is_stale_configured(now_ms()) {
             return Err(Error::Unauthorized);
         }

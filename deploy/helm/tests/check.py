@@ -852,8 +852,6 @@ def main():
         },
         "auth": {
             "publicOrigin": "https://gamja.example.com",
-            "trustedProxyIPs": [],
-            "trustedProxyCIDRs": ["10.240.10.0/24"],
             "oidc": {"issuer": "https://idp.example.com", "clientSecretEnv": "GAMJA_OIDC_CLIENT_SECRET"},
             "authz": {"bootstrapConfigMap": "authz-bootstrap", "bootstrapFile": "bootstrap.json", "securityMaxStalenessSecs": 90},
         },
@@ -865,7 +863,6 @@ def main():
         "registry": {
             "enabled": True,
             "publicOrigin": "https://registry.example.com",
-            "trustedProxyCIDRs": ["10.240.10.0/24"],
         },
         "webdav": {"enabled": True},
         "table": {"enabled": True},
@@ -891,6 +888,7 @@ def main():
             "rdbDataHost": "rds-data.gamja.example.com",
             "idVaultHost": "id.gamja.example.com",
             "tlsSecretName": "gamja-tls",
+            "trustedOuterCIDRs": ["10.240.10.0/24"],
         },
         "networkPolicy": {
             "enabled": True,
@@ -1064,8 +1062,10 @@ def main():
 
     # 9. Main chart rejection matrix
     ingress_base = {
-        "ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "tls", "adminConsoleHost": "admin.gamja.example.invalid"},
-        "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]},
+        "ingress": {
+            "enabled": True, "className": "nginx", "tlsSecretName": "tls",
+            "adminConsoleHost": "admin.gamja.example.invalid", "trustedOuterCIDRs": ["10.240.10.0/24"],
+        },
     }
     invalid = [
         {"agent": {"replicaCount": 2}},
@@ -1086,7 +1086,13 @@ def main():
         {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
         {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
         {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},
+        # #989: proxy IP/CIDR trust is hard-cut; the schema rejects every legacy key.
+        {"auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]}},
+        {"auth": {"trustedProxyIPs": ["10.240.10.7"]}},
         {"auth": {"trustedProxyIPs": [], "trustedProxyCIDRs": []}},
+        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"]}},
+        {"registry": {"trustedProxyIPs": ["10.0.0.1"]}},
+        {**ingress_base, "ingress": {**ingress_base["ingress"], "trustedOuterCIDRs": []}},
         {"auth": {"publicOrigin": "http://127.0.0.1:8080"}},
         {"console": {"loopbackOnly": True}},
         {"console": {"loopbackOnly": True}, "webdav": {"enabled": True}},
@@ -1115,13 +1121,12 @@ def main():
         {**ingress_base, "ingress": {**ingress_base["ingress"], "consoleHost": "wrong.example.com"}},
         {**ingress_base, "ingress": {**ingress_base["ingress"], "s3Host": "gamja.example.invalid"}},
         {**ingress_base, "ingress": {**ingress_base["ingress"], "annotations": {"nginx.ingress.kubernetes.io/rewrite-target": "/"}}},
-        {"registry": {"enabled": True}},
-        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"]}, "auth": {"oidc": {"enabled": False}}},
-        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "manifestMemoryBytes": 8388608, "maxManifestBytes": 4194304}},
-        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxPatchBytes": 10737418240}},
-        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxSpoolBytes": 1024}},
+        {"registry": {"enabled": True}, "auth": {"oidc": {"enabled": False}}},
+        {"registry": {"enabled": True, "manifestMemoryBytes": 8388608, "maxManifestBytes": 4194304}},
+        {"registry": {"enabled": True, "maxPatchBytes": 10737418240}},
+        {"registry": {"enabled": True, "maxSpoolBytes": 1024}},
         {"idVault": {"enabled": True, "replicaCount": 2}},
-        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "spoolSizeLimit": "1Gi"}},
+        {"registry": {"enabled": True, "spoolSizeLimit": "1Gi"}},
         {"seccomp": {"ioUring": {"provisioner": "none"}}},
         {"seccomp": {"ioUring": {"provisioner": "daemonset", "kubeletRootDir": "var/lib/kubelet"}}},
     ]

@@ -7,7 +7,7 @@ use registry::ecr::{
     AuthorizationData, ECR_CONTENT_TYPE, ECR_TARGET_PREFIX, EcrError, EcrHook, EcrRequestContext,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 use tempfile::tempdir;
 
 struct CustomEcrContext {
@@ -49,7 +49,7 @@ impl EcrHook for CustomEcrHook {
 
     async fn get_authorization_token(
         &self,
-        _peer: IpAddr,
+        _peer: &registry::ClientPeer,
         _headers: &http::HeaderMap,
         _body: &[u8],
         _registry_ids: Option<&[String]>,

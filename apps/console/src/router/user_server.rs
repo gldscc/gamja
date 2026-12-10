@@ -9,12 +9,15 @@ use super::{
     user::{self, map_user_error_response},
 };
 use crate::{console_http::ConsoleHttpHandler, user_ops::UserOpsService};
-use auth::{Authority, http::HttpReply};
+use auth::{
+    Authority,
+    http::{HttpReply, front_door::FrontDoorTransport},
+};
 use gateway_kit::http::ClusterTlsSlot;
 use http::Request;
 use hyper::body::Incoming;
 use model::Result;
-use std::{net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 pub struct UserRouterParams {
     pub bind: SocketAddr,
@@ -85,8 +88,8 @@ pub(super) fn is_blocked_for_user(path: &str) -> bool {
 }
 
 impl SurfaceRouter for UserRouterState {
-    async fn route(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
-        if reject_untrusted_transport(&self.cfg, &req, peer) {
+    async fn route(&self, req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
+        if reject_untrusted_transport(transport) {
             return into_http_reply(super::boxed_text(403, "untrusted transport"));
         }
         let path = req.uri().path();
@@ -114,9 +117,9 @@ impl SurfaceRouter for UserRouterState {
             return into_http_reply(map_user_error_response(&err));
         }
         if to_console_http {
-            self.console_http.handle_http_request(req, peer).await
+            self.console_http.handle_http_request(req, transport).await
         } else {
-            self.authority.handle_http_request(req, peer).await
+            self.authority.handle_http_request(req, transport).await
         }
     }
 }

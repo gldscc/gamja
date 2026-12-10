@@ -258,7 +258,7 @@ pub fn build_http2_builder(tuning: &Http2Tuning) -> http2::Builder<TokioExecutor
 
 /// RFC 9113 §8.3.1 `:authority` -> `Host` normalizer for HTTP/2 requests.
 ///
-/// Guarantees 100% parity with HTTP/1.1 `Host`-based verifiers (SigV4, `TrustedProxy`,
+/// Guarantees 100% parity with HTTP/1.1 `Host`-based verifiers (SigV4, edge forwarded trust,
 /// `CsrfOriginGuard`, `s3s`, `dav-server`) while failing closed against host smuggling:
 /// - No-op for non-HTTP/2 requests.
 /// - Rejects duplicate `Host` headers with `400 Bad Request`.

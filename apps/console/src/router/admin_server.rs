@@ -26,14 +26,17 @@ use crate::{
 };
 use auth::{
     Authority,
-    http::{HttpReply, boxed_reply, front_door, gateway_denial, wire::request_cookie},
+    http::{
+        HttpReply, boxed_reply, front_door, front_door::FrontDoorTransport, gateway_denial,
+        wire::request_cookie,
+    },
 };
 use bytes::Bytes;
 use gateway_kit::http::ClusterTlsSlot;
 use http::{Method, Request, Response};
 use hyper::body::Incoming;
 use model::{Error, Result};
-use std::{net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 /// Admin Console shell mount point.
 const ADMIN_CONSOLE_ROOT: &str = "/console/";
@@ -132,8 +135,8 @@ pub(super) fn is_blocked_for_admin(path: &str) -> bool {
 }
 
 impl SurfaceRouter for AdminRouterState {
-    async fn route(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
-        if reject_untrusted_transport(&self.cfg, &req, peer) {
+    async fn route(&self, req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
+        if reject_untrusted_transport(transport) {
             return into_http_reply(boxed_text(403, "untrusted transport"));
         }
         let path = req.uri().path();
@@ -159,9 +162,9 @@ impl SurfaceRouter for AdminRouterState {
             return *reply;
         }
         if is_static_or_ops {
-            self.handle_static_or_operations(req, peer).await
+            self.handle_static_or_operations(req, transport).await
         } else {
-            self.authority.handle_http_request(req, peer).await
+            self.authority.handle_http_request(req, transport).await
         }
     }
 }
@@ -169,14 +172,15 @@ impl SurfaceRouter for AdminRouterState {
 impl AdminRouterState {
     /// Admin shell/assets and `POST /console/api/operations` with the same HTTP slot, transport,
     /// and Origin checks the relocated console handler enforced.
-    async fn handle_static_or_operations(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    async fn handle_static_or_operations(
+        &self,
+        req: Request<Incoming>,
+        transport: FrontDoorTransport,
+    ) -> HttpReply {
         let Ok(_permit) = self.authority.try_acquire_http_slot() else {
             return boxed_reply(auth::http::wire::text(503, "busy"));
         };
-        if !self.authority.accepts_transport(
-            peer,
-            front_door::single_header(req.headers(), "x-forwarded-proto"),
-        ) {
+        if reject_untrusted_transport(transport) {
             return boxed_reply(auth::http::wire::text(403, "untrusted transport"));
         }
         let result = tokio::time::timeout(Duration::from_secs(10), self.static_or_operations(req))
@@ -450,8 +454,6 @@ mod tests {
 
         let make_cfg = |tracker: SecuritySyncTracker| RouterConfig {
             public_origin: origin.to_owned(),
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
             security_sync: Arc::new(tracker),
         };
         let authed_req = || {

@@ -11,7 +11,7 @@ pub use peer_rpc::{
 };
 
 use crate::IdVaultService;
-use auth::http::front_door::{FrontDoorTransport, TrustedProxy};
+use auth::http::front_door::FrontDoorTransport;
 use auth::sigv4::SigV4Request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{Buf, Bytes};
@@ -57,7 +57,8 @@ where
     if !peer_rpc::front_door_admits(principal) {
         return json_error_response(&Error::Unauthorized);
     }
-    let remote = TrustedProxy::resolve_edge_transport(remote_ip, principal, &parts.headers);
+    let remote =
+        gateway_kit::http::forwarded::resolve_edge_transport(remote_ip, principal, &parts.headers);
     let collected = match collect_budgeted_body(
         body,
         parse_content_length(&parts.headers),

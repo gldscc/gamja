@@ -283,7 +283,7 @@ struct AllowAll;
 impl Authorizer for AllowAll {
     async fn authorize(
         &self,
-        _: IpAddr,
+        _: &registry::ClientPeer,
         _: &HeaderMap,
         _: Option<&str>,
         _: Action,

@@ -24,7 +24,7 @@ pub(super) async fn handle(
     id: String,
     principal: String,
     input: Input,
-    peer: IpAddr,
+    peer: &ClientPeer,
 ) -> Result<Reply> {
     let Input {
         method,

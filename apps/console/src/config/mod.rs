@@ -144,7 +144,7 @@ impl ConsoleConfig {
         }
     }
 
-    /// Borrow the shared origin/TLS and trusted-proxy security fields.
+    /// Borrow the shared origin/TLS fields (proxy IPs/CIDRs are reject-only).
     pub fn origin_view(&self) -> OriginSecurityView<'_> {
         OriginSecurityView {
             public_origin: &self.public_origin,
@@ -163,7 +163,7 @@ impl ConsoleConfig {
         }
     }
 
-    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
+    /// Snapshot the origin/TLS security domain settings.
     pub fn origin_security(&self) -> OriginSecurity {
         self.origin_view().to_owned_config()
     }
@@ -260,9 +260,9 @@ impl ConsoleConfig {
 
     pub fn validate(&self) -> Result<()> {
         let _ = self.build_auth_config()?;
-        self.origin_view().check_https_proxy(
+        self.origin_view().check_edge_origin(
             self.bind,
-            "non-loopback gamja-console requires HTTPS public_origin and trusted proxy networks",
+            "non-loopback gamja-console requires an HTTPS public_origin",
         )?;
         self.telemetry().validate()?;
         validate_upload_limits(

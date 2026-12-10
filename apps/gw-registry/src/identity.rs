@@ -6,22 +6,25 @@ use crate::{
     ecr_auth::{EcrAuth, login_token},
 };
 use auth::http::{
-    front_door::{FrontDoorTransport, TrustedProxy},
+    front_door::{CsrfOriginGuard, FrontDoorTransport},
     role_session::RoleSessionResolver,
 };
 use contracts::{authz::Arn, iam_actions::ecr};
-use gateway_kit::{security::SecuritySyncTracker, sigv4::GatewaySigV4Error};
+use gateway_kit::{
+    http::forwarded::resolve_edge_transport, security::SecuritySyncTracker,
+    sigv4::GatewaySigV4Error,
+};
 use http::HeaderMap;
 use model::{Error, Result, time::now_ms};
-use registry::{Action, Authorizer, EcrAuthzRequest, EcrGrant};
-use std::{net::IpAddr, sync::Arc};
+use registry::{Action, Authorizer, ClientPeer, EcrAuthzRequest, EcrGrant};
+use std::sync::Arc;
 
-/// Verified public-origin host + trusted-proxy front door shared by OCI v2 and ECR callers.
+/// Verified public-origin host + edge-pinned transport front door shared by OCI v2 and ECR
+/// callers. Forwarded headers are honored only from a verified `PeerRole::Edge` peer.
 #[derive(Clone)]
 pub(crate) struct FrontDoor {
     host: String,
-    default_port: u16,
-    proxy: TrustedProxy,
+    origin: CsrfOriginGuard,
     insecure_loopback: bool,
 }
 
@@ -30,12 +33,7 @@ impl FrontDoor {
         let origin = config.origin_url()?;
         Ok(Self {
             host: origin[url::Position::BeforeHost..url::Position::AfterPort].to_owned(),
-            default_port: if origin.scheme() == "https" { 443 } else { 80 },
-            proxy: TrustedProxy::parse(
-                config.origin.trusted_proxy_ips.clone(),
-                &config.origin.trusted_proxy_cidrs,
-                "invalid registry proxy network",
-            )?,
+            origin: CsrfOriginGuard::new(origin.as_str())?,
             insecure_loopback: config.origin.allow_insecure_loopback
                 && config.base.bind.ip().is_loopback(),
         })
@@ -45,22 +43,21 @@ impl FrontDoor {
         &self.host
     }
 
-    pub(crate) fn proxy(&self) -> &TrustedProxy {
-        &self.proxy
-    }
-
+    /// Validate `Host` against the public origin and admit only an HTTPS client transport
+    /// (verified Edge `X-Forwarded-Proto: https` or direct mTLS) or an opted-in loopback fixture.
     pub(crate) fn transport(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
     ) -> Result<FrontDoorTransport> {
-        self.proxy.verify_host_and_resolve_transport(
-            peer,
-            &self.host,
-            self.default_port,
-            self.insecure_loopback,
-            headers,
-        )
+        self.origin
+            .verify_host(headers)
+            .map_err(|_| Error::InvalidArgument("Host does not match public origin".into()))?;
+        resolve_edge_transport(Some(peer.ip), peer.principal.as_ref(), headers)
+            .require_https_or_loopback(self.insecure_loopback)
+            .map_err(|_| {
+                Error::InvalidArgument("credentials require a trusted HTTPS transport".into())
+            })
     }
 }
 
@@ -156,7 +153,7 @@ impl IdentityAuthorizer {
 impl Authorizer for IdentityAuthorizer {
     async fn authorize(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         repository: Option<&str>,
         action: Action,
@@ -193,13 +190,13 @@ impl Authorizer for IdentityAuthorizer {
         "Basic realm=\"Gamja Registry\", charset=\"UTF-8\"".into()
     }
 
-    async fn admit_ecr(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
+    async fn admit_ecr(&self, peer: &ClientPeer, headers: &HeaderMap) -> Result<bool> {
         self.ecr.admit(peer, headers).await
     }
 
     async fn authorize_ecr(
         &self,
-        peer: IpAddr,
+        peer: &ClientPeer,
         headers: &HeaderMap,
         request: &EcrAuthzRequest<'_>,
     ) -> Result<Option<EcrGrant>> {

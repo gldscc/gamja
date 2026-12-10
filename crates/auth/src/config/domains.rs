@@ -8,15 +8,14 @@ use zeroize::Zeroizing;
 
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 
-/// Network origin, loopback override, and reverse-proxy trust configuration for [`super::Config`].
+/// Network origin and loopback override configuration for [`super::Config`]. Forwarded headers
+/// are trusted only from verified `PeerRole::Edge` mTLS peers (`gateway_kit::http::forwarded`),
+/// never by proxy IP/CIDR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthNetworkConfig {
     pub public_origin: url::Url,
     pub s3_endpoint: Option<String>,
     pub allow_insecure_loopback: bool,
-    pub trusted_proxy_ips: Vec<IpAddr>,
-    /// Explicit proxy networks for dynamic ingress Pod addresses; pair with network policy.
-    pub trusted_proxy_cidrs: Vec<ipnet::IpNet>,
     /// When `true`, browser `Accept: text/html` OIDC/SAML callbacks redirect to `/console/`.
     pub console_redirect_enabled: bool,
 }
@@ -29,59 +28,24 @@ impl AuthNetworkConfig {
             public_origin: origin,
             s3_endpoint: None,
             allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
             console_redirect_enabled: false,
         })
     }
 
-    /// Construct from unparsed gateway origin URL and reverse-proxy trust settings.
+    /// Construct from an unparsed gateway origin URL and loopback override.
     pub fn from_parts(
         public_origin: &str,
         allow_insecure_loopback: bool,
-        trusted_proxy_ips: &[IpAddr],
-        trusted_proxy_cidrs: &[String],
         s3_endpoint: Option<&str>,
     ) -> Result<Self> {
         let mut net = Self::new(public_origin)?;
         net.allow_insecure_loopback = allow_insecure_loopback;
         net.s3_endpoint = s3_endpoint.map(str::to_owned);
-        net.trusted_proxy_ips = trusted_proxy_ips.to_vec();
-        net.trusted_proxy_cidrs = trusted_proxy_cidrs
-            .iter()
-            .map(|c| {
-                c.parse()
-                    .map_err(|e| Error::invalid_input("invalid trusted proxy CIDR", e))
-            })
-            .collect::<Result<_>>()?;
         Ok(net)
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_auth_network(
-            &self.public_origin,
-            self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-        )
-    }
-
-    #[cfg(test)]
-    pub fn trusts_proxy(&self, peer: IpAddr) -> bool {
-        crate::http::front_door::TrustedProxy::trusts_peer_slices(
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-            peer,
-        )
-    }
-
-    pub fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
-        crate::http::front_door::TrustedProxy::accepts_transport_for(
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-            peer,
-            forwarded_proto,
-        )
+        validate_auth_network(&self.public_origin, self.allow_insecure_loopback)
     }
 }
 
@@ -201,20 +165,13 @@ pub struct AuthBackendPorts {
     pub authz_denial_sink: Option<authz::DenialEventSink>,
 }
 
-pub(super) fn validate_auth_network(
-    url: &url::Url,
-    allow_insecure_loopback: bool,
-    trusted_proxy_ips: &[IpAddr],
-    trusted_proxy_cidrs: &[ipnet::IpNet],
-) -> Result<()> {
+pub(super) fn validate_auth_network(url: &url::Url, allow_insecure_loopback: bool) -> Result<()> {
     if url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
         || url.path() != "/"
         || !secure_url(url, allow_insecure_loopback)
-        || trusted_proxy_ips.len() > 16
-        || trusted_proxy_cidrs.len() > 16
     {
         return Err(Error::InvalidArgument(
             "invalid authority configuration or TLS origin".into(),

@@ -6,7 +6,10 @@ use crate::{
 use contracts::files::FilesPort;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http},
+    http::{
+        ClusterTlsSlot, HttpServerConfig, PeerRole, forwarded::request_edge_transport,
+        serve_api_http,
+    },
     open_gateway_authority, remaining_drain, start_gateway_metrics,
 };
 use model::{DatasetId, Error, Result};
@@ -189,15 +192,10 @@ async fn serve_webdav_http(
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
-    if !address.ip().is_loopback()
-        && (!config.public_origin.starts_with("https://")
-            || (config.trusted_proxy_ips.is_empty() && config.trusted_proxy_cidrs.is_empty()))
-    {
-        return Err(Error::InvalidArgument(
-            "nonloopback webdav listener requires HTTPS public_origin and trusted proxy networks"
-                .into(),
-        ));
-    }
+    config.origin_view().check_edge_origin(
+        address,
+        "nonloopback webdav listener requires an HTTPS public_origin",
+    )?;
     let listener = TcpListener::bind(address).await.map_err(Error::backend)?;
     let bound = listener.local_addr().map_err(Error::backend)?;
     let server_cfg =
@@ -212,11 +210,12 @@ async fn serve_webdav_http(
             let authority = Arc::clone(&authority);
             let role_gateway = Arc::clone(&role_gateway);
             async move {
-                let peer_ip = peer.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |p| p.ip());
+                // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge`.
+                let transport = request_edge_transport(&request, peer.map(|p| p.ip()));
                 if WebdavRoleGateway::is_role_first_dav_request(&request) {
-                    role_gateway.handle_role_dav(request, peer_ip).await
+                    role_gateway.handle_role_dav(request, transport).await
                 } else {
-                    authority.handle_http_request(request, peer_ip).await
+                    authority.handle_http_request(request, transport).await
                 }
             }
         },

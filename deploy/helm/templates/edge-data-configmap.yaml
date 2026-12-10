@@ -17,7 +17,7 @@ data:
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.metricsPort) | quote }}
     upstream_tls = true
     # Only the Ingress hop is CIDR-trusted; X-Forwarded-For is collapsed to one client IP.
-    trusted_outer_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    trusted_outer_cidrs = {{ .Values.ingress.trustedOuterCIDRs | toJson }}
     drain_timeout_seconds = {{ int .Values.edgeData.drainTimeoutSeconds }}
 
     [downstream_tls]

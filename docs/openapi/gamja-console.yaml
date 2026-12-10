@@ -7,7 +7,7 @@ info:
     Live HTTP/1.1 API exposed by `gamja-console-{user,admin}` (`:8080`, paired with `:9090` `/livez`, `/readyz`, `/metrics`).
 
     **Transport & CSRF security model:**
-    - Non-loopback requests require `X-Forwarded-Proto: https` from a configured trusted proxy (`trusted_proxy_ips` / `trusted_proxy_cidrs`); otherwise requests are rejected fail-closed with `403`.
+    - Non-loopback requests require `X-Forwarded-Proto: https` from the verified `PeerRole::Edge` mTLS peer (`gamja-edge`); forwarded headers from any other peer are ignored, and requests are otherwise rejected fail-closed with `403`.
     - Browser session endpoints use an `HttpOnly; SameSite=Strict` session cookie (`gamja_session`). State-changing (`POST` / `PUT`) browser routes enforce strict `Origin` matching against `public_origin` plus the `X-Gamja-CSRF` header.
     - User Space routes (`/console/api/user/*`) enforce per-resource Pure Role-Only IAM policies via `Authorizer` and optional `X-Gamja-Branch` selector validation.
     - Admin routes (`/console/api/admin/*`, `/console/api/ops/*`, `/console/api/events/*`, `/console/api/hooks*`, `/console/api/autopilot/*`, `/console/api/tables/*`) enforce canonical IAM actions via the static route requirement table and `ConsoleAdminOp::requirement()`.
