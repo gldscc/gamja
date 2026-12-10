@@ -1,5 +1,37 @@
 use super::*;
 use auth::user::storage::FileProperty;
+use contracts::files::{MAX_PROPERTY_NAME_BYTES, MAX_PROPERTY_NAMESPACE_BYTES};
+
+type PropertyPatch = Vec<(bool, DavProp)>;
+type PropertyStatuses = Vec<(http::StatusCode, DavProp)>;
+
+fn preflight_patch(patch: PropertyPatch) -> std::result::Result<PropertyPatch, PropertyStatuses> {
+    let invalid = |p: &DavProp| {
+        p.namespace.as_deref() == Some("DAV:")
+            || p.name.is_empty()
+            || p.name.len() > MAX_PROPERTY_NAME_BYTES
+            || p.namespace
+                .as_ref()
+                .is_some_and(|n| n.len() > MAX_PROPERTY_NAMESPACE_BYTES)
+    };
+    if patch.iter().any(|(_, p)| invalid(p)) {
+        return Err(patch
+            .into_iter()
+            .map(|(_, p)| {
+                (
+                    if invalid(&p) {
+                        http::StatusCode::FORBIDDEN
+                    } else {
+                        http::StatusCode::FAILED_DEPENDENCY
+                    },
+                    p,
+                )
+            })
+            .collect());
+    }
+    Ok(patch)
+}
+
 impl Files {
     pub(super) async fn properties(&self, p: &str) -> FsResult<Vec<FileProperty>> {
         let scope = self.0.clone();
@@ -22,31 +54,14 @@ impl Files {
     pub(super) async fn patch(
         &self,
         p: &DavPath,
-        patch: Vec<(bool, DavProp)>,
-    ) -> FsResult<Vec<(http::StatusCode, DavProp)>> {
+        patch: PropertyPatch,
+    ) -> FsResult<PropertyStatuses> {
         let path = path(p)?;
         self.require(&path, "put")?;
-        let invalid = |p: &DavProp| {
-            p.namespace.as_deref() == Some("DAV:")
-                || p.name.is_empty()
-                || p.name.len() > 255
-                || p.namespace.as_ref().is_some_and(|n| n.len() > 2048)
+        let patch = match preflight_patch(patch) {
+            Ok(patch) => patch,
+            Err(statuses) => return Ok(statuses),
         };
-        if patch.iter().any(|(_, p)| invalid(p)) {
-            return Ok(patch
-                .into_iter()
-                .map(|(_, p)| {
-                    (
-                        if invalid(&p) {
-                            http::StatusCode::FORBIDDEN
-                        } else {
-                            http::StatusCode::FAILED_DEPENDENCY
-                        },
-                        p,
-                    )
-                })
-                .collect());
-        }
         let changes = patch
             .iter()
             .map(|(set, p)| {
@@ -84,5 +99,84 @@ impl Files {
             .into_iter()
             .map(|(_, p)| (http::StatusCode::OK, p))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::files::MAX_PROPERTY_CHANGES;
+    use http::StatusCode;
+
+    fn property(name: &str, namespace: Option<&str>) -> DavProp {
+        DavProp {
+            name: name.into(),
+            prefix: None,
+            namespace: namespace.map(str::to_owned),
+            xml: None,
+        }
+    }
+
+    #[test]
+    fn property_name_and_namespace_byte_boundaries() {
+        let text_bytes = |n| format!("{}{}", "é".repeat(n / 2), "x".repeat(n % 2));
+        let name = text_bytes(MAX_PROPERTY_NAME_BYTES);
+        let namespace = text_bytes(MAX_PROPERTY_NAMESPACE_BYTES);
+        let accepted = preflight_patch(vec![
+            (true, property(&name, Some(&namespace))),
+            (false, property("name", None)),
+            (true, property("name", Some(""))),
+        ])
+        .unwrap();
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(accepted[0].1.name.len(), MAX_PROPERTY_NAME_BYTES);
+        assert_eq!(
+            accepted[0].1.namespace.as_ref().unwrap().len(),
+            MAX_PROPERTY_NAMESPACE_BYTES
+        );
+
+        // Any invalid property must reject the entire patch, without forwarding
+        // even the valid sibling to the storage port. Preserve response order.
+        let invalid_name = format!("{name}x");
+        let invalid_namespace = format!("{namespace}x");
+        let rejected = preflight_patch(vec![
+            (true, property(&name, Some(&namespace))),
+            (true, property(&invalid_name, Some(&namespace))),
+            (false, property(&name, Some(&invalid_namespace))),
+            (true, property("", None)),
+            (false, property("getetag", Some("DAV:"))),
+            (false, property("name", None)),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            rejected
+                .iter()
+                .map(|(status, _)| *status)
+                .collect::<Vec<_>>(),
+            [
+                StatusCode::FAILED_DEPENDENCY,
+                StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
+                StatusCode::FAILED_DEPENDENCY,
+            ]
+        );
+        assert_eq!(rejected[1].1.name, invalid_name);
+        assert_eq!(
+            rejected[2].1.namespace.as_deref(),
+            Some(invalid_namespace.as_str())
+        );
+        assert_eq!(rejected[4].1.namespace.as_deref(), Some("DAV:"));
+    }
+
+    #[test]
+    fn property_patch_count_stays_delegated_to_storage() {
+        // The storage contract owns batch-size rejection and WebDAV's existing
+        // resource-error mapping; shape preflight must not replace that status.
+        for count in [MAX_PROPERTY_CHANGES, MAX_PROPERTY_CHANGES + 1] {
+            let patch = vec![(true, property("name", None)); count];
+            assert_eq!(preflight_patch(patch).unwrap().len(), count);
+        }
     }
 }

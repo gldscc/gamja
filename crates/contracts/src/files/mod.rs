@@ -14,8 +14,9 @@ pub use error::{FilesError, FilesResult, WriteGroupError};
 pub use types::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime,
     FilesExportInfo, INODE_BITS, LOCAL_INODE_MAX, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES,
-    MAX_WRITE_GROUP_OPS, PropertyChange, ROOT_INODE, TreeEditKind, TreeEditRequest, TreeEntrySpec,
-    WriteOp, WritePrecondition, WriteSlice,
+    MAX_PROPERTY_NAME_BYTES, MAX_PROPERTY_NAMESPACE_BYTES, MAX_WRITE_GROUP_OPS, PropertyChange,
+    ROOT_INODE, TreeEditKind, TreeEditRequest, TreeEntrySpec, WriteOp, WritePrecondition,
+    WriteSlice,
 };
 
 use std::{
