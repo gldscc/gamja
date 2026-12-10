@@ -10,6 +10,9 @@ use std::sync::atomic::Ordering;
 
 impl QueueRuntime {
     pub(crate) fn acquire_write_guard(&self) -> SqsResult<parking_lot::RwLockReadGuard<'_, bool>> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(SqsError::non_existent_queue());
+        }
         let guard = self.write_fence.read();
         if *guard {
             return Err(SqsError::non_existent_queue());
@@ -18,12 +21,17 @@ impl QueueRuntime {
     }
 
     pub(crate) fn is_fenced(&self) -> bool {
-        *self.write_fence.read()
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_fenced(&self) {
+        self.fenced.store(true, Ordering::Release);
     }
 
     /// Exclusively fence the runtime against all further durable writes, wait for every
     /// in-flight writer to finish, and purge all in-memory + durable records.
     pub(crate) fn fence_and_purge(&self) -> SqsResult<()> {
+        self.mark_fenced();
         let mut fenced = self.write_fence.write();
         *fenced = true;
         self.waiters.notify_waiters();
