@@ -193,13 +193,16 @@ impl SqsEngine {
         engine
     }
 
-    /// Gracefully stop the background timing-wheel driver and any move tasks.
+    /// Stop the wheel driver and join it (no detach): on return the caller owns the wheel.
     pub async fn shutdown(&self) {
         let _ = self.stop_tx.send(true);
         self.wheel_wake.notify_waiters();
         let handle = self.timer_task.lock().take();
-        if let Some(h) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        if let Some(h) = handle
+            && let Err(err) = h.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
         }
     }
 
@@ -588,7 +591,7 @@ impl Drop for SqsEngine {
 
 async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::Receiver<bool>) {
     loop {
-        let Some(engine) = weak.upgrade() else {
+        let Some(engine) = weak.upgrade().filter(|_| !*stop_rx.borrow_and_update()) else {
             return;
         };
         engine.drive_wheel_once();

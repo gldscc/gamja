@@ -183,7 +183,15 @@ fn heavy_message_attributes(
 async fn redrive_max_receive_count_one_attribute_heavy_messages_through_real_bounded_decoder() {
     let (_dir, clock, engine, _server, client) = start_real_sqs_rpc_harness();
     // Stop the background timing-wheel driver so redrive is driven synchronously via ManualClock.
+    // The driver task holds the only extra `Weak<SqsEngine>`: `shutdown()` must join it (its
+    // future dropped) before returning, so this test exclusively owns the wheel from here on.
+    let weak_before = Arc::weak_count(&engine);
     engine.shutdown().await;
+    assert_eq!(
+        Arc::weak_count(&engine),
+        weak_before - 1,
+        "shutdown must join the wheel driver instead of detaching it"
+    );
 
     let dlq = client
         .create_queue(&CreateQueueReq {
