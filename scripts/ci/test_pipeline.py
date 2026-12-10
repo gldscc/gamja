@@ -76,6 +76,61 @@ class TestPipelineHelpers(unittest.TestCase):
         ci_yml = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual(pipeline.validate_workflow_ssot(ci_yml), [])
 
+    def test_run_shard_creates_extract_dir_and_reads_workspace_junit(self) -> None:
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            workspace = root / "ws"
+            workspace.mkdir()
+            extract_dir = root / "missing-parent" / "nextest-extract"
+            report_out = root / "out" / "shard-timing.json"
+
+            def fake_run(cmd: list[str]) -> mock.Mock:
+                self.assertTrue(extract_dir.is_dir())
+                self.assertIn("--extract-to", cmd)
+                self.assertIn(str(extract_dir), cmd)
+                self.assertIn("--extract-overwrite", cmd)
+                junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
+                junit.parent.mkdir(parents=True, exist_ok=True)
+                junit.write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<testsuites><testsuite name="s">'
+                    '<testcase classname="model::t" name="ok" time="0.25" />'
+                    "</testsuite></testsuites>",
+                    encoding="utf-8",
+                )
+                res = mock.Mock()
+                res.returncode = 0
+                return res
+
+            with mock.patch.object(pipeline.subprocess, "run", side_effect=fake_run):
+                rc = pipeline.main(
+                    [
+                        "run-shard",
+                        "--archive",
+                        str(root / "a.tar.zst"),
+                        "--workspace",
+                        str(workspace),
+                        "--extract-dir",
+                        str(extract_dir),
+                        "--profile",
+                        "fast",
+                        "--shard",
+                        "1",
+                        "--total-shards",
+                        "12",
+                        "--report-out",
+                        str(report_out),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            report = json.loads(report_out.read_text(encoding="utf-8"))
+            self.assertEqual(report["test_count"], 1)
+            self.assertEqual(report["tests"], {"model::t::ok": 0.25})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -496,7 +496,7 @@ jobs:
           name: nextest-timings-fast-s${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/shard-timing.json
-            ${{ runner.temp }}/nextest-extract/target/nextest/fast/junit.xml
+            ${{ github.workspace }}/target/nextest/fast/junit.xml
           if-no-files-found: ignore
           retention-days: 7
 
@@ -552,7 +552,7 @@ jobs:
           name: nextest-timings-durability-s${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/shard-timing.json
-            ${{ runner.temp }}/nextest-extract/target/nextest/durability/junit.xml
+            ${{ github.workspace }}/target/nextest/durability/junit.xml
           if-no-files-found: ignore
           retention-days: 7
 

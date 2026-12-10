@@ -392,7 +392,9 @@ def cmd_verify_partitions(args: argparse.Namespace) -> int:
 
 def cmd_run_shard(args: argparse.Namespace) -> int:
     extract_dir = pathlib.Path(args.extract_dir)
-    junit_path = extract_dir / "target" / "nextest" / args.profile / "junit.xml"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    workspace_dir = pathlib.Path(args.workspace)
+    junit_path = workspace_dir / "target" / "nextest" / args.profile / "junit.xml"
     cmd = [
         args.nextest_bin,
         "nextest",
@@ -403,6 +405,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         args.workspace,
         "--extract-to",
         str(extract_dir),
+        "--extract-overwrite",
         "--config-file",
         args.config_file,
         "--profile",
