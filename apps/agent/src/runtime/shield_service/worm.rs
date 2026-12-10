@@ -12,6 +12,7 @@ use pool::{
     MicroStoreShard, SealWormSnapshotReq, WormCaptureBudget, WormLockStore, WormObjectInput,
     quota_ilm::is_internal_system_key,
 };
+use std::sync::Arc;
 use transport::{RestoreWormRequest, SealWormRequest};
 
 impl AgentShieldRpc {
@@ -19,17 +20,49 @@ impl AgentShieldRpc {
         shard.worm_lock_store()
     }
 
-    fn primary_worm_store(&self) -> Result<WormLockStore> {
-        let shards = self.runtime.router().healthy_shards();
-        let shard = shards.first().ok_or_else(|| {
-            Error::ResourceExhausted("no healthy micro-store shard available".into())
-        })?;
-        Ok(Self::worm_store_for_shard(shard))
+    fn primary_shard(&self) -> Result<Arc<MicroStoreShard>> {
+        self.runtime
+            .router()
+            .healthy_shards()
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                Error::ResourceExhausted("no healthy micro-store shard available".into())
+            })
     }
 
     fn worm_store_for_dataset(&self, dataset: DatasetId) -> Result<WormLockStore> {
         let shard = self.runtime.router().shard_for_dataset_healthy(dataset)?;
         Ok(Self::worm_store_for_shard(&shard))
+    }
+
+    /// Single authority binding a WORM `lock_id` to the one healthy shard that holds it.
+    ///
+    /// Lock records are keyed per shard `Store`, so an ID is only unambiguous together with its
+    /// shard. Every ID-addressed WORM operation resolves through here and fails closed with
+    /// [`Error::Conflict`] when the same ID is bound on more than one healthy shard, so a
+    /// retention or restore decision can never silently act on an arbitrary one of them.
+    pub(super) fn resolve_worm_lock_shard(&self, lock_id: &str) -> Result<Arc<MicroStoreShard>> {
+        let mut owner: Option<Arc<MicroStoreShard>> = None;
+        for shard in self.runtime.router().healthy_shards() {
+            match Self::worm_store_for_shard(&shard).get_worm_lock(lock_id) {
+                Ok(_) => {
+                    if let Some(prev) = &owner {
+                        return Err(Error::Conflict(
+                            format!(
+                                "worm lock_id '{lock_id}' is ambiguous: bound on shards {} and {}",
+                                prev.shard_id, shard.shard_id
+                            )
+                            .into(),
+                        ));
+                    }
+                    owner = Some(shard);
+                }
+                Err(Error::NotFound) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        owner.ok_or(Error::NotFound)
     }
 
     pub(super) fn handle_worm_seal(&self, req: &SealWormRequest) -> Result<()> {
@@ -61,11 +94,29 @@ impl AgentShieldRpc {
                 .into_iter()
                 .map(|t| t.dataset_id)
                 .collect();
-        let worm = if dataset_ids.len() == 1 {
-            self.worm_store_for_dataset(dataset_ids[0])?
+        let target_shard = if dataset_ids.len() == 1 {
+            self.runtime
+                .router()
+                .shard_for_dataset_healthy(dataset_ids[0])?
         } else {
-            self.primary_worm_store()?
+            self.primary_shard()?
         };
+        // A lock ID may only ever be bound on one shard: an idempotent retry resolves to the same
+        // shard, while reusing the ID for a target routed elsewhere is rejected fail-closed.
+        match self.resolve_worm_lock_shard(&lock_id) {
+            Ok(owner) if owner.shard_id != target_shard.shard_id => {
+                return Err(Error::Conflict(
+                    format!(
+                        "worm lock_id '{lock_id}' is already bound on shard {}",
+                        owner.shard_id
+                    )
+                    .into(),
+                ));
+            }
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+        let worm = Self::worm_store_for_shard(&target_shard);
         let mut capture_budget = worm.default_capture_budget();
         let (objects, pinned_receipts) =
             self.collect_scope_objects(&dataset_ids, prefix, &mut capture_budget)?;
@@ -87,43 +138,29 @@ impl AgentShieldRpc {
 
     pub(super) fn handle_worm_restore(&self, req: &RestoreWormRequest) -> Result<()> {
         req.validate()?;
-        for shard in self.runtime.router().healthy_shards() {
-            let worm = Self::worm_store_for_shard(&shard);
-            let res = if let Some(objects) = self.runtime.objects() {
-                worm.restore_into_object_service(&req.lock_id, objects.as_ref())
-                    .map(|_| ())
+        let worm = self
+            .resolve_worm_lock_shard(&req.lock_id)?
+            .worm_lock_store();
+        if let Some(objects) = self.runtime.objects() {
+            worm.restore_into_object_service(&req.lock_id, objects.as_ref())
+                .map(|_| ())
+        } else {
+            let restored = worm.restore_from_worm_lock(&req.lock_id)?;
+            if restored.objects.is_empty() {
+                Ok(())
             } else {
-                worm.restore_from_worm_lock(&req.lock_id).and_then(|r| {
-                    if !r.objects.is_empty() {
-                        Err(Error::backend_message(
-                            "object service unavailable for WORM restore",
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                })
-            };
-            match res {
-                Ok(()) => return Ok(()),
-                Err(Error::NotFound) => continue,
-                Err(err) => return Err(err),
+                Err(Error::backend_message(
+                    "object service unavailable for WORM restore",
+                ))
             }
         }
-        Err(Error::NotFound)
     }
 
     pub(super) fn handle_worm_delete(&self, lock_id: &str) -> Result<()> {
         validate_path_safe_id(lock_id, "invalid worm lock_id")?;
-        let ts = now_ms();
-        for shard in self.runtime.router().healthy_shards() {
-            let worm = Self::worm_store_for_shard(&shard);
-            match worm.delete_or_expire_worm_lock(lock_id, ts) {
-                Ok(_) => return Ok(()),
-                Err(Error::NotFound) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::NotFound)
+        let worm = self.resolve_worm_lock_shard(lock_id)?.worm_lock_store();
+        worm.delete_or_expire_worm_lock(lock_id, now_ms())
+            .map(|_| ())
     }
 
     fn collect_scope_objects(
