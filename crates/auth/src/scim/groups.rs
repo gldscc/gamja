@@ -60,13 +60,6 @@ impl Authority {
         if input.members.len() > 256 {
             return Err(Error::InvalidArgument("too many group members".into()));
         }
-        let existing = self.load_all_scim_groups().await?;
-        if existing
-            .iter()
-            .any(|g| g.display_name == input.display_name)
-        {
-            return scim_error(409, "uniqueness", "displayName already provisioned");
-        }
         let id = format!("grp_{}", &crate::random(12)?[..12]);
         let record = ScimGroupRecord {
             id,
@@ -78,9 +71,12 @@ impl Authority {
         let max_groups = self.with_external_auth(|ext| ext.scim.max_groups);
         let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.create_group(&to_store, max_groups))
+        if !tokio::task::spawn_blocking(move || store.create_group(&to_store, max_groups))
             .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        {
+            return scim_error(409, "uniqueness", "displayName already provisioned");
+        }
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         scim_json(201, &group_to_scim(&record))

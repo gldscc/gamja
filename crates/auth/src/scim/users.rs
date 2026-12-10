@@ -64,20 +64,20 @@ impl Authority {
         if let Some(ext) = &input.external_id {
             validate_scim_text(ext, 256)?;
         }
-        let existing = self.load_all_scim_users().await?;
-        if existing.iter().any(|u| u.user_name == input.user_name) {
-            return scim_error(409, "uniqueness", "userName already provisioned");
-        }
         let id = format!("usr_{}", &crate::random(12)?[..12]);
         let record = input_to_user_record(id, input, crate::now()?)?;
         let max_users = self.with_external_auth(|ext| ext.scim.max_users);
         let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.create_user(&to_store, max_users))
+        if !tokio::task::spawn_blocking(move || store.create_user(&to_store, max_users))
             .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        {
+            return scim_error(409, "uniqueness", "userName already provisioned");
+        }
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
+        // Even a new user with no explicit groups may be referenced by userName in a group.
         let groups = self.load_all_scim_groups().await?;
         scim_json(201, &single_user_to_scim(&record, &groups))
     }
