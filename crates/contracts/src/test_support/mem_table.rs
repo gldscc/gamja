@@ -272,6 +272,40 @@ fn parse_primary(
         expect_tok(toks, pos, ")")?;
         return Ok(extract_attr(item, attr, names).is_none());
     }
+    if tok.eq_ignore_ascii_case("attribute_type") {
+        *pos += 1;
+        expect_tok(toks, pos, "(")?;
+        let attr = &toks[*pos];
+        *pos += 1;
+        expect_tok(toks, pos, ",")?;
+        let kind_tok = &toks[*pos];
+        *pos += 1;
+        expect_tok(toks, pos, ")")?;
+        let Some(val) = extract_attr(item, attr, names) else {
+            return Ok(false);
+        };
+        let AttributeValue::S(code) = resolve_val(kind_tok, values)? else {
+            return Err(Error::InvalidArgument(
+                "attribute_type second argument must be a string type code".into(),
+            ));
+        };
+        return Ok(matches!(
+            (val, code.as_str()),
+            (AttributeValue::S(_), "S")
+                | (AttributeValue::N(_), "N")
+                | (AttributeValue::B(_), "B")
+                | (AttributeValue::Bool(_), "BOOL")
+                | (AttributeValue::Null, "NULL")
+                | (AttributeValue::L(_), "L")
+                | (AttributeValue::M(_), "M")
+                | (AttributeValue::Ss(_), "SS")
+                | (AttributeValue::Ns(_), "NS")
+                | (AttributeValue::Bs(_), "BS")
+                | (AttributeValue::V(_), "V")
+                | (AttributeValue::SparseVector(_), "SV")
+                | (AttributeValue::MultiVector(_), "MV")
+        ));
+    }
     if tok.eq_ignore_ascii_case("begins_with") {
         *pos += 1;
         expect_tok(toks, pos, "(")?;
@@ -548,6 +582,7 @@ fn query_rows(
     let mut started = start_after.is_none();
     let mut items = Vec::new();
     let mut last_evaluated_key = None;
+    let mut scanned_count = 0;
     let limit = req.limit.min(MAX_QUERY_LIMIT);
     let is_secondary = req.index_name.is_some();
     for (_, idx_key, base_key, item) in keyed {
@@ -561,6 +596,11 @@ fn query_rows(
             }
             continue;
         }
+        if scanned_count >= limit {
+            break;
+        }
+        scanned_count += 1;
+        last_evaluated_key = Some(if is_secondary { idx_key } else { base_key });
         if let Some(filter) = &req.filter
             && !eval_expr_text(
                 &filter.expression,
@@ -571,24 +611,19 @@ fn query_rows(
         {
             continue;
         }
-        last_evaluated_key = Some(if is_secondary { idx_key } else { base_key });
         items.push(project_item(
             item.clone(),
             req.projection_expr.as_deref(),
             &req.expr_attr_names,
         ));
-        if items.len() >= limit {
-            break;
-        }
     }
-    if items.len() < limit {
+    if scanned_count < limit {
         last_evaluated_key = None;
     }
-    let count = items.len();
     Ok(QueryResp {
         items,
         last_evaluated_key,
-        scanned_count: count,
+        scanned_count,
     })
 }
 
