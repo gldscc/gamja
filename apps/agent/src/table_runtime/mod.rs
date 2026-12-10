@@ -326,6 +326,11 @@ impl TableRuntime {
         self.engine.list_tables()
     }
 
+    /// Durable `TableId` watermark of this shard's engine (#889).
+    pub fn table_id_watermark(&self) -> Result<u64> {
+        self.engine.table_id_watermark()
+    }
+
     pub fn split_state(&self, table_id: TableId) -> Result<SplitFenceState> {
         self.engine.split_state(table_id)
     }

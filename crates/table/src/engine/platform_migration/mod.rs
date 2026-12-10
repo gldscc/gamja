@@ -8,6 +8,7 @@
 //! table in memory) and persist slab release intents atomically alongside every KV delete or
 //! rewrite batch so crashes before reclamation leak zero slab extents.
 
+mod adoption;
 mod specs;
 #[cfg(test)]
 mod tests;
@@ -34,7 +35,6 @@ use model::{Error, Result};
 
 /// Maximum decoded rows buffered per streaming migration page.
 const DEFAULT_MAX_PAGE_ROWS: usize = 64;
-
 impl TableEngine {
     /// Verifies that an existing platform table matches `spec`, executing any registered
     /// recoverable schema migration (or completing an interrupted cleanup) in place on the

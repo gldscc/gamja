@@ -10,7 +10,8 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    TableConflict, TableId, TableSchema, decode_table_schema, encode_table_schema,
+    LocalTableIds, TableConflict, TableId, TableIdCatalog, TableSchema, decode_table_schema,
+    encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -23,7 +24,39 @@ struct DeleteTablePlan {
     deleted_extent_bytes: u64,
 }
 
+/// Global key of the durable `TableId` watermark (#889); never deleted, so it outlives drops.
+fn table_id_watermark_key() -> Result<Vec<u8>> {
+    keys::global_meta_key(b"id_watermark")
+}
+
+fn decode_table_id_watermark(raw: &[u8]) -> Result<u64> {
+    let bytes: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| Error::corruption("invalid table id watermark"))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+impl LocalTableIds for TableEngine {
+    fn table_id_floor(&self) -> Result<(u64, u64)> {
+        let max_assigned = self
+            .list_tables()?
+            .iter()
+            .map(|s| s.id.get())
+            .max()
+            .unwrap_or(0);
+        Ok((self.table_id_watermark()?, max_assigned))
+    }
+}
+
 impl TableEngine {
+    /// Durable `TableId` watermark: strictly above every id this engine has ever created.
+    pub fn table_id_watermark(&self) -> Result<u64> {
+        let snap = self.store.snapshot()?;
+        Ok(snap
+            .get_with(&table_id_watermark_key()?, decode_table_id_watermark)?
+            .unwrap_or(0))
+    }
+
     /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
@@ -54,6 +87,7 @@ impl TableEngine {
         let id_bytes = schema.id.get().to_be_bytes();
         let counters_bytes = TableCounters::default().encode();
         let split_bytes = codec::SplitFenceState::default().encode()?;
+        let watermark_key = table_id_watermark_key()?;
 
         let (commit_gen, pending) = {
             // Serialize global schema directory / name-pointer DDL across all tables while
@@ -70,6 +104,14 @@ impl TableEngine {
                 tx.put(&local_schema_key, &encoded)?;
                 tx.put(&counters_key, &counters_bytes)?;
                 tx.put(&split_key, &split_bytes)?;
+                // #889: the id watermark advances in the same commit that installs the table, so
+                // the embedded `TableIdCatalog` never mints this id again, even after a drop.
+                let watermark = match tx.get(&watermark_key)? {
+                    Some(raw) => decode_table_id_watermark(&raw)?,
+                    None => 0,
+                };
+                let advanced = TableIdCatalog::advance_watermark(watermark, schema.id);
+                tx.put(&watermark_key, &advanced.to_be_bytes())?;
                 Ok(())
             })?;
             let commit_gen = self.store.generation()?;

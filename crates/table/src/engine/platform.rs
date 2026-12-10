@@ -10,9 +10,10 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable, Item,
-    PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort,
-    ReplicaGroupId, TableId, TableIdCatalog, TableKey, TableName, TableSchema,
+    EmbeddedTableIdCatalog, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+    EnsuredPlatformTable, Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+    PlatformTableEnsurePort, ReplicaGroupId, TableId, TableIdAuthorityPort, TableKey, TableName,
+    TableSchema,
 };
 use model::{Error, Result, io::Class};
 
@@ -109,9 +110,8 @@ impl PlatformTableEnsurePort for TableEngine {
         req.validate()?;
         let _guard = self.ensure_lock.lock();
         model::io::with_class(Class::Control, || {
-            // Agent-local platform ids stay below the catalog's user range (#889).
-            let mut next_id =
-                TableIdCatalog::next_local_platform_id(self.list_tables()?.iter().map(|s| s.id))?;
+            // A single engine is a controller-less catalog: ids come from the embedded
+            // `TableIdCatalog` over its durable watermark (#889).
             let mut ensured = Vec::with_capacity(req.tables.len());
 
             for spec in &req.tables {
@@ -127,8 +127,7 @@ impl PlatformTableEnsurePort for TableEngine {
                         });
                     }
                     Err(Error::NotFound) => {
-                        let table_id = next_id;
-                        next_id = TableIdCatalog::next_local_platform_id([table_id])?;
+                        let table_id = EmbeddedTableIdCatalog.platform_table_id(spec, self)?;
                         let schema = spec.to_table_schema(table_id, (self.now_ms)())?;
                         match self.create_table(&schema) {
                             Ok(()) => {

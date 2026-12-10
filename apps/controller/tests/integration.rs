@@ -12,6 +12,7 @@ mod integration {
     mod fault_skew;
     mod ops_audit;
     mod pki_quorum;
+    mod platform_id_authority;
     mod platform_tables;
     mod scale_10k;
     mod table_split;

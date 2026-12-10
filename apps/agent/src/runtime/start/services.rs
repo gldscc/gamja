@@ -253,12 +253,25 @@ fn open_table_services(
             .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
         ..TableRuntimeConfig::default()
     };
-    let routed = Arc::new(MicroStoreTableRouter::new(
-        Arc::clone(&storage.microstore_router),
-        table_cfg,
-        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-        Some(storage.maintenance.clone()),
-    ));
+    // #889: an enrolled agent takes every table id from the controller catalog and fails closed
+    // without one; only a controller-less (direct mode) agent embeds the catalog.
+    let table_ids: Arc<dyn contracts::table::TableIdAuthorityPort> =
+        match storage.bootstrap_handle.as_ref() {
+            None => Arc::new(contracts::table::EmbeddedTableIdCatalog),
+            Some(handle) => match handle.controller() {
+                Some(controller) => Arc::new(controller.clone()),
+                None => Arc::new(contracts::table::UnreachableTableIdAuthority),
+            },
+        };
+    let routed = Arc::new(
+        MicroStoreTableRouter::new(
+            Arc::clone(&storage.microstore_router),
+            table_cfg,
+            Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+            Some(storage.maintenance.clone()),
+        )
+        .with_table_id_authority(table_ids),
+    );
     // Eagerly initialize the primary shard engine so startup validates table config & inventory.
     let _ = routed.primary_engine()?;
     let table_port: Arc<dyn TablePort> = routed.clone();

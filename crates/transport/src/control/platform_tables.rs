@@ -7,7 +7,8 @@
 
 use crate::control::ControllerClient;
 use contracts::table::{
-    EnsurePlatformTableSpec, EnsuredPlatformTable, MAX_ENSURE_PLATFORM_TABLES, TableSchema,
+    EnsurePlatformTableSpec, EnsuredPlatformTable, LocalTableIds, MAX_ENSURE_PLATFORM_TABLES,
+    TableId, TableIdAuthorityPort, TableSchema,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,48 @@ impl ControllerClient {
     ) -> Result<AdoptPlatformTablesReply> {
         request.validate()?;
         self.query_json(ADOPT_PLATFORM_TABLES_PATH, request, None)
+    }
+}
+
+/// Cluster mode: the controller catalog is the agent's only `TableId` authority. The local catalog
+/// view is ignored, and user tables are created through `/v1/ctrl/tables/create`, never minted
+/// by an agent.
+impl TableIdAuthorityPort for ControllerClient {
+    fn platform_table_id(
+        &self,
+        spec: &EnsurePlatformTableSpec,
+        _local: &dyn LocalTableIds,
+    ) -> Result<TableId> {
+        let reply =
+            self.ensure_platform_table(&EnsurePlatformTableRequest { spec: spec.clone() })?;
+        if reply.name != spec.name || reply.service != spec.service {
+            return Err(Error::Corruption(
+                format!(
+                    "controller bound '{}' for ensure of '{}'",
+                    reply.name, spec.name
+                )
+                .into(),
+            ));
+        }
+        Ok(reply.table_id)
+    }
+
+    fn adopt_platform_tables(&self, tables: &[TableSchema]) -> Result<()> {
+        for chunk in tables.chunks(MAX_ENSURE_PLATFORM_TABLES) {
+            ControllerClient::adopt_platform_tables(
+                self,
+                &AdoptPlatformTablesRequest {
+                    tables: chunk.to_vec(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn user_table_id(&self, _local: &dyn LocalTableIds) -> Result<TableId> {
+        Err(Error::InvalidArgument(
+            "enrolled agents create user tables through the controller catalog".into(),
+        ))
     }
 }
 
