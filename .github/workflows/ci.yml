@@ -35,9 +35,10 @@ env:
 
 # Exactly 12 checks per pull_request run (enforced by `pipeline.py check-workflow`):
 # review-signal-reset, fmt, web, lint, build, test (1..5), test-and-deploy, review-signal.
-# `build` compiles every test binary once into a nextest archive; `test (N)` jobs only run it
-# (#934). Rust compilation in a test job is rejected statically (check-workflow) and at runtime
-# (run-job's failing RUSTC sentinel).
+# `build` compiles every test binary once and archives each test job's binaries into its own
+# shard (`test-archive-<N>`, cut from the one LPT plan it ships along); `test (N)` jobs download
+# only their shard and run it (#934, #976). Rust compilation in a test job is rejected
+# statically (check-workflow) and at runtime (run-job's failing RUSTC sentinel).
 jobs:
   review-signal-reset:
     name: Review signal (reset)
@@ -364,21 +365,59 @@ jobs:
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      - name: Compile MSA binaries and every workspace test binary once (nextest archive)
+      - name: Compile MSA binaries and every workspace test binary once (per-shard nextest archives)
         run: |
           python3 scripts/ci/pipeline.py build-archive \
             --workspace "$GITHUB_WORKSPACE" \
             --report-out "$RUNNER_TEMP/gamja-ci/build-report.json"
 
-      # Workspace-relative paths: one download into the workspace restores them in place.
-      - name: Upload shared test archive and dashboard UI dist
+      # One workspace overlay per test job (`pipeline.py shard_stage_dir`): its archive, the plan it
+      # was cut from and its runtime files; downloading it into the workspace restores them in place.
+      - name: Upload test (1) shard archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: test-archive
-          path: |
-            target/ci-archive/gamja-tests.tar.zst
-            crates/dashboard/ui/dist-user
-            crates/dashboard/ui/dist-admin
+          name: test-archive-1
+          path: target/ci-shards/test-1
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload test (2) shard archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-archive-2
+          path: target/ci-shards/test-2
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload test (3) shard archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-archive-3
+          path: target/ci-shards/test-3
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload test (4) shard archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-archive-4
+          path: target/ci-shards/test-4
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload test (5) shard archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-archive-5
+          path: target/ci-shards/test-5
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -432,15 +471,15 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - id: plan
-        name: Resolve LPT units for this job
-        run: python3 scripts/ci/pipeline.py plan --job "${{ matrix.job }}" --github-output
-
-      - name: Download shared test archive and dashboard UI dist
+      - name: Download this job's shard archive, plan and runtime files
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: test-archive
+          name: test-archive-${{ matrix.job }}
           path: ${{ github.workspace }}
+
+      - id: plan
+        name: Resolve this job's units from the build's shard plan
+        run: python3 scripts/ci/pipeline.py plan --job "${{ matrix.job }}" --plan-file target/ci-archive/plan.json --github-output
 
       - name: Install Function sandbox (Bubblewrap)
         run: |

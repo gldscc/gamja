@@ -1,63 +1,159 @@
 #![forbid(unsafe_code)]
-//! Lock-free cache-line-aligned sliding-window slot table for `ShieldDetector`.
+//! Bucket-synchronized cache-line-aligned sliding-window table for `ShieldDetector`.
 
 use model::{Error, Result};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use parking_lot::Mutex;
 
 pub(super) const SLOT_TABLE_LEN: usize = 1024;
-const PROBE_LEN: usize = 4;
+pub(super) const PROBE_LEN: usize = 4;
+pub(super) const BUCKET_COUNT: usize = SLOT_TABLE_LEN / PROBE_LEN;
 
-#[repr(align(64))]
-pub(super) struct AtomicSlot {
-    pub(super) tag: AtomicU64,
-    pub(super) window_start_ms: AtomicU64,
-    pub(super) last_alert_ms: AtomicU64,
-    pub(super) last_alert_definite: AtomicBool,
-    pub(super) burst_ops: AtomicU64,
-    pub(super) raw_bytes: AtomicU64,
-    pub(super) compressed_bytes: AtomicU64,
-    pub(super) overwrite_ops: AtomicU64,
-    pub(super) delete_ops: AtomicU64,
-    pub(super) extension_mutated_ops: AtomicU64,
-    pub(super) ransom_note_detected: AtomicBool,
+const _: () = {
+    assert!(SLOT_TABLE_LEN.is_multiple_of(PROBE_LEN));
+    assert!(BUCKET_COUNT.is_power_of_two());
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlotState {
+    pub(super) tag: u64,
+    pub(super) window_start_ms: u64,
+    pub(super) last_alert_ms: Option<u64>,
+    pub(super) last_alert_definite: bool,
+    pub(super) burst_ops: u64,
+    pub(super) raw_bytes: u64,
+    pub(super) compressed_bytes: u64,
+    pub(super) overwrite_ops: u64,
+    pub(super) delete_ops: u64,
+    pub(super) extension_mutated_ops: u64,
+    pub(super) ransom_note_detected: bool,
 }
 
-impl AtomicSlot {
-    pub(super) const fn new() -> Self {
+impl SlotState {
+    pub(super) const fn empty() -> Self {
         Self {
-            tag: AtomicU64::new(0),
-            window_start_ms: AtomicU64::new(0),
-            last_alert_ms: AtomicU64::new(0),
-            last_alert_definite: AtomicBool::new(false),
-            burst_ops: AtomicU64::new(0),
-            raw_bytes: AtomicU64::new(0),
-            compressed_bytes: AtomicU64::new(0),
-            overwrite_ops: AtomicU64::new(0),
-            delete_ops: AtomicU64::new(0),
-            extension_mutated_ops: AtomicU64::new(0),
-            ransom_note_detected: AtomicBool::new(false),
+            tag: 0,
+            window_start_ms: 0,
+            last_alert_ms: None,
+            last_alert_definite: false,
+            burst_ops: 0,
+            raw_bytes: 0,
+            compressed_bytes: 0,
+            overwrite_ops: 0,
+            delete_ops: 0,
+            extension_mutated_ops: 0,
+            ransom_note_detected: false,
         }
+    }
+
+    pub(super) fn is_occupied(&self) -> bool {
+        self.tag != 0
+    }
+
+    /// Returns `true` when `now_ms` precedes the active window start `[window_start_ms, window_start_ms + window_ms)`.
+    pub(super) fn is_before_active_window(&self, now_ms: u64) -> bool {
+        self.tag != 0 && now_ms < self.window_start_ms
+    }
+
+    pub(super) fn is_expired(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.tag != 0 && now_ms.saturating_sub(self.window_start_ms) >= window_ms
+    }
+
+    /// Returns `true` when `now_ms` belongs to the active window `[window_start_ms, window_start_ms + window_ms)`.
+    pub(super) fn contains_timestamp(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.tag != 0
+            && !self.is_before_active_window(now_ms)
+            && !self.is_expired(now_ms, window_ms)
+    }
+
+    pub(super) fn claim(&mut self, tag: u64, now_ms: u64) {
+        self.tag = tag;
+        self.window_start_ms = now_ms;
+        self.last_alert_ms = None;
+        self.reset_counters();
+    }
+
+    pub(super) fn roll_window_if_expired(&mut self, now_ms: u64, window_ms: u64) {
+        if self.is_expired(now_ms, window_ms) {
+            self.window_start_ms = now_ms;
+            self.reset_counters();
+        }
+    }
+
+    fn reset_counters(&mut self) {
+        self.last_alert_definite = false;
+        self.burst_ops = 0;
+        self.raw_bytes = 0;
+        self.compressed_bytes = 0;
+        self.overwrite_ops = 0;
+        self.delete_ops = 0;
+        self.extension_mutated_ops = 0;
+        self.ransom_note_detected = false;
     }
 }
 
-fn alloc_slot_vec() -> Vec<AtomicSlot> {
-    let mut vec = Vec::with_capacity(SLOT_TABLE_LEN);
-    for _ in 0..SLOT_TABLE_LEN {
-        vec.push(AtomicSlot::new());
+/// Fixed `PROBE_LEN`-way bucket synchronized by a single mutex so lookup, ownership selection,
+/// reclamation, rollover, and counter updates agree atomically on one authoritative slot per tag.
+#[repr(align(64))]
+pub(super) struct SlotBucket {
+    slots: Mutex<[SlotState; PROBE_LEN]>,
+}
+
+impl SlotBucket {
+    pub(super) const fn new() -> Self {
+        Self {
+            slots: Mutex::new([SlotState::empty(); PROBE_LEN]),
+        }
+    }
+
+    pub(super) fn occupied_count(&self) -> usize {
+        self.slots
+            .lock()
+            .iter()
+            .filter(|slot| slot.is_occupied())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> [SlotState; PROBE_LEN] {
+        *self.slots.lock()
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&self) {
+        *self.slots.lock() = [SlotState::empty(); PROBE_LEN];
+    }
+}
+
+/// Result of attempting to apply an observation to a claimed slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimOutcome<T> {
+    Applied(T),
+    StaleObservation,
+    TableSaturated,
+}
+
+pub(super) fn bucket_index(tag: u64) -> usize {
+    (tag as usize) & (BUCKET_COUNT - 1)
+}
+
+fn alloc_bucket_vec() -> Vec<SlotBucket> {
+    let mut vec = Vec::with_capacity(BUCKET_COUNT);
+    for _ in 0..BUCKET_COUNT {
+        vec.push(SlotBucket::new());
     }
     vec
 }
 
-pub(super) fn try_alloc_slot_table() -> Result<Box<[AtomicSlot; SLOT_TABLE_LEN]>> {
-    alloc_slot_vec()
+pub(super) fn try_alloc_slot_table() -> Result<Box<[SlotBucket; BUCKET_COUNT]>> {
+    alloc_bucket_vec()
         .into_boxed_slice()
         .try_into()
         .map_err(|_| Error::ResourceExhausted("failed to initialize shield slot table".into()))
 }
 
-pub(super) fn alloc_slot_table_infallible() -> Box<[AtomicSlot; SLOT_TABLE_LEN]> {
-    // Size is fixed to SLOT_TABLE_LEN == 1024; fallback unreachable.
-    match alloc_slot_vec().into_boxed_slice().try_into() {
+pub(super) fn alloc_slot_table_infallible() -> Box<[SlotBucket; BUCKET_COUNT]> {
+    // Size is fixed to BUCKET_COUNT == 256; fallback unreachable.
+    match alloc_bucket_vec().into_boxed_slice().try_into() {
         Ok(arr) => arr,
         Err(_) => loop {
             std::hint::spin_loop();
@@ -65,105 +161,66 @@ pub(super) fn alloc_slot_table_infallible() -> Box<[AtomicSlot; SLOT_TABLE_LEN]>
     }
 }
 
-pub(super) fn roll_window_if_expired(slot: &AtomicSlot, now_ms: u64, window_ms: u64) {
-    let start = slot.window_start_ms.load(Ordering::Relaxed);
-    if (start == 0 || now_ms.saturating_sub(start) >= window_ms)
-        && slot
-            .window_start_ms
-            .compare_exchange(start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    {
-        reset_slot_counters(slot);
-    }
-}
-
-pub(super) fn find_active_slot(
-    slots: &[AtomicSlot; SLOT_TABLE_LEN],
+/// Run `f` while holding the bucket lock for the authoritative active slot owned by `tag`.
+/// Returns `None` if no slot exists for `tag` or if `now_ms` falls outside `[window_start_ms, window_start_ms + window_ms)`.
+pub(super) fn with_active_slot<T>(
+    buckets: &[SlotBucket; BUCKET_COUNT],
     tag: u64,
     now_ms: u64,
     window_ms: u64,
-) -> Option<&AtomicSlot> {
-    let base = (tag as usize) & (SLOT_TABLE_LEN - 1);
-    for offset in 0..PROBE_LEN {
-        let idx = (base + offset) & (SLOT_TABLE_LEN - 1);
-        let slot = &slots[idx];
-        if slot.tag.load(Ordering::Acquire) == tag {
-            let start = slot.window_start_ms.load(Ordering::Relaxed);
-            if start == 0 || now_ms.saturating_sub(start) >= window_ms {
-                return None;
-            }
-            return Some(slot);
-        }
+    f: impl FnOnce(&mut SlotState) -> Option<T>,
+) -> Option<T> {
+    let mut bucket = buckets[bucket_index(tag)].slots.lock();
+    let slot = bucket.iter_mut().find(|slot| slot.tag == tag)?;
+    if !slot.contains_timestamp(now_ms, window_ms) {
+        return None;
     }
-    None
+    f(slot)
 }
 
-pub(super) fn locate_or_claim_slot(
-    slots: &[AtomicSlot; SLOT_TABLE_LEN],
+/// Atomically locate the unique existing slot for `tag` or claim one empty/expired slot in its
+/// authoritative bucket, then run `f` under that bucket's lock.
+///
+/// Never creates duplicate slots for the same `tag` and never aliases another active identity's
+/// slot: returns [`ClaimOutcome::TableSaturated`] when every slot in the bucket is actively owned
+/// by other identities, and [`ClaimOutcome::StaleObservation`] when `now_ms` precedes the active
+/// window start of `tag`'s existing slot.
+pub(super) fn with_claimed_slot<T>(
+    buckets: &[SlotBucket; BUCKET_COUNT],
     tag: u64,
     now_ms: u64,
     window_ms: u64,
-) -> Option<&AtomicSlot> {
-    let base = (tag as usize) & (SLOT_TABLE_LEN - 1);
-    let mut stale_candidate: Option<(usize, u64)> = None;
+    f: impl FnOnce(&mut SlotState) -> T,
+) -> ClaimOutcome<T> {
+    let mut bucket = buckets[bucket_index(tag)].slots.lock();
 
-    for offset in 0..PROBE_LEN {
-        let idx = (base + offset) & (SLOT_TABLE_LEN - 1);
-        let slot = &slots[idx];
-        let existing = slot.tag.load(Ordering::Acquire);
-        if existing == tag {
-            return Some(slot);
+    // Pass 1: reuse the unique authoritative slot already owned by `tag`, if present.
+    if let Some(slot) = bucket.iter_mut().find(|slot| slot.tag == tag) {
+        if slot.is_before_active_window(now_ms) {
+            return ClaimOutcome::StaleObservation;
         }
-        if existing == 0 {
-            match slot
-                .tag
-                .compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    reset_slot(slot, now_ms);
-                    return Some(slot);
-                }
-                Err(actual) if actual == tag => return Some(slot),
-                Err(_) => {}
-            }
-        } else if stale_candidate.is_none() {
-            let start = slot.window_start_ms.load(Ordering::Relaxed);
-            if start != 0 && now_ms.saturating_sub(start) >= window_ms {
-                stale_candidate = Some((idx, existing));
-            }
-        }
+        slot.roll_window_if_expired(now_ms, window_ms);
+        return ClaimOutcome::Applied(f(slot));
     }
 
-    if let Some((idx, stale_tag)) = stale_candidate {
-        let slot = &slots[idx];
-        if slot
-            .tag
-            .compare_exchange(stale_tag, tag, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            reset_slot(slot, now_ms);
-            return Some(slot);
-        }
-    }
-
-    Some(&slots[base])
-}
-
-fn reset_slot_counters(slot: &AtomicSlot) {
-    slot.last_alert_definite.store(false, Ordering::Release);
-    slot.burst_ops.store(0, Ordering::Release);
-    slot.raw_bytes.store(0, Ordering::Release);
-    slot.compressed_bytes.store(0, Ordering::Release);
-    slot.overwrite_ops.store(0, Ordering::Release);
-    slot.delete_ops.store(0, Ordering::Release);
-    slot.extension_mutated_ops.store(0, Ordering::Release);
-    slot.ransom_note_detected.store(false, Ordering::Release);
-}
-
-fn reset_slot(slot: &AtomicSlot, now_ms: u64) {
-    slot.window_start_ms.store(now_ms, Ordering::Release);
-    slot.last_alert_ms.store(0, Ordering::Release);
-    reset_slot_counters(slot);
+    // Pass 2: prefer an empty slot; otherwise reclaim the oldest expired slot in the bucket.
+    let target_idx = bucket
+        .iter()
+        .position(|slot| !slot.is_occupied())
+        .or_else(|| {
+            bucket
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.is_expired(now_ms, window_ms))
+                .min_by_key(|(_, slot)| slot.window_start_ms)
+                .map(|(idx, _)| idx)
+        });
+    let Some(idx) = target_idx else {
+        return ClaimOutcome::TableSaturated;
+    };
+    let slot = &mut bucket[idx];
+    slot.claim(tag, now_ms);
+    ClaimOutcome::Applied(f(slot))
 }
 
 pub(super) fn hash_principal_bucket(principal: &str, bucket: &str) -> u64 {

@@ -55,14 +55,6 @@ pub(crate) fn decode_shared_manifest_key(key: &[u8]) -> Result<(DatasetId, Manif
     ))
 }
 
-pub(crate) fn manifest(
-    dataset: DatasetId,
-    operation: impl Into<ManifestId>,
-    offset: u64,
-) -> Vec<u8> {
-    manifest_key(dataset, operation, offset).to_vec()
-}
-
 pub(crate) fn manifest_key(
     dataset: DatasetId,
     operation: impl Into<ManifestId>,

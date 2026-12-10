@@ -29,7 +29,7 @@ auth = { path = "../../crates/auth" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
 dashboard = { path = "../../crates/dashboard", default-features = false }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["authority"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["authority", "http-mtls"] }
 hooks = { path = "../../crates/hooks" }
 http.workspace = true
 http-body-util.workspace = true
@@ -58,6 +58,8 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gamja-edge = { path = "../edge", features = ["test-support"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }

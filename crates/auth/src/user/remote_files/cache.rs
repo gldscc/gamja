@@ -7,12 +7,11 @@ use contracts::{
     files::{FilesExportInfo, FilesPort},
 };
 use model::{DatasetId, Error, Result, TtlCache};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::HashMap,
+    hash::Hash,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -21,47 +20,141 @@ pub const SHARE_CACHE_TTL: Duration = Duration::from_secs(3);
 const EXPORT_INFO_CACHE_CAP: usize = 1024;
 const EXPORT_INFO_CACHE_TTL: Duration = Duration::from_secs(3600);
 
+type Flight<V> = Arc<OnceLock<Result<V>>>;
+
+/// In-flight slots and TTL entries share a publication boundary. Removing a slot
+/// detaches its whole generation, including callers already waiting for its result.
+struct MetadataCache<K, V> {
+    values: RwLock<TtlCache<K, V>>,
+    flights: Mutex<HashMap<K, Flight<V>>>,
+    slot_available: Condvar,
+    capacity: usize,
+}
+
+impl<K: Copy + Eq + Hash, V: Clone> MetadataCache<K, V> {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            values: RwLock::new(TtlCache::new(capacity, ttl)),
+            flights: Mutex::new(HashMap::new()),
+            slot_available: Condvar::new(),
+            capacity,
+        }
+    }
+
+    fn get_or_load(&self, key: K, load: impl FnOnce() -> Result<V>) -> Result<(V, bool)> {
+        if let Some(value) = self.values.read().get(&key).cloned() {
+            return Ok((value, true));
+        }
+        let flight = {
+            let mut flights = self.flights.lock();
+            loop {
+                if let Some(value) = self.values.read().get(&key).cloned() {
+                    return Ok((value, true));
+                }
+                if let Some(flight) = flights.get(&key) {
+                    break Arc::clone(flight);
+                }
+                if flights.len() < self.capacity {
+                    let flight = Arc::new(OnceLock::new());
+                    flights.insert(key, Arc::clone(&flight));
+                    break flight;
+                }
+                self.slot_available.wait(&mut flights);
+            }
+        };
+        let result = flight.get_or_init(|| {
+            let mut guard = FlightGuard {
+                cache: self,
+                key,
+                flight: &flight,
+                publish: None,
+            };
+            let result = load();
+            guard.publish = result.as_ref().ok().cloned();
+            result
+        });
+        result
+            .as_ref()
+            .map(|value| (value.clone(), false))
+            .map_err(Error::duplicate)
+    }
+
+    fn remove(&self, key: K) {
+        let mut flights = self.flights.lock();
+        flights.remove(&key);
+        self.values.write().remove(&key);
+        self.slot_available.notify_all();
+    }
+
+    #[cfg(test)]
+    fn callers(&self, key: K) -> usize {
+        self.flights
+            .lock()
+            .get(&key)
+            .map_or(0, |f| Arc::strong_count(f) - 1)
+    }
+}
+
+struct FlightGuard<'a, K: Copy + Eq + Hash, V> {
+    cache: &'a MetadataCache<K, V>,
+    key: K,
+    flight: &'a Flight<V>,
+    publish: Option<V>,
+}
+
+impl<K: Copy + Eq + Hash, V> Drop for FlightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        let mut flights = self.cache.flights.lock();
+        if flights
+            .get(&self.key)
+            .is_some_and(|f| Arc::ptr_eq(f, self.flight))
+        {
+            if let Some(value) = self.publish.take() {
+                self.cache.values.write().insert(self.key, value);
+            }
+            flights.remove(&self.key);
+            self.cache.slot_available.notify_all();
+        }
+    }
+}
+
 /// TTL cache for catalog container lists backed by [`TtlCache`].
 pub struct ContainerListCache {
     kind: ContainerKind,
-    ttl_ms: AtomicU64,
-    epoch: AtomicU64,
-    cache: RwLock<TtlCache<(), Arc<[Container]>>>,
-    write_lock: Mutex<()>,
+    inner: MetadataCache<(), Arc<[Container]>>,
 }
 
 impl ContainerListCache {
+    // The share-list API historically disables warm hits for TTLs under 1 ms.
+    fn effective_ttl(ttl: Duration) -> Duration {
+        if ttl.as_millis() == 0 {
+            Duration::ZERO
+        } else {
+            ttl
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn callers(&self) -> usize {
+        self.inner.callers(())
+    }
+
     pub fn new(kind: ContainerKind, ttl: Duration) -> Self {
         Self {
             kind,
-            ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
-            epoch: AtomicU64::new(0),
-            cache: RwLock::new(TtlCache::new(1, ttl)),
-            write_lock: Mutex::new(()),
+            inner: MetadataCache::new(1, Self::effective_ttl(ttl)),
         }
     }
 
     /// Returns `(containers, from_cache)` using a shared read lock on warm hits.
     pub fn get_or_load(&self, catalog: &dyn CatalogDirectory) -> Result<(Arc<[Container]>, bool)> {
-        if self.ttl_ms.load(Ordering::Acquire) > 0
-            && let Some(items) = self.cache.read().get(&())
-        {
-            return Ok((Arc::clone(items), true));
-        }
-        let start_epoch = self.epoch.load(Ordering::Acquire);
-        let items: Arc<[Container]> = catalog.containers(self.kind)?.into();
-        let _guard = self.write_lock.lock();
-        if self.epoch.load(Ordering::Acquire) == start_epoch {
-            self.cache.write().insert((), Arc::clone(&items));
-        }
-        Ok((items, false))
+        self.inner
+            .get_or_load((), || Ok(catalog.containers(self.kind)?.into()))
     }
 
-    /// Invalidates the cached list and bumps the epoch so in-flight loads do not repopulate stale data.
+    /// Invalidate both the warm entry and its in-flight generation.
     pub fn invalidate(&self) {
-        let _guard = self.write_lock.lock();
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.cache.write().clear();
+        self.inner.remove(());
     }
 
     /// Invalidates and immediately reloads the container list from `catalog`.
@@ -73,21 +166,23 @@ impl ContainerListCache {
 
     /// Updates the cache TTL dynamically (for example in tests or runtime tuning).
     pub fn set_ttl(&self, ttl: Duration) {
-        self.ttl_ms.store(ttl.as_millis() as u64, Ordering::Release);
-        self.cache.write().set_ttl(ttl);
+        self.inner.values.write().set_ttl(Self::effective_ttl(ttl));
     }
 }
 
 pub(super) struct ExportInfoCache {
-    cache: RwLock<TtlCache<DatasetId, FilesExportInfo>>,
-    write_lock: Mutex<()>,
+    inner: MetadataCache<DatasetId, FilesExportInfo>,
 }
 
 impl ExportInfoCache {
+    #[cfg(test)]
+    pub(super) fn callers(&self, dataset: DatasetId) -> usize {
+        self.inner.callers(dataset)
+    }
+
     pub(super) fn new() -> Self {
         Self {
-            cache: RwLock::new(TtlCache::new(EXPORT_INFO_CACHE_CAP, EXPORT_INFO_CACHE_TTL)),
-            write_lock: Mutex::new(()),
+            inner: MetadataCache::new(EXPORT_INFO_CACHE_CAP, EXPORT_INFO_CACHE_TTL),
         }
     }
 
@@ -96,22 +191,13 @@ impl ExportInfoCache {
         dataset: DatasetId,
         files: &Arc<dyn FilesPort>,
     ) -> Result<FilesExportInfo> {
-        if let Some(&info) = self.cache.read().get(&dataset) {
-            return Ok(info);
-        }
-        let info = files.export_info()?;
-        let _guard = self.write_lock.lock();
-        let mut cache = self.cache.write();
-        if let Some(&existing) = cache.get(&dataset) {
-            return Ok(existing);
-        }
-        cache.insert(dataset, info);
-        Ok(info)
+        self.inner
+            .get_or_load(dataset, || Ok(files.export_info()?))
+            .map(|(info, _)| info)
     }
 
     pub(super) fn remove(&self, dataset: DatasetId) {
-        let _guard = self.write_lock.lock();
-        self.cache.write().remove(&dataset);
+        self.inner.remove(dataset);
     }
 }
 

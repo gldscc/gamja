@@ -16,7 +16,11 @@ use crate::{
     user_storage::{RemoteBucketStorage, new_file_share_storage},
 };
 use contracts::{ObjectService, files::FilesPort};
-use gateway_kit::{capture_error, remaining_drain, shutdown_runtime_async, start_gateway_metrics};
+use gateway_kit::{
+    capture_error,
+    http::{ClusterTlsReloader, ClusterTlsSlot},
+    remaining_drain, shutdown_runtime_async, start_gateway_metrics,
+};
 use model::{DatasetId, Error, Result};
 use std::{
     future::Future,
@@ -112,6 +116,9 @@ pub(crate) struct ConsoleCore {
     pub(crate) auth_sync: Arc<ExternalAuthSync>,
     pub(crate) router_cfg: RouterConfig,
     pub(crate) drain_timeout: Duration,
+    /// Hot-reloadable cluster mTLS slot serving the `:8080` surface (`None` without cluster PKI;
+    /// the listener then fails closed on non-loopback binds).
+    pub(crate) tls: Option<ClusterTlsSlot>,
 }
 
 /// Run one canonical security-sync pass before serving so a healthy console does not start
@@ -158,8 +165,17 @@ where
     let mut auth_cfg = config.build_auth_config()?;
     let router_cfg = RouterConfig::from_console(config)?;
     let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+    let listener_tls = ClusterTlsReloader::new();
+    let listener_cb = listener_tls.callback();
+    let on_tls_reload: TlsReloadCallback = Arc::new(move |cert_pem, key_pem, ca_pem| {
+        listener_cb(cert_pem, key_pem, ca_pem)?;
+        match &on_tls_reload {
+            Some(surface_cb) => surface_cb(cert_pem, key_pem, ca_pem),
+            None => Ok(()),
+        }
+    });
     let (bootstrap, extra) = tokio::task::spawn_blocking(move || {
-        let handle = transport::bootstrap(boot_cfg, on_tls_reload)?;
+        let handle = transport::bootstrap(boot_cfg, Some(on_tls_reload))?;
         if handle.mode() == ActiveBootstrapMode::Cluster {
             handle.agent_pool().wait_ready(wait_timeout)?;
         }
@@ -169,6 +185,7 @@ where
     .await
     .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))??;
 
+    let tls = listener_tls.install(&bootstrap)?;
     let pool = bootstrap.agent_pool().clone();
     let controller = bootstrap.controller().cloned();
     if bootstrap.mode() == ActiveBootstrapMode::Cluster && controller.is_none() {
@@ -204,6 +221,7 @@ where
         auth_sync,
         router_cfg,
         drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+        tls,
     };
     Ok((core, extra))
 }

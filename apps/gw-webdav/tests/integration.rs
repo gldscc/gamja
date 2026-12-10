@@ -25,6 +25,9 @@ use transport::{
     ServerConfig, TableServices, bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
+#[path = "integration/edge.rs"]
+mod edge;
+
 struct TestMtls {
     _dir: tempfile::TempDir,
     ca: Vec<u8>,
@@ -32,7 +35,27 @@ struct TestMtls {
     srv_key: Vec<u8>,
     cli_cert: Vec<u8>,
     cli_key: Vec<u8>,
+    edge_cert: Vec<u8>,
+    edge_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
+}
+
+impl TestMtls {
+    /// `PeerRole::Edge` client for the gateway's cluster mTLS `:8081` listener.
+    fn edge_client(&self) -> transport::http_client::HttpClient {
+        gateway_kit::http::test_support::cluster_peer_http_client(
+            &self.edge_cert,
+            &self.edge_key,
+            &self.ca,
+        )
+    }
+
+    /// `PeerRole::Edge` cluster TLS slot a live `gamja-edge` dials the gateway with.
+    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
+        gateway_kit::http::ClusterTlsReloader::new()
+            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
+            .unwrap()
+    }
 }
 
 fn test_mtls() -> Result<TestMtls> {
@@ -58,6 +81,7 @@ fn test_mtls() -> Result<TestMtls> {
     };
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
+    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
     let client_tls_dir = dir.path().join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
@@ -67,6 +91,8 @@ fn test_mtls() -> Result<TestMtls> {
         srv_key,
         cli_cert,
         cli_key,
+        edge_cert,
+        edge_key,
         client_tls_dir,
     })
 }
@@ -187,10 +213,10 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     probe.read_to_string(&mut raw)?;
     assert!(raw.starts_with("HTTP/1.1 200"));
 
-    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
+    let client = mtls.edge_client();
     let req = transport::http_client::HttpRequest::new(
         transport::http_client::Method::from_bytes(b"PROPFIND").unwrap(),
-        format!("http://{}/dav/docs/", gw.webdav_addr()),
+        format!("https://{}/dav/docs/", gw.webdav_addr()),
     );
     let res = client.send(req).await.unwrap();
     assert!(res.status == 401 && res.headers.contains_key("www-authenticate"));
@@ -396,8 +422,8 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     let basic = format!("Basic {}", STANDARD.encode(format!("tenant-dav:{jwt}")));
     let bearer = format!("Bearer {jwt}");
 
-    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
-    let base = format!("http://{}", gw.webdav_addr());
+    let client = mtls.edge_client();
+    let base = format!("https://{}", gw.webdav_addr());
     for (idx, auth_hdr) in [&basic, &bearer].into_iter().enumerate() {
         let dir_path = format!("/dav/acme/folder-{idx}");
         let mk = client
@@ -500,8 +526,8 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     })
     .await?;
 
-    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
-    let base = format!("http://{}", gw.webdav_addr());
+    let client = mtls.edge_client();
+    let base = format!("https://{}", gw.webdav_addr());
 
     // Log in as local admin to obtain a WebDAV session cookie + CSRF token.
     let login = client

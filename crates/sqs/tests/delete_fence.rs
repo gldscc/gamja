@@ -8,7 +8,7 @@ use contracts::{
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     sqs::{
         CreateQueueReq, DeleteQueueReq, GetQueueUrlReq, ListQueuesReq, SendMessageReq,
-        SqsErrorCode, SqsPort,
+        SetQueueAttributesReq, SqsErrorCode, SqsPort,
     },
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{PlatformTableEnsurePort, TablePort},
@@ -337,12 +337,26 @@ async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messag
             .block_on(del_engine.delete_queue(&DeleteQueueReq { queue_url: del_url }))
     });
 
-    // Give `delete_queue` time to mark durable `deleting = true`, detach the runtime, and block on
-    // `write_fence.write()` waiting for the in-flight sender to drain.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait deterministically until `delete_queue` has persisted `deleting = true`, detached/fenced
+    // the runtime, and is draining the paused in-flight sender on `write_fence.write()`.
+    while engine
+        .get_queue_url(&GetQueueUrlReq {
+            queue_name: "raced-q".into(),
+            ..Default::default()
+        })
+        .await
+        .is_ok()
+    {
+        assert!(
+            !del_task.is_finished(),
+            "delete_queue finished before in-flight sender was released"
+        );
+        tokio::task::yield_now().await;
+    }
 
-    // A brand-new concurrent sender arriving while delete is in progress MUST fail closed and
-    // MUST NOT allocate a fresh pin or write after purge.
+    // Concurrent lifecycle and send operations arriving while `delete_queue` is draining an
+    // in-flight writer MUST fail closed immediately rather than blocking on lifecycle/fence locks
+    // or allocating a fresh pin.
     let late_err = engine
         .send_message(&SendMessageReq {
             queue_url: created.queue_url.clone(),
@@ -352,6 +366,24 @@ async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messag
         .await
         .unwrap_err();
     assert_eq!(late_err.code, SqsErrorCode::NonExistentQueue);
+
+    let recreate_err = engine
+        .create_queue(&CreateQueueReq {
+            queue_name: "raced-q".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(recreate_err.code, SqsErrorCode::QueueDeletedRecently);
+
+    let attr_err = engine
+        .set_queue_attributes(&SetQueueAttributesReq {
+            queue_url: created.queue_url.clone(),
+            attributes: std::collections::BTreeMap::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(attr_err.code, SqsErrorCode::NonExistentQueue);
 
     // Release the paused in-flight sender; `delete_queue` must then purge its message and unpin.
     release.wait();

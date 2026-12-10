@@ -1,0 +1,163 @@
+{{- if and .Values.daemon.enabled .Values.networkPolicy.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $np := .Values.networkPolicy }}
+{{- $hasHttp := or $np.httpCIDRs (ne $np.httpNamespaceSelector nil) (ne $np.httpPodSelector nil) }}
+{{- $hasMetrics := or $np.metricsCIDRs (ne $np.metricsNamespaceSelector nil) (ne $np.metricsPodSelector nil) }}
+{{- $edgeData := include "gamja.edgeDataEnabled" . }}
+{{- $edgeControl := include "gamja.edgeControlEnabled" . }}
+{{- $dataRoutes := include "gamja.edgeDataRoutes" . | fromJsonArray }}
+{{- $controlRoutes := include "gamja.edgeControlRoutes" . | fromJsonArray }}
+{{- if or $edgeData $edgeControl }}
+---
+# Zone 1 (gamja-public edge): the Ingress tier reaches ONLY gamja-edge-data / gamja-edge-control.
+# Every gateway and both consoles serve cluster mTLS to PeerRole::Edge only (#646/#647).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-public-http
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "gamja.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          {{- if $edgeData }}
+          - edge-data
+          {{- end }}
+          {{- if $edgeControl }}
+          - edge-control
+          {{- end }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- if $hasHttp }}
+    - from:
+        {{- include "gamja.networkPolicyPeers" (list $np.httpCIDRs $np.httpNamespaceSelector $np.httpPodSelector) | nindent 8 }}
+      ports:
+        {{- if $edgeData }}
+        - {port: {{ int .Values.edgeData.port }}, protocol: TCP}
+        {{- end }}
+        {{- if and $edgeControl (ne (int .Values.edgeControl.port) (int .Values.edgeData.port)) }}
+        - {port: {{ int .Values.edgeControl.port }}, protocol: TCP}
+        {{- end }}
+    {{- end }}
+    {{- if $hasMetrics }}
+    - from:
+        {{- include "gamja.networkPolicyPeers" (list $np.metricsCIDRs $np.metricsNamespaceSelector $np.metricsPodSelector) | nindent 8 }}
+      ports:
+        - {port: 9090, protocol: TCP}
+    {{- end }}
+    {{- if not (or $hasHttp $hasMetrics) }}
+    []
+    {{- end }}
+{{- end }}
+{{- $clusterMtls := list }}
+{{- if .Values.console.enabled }}{{- $clusterMtls = concat $clusterMtls (list "console-user" "console-admin") }}{{- end }}
+{{- range $c := list (list .Values.s3.enabled "gw-s3") (list .Values.registry.enabled "gw-registry") (list .Values.webdav.enabled "gw-webdav") (list .Values.table.enabled "gw-table") (list .Values.sqs.enabled "gw-sqs") (list .Values.function.enabled "gw-function") (list .Values.rdb.enabled "gw-rdb") }}
+{{- if index $c 0 }}{{- $clusterMtls = append $clusterMtls (index $c 1) }}{{- end }}
+{{- end }}
+{{- if gt (len $clusterMtls) 0 }}
+---
+# Base ingress isolation for every cluster-mTLS gateway and console: always selects them so
+# default-deny holds even without Ingress/edge or function.internalGatewayAccess, and allows
+# Prometheus scrape (:9090) only from configured metrics sources.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-cluster-mtls-gateways
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "gamja.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          {{- range $clusterMtls }}
+          - {{ . }}
+          {{- end }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- if $hasMetrics }}
+    - from:
+        {{- include "gamja.networkPolicyPeers" (list $np.metricsCIDRs $np.metricsNamespaceSelector $np.metricsPodSelector) | nindent 8 }}
+      ports:
+        - {port: 9090, protocol: TCP}
+    {{- else }}
+    []
+    {{- end }}
+{{- end }}
+{{- range $edge := list (list "edge-data" $edgeData $dataRoutes) (list "edge-control" $edgeControl $controlRoutes) }}
+{{- $role := index $edge 0 }}
+{{- if index $edge 1 }}
+---
+# gamja-{{ $role }} egress: controller enrollment (:7443), DNS, and ONLY its route targets' ports.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-{{ $role }}-egress
+  labels:
+    {{- include "gamja.componentLabels" (list $ $role) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list $ $role) | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gamja-controller
+              app.kubernetes.io/component: controller
+        {{- with $np.internalPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {port: 7443, protocol: TCP}
+    {{- range index $edge 2 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list $ .component) | nindent 14 }}
+      ports:
+        - {port: {{ int .port }}, protocol: TCP}
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- range index $edge 2 }}
+---
+# Ingress half of the {{ $role }} route: only gamja-{{ $role }} reaches this cluster-mTLS listener.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-{{ .component }}-from-{{ $role }}
+  labels:
+    {{- include "gamja.componentLabels" (list $ .component) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list $ .component) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list $ $role) | nindent 14 }}
+      ports:
+        - {port: {{ int .port }}, protocol: TCP}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

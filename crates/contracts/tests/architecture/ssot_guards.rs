@@ -3117,8 +3117,11 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         violations.join("\n  - ")
     );
 
-    // 3. Caddyfile routes gamja-id (cluster mTLS only, #646: via `gamja-edge-data:8443`) before
-    // `@table_target`, narrows `@table_target`, and drops `@table_vec`.
+    // 3. #646/#647: Caddyfile never routes by service: it reaches gamja-id (cluster mTLS only) via
+    // `gamja-edge-data:8443`, sends only the `@edge_control` control-only set (the
+    // `gamja-edge control-paths` SSOT, parity-checked by scripts/ci/deploy_edge.py) to
+    // `gamja-edge-control`, and keeps the public email-verify routes off that set so they stay on
+    // the data-role Edge.
     let caddy_rel = "deploy/docker/proxy/Caddyfile";
     let caddy = model::fs::read_text(&root.join(caddy_rel), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {caddy_rel}: {e}"));
@@ -3126,25 +3129,41 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         caddy.contains("gamja-edge-data:8443") && !caddy.contains("gamja-id:8084"),
         "{caddy_rel} must route gamja-id through gamja-edge-data:8443, never gamja-id:8084 directly"
     );
+    let edge_control = caddy
+        .split("@edge_control {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .unwrap_or_else(|| panic!("{caddy_rel} missing @edge_control matcher"));
+    let control_patterns: Vec<&str> = edge_control
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("path "))
+        .flat_map(str::split_whitespace)
+        .collect();
     assert!(
-        caddy.contains("/verify-email") && caddy.contains("/v1/idp/email/*"),
-        "{caddy_rel} must route /verify-email and /v1/idp/email/* to gamja-id via gamja-edge-data"
+        !control_patterns.is_empty(),
+        "{caddy_rel} @edge_control must list the control-only path set"
     );
+    for public in [
+        "/verify-email",
+        "/v1/idp/email/send-verification",
+        "/v1/idp/email/verify",
+    ] {
+        let to_control = control_patterns
+            .iter()
+            .any(|pat| match pat.strip_suffix('*') {
+                Some(prefix) => public.starts_with(prefix),
+                None => public == *pat,
+            });
+        assert!(
+            !to_control,
+            "{caddy_rel} must route public {public} to gamja-id via gamja-edge-data, never @edge_control"
+        );
+    }
     assert!(
-        !caddy.contains("header X-Amz-Target *")
+        !caddy.contains("header X-Amz-Target")
             && !caddy.contains("@table_vec")
             && !caddy.contains("/v1/tables/*"),
-        "{caddy_rel} must not contain wildcard @table_target or purged @table_vec routes"
-    );
-    let id_pos = caddy
-        .find("@id_vault_target")
-        .expect("Caddyfile missing @id_vault_target");
-    let tbl_pos = caddy
-        .find("@table_target")
-        .expect("Caddyfile missing @table_target");
-    assert!(
-        id_pos < tbl_pos,
-        "{caddy_rel} must evaluate @id_vault_target before @table_target"
+        "{caddy_rel} must not route by X-Amz-Target or contain purged @table_vec routes"
     );
 }
 
