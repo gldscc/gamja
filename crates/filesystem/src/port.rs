@@ -189,17 +189,23 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
         properties: Option<&[FileProperty]>,
         input: &mut dyn Read,
     ) -> FilesResult<FileAttributes> {
-        let (attrs, _) = match properties {
-            Some(props) => self.replace_object_properties(
-                parent,
-                name,
-                input,
-                condition,
-                application_metadata,
-                props,
-            ),
-            None => self.replace_object(parent, name, input, condition, application_metadata),
-        }?;
+        let attrs = match properties {
+            Some(props) => {
+                self.replace_object_properties(
+                    parent,
+                    name,
+                    input,
+                    condition,
+                    application_metadata,
+                    props,
+                )?
+                .0
+            }
+            None => {
+                self.replace_object(parent, name, input, condition, application_metadata)?
+                    .0
+            }
+        };
         Ok(attrs)
     }
 

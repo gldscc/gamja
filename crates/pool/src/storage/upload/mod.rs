@@ -3,7 +3,7 @@ use super::{
     validation::{validate_committed, validate_receipt},
 };
 use contracts::{BlobPort, MetadataPort};
-use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result, UploadRequest};
+use model::{Error, ObjectCommit, OperationDecision, PreparedReceipt, Result, UploadRequest};
 use std::io::Read;
 
 impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
@@ -21,7 +21,7 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
         &self,
         request: &UploadRequest,
         input: &mut dyn Read,
-        commit: impl FnOnce(&PreparedReceipt) -> Result<CommittedObject>,
+        commit: impl FnOnce(&PreparedReceipt) -> Result<ObjectCommit>,
     ) -> Result<UploadOutcome> {
         request.validate()?;
         if request.expected_generation == u64::MAX {
@@ -35,16 +35,17 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
             .prepare(request.dataset_id, request.operation_id, input)?;
         validate_receipt(request.dataset_id, request.operation_id, &receipt)?;
 
-        let object = match commit(&receipt) {
-            Ok(object) => object,
+        let (object, mutation) = match commit(&receipt) {
+            Ok(ObjectCommit { object, mutation }) => (object, Some(mutation)),
             Err(error @ Error::OutcomeUnknown(_)) => {
                 // A lost commit reply does not authorize an abort. Resolve a durable
                 // COMMITTED result if possible; otherwise leave the operation protected.
+                // The decision cannot tell whether this call or another committed it.
                 match self
                     .metadata
                     .decision(request.dataset_id, request.operation_id)
                 {
-                    Ok(OperationDecision::Committed(object)) => object,
+                    Ok(OperationDecision::Committed(object)) => (object, None),
                     _ => return Err(error),
                 }
             }
@@ -54,6 +55,7 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
         let finalization = self.notify(&OperationDecision::Committed(object.clone()));
         Ok(UploadOutcome {
             object,
+            mutation,
             finalization,
         })
     }

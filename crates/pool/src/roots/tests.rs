@@ -58,7 +58,7 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
 
     let fs = pool.filesystem(DatasetId(2), true).unwrap();
     let body = vec![b'b'; 180_000];
-    let (attrs, base_hash) = fs
+    let (attrs, base_hash, _) = fs
         .replace_object(
             1,
             "file",
@@ -291,7 +291,7 @@ fn shared_catalogue_validation_agrees_across_gc_roots_and_extent_audit_and_stays
     let paged_payload = vec![b'P'; 128 * 1024];
 
     let fs_lo = pool.filesystem(DatasetId(0), true).unwrap();
-    let (attrs_lo, hash_lo) = fs_lo
+    let (attrs_lo, hash_lo, _) = fs_lo
         .replace_object(
             1,
             "lo.bin",
@@ -317,7 +317,7 @@ fn shared_catalogue_validation_agrees_across_gc_roots_and_extent_audit_and_stays
 
     let max_valid_dataset = DatasetId(u64::MAX - 1);
     let fs_hi = pool.filesystem(max_valid_dataset, true).unwrap();
-    let (attrs_hi, hash_hi) = fs_hi
+    let (attrs_hi, hash_hi, _) = fs_hi
         .replace_object(
             1,
             "hi.bin",
@@ -517,7 +517,7 @@ fn catalogue_prefix_scan_avoids_unrelated_out_of_prefix_reads() {
     // succeed and preserve live output without tripping on or decoding the out-of-prefix entry.
     let fs = pool.filesystem(DatasetId(7), true).unwrap();
     let body = vec![b'x'; 128 * 1024];
-    let (_, hash) = fs
+    let (_, hash, _) = fs
         .replace_object(
             1,
             "ok.bin",

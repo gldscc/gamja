@@ -1,7 +1,7 @@
 use super::metadata::encode_metadata;
 use super::stage::{StagedContent, new_file_node};
 use crate::{FileSystem, directory::common::*, format::*, model::*};
-use ::model::ChunkId;
+use ::model::{ChunkId, ObjectMutation};
 use contracts::files::{EntryCondition, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 
@@ -98,7 +98,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 if let Some(request) = publication
                     && let Some(object) = super::ledger::lookup_in(&tx, request)?
                 {
-                    return Ok(super::StageOutcome::Replay(object));
+                    return Ok(super::StageOutcome::Replay(object.replayed()));
                 }
                 if let StagedContent::MultiBlock { inode, .. } = staged
                     && tx
@@ -136,6 +136,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     crate::properties::copy_in(&tx, *old_id, inode)?;
                 }
                 let old_id = existing.as_ref().map(|(id, _, _)| *id);
+                // Decided under the directory lock inside the publishing transaction.
+                let mutation = if old_id.is_some() {
+                    ObjectMutation::Replaced
+                } else {
+                    ObjectMutation::Created
+                };
                 if let Some((_, cookie, mut old_node)) = existing {
                     old_node.attrs.nlink = old_node
                         .attrs
@@ -168,15 +174,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .map_err(backend)?;
                 let attributes = node.attrs;
                 let result = if let Some(request) = publication {
-                    super::StageOutcome::Published(super::ledger::commit_in(
-                        &tx,
-                        self.export_id()?,
-                        request,
-                        &attributes,
-                        hash,
-                    )?)
+                    super::StageOutcome::Published(
+                        super::ledger::commit_in(
+                            &tx,
+                            self.export_id()?,
+                            request,
+                            &attributes,
+                            hash,
+                        )?
+                        .with_mutation(mutation),
+                    )
                 } else {
-                    super::StageOutcome::New(attributes, hash)
+                    super::StageOutcome::New(attributes, hash, mutation)
                 };
                 tx.commit().map_err(uncertain)?;
                 (old_id, result)

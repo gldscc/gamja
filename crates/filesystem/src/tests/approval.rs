@@ -422,7 +422,7 @@ fn load(a: &AtomicUsize) -> usize {
 fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let (_s, _b, ap, fs) = fixture(dir.path());
-    let (ed, eh) = fs
+    let (ed, eh, _) = fs
         .replace_object(
             fs.root(),
             "edited",
@@ -431,7 +431,7 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
             b"m-ed",
         )
         .unwrap();
-    let (cl, ch) = fs
+    let (cl, ch, _) = fs
         .replace_object(
             fs.root(),
             "clean",

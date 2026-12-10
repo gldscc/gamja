@@ -228,7 +228,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> ObjectPublicatio
     ) -> Result<ObjectInfo> {
         self.check_dataset(request.dataset_id)?;
         if let Some(object) = self.lookup_publication(request)? {
-            return Ok(object);
+            return Ok(object.replayed());
         }
         let (parent, name) = self.resolve_parent(&request.key, true)?;
         let condition = self.entry_condition(&request.key, request.condition)?;

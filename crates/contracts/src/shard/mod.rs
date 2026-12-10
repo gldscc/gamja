@@ -212,6 +212,7 @@ mod tests {
                 }),
                 modified_unix_seconds: None,
                 application_metadata: Vec::new(),
+                mutation: None,
             })
         }
         fn put_object(

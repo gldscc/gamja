@@ -708,7 +708,7 @@ mod tests {
 
         // Replace same-shard child via object publish (triggers reclaim_unlinked(old_id)).
         let mut data = std::io::Cursor::new(b"replaced-same-shard".as_slice());
-        let (new_attrs, _) = fs
+        let (new_attrs, _, _) = fs
             .replace_object(
                 parent,
                 &name,

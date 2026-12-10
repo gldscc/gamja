@@ -1,5 +1,5 @@
 use crate::{FileSystem, directory::common::save_node, format::*, model::*};
-use ::model::{ChunkId, validate_meta};
+use ::model::{ChunkId, ObjectMutation, validate_meta};
 use contracts::files::{EntryCondition, FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 use std::{
@@ -155,6 +155,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
 
+    /// Publish `input` at `parent/name`, reporting whether it created or replaced the entry.
     pub fn replace_object(
         &self,
         parent: u64,
@@ -162,9 +163,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &mut dyn Read,
         condition: EntryCondition,
         metadata: &[u8],
-    ) -> Result<(FileAttributes, ChunkId)> {
+    ) -> Result<(FileAttributes, ChunkId, ObjectMutation)> {
         match self.replace_staged(parent, name, input, condition, metadata, (None, None))? {
-            super::StageOutcome::New(attributes, hash) => Ok((attributes, hash)),
+            super::StageOutcome::New(attributes, hash, mutation) => {
+                Ok((attributes, hash, mutation))
+            }
             super::StageOutcome::Replay(_) | super::StageOutcome::Published(_) => {
                 Err(corrupt("unexpected ordinary publication replay"))
             }
@@ -188,7 +191,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             metadata,
             (None, Some(properties)),
         )? {
-            super::StageOutcome::New(a, h) => Ok((a, h)),
+            super::StageOutcome::New(a, h, _) => Ok((a, h)),
             _ => Err(corrupt("unexpected property publication replay")),
         }
     }
@@ -201,7 +204,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         request: &::model::PublicationRequest,
     ) -> Result<::model::ObjectInfo> {
         if let Some(object) = self.reserve_object_publication(request)? {
-            return Ok(object);
+            return Ok(object.replayed());
         }
         match self.replace_staged(
             parent,
@@ -211,7 +214,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             &request.application_metadata,
             (Some(request), None),
         )? {
-            super::StageOutcome::New(_, _) => Err(corrupt("publication ledger result missing")),
+            super::StageOutcome::New(..) => Err(corrupt("publication ledger result missing")),
             super::StageOutcome::Replay(object) | super::StageOutcome::Published(object) => {
                 Ok(object)
             }
@@ -426,8 +429,8 @@ mod tests {
         tests::blob::TestBlob,
     };
     use ::model::{
-        ChunkId, DatasetId, ObjectCondition, OperationDecision, OperationId, PreparedReceipt,
-        PublicationRequest,
+        ChunkId, DatasetId, ObjectCondition, ObjectMutation, OperationDecision, OperationId,
+        PreparedReceipt, PublicationRequest,
     };
     use contracts::{
         BlobPort,
@@ -587,7 +590,8 @@ mod tests {
                         EntryCondition::Missing,
                         meta.as_bytes(),
                     ) {
-                        Ok((attrs, hash)) => {
+                        Ok((attrs, hash, mutation)) => {
+                            assert_eq!(mutation, ObjectMutation::Created);
                             assert_eq!(attrs.size, payload.len() as u64);
                             assert_eq!(hash, ChunkId::from_bytes(payload.as_bytes()));
                         }
@@ -682,7 +686,7 @@ mod tests {
                 if fail {
                     assert!(res.is_err());
                 } else {
-                    let (attrs, hash) = res.unwrap();
+                    let (attrs, hash, _) = res.unwrap();
                     let expected = format!("stage-{idx:02}");
                     assert_eq!(hash, ChunkId::from_bytes(expected.as_bytes()));
                     assert_eq!(
@@ -710,7 +714,7 @@ mod tests {
         assert_stage_tables_empty(&fs);
 
         // Subsequent upload after release succeeds cleanly.
-        let (attrs, _) = fs
+        let (attrs, _, _) = fs
             .replace_object(
                 bucket,
                 "after-release",
@@ -729,7 +733,7 @@ mod tests {
         let (fs, _blob) = setup_with_store(dir.path());
 
         // 1. Empty (0-byte) upload commits cleanly without touching STAGES or BLOCKS.
-        let (empty_attrs, empty_hash) = fs
+        let (empty_attrs, empty_hash, empty_mutation) = fs
             .replace_object(
                 1,
                 "empty.bin",
@@ -739,6 +743,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(empty_attrs.size, 0);
+        assert_eq!(empty_mutation, ObjectMutation::Created);
         assert_eq!(empty_hash, ChunkId::from_bytes(b""));
         assert_eq!(read_all(&fs, empty_attrs.inode, 16), b"");
         {
@@ -749,7 +754,7 @@ mod tests {
 
         // 2. Small single-chunk upload (<= BLOCK_BYTES) avoids STAGES/BLOCKS rows.
         let small = vec![0x5Au8; 1024];
-        let (small_attrs, small_hash) = fs
+        let (small_attrs, small_hash, _) = fs
             .replace_object(
                 1,
                 "small.bin",
@@ -763,7 +768,7 @@ mod tests {
 
         // Exact BLOCK_BYTES boundary also stays on the single-chunk fast path.
         let exact_block = vec![0x3Cu8; BLOCK_BYTES];
-        let (exact_attrs, exact_hash) = fs
+        let (exact_attrs, exact_hash, _) = fs
             .replace_object(
                 1,
                 "exact.bin",
@@ -785,7 +790,7 @@ mod tests {
 
         // 3. Multi-block upload (> BLOCK_BYTES) uses the staged block path cleanly.
         let multi: Vec<u8> = (0..(BLOCK_BYTES + 123)).map(|i| (i % 251) as u8).collect();
-        let (multi_attrs, multi_hash) = fs
+        let (multi_attrs, multi_hash, _) = fs
             .replace_object(
                 1,
                 "multi.bin",
@@ -796,6 +801,18 @@ mod tests {
             .unwrap();
         assert_eq!(multi_hash, ChunkId::from_bytes(&multi));
         assert_eq!(read_all(&fs, multi_attrs.inode, multi.len() + 16), multi);
+        assert_stage_tables_empty(&fs);
+        // Replacing a live entry is reported by the publishing transaction as a replacement.
+        let (_, _, replaced) = fs
+            .replace_object(
+                1,
+                "multi.bin",
+                &mut Cursor::new(b"replacement"),
+                EntryCondition::Any,
+                b"m3",
+            )
+            .unwrap();
+        assert_eq!(replaced, ObjectMutation::Replaced);
         assert_stage_tables_empty(&fs);
 
         // 4. AtomicBlockWriter upload also preserves idempotent replace_object_once replay.
@@ -821,7 +838,7 @@ mod tests {
         .with_atomic_writer(atomic_blob)
         .unwrap();
 
-        let (a_attrs, a_hash) = atomic_fs
+        let (a_attrs, a_hash, _) = atomic_fs
             .replace_object(
                 1,
                 "atomic.bin",
@@ -864,6 +881,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first, replay);
+        assert_eq!(first.mutation, Some(ObjectMutation::Created));
+        assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
+        assert_eq!(
+            atomic_fs
+                .lookup_object_publication(&req)
+                .unwrap()
+                .unwrap()
+                .mutation,
+            None
+        );
         assert_stage_tables_empty(&atomic_fs);
 
         // Also verify a replay hit inside publish_stage (pre-reserved ledger row) aborts staged intent cleanly.
@@ -915,6 +942,8 @@ mod tests {
             .replace_object_once(1, "race.bin", &mut racing, EntryCondition::Missing, &req2)
             .unwrap();
         assert_eq!(loser.size, b"winner-body".len() as u64);
+        // The loser hit the winner's ledger row inside the publishing transaction.
+        assert_eq!(loser.mutation, Some(ObjectMutation::Replayed));
         assert_stage_tables_empty(&atomic_fs);
     }
 }

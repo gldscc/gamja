@@ -184,7 +184,9 @@ fn commit_native_publication_rejects_reserved_pending_when_generation_changed() 
     let reserved = store.reserve_publication(&request)?;
     let competing = req(7, 500, &request.key, 0);
     store.begin_upload(&competing)?;
-    let competing_obj = store.commit_upload(&competing, &rcpt(&competing, b"other"))?;
+    let competing_obj = store
+        .commit_upload(&competing, &rcpt(&competing, b"other"))?
+        .object;
 
     let prepare_calls = AtomicUsize::new(0);
     let err = store.commit_native_publication(owner, &request, |_| {

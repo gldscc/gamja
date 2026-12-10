@@ -256,6 +256,63 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
 }
 
 #[test]
+fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("mutation.img"), 64 << 20);
+    store.transaction(|tx| tx.put(b"obj/base", b"main-value"))?;
+    let branches = BranchStore::new(Arc::clone(&store));
+    let receipt = model::PreparedReceipt {
+        dataset_id: DatasetId(1),
+        operation_id: OperationId(7),
+        content_hash: model::ChunkId::from_bytes(b"receipt"),
+        logical_bytes: 7,
+    };
+    let parent = BranchId::parse("mutation/parent")?;
+    create_branch(&branches, &parent, None, BranchScope::Bucket("b".into()))?;
+    let view = branches.open_view(&parent, None)?;
+    let put = |view: &BranchOverlayView, key: &[u8]| {
+        view.put_receipt_with(key, &receipt, b"meta", |raw| Ok(raw.map(<[u8]>::to_vec)))
+    };
+    // The domain sees the exact inherited value, or absence, before publication.
+    assert_eq!(
+        put(&view, b"obj/base")?.as_deref(),
+        Some(b"main-value".as_slice())
+    );
+    assert_eq!(put(&view, b"obj/new")?, None);
+    assert_eq!(put(&view, b"obj/new")?, view.get(b"obj/new")?);
+    // A low-level overlay tombstone masks the key. Object-level deletion records are
+    // values interpreted by the object service instead, not by the generic overlay.
+    view.delete(b"obj/new")?;
+    assert_eq!(put(&view, b"obj/new")?, None);
+    view.delete(b"obj/base")?;
+    assert_eq!(put(&view, b"obj/base")?, None);
+
+    let before = view.get(b"obj/new")?;
+    let rejected = view.put_receipt_with(b"obj/new", &receipt, b"different-meta", |_| {
+        Err::<(), _>(model::Error::Conflict(
+            "inspection rejected publication".into(),
+        ))
+    });
+    assert!(matches!(rejected, Err(model::Error::Conflict(_))));
+    assert_eq!(view.get(b"obj/new")?, before);
+
+    // A child resolves through its parent overlay chain.
+    let child = BranchId::parse("mutation/child")?;
+    create_branch(
+        &branches,
+        &child,
+        Some(&parent),
+        BranchScope::Bucket("b".into()),
+    )?;
+    let child_view = branches.open_view(&child, None)?;
+    assert_eq!(put(&child_view, b"obj/new")?, before);
+    assert_eq!(put(&child_view, b"obj/child")?, None);
+    // The parent did not observe the child's writes.
+    assert_eq!(put(&view, b"obj/child")?, None);
+    Ok(())
+}
+
+#[test]
 fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted()
 -> model::Result<()> {
     let dir = tempfile::tempdir()?;

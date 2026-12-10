@@ -443,7 +443,7 @@ impl ObjectPublication for QuotaObjectService {
             .object_targets
             .lock(request.dataset_id, &[&request.key]);
         if let Some(existing) = pub_svc.lookup_publication(request)? {
-            return Ok(existing);
+            return Ok(existing.replayed());
         }
         let total_size = sources
             .iter()
@@ -471,7 +471,7 @@ impl ObjectPublication for QuotaObjectService {
         let dataset = request.dataset_id;
         let _target = self.quota.object_targets.lock(dataset, &[&request.key]);
         if let Some(existing) = pub_svc.lookup_publication(request)? {
-            return Ok(existing);
+            return Ok(existing.replayed());
         }
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size =

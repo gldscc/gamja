@@ -104,7 +104,14 @@ impl ObjectBranchView for BranchView {
         self.store
             .transaction_wait(Duration::from_secs(2), |tx| tx.put(&ok, &enc))
     }
-    fn put_receipt(&self, key: &[u8], r: &PreparedReceipt, meta: &[u8]) -> Result<()> {
+    fn put_receipt(
+        &self,
+        key: &[u8],
+        r: &PreparedReceipt,
+        meta: &[u8],
+        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
+    ) -> Result<ObjectMutation> {
+        let mutation = classify(self.get(key)?.as_deref())?;
         let b = [
             b"\x82BR_RCPT\0".as_slice(),
             &r.dataset_id.0.to_be_bytes(),
@@ -114,7 +121,8 @@ impl ObjectBranchView for BranchView {
             meta,
         ]
         .concat();
-        self.put(key, &b)
+        self.put(key, &b)?;
+        Ok(mutation)
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
         if self.id.is_main() {
@@ -314,7 +322,28 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
             Some(&BranchSelector::default()),
         );
         put_br(&branched, "shared.txt", b"feat-a-v1", b"meta-a", Some(&fa));
-        put_br(&branched, "only-a.txt", b"secret-a", b"", Some(&fa));
+        // Branch writes report the outcome their overlay owner committed.
+        let put_on_a = |key: &str, body: &[u8]| {
+            branched
+                .put_object_branch(
+                    DATASET,
+                    key,
+                    &mut Cursor::new(body),
+                    ObjectCondition::Any,
+                    b"",
+                    Some(&fa),
+                )
+                .unwrap()
+                .mutation
+        };
+        assert_eq!(
+            put_on_a("only-a.txt", b"draft-a"),
+            Some(ObjectMutation::Created)
+        );
+        assert_eq!(
+            put_on_a("only-a.txt", b"secret-a"),
+            Some(ObjectMutation::Replaced)
+        );
         branched
             .delete_object_branch(DATASET, "to-delete.txt", ObjectCondition::Any, Some(&fa))
             .unwrap();

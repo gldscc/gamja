@@ -12,8 +12,14 @@ pub use read::VersionBaseFramesRequest;
 
 pub(crate) mod ledger;
 
+/// Result of one staged publication. `New` reports whether it created or replaced the entry;
+/// `Published` and `Replay` objects are already stamped with this call's [`::model::ObjectMutation`].
 enum StageOutcome {
-    New(contracts::files::FileAttributes, ::model::ChunkId),
+    New(
+        contracts::files::FileAttributes,
+        ::model::ChunkId,
+        ::model::ObjectMutation,
+    ),
     Published(::model::ObjectInfo),
     Replay(::model::ObjectInfo),
 }

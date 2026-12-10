@@ -252,23 +252,40 @@ fn concurrent_write_conflict_owned_read_and_idempotent_publication_reopen() {
         let objs = FileObjects::new(create_fs(dir.path())).unwrap();
         let recv = objs.publication().unwrap();
         let o = recv.put_object_once(&req, &mut &b"original"[..]).unwrap();
+        assert_eq!(o.mutation, Some(ObjectMutation::Created));
         objs.delete_object(DATASET, &req.key, ObjectCondition::Any)
             .unwrap();
-        objs.put_object(
-            DATASET,
-            &req.key,
-            &mut &b"replacement"[..],
-            ObjectCondition::Missing,
-            b"repl",
-        )
-        .unwrap();
-        assert_eq!(recv.put_object_once(&req, &mut Unreadable).unwrap(), o);
+        let recreated = objs
+            .put_object(
+                DATASET,
+                &req.key,
+                &mut &b"replacement"[..],
+                ObjectCondition::Missing,
+                b"repl",
+            )
+            .unwrap();
+        assert_eq!(recreated.mutation, Some(ObjectMutation::Created));
+        let replay = recv.put_object_once(&req, &mut Unreadable).unwrap();
+        assert_eq!(replay, o);
+        assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
+        let replaced = objs
+            .put_object(
+                DATASET,
+                &req.key,
+                &mut &b"replacement"[..],
+                ObjectCondition::Any,
+                b"repl",
+            )
+            .unwrap();
+        assert_eq!(replaced.mutation, Some(ObjectMutation::Replaced));
         o
     };
     let objs = FileObjects::new(reopen_fs(dir.path())).unwrap();
     let recv = objs.publication().unwrap();
     assert_eq!(recv.lookup_publication(&req).unwrap(), Some(orig.clone()));
-    assert_eq!(recv.put_object_once(&req, &mut Unreadable).unwrap(), orig);
+    let replay = recv.put_object_once(&req, &mut Unreadable).unwrap();
+    assert_eq!(replay, orig);
+    assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
     assert_eq!(read_all(&objs, &req.key).unwrap(), b"replacement");
     for m in 0..4 {
         let mut ch = req.clone();

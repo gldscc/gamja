@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{ChunkId, CommittedObject, DatasetId, Error, PreparedReceipt, Result};
+use crate::{ChunkId, CommittedObject, DatasetId, Error, ObjectCommit, PreparedReceipt, Result};
 
 /// Maximum UTF-8 byte length of an object key.
 pub const MAX_OBJECT_KEY_BYTES: usize = 4096;
@@ -54,7 +54,21 @@ pub enum ObjectReference {
     File(FileReference),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Namespace effect of one object write, reported by the publication owner that committed it.
+///
+/// Request conditions cannot tell these apart: `ObjectCondition::Any` may create a fresh key,
+/// and an idempotent publication replay commits nothing at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectMutation {
+    /// The key had no live object; no prior version was displaced.
+    Created,
+    /// A live prior version of the key was displaced.
+    Replaced,
+    /// An already-committed result was returned; nothing was mutated by this call.
+    Replayed,
+}
+
+#[derive(Debug, Clone)]
 pub struct ObjectInfo {
     pub dataset_id: DatasetId,
     pub key: String,
@@ -67,9 +81,58 @@ pub struct ObjectInfo {
     /// Bounded application attributes atomically associated with this exact object version.
     pub application_metadata: Vec<u8>,
     pub modified_unix_seconds: Option<u64>,
+    /// Outcome of the write call that returned this object, stamped only by the owner that
+    /// committed (or replayed) it. `None` for reads, listings, and decoded results.
+    /// Per-call outcome, not object identity: it is excluded from equality.
+    pub mutation: Option<ObjectMutation>,
 }
 
+impl PartialEq for ObjectInfo {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            dataset_id,
+            key,
+            generation,
+            size,
+            version,
+            content_hash,
+            reference,
+            application_metadata,
+            modified_unix_seconds,
+            mutation: _,
+        } = self;
+        *dataset_id == other.dataset_id
+            && *key == other.key
+            && *generation == other.generation
+            && *size == other.size
+            && *version == other.version
+            && *content_hash == other.content_hash
+            && *reference == other.reference
+            && *application_metadata == other.application_metadata
+            && *modified_unix_seconds == other.modified_unix_seconds
+    }
+}
+
+impl Eq for ObjectInfo {}
+
 impl ObjectInfo {
+    /// Describe the object of one namespace commit call, stamping that call's outcome.
+    pub fn committed(commit: ObjectCommit, application_metadata: Vec<u8>) -> Result<Self> {
+        let ObjectCommit { object, mutation } = commit;
+        Ok(Self::from_blob(object, application_metadata)?.with_mutation(mutation))
+    }
+
+    /// Mark this already-committed result as returned by an idempotent replay.
+    pub fn replayed(self) -> Self {
+        self.with_mutation(ObjectMutation::Replayed)
+    }
+
+    /// Stamp the outcome reported by the publication owner that committed this object.
+    pub fn with_mutation(mut self, mutation: ObjectMutation) -> Self {
+        self.mutation = Some(mutation);
+        self
+    }
+
     pub fn from_blob(object: CommittedObject, application_metadata: Vec<u8>) -> Result<Self> {
         validate_meta(&application_metadata)?;
         if object.dataset_id != object.receipt.dataset_id
@@ -97,6 +160,7 @@ impl ObjectInfo {
             reference: ObjectReference::Blob(object.receipt),
             application_metadata,
             modified_unix_seconds: None,
+            mutation: None,
         })
     }
 
@@ -133,6 +197,7 @@ impl ObjectInfo {
             reference: ObjectReference::File(reference),
             application_metadata,
             modified_unix_seconds,
+            mutation: None,
         })
     }
 }
@@ -205,6 +270,55 @@ mod tests {
                 None
             )
             .is_err()
+        );
+    }
+
+    fn committed_at(generation: u64) -> CommittedObject {
+        CommittedObject {
+            dataset_id: DatasetId(7),
+            key: "key".to_owned(),
+            generation,
+            receipt: PreparedReceipt {
+                dataset_id: DatasetId(7),
+                operation_id: crate::OperationId(9),
+                content_hash: ChunkId([3; 32]),
+                logical_bytes: 4,
+            },
+        }
+    }
+
+    #[test]
+    fn committed_mutation_is_classified_by_namespace_generation() {
+        let applied = |generation| ObjectCommit::applied(committed_at(generation)).mutation;
+        assert_eq!(applied(1), ObjectMutation::Created);
+        assert_eq!(applied(2), ObjectMutation::Replaced);
+        assert_eq!(applied(u64::MAX), ObjectMutation::Replaced);
+        // A replay of a first-generation commit is still a replay, never a creation.
+        let replay = ObjectCommit::replayed(committed_at(1));
+        assert_eq!(replay.mutation, ObjectMutation::Replayed);
+        let replayed = ObjectInfo::committed(replay, vec![]).unwrap();
+        assert_eq!(replayed.mutation, Some(ObjectMutation::Replayed));
+        let created =
+            ObjectInfo::committed(ObjectCommit::applied(committed_at(1)), vec![]).unwrap();
+        assert_eq!(created.mutation, Some(ObjectMutation::Created));
+        let replaced =
+            ObjectInfo::committed(ObjectCommit::applied(committed_at(2)), vec![]).unwrap();
+        assert_eq!(replaced.mutation, Some(ObjectMutation::Replaced));
+        assert_eq!(replaced.replayed().mutation, Some(ObjectMutation::Replayed));
+        assert!(ObjectInfo::committed(ObjectCommit::applied(committed_at(0)), vec![]).is_err());
+    }
+
+    #[test]
+    fn described_objects_carry_no_mutation_and_equality_ignores_it() {
+        let described = ObjectInfo::from_blob(committed_at(2), vec![]).unwrap();
+        assert_eq!(described.mutation, None);
+        let committed =
+            ObjectInfo::committed(ObjectCommit::applied(committed_at(2)), vec![]).unwrap();
+        assert_eq!(described, committed);
+        assert_eq!(committed.clone().replayed(), committed);
+        assert_ne!(
+            described,
+            ObjectInfo::from_blob(committed_at(3), vec![]).unwrap()
         );
     }
 }

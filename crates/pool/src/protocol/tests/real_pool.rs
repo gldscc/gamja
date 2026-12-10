@@ -115,6 +115,10 @@ impl ObjectCloning for CountingForwarder {
             // survives in the forwarded descriptor (regardless of source metadata size).
             assert_eq!(source.application_metadata.capacity(), 0);
         }
+        assert!(sources.iter().map(|source| source.mutation).eq([
+            Some(ObjectMutation::Created),
+            Some(ObjectMutation::Replaced),
+        ]));
         let composed = self
             .inner
             .cloning()
@@ -271,9 +275,20 @@ fn scoped_native_compose_keeps_receipts_and_validation_without_metadata_copies()
     let a = scoped
         .put_object_bytes(dataset, "a", b"first", ObjectCondition::Missing, &metadata)
         .unwrap();
-    let b = scoped
-        .put_object_bytes(dataset, "b", b"second", ObjectCondition::Missing, &metadata)
+    scoped
+        .put_object_bytes(
+            dataset,
+            "b",
+            b"previous",
+            ObjectCondition::Missing,
+            &metadata,
+        )
         .unwrap();
+    let b = scoped
+        .put_object_bytes(dataset, "b", b"second", ObjectCondition::Any, &metadata)
+        .unwrap();
+    assert_eq!(a.mutation, Some(ObjectMutation::Created));
+    assert_eq!(b.mutation, Some(ObjectMutation::Replaced));
     let clone = scoped.cloning().unwrap();
     let domain = clone.domain_id();
 

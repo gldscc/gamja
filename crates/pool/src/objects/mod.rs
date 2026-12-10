@@ -101,7 +101,7 @@ impl SmallObjects {
             match result {
                 Ok(NativeCommit::Published(object)) => {
                     guard.disarm();
-                    return ObjectInfo::from_blob(object, metadata.to_vec());
+                    return ObjectInfo::committed(ObjectCommit::applied(object), metadata.to_vec());
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
                     drop(guard);

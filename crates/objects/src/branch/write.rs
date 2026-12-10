@@ -1,9 +1,13 @@
-use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
+use super::{
+    BranchedObjectService, ObjectBranchView, resolve_non_main_selector, validate_branch_key,
+};
 use crate::branch_codec::{
     BranchObjectEntry, encode_deleted_entry, encode_receipt_entry_meta, entry_to_object_info,
 };
 use contracts::branch::{BranchId, BranchSelector};
-use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
+use model::{
+    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, PreparedReceipt, Result,
+};
 use std::io::Read;
 
 pub(super) fn ensure_mutable_branch(sel: &BranchSelector) -> Result<()> {
@@ -46,14 +50,39 @@ impl BranchedObjectService {
         let receipt = self.blob.prepare(dataset, op, input)?;
         let modified = Some(model::time::now_secs());
         let meta_hdr = encode_receipt_entry_meta(modified, application_metadata)?;
-        view.put_receipt(&okey, &receipt, &meta_hdr)?;
+        let mutation =
+            self.publish_receipt(view.as_ref(), dataset, key, &okey, &receipt, &meta_hdr)?;
         let entry = BranchObjectEntry::LiveReceipt {
             modified_secs: modified,
             application_metadata: application_metadata.to_vec(),
             receipt,
         };
-        entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
-            .ok_or(Error::NotFound)
+        Ok(
+            entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
+                .ok_or(Error::NotFound)?
+                .with_mutation(mutation),
+        )
+    }
+
+    pub(super) fn publish_receipt(
+        &self,
+        view: &dyn ObjectBranchView,
+        dataset: DatasetId,
+        key: &str,
+        overlay_key: &[u8],
+        receipt: &PreparedReceipt,
+        meta: &[u8],
+    ) -> Result<ObjectMutation> {
+        view.put_receipt(
+            overlay_key,
+            receipt,
+            meta,
+            &|raw| match self.visible_object(dataset, key, view.as_of_generation(), raw) {
+                Ok(_) => Ok(ObjectMutation::Replaced),
+                Err(Error::NotFound) => Ok(ObjectMutation::Created),
+                Err(error) => Err(error),
+            },
+        )
     }
 
     pub fn delete_object_branch(

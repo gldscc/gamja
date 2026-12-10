@@ -33,6 +33,7 @@ fn sample_info(dataset: DatasetId, key: &str) -> ObjectInfo {
         }),
         modified_unix_seconds: None,
         application_metadata: Vec::new(),
+        mutation: None,
     }
 }
 

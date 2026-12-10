@@ -14,7 +14,7 @@ use crate::branch::{
 use branch::{
     codec::{State, encode_ref},
     keys,
-    view::get_branch_from_snapshot,
+    view::{OverlaySnapshot, get_branch_from_snapshot},
 };
 use contracts::{
     branch::BranchStatus,
@@ -31,15 +31,35 @@ impl BranchOverlayView {
         self.write_batch(&[(key, Some(value))])
     }
 
-    /// Stage/commit a receipt-tracked value inside this branch's overlay so online GC marks it live.
-    pub fn put_receipt(
+    /// Publish a raw receipt for GC fixtures that do not use the object record format.
+    #[cfg(test)]
+    pub(crate) fn put_receipt(
         &self,
         key: &[u8],
         receipt: &PreparedReceipt,
         app_meta: &[u8],
     ) -> Result<()> {
+        self.put_receipt_with(key, receipt, app_meta, |_| Ok(()))
+    }
+
+    /// Commit a receipt-tracked value, returning the caller's interpretation of the previous
+    /// resolved value only after successful publication. The inspection runs under the overlay
+    /// lock on the same snapshot used to build the write; the value's domain owns its meaning.
+    pub fn put_receipt_with<T>(
+        &self,
+        key: &[u8],
+        receipt: &PreparedReceipt,
+        app_meta: &[u8],
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T>,
+    ) -> Result<T> {
         let payload = pool_keys::encode_receipt_payload(receipt, app_meta)?;
-        self.put(key, &payload)
+        self.begin_mutation()
+            .write_batch_inner(
+                [(key, Some(payload.as_slice()))].into_iter(),
+                false,
+                |view| inspect(view.get_bytes(key)?.as_deref()),
+            )?
+            .ok_or_else(|| Error::Corruption("empty receipt publication".into()))
     }
 
     /// Stage/commit a tombstone (`0x00`) inside this branch's overlay without affecting `main`.
@@ -58,7 +78,9 @@ impl BranchOverlayView {
         &self,
         ops: impl ExactSizeIterator<Item = ([u8; N], Option<&'a [u8]>)> + Clone,
     ) -> Result<()> {
-        self.begin_mutation().write_batch_inner(ops, true)
+        self.begin_mutation()
+            .write_batch_inner(ops, true, |_| Ok(()))
+            .map(|_| ())
     }
 
     /// Enter the exclusive mutation section of this branch overlay.
@@ -85,14 +107,18 @@ pub(crate) struct OverlayMutation<'v> {
 impl OverlayMutation<'_> {
     /// Atomically publish a batch of puts (`Some(bytes)`) and deletes (`None`) under this section.
     pub(crate) fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        self.write_batch_inner(ops.iter().copied(), false)
+        self.write_batch_inner(ops.iter().copied(), false, |_| Ok(()))
+            .map(|_| ())
     }
 
-    fn write_batch_inner<'a, K: AsRef<[u8]> + Copy + Eq + Hash>(
+    /// `inspect` reads the merged pre-write view under the overlay lock, from the same snapshot
+    /// the batch is built on.
+    fn write_batch_inner<'a, K: AsRef<[u8]> + Copy + Eq + Hash, T>(
         &self,
         ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)> + Clone,
         check_distinct_budget: bool,
-    ) -> Result<()> {
+        inspect: impl FnOnce(&OverlaySnapshot<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let view = self.view;
         let branch_id = view.inner.branch_id();
         if branch_id.is_main() {
@@ -101,7 +127,7 @@ impl OverlayMutation<'_> {
             ));
         }
         if ops.len() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if !check_distinct_budget {
             for (key, _) in ops.clone() {
@@ -110,21 +136,23 @@ impl OverlayMutation<'_> {
         }
         let branch_id = branch_id.clone();
         let store = view.inner.store();
-        let snap = store.snapshot()?;
-        let mut meta = get_branch_from_snapshot(&snap, &branch_id)?;
+        let overlay_snap = view.inner.snapshot()?;
+        let snap = overlay_snap.store_snapshot();
+        let mut meta = get_branch_from_snapshot(snap, &branch_id)?;
         if meta.status != BranchStatus::Active {
             return Err(Error::Conflict(
                 format!("branch '{branch_id}' is not active").into(),
             ));
         }
+        let inspected = inspect(&overlay_snap)?;
         let state_key = keys::branch_state_key(&branch_id);
-        let mut state = read_internal_state_snap(&snap, &branch_id, meta.base_generation)?;
+        let mut state = read_internal_state_snap(snap, &branch_id, meta.base_generation)?;
         let write_gen = state
             .last_overlay_gen
             .saturating_add(1)
             .max(snap.generation().saturating_add(1));
 
-        let has_children = has_active_child_branch_snap(&snap, &branch_id)?;
+        let has_children = has_active_child_branch_snap(snap, &branch_id)?;
         let meta_key = keys::branch_meta_key(&branch_id);
         let tombstone = keys::encode_tombstone();
         if check_distinct_budget {
@@ -132,7 +160,7 @@ impl OverlayMutation<'_> {
             let catalog_bytes =
                 meta_key.len() + encode_ref(&meta)?.len() + state_key.len() + State::ENCODED_BYTES;
             check_batch_budget(
-                &snap,
+                snap,
                 &branch_id,
                 ops.clone(),
                 has_children,
@@ -178,7 +206,7 @@ impl OverlayMutation<'_> {
             };
             encoded_entries.push((okey, encoded_val));
         }
-        drop(snap);
+        drop(overlay_snap);
 
         meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
         let encoded_meta = encode_ref(&meta)?;
@@ -192,7 +220,8 @@ impl OverlayMutation<'_> {
         kv_ops.push(KvOp::Put(meta_key.as_slice(), encoded_meta.as_slice()));
         kv_ops.push(KvOp::Put(state_key.as_slice(), encoded_state.as_slice()));
 
-        commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)
+        commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)?;
+        Ok(Some(inspected))
     }
 }
 

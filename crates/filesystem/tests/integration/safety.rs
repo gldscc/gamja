@@ -150,7 +150,7 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
 
     // Bounded reads + multi-block prepare rollback + retryable abort + retryable finalize.
     let bounded_src = bytes(17, 3 * BLOCK + 23);
-    let (ba, _) = fs
+    let (ba, _, _) = fs
         .replace_object(
             fs.root(),
             "bounded",

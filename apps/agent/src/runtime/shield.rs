@@ -14,7 +14,7 @@ use contracts::{
     },
     shield::estimate_compressed_bytes,
 };
-use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::now_ms};
+use model::{DatasetId, Error, ObjectInfo, ObjectMutation, ObjectReference, Result, time::now_ms};
 use parking_lot::{Condvar, Mutex};
 use pool::{MicroStoreRouter, blob::NativeBlob, shield::ShieldDetector};
 use std::{
@@ -295,8 +295,14 @@ impl AgentShieldRuntime {
         key: &str,
         sample: &[u8],
         info: &ObjectInfo,
-        is_overwrite: bool,
     ) {
+        // Classify from the committed outcome, never the request condition: `Any` may create,
+        // and a replay commits nothing. An outcome the backend did not report fails closed.
+        let is_overwrite = match info.mutation {
+            Some(ObjectMutation::Replayed) => return,
+            Some(ObjectMutation::Created) => false,
+            Some(ObjectMutation::Replaced) | None => true,
+        };
         let raw_bytes = info.size;
         if raw_bytes == 0 {
             return;
