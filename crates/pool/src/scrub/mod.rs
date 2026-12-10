@@ -8,10 +8,7 @@ mod tier2;
 #[cfg(test)]
 mod tests;
 
-use contracts::{
-    events::{CloudEvent, EventSeverity},
-    slab::SlabId,
-};
+use contracts::events::{CloudEvent, EventSeverity};
 use model::{Error, Result, io};
 use parking_lot::Mutex;
 use replication::SlabFabric;
@@ -175,7 +172,6 @@ pub struct ScrubReport {
 struct ScrubCursors {
     extent_offset: usize,
     locator_after: Option<Vec<u8>>,
-    slab_after: Option<SlabId>,
 }
 
 /// Bounded `P2` idle bit-rot scrubber over a shard's `volume::Store`,
@@ -185,6 +181,7 @@ pub struct BitRotScrubber {
     config: ScrubConfig,
     dynamic_iops_limit: Arc<AtomicU32>,
     cursors: Mutex<ScrubCursors>,
+    tier2_progress: Mutex<tier2::Tier2Progress>,
     event_seq: AtomicU64,
 }
 
@@ -202,6 +199,7 @@ impl BitRotScrubber {
             config,
             dynamic_iops_limit: Arc::new(AtomicU32::new(0)),
             cursors: Mutex::new(ScrubCursors::default()),
+            tier2_progress: Mutex::new(tier2::Tier2Progress::default()),
             event_seq: AtomicU64::new(1),
         })
     }

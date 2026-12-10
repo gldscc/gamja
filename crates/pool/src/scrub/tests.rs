@@ -472,6 +472,7 @@ struct InstrumentedSlabTransport {
     signal_peer: Option<Arc<OneShotSignal>>,
     wait_once: AtomicBool,
     gate_enabled: AtomicBool,
+    panic_read: Mutex<Option<(SlabId, u8, u64)>>,
 }
 
 impl InstrumentedSlabTransport {
@@ -493,6 +494,7 @@ impl InstrumentedSlabTransport {
             signal_peer: signal_replica.and(signal),
             wait_once: AtomicBool::new(true),
             gate_enabled: AtomicBool::new(false),
+            panic_read: Mutex::new(None),
         }
     }
 }
@@ -525,6 +527,13 @@ impl ShardTransport for InstrumentedSlabTransport {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
+        let mut panic_read = self.panic_read.lock();
+        if *panic_read == Some((slab_id, shard_index, offset)) {
+            *panic_read = None;
+            drop(panic_read);
+            panic!("simulated scrub shard worker failure");
+        }
+        drop(panic_read);
         if self.gate_enabled.load(Ordering::Acquire) {
             if io::current() != io::Class::Background {
                 self.stats.non_background_io.fetch_add(1, Ordering::Relaxed);
@@ -674,6 +683,121 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     assert_eq!(
         fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
         payload.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = create_image(
+        dir.path(),
+        "scrub-pages.img",
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let pool = Pool::open(&[img], volume::Limits::default())?;
+    let local = open_embedded_block_transport(dir.path(), "pages", 6)?;
+    let tx = Arc::new(InstrumentedSlabTransport::new(
+        Arc::clone(&local),
+        Arc::new(ParallelProbeStats::new(1)),
+        None,
+        None,
+        None,
+        None,
+    ));
+    let (_, fabric) = build_slab_fabric(&dir.path().join("fabric"), 6, "rs_4_2", Some(tx.clone()))?;
+
+    for seed in 1..=4 {
+        fabric.put(&pattern_bytes(60 * 1024, seed))?;
+    }
+    let slab = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab);
+    assert_eq!(stripes.len(), 4);
+    fabric.put(&pattern_bytes(60 * 1024, 5))?;
+    assert_eq!(
+        fabric
+            .directory()
+            .slab_stripes(fabric.active_slab_id())
+            .len(),
+        1
+    );
+
+    for &index in &[0, 2, 3] {
+        let victim = &stripes[index].location.shards[0];
+        let offset = stripes[index].shard_disk_offsets[0].unwrap();
+        flip_shard_bit(
+            local.as_ref(),
+            ReplicaId(victim.replica),
+            slab,
+            victim.index,
+            offset,
+        )?;
+    }
+
+    let scrubber = BitRotScrubber::with_config(
+        pool.raw_store(),
+        ScrubConfig {
+            max_stripes_per_tick: 2,
+            ..ScrubConfig::default()
+        },
+    )?;
+    let first = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(first.shards_checked, 12);
+    assert_eq!(
+        (first.corruptions_detected, first.corruptions_repaired),
+        (1, 1)
+    );
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].event_type, "scrub.corruption_repaired");
+
+    let failed_stripe = &stripes[3];
+    *tx.panic_read.lock() = Some((
+        slab,
+        failed_stripe.location.shards[0].index,
+        failed_stripe.shard_disk_offsets[0].unwrap(),
+    ));
+    assert!(matches!(
+        scrubber.scrub_tier2_stripes(&fabric),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(tx.panic_read.lock().is_none());
+
+    let retry = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(retry.shards_checked, 6);
+    assert_eq!(
+        (retry.corruptions_detected, retry.corruptions_repaired),
+        (1, 1)
+    );
+    assert_eq!(retry.findings.len(), 2);
+    assert_eq!(
+        retry.findings.last(),
+        Some(&ScrubFinding::PassCompleted(
+            ScrubPassSummary::Tier2Stripes {
+                shards_checked: 24,
+                corruptions_detected: 3,
+                corruptions_repaired: 3,
+            }
+        ))
+    );
+    assert_eq!(retry.events[1].event_type, "scrub.pass_completed");
+
+    let next_first = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(next_first.shards_checked, 12);
+    assert!(next_first.events.is_empty());
+    let next_last = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(next_last.shards_checked, 12);
+    assert_eq!(next_last.events.len(), 1);
+    assert_eq!(next_last.events[0].event_type, "scrub.pass_completed");
+    assert_eq!(
+        next_last.findings,
+        [ScrubFinding::PassCompleted(
+            ScrubPassSummary::Tier2Stripes {
+                shards_checked: 24,
+                corruptions_detected: 0,
+                corruptions_repaired: 0,
+            }
+        )]
     );
     Ok(())
 }

@@ -6,45 +6,67 @@ use model::{ChunkId, Result, crypto::ct_eq, exec::global_fanout_pool, io};
 use replication::{SlabFabric, StripeRecord};
 use std::sync::Arc;
 
+#[derive(Default)]
+pub(super) struct Tier2Progress {
+    after: Option<(SlabId, u32)>,
+    counts: Tier2Counts,
+}
+
+#[derive(Default)]
+struct Tier2Counts {
+    shards_checked: u64,
+    corruptions_detected: u64,
+    corruptions_repaired: u64,
+}
+
+impl Tier2Counts {
+    fn add(&mut self, stripe: &Self) {
+        self.shards_checked = self.shards_checked.saturating_add(stripe.shards_checked);
+        self.corruptions_detected = self
+            .corruptions_detected
+            .saturating_add(stripe.corruptions_detected);
+        self.corruptions_repaired = self
+            .corruptions_repaired
+            .saturating_add(stripe.corruptions_repaired);
+    }
+}
+
 impl BitRotScrubber {
     pub(super) fn scrub_tier2_stripes_inner(&self, fabric: &SlabFabric) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
+        // Serialize Tier 2 ticks so each stripe contributes to the pass exactly once.
+        let mut progress = self.tier2_progress.lock();
         if self.store.is_fenced() || self.store.is_draining() {
             return Ok(report);
         }
 
-        let after = self.cursors.lock().slab_after;
         let dir = fabric.directory();
         let active_slab = fabric.active_slab_id();
-
-        let mut batch = dir.list_slab_ids(after, self.config.max_stripes_per_tick);
-        if batch.is_empty() && after.is_some() {
-            batch = dir.list_slab_ids(None, self.config.max_stripes_per_tick);
-        }
-        let pass_finished = batch.len() < self.config.max_stripes_per_tick;
-        let next_cursor = if pass_finished {
-            None
-        } else {
-            batch.last().copied()
-        };
-        self.cursors.lock().slab_after = next_cursor;
-
-        for slab_id in batch {
-            if slab_id == active_slab {
-                continue;
-            }
-            for record in dir.slab_stripes(slab_id) {
-                self.scrub_one_slab_stripe(fabric, slab_id, &record, &mut report)?;
-            }
+        let (batch, has_more) = dir.page_stripes(
+            progress.after,
+            active_slab,
+            self.config.max_stripes_per_tick,
+        );
+        let mut tick_counts = Tier2Counts::default();
+        for record in batch {
+            let counts = self.scrub_one_slab_stripe(fabric, &record, &mut report)?;
+            progress.after = Some(record.cursor());
+            progress.counts.add(&counts);
+            tick_counts.add(&counts);
         }
 
-        if pass_finished {
+        report.shards_checked = tick_counts.shards_checked;
+        report.corruptions_detected = tick_counts.corruptions_detected;
+        report.corruptions_repaired = tick_counts.corruptions_repaired;
+
+        if !has_more {
             let finding = ScrubFinding::PassCompleted(ScrubPassSummary::Tier2Stripes {
-                shards_checked: report.shards_checked,
-                corruptions_detected: report.corruptions_detected,
-                corruptions_repaired: report.corruptions_repaired,
+                shards_checked: progress.counts.shards_checked,
+                corruptions_detected: progress.counts.corruptions_detected,
+                corruptions_repaired: progress.counts.corruptions_repaired,
             });
             self.record_finding(&mut report, finding)?;
+            *progress = Tier2Progress::default();
         }
 
         Ok(report)
@@ -53,29 +75,31 @@ impl BitRotScrubber {
     fn scrub_one_slab_stripe(
         &self,
         fabric: &SlabFabric,
-        slab_id: SlabId,
         record: &StripeRecord,
         report: &mut ScrubReport,
-    ) -> Result<()> {
+    ) -> Result<Tier2Counts> {
+        let slab_id = record.header.slab_id;
         let checks = verify_slab_stripe_shards(fabric, slab_id, record)?;
-        let mut corrupt_indices = Vec::new();
-        for (shard_index, health) in checks {
-            report.shards_checked += 1;
-            if health == ShardHealthCheck::Corrupt {
-                corrupt_indices.push(shard_index);
-            }
-        }
+        let shards_checked = checks.len() as u64;
+        let corrupt_indices: Vec<_> = checks
+            .into_iter()
+            .filter_map(|(index, health)| (health == ShardHealthCheck::Corrupt).then_some(index))
+            .collect();
+        let mut counts = Tier2Counts {
+            shards_checked,
+            corruptions_detected: corrupt_indices.len() as u64,
+            corruptions_repaired: 0,
+        };
         if corrupt_indices.is_empty() {
-            return Ok(());
+            return Ok(counts);
         }
 
-        report.corruptions_detected += corrupt_indices.len() as u64;
         let skip: Vec<usize> = corrupt_indices
             .iter()
             .map(|&idx| usize::from(idx))
             .collect();
         let Ok(recon) = fabric.reconstruct_stripe_shards(record, &skip) else {
-            return Ok(());
+            return Ok(counts);
         };
 
         let transport = fabric.transport();
@@ -106,7 +130,7 @@ impl BitRotScrubber {
             if !verified {
                 continue;
             }
-            report.corruptions_repaired += 1;
+            counts.corruptions_repaired += 1;
             let finding = ScrubFinding::Tier2ShardRepaired {
                 segment: format!("slab-{:016x}:{}", slab_id.0, record.header.stripe_index),
                 shard_index: shard_idx,
@@ -118,7 +142,7 @@ impl BitRotScrubber {
             self.record_finding(report, finding)?;
         }
 
-        Ok(())
+        Ok(counts)
     }
 }
 
