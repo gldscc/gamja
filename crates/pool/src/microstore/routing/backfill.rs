@@ -20,7 +20,7 @@ use std::{
 };
 use volume::{KvOp, Snapshot};
 
-pub(super) const RDB_PREFIXES: [&[u8]; 3] = [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q"];
+const RDB_PREFIXES: [&[u8]; 3] = [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q"];
 const SQS_PREFIXES: [&[u8]; 2] = [b"SQS1\0m\0", b"SQS1\0d\0"];
 
 #[derive(Default)]

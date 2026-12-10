@@ -11,23 +11,19 @@
 //! - widths outside the shared raw widths (`4` RDB, `8` Table, `16` Block) are projection-only:
 //!   the raw pin is retired and `projection_route_key(K) -> S` is pinned (ownership and
 //!   indeterminate reservations both preserved);
-//! - shared widths with live foreign data on `S` keep the genuine foreign raw pin and pin the
-//!   projection namespace on `S` only if projection metadata lives there;
-//! - shared widths with projection metadata on `S` and no foreign data are projection-only and
-//!   migrate like the first case;
-//! - shared widths with neither are indeterminate reservations of an unknown owner: the raw
-//!   pin is kept and mirrored into the projection namespace on `S`.
+//! - shared widths preserve the raw pin and also reserve the projection namespace on `S`
+//!   if unpinned. Both subsystems could reserve before writing metadata, so a live record
+//!   in either catalog cannot exclude a reservation in the other.
 #![forbid(unsafe_code)]
 
 use super::{
-    MAX_PINNED_ROUTES, ROUTE_COMMIT_WAIT, RouterTopology, backfill::RDB_PREFIXES,
-    decode_route_entry, encode_route_entry, key_route_kv_key, projection_route_key,
-    read_persisted_shard_id,
+    MAX_PINNED_ROUTES, ROUTE_COMMIT_WAIT, RouterTopology, decode_route_entry, encode_route_entry,
+    key_route_kv_key, projection_route_key, read_persisted_shard_id,
 };
 use crate::microstore::MicroStoreShard;
-use contracts::{block::VolumeId, storage::TABLE_KEY_PREFIX, unified_view::ProjectionId};
+use contracts::unified_view::ProjectionId;
 use model::{Error, Result};
-use volume::{KvOp, Snapshot};
+use volume::KvOp;
 
 /// Per-shard marker recording that legacy raw projection pins on this shard were migrated.
 pub const PROJECTION_ROUTE_MIGRATION_KEY: &[u8] = b"\x80pool/microstore/shard/v1/proj-route-ns";
@@ -62,7 +58,7 @@ pub(crate) fn migrate_legacy_projection_routes(topology: &mut RouterTopology) ->
         {
             continue;
         }
-        let plan = plan_shard(topology, &shard, &snap)?;
+        let plan = plan_shard(topology, &shard);
         let added = plan
             .iter()
             .filter(|p| matches!(p.action, Action::Mirror | Action::Retire { pin_ns: true }))
@@ -97,11 +93,7 @@ pub(crate) fn migrate_legacy_projection_routes(topology: &mut RouterTopology) ->
     Ok(())
 }
 
-fn plan_shard(
-    topology: &RouterTopology,
-    shard: &MicroStoreShard,
-    snap: &Snapshot,
-) -> Result<Vec<Planned>> {
+fn plan_shard(topology: &RouterTopology, shard: &MicroStoreShard) -> Vec<Planned> {
     let mut raws: Vec<&Vec<u8>> = topology
         .key_routes
         .iter()
@@ -115,15 +107,10 @@ fn plan_shard(
         let ns_free = !topology.key_routes.contains_key(&ns);
         let action = if !matches!(raw.len(), 4 | 8 | 16) {
             Action::Retire { pin_ns: ns_free }
+        } else if ns_free {
+            Action::Mirror
         } else {
-            let proj_here = snap.get(&projection_meta_key(raw))?.is_some();
-            match (has_foreign_data(shard, snap, raw)?, proj_here) {
-                (true, true) if ns_free => Action::Mirror,
-                (true, _) => continue,
-                (false, true) => Action::Retire { pin_ns: ns_free },
-                (false, false) if ns_free => Action::Mirror,
-                (false, false) => continue,
-            }
+            continue;
         };
         plan.push(Planned {
             raw: raw.clone(),
@@ -131,7 +118,7 @@ fn plan_shard(
             action,
         });
     }
-    Ok(plan)
+    plan
 }
 
 fn persist_shard_plan(shard: &MicroStoreShard, plan: &[Planned]) -> Result<()> {
@@ -185,43 +172,4 @@ fn persist_shard_plan(shard: &MicroStoreShard, plan: &[Planned]) -> Result<()> {
 
 fn is_projection_id(key: &[u8]) -> bool {
     std::str::from_utf8(key).is_ok_and(|s| ProjectionId::validate_str(s).is_ok())
-}
-
-fn projection_meta_key(raw: &[u8]) -> Vec<u8> {
-    let prefix = crate::projection::keys::PROJ_PREFIX;
-    let mut key = Vec::with_capacity(prefix.len() + raw.len());
-    key.extend_from_slice(prefix);
-    key.extend_from_slice(raw);
-    key
-}
-
-/// `true` if `shard` holds live RDB (`4`), Table (`8`), or Block (`16`) data for raw key `raw`.
-fn has_foreign_data(shard: &MicroStoreShard, snap: &Snapshot, raw: &[u8]) -> Result<bool> {
-    match raw.len() {
-        4 => {
-            for prefix in RDB_PREFIXES {
-                if prefix_has_entry(snap, prefix, raw)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        8 => prefix_has_entry(snap, TABLE_KEY_PREFIX, raw),
-        16 => {
-            let mut id = [0u8; 16];
-            id.copy_from_slice(raw);
-            shard.has_live_block_volume(VolumeId(id))
-        }
-        _ => Ok(false),
-    }
-}
-
-fn prefix_has_entry(snap: &Snapshot, prefix: &[u8], raw: &[u8]) -> Result<bool> {
-    let mut full = Vec::with_capacity(prefix.len() + raw.len());
-    full.extend_from_slice(prefix);
-    full.extend_from_slice(raw);
-    if !snap.may_contain_prefix(&full) {
-        return Ok(false);
-    }
-    Ok(!snap.scan_prefix(&full, None, 1)?.entries.is_empty())
 }

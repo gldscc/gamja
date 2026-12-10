@@ -695,8 +695,11 @@ mod tests {
         const INDETERMINATE: &str = "legacy-proj-indeterminate";
         const TABLE_WIDTH: &str = "proj-8ch";
         const SHARED_BLOCK: &str = "shared-vol-id-16";
+        const PROJECTION_ONLY_META: &str = "proj-only-meta16";
+        const BLOCK_ONLY_META: &str = "block-only-meta1";
         const UNKNOWN_OWNER: &str = "indet-16-bytes-x";
         assert_eq!(TABLE_WIDTH.len(), 8);
+        assert_eq!(PROJECTION_ONLY_META.len(), 16);
         assert_eq!(UNKNOWN_OWNER.len(), 16);
 
         // Genuine block volume sharing the raw 16-byte route pin with a legacy projection.
@@ -706,16 +709,24 @@ mod tests {
             OwnerEpoch(1),
             (SECTOR_BYTES * 8) as u64,
         )?;
+        let reserved_projection_volume = VolumeId(BLOCK_ONLY_META.as_bytes().try_into().unwrap());
+        block_router.stripe_admin(ShardId(1)).create(
+            reserved_projection_volume,
+            OwnerEpoch(1),
+            (SECTOR_BYTES * 8) as u64,
+        )?;
         let mut legacy_owner = BTreeMap::new();
         for id in [
             NON_COLLIDING,
             INDETERMINATE,
             TABLE_WIDTH,
+            PROJECTION_ONLY_META,
             SHARED_BLOCK,
+            BLOCK_ONLY_META,
             UNKNOWN_OWNER,
         ] {
             let shard = env.router.pin_key_healthy(id.as_bytes())?;
-            if id != INDETERMINATE && id != UNKNOWN_OWNER {
+            if ![INDETERMINATE, UNKNOWN_OWNER, BLOCK_ONLY_META].contains(&id) {
                 let _ = AgentProjectionRpc::store_for_shard(&shard)
                     .create_projection(&make_create_req(id, ProjectionMode::ReadOnly))?;
             }
@@ -734,15 +745,13 @@ mod tests {
                 Duration::from_secs(10),
             )?;
         }
-        assert_eq!(env.router.pinned_route_count(), 5);
-        assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 5);
+        assert_eq!(env.router.pinned_route_count(), 7);
+        assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 7);
         drop(block_router);
 
         let assert_migrated = |env: &TestEnv| -> Result<()> {
-            // Projection-only raw pins (non-shared width, shared width without foreign data,
-            // and an indeterminate create without catalog metadata) are retired and re-pinned
-            // in the projection namespace on their legacy owner without consuming extra slots.
-            for id in [NON_COLLIDING, INDETERMINATE, TABLE_WIDTH] {
+            // Only widths unique to projections can retire the raw pin.
+            for id in [NON_COLLIDING, INDETERMINATE] {
                 assert!(!env.router.is_key_pinned(id.as_bytes()), "{id} raw pin");
                 let ns = projection_route_key(id.as_bytes());
                 assert!(env.router.is_key_pinned(&ns), "{id} namespaced pin");
@@ -753,21 +762,33 @@ mod tests {
             }
             // Shared-width raw pins whose owner is a genuine block volume or cannot be proven
             // projection-only stay pinned, and the projection namespace mirrors the legacy owner.
-            for id in [SHARED_BLOCK, UNKNOWN_OWNER] {
+            for id in [
+                TABLE_WIDTH,
+                PROJECTION_ONLY_META,
+                SHARED_BLOCK,
+                BLOCK_ONLY_META,
+                UNKNOWN_OWNER,
+            ] {
                 assert!(env.router.is_key_pinned(id.as_bytes()), "{id} raw pin");
                 assert_eq!(
                     env.router.shard_for_key_healthy(id.as_bytes())?.shard_id,
                     legacy_owner[id]
                 );
                 let ns = projection_route_key(id.as_bytes());
+                assert!(env.router.is_key_pinned(&ns));
                 assert_eq!(
                     env.router.shard_for_key_healthy(&ns)?.shard_id,
                     legacy_owner[id]
                 );
             }
-            assert_eq!(env.router.pinned_route_count(), 7);
-            assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 7);
-            for id in [NON_COLLIDING, TABLE_WIDTH, SHARED_BLOCK] {
+            assert_eq!(env.router.pinned_route_count(), 12);
+            assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 12);
+            for id in [
+                NON_COLLIDING,
+                TABLE_WIDTH,
+                PROJECTION_ONLY_META,
+                SHARED_BLOCK,
+            ] {
                 match env
                     .rpc
                     .handle(ProjectionRpcReq::Get(ProjectionId::parse(id)?))?
@@ -784,16 +805,35 @@ mod tests {
         // Upgrade restart migrates; a second restart is an idempotent no-op.
         let env = env.reopen()?;
         assert_migrated(&env)?;
+        // Each key has committed metadata on just one side. Fence the reserved owner
+        // while healthy siblings are available, then reopen to clear the injected fault.
+        for id in [PROJECTION_ONLY_META, BLOCK_ONLY_META] {
+            env.router
+                .shard_by_id(legacy_owner[id])
+                .unwrap()
+                .fence("reserved owner offline");
+            for key in [id.as_bytes(), &projection_route_key(id.as_bytes())] {
+                assert!(matches!(
+                    env.router.shard_for_key_healthy(key),
+                    Err(Error::Conflict(_))
+                ));
+            }
+        }
         let env = env.reopen()?;
         assert_migrated(&env)?;
 
-        for id in [NON_COLLIDING, TABLE_WIDTH, SHARED_BLOCK] {
+        for id in [
+            NON_COLLIDING,
+            TABLE_WIDTH,
+            PROJECTION_ONLY_META,
+            SHARED_BLOCK,
+        ] {
             env.rpc
                 .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
                     projection_id: ProjectionId::parse(id)?,
                 }))?;
         }
-        for id in [INDETERMINATE, UNKNOWN_OWNER] {
+        for id in [INDETERMINATE, UNKNOWN_OWNER, BLOCK_ONLY_META] {
             assert!(matches!(
                 env.rpc
                     .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
@@ -808,7 +848,9 @@ mod tests {
                 NON_COLLIDING,
                 INDETERMINATE,
                 TABLE_WIDTH,
+                PROJECTION_ONLY_META,
                 SHARED_BLOCK,
+                BLOCK_ONLY_META,
                 UNKNOWN_OWNER,
             ] {
                 assert!(
@@ -816,18 +858,25 @@ mod tests {
                         .is_key_pinned(&projection_route_key(id.as_bytes()))
                 );
             }
-            for id in [NON_COLLIDING, INDETERMINATE, TABLE_WIDTH] {
+            for id in [NON_COLLIDING, INDETERMINATE] {
                 assert!(!env.router.is_key_pinned(id.as_bytes()));
             }
-            // Only the genuine shared block pin and the unknown-owner reservation remain.
+            // All shared-width raw reservations survive projection cleanup.
             assert!(env.router.is_key_pinned(&vol_id.0));
             assert_eq!(
                 env.router.shard_for_key_healthy(&vol_id.0)?.shard_id,
                 legacy_owner[SHARED_BLOCK]
             );
-            assert!(env.router.is_key_pinned(UNKNOWN_OWNER.as_bytes()));
-            assert_eq!(env.router.pinned_route_count(), 2);
-            assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 2);
+            for id in [
+                UNKNOWN_OWNER,
+                TABLE_WIDTH,
+                PROJECTION_ONLY_META,
+                BLOCK_ONLY_META,
+            ] {
+                assert!(env.router.is_key_pinned(id.as_bytes()));
+            }
+            assert_eq!(env.router.pinned_route_count(), 5);
+            assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 5);
             assert_eq!(
                 count_prefix_keys(&env.router, pool::projection::PROJ_PREFIX)?,
                 0
@@ -841,6 +890,11 @@ mod tests {
                 },
             );
             assert!(block_router.get_volume(Some(ShardId(1)), vol_id)?.is_some());
+            assert!(
+                block_router
+                    .get_volume(Some(ShardId(1)), reserved_projection_volume)?
+                    .is_some()
+            );
             Ok(())
         };
         assert_deleted(&env)?;
