@@ -11,7 +11,16 @@ use metadata::{Entry, Metadata};
 use request::Scope;
 
 #[derive(Clone)]
-pub(crate) struct Files(pub Arc<Scope>);
+pub(crate) struct Files(
+    pub Arc<Scope>,
+    Arc<tokio::sync::Mutex<Option<properties::PropertySnapshot>>>,
+);
+
+impl Files {
+    pub(crate) fn new(scope: Arc<Scope>) -> Self {
+        Self(scope, Arc::new(tokio::sync::Mutex::new(None)))
+    }
+}
 
 fn path(path: &DavPath) -> FsResult<String> {
     let p = std::str::from_utf8(path.as_bytes())
@@ -394,35 +403,34 @@ impl DavFileSystem for Files {
 
     fn get_props<'a>(&'a self, p: &'a DavPath, content: bool) -> FsFuture<'a, Vec<DavProp>> {
         Box::pin(async move {
-            let path = path(p)?;
-            self.require(&path, "get")?;
-            Ok(self
-                .properties(&path)
-                .await?
-                .into_iter()
-                .map(|p| DavProp {
-                    name: p.name,
-                    prefix: None,
-                    namespace: Some(p.namespace),
-                    xml: content.then_some(p.value),
-                })
-                .collect())
+            self.with_properties(&path(p)?, |properties| {
+                Ok(properties
+                    .iter()
+                    .map(|p| DavProp {
+                        name: p.name.clone(),
+                        prefix: None,
+                        namespace: Some(p.namespace.clone()),
+                        xml: content.then(|| p.value.clone()),
+                    })
+                    .collect())
+            })
+            .await
         })
     }
 
     fn get_prop<'a>(&'a self, p: &'a DavPath, prop: DavProp) -> FsFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            let path = path(p)?;
-            self.require(&path, "get")?;
-            self.properties(&path)
-                .await?
-                .into_iter()
-                .find(|p| {
-                    p.name == prop.name
-                        && p.namespace == prop.namespace.as_deref().unwrap_or_default()
-                })
-                .map(|p| p.value)
-                .ok_or(FsError::NotFound)
+            self.with_properties(&path(p)?, |properties| {
+                properties
+                    .iter()
+                    .find(|p| {
+                        p.name == prop.name
+                            && p.namespace == prop.namespace.as_deref().unwrap_or_default()
+                    })
+                    .map(|p| p.value.clone())
+                    .ok_or(FsError::NotFound)
+            })
+            .await
         })
     }
 }
