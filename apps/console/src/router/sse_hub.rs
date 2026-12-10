@@ -548,8 +548,6 @@ mod tests {
                 .cloned()
                 .collect())
         }
-
-        fn record_synthetic_event(&self, _event: CloudEvent) {}
     }
 
     fn parse_frame_seq(frame: &str) -> Option<u64> {

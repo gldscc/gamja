@@ -34,7 +34,8 @@ Explicit Workspace Gates (colon tasks in .mise.toml):
 MSA Short Aliases (<component> -> Cargo package; any workspace crate name also works):
   controller   -> gamja-controller   (quorum HA / CA / audit)
   agent        -> gamja-agent        (storage owner / replication / GC)
-  console      -> gamja-console      (stateless UI / guarded admin)
+  console-user -> gamja-console      (User Portal binary gamja-console-user)
+  console-admin -> gamja-console     (Admin Console binary gamja-console-admin / guarded admin)
   autopilot    -> gamja-autopilot    (optional standalone AI Ops service)
   gw-s3        -> gamja-gw-s3        (S3 protocol gateway)
   gw-nfs       -> gamja-gw-nfs       (NFSv4 protocol gateway)
@@ -70,7 +71,7 @@ resolve_pkg() {
   case "$1" in
     controller)  echo "gamja-controller" ;;
     agent)       echo "gamja-agent" ;;
-    console)     echo "gamja-console" ;;
+    console-user|console-admin) echo "gamja-console" ;;
     autopilot)   echo "gamja-autopilot" ;;
     gw-s3)       echo "gamja-gw-s3" ;;
     gw-nfs)      echo "gamja-gw-nfs" ;;
@@ -140,8 +141,9 @@ PY
 build_msa_bins() {
   ensure_console_web_dist
   local pkg_args=() pkg
+  # console-user and console-admin share the `gamja-console` package; pass each package once.
   while IFS= read -r pkg; do
-    [[ -n "$pkg" ]] && pkg_args+=(-p "$pkg")
+    [[ -n "$pkg" && " ${pkg_args[*]-} " != *" -p $pkg "* ]] && pkg_args+=(-p "$pkg")
   done < <(msa_manifest_query packages)
   cargo build --locked "${pkg_args[@]}" ${1+"$@"}
 }

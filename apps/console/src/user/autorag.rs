@@ -5,7 +5,7 @@
 //! (denying cross-tenant access with `403 Forbidden`), and ALWAYS masks `api_key`.
 
 use crate::{
-    autorag_ops::{AutoRagCatalogService, AutoRagReplayReply},
+    autorag_ops::AutoRagReplayReply,
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
@@ -18,18 +18,6 @@ fn autorag_arn(policy_id: &str) -> String {
 }
 
 impl UserOpsService {
-    pub(crate) fn autorag_catalog(&self) -> &AutoRagCatalogService {
-        &self.autorag
-    }
-
-    pub(crate) fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> model::Result<()> {
-        self.user_state.save_autorag_owner(policy_id, owner)
-    }
-
-    pub(crate) fn remove_autorag_owner(&self, policy_id: &str) -> model::Result<()> {
-        self.user_state.remove_autorag_owner(policy_id)
-    }
-
     async fn is_autorag_admin(&self, auth: &UserHttpAuth, _write: bool) -> ApiResult<bool> {
         self.authorize_authz(auth, "system:ConfigPut", "*").await
     }
@@ -75,8 +63,8 @@ impl UserOpsService {
         bucket: Option<&str>,
     ) -> ApiResult<Vec<AutoRagStatusReply>> {
         let is_admin = self.is_autorag_admin(auth, false).await?;
-        let statuses = self.autorag.list_statuses(bucket, None)?;
-        let owners = self.user_state.load_autorag_owners()?;
+        let statuses = self.catalogs.autorag.list_statuses(bucket, None)?;
+        let owners = self.catalogs.owners.load_autorag_owners()?;
         let mut out = Vec::new();
         for status in statuses {
             if !is_admin
@@ -117,7 +105,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         policy_id: &str,
     ) -> ApiResult<AutoRagStatusReply> {
-        let status = self.autorag.get_status(policy_id)?;
+        let status = self.catalogs.autorag.get_status(policy_id)?;
         self.require_authz(
             auth,
             "storage:AutoRagList",
@@ -125,7 +113,7 @@ impl UserOpsService {
             "Auto-RAG policy access denied by IAM policy",
         )
         .await?;
-        let owners = self.user_state.load_autorag_owners()?;
+        let owners = self.catalogs.owners.load_autorag_owners()?;
         if let Some(owner) = owners.get(policy_id)
             && owner != &auth.principal
             && !self.is_autorag_admin(auth, false).await?
@@ -167,8 +155,8 @@ impl UserOpsService {
             "Auto-RAG policy upsert denied by IAM policy",
         )
         .await?;
-        let owners = self.user_state.load_autorag_owners()?;
-        if self.autorag.get_status(&req.policy_id).is_ok()
+        let owners = self.catalogs.owners.load_autorag_owners()?;
+        if self.catalogs.autorag.get_status(&req.policy_id).is_ok()
             && let Some(owner) = owners.get(&req.policy_id)
             && owner != &auth.principal
             && !self.is_autorag_admin(auth, true).await?
@@ -185,11 +173,8 @@ impl UserOpsService {
             true,
         )
         .await?;
-        let status = self.autorag.upsert_policy(&req)?;
-        if !owners.contains_key(&req.policy_id) {
-            self.save_autorag_owner(&req.policy_id, &auth.principal)?;
-        }
-        Ok(status)
+        let new_owner = (!owners.contains_key(&req.policy_id)).then_some(auth.principal.as_str());
+        Ok(self.catalogs.upsert_owned_autorag(&req, new_owner)?)
     }
 
     pub async fn user_delete_autorag(&self, auth: &UserHttpAuth, policy_id: &str) -> ApiResult<()> {
@@ -201,8 +186,8 @@ impl UserOpsService {
             "Auto-RAG policy delete denied by IAM policy",
         )
         .await?;
-        let status = self.autorag.get_status(policy_id)?;
-        let owners = self.user_state.load_autorag_owners()?;
+        let status = self.catalogs.autorag.get_status(policy_id)?;
+        let owners = self.catalogs.owners.load_autorag_owners()?;
         if let Some(owner) = owners.get(policy_id)
             && owner != &auth.principal
             && !self.is_autorag_admin(auth, true).await?
@@ -219,9 +204,7 @@ impl UserOpsService {
             true,
         )
         .await?;
-        self.autorag.delete_policy(policy_id)?;
-        self.remove_autorag_owner(policy_id)?;
-        Ok(())
+        Ok(self.catalogs.delete_owned_autorag(policy_id)?)
     }
 
     pub async fn user_replay_autorag_dlq(
@@ -238,8 +221,8 @@ impl UserOpsService {
             "Auto-RAG DLQ replay denied by IAM policy",
         )
         .await?;
-        let status = self.autorag.get_status(policy_id)?;
-        let owners = self.user_state.load_autorag_owners()?;
+        let status = self.catalogs.autorag.get_status(policy_id)?;
+        let owners = self.catalogs.owners.load_autorag_owners()?;
         if let Some(owner) = owners.get(policy_id)
             && owner != &auth.principal
             && !self.is_autorag_admin(auth, true).await?
@@ -256,6 +239,6 @@ impl UserOpsService {
             true,
         )
         .await?;
-        Ok(self.autorag.replay_dlq(policy_id, entry_id)?)
+        Ok(self.catalogs.autorag.replay_dlq(policy_id, entry_id)?)
     }
 }

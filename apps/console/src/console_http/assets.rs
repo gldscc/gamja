@@ -1,55 +1,64 @@
-//! Console UI trait, static dashboard asset serving, and `/console/api/operations` handler.
+//! Console UI trait, per-binary static dashboard asset serving, and the admin
+//! `/console/api/operations` handler.
 
+use auth::http::wire::{checked_security_headers, text};
+#[cfg(feature = "admin")]
 use auth::{
     Authority,
-    http::wire::{body, checked_security_headers, json_no_store_response, text},
+    http::wire::{body, json_no_store_response},
 };
 use bytes::Bytes;
 pub use contracts::console::{ConsoleAsset, ConsoleUi};
-use http::{Method, Request, Response};
-use http_body_util::{BodyExt, Full};
+#[cfg(feature = "admin")]
+use http::Request;
+use http::{Method, Response};
+#[cfg(feature = "admin")]
+use http_body_util::BodyExt;
+use http_body_util::Full;
 use model::{Error, Result};
 
-pub(super) fn console_static_response(
-    console: &dyn ConsoleUi,
+/// Bundle lookup receiving bundle-relative paths (`/console/`, `/console/assets/*`, `/console/404`).
+pub(crate) type AssetLookup = fn(&str) -> Option<ConsoleAsset>;
+
+/// Serve one binary's console shell + assets mounted under `root` (`/console/` for the admin
+/// console, `/console/user/` for the user portal). Other non-API `/console/*` pages render the
+/// bundle's `404` page; `/console/api/*` and non-console paths return `None`.
+pub(crate) fn console_static_response(
+    root: &'static str,
+    lookup: AssetLookup,
     method: &Method,
     path: &str,
 ) -> Result<Option<Response<Full<Bytes>>>> {
-    if method == Method::GET && (path == "/" || path == "/console") {
+    let root_bare = root.trim_end_matches('/');
+    let redirect = path == "/"
+        || path == "/console"
+        || path == root_bare
+        || (path == "/console/" && root != "/console/");
+    if method == Method::GET && redirect {
         let mut response = text(303, "");
-        response.headers_mut().insert(
-            http::header::LOCATION,
-            http::HeaderValue::from_static("/console/"),
-        );
+        response
+            .headers_mut()
+            .insert(http::header::LOCATION, http::HeaderValue::from_static(root));
         return Ok(Some(response));
     }
-    if method == Method::GET && path == "/console/user" {
-        let mut response = text(303, "");
-        response.headers_mut().insert(
-            http::header::LOCATION,
-            http::HeaderValue::from_static("/console/user/"),
-        );
-        return Ok(Some(response));
-    }
-    let is_console_shell_or_asset = path == "/console/"
-        || path.starts_with("/console/assets/")
-        || path == "/console/user/"
-        || path.starts_with("/console/user/assets/");
-    let page_not_found = path.starts_with("/console/")
-        && !is_console_shell_or_asset
-        && path != "/console/assets"
-        && path != "/console/user/assets"
+    let bundle_path = if path == root {
+        Some("/console/".to_owned())
+    } else {
+        path.strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix("assets/"))
+            .map(|asset| format!("/console/assets/{asset}"))
+    };
+    let page_not_found = bundle_path.is_none()
+        && path.starts_with("/console/")
         && path != "/console/api"
         && !path.starts_with("/console/api/");
-    if !is_console_shell_or_asset && !page_not_found {
+    if bundle_path.is_none() && !page_not_found {
         return Ok(None);
     }
     if method != Method::GET && method != Method::HEAD {
         return Err(Error::NotFound);
     }
-    let asset = console
-        .asset(if page_not_found { "/console/404" } else { path })
-        .ok_or(Error::NotFound)?;
+    let asset = lookup(bundle_path.as_deref().unwrap_or("/console/404")).ok_or(Error::NotFound)?;
     let mut response = Response::new(Full::new(if method == Method::HEAD {
         Bytes::new()
     } else {
@@ -73,7 +82,17 @@ pub(super) fn console_static_response(
     Ok(Some(response))
 }
 
-pub(super) async fn console_operations_response<B>(
+/// Admin Console cluster operation command endpoint owned by [`console_operations_response`].
+///
+/// Session authentication, security-sync freshness, and the base `cluster:Snapshot` permission are
+/// enforced by `ADMIN_ROUTES` via `gate_delegated_request`; the handler additionally enforces each
+/// operation's node or device IAM action.
+#[cfg(feature = "admin")]
+pub(crate) const CONSOLE_OPERATIONS_PATH: &str = "/console/api/operations";
+
+/// `POST /console/api/operations`: Admin Console cluster operation commands.
+#[cfg(feature = "admin")]
+pub(crate) async fn console_operations_response<B>(
     authority: &Authority,
     console: &dyn ConsoleUi,
     request: Request<B>,

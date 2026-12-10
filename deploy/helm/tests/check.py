@@ -126,7 +126,7 @@ def validate_all_msa_configs(bin_dir: Path, docs):
     data = config_map(docs)
     binary_for_file = {
         "agent.toml": "gamja-agent",
-        "console.toml": "gamja-console",
+        "console.toml": ("gamja-console-user", "gamja-console-admin"),
         "gw-s3.toml": "gamja-gw-s3",
         "gw-nfs.toml": "gamja-gw-nfs",
         "gw-registry.toml": "gamja-gw-registry",
@@ -140,15 +140,57 @@ def validate_all_msa_configs(bin_dir: Path, docs):
     env = clean_gamja_env()
     with tempfile.TemporaryDirectory(prefix="gamja-msa-cfg-") as directory:
         for filename, content in data.items():
-            binary_name = binary_for_file.get(filename)
-            if not binary_name:
+            binaries = binary_for_file.get(filename)
+            if not binaries:
                 continue
             path = Path(directory) / filename
             path.write_text(content)
-            result = run([str(bin_dir / binary_name), "check-config", str(path)], env=env)
-            assert "valid" in result.stdout.lower(), (binary_name, result.stdout)
+            for binary_name in (binaries,) if isinstance(binaries, str) else binaries:
+                result = run([str(bin_dir / binary_name), "check-config", str(path)], env=env)
+                assert "valid" in result.stdout.lower(), (binary_name, result.stdout)
             if filename == "agent.toml":
                 assert "no device was opened or formatted" in result.stdout.lower()
+
+
+def check_console_split(docs):
+    """#718: independent console-user / console-admin images, Deployments, Services, NetworkPolicies."""
+    images = {}
+    for comp in ("console-user", "console-admin"):
+        container = one(docs, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]["containers"][0]
+        assert container["command"] == [f"/usr/local/bin/gamja-{comp}"], container["command"]
+        assert container["image"].startswith(f"ghcr.io/gldscc/gamja-{comp}:"), container["image"]
+        images[comp] = container["image"]
+        env_names = {e["name"] for e in container.get("env", [])}
+        if comp == "console-user":
+            assert "GAMJA_AUTOPILOT_URL" not in env_names, "console-user must never proxy to autopilot"
+        one(docs, "Service", suffix=f"-{comp}")
+    assert images["console-user"] != images["console-admin"], images
+    assert not [d for d in docs if d and d["metadata"]["name"] == "test-gamja-console"]
+    # Zero network path from console-user to autopilot: console-user egress excludes it, and
+    # autopilot ingress excludes console-user.
+    user_egress = one(docs, "NetworkPolicy", suffix="-console-user-egress")["spec"]["egress"][0]["to"][0]
+    assert user_egress["podSelector"]["matchExpressions"] == [
+        {"key": "app.kubernetes.io/component", "operator": "NotIn", "values": ["autopilot"]},
+    ], user_egress
+    admin_egress = one(docs, "NetworkPolicy", suffix="-console-admin-egress")["spec"]["egress"][0]["to"][0]
+    assert "matchExpressions" not in admin_egress["podSelector"], admin_egress
+    autopilot = [d for d in all_of(docs, "NetworkPolicy") if d["metadata"]["name"].endswith("-autopilot")]
+    for np in autopilot:
+        sel = np["spec"]["ingress"][0]["from"][0]["podSelector"]
+        assert {"key": "app.kubernetes.io/component", "operator": "NotIn", "values": ["console-user"]} in sel["matchExpressions"], sel
+    # The shared console host sends the User Portal to console-user and everything else to console-admin.
+    ing = one(docs, "Ingress")["spec"]
+    console_paths = {
+        p["path"]: p["backend"]["service"]["name"]
+        for rule in ing["rules"]
+        for p in rule["http"]["paths"]
+        if p["backend"]["service"]["name"].startswith("test-gamja-console")
+    }
+    assert console_paths == {
+        "/console/user": "test-gamja-console-user",
+        "/console/api/user": "test-gamja-console-user",
+        "/": "test-gamja-console-admin",
+    }, console_paths
 
 
 def check_controller_chart(bin_dir: Path) -> int:
@@ -601,13 +643,14 @@ def main():
     assert claims["test-gamja-data"]["spec"]["volumeMode"] == "Block"
     assert claims["test-gamja-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     sa_names = {sa["metadata"]["name"] for sa in all_of(default, "ServiceAccount")}
-    assert sa_names == {"test-gamja-agent", "test-gamja-console", "test-gamja-gw-s3"}
+    assert sa_names == {"test-gamja-agent", "test-gamja-console-user", "test-gamja-console-admin", "test-gamja-gw-s3"}
     assert_projected_k8s_sa_token(
         one(default, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"],
         "test-gamja-agent",
     )
     # Verify stateless Deployments exist, run non-root 10001, and mount projected SA enrollment token
-    for comp in ("console", "gw-s3"):
+    assert not [d for d in all_of(default, "Deployment") if d["metadata"]["name"] == "test-gamja-console"]
+    for comp in ("console-user", "console-admin", "gw-s3"):
         dep = one(default, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert dep["securityContext"]["runAsNonRoot"] is True
         assert dep["securityContext"]["runAsUser"] == 10001
@@ -733,7 +776,7 @@ def main():
     assert set(config_map(production)) == {
         "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml", "id-vault.toml",
     }
-    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb", "id-vault"):
+    for comp in ("console-user", "console-admin", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb", "id-vault"):
         dep = one(production, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
         one(production, "Service", suffix=f"-{comp}")
@@ -748,7 +791,7 @@ def main():
         for path in rule["http"]["paths"]
     }
     assert backend_services == {
-        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-edge-data",
+        "test-gamja-console-user", "test-gamja-console-admin", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-edge-data",
     }
     edge_hosts = {
         "table.gamja.example.com", "sqs.gamja.example.com", "function.gamja.example.com",
@@ -761,6 +804,7 @@ def main():
         else:
             assert ("test-gamja-edge-data", "http") not in backends, (rule["host"], backends)
     check_edge_data(production, edge_hosts)
+    check_console_split(production)
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
     id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
     assert ("/verify-email", "Exact") in id_vault_paths, id_vault_paths
@@ -778,7 +822,7 @@ def main():
     assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
     public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
     public_components = set(public_np["podSelector"]["matchExpressions"][0]["values"])
-    assert public_components == {"console", "gw-s3", "gw-registry", "gw-webdav", "edge-data"}, public_components
+    assert public_components == {"console-user", "console-admin", "gw-s3", "gw-registry", "gw-webdav", "edge-data"}, public_components
     assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8443}
     mtls_np = one(production, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
     mtls_components = set(mtls_np["podSelector"]["matchExpressions"][0]["values"])
@@ -851,7 +895,7 @@ def main():
     # 8. Local loopback console profile (`deploy/helm/profiles/local-console.yaml`)
     local_profile = HELM_CHART / "profiles" / "local-console.yaml"
     local_docs = render({"s3": {"enabled": False}}, extra=("-f", str(local_profile)))
-    assert not [s for s in all_of(local_docs, "Service") if s["metadata"]["name"].endswith("-console")]
+    assert not [s for s in all_of(local_docs, "Service") if "-console" in s["metadata"]["name"]]
     validate_all_msa_configs(bin_dir, local_docs)
 
     # 9. Main chart rejection matrix

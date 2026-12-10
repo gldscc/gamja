@@ -53,7 +53,8 @@ The `<component|crate>` argument in `build`, `test`, and `check` accepts both th
 | --- | --- | --- |
 | `controller` | `gamja-controller` | Quorum HA · built-in CA · audit log |
 | `agent` | `gamja-agent` | Storage owner · replication · online GC |
-| `console` | `gamja-console` | Stateless UI · guarded admin · optional Autopilot proxy |
+| `console-user` | `gamja-console` (`gamja-console-user` binary) | Stateless User Portal |
+| `console-admin` | `gamja-console` (`gamja-console-admin` binary) | Stateless Admin Console · guarded admin · optional Autopilot proxy |
 | `autopilot` | `gamja-autopilot` | Optional standalone AI Ops service (sole `GAMJA_AI_API_KEY` holder) |
 | `gw-s3` | `gamja-gw-s3` | S3 protocol gateway |
 | `gw-nfs` | `gamja-gw-nfs` | NFSv4 protocol gateway |
@@ -123,7 +124,7 @@ CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `lld`, Rust `1.99.1`,
 
 ## Docker and Deployment Config Checks
 
-`mise run build docker` builds all 11 per-component images (`gamja-controller:local`, `gamja-agent:local`, `gamja-console:local`, `gamja-autopilot:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-gw-table:local`, `gamja-csi:local`, `gamja-cli:local`). To build a single component image, run `mise run build docker <component>` (for example, `mise run build docker agent`); each image tag can be overridden via `GAMJA_*_IMAGE` environment variables.
+`mise run build docker` builds all 11 per-component images (`gamja-controller:local`, `gamja-agent:local`, `gamja-console-user:local`, `gamja-console-admin:local`, `gamja-autopilot:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-gw-table:local`, `gamja-csi:local`, `gamja-cli:local`). To build a single component image, run `mise run build docker <component>` (for example, `mise run build docker agent`); each image tag can be overridden via `GAMJA_*_IMAGE` environment variables.
 
 The same step runs `python3 scripts/ci/seccomp_profile.py --check`, which regenerates `deploy/seccomp/gamja-io_uring.json` from the pinned Moby default seccomp profile (tag + SHA-256) plus exactly `io_uring_setup`, `io_uring_enter`, and `io_uring_register`, and fails on any diff. Run it without `--check` to rewrite the profile; never edit the JSON by hand. `deploy.py` also asserts that only the io_uring data-plane Compose services (storage/controller initializers, `gamja-controller`, `gamja-agent`) use that profile and that every other service keeps Docker's default. `deploy/helm/tests/check.py` asserts the same split for every Helm render: only the io_uring Pods (`gamja-agent`, `formatJob`, `inspectionJob`, `gamja-controller`) use the `Localhost` profile `gamja/gamja-io_uring.json`, every other Pod keeps `RuntimeDefault`, no Pod renders `Unconfined`, each chart's `files/seccomp/gamja-io_uring.json` and `files/seccomp/install-io_uring-profile.sh` are symlinks to `deploy/seccomp`, the installer ConfigMap is byte-identical to both files, and the shared installer script uses a per-run `mktemp` file with an atomic rename (never a fixed `.tmp` path).
 

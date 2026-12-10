@@ -682,6 +682,81 @@ fn multidisk_s3_cow_branch_object_router_resolves_per_dataset_shard() -> Result<
 }
 
 #[test]
+fn s3_cow_rename_requires_matching_branch_selectors() -> Result<()> {
+    let fx = MultiDiskFixture::open(4)?;
+    let dataset = fx.find_dataset_id_for_shard(3, 100);
+    let inner = Arc::new(MicroStoreObjectRouter::new(Arc::clone(&fx.router)));
+    let router = BranchObjectRouter::with_microstore(inner, Arc::clone(&fx.router));
+    let store = fx.router.shard_for_dataset_healthy(dataset)?.branch_store();
+
+    for name in ["feature-a", "feature-b"] {
+        store.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse(name)?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("test-bucket".into()),
+            as_of: None,
+        })?;
+    }
+
+    let feature_a = BranchSelector {
+        branch_name: Some("feature-a".into()),
+        as_of_ms: None,
+    };
+    let feature_b = BranchSelector {
+        branch_name: Some("feature-b".into()),
+        as_of_ms: None,
+    };
+    let historical_a = BranchSelector {
+        as_of_ms: Some(1),
+        ..feature_a.clone()
+    };
+    let branch_src = feature_a.encode_envelope("src.txt")?;
+    let branch_dst = feature_a.encode_envelope("dst.txt")?;
+    let other_dst = feature_b.encode_envelope("dst.txt")?;
+    let historical_dst = historical_a.encode_envelope("dst.txt")?;
+    let (main_src, main_dst) = ("src.txt", "dst.txt");
+
+    router.put_object_bytes(dataset, main_src, b"main", ObjectCondition::Any, b"")?;
+    router.put_object_bytes(dataset, &branch_src, b"branch", ObjectCondition::Any, b"")?;
+
+    for (source, destination) in [
+        (branch_src.as_str(), other_dst.as_str()),
+        (branch_src.as_str(), historical_dst.as_str()),
+        (branch_src.as_str(), main_dst),
+        (main_src, branch_dst.as_str()),
+    ] {
+        assert!(matches!(
+            router.rename_object(dataset, source, destination),
+            Err(Error::InvalidArgument(message))
+                if &*message == "rename source and destination must use the same branch selector"
+        ));
+        assert_eq!(router.head_object(dataset, &branch_src)?.size, 6);
+        assert_eq!(router.head_object(dataset, main_src)?.size, 4);
+        for key in [branch_dst.as_str(), other_dst.as_str(), main_dst] {
+            assert!(matches!(
+                router.head_object(dataset, key),
+                Err(Error::NotFound)
+            ));
+        }
+    }
+
+    router.rename_object(dataset, &branch_src, &branch_dst)?;
+    assert_eq!(router.head_object(dataset, &branch_dst)?.size, 6);
+    assert!(matches!(
+        router.head_object(dataset, &branch_src),
+        Err(Error::NotFound)
+    ));
+
+    router.rename_object(dataset, main_src, main_dst)?;
+    assert_eq!(router.head_object(dataset, main_dst)?.size, 4);
+    assert!(matches!(
+        router.head_object(dataset, main_src),
+        Err(Error::NotFound)
+    ));
+    Ok(())
+}
+
+#[test]
 fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
     let fx = MultiDiskFixture::open(2)?;
     let ds1 = fx.find_dataset_id_for_shard(1, 50);

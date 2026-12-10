@@ -11,13 +11,17 @@ pub mod front_door;
 mod proxy_tests;
 pub mod role_session;
 mod routes;
+#[cfg(feature = "scim-admin")]
+pub use routes::scim_admin::{SCIM_TOKENS_PATH, SCIM_TOKENS_REVOKE_PATH, SCIM_USERS_STATUS_PATH};
 mod webdav;
 pub mod wire;
 
 pub use contracts::console;
 pub use denial::{QUARANTINE_STATUS, gateway_denial, quarantine_denial};
+#[cfg(any(feature = "scim-admin", test))]
+pub(crate) use wire::form;
+pub(crate) use wire::iso8601;
 pub use wire::text_plain_response;
-pub(crate) use wire::{form, iso8601};
 
 use crate::Authority;
 use bytes::Bytes;
@@ -37,7 +41,9 @@ use tokio::{
     sync::{Semaphore, watch},
     task::JoinHandle,
 };
-use wire::{body, json, request_cookie, text};
+#[cfg(feature = "scim-admin")]
+use wire::body;
+use wire::{json, request_cookie, text};
 
 /// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].
 pub type HttpReply = Response<UnsyncBoxBody<Bytes, io::Error>>;
@@ -197,6 +203,7 @@ impl Authority {
     {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
+        #[cfg(feature = "scim-admin")]
         if path.starts_with("/scim/v2/") {
             return self.handle_scim_http(&method, &path, request).await;
         }
@@ -238,6 +245,7 @@ impl Authority {
         .await
     }
 
+    #[cfg(feature = "scim-admin")]
     async fn handle_scim_http<B>(
         &self,
         method: &http::Method,

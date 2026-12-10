@@ -80,3 +80,40 @@ async fn in_process_buffered_http_request_preserves_transport_origin_and_status(
         .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn scim_v2_dispatch_is_gated_behind_scim_admin_feature() {
+    let mut cfg = Config::new("http://127.0.0.1:8080").unwrap();
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.scim.enabled = true;
+    cfg.providers.scim.static_bearer_token = Some(zeroize::Zeroizing::new(
+        "scim-test-bearer-token-123456".into(),
+    ));
+    let authority = Authority::new(crate::test_support::mem_tables(), cfg)
+        .await
+        .unwrap();
+
+    for path in ["/scim/v2/Users", "/scim/v2/Groups"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("authorization", "Bearer scim-test-bearer-token-123456")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = authority
+            .handle_buffered_http_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await;
+        #[cfg(feature = "scim-admin")]
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "{path} must serve with scim-admin"
+        );
+        #[cfg(not(feature = "scim-admin"))]
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{path} must fail closed with 404 without scim-admin"
+        );
+    }
+}

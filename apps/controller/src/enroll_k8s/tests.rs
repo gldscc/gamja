@@ -200,9 +200,10 @@ fn k8s_enrollment_maps_edge_and_signs_gateway_server_auth_certs_with_sans() {
     assert_eq!(edge_principal.node_id, "release-edge-0");
     assert_eq!(edge_rec.role, PeerRole::Edge);
 
-    // 2. All 9 HTTP gateway/service roles enroll with authorized service DNS + loopback IP SANs.
+    // 2. All 10 HTTP gateway/service workloads enroll with authorized service DNS + loopback IP SANs.
     let gateway_cases = [
-        ("console", PeerRole::Console),
+        ("console-user", PeerRole::Console),
+        ("console-admin", PeerRole::Console),
         ("gw-s3", PeerRole::GatewayS3),
         ("gw-table", PeerRole::GatewayTable),
         ("gw-registry", PeerRole::GatewayRegistry),
@@ -550,4 +551,17 @@ fn k8s_enrollment_rejects_unauthorized_dns_and_ip_sans_fail_closed() {
             "expected clientAuth-only role `{client_only}` to reject IP SAN"
         );
     }
+}
+
+#[test]
+fn k8s_console_service_accounts_are_split_per_binary() {
+    for component in ["console-user", "console-admin"] {
+        assert_eq!(
+            resolve_role_for_service_account("release", &format!("release-{component}"))
+                .expect("console SA"),
+            PeerRole::Console
+        );
+    }
+    // The monolithic `gamja-console` ServiceAccount no longer enrolls (#718 hard cut).
+    assert!(resolve_role_for_service_account("release", "release-console").is_err());
 }

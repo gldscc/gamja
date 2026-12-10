@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use std::sync::Arc;
 
+#[cfg(any(feature = "scim-admin", test))]
 pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
     user.external_id.as_deref() == Some(identity.subject.as_str())
         || user.user_name == identity.subject
@@ -14,6 +15,7 @@ pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> b
 }
 
 impl Authority {
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) async fn verify_scim_bearer(&self, auth_header: Option<&str>) -> Result<()> {
         let scim = self.with_external_auth(|ext| ext.scim.clone());
         if !scim.enabled {

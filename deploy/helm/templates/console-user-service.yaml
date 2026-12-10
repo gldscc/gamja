@@ -1,0 +1,3 @@
+{{- if and .Values.daemon.enabled .Values.console.enabled (not .Values.console.loopbackOnly) }}
+{{ include "gamja.consoleService" (list . "console-user") }}
+{{- end }}

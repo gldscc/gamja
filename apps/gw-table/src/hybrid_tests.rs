@@ -203,7 +203,7 @@ fn sv_mv_codec_ddl_and_scatter_gather_merge() {
             vec![0.0, 1.0]
         ]))
     );
-    let enc = Value::Object(encode_item(&item));
+    let enc = Value::Object(encode_item(&item).unwrap());
     assert_eq!(decode_item(&enc).unwrap(), item);
     for bad in [
         json!({"SV":[[42,1.0],[10,0.5]]}),

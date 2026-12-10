@@ -5,47 +5,69 @@ use super::{
     ReplicatedBatch, ReplicatedEntry,
 };
 use bytes::Bytes;
-use model::{
-    ChunkId, Error, Result,
-    binary::{ByteCursor, checked_u32_len},
-};
+use model::{ChunkId, Error, Result, binary::ByteCursor};
+
+/// A validated batch and its exact encoded size, ready to encode after memory admission.
+pub struct BatchEncoding<'a> {
+    batch: &'a ReplicatedBatch,
+    encoded_len: usize,
+}
+
+impl<'a> BatchEncoding<'a> {
+    /// Validate and size the encoding without building an output buffer.
+    pub fn new(batch: &'a ReplicatedBatch) -> Result<Self> {
+        batch.validate()?;
+        let mut encoded_len = 76usize;
+        for entry in &batch.entries {
+            encoded_len = encoded_len
+                .checked_add(44 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
+                .ok_or(Error::InvalidArgument(
+                    "replicated batch encoding overflow".into(),
+                ))?;
+        }
+        Ok(Self { batch, encoded_len })
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+
+    /// Allocate and fill the canonical body.
+    pub fn encode(self) -> Vec<u8> {
+        let batch = self.batch;
+        // Batch validation bounds entry counts and field lengths below u32::MAX.
+        let entry_count = batch.entries.len() as u32;
+        let mut out = Vec::with_capacity(self.encoded_len);
+        out.extend_from_slice(&batch.group.0);
+        out.extend_from_slice(&batch.term.0.to_be_bytes());
+        out.extend_from_slice(&batch.leader.0);
+        out.extend_from_slice(&batch.prev_order.to_be_bytes());
+        out.extend_from_slice(&batch.prev_term.0.to_be_bytes());
+        out.extend_from_slice(&batch.entry_term.0.to_be_bytes());
+        out.extend_from_slice(&batch.leader_commit.to_be_bytes());
+        out.extend_from_slice(&entry_count.to_be_bytes());
+        for entry in &batch.entries {
+            let mut_len = entry.mutation.len() as u32;
+            let payload_len = entry.payload.len() as u32;
+            out.extend_from_slice(&entry.shard_id.to_be_bytes());
+            out.extend_from_slice(&entry.order.to_be_bytes());
+            out.extend_from_slice(&entry.epoch.to_be_bytes());
+            out.extend_from_slice(&entry.origin_incarnation);
+            out.extend_from_slice(&entry.origin_sequence.to_be_bytes());
+            out.extend_from_slice(&mut_len.to_be_bytes());
+            out.extend_from_slice(&entry.mutation);
+            out.extend_from_slice(&payload_len.to_be_bytes());
+            out.extend_from_slice(&entry.payload_hash.0);
+            out.extend_from_slice(&entry.payload);
+        }
+        debug_assert_eq!(out.len(), self.encoded_len);
+        out
+    }
+}
 
 /// Encode one validated [`ReplicatedBatch`] into its deterministic big-endian binary representation.
 pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
-    batch.validate()?;
-    let entry_count = checked_u32_len(batch.entries.len(), "replicated_batch_entries")?;
-    let mut total = 76usize;
-    for entry in &batch.entries {
-        total = total
-            .checked_add(44 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
-            .ok_or(Error::InvalidArgument(
-                "replicated batch encoding overflow".into(),
-            ))?;
-    }
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&batch.group.0);
-    out.extend_from_slice(&batch.term.0.to_be_bytes());
-    out.extend_from_slice(&batch.leader.0);
-    out.extend_from_slice(&batch.prev_order.to_be_bytes());
-    out.extend_from_slice(&batch.prev_term.0.to_be_bytes());
-    out.extend_from_slice(&batch.entry_term.0.to_be_bytes());
-    out.extend_from_slice(&batch.leader_commit.to_be_bytes());
-    out.extend_from_slice(&entry_count.to_be_bytes());
-    for entry in &batch.entries {
-        let mut_len = checked_u32_len(entry.mutation.len(), "replicated_entry_mutation")?;
-        let payload_len = checked_u32_len(entry.payload.len(), "replicated_entry_payload")?;
-        out.extend_from_slice(&entry.shard_id.to_be_bytes());
-        out.extend_from_slice(&entry.order.to_be_bytes());
-        out.extend_from_slice(&entry.epoch.to_be_bytes());
-        out.extend_from_slice(&entry.origin_incarnation);
-        out.extend_from_slice(&entry.origin_sequence.to_be_bytes());
-        out.extend_from_slice(&mut_len.to_be_bytes());
-        out.extend_from_slice(&entry.mutation);
-        out.extend_from_slice(&payload_len.to_be_bytes());
-        out.extend_from_slice(&entry.payload_hash.0);
-        out.extend_from_slice(&entry.payload);
-    }
-    Ok(out)
+    Ok(BatchEncoding::new(batch)?.encode())
 }
 
 /// Decode and validate one [`ReplicatedBatch`] from its deterministic big-endian binary encoding.

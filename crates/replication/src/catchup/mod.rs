@@ -21,7 +21,7 @@ pub use backfill::FetchSlice;
 use codec::encode_frame_header;
 use combiner::GroupCommitter;
 use contracts::replication::{
-    AuthorityTerm, MAX_BATCH_BYTES, ReplicatedBatch, codec::encode_batch,
+    AuthorityTerm, MAX_BATCH_BYTES, ReplicatedBatch, codec::BatchEncoding,
 };
 use log::{Inner, OwnedEncodedFrame, SegmentAppendTarget, ensure_dir, load_segments_from_dir};
 use model::{Error, Result};
@@ -241,33 +241,36 @@ impl CatchupLog {
         batch: &ReplicatedBatch,
         committed_order: u64,
     ) -> Result<()> {
-        batch.validate()?;
-        let first_order = batch.first_order();
-        let last_order = batch.last_order();
-        let digest = batch.batch_digest();
+        let frame = self.encode_frame(batch)?;
+        self.combiner.submit(self, frame, committed_order)
+    }
 
-        let body = encode_batch(batch)?;
-        if body.len() > MAX_FRAME_BODY_BYTES {
+    fn encode_frame(&self, batch: &ReplicatedBatch) -> Result<OwnedEncodedFrame> {
+        let encoding = BatchEncoding::new(batch)?;
+        let body_len = encoding.encoded_len();
+        if body_len > MAX_FRAME_BODY_BYTES {
             return Err(Error::InvalidArgument(
                 "encoded replicated batch exceeds catchup frame bound".into(),
             ));
         }
-        let frame_len = FRAME_HEADER_BYTES + body.len();
-        let _memory = self.store.reserve_memory(frame_len)?;
-        let header = encode_frame_header(first_order, last_order, batch.entry_term, digest, &body)?;
+        let memory = self.store.reserve_memory(FRAME_HEADER_BYTES + body_len)?;
+        let first_order = batch.first_order();
+        let last_order = batch.last_order();
+        let digest = batch.batch_digest();
 
-        self.combiner.submit(
-            self,
-            OwnedEncodedFrame {
-                first_order,
-                last_order,
-                entry_term: batch.entry_term,
-                digest,
-                header,
-                body,
-            },
-            committed_order,
-        )
+        #[cfg(test)]
+        tests::FRAME_ENCODING_USED_BYTES.set(Some(self.store.budget_stats().used_bytes));
+        let body = encoding.encode();
+        let header = encode_frame_header(first_order, last_order, batch.entry_term, digest, &body)?;
+        Ok(OwnedEncodedFrame {
+            first_order,
+            last_order,
+            entry_term: batch.entry_term,
+            digest,
+            header,
+            body,
+            _memory: memory,
+        })
     }
 
     /// Fetch committed batches strictly after `after_order` within `max_entries` and `max_bytes`.
@@ -330,6 +333,115 @@ mod tests {
             u64::from(order > 1),
             Bytes::from(vec![(order & 0xff) as u8; payload_bytes]),
         )
+    }
+
+    thread_local! {
+        pub(super) static FRAME_ENCODING_USED_BYTES: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn observe_frame_append(
+        log: &CatchupLog,
+        batch: &ReplicatedBatch,
+        queued: bool,
+    ) -> (Result<()>, Option<usize>, [Option<usize>; 2]) {
+        thread::scope(|scope| {
+            let leader = queued.then(|| log.combiner.acquire_exclusive());
+            let inner = log.inner.lock();
+            let worker = scope.spawn(|| (log.append(batch), FRAME_ENCODING_USED_BYTES.get()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let while_submitting = loop {
+                let blocked = if queued {
+                    log.combiner.queued_len() == 1
+                } else {
+                    log.combiner.is_leader_active()
+                };
+                if blocked {
+                    break Some(log.store.budget_stats().used_bytes);
+                }
+                if worker.is_finished() || std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                thread::yield_now();
+            };
+            drop(leader);
+            // Let the queued worker take ownership while the inner lock still blocks the write.
+            let after_dequeue = if queued && while_submitting.is_some() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if log.combiner.is_leader_active() && log.combiner.queued_len() == 0 {
+                        break Some(log.store.budget_stats().used_bytes);
+                    }
+                    if worker.is_finished() || std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    thread::yield_now();
+                }
+            } else {
+                while_submitting
+            };
+            drop(inner);
+            let (result, at_encoding) = worker.join().expect("catch-up append worker panicked");
+            (result, at_encoding, [while_submitting, after_dequeue])
+        })
+    }
+
+    #[test]
+    fn frame_memory_admission_and_release_on_both_submit_paths() -> Result<()> {
+        const BUDGET: usize = 32 << 20;
+        let batch = test_batch(1, MAX_BATCH_BYTES);
+        let frame_len = FRAME_HEADER_BYTES + BatchEncoding::new(&batch)?.encoded_len();
+
+        for queued in [false, true] {
+            for fail_io in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let store = create_store(
+                    dir.path(),
+                    "store.img",
+                    64 << 20,
+                    Limits::for_memory_budget(BUDGET)?,
+                )?;
+                let clog_dir = dir.path().join("clog");
+                let log =
+                    CatchupLog::open(clog_dir.clone(), store.clone(), DEFAULT_MAX_CATCHUP_BYTES)?;
+                let baseline = store.budget_stats().used_bytes;
+                // Leave exactly one byte less than the complete frame needs.
+                let occupied = store.reserve_memory(BUDGET - baseline - frame_len + 1)?;
+                let before = store.budget_stats().used_bytes;
+                let (rejected, at_encoding, while_submitting) =
+                    observe_frame_append(&log, &batch, queued);
+                assert!(matches!(rejected, Err(Error::ResourceExhausted(_))));
+                assert_eq!(at_encoding, None);
+                assert_eq!(while_submitting, [None; 2]);
+                assert_eq!(store.budget_stats().used_bytes, before);
+                assert_eq!(log.total_bytes(), 0);
+
+                drop(occupied);
+                let occupied = store.reserve_memory(BUDGET - baseline - frame_len)?;
+                if fail_io {
+                    fs::remove_dir(&clog_dir)?;
+                }
+                let (result, at_encoding, while_submitting) =
+                    observe_frame_append(&log, &batch, queued);
+                assert_eq!(at_encoding, Some(BUDGET));
+                assert_eq!(while_submitting, [Some(BUDGET); 2]);
+                assert_eq!(store.budget_stats().used_bytes, BUDGET - frame_len);
+                drop(occupied);
+                assert_eq!(store.budget_stats().used_bytes, baseline);
+
+                if fail_io {
+                    assert!(matches!(result, Err(Error::Io(_))));
+                    assert_eq!(log.total_bytes(), 0);
+                    assert_eq!(log.last_order(), 0);
+                } else {
+                    result?;
+                    assert_eq!(log.total_bytes(), frame_len as u64);
+                    assert_eq!(log.last_order(), 1);
+                    assert_eq!(log.get_batch(1)?.as_ref(), Some(&batch));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn segment_orders_on_disk(dir: &Path) -> Result<Vec<u64>> {

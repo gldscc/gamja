@@ -1,49 +1,68 @@
-//! Backend port trait and TablePort / Unavailable strategies for `UserOpsService`.
+//! Canonical owner-persistence port (`_gamja.console.owners`) shared by the User Portal
+//! (`UserOpsService` ACLs) and the Admin Console (branch/Auto-RAG owner registration).
 
 #[cfg(test)]
 use crate::shared::controller_unavailable;
+#[cfg(feature = "user")]
 use crate::user_volumes_hooks::VolumeOwnerMeta;
+#[cfg(feature = "user")]
+use contracts::table::GetItemReq;
 use contracts::table::{
-    AttributeValue, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
-    PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
-    platform_specs::console_owners_spec,
+    AttributeValue, DeleteItemReq, Item, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
+    TableKey, platform_specs::console_owners_spec,
 };
-use model::{Error, Result};
-use std::{collections::BTreeMap, mem};
+#[cfg(any(test, feature = "user"))]
+use contracts::table::{KeyCondition, MAX_QUERY_LIMIT, QueryReq};
+#[cfg(any(test, feature = "user"))]
+use model::Error;
+use model::Result;
+#[cfg(any(test, feature = "user"))]
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "user"))]
+use std::mem;
 
+#[cfg(feature = "user")]
 const KIND_TABLE_OWNER: &str = "table";
 const KIND_BRANCH_OWNER: &str = "branch";
 const KIND_AUTORAG_OWNER: &str = "autorag";
+#[cfg(feature = "user")]
 const KIND_VOLUME_OWNER: &str = "volume";
+#[cfg(any(test, feature = "user"))]
 const MAX_OWNER_SCAN_PAGES: usize = 32;
 
-/// Persistence port for User Space table/branch/autorag/volume ownership metadata.
+/// Persistence port for table/branch/autorag/volume ownership metadata.
 ///
 /// Never stores standalone block volumes or snapshots; real volumes and COW snapshots
 /// live exclusively in `gamja-agent`'s `pool::block` and `BranchStore`.
-pub(crate) trait UserStateBackend: Send + Sync {
-    #[cfg(test)]
+pub(crate) trait OwnerStateBackend: Send + Sync {
+    #[cfg(all(test, feature = "user"))]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>>;
+    #[cfg(feature = "user")]
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
+    #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()>;
+    #[cfg(any(test, feature = "user"))]
     fn load_branch_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()>;
     fn remove_branch_owner(&self, branch_id: &str) -> Result<()>;
+    #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()>;
     fn remove_autorag_owner(&self, policy_id: &str) -> Result<()>;
+    #[cfg(feature = "user")]
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>>;
+    #[cfg(feature = "user")]
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>>;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "user"))]
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()>;
 }
 
 /// Durable `_gamja.console.owners`-backed User Space metadata backend.
-pub(crate) struct TableUserStateBackend {
+pub(crate) struct TableOwnerStateBackend {
     tables: PlatformTableClient,
 }
 
-impl TableUserStateBackend {
+impl TableOwnerStateBackend {
     pub(crate) fn new(tables: PlatformTableClient) -> Self {
         Self { tables }
     }
@@ -87,6 +106,7 @@ impl TableUserStateBackend {
         Ok(())
     }
 
+    #[cfg(feature = "user")]
     fn get_record(&self, kind: &str, resource_id: &str) -> Result<Option<Vec<u8>>> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let resp = self.tables.tables().get_item(&GetItemReq {
@@ -102,6 +122,7 @@ impl TableUserStateBackend {
         }))
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn list_records(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let mut out = Vec::new();
@@ -146,6 +167,7 @@ impl TableUserStateBackend {
         ))
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_str_owners(&self, kind: &str) -> Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         for (sk, raw) in self.list_records(kind)? {
@@ -157,20 +179,23 @@ impl TableUserStateBackend {
     }
 }
 
-impl UserStateBackend for TableUserStateBackend {
-    #[cfg(test)]
+impl OwnerStateBackend for TableOwnerStateBackend {
+    #[cfg(all(test, feature = "user"))]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         self.load_str_owners(KIND_TABLE_OWNER)
     }
 
+    #[cfg(feature = "user")]
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
         self.put_record(KIND_TABLE_OWNER, table, owner.as_bytes())
     }
 
+    #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.delete_record(KIND_TABLE_OWNER, table)
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
         self.load_str_owners(KIND_BRANCH_OWNER)
     }
@@ -183,6 +208,7 @@ impl UserStateBackend for TableUserStateBackend {
         self.delete_record(KIND_BRANCH_OWNER, branch_id)
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
         self.load_str_owners(KIND_AUTORAG_OWNER)
     }
@@ -195,6 +221,7 @@ impl UserStateBackend for TableUserStateBackend {
         self.delete_record(KIND_AUTORAG_OWNER, policy_id)
     }
 
+    #[cfg(feature = "user")]
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         let mut map = BTreeMap::new();
         for (vol_id, raw) in self.list_records(KIND_VOLUME_OWNER)? {
@@ -205,6 +232,7 @@ impl UserStateBackend for TableUserStateBackend {
         Ok(map)
     }
 
+    #[cfg(feature = "user")]
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
         let Some(raw) = self.get_record(KIND_VOLUME_OWNER, volume_id)? else {
             return Ok(None);
@@ -212,7 +240,7 @@ impl UserStateBackend for TableUserStateBackend {
         Ok(serde_json::from_slice::<VolumeOwnerMeta>(&raw).ok())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "user"))]
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()> {
         let bytes = serde_json::to_vec(meta).map_err(model::Error::backend)?;
         self.put_record(KIND_VOLUME_OWNER, volume_id, &bytes)
@@ -222,23 +250,26 @@ impl UserStateBackend for TableUserStateBackend {
 /// Fail-closed User Space metadata backend used when no durable table client is configured.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct UnavailableUserStateBackend;
+pub(crate) struct UnavailableOwnerStateBackend;
 
 #[cfg(test)]
-impl UserStateBackend for UnavailableUserStateBackend {
-    #[cfg(test)]
+impl OwnerStateBackend for UnavailableOwnerStateBackend {
+    #[cfg(all(test, feature = "user"))]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         Err(controller_unavailable())
     }
 
+    #[cfg(feature = "user")]
     fn save_table_owner(&self, _table: &str, _owner: &str) -> Result<()> {
         Err(controller_unavailable())
     }
 
+    #[cfg(feature = "user")]
     fn remove_table_owner(&self, _table: &str) -> Result<()> {
         Err(controller_unavailable())
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
         Err(controller_unavailable())
     }
@@ -251,6 +282,7 @@ impl UserStateBackend for UnavailableUserStateBackend {
         Err(controller_unavailable())
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
         Err(controller_unavailable())
     }
@@ -263,15 +295,17 @@ impl UserStateBackend for UnavailableUserStateBackend {
         Err(controller_unavailable())
     }
 
+    #[cfg(feature = "user")]
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         Err(controller_unavailable())
     }
 
+    #[cfg(feature = "user")]
     fn find_volume_meta(&self, _volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
         Err(controller_unavailable())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "user"))]
     fn save_volume_meta(&self, _volume_id: &str, _meta: &VolumeOwnerMeta) -> Result<()> {
         Err(controller_unavailable())
     }
@@ -279,27 +313,30 @@ impl UserStateBackend for UnavailableUserStateBackend {
 
 #[cfg(test)]
 #[derive(Default)]
-struct InMemoryUserState {
+struct InMemoryOwnerState {
+    #[cfg(feature = "user")]
     table_owners: BTreeMap<String, String>,
     branch_owners: BTreeMap<String, String>,
     autorag_owners: BTreeMap<String, String>,
+    #[cfg(feature = "user")]
     volume_meta: BTreeMap<String, VolumeOwnerMeta>,
 }
 
 /// Test-only in-memory User Space metadata backend.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct InMemoryUserStateBackend {
-    state: parking_lot::Mutex<InMemoryUserState>,
+pub(crate) struct InMemoryOwnerStateBackend {
+    state: parking_lot::Mutex<InMemoryOwnerState>,
 }
 
 #[cfg(test)]
-impl UserStateBackend for InMemoryUserStateBackend {
-    #[cfg(test)]
+impl OwnerStateBackend for InMemoryOwnerStateBackend {
+    #[cfg(all(test, feature = "user"))]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         Ok(self.state.lock().table_owners.clone())
     }
 
+    #[cfg(feature = "user")]
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
         self.state
             .lock()
@@ -308,11 +345,13 @@ impl UserStateBackend for InMemoryUserStateBackend {
         Ok(())
     }
 
+    #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.state.lock().table_owners.remove(table);
         Ok(())
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
         Ok(self.state.lock().branch_owners.clone())
     }
@@ -330,6 +369,7 @@ impl UserStateBackend for InMemoryUserStateBackend {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
         Ok(self.state.lock().autorag_owners.clone())
     }
@@ -347,14 +387,17 @@ impl UserStateBackend for InMemoryUserStateBackend {
         Ok(())
     }
 
+    #[cfg(feature = "user")]
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         Ok(self.state.lock().volume_meta.clone())
     }
 
+    #[cfg(feature = "user")]
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
         Ok(self.state.lock().volume_meta.get(volume_id).cloned())
     }
 
+    #[cfg(feature = "user")]
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()> {
         self.state
             .lock()
@@ -365,7 +408,7 @@ impl UserStateBackend for InMemoryUserStateBackend {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use contracts::{
         table::{
@@ -424,7 +467,7 @@ pub(super) mod tests {
             item.insert("val".into(), AttributeValue::B(b"owner-a".to_vec()));
             let has_more = page_idx + 1 < self.pages || self.trailing_cursor;
             let last_evaluated_key =
-                has_more.then(|| TableUserStateBackend::key(kind, &resource_id));
+                has_more.then(|| TableOwnerStateBackend::key(kind, &resource_id));
             Ok(QueryResp {
                 items: vec![item],
                 last_evaluated_key,
@@ -471,7 +514,7 @@ pub(super) mod tests {
     #[test]
     fn list_records_succeeds_at_exact_page_cap_without_continuation() {
         let (tables, queries) = test_paginated_owner_tables(MAX_OWNER_SCAN_PAGES, false);
-        let backend = TableUserStateBackend::new(tables);
+        let backend = TableOwnerStateBackend::new(tables);
         let owners = backend
             .load_branch_owners()
             .expect("exact page cap succeeds");
@@ -491,15 +534,17 @@ pub(super) mod tests {
         for (label, call) in [
             (
                 "branch",
-                (|b: &TableUserStateBackend| b.load_branch_owners().map(|_| ()))
-                    as fn(&TableUserStateBackend) -> Result<()>,
+                (|b: &TableOwnerStateBackend| b.load_branch_owners().map(|_| ()))
+                    as fn(&TableOwnerStateBackend) -> Result<()>,
             ),
             ("autorag", |b| b.load_autorag_owners().map(|_| ())),
+            #[cfg(feature = "user")]
             ("table", |b| b.load_table_owners().map(|_| ())),
+            #[cfg(feature = "user")]
             ("volume", |b| b.load_volume_meta().map(|_| ())),
         ] {
             let (tables, queries) = test_paginated_owner_tables(MAX_OWNER_SCAN_PAGES, true);
-            let backend = TableUserStateBackend::new(tables);
+            let backend = TableOwnerStateBackend::new(tables);
             let err = call(&backend).expect_err("truncated owner scan must fail closed");
             assert!(
                 matches!(err, Error::ResourceExhausted(ref msg) if msg.contains("page cap")),

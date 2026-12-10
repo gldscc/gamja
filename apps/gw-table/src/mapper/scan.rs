@@ -78,8 +78,8 @@ pub(super) fn handle_scan(
     let items: Vec<Value> = resp
         .items
         .iter()
-        .map(|it| Value::Object(encode_item(it)))
-        .collect();
+        .map(|it| encode_item(it).map(Value::Object))
+        .collect::<Result<_, _>>()?;
     let mut out = serde_json::json!({
         "Items": items,
         "Count": resp.items.len(),

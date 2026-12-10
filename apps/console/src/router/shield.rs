@@ -1,12 +1,12 @@
 use super::{
-    AdminRouteCtx, AdminRouteMethod, RouterState,
+    AdminRouteCtx, AdminRouteMethod, AdminRouterState,
     codec::{parse_json, to_val},
 };
 use contracts::security_shield::ShieldPolicy;
 use model::{Error, Result};
 use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
 
-impl RouterState {
+impl AdminRouterState {
     pub(super) async fn handle_admin_shield(
         &self,
         ctx: AdminRouteCtx<'_>,

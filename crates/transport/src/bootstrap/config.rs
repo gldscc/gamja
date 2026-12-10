@@ -1,6 +1,7 @@
 use super::{
     DEFAULT_K8S_SA_TOKEN_FILE, DEFAULT_PKI_DIR, ENV_CA_CERT_FILE, ENV_CA_SHA256_PIN,
     ENV_K8S_SA_TOKEN_FILE, parse_direct_agent_endpoint, parse_https_origin,
+    pki_files::committed_ca_path,
 };
 use crate::control::read_file;
 use contracts::{controller::MAX_DISCOVER_WAIT_MS, validation::MAX_PEM_BYTES};
@@ -258,8 +259,7 @@ pub(super) fn resolve_ca_pin_with(
         let pem = read_file(&path, MAX_PEM_BYTES)?;
         return Ok(Some(cert_pem_sha256_pin(&pem)?));
     }
-    let persisted_ca = pki_dir.join("ca.crt");
-    if persisted_ca.is_file() {
+    if let Some(persisted_ca) = committed_ca_path(pki_dir)? {
         let pem = read_file(&persisted_ca, MAX_PEM_BYTES)?;
         return Ok(Some(cert_pem_sha256_pin(&pem)?));
     }

@@ -106,12 +106,9 @@ pub(super) fn handle_batch_get(
 
     for table_items in task_results {
         let items_out = responses_by_table.entry(table_items.table_id).or_default();
-        items_out.extend(
-            table_items
-                .items
-                .iter()
-                .map(|i| Value::Object(encode_item(i))),
-        );
+        for item in &table_items.items {
+            items_out.push(Value::Object(encode_item(item)?));
+        }
         if !table_items.unprocessed_keys.is_empty() {
             unprocessed_by_table
                 .entry(table_items.table_id)
@@ -277,11 +274,7 @@ pub(super) fn handle_batch_write(
 ) -> Result<Value, DynamoError> {
     let decoded = decode_batch_write_request(body, executor, admission)?;
     let unprocessed = execute_batch_write(decoded.req, &decoded.schemas, executor)?;
-    Ok(encode_unprocessed_writes(
-        &unprocessed,
-        &decoded.id_to_name,
-        &decoded.schemas,
-    ))
+    encode_unprocessed_writes(&unprocessed, &decoded.id_to_name, &decoded.schemas)
 }
 
 fn decode_batch_write_request(
@@ -452,7 +445,7 @@ fn encode_unprocessed_writes(
     unprocessed: &[BatchWriteTableOps],
     id_to_name: &BTreeMap<TableId, String>,
     schemas: &BTreeMap<TableId, Arc<TableSchema>>,
-) -> Value {
+) -> Result<Value, DynamoError> {
     let mut map = Map::new();
     for entry in unprocessed {
         if entry.ops.is_empty() {
@@ -464,22 +457,28 @@ fn encode_unprocessed_writes(
         ) else {
             continue;
         };
-        let encoded_ops = entry.ops.iter().map(|op| match op {
-            BatchWriteOp::Put(item) => serde_json::json!({
-                "PutRequest": { "Item": Value::Object(encode_item(item)) }
-            }),
-            BatchWriteOp::Delete(key) => serde_json::json!({
-                "DeleteRequest": { "Key": Value::Object(encode_key(key, &schema.key_schema)) }
-            }),
-        });
+        let encoded_ops = entry
+            .ops
+            .iter()
+            .map(|op| {
+                Ok(match op {
+                    BatchWriteOp::Put(item) => serde_json::json!({
+                        "PutRequest": { "Item": Value::Object(encode_item(item)?) }
+                    }),
+                    BatchWriteOp::Delete(key) => serde_json::json!({
+                        "DeleteRequest": { "Key": Value::Object(encode_key(key, &schema.key_schema)) }
+                    }),
+                })
+            })
+            .collect::<Result<Vec<_>, DynamoError>>()?;
         match map.get_mut(name) {
             Some(Value::Array(existing)) => existing.extend(encoded_ops),
             _ => {
-                map.insert(name.clone(), Value::Array(encoded_ops.collect()));
+                map.insert(name.clone(), Value::Array(encoded_ops));
             }
         }
     }
-    serde_json::json!({ "UnprocessedItems": Value::Object(map) })
+    Ok(serde_json::json!({ "UnprocessedItems": Value::Object(map) }))
 }
 
 #[cfg(test)]

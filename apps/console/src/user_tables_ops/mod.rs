@@ -5,7 +5,7 @@ mod catalog;
 mod items;
 
 pub use crate::user_table_codec::CreateUserTableRequest;
-pub use catalog::{create_user_table, delete_user_table, list_all_tables, resolve_table};
+pub use catalog::{create_user_table, delete_user_table, list_all_tables};
 pub use items::{
     delete_table_item, put_table_item, query_table_items, resolve_table_branch_context,
     update_table_item,

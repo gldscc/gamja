@@ -257,7 +257,7 @@ impl ConsoleUi for Dashboard {
         })
     }
     fn asset(&self, path: &str) -> Option<ConsoleAsset> {
-        crate::assets::get(path)
+        crate::assets::get_admin_asset(path)
     }
     fn snapshot(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {

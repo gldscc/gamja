@@ -2,13 +2,13 @@
 
 ## 1. Built-in Standalone Telemetry (Default)
 
-All 10 long-running Gamja MSA daemons (`gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-s3`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, `gamja-csi`, and optional `gamja-autopilot`) expose a zero-dependency HTTP/1.1 observability server on port `:9090` (`crates/transport/src/metrics/` and `apps/autopilot/src/dto.rs`).
+All 10 long-running Gamja MSA daemons (`gamja-controller`, `gamja-agent`, `gamja-console-{user,admin}`, `gamja-gw-s3`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, `gamja-csi`, and optional `gamja-autopilot`) expose a zero-dependency HTTP/1.1 observability server on port `:9090` (`crates/transport/src/metrics/` and `apps/autopilot/src/dto.rs`).
 
 - **Lock-free & bounded**: `/metrics` and `/readyz` read atomic/lock-free `MetricsSnapshot` state and never acquire the storage writer mutex. Responses are capped at 256 KiB (`MAX_METRICS_REPLY_BYTES`), bounded to 16 concurrent connections, and subject to a 2-second timeout.
 - **Health probes**:
   - `GET /livez` -> `200 OK` (`alive`) while the process runtime is responsive.
   - `GET /readyz` -> `200 OK` (`ready`) when active and un-fenced, or `503 Service Unavailable` (`not ready`) during drain/maintenance/fencing or controller quorum loss.
-- **Standalone Console**: `gamja-console` (`:8080`) natively polls controller snapshots, `:7000` agent telemetry, and agent `:9090/metrics` directly, so small and single-site deployments have full operational visibility without deploying Prometheus or Grafana.
+- **Standalone Console**: `gamja-console-{user,admin}` (`:8080`) natively polls controller snapshots, `:7000` agent telemetry, and agent `:9090/metrics` directly, so small and single-site deployments have full operational visibility without deploying Prometheus or Grafana.
 
 > **Security boundary**: `:9090` is strictly an internal **Zone 2 (`gamja-internal`)** endpoint. Never expose `:9090` through public Ingress or host port mappings.
 
@@ -54,7 +54,8 @@ scrape_configs:
       - targets:
           - gamja-controller:9090
           - gamja-agent:9090
-          - gamja-console:9090
+          - gamja-console-user:9090
+          - gamja-console-admin:9090
           - gamja-autopilot:9090 # optional, when compose.autopilot.yaml or autopilot.enabled=true
           - gamja-gw-s3:9090
           - gamja-gw-nfs:9090

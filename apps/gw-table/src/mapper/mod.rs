@@ -389,12 +389,14 @@ pub(super) fn parse_opt_condition(
     }))
 }
 
-pub(super) fn encode_attributes_resp(attrs: Option<&contracts::table::Item>) -> Value {
+pub(super) fn encode_attributes_resp(
+    attrs: Option<&contracts::table::Item>,
+) -> Result<Value, DynamoError> {
     let mut out = Map::new();
     if let Some(item) = attrs {
-        out.insert("Attributes".into(), Value::Object(encode_item(item)));
+        out.insert("Attributes".into(), Value::Object(encode_item(item)?));
     }
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 pub(crate) fn require_table_name(body: &Value) -> Result<&str, DynamoError> {

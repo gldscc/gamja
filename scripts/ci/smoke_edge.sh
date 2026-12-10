@@ -24,16 +24,20 @@ TARGET_DIR="${GAMJA_SMOKE_TARGET_DIR:-${ROOT}/target/smoke-bookworm}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
 PROJECT="gamja-smoke"
 HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
-# component dir : cargo package/binary : image (matching compose.yaml's `*_IMAGE` defaults).
-COMPONENTS=(cli:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:local
-  agent:gamja-agent:gamja-agent:local console:gamja-console:gamja-console:local
-  gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:local
-  gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
-  gw-function:gamja-gw-function:gamja-gw-function:local gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
-  id-vault:gamja-id:gamja-id:local)
+# component dir : cargo package : binary : image (matching compose.yaml's `*_IMAGE` defaults).
+COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:gamja-controller:local
+  agent:gamja-agent:gamja-agent:gamja-agent:local
+  console-user:gamja-console:gamja-console-user:gamja-console-user:local
+  console-admin:gamja-console:gamja-console-admin:gamja-console-admin:local
+  gw-s3:gamja-gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:gamja-edge:local
+  gw-table:gamja-gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
+  gw-function:gamja-gw-function:gamja-gw-function:gamja-gw-function:local
+  gw-rdb:gamja-gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
+  id-vault:gamja-id:gamja-id:gamja-id:local)
 # service -> PeerRole join-token role : node id : .env token key.
 ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
-  gamja-console:console:gamja-console-1:GAMJA_CONSOLE_JOIN_TOKEN
+  gamja-console-user:console:gamja-console-user-1:GAMJA_CONSOLE_USER_JOIN_TOKEN
+  gamja-console-admin:console:gamja-console-admin-1:GAMJA_CONSOLE_ADMIN_JOIN_TOKEN
   gamja-gw-s3:gateway-s3:gamja-gw-s3-1:GAMJA_GW_S3_JOIN_TOKEN
   gamja-edge-data:edge:gamja-edge-data-1:GAMJA_EDGE_DATA_JOIN_TOKEN
   gamja-gw-table:gateway-table:gamja-gw-table-1:GAMJA_GW_TABLE_JOIN_TOKEN
@@ -102,8 +106,11 @@ set_env() { sed -i.bak "/^$1=/d" "${WORK}/.env" && echo "$1=$2" >>"${WORK}/.env"
 
 
 build_images() {
-  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp bin image ctx
-  for entry in "${COMPONENTS[@]}"; do IFS=: read -r _ bin _ <<<"${entry}"; pkgs+=(--package "${bin}"); done
+  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp pkg bin image ctx
+  for entry in "${COMPONENTS[@]}"; do
+    IFS=: read -r _ pkg _ <<<"${entry}"
+    [[ " ${pkgs[*]-} " == *" ${pkg} "* ]] || pkgs+=(--package "${pkg}")
+  done
   # The edge Dockerfile's `toolchain` stage is the pinned Rust image plus the native build deps
   # (cmake for pingora's libz-ng-sys); it is a superset of every other component's build stage.
   log "building toolchain image from edge/Dockerfile (target toolchain)"
@@ -116,7 +123,7 @@ build_images() {
     -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR=/target \
     -w /source "${toolchain}" cargo build --locked --release "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
-    IFS=: read -r comp bin image <<<"${entry}"
+    IFS=: read -r comp pkg bin image <<<"${entry}"
     ctx="${WORK}/img-${comp}"
     mkdir -p "${ctx}"
     cp "${TARGET_DIR}/release/${bin}" "${ctx}/${bin}"

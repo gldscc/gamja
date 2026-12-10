@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     router::{
-        RouterState,
+        UserRouterState,
         codec::{parse_json, run_blocking, to_val, validate_segment_id},
     },
     table_view::{
@@ -20,7 +20,6 @@ use crate::{
     },
 };
 use model::{Error, Result};
-use std::sync::Arc;
 
 fn merge_branch_selector(header: Option<&str>, body: Option<String>) -> Result<Option<String>> {
     let body_trimmed = body.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -45,7 +44,7 @@ fn merge_as_of_selector(header: Option<u64>, body: Option<u64>) -> Result<Option
     }
 }
 
-impl RouterState {
+impl UserRouterState {
     pub(super) async fn dispatch_user_tables(
         &self,
         ctx: UserRouteCtx<'_>,
@@ -167,18 +166,11 @@ impl RouterState {
         self.user_ops
             .authorize_table(auth, table_name, "query")
             .await?;
-        let provider = Arc::clone(self.ops.provider());
+        let pool = self.user_ops.pool.clone();
+        let controller = self.user_ops.controller.clone();
         let table = table_name.to_owned();
         let req: Req = parse_json(body_bytes)?;
-        let resp = run_blocking(move || {
-            execute(
-                provider.agent_pool(),
-                provider.controller_client(),
-                &table,
-                req,
-            )
-        })
-        .await?;
+        let resp = run_blocking(move || execute(&pool, controller.as_ref(), &table, req)).await?;
         Ok(to_val(resp)?)
     }
 }

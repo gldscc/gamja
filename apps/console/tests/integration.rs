@@ -7,7 +7,8 @@ mod common;
 
 use common::{
     DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
-    http_get_raw, j, principal_hook_tag, rs256, start_mock_oidc_idp, start_mock_webhook_server,
+    http_get_raw, j, principal_hook_tag, route_url, rs256, start_mock_oidc_idp,
+    start_mock_webhook_server,
 };
 use contracts::{
     ObjectService,
@@ -142,8 +143,8 @@ async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
     let anon = Session::anon();
     for &(p, c) in cases {
         assert_eq!(
-            anon.send(transport::http_client::HttpRequest::get(format!(
-                "{origin}{p}"
+            anon.send(transport::http_client::HttpRequest::get(route_url(
+                origin, p
             )))
             .await
             .unwrap()
@@ -1185,12 +1186,21 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
             fx.a.principal
         ))
         .await;
-    let blk =
-        fx.a.post(
-            "/console/api/user/objects/presign",
-            r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
-        )
-        .await;
+    // The admin binary persists the quarantine in the controller-backed shield table; the user
+    // binary observes it through its own canonical security sync (1s jittered cadence).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let blk = loop {
+        let resp =
+            fx.a.post(
+                "/console/api/user/objects/presign",
+                r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
+            )
+            .await;
+        if resp.status == 403 || std::time::Instant::now() >= deadline {
+            break resp;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert!(
         fx.adm
             .get("/console/api/admin/shield/status")
@@ -1225,6 +1235,20 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
                         .unwrap()
             })
     );
+    // The user binary drops the quarantine on its next canonical security sync pass.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let resp =
+            fx.a.post(
+                "/console/api/user/objects/presign",
+                r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
+            )
+            .await;
+        if resp.status != 403 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     fx.a.run_cases(
         r#"POST /console/api/user/objects/presign | 200 | {"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
     )
@@ -1578,4 +1602,147 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     .await;
 
     fx.shutdown().await
+}
+
+// Fail-closed `404` surface isolation between `gamja-console-user` and `gamja-console-admin`
+// (#717): neither binary serves or delegates the other surface, even for a root-admin session.
+
+/// Every route family the user binary must reject with `404` (#717 block list).
+const USER_BLOCKED: &[&str] = &[
+    "/console/api/snapshot",
+    "/console/api/cluster/snapshot",
+    "/console/api/admin/branches",
+    "/console/api/admin/platform-tables",
+    "/console/api/admin/auth/config",
+    "/console/api/admin/shield/status",
+    "/console/api/ops/doctor",
+    "/console/api/ops/telemetry",
+    "/console/api/autopilot/status",
+    "/console/api/events/stream",
+    "/console/api/events/outbox",
+    "/console/api/hooks",
+    "/console/api/hooks/h1/test",
+    "/console/api/tables/orders/search",
+    "/console/api/placement/preview",
+    "/console/api/operations",
+    "/auth/v1/authz/roles",
+    "/auth/v1/authz/policies",
+    "/scim/v2/Users",
+    "/scim/v2/Groups",
+    "/auth/scim/v2/Users",
+    "/auth/admin/disable",
+];
+
+/// User Portal routes the admin binary must reject with `404`.
+const ADMIN_BLOCKED: &[&str] = &[
+    "/console/api/user/endpoints",
+    "/console/api/user/catalog",
+    "/console/api/user/tables",
+    "/console/api/user/branches",
+    "/console/api/user/uploads/command",
+    "/console/api/user/objects/summary",
+];
+
+async fn status_at(
+    sess: &Session,
+    addr: SocketAddr,
+    method: transport::http_client::Method,
+    path: &str,
+) -> u16 {
+    let mut req =
+        transport::http_client::HttpRequest::new(method.clone(), format!("http://{addr}{path}"))
+            .header("Cookie", &sess.cookie)
+            .unwrap()
+            .header("Origin", &sess.origin)
+            .unwrap()
+            .header("X-CSRF-Token", &sess.csrf)
+            .unwrap();
+    if method == transport::http_client::Method::POST {
+        req = req
+            .header("content-type", "application/json")
+            .unwrap()
+            .body("{}".to_owned());
+    }
+    sess.client.send(req).await.unwrap().status.as_u16()
+}
+
+#[tokio::test]
+async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> Result<()> {
+    let pw = "pw-isolation-123";
+    let h = DirectHarness::start(pw, None, None, None, None).await?;
+    let admin = Session::login_local(&h.origin, pw).await;
+    let (user_addr, admin_addr) = (h.node.user.http_addr(), h.node.admin.http_addr());
+
+    for path in USER_BLOCKED {
+        for method in [
+            transport::http_client::Method::GET,
+            transport::http_client::Method::POST,
+        ] {
+            assert_eq!(
+                status_at(&admin, user_addr, method.clone(), path).await,
+                404,
+                "gamja-console-user must fail closed with 404 on {method} {path}"
+            );
+        }
+    }
+    for path in ADMIN_BLOCKED {
+        for method in [
+            transport::http_client::Method::GET,
+            transport::http_client::Method::POST,
+        ] {
+            assert_eq!(
+                status_at(&admin, admin_addr, method.clone(), path).await,
+                404,
+                "gamja-console-admin must fail closed with 404 on {method} {path}"
+            );
+        }
+    }
+
+    // Each binary still serves its own surface and the shared session routes.
+    assert_eq!(
+        status_at(
+            &admin,
+            user_addr,
+            transport::http_client::Method::GET,
+            "/console/api/user/endpoints"
+        )
+        .await,
+        200
+    );
+    for addr in [user_addr, admin_addr] {
+        assert_eq!(
+            status_at(
+                &admin,
+                addr,
+                transport::http_client::Method::GET,
+                "/auth/session"
+            )
+            .await,
+            200
+        );
+        assert_ne!(
+            status_at(
+                &admin,
+                addr,
+                transport::http_client::Method::POST,
+                "/auth/v1/authz/capabilities"
+            )
+            .await,
+            404
+        );
+    }
+    for path in ["/auth/v1/authz/roles", "/console/api/admin/branches"] {
+        assert_ne!(
+            status_at(
+                &admin,
+                admin_addr,
+                transport::http_client::Method::GET,
+                path
+            )
+            .await,
+            404,
+            "gamja-console-admin must serve {path}"
+        );
+    }
+    h.shutdown().await
 }

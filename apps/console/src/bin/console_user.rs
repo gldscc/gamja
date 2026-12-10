@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use gamja_console::{ConsoleConfig, ConsoleNode};
+//! `gamja-console-user`: stateless Gamja User Portal (`:8080` HTTP + `:9090` probes/metrics).
+
+use gamja_console::{ConsoleConfig, ConsoleUserNode};
 use gateway_kit::{CliSpec, GatewayRuntime};
 use model::Result;
 use std::{env, ffi::OsString, process::ExitCode, time::Duration};
@@ -7,23 +9,23 @@ use std::{env, ffi::OsString, process::ExitCode, time::Duration};
 const CONSOLE_WORKER_THREADS: usize = 2;
 const CONSOLE_MAX_BLOCKING_THREADS: usize = 16;
 const CONSOLE_BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
+const BINARY: &str = "gamja-console-user";
 
 const USAGE: &str = "Usage:
-  gamja-console serve [config.toml]
-  gamja-console check-config [config.toml]
-  gamja-console probe <http://127.0.0.1:9090/readyz|livez>
+  gamja-console-user serve [config.toml]
+  gamja-console-user check-config [config.toml]
+  gamja-console-user probe <http://127.0.0.1:9090/readyz|livez>
 
-Stateless Gamja operations console, IAM/STS endpoint, user storage browser, and
-4-layer guarded cluster admin gateway (:8080 HTTP + :9090 probes/metrics).
+Stateless Gamja User Portal: storage/files/registry browsers, resumable uploads,\nuser tables/volumes/webhooks, and session IAM/STS endpoints (:8080 HTTP + :9090 probes/metrics).
 Connects to gamja-controller (:7443) or directly to gamja-agent (:7000).";
 
-const CLI_SPEC: CliSpec = CliSpec::new("gamja-console", USAGE).with_help_on_empty(true);
+const CLI_SPEC: CliSpec = CliSpec::new(BINARY, USAGE).with_help_on_empty(true);
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            model::log::error("gamja-console", &error.to_string(), &[]);
+            model::log::error(BINARY, &error.to_string(), &[]);
             ExitCode::FAILURE
         }
     }
@@ -46,22 +48,11 @@ fn serve(config: ConsoleConfig) -> Result<()> {
     gateway_kit::run_async_gateway(
         console_runtime(),
         || async move {
-            let node = ConsoleNode::start(config).await?;
-            model::log::info(
-                "gamja-console",
-                &format!("listening on http://{}", node.http_addr()),
-                &[model::log::Field::display("http", &node.http_addr())],
-            );
-            if let Some(metrics) = node.metrics_addr() {
-                model::log::info(
-                    "gamja-console",
-                    &format!("probes/metrics listening on http://{metrics}"),
-                    &[model::log::Field::display("metrics", &metrics)],
-                );
-            }
+            let node = ConsoleUserNode::start(config).await?;
+            gamja_console::log_listening(BINARY, node.http_addr(), node.metrics_addr());
             Ok(node)
         },
-        ConsoleNode::shutdown,
+        ConsoleUserNode::shutdown,
     )
 }
 

@@ -5,8 +5,12 @@ images:
     repository: ghcr.io/gldscc/gamja-agent
     tag: ""
     pullPolicy: IfNotPresent
-  console:
-    repository: ghcr.io/gldscc/gamja-console
+  consoleUser:
+    repository: ghcr.io/gldscc/gamja-console-user
+    tag: ""
+    pullPolicy: IfNotPresent
+  consoleAdmin:
+    repository: ghcr.io/gldscc/gamja-console-admin
     tag: ""
     pullPolicy: IfNotPresent
   autopilot:
@@ -171,7 +175,9 @@ auth:
   # Entry: {name, issuerUrl, audiences: ["gamja-sts"], allowedAlgorithms: ["RS256", "ES256", "EdDSA"], jwksUriOverride: "", enabled: true}
   workloadOidcIssuers: []
 
-# Stateless Operations Console & IAM/STS (`gamja-console`, :8080 HTTP + :9090 probes/metrics)
+# Stateless consoles, one Deployment each with the settings below: `console-user` runs
+# `gamja-console-user` (User Portal) and `console-admin` runs `gamja-console-admin` (Admin Console,
+# IAM/STS administration). Both serve :8080 HTTP + :9090 probes/metrics.
 console:
   enabled: true
   replicaCount: 1

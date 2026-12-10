@@ -1,7 +1,5 @@
 use super::*;
 use crate::{
-    ops_proxy::OpsProxyService,
-    provider::ClusterProvider,
     router::user::UserHttpAuth,
     shared::tests::test_tables,
     user_ops::{UserApiError, UserEndpointsResponse, UserOpsParams, UserOpsService},
@@ -231,14 +229,9 @@ fn user_ops(
     let dir: Arc<dyn Directory> = Arc::new(StaticBuckets);
     UserOpsService::new(UserOpsParams {
         authority,
-        ops: Arc::new(
-            OpsProxyService::new(
-                Arc::new(ClusterProvider::new(pool.clone(), None)),
-                None,
-                true,
-            )
-            .unwrap(),
-        ),
+        pool: pool.clone(),
+        controller: None,
+        hooks: Arc::new(crate::shared::hooks_client::HooksClient::new(None, true).unwrap()),
         bucket_storage: Arc::new(RemoteBucketStorage::new(Arc::clone(&dir), objects)),
         file_share_storage: Arc::new(crate::user_storage::new_file_share_storage(
             dir,

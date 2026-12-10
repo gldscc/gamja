@@ -31,7 +31,8 @@
       "additionalProperties": false,
       "properties": {
         "agent": { "$ref": "#/definitions/image" },
-        "console": { "$ref": "#/definitions/image" },
+        "consoleUser": { "$ref": "#/definitions/image" },
+        "consoleAdmin": { "$ref": "#/definitions/image" },
         "autopilot": { "$ref": "#/definitions/image" },
         "gwS3": { "$ref": "#/definitions/image" },
         "gwNfs": { "$ref": "#/definitions/image" },

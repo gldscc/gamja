@@ -4,7 +4,7 @@
 use super::{UserRouteCtx, routes::UserExactRoute};
 use crate::{
     router::{
-        RouterState,
+        UserRouterState,
         codec::{parse_json, parse_query, query_param, to_val},
     },
     user_ops::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use model::Error;
 
-impl RouterState {
+impl UserRouterState {
     pub(super) async fn dispatch_exact_user_route(
         &self,
         ctx: UserRouteCtx<'_>,

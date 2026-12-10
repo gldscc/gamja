@@ -1,15 +1,18 @@
 //! Thin `DynamoError`-mapping adapter over [`contracts::table::json_codec`].
 
-use crate::error::{DynamoError, DynamoErrorMapper};
+use crate::error::{DynamoError, DynamoErrorCode, DynamoErrorMapper};
 use contracts::table::{
     AttributeValue, Item, KeySchema, ReturnValues, TableKey, TableSpec, json_codec,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-pub use contracts::table::json_codec::{
-    encode_item, encode_key, encode_table_description, estimate_item_bytes,
-};
+pub use contracts::table::json_codec::{encode_key, encode_table_description, estimate_item_bytes};
+
+pub fn encode_item(item: &Item) -> Result<Map<String, Value>, DynamoError> {
+    json_codec::encode_item(item)
+        .map_err(|err| DynamoError::new(DynamoErrorCode::InternalServerError, err.to_string()))
+}
 
 pub fn decode_attr_value(val: &Value) -> Result<AttributeValue, DynamoError> {
     json_codec::decode_attr_value(val).map_err(DynamoErrorMapper::from_model_error)

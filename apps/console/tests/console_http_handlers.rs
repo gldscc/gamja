@@ -29,7 +29,7 @@ use contracts::{
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use gamja_console::{
-    console_http::{ConsoleAsset, ConsoleHttpHandler, ConsoleUi},
+    console_http::ConsoleHttpHandler,
     user_storage::{
         Catalog, Entry, Page,
         registry::{Grants, Registry},
@@ -349,25 +349,6 @@ impl Http {
     }
 }
 
-struct NullConsole(Arc<AtomicUsize>);
-impl ConsoleUi for NullConsole {
-    fn asset(&self, _: &str) -> Option<ConsoleAsset> {
-        None
-    }
-    fn snapshot(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        Box::pin(async { Ok(b"{}".to_vec()) })
-    }
-    fn command(
-        &self,
-        _: Vec<u8>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(b"{}".into()) })
-    }
-}
-
 struct TestCatalog(Arc<AtomicUsize>, bool);
 impl Catalog for TestCatalog {
     fn buckets(&self) -> Vec<String> {
@@ -417,10 +398,9 @@ impl Catalog for TestCatalog {
     }
 }
 
-fn base_handler(authority: Arc<Authority>, cmds: Arc<AtomicUsize>) -> ConsoleHttpHandler {
+fn base_handler(authority: Arc<Authority>) -> ConsoleHttpHandler {
     ConsoleHttpHandler {
         authority,
-        console_ui: Arc::new(NullConsole(cmds)),
         containers: None,
         user_catalog: None,
         user_objects: None,
@@ -432,13 +412,9 @@ fn base_handler(authority: Arc<Authority>, cmds: Arc<AtomicUsize>) -> ConsoleHtt
 }
 
 #[tokio::test]
-async fn catalog_rbac_cursor_sealing_folder_pagination_and_operations_guard() {
+async fn catalog_rbac_cursor_sealing_and_folder_pagination() {
     let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
-    let (state, calls, cmds) = (
-        mem_tables(),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    );
+    let (state, calls) = (mem_tables(), Arc::new(AtomicUsize::new(0)));
     let auth = Authority::new(state.clone(), idp.config("console", None))
         .await
         .unwrap();
@@ -452,7 +428,7 @@ async fn catalog_rbac_cursor_sealing_folder_pagination_and_operations_guard() {
         true,
     );
     let (sess, other) = (idp.login(&auth).await, idp.login(&auth).await);
-    let mut handler = base_handler(auth.clone(), cmds.clone());
+    let mut handler = base_handler(auth.clone());
     handler.user_catalog = Some(Arc::new(TestCatalog(calls.clone(), true)));
     let (_srv, h) = serve_console(Arc::new(handler)).await;
     let sp = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
@@ -531,17 +507,6 @@ async fn catalog_rbac_cursor_sealing_folder_pagination_and_operations_guard() {
         .await["objects"][0]["key"],
         "docs0.txt"
     );
-
-    assert_eq!(
-        h.post_st(
-            "/console/api/operations",
-            sp,
-            json!({"command":{"operation":"replace","device":0},"confirmation":"test-group"})
-        )
-        .await,
-        401
-    );
-    assert_eq!(cmds.load(Ordering::SeqCst), 0);
 }
 
 #[derive(Clone)]
@@ -770,7 +735,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
             );
             let sess = idp.login(&auth).await;
             let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
-            let mut handler = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
+            let mut handler = base_handler(auth.clone());
             handler.user_files = Some(tree.clone());
             handler.user_objects = Some(tree.clone());
             let (srv, h) = serve_console(Arc::new(handler)).await;
@@ -933,7 +898,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
             );
             let sess = idp.login(&auth).await;
             let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
-            let mut handler = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
+            let mut handler = base_handler(auth.clone());
             handler.user_files = Some(gated.clone());
             let (srv, h) = serve_console(Arc::new(handler)).await;
 
@@ -1032,7 +997,7 @@ async fn quarantine_blocks_console_http_mutations_and_reads_when_configured() {
     );
     let sess = idp.login(&auth).await;
     let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
-    let mut handler = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
+    let mut handler = base_handler(auth.clone());
     handler.user_files = Some(Arc::new(Tree::new(&["share-a"])));
     handler.containers = Some(Arc::new(MockContainers));
     let (_srv, h) = serve_console(Arc::new(handler)).await;
@@ -1205,7 +1170,7 @@ async fn registry_http_enforces_native_grants_and_iam_intersection() {
     );
     let sess = idp.login(&auth).await;
     let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
-    let mut handler = base_handler(auth, Arc::new(AtomicUsize::new(0)));
+    let mut handler = base_handler(auth);
     handler.user_registry = Some(reg.clone());
     let (_srv, h) = serve_console(Arc::new(handler)).await;
 
@@ -1329,7 +1294,7 @@ async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider
     );
 
     // 1. IAM `?` wildcard never leaks whole-bucket bytes, and admin sees full rollup.
-    let mut handler = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
+    let mut handler = base_handler(auth.clone());
     handler.user_catalog = Some(Arc::new(UsageCatalog(BTreeMap::from([(
         "shared".into(),
         vec![("a".into(), 111), ("secret.bin".into(), 9_999_999)],
@@ -1376,7 +1341,7 @@ async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider
     assert!(adm["spaces"].as_array().unwrap().len() == 2 && adm["summary"]["truncated"] == true);
 
     // 2. Without a rollup provider, returns explicit degraded/empty state without O(N) fallback scans.
-    let degraded = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
+    let degraded = base_handler(auth.clone());
     let (_srv2, h2) = serve_console(Arc::new(degraded)).await;
     let deg = h2
         .get_json("/console/api/user/usage", Some(&sess.cookie))
@@ -1388,26 +1353,8 @@ async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider
     );
 }
 
-struct RealAssetConsole;
-impl ConsoleUi for RealAssetConsole {
-    fn asset(&self, path: &str) -> Option<ConsoleAsset> {
-        dashboard::assets::get_asset(path)
-    }
-    fn snapshot(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        Box::pin(async { Ok(b"{}".to_vec()) })
-    }
-    fn command(
-        &self,
-        _: Vec<u8>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        Box::pin(async { Ok(b"{}".into()) })
-    }
-}
-
 #[tokio::test]
-async fn console_entry_preserves_user_portal_for_non_admin_session_and_user_assets() {
+async fn user_console_entry_redirects_to_user_portal_and_serves_only_user_assets() {
     let pw = "StrongPass!123456";
     let idp = MockIdp::start_with("alice-portal", &["portal-member"], "console").await;
     let auth = Authority::new(mem_tables(), idp.config("console", Some(pw)))
@@ -1422,11 +1369,10 @@ async fn console_entry_preserves_user_portal_for_non_admin_session_and_user_asse
         false,
     );
 
-    let mut handler = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
-    handler.console_ui = Arc::new(RealAssetConsole);
+    let handler = base_handler(auth.clone());
     let (_srv, h) = serve_console(Arc::new(handler)).await;
 
-    // 1. Non-admin session hitting the real console entry `/console/` redirects to `/console/user/`
+    // 1. `gamja-console-user` redirects the bare console entry `/console/` to `/console/user/`
     //    (303 preserves client-side hash deep links such as `/console/#/account`).
     let user_sess = idp.login(&auth).await;
     assert!(!user_sess.is_admin);
@@ -1491,23 +1437,4 @@ async fn console_entry_preserves_user_portal_for_non_admin_session_and_user_asse
             .unwrap()
             .bytes
     );
-
-    // 4. Admin session at `/console/` still receives Admin Console, and can also reach `/console/user/`.
-    let admin_sess = auth
-        .local_login("127.0.0.1".parse().unwrap(), "admin", secret(pw))
-        .await
-        .unwrap();
-    let admin_entry = h.send(h.get("/console/", Some(&admin_sess.cookie))).await;
-    assert_eq!(admin_entry.status.as_u16(), 200);
-    assert_eq!(
-        admin_entry.body.as_ref(),
-        dashboard::assets::get_admin_asset("/console/")
-            .unwrap()
-            .bytes
-    );
-    let admin_user_portal = h
-        .send(h.get("/console/user/", Some(&admin_sess.cookie)))
-        .await;
-    assert_eq!(admin_user_portal.status.as_u16(), 200);
-    assert_eq!(admin_user_portal.body.as_ref(), expected_user_html);
 }

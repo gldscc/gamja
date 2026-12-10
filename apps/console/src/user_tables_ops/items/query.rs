@@ -1,9 +1,10 @@
 //! User Table item read paths (`get`, `query`, `scan`) with branch and time-travel routing.
 
 use super::{
-    super::{TableItemsQueryRequest, TableItemsResponse, resolve_table},
+    super::{TableItemsQueryRequest, TableItemsResponse},
     resolve_table_branch_context, send_branch_table_rpc,
 };
+use crate::table_view::resolve_table;
 use crate::user_table_codec::{
     client_for_key, decode_cursor, encode_cursor, item_to_json, parse_key_scalar_str,
 };

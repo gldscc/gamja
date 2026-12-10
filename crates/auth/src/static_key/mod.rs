@@ -2,6 +2,7 @@
 //! AWS-standard Static IAM Access Keys (`AKIA...`, 20 chars) persisted in `_gamja.auth.sessions`.
 
 mod routes;
+#[cfg(any(feature = "scim-admin", test))]
 mod scim_link;
 mod store;
 mod verify;

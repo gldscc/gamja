@@ -1,5 +1,6 @@
 //! Configuration for stateless `gamja-console` (`:8080` HTTP + `:9090` probes/metrics).
 
+pub(crate) mod autopilot_target;
 mod builders;
 mod domains;
 mod env;

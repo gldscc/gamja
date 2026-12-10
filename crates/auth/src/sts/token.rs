@@ -306,6 +306,7 @@ impl Authority {
         Ok(None)
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) async fn revoke_sts_for_scim_user(
         &self,
         user: &crate::scim::ScimUserRecord,

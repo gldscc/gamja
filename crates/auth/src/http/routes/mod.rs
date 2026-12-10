@@ -1,6 +1,8 @@
 //! Route-domain dispatcher for OIDC/SAML, SCIM, authz, and session endpoints.
 
 mod oidc;
+#[cfg(feature = "scim-admin")]
+pub mod scim_admin;
 mod session;
 
 use crate::Authority;
@@ -33,9 +35,12 @@ impl Authority {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         match (ctx.method.as_str(), ctx.path) {
-            ("POST", "/auth/scim/tokens")
-            | ("POST", "/auth/scim/tokens/revoke")
-            | ("POST", "/auth/scim/users/status") => self.handle_scim_route(request, &ctx).await,
+            #[cfg(feature = "scim-admin")]
+            ("POST", scim_admin::SCIM_TOKENS_PATH)
+            | ("POST", scim_admin::SCIM_TOKENS_REVOKE_PATH)
+            | ("POST", scim_admin::SCIM_USERS_STATUS_PATH) => {
+                self.handle_scim_route(request, &ctx).await
+            }
             ("GET", "/auth/saml/metadata")
             | ("GET", "/auth/saml/start")
             | ("POST", "/auth/saml/acs") => self.handle_saml_route(request, &ctx).await,

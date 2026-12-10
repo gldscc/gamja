@@ -36,7 +36,8 @@ spec:
           - autopilot
           {{- end }}
           {{- if and .Values.console.enabled (not .Values.console.loopbackOnly) }}
-          - console
+          - console-user
+          - console-admin
           {{- end }}
           {{- if .Values.s3.enabled }}
           - gw-s3

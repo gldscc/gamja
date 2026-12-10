@@ -71,7 +71,7 @@ gamja gc gamja-agent-1 --dry-run
 | `gamja-gw-registry` | `:5000` | Stateless OCI v1.1.1 + FastCDC dedup + `206` `Range` lazy-pull | Stateless; zero local disk or storage engine dependencies |
 | `gamja-gw-webdav` | `:8081` | Stateless `/dav/*` gateway sharing the NFS/S3 namespace | Stateless; zero local disk or storage engine dependencies |
 | `gamja-gw-table` | `:8000` | Stateless DynamoDB 2PC + Hybrid/Multi-Vector pushdown | Stateless; zero local disk or storage engine dependencies |
-| `gamja-console` | `:8080` | React 19 + shadcn/ui Admin/User UI (strict CSP, zero LLM keys) | Compiles without AI engine or external LLM egress |
+| `gamja-console-{user,admin}` | `:8080` | React 19 + shadcn/ui Admin/User UI (strict CSP, zero LLM keys) | Compiles without AI engine or external LLM egress |
 | `gamja-autopilot` | `:8082` | Optional Decision AI (`0%` idle) + Admin Pilot (sole LLM egress) | Isolated from storage internals, protocols, and UI |
 | `gamja-csi` | Unix sock | Kubernetes Raw Block CSI (`blk-mq` + kTLS + Redfish fencing) | Isolated from object/file/table protocols and AI Ops |
 | `gamja` | CLI | Cluster ops, `branch`, `mount`, `rag`, `shield`, `ask`, offline `storage` | Operator control and offline maintenance only |

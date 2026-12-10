@@ -19,7 +19,7 @@ pub use config::{BootstrapConfig, BootstrapMode};
 pub use delta_state::{ClusterMapState, SharedClusterMap};
 pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_client_config};
 pub(crate) use pinned_tls::{parse_https_origin, pinned_https_post_json, resolve_first_addr};
-pub use pki_files::{PkiMaterial, write_pki_files_atomic};
+pub use pki_files::{PkiMaterial, load_committed_pki, write_pki_files_atomic};
 pub use settings::BootstrapSettings;
 
 use crate::{AgentEndpoint, AgentPool, control::ControllerClient};

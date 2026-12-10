@@ -35,7 +35,7 @@ def caddy_handle_body(caddy: str, matcher: str) -> str:
 
 
 def check_caddy_edge_data_routes(caddy: str):
-    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-console:8080", EDGE_DATA_UPSTREAM):
+    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-console-user:8080", "gamja-console-admin:8080", EDGE_DATA_UPSTREAM):
         if upstream not in caddy:
             raise SystemExit(f"Caddyfile missing required MSA upstream: {upstream}")
     for name, port in EDGE_DATA_GATEWAYS.items():

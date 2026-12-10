@@ -5,23 +5,27 @@
 //! [`TableClusterTelemetry`].
 
 pub mod models;
+#[cfg(feature = "admin")]
+mod platform;
 pub mod query;
 #[cfg(test)]
 mod tests;
 
 pub use models::{TableClusterTelemetry, TableOverviewView};
+#[cfg(feature = "admin")]
+pub(crate) use platform::{collect_platform_tables, inspect_platform_table};
 pub use query::{
     HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
 };
 
 use contracts::{
-    agent::{AgentAdmin, AgentTelemetry},
+    agent::AgentTelemetry,
     table::{
         PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot,
         TableName, TablePort, TableSchema, TableTelemetrySummary,
     },
 };
-use model::exec::global_fanout_pool;
+use model::{Error, Result, exec::global_fanout_pool};
 use models::build_table_view;
 use std::{collections::BTreeSet, net::SocketAddr};
 use transport::{
@@ -45,6 +49,32 @@ pub fn collect_table_observability(
     };
     let telemetry = merge_telemetry(summary, &tables);
     (tables, telemetry)
+}
+
+/// Resolve a user (non-platform) table schema and partition directory; platform-managed
+/// tables fail closed with `Unauthorized`.
+pub fn resolve_table(
+    pool: &AgentPool,
+    controller: Option<&ControllerClient>,
+    table_name: &str,
+) -> Result<(TableSchema, Option<PartitionDirectorySnapshot>)> {
+    if contracts::table::is_platform_table_name(table_name) {
+        return Err(Error::Unauthorized);
+    }
+    let parsed = TableName::parse(table_name)?;
+    let (schema, dir) = if let Some(ctrl) = controller {
+        let reply = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
+        (reply.schema, Some(reply.directory))
+    } else {
+        let client = pool.table_client()?;
+        let schema = client.get_table_schema_by_name(&parsed)?;
+        let dir = client.get_directory(schema.id).ok();
+        (schema, dir)
+    };
+    if schema.is_platform_managed() {
+        return Err(Error::Unauthorized);
+    }
+    Ok((schema, dir))
 }
 
 /// Aggregates structured `AgentTelemetry::table` payloads across agents and extracts
@@ -99,7 +129,7 @@ fn list_bounded_schemas(ctrl: &ControllerClient, scope: ListTablesScope) -> Vec<
     schemas
 }
 
-fn collect_from_controller(
+pub(super) fn collect_from_controller(
     pool: &AgentPool,
     ctrl: &ControllerClient,
     scope: ListTablesScope,
@@ -127,7 +157,7 @@ fn collect_from_direct_agent(pool: &AgentPool, discovered_ids: &[u64]) -> Vec<Ta
     collect_direct_filtered(pool, discovered_ids, false)
 }
 
-fn collect_direct_filtered(
+pub(super) fn collect_direct_filtered(
     pool: &AgentPool,
     discovered_ids: &[u64],
     want_platform: bool,
@@ -162,58 +192,7 @@ fn collect_direct_filtered(
     views.into_iter().flatten().collect()
 }
 
-/// Lists `_gamja.<service>.<table>` platform-managed tables for Root Admin inspection.
-pub(crate) fn collect_platform_tables(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-) -> Vec<TableOverviewView> {
-    if let Some(ctrl) = controller {
-        return collect_from_controller(pool, ctrl, ListTablesScope::PlatformOnly);
-    }
-    let Ok(agent) = pool.agent_client() else {
-        return Vec::new();
-    };
-    let Ok(tel) = agent.telemetry() else {
-        return Vec::new();
-    };
-    let (_, ids) = aggregate_agent_table_telemetry(&[tel]);
-    collect_direct_filtered(pool, &ids, true)
-}
-
-/// Fetches a single `_gamja.<service>.<table>` platform-managed table view by name.
-pub(crate) fn inspect_platform_table(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    table_name: &str,
-) -> model::Result<TableOverviewView> {
-    let service = table_name
-        .strip_prefix(contracts::table::PLATFORM_TABLE_PREFIX)
-        .and_then(|rest| rest.split_once('.'))
-        .and_then(|(svc, _)| contracts::table::PlatformService::parse(svc).ok())
-        .ok_or_else(|| {
-            model::Error::InvalidArgument(
-                "platform table name must start with '_gamja.<service>.'".into(),
-            )
-        })?;
-    contracts::table::validate_platform_table_name(service, table_name)?;
-    let parsed = TableName::parse(table_name)?;
-    let (schema, dir) = if let Some(ctrl) = controller {
-        let desc = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
-        (desc.schema, Some(desc.directory))
-    } else {
-        let client = pool.platform_table_client()?;
-        let schema = client.get_table_schema_by_name(&parsed)?;
-        let dir = client.get_directory(schema.id).ok();
-        (schema, dir)
-    };
-    if !schema.is_platform_managed() {
-        return Err(model::Error::NotFound);
-    }
-    let metrics = collect_table_metrics(pool, schema.id, true, dir.as_ref());
-    Ok(build_table_view(schema, dir.as_ref(), metrics))
-}
-
-fn collect_table_metrics(
+pub(super) fn collect_table_metrics(
     pool: &AgentPool,
     table_id: TableId,
     is_platform: bool,
@@ -633,16 +612,19 @@ mod fanout_tests {
         Ok((server, client, discovery_calls))
     }
 
+    #[cfg(all(feature = "user", feature = "admin"))]
     #[test]
     fn controller_table_views_keep_pool_destinations_when_discovery_disagrees() -> Result<()> {
         assert_controller_table_metrics(true)
     }
 
+    #[cfg(all(feature = "user", feature = "admin"))]
     #[test]
     fn controller_table_views_deduplicate_unmapped_group_primary_fallback() -> Result<()> {
         assert_controller_table_metrics(false)
     }
 
+    #[cfg(all(feature = "user", feature = "admin"))]
     fn assert_controller_table_metrics(controller_leader_mismatch: bool) -> Result<()> {
         let tid = TableId(42);
         let mut platform_schema = sample_schema(43, "_gamja.console.metrics");

@@ -36,6 +36,7 @@ pub(crate) fn query_param<'a>(params: &'a BTreeMap<String, String>, key: &str) -
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(feature = "admin")]
 pub(crate) fn parse_seq_limit_query(
     params: &BTreeMap<String, String>,
     default_limit: usize,
@@ -51,6 +52,7 @@ pub(crate) fn parse_seq_limit_query(
     (since_seq, limit)
 }
 
+#[cfg(feature = "user")]
 pub(crate) fn parse_bounded_limit(
     requested: Option<usize>,
     default_limit: usize,

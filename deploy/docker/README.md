@@ -6,7 +6,7 @@ This directory provides Gamja's **2-Zone / 4-Port MSA network topology**, 11 min
 
 | Network Zone | Isolation | Published Host Ports | Internal Services & Ports |
 | --- | --- | --- | --- |
-| **Zone 1 (`gamja-public`)** | Edge-facing bridge | **`:443` (HTTPS)** -> `gamja-proxy` (Caddy)<br>**`:2049` (TCP, optional)** -> `gamja-gw-nfs` (`--profile nfs`) | `gamja-gw-s3:9000`, `gamja-console:8080`, `gamja-gw-registry:5000`, `gamja-gw-webdav:8081`, `gamja-gw-table:8000` (not published to host) |
+| **Zone 1 (`gamja-public`)** | Edge-facing bridge | **`:443` (HTTPS)** -> `gamja-proxy` (Caddy)<br>**`:2049` (TCP, optional)** -> `gamja-gw-nfs` (`--profile nfs`) | `gamja-gw-s3:9000`, `gamja-console-user:8080`, `gamja-console-admin:8080`, `gamja-gw-registry:5000`, `gamja-gw-webdav:8081`, `gamja-gw-table:8000` (not published to host) |
 | **Zone 2 (`gamja-internal`)** | **`internal: true`** (no internet/host routing) | **None (never publish externally)** | **`:7000` (`GJRPC01` mTLS)** -> `gamja-agent`<br>**`:7443` (mTLS)** -> `gamja-controller`<br>**`:8082` (HTTP, optional)** -> `gamja-autopilot` (`compose.autopilot.yaml`)<br>`:9090` (internal `/livez`, `/readyz`, `/metrics`) |
 
 - `gamja-proxy` attaches only to `gamja-public` and has no network route to `gamja-agent:7000` or `gamja-controller:7443`.
@@ -43,7 +43,7 @@ Keep `secrets/` at mode `0700`. Give `secrets/admin-password` mode `0444` (or `c
 
 ## 3. Start Controller and Issue Join Tokens
 
-The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-s3`, and `gamja-proxy`. Start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
+The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, and `gamja-proxy`. Start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
 
 ```sh
 # 1) Start the controller and wait until healthy
@@ -55,7 +55,8 @@ docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki agent gamja-agent-1 900 1
 
 docker compose --env-file .env exec gamja-controller \
-  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki console gamja-console-1 900 1
+  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki console gamja-console-user-1 900 1
+  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki console gamja-console-admin-1 900 1
 
 docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki gateway-s3 gamja-gw-s3-1 900 1
@@ -74,7 +75,7 @@ docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token revoke https://gamja-controller:7443 /var/lib/gamja/controller/pki <TOKEN_ID_32HEX>
 ```
 
-Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`, and `GAMJA_EDGE_DATA_JOIN_TOKEN` in `.env`, then start the stack:
+Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_USER_JOIN_TOKEN`, `GAMJA_CONSOLE_ADMIN_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`, and `GAMJA_EDGE_DATA_JOIN_TOKEN` in `.env`, then start the stack:
 
 ```sh
 docker compose --env-file .env up -d
@@ -167,19 +168,19 @@ curl --cacert ./local-ca.crt https://localhost/console/
 
 ## 6. Stateless Gateway Rolling Restarts
 
-`gamja-gw-s3`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, and `gamja-console` hold no durable state (`gamja-console` also holds zero LLM keys or external egress, optionally proxying `/console/api/autopilot/*` to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`). Storage ownership stays isolated in `gamja-agent`.
+`gamja-gw-s3`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, `gamja-console-user`, and `gamja-console-admin` hold no durable state (both consoles hold zero LLM keys or external egress; only `gamja-console-admin` optionally proxies `/console/api/autopilot/*` to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`). Storage ownership stays isolated in `gamja-agent`.
 
 ```sh
 # Example: rebuild and restart only S3 gateway and Console without touching gamja-agent
-docker compose --env-file .env build gamja-gw-s3 gamja-console
-docker compose --env-file .env up -d --no-deps --force-recreate gamja-gw-s3 gamja-console
+docker compose --env-file .env build gamja-gw-s3 gamja-console-user gamja-console-admin
+docker compose --env-file .env up -d --no-deps --force-recreate gamja-gw-s3 gamja-console-user gamja-console-admin
 ```
 
 On `SIGTERM`, gateways flip `/readyz` to `503` and drain in-flight requests for `GAMJA_DRAIN_TIMEOUT_SECS` (default 30s) while `gamja-agent` keeps its PID, store generation, NFS leases, and block I/O uninterrupted.
 
 ## 7. Health Probes and `:9090/metrics`
 
-All 10 running MSA daemons (`gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-csi`, and optional `gamja-autopilot`) expose lock-free `/livez`, `/readyz`, and Prometheus/OpenMetrics `/metrics` on `:9090` inside `gamja-internal`:
+All 10 running MSA daemons (`gamja-controller`, `gamja-agent`, `gamja-console-{user,admin}`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-csi`, and optional `gamja-autopilot`) expose lock-free `/livez`, `/readyz`, and Prometheus/OpenMetrics `/metrics` on `:9090` inside `gamja-internal`:
 
 ```sh
 docker compose --env-file .env exec gamja-agent /usr/local/bin/gamja-agent probe http://127.0.0.1:9090/readyz
@@ -282,5 +283,5 @@ docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml exec ga
   /usr/local/bin/gamja-autopilot probe http://127.0.0.1:9090/readyz
 ```
 
-- **Headless mode**: `gamja-autopilot` polls controller outbox events (`/v1/ctrl/events/outbox`) and answers `gamja ask --autopilot-url http://127.0.0.1:8082 "<question>"` without requiring `gamja-console`.
-- **Console proxy mode**: Set `GAMJA_AUTOPILOT_URL=https://gamja-autopilot:8082` on `gamja-console` so `/console/api/autopilot/*` requests forward to `gamja-autopilot` over cluster mTLS while `gamja-console` keeps zero LLM keys and zero external egress.
+- **Headless mode**: `gamja-autopilot` polls controller outbox events (`/v1/ctrl/events/outbox`) and answers `gamja ask --autopilot-url http://127.0.0.1:8082 "<question>"` without requiring `gamja-console-{user,admin}`.
+- **Console proxy mode**: Set `GAMJA_AUTOPILOT_URL=https://gamja-autopilot:8082` on `gamja-console-{user,admin}` so `/console/api/autopilot/*` requests forward to `gamja-autopilot` over cluster mTLS while `gamja-console-{user,admin}` keeps zero LLM keys and zero external egress.

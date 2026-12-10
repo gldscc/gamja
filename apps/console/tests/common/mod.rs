@@ -17,7 +17,7 @@ use contracts::{
     test_support::{MemFiles, MemObjects, MemTable},
 };
 use gamja_console::{
-    ConsoleConfig, ConsoleNode,
+    ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
 };
 use http_body_util::{BodyExt, Full};
@@ -1723,7 +1723,7 @@ impl Session {
         csrf: Option<&str>,
         body: Option<&str>,
     ) -> transport::http_client::HttpResponse {
-        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin));
+        let mut r = transport::http_client::HttpRequest::new(m, route_url(&self.origin, path));
         if let Some(ref ak) = self.access_key_id {
             r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
             if let Some(ref tok) = self.session_token {
@@ -1753,7 +1753,7 @@ impl Session {
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> transport::http_client::HttpResponse {
-        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin));
+        let mut r = transport::http_client::HttpRequest::new(m, route_url(&self.origin, path));
         if let Some(ref ak) = self.access_key_id {
             r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
             if let Some(ref tok) = self.session_token {
@@ -1862,6 +1862,51 @@ impl Session {
     }
 }
 
+/// User-portal node address per public origin: both console binaries share one public origin
+/// (as behind the production ingress) and [`route_url`] sends User Portal paths to the user node.
+static USER_NODES: std::sync::LazyLock<Mutex<BTreeMap<String, SocketAddr>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// `true` for paths the ingress routes to `gamja-console-user`.
+pub fn is_user_portal_path(path: &str) -> bool {
+    path.starts_with("/console/api/user/") || path.starts_with("/console/user/")
+}
+
+/// Resolve `path` under `origin` to the serving binary: User Portal paths go to the user node,
+/// everything else to the admin node bound at `origin`.
+pub fn route_url(origin: &str, path: &str) -> String {
+    if is_user_portal_path(path)
+        && let Some(addr) = USER_NODES.lock().unwrap().get(origin)
+    {
+        return format!("http://{addr}{path}");
+    }
+    format!("{origin}{path}")
+}
+
+/// Both console binaries composed over one bootstrap, sharing a public origin.
+pub struct ConsoleNodes {
+    pub admin: ConsoleAdminNode,
+    pub user: ConsoleUserNode,
+}
+
+impl ConsoleNodes {
+    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
+        self.admin.authority()
+    }
+
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.admin.metrics_addr()
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        let origin = format!("http://{}", self.admin.http_addr());
+        USER_NODES.lock().unwrap().remove(&origin);
+        let user = self.user.shutdown().await;
+        self.admin.shutdown().await?;
+        user
+    }
+}
+
 async fn start_console(
     _dir: &std::path::Path,
     pw: &str,
@@ -1869,7 +1914,7 @@ async fn start_console(
     with_ep: bool,
     ap_addr: Option<SocketAddr>,
     bootstrap: BootstrapSettings,
-) -> (ConsoleNode, String) {
+) -> (ConsoleNodes, String) {
     let bind = free_addr();
     let origin = format!("http://{bind}");
     let ep = |s: &str| with_ep.then(|| format!("https://{s}.wave25.test"));
@@ -1891,12 +1936,24 @@ async fn start_console(
         bootstrap: Some(bootstrap),
         ..Default::default()
     };
-    (ConsoleNode::start(cfg).await.unwrap(), origin)
+    let user_cfg = ConsoleConfig {
+        bind: free_addr(),
+        metrics_bind: None,
+        autopilot_url: None,
+        ..cfg.clone()
+    };
+    let admin = ConsoleAdminNode::start(cfg).await.unwrap();
+    let user = ConsoleUserNode::start(user_cfg).await.unwrap();
+    USER_NODES
+        .lock()
+        .unwrap()
+        .insert(origin.clone(), user.http_addr());
+    (ConsoleNodes { admin, user }, origin)
 }
 
 pub struct DirectHarness {
     pub _dir: tempfile::TempDir,
-    pub node: ConsoleNode,
+    pub node: ConsoleNodes,
     pub rpc_server: ServerHandle,
     pub agent: Arc<MockAgent>,
     pub origin: String,
@@ -1997,7 +2054,7 @@ impl DirectHarness {
 
 pub struct TlsClusterHarness {
     pub _dir: tempfile::TempDir,
-    pub node: ConsoleNode,
+    pub node: ConsoleNodes,
     pub agent_srv: ServerHandle,
     pub ctrl_srv: ServerHandle,
     pub origin: String,
@@ -2046,10 +2103,7 @@ impl TlsClusterHarness {
             sign(PeerRole::Console, "console-tls")?,
         );
         let pki_dir = dir.path().join("pki");
-        std::fs::create_dir_all(&pki_dir)?;
-        for (f, b) in [("ca.crt", &ca_pem), ("tls.crt", &nc), ("tls.key", &nk)] {
-            std::fs::write(pki_dir.join(f), b)?;
-        }
+        write_pki_files_atomic(&pki_dir, &ca_pem, &nc, &nk)?;
 
         let (objects, platform_tables) =
             (Arc::new(MemObjects::default()), new_platform_mem_table());
@@ -2146,8 +2200,15 @@ impl TlsClusterHarness {
             })),
         );
 
+        // The real controller persists quarantine records into `_gamja.shield.quarantine`, which
+        // every binary's canonical security sync reads; the mock mirrors that write path.
+        let quarantine_tid =
+            contracts::table::PlatformTableClient::from_unified(Arc::clone(&platform_tables))
+                .ensure_table(&contracts::table::platform_specs::shield_quarantine_spec())?;
+        let quarantine_table = Arc::clone(&platform_tables);
         let dlq_c = dlq.clone();
         let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let quarantine_table = Arc::clone(&quarantine_table);
             let (agents, groups, ts, hooks, dlq, auth_cfg, shield) = (
                 agents_list.clone(),
                 groups_list.clone(),
@@ -2288,8 +2349,8 @@ impl TlsClusterHarness {
                     "/v1/ctrl/ops/shield/policy" => { let pol: contracts::security_shield::ShieldPolicy = js(&req.body); shield.lock().unwrap().policy = pol.clone(); ok(&pol) }
                     "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = js(&req.body); let now = 1_700_000_100_000u64; let lock = contracts::security_shield::WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: s.retain_until_ms.unwrap_or(now + s.retain_secs * 1000), sealed_at_ms: s.sealed_at_ms.unwrap_or(now), sealed_by: s.sealed_by.unwrap_or_else(|| "console".into()) }; shield.lock().unwrap().active_worm_locks.push(lock.clone()); ok(&lock) }
                     "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = js(&req.body); shield.lock().unwrap().active_worm_locks.iter().find(|l| l.lock_id == r.lock_id).cloned().map_or_else(nf, |lock| ok(&json!({"restored":true,"target_scope":r.target_scope.unwrap_or_else(|| lock.target.scope.clone()),"target_generation":r.target_generation.unwrap_or(lock.target.base_generation),"lock":lock,"restored_at_ms":1700000200000u64}))) }
-                    "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = js(&req.body); let rec = contracts::security_shield::QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: 1_700_000_150_000, quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()) }; let mut g = shield.lock().unwrap(); g.quarantined_principals.retain(|p| p.target.principal_id != rec.target.principal_id); g.quarantined_principals.push(rec.clone()); ok(&rec) }
-                    "/v1/ctrl/ops/shield/unquarantine" => { let u: transport::UnquarantineRequest = js(&req.body); let mut g = shield.lock().unwrap(); g.quarantined_principals.iter().position(|p| p.target.principal_id == u.principal_id).map_or_else(nf, |i| ok(&json!({"unquarantined": true, "principal": g.quarantined_principals.remove(i)}))) }
+                    "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = js(&req.body); let rec = contracts::security_shield::QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: 1_700_000_150_000, quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()) }; let mut g = shield.lock().unwrap(); g.quarantined_principals.retain(|p| p.target.principal_id != rec.target.principal_id); g.quarantined_principals.push(rec.clone()); quarantine_table.transact_write(&contracts::shield::put_quarantine_record_transact(quarantine_tid, &rec, None).unwrap()).unwrap(); ok(&rec) }
+                    "/v1/ctrl/ops/shield/unquarantine" => { let u: transport::UnquarantineRequest = js(&req.body); quarantine_table.transact_write(&contracts::shield::delete_quarantine_record_transact(quarantine_tid, &u.principal_id)).unwrap(); let mut g = shield.lock().unwrap(); g.quarantined_principals.iter().position(|p| p.target.principal_id == u.principal_id).map_or_else(nf, |i| ok(&json!({"unquarantined": true, "principal": g.quarantined_principals.remove(i)}))) }
                     _ => nf(),
                 }
             })

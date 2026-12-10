@@ -1,39 +1,81 @@
 #![forbid(unsafe_code)]
-//! Stateless `gamja-console` (`:8080` HTTP + `:9090` probes/metrics).
+//! Stateless Gamja console library (`:8080` HTTP + `:9090` probes/metrics) compiled into two
+//! feature-isolated binaries: `gamja-console-user` (`user`) and `gamja-console-admin` (`admin`).
 //!
 //! Zero local disk storage (`pool`/`volume`/`kv`/`filesystem`/`nfs`/`webdav`/`erasure` excluded).
 //! Aggregates `ControllerClient::cluster_snapshot()` + `AgentClient::telemetry()`, serves user
 //! S3/Files/Registry browsers & resumable uploads over `:7000` mTLS RPCs, and enforces 4-layer
 //! guarded administrative operations.
 
-mod admin;
+// Shared (always compiled) modules; each names its consumer in each binary.
+// auth_ops: `sync` reloads `Authority` in both; settings admin (`admin`) is admin-only.
 mod auth_ops;
-mod autopilot_proxy;
+// autorag/branch/projection catalogs: user owner-scoped ACL routes; admin unscoped catalog routes.
 mod autorag_ops;
 mod branch_ops;
+// config: both binaries' `ConsoleConfig` (+ shared autopilot URL validation).
 pub mod config;
+// console_http: `assets` static mounts in both; the User Portal handler is user-only inside.
 pub mod console_http;
-mod ops_proxy;
 mod projection_ops;
-mod provider;
+// registry_view: usage aggregation in both; registry browsing impls are user-only inside.
 mod registry_view;
+// router: shared accept loop + requirement gate; `user_server` / `admin_server` surfaces.
 mod router;
+// server: shared bootstrap/runtime core; `ConsoleUserNode` / `ConsoleAdminNode`.
 mod server;
+// shared: owner-state port + catalogs, hooks client, auth gate, HTTP codecs (both).
 pub(crate) mod shared;
-mod table_admin;
+// storage_usage: read-only usage aggregation for the user usage page and admin cluster view.
+mod storage_usage;
+// table_view: table observability + search for user tables and admin ops; platform tables admin-only.
 mod table_view;
-mod uploads;
-mod user;
-mod user_ops;
+// user_storage: bucket/share adapters behind `storage_usage` (both); browse/upload ports user-only.
 pub mod user_storage;
+
+// User Portal modules (`gamja-console-user`).
+#[cfg(feature = "user")]
+mod uploads;
+#[cfg(feature = "user")]
+mod user;
+#[cfg(feature = "user")]
+mod user_ops;
+#[cfg(feature = "user")]
 mod user_table_codec;
+#[cfg(feature = "user")]
 mod user_tables_ops;
+#[cfg(feature = "user")]
 mod user_volumes_hooks;
 
-pub use config::ConsoleConfig;
-pub use server::ConsoleNode;
+// Admin Console modules (`gamja-console-admin`).
+#[cfg(feature = "admin")]
+mod admin;
+#[cfg(feature = "admin")]
+mod autopilot_proxy;
+#[cfg(feature = "admin")]
+mod ops_proxy;
+#[cfg(feature = "admin")]
+mod provider;
+#[cfg(feature = "admin")]
+mod table_admin;
 
-/// Public Console HTTP wire DTOs and standalone proxies exposed for contract parity tests.
+pub use config::ConsoleConfig;
+#[cfg(feature = "admin")]
+pub use server::admin::ConsoleAdminNode;
+#[cfg(feature = "user")]
+pub use server::user::ConsoleUserNode;
+
+/// Log the bound `:8080` / `:9090` addresses for a started console binary.
+pub fn log_listening(
+    binary: &'static str,
+    http: std::net::SocketAddr,
+    metrics: Option<std::net::SocketAddr>,
+) {
+    server::log_listening(binary, http, metrics);
+}
+
+/// Public Admin Console HTTP wire DTOs and standalone proxies exposed for contract parity tests.
+#[cfg(feature = "admin")]
 pub mod wire {
     pub use crate::admin::ops::{
         AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest, ConsoleAdminOp,
@@ -64,7 +106,9 @@ impl gateway_kit::GatewayConfig for ConsoleConfig {
     }
 }
 
-pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
+#[cfg(feature = "admin")]
+pub(crate) use model::hex::decode_array as decode_hex;
+pub(crate) use model::hex::encode as encode_hex;
 
 #[cfg(test)]
 pub(crate) mod test_mtls {
