@@ -1126,6 +1126,14 @@ policies:
         - Effect: Allow
           Action: "s3:GetObject"
           Resource: "arn:aws:s3:::pub/*"
+  - namespace: data
+    name: scope
+    policy:
+      Version: "2012-10-17"
+      Statement:
+        - Effect: Allow
+          Action: "s3:GetObject"
+          Resource: "arn:aws:s3:::pub/scoped/*"
 roles:
   - namespace: data
     name: reader
@@ -1136,17 +1144,211 @@ roles:
           Principal: "*"
           Action: "sts:AssumeRoleWithWebIdentity"
     attached_policies:
+      - scope
       - ro
+    permission_boundary: ro
 "#,
         None,
     )?;
-    let store = AuthzStore::new(mem_tables(), AuthzQuotas::default())?;
+    let table = Arc::new(CountingMemTable::default());
+    let store = AuthzStore::new(table.into_client(), AuthzQuotas::default())?;
+    let root = ActorAuthority::root();
     let r1 = bootstrap_from_file(&store, &tmp_path)?;
-    let r2 = bootstrap_from_file(&store, &tmp_path)?;
+    let original = store.get_role("data", "reader")?.unwrap();
     assert!(r1.epoch > 0);
-    assert!(r2.epoch > r1.epoch);
+    assert_eq!(r1.roles_applied, 1);
+    assert_eq!(original.attached_policies, ["data/scope", "data/ro"]);
+    assert_eq!(original.permission_boundary.as_deref(), Some("data/ro"));
+
+    // Arm the write failure hooks: even an attempted durable write must fail the test.
+    table.fail_next_write.store(true, Ordering::SeqCst);
+    table.fail_next_transact.store(true, Ordering::SeqCst);
+    let identical = bootstrap_from_file(&store, &tmp_path)?;
+
+    let mut equivalent = AuthzManifest::from_file(&tmp_path)?;
+    equivalent.roles[0].attached_policies = vec![
+        " data/scope ".into(),
+        "arn:gamja:iam::data:policy/ro".into(),
+        "arn:aws:iam::data:policy/scope".into(),
+        "ro".into(),
+    ];
+    equivalent.roles[0].permission_boundary = Some("arn:aws:iam::data:policy/ro".into());
+    let data_admin = ActorAuthority {
+        caller_namespace: "data".into(),
+        is_root_admin: false,
+    };
+    let canonical = apply_manifest(&store, &data_admin, equivalent.clone())?;
+    equivalent.roles[0].attached_policies = ["scope", "ro"]
+        .into_iter()
+        .cycle()
+        .take(MAX_ATTACHED_POLICIES)
+        .map(str::to_owned)
+        .collect();
+    let at_limit = apply_manifest(&store, &root, equivalent.clone())?;
+
+    for report in [identical, canonical, at_limit] {
+        assert_eq!(report.epoch, r1.epoch);
+        assert_eq!(report.roles_applied, 0);
+        assert_eq!(report.skipped_unchanged, 4);
+    }
+    assert_eq!(store.epoch()?, r1.epoch);
+    assert_eq!(store.get_role("data", "reader")?.unwrap(), original);
+    assert!(table.fail_next_write.swap(false, Ordering::SeqCst));
+    assert!(table.fail_next_transact.swap(false, Ordering::SeqCst));
+
+    // A real attachment change and a real boundary change must each write and bump the epoch.
+    equivalent.roles[0].attached_policies = vec![" ro ".into()];
+    let attachment_changed = apply_manifest(&store, &root, equivalent.clone())?;
+    assert_eq!(attachment_changed.roles_applied, 1);
+    assert_eq!(attachment_changed.epoch, r1.epoch + 1);
+    let attached = store.get_role("data", "reader")?.unwrap();
+    assert_eq!(attached.attached_policies, ["data/ro"]);
+    assert_eq!(attached.permission_boundary, original.permission_boundary);
+
+    equivalent.roles[0].permission_boundary = Some("scope".into());
+    let boundary_changed = apply_manifest(&store, &root, equivalent.clone())?;
+    assert_eq!(boundary_changed.roles_applied, 1);
+    assert_eq!(boundary_changed.epoch, attachment_changed.epoch + 1);
+    let bounded = store.get_role("data", "reader")?.unwrap();
+    assert_eq!(bounded.attached_policies, attached.attached_policies);
+    assert_eq!(bounded.permission_boundary.as_deref(), Some("data/scope"));
+
+    equivalent.roles[0].permission_boundary = None;
+    let boundary_removed = apply_manifest(&store, &root, equivalent)?;
+    assert_eq!(boundary_removed.roles_applied, 1);
+    assert_eq!(boundary_removed.epoch, boundary_changed.epoch + 1);
+    assert_eq!(
+        store
+            .get_role("data", "reader")?
+            .unwrap()
+            .permission_boundary,
+        None
+    );
+    assert_eq!(store.epoch()?, boundary_removed.epoch);
     assert_eq!(store.namespace_count()?, 1);
-    let _res: Option<ResourcePolicyRecord> = store.get_resource_policy("pub")?;
+    Ok(())
+}
+
+#[test]
+fn bootstrap_role_ref_validation_before_noop() -> Result<()> {
+    let table = Arc::new(CountingMemTable::default());
+    let store = AuthzStore::new(table.into_client(), AuthzQuotas::default())?;
+    let root = ActorAuthority::root();
+    let role = ManifestRole {
+        namespace: "data".into(),
+        name: "reader".into(),
+        description: None,
+        trust_policy: PolicyDocInput::JsonString(trust_all_web(false)),
+        attached_policies: vec!["root/private".into()],
+        inline_policy: None,
+        permission_boundary: Some("root/private".into()),
+        max_session_secs: DEFAULT_SESSION_SECS,
+        allow_console_admin: false,
+        enabled: true,
+    };
+    let boundary_only = ManifestRole {
+        name: "boundary-reader".into(),
+        attached_policies: vec![],
+        ..role.clone()
+    };
+    apply_manifest(
+        &store,
+        &root,
+        AuthzManifest {
+            policies: vec![ManifestPolicy {
+                namespace: "root".into(),
+                name: "private".into(),
+                description: None,
+                policy: PolicyDocInput::JsonString(s3_allow("arn:aws:s3:::pub/*")),
+            }],
+            roles: vec![role.clone(), boundary_only.clone()],
+            ..Default::default()
+        },
+    )?;
+    let original = store.get_role("data", "reader")?.unwrap();
+    let original_boundary = store.get_role("data", "boundary-reader")?.unwrap();
+    let epoch = store.epoch()?;
+    let apply_role = |actor: &ActorAuthority, role: ManifestRole| {
+        apply_manifest(
+            &store,
+            actor,
+            AuthzManifest {
+                roles: vec![role],
+                ..Default::default()
+            },
+        )
+    };
+
+    table.fail_next_transact.store(true, Ordering::SeqCst);
+    // The raw attachment limit is enforced even when all entries normalize to one reference.
+    let mut invalid = role.clone();
+    invalid.attached_policies = vec!["000000000000/private".into(); MAX_ATTACHED_POLICIES + 1];
+    assert!(matches!(
+        apply_role(&root, invalid),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    for reference in [" ", "root/missing"] {
+        let mut invalid = role.clone();
+        invalid.attached_policies = vec![reference.into()];
+        assert!(matches!(
+            apply_role(&root, invalid),
+            Err(Error::InvalidArgument(_))
+        ));
+        let mut invalid = role.clone();
+        invalid.permission_boundary = Some(reference.into());
+        assert!(matches!(
+            apply_role(&root, invalid),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    // Equivalent references still have to satisfy delegation checks.
+    let data_admin = ActorAuthority {
+        caller_namespace: "data".into(),
+        is_root_admin: false,
+    };
+    let mut equivalent = role.clone();
+    equivalent.attached_policies = vec!["000000000000/private".into()];
+    equivalent.permission_boundary = Some("arn:aws:iam::000000000000:policy/private".into());
+    assert!(matches!(
+        apply_role(&data_admin, equivalent),
+        Err(Error::Unauthorized)
+    ));
+    let mut equivalent_boundary = boundary_only.clone();
+    equivalent_boundary.permission_boundary = Some("000000000000/private".into());
+    assert!(matches!(
+        apply_role(&data_admin, equivalent_boundary.clone()),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(store.epoch()?, epoch);
+    assert_eq!(store.get_role("data", "reader")?.unwrap(), original);
+    assert_eq!(
+        store.get_role("data", "boundary-reader")?.unwrap(),
+        original_boundary
+    );
+    assert!(table.fail_next_transact.swap(false, Ordering::SeqCst));
+
+    // A dangling but canonically equivalent reference cannot become a successful no-op.
+    let deleted_epoch = store.delete_policy(&root, "root", "private")?;
+    table.fail_next_transact.store(true, Ordering::SeqCst);
+    let mut equivalent_attachment = role;
+    equivalent_attachment.attached_policies = vec!["000000000000/private".into()];
+    assert!(matches!(
+        apply_role(&root, equivalent_attachment),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        apply_role(&root, equivalent_boundary),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(store.epoch()?, deleted_epoch);
+    assert_eq!(store.get_role("data", "reader")?.unwrap(), original);
+    assert_eq!(
+        store.get_role("data", "boundary-reader")?.unwrap(),
+        original_boundary
+    );
+    assert!(table.fail_next_transact.swap(false, Ordering::SeqCst));
     Ok(())
 }
 

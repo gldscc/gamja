@@ -136,34 +136,37 @@ pub fn apply_manifest(
             .inline_policy
             .map(PolicyDocInput::into_json_string)
             .transpose()?;
-        if let Some(existing) = store.get_role(&role.namespace, &role.name)?
-            && existing.description == role.description
-            && existing.trust_policy_json == trust_policy_json
-            && existing.attached_policies == role.attached_policies
-            && existing.inline_policy_json == inline_policy_json
-            && existing.permission_boundary == role.permission_boundary
-            && existing.max_session_secs == role.max_session_secs
-            && existing.allow_console_admin == role.allow_console_admin
-            && existing.enabled == role.enabled
+        let input = UpsertRoleInput {
+            namespace: role.namespace,
+            name: role.name,
+            description: role.description,
+            trust_policy_json,
+            attached_policies: role.attached_policies,
+            inline_policy_json,
+            permission_boundary: role.permission_boundary,
+            max_session_secs: role.max_session_secs,
+            allow_console_admin: role.allow_console_admin,
+            enabled: role.enabled,
+        };
+        if let Some(existing) = store.get_role(&input.namespace, &input.name)?
+            && existing.description == input.description
+            && existing.trust_policy_json == input.trust_policy_json
+            && existing.inline_policy_json == input.inline_policy_json
+            && existing.max_session_secs == input.max_session_secs
+            && existing.allow_console_admin == input.allow_console_admin
+            && existing.enabled == input.enabled
         {
-            report.skipped_unchanged += 1;
-            continue;
+            // Compare the same validated, deduplicated references that the store persists.
+            let (attached_policies, permission_boundary) =
+                store.validate_and_normalize_role_refs(actor, &input)?;
+            if existing.attached_policies == attached_policies
+                && existing.permission_boundary == permission_boundary
+            {
+                report.skipped_unchanged += 1;
+                continue;
+            }
         }
-        let (_, epoch) = store.upsert_role(
-            actor,
-            UpsertRoleInput {
-                namespace: role.namespace,
-                name: role.name,
-                description: role.description,
-                trust_policy_json,
-                attached_policies: role.attached_policies,
-                inline_policy_json,
-                permission_boundary: role.permission_boundary,
-                max_session_secs: role.max_session_secs,
-                allow_console_admin: role.allow_console_admin,
-                enabled: role.enabled,
-            },
-        )?;
+        let (_, epoch) = store.upsert_role(actor, input)?;
         report.roles_applied += 1;
         report.epoch = epoch;
     }
