@@ -284,7 +284,7 @@ impl SlabFabric {
     pub fn block_placement(&self) {
         let _packer = self.packer.lock();
         self.placement_blocked.store(true, Ordering::Release);
-        let mut targets = self.targets_snapshot();
+        let mut targets = self.config.read().targets.clone();
         for target in &mut targets {
             target.unhealthy = true;
         }

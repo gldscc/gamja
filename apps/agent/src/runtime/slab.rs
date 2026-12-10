@@ -1281,12 +1281,12 @@ mod tests {
                 fabric.current_profile()?,
                 replication::slab::ErasureProfile::RS_1_1
             );
-            let before = fabric.targets_snapshot();
+            let before = fabric.topology_snapshot()?;
             plane.sync_from_agents(&agents, None, 3);
             assert!(fabric.is_placement_blocked());
-            let after = fabric.targets_snapshot();
-            assert_eq!(before.len(), after.len());
-            for (old, blocked) in before.iter().zip(&after) {
+            let after = fabric.topology_snapshot()?;
+            assert_eq!(before.targets().len(), after.targets().len());
+            for (old, blocked) in before.targets().iter().zip(after.targets()) {
                 assert_eq!(old.replica, blocked.replica);
                 assert_eq!(old.pool, blocked.pool);
                 assert!(blocked.unhealthy);
