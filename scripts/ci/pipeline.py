@@ -18,6 +18,7 @@ Subcommands:
   measure          Rewrite the manifest from CI run-job reports, JUnit and raw job logs, taking the
                    per-unit maximum over every attempt given.
   seed-timings     Add a zero seed for workspace packages missing from the manifest.
+  compiler-cache-key  Resolve and log the main-only rolling compiler-cache restore keys.
 """
 from __future__ import annotations
 
@@ -185,6 +186,12 @@ CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
 COMPILER_CACHE_MARKERS = ("target", "sccache")
 BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
 COMPILE_JOBS = ("lint", "build")
+# Fingerprint once in fmt from the profile, dependency lock, pinned toolchain/linker workflow
+# and Cargo config; the exact revision suffix makes immutable main snapshots refresh on pushes.
+CACHE_FINGERPRINT_EXPR = "${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}"
+CACHE_KEY_STEP = "python3 scripts/ci/pipeline.py compiler-cache-key"
+CACHE_KEY_OUTPUT = "${{ steps.compiler-cache-key.outputs.key }}"
+CACHE_PREFIX_OUTPUT = "${{ steps.compiler-cache-key.outputs.restore_prefix }}"
 # Lint scope (#976): `affected.py ci-scope` picks the clippy crate set and the console audit gate.
 SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
 SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
@@ -926,6 +933,34 @@ def workflow_steps(ci_yml_text: str) -> list[tuple[int, str]]:
     return [(n, "\n".join(body)) for n, body in steps]
 
 
+def compiler_cache_keys(
+    job: str, runner_os: str, runner_arch: str, fingerprint: str, sha: str, base_sha: str = "",
+) -> tuple[str, str]:
+    """Exact main revision first, then only snapshots with the same compile fingerprint.
+
+    A PR's exact key names its main base, not the synthetic merge commit. Only the workflow's
+    CI_CACHE_WRITE authority can save a snapshot; this helper never grants write permission.
+    """
+    if job not in COMPILE_JOBS or not all(re.fullmatch(r"[A-Za-z0-9]+", v) for v in (runner_os, runner_arch)):
+        raise ValueError("invalid compiler cache runner or job")
+    revision = base_sha or sha
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("compiler cache requires a fingerprint and full commit SHA")
+    prefix = f"sccache-{job}-{runner_os}-{runner_arch}-{fingerprint}-"
+    return prefix + revision, prefix
+
+
+def cmd_compiler_cache_key(_args: argparse.Namespace) -> int:
+    key, prefix = compiler_cache_keys(
+        os.environ["GITHUB_JOB"], os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"],
+        os.environ["CI_CACHE_FINGERPRINT"], os.environ["GITHUB_SHA"], os.environ.get("CI_CACHE_BASE_SHA", ""),
+    )
+    print(f"Compiler cache restore order: exact={key}, prefix={prefix}")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"key={key}\nrestore_prefix={prefix}\n")
+    return 0
+
+
 def validate_compiler_cache(ci_yml_text: str) -> list[str]:
     """(a) only `main` pushes write caches; (b) compiling jobs share one compile fingerprint."""
     errors: list[str] = []
@@ -947,7 +982,7 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
                 errors.append(f"ci.yml line {line}: actions/cache/save must be gated on `{CACHE_WRITE_GUARD}`")
         elif re.search(r"uses:\s*actions/cache@", step):
             body = step.split("with:", 1)[-1]
-            if any(marker in body for marker in COMPILER_CACHE_MARKERS):
+            if any(marker in body.lower() for marker in COMPILER_CACHE_MARKERS):
                 errors.append(
                     f"ci.yml line {line}: compiler output must be cached via actions/cache/restore plus a "
                     f"`{CACHE_WRITE_GUARD}`-gated actions/cache/save, not a combined actions/cache step"
@@ -964,8 +999,32 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
     blocks = job_blocks(ci_yml_text)
     if re.search(r"\blld\b", ci_yml_text):
         errors.append("ci.yml must use mold, never lld")
+    fmt = blocks.get("fmt", "")
+    if (f"COMPILER_CACHE_FINGERPRINT: {CACHE_FINGERPRINT_EXPR}" not in fmt
+            or "compiler_cache_fingerprint: ${{ steps.scope.outputs.compiler_cache_fingerprint }}" not in fmt
+            or "compiler_cache_fingerprint=%s" not in fmt):
+        errors.append("ci.yml fmt must compute and export the shared compiler cache fingerprint")
     for job_id in COMPILE_JOBS:
         block = blocks.get(job_id, "")
+        steps = [step for _, step in workflow_steps(block)]
+        keys = [step for step in steps if "id: compiler-cache-key" in step]
+        if len(keys) != 1 or not all(token in keys[0] for token in (
+            CACHE_KEY_STEP, "CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}",
+            "CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+        )):
+            errors.append(f"ci.yml compiling job `{job_id}` must derive and log its main compiler cache keys")
+        restores = [step for step in steps if "id: sccache-cache" in step]
+        if len(restores) != 1 or "actions/cache/restore@" not in restores[0] or not all(
+            re.search(rf"^\s+{re.escape(name)}: {re.escape(value)}\s*$", restores[0], re.MULTILINE)
+            for name, value in (("key", CACHE_KEY_OUTPUT), ("restore-keys", CACHE_PREFIX_OUTPUT))
+        ):
+            errors.append(f"ci.yml compiling job `{job_id}` must restore only its exact key and fingerprint prefix")
+        saves = [step for step in steps if "actions/cache/save@" in step and "SCCACHE_DIR" in step]
+        if len(saves) != 1 or not all(token in saves[0] for token in (
+            "success()", CACHE_WRITE_GUARD, "steps.sccache-cache.outputs.cache-hit != 'true'",
+            "key: ${{ steps.sccache-cache.outputs.cache-primary-key }}",
+        )):
+            errors.append(f"ci.yml compiling job `{job_id}` must save rolling main snapshots only on success")
         if not any("sudo apt-get install -y --no-install-recommends mold" in step and "mold --version" in step
                    for _, step in workflow_steps(block)):
             errors.append(f"ci.yml compiling job `{job_id}` must install and verify mold")
@@ -2142,6 +2201,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw = sub.add_parser("check-workflow", help="Verify crate groups, LPT plan, partitions, ci.yml topology")
     p_cw.add_argument("--repo-root", default=str(REPO_ROOT))
     p_cw.set_defaults(func=cmd_check_workflow)
+
+    sub.add_parser("compiler-cache-key", help="Resolve and log rolling compiler cache keys").set_defaults(
+        func=cmd_compiler_cache_key,
+    )
 
     p_pl = sub.add_parser("plan", help="Print the LPT plan for the test jobs")
     p_pl.add_argument("--job", type=int, choices=range(1, TEST_JOBS + 1), default=None)

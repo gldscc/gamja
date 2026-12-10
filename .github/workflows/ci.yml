@@ -73,6 +73,7 @@ jobs:
       console: ${{ steps.scope.outputs.console }}
       web: ${{ steps.scope.outputs.web }}
       smoke: ${{ steps.scope.outputs.smoke }}
+      compiler_cache_fingerprint: ${{ steps.scope.outputs.compiler_cache_fingerprint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,8 +85,11 @@ jobs:
 
       - id: scope
         name: Compute shared affected scope (full on main pushes)
+        env:
+          COMPILER_CACHE_FINGERPRINT: ${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}
         run: |
           set -euo pipefail
+          printf 'compiler_cache_fingerprint=%s\n' "$COMPILER_CACHE_FINGERPRINT" >>"$GITHUB_OUTPUT"
           if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
             python3 scripts/ci/affected.py ci-scope --base HEAD^1 >>"$GITHUB_OUTPUT"
           else
@@ -223,6 +227,16 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      # Main writes an immutable snapshot per successful revision. PRs prefer their base
+      # revision and may restore only older snapshots with the identical compile fingerprint.
+      - id: compiler-cache-key
+        if: needs.fmt.outputs.active == 'true'
+        name: Resolve and log compiler cache restore keys
+        env:
+          CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}
+          CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/pipeline.py compiler-cache-key
+
       - id: sccache-cache
         if: needs.fmt.outputs.active == 'true'
         name: Restore sccache (main scope, read-only off main)
@@ -231,9 +245,8 @@ jobs:
           path: |
             ${{ env.SCCACHE_DIR }}
             ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
-          key: sccache-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml') }}
-          restore-keys: |
-            sccache-${{ github.job }}-${{ runner.os }}-
+          key: ${{ steps.compiler-cache-key.outputs.key }}
+          restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
 
       - name: Configure sccache
         if: needs.fmt.outputs.active == 'true'
@@ -288,7 +301,7 @@ jobs:
           fi
 
       - name: Save sccache (main push only)
-        if: ${{ needs.fmt.outputs.active == 'true' && (!cancelled() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.fmt.outputs.active == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -377,15 +390,24 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
+      # Main writes an immutable snapshot per successful revision. PRs prefer their base
+      # revision and may restore only older snapshots with the identical compile fingerprint.
+      - id: compiler-cache-key
+        if: needs.fmt.outputs.build == 'true'
+        name: Resolve and log compiler cache restore keys
+        env:
+          CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}
+          CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/pipeline.py compiler-cache-key
+
       - id: sccache-cache
         if: needs.fmt.outputs.build == 'true'
         name: Restore sccache (main scope, read-only off main)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: sccache-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml') }}
-          restore-keys: |
-            sccache-${{ github.job }}-${{ runner.os }}-
+          key: ${{ steps.compiler-cache-key.outputs.key }}
+          restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
 
       - name: Configure sccache
         if: needs.fmt.outputs.build == 'true'
@@ -478,7 +500,7 @@ jobs:
           fi
 
       - name: Save sccache (main push only)
-        if: ${{ needs.fmt.outputs.build == 'true' && (!cancelled() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.fmt.outputs.build == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SCCACHE_DIR }}

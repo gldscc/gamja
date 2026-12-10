@@ -501,9 +501,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("not a combined actions/cache step", self._errors(combined))
         # #976 hard cut: compiler output is shared only through sccache, never a cached target dir.
         self.assertNotIn("smoke-bookworm", CI_YML)
-        smoke_dirs = "            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}\n          key: sccache-"
+        smoke_dirs = "            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}\n          key: "
         for mutated in (
-            CI_YML.replace(smoke_dirs, "            target/smoke-bookworm\n          key: sccache-", 1),
+            CI_YML.replace(smoke_dirs, "            target/smoke-bookworm\n          key: ", 1),
             CI_YML.replace(smoke_dirs, smoke_dirs.replace("\n", "\n            target/console-audit\n", 1), 1),
         ):
             self.assertNotEqual(mutated, CI_YML)
@@ -518,6 +518,64 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(rederived, CI_YML)
         self.assertIn("instead of redefining it", self._errors(rederived))
+
+    def test_main_rolling_key_is_the_pr_exact_restore_key(self) -> None:
+        old_sha, main_sha, merge_sha = "1" * 40, "2" * 40, "3" * 40
+        fingerprint = "a" * 64
+        for job in pipeline.COMPILE_JOBS:
+            params = (job, "Linux", "X64", fingerprint)
+            old_key, old_prefix = pipeline.compiler_cache_keys(*params, old_sha)
+            main_key, main_prefix = pipeline.compiler_cache_keys(*params, main_sha)
+            pr_key, pr_prefix = pipeline.compiler_cache_keys(*params, merge_sha, main_sha)
+            expected_prefix = f"sccache-{job}-Linux-X64-{fingerprint}-"
+            self.assertEqual(main_prefix, expected_prefix)
+            self.assertEqual(old_prefix, main_prefix)
+            self.assertEqual(main_key, expected_prefix + main_sha)
+            self.assertNotEqual(main_key, old_key)  # a main push can refresh an immutable entry
+            self.assertEqual((pr_key, pr_prefix), (main_key, main_prefix))
+            self.assertTrue(old_key.startswith(pr_prefix))  # same-fingerprint fallback
+            other_key, _ = pipeline.compiler_cache_keys(job, "Linux", "X64", "b" * 64, main_sha)
+            self.assertFalse(other_key.startswith(pr_prefix))
+            # Exercise the actual workflow command for both event contexts. The workflow
+            # guard (tested above) is the sole write authority; the PR command emits exactly
+            # the restore key that the main action saves, never a PR merge-ref key.
+            for sha, base, write in ((main_sha, "", "true"), (merge_sha, main_sha, "false")):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = pathlib.Path(tmp) / "output"
+                    env = {
+                        "GITHUB_JOB": job,
+                        "RUNNER_OS": "Linux",
+                        "RUNNER_ARCH": "X64",
+                        "CI_CACHE_FINGERPRINT": fingerprint,
+                        "GITHUB_SHA": sha,
+                        "CI_CACHE_BASE_SHA": base,
+                        "CI_CACHE_WRITE": write,
+                        "GITHUB_OUTPUT": str(output),
+                    }
+                    with mock.patch.dict(pipeline.os.environ, env, clear=True), mock.patch("builtins.print") as log:
+                        self.assertEqual(pipeline.main(["compiler-cache-key"]), 0)
+                    self.assertEqual(output.read_text(), f"key={main_key}\nrestore_prefix={main_prefix}\n")
+                    log.assert_called_once_with(f"Compiler cache restore order: exact={main_key}, prefix={main_prefix}")
+        with self.assertRaises(ValueError):
+            pipeline.compiler_cache_keys("build", "Linux", "X64", "", main_sha)
+
+    def test_compiler_cache_rejects_incompatible_restore_and_stale_save_keys(self) -> None:
+        for mutation, message in (
+            (CI_YML.replace("restore-keys: " + pipeline.CACHE_PREFIX_OUTPUT, "restore-keys: sccache-", 1),
+             "must restore only its exact key and fingerprint prefix"),
+            (CI_YML.replace("key: " + pipeline.CACHE_KEY_OUTPUT, "key: sccache-Linux-static", 1),
+             "must restore only its exact key and fingerprint prefix"),
+            (CI_YML.replace("key: ${{ steps.sccache-cache.outputs.cache-primary-key }}", "key: sccache-Linux-static", 1),
+             "must save rolling main snapshots only on success"),
+            (CI_YML.replace("success() && " + pipeline.CACHE_WRITE_GUARD,
+                            "!cancelled() && " + pipeline.CACHE_WRITE_GUARD, 1),
+             "must save rolling main snapshots only on success"),
+            (CI_YML.replace("CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+                            "CI_CACHE_BASE_SHA: ${{ github.sha }}", 1),
+             "must derive and log its main compiler cache keys"),
+        ):
+            self.assertNotEqual(mutation, CI_YML)
+            self.assertIn(message, self._errors(mutation))
 
     def test_compiling_jobs_share_one_compile_fingerprint(self) -> None:
         # (b) #976: lint and build must hash identically in sccache.
