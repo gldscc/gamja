@@ -127,6 +127,7 @@ impl ObjectCloning for MemObjects {
             .map(|(_, bytes)| bytes.clone())
             .ok_or(Error::NotFound)?;
         self.put_object_bytes(source.dataset_id, target, &data, condition, metadata)
+            .map(model::PutOutcome::into_info)
     }
     fn compose_objects(
         &self,
@@ -158,6 +159,7 @@ impl ObjectCloning for MemObjects {
             }
         }
         self.put_object_bytes(first.dataset_id, target, &combined, condition, metadata)
+            .map(model::PutOutcome::into_info)
     }
 }
 
@@ -178,7 +180,7 @@ impl ObjectService for MemObjects {
         r: &mut dyn Read,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut buf = Vec::new();
         r.read_to_end(&mut buf)?;
         self.put_object_bytes(ds, k, &buf, c, m)
@@ -190,7 +192,7 @@ impl ObjectService for MemObjects {
         b: &[u8],
         _: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut map = self.0.lock().unwrap();
         let g = map.len() as u64 + 1;
         let f = model::FileReference {
@@ -209,7 +211,10 @@ impl ObjectService for MemObjects {
             Some(1_700_000_000),
         )?;
         map.insert((ds.0, k.into()), (info.clone(), b.to_vec()));
-        Ok(info)
+        Ok(model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
     fn get_range(&self, obj: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
         let map = self.0.lock().unwrap();

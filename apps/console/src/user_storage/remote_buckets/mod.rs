@@ -275,6 +275,7 @@ impl Storage for RemoteBucketStorage {
                 ObjectCondition::Missing,
                 &metadata,
             )
+            .map(model::PutOutcome::into_info)
             .map(object_node)
     }
 
@@ -304,6 +305,7 @@ impl Storage for RemoteBucketStorage {
                 ObjectCondition::Version(info.version),
                 &metadata,
             )
+            .map(model::PutOutcome::into_info)
             .map(object_node)
     }
 
@@ -346,6 +348,7 @@ impl Storage for RemoteBucketStorage {
                 ObjectCondition::Missing,
                 &metadata,
             )
+            .map(model::PutOutcome::into_info)
             .map(object_node)
     }
 

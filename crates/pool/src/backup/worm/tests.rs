@@ -189,13 +189,15 @@ fn zero_copy_worm_preserves_application_metadata_and_handles_large_objects_above
         block[..8].copy_from_slice(&(chunk_idx as u64).to_le_bytes());
         large_payload.extend_from_slice(&block);
     }
-    let info = objects.put_object_bytes(
-        DatasetId(1),
-        "datasets/big.parquet",
-        &large_payload,
-        ObjectCondition::Missing,
-        &large_meta,
-    )?;
+    let info = objects
+        .put_object_bytes(
+            DatasetId(1),
+            "datasets/big.parquet",
+            &large_payload,
+            ObjectCondition::Missing,
+            &large_meta,
+        )?
+        .into_info();
     let base_gen = worm.capture_baseline_snapshot()?;
 
     worm.seal_worm_snapshot(&SealWormSnapshotReq {
@@ -646,7 +648,7 @@ fn fallback_capture_bounds_aggregate_bytes_accounts_memory_budget_and_cleans_up_
             _: &mut dyn Read,
             _: ObjectCondition,
             _: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             Err(Error::InvalidArgument("read-only fixture".into()))
         }
         fn get_range(
@@ -700,13 +702,15 @@ fn fallback_capture_bounds_aggregate_bytes_accounts_memory_budget_and_cleans_up_
     // Seed one native-blob object larger than our fallback cap (128 KiB > 64 KiB cap)
     // to verify zero-copy objects consume zero fallback budget and never invoke get_range.
     let native_payload = vec![0x5Au8; 128 * 1024];
-    let native_info = native_objects.put_object_bytes(
-        DatasetId(1),
-        "native/large.bin",
-        &native_payload,
-        ObjectCondition::Missing,
-        b"native-meta",
-    )?;
+    let native_info = native_objects
+        .put_object_bytes(
+            DatasetId(1),
+            "native/large.bin",
+            &native_payload,
+            ObjectCondition::Missing,
+            b"native-meta",
+        )?
+        .into_info();
 
     let mut payloads = BTreeMap::new();
     payloads.insert("fallback/a.bin".into(), vec![0xA1u8; 32 * 1024]);
@@ -885,7 +889,7 @@ fn fallback_capture_concurrent_workers_share_store_memory_budget_and_release_cle
             _: &mut dyn Read,
             _: ObjectCondition,
             _: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             Err(Error::InvalidArgument("read-only".into()))
         }
         fn get_range(

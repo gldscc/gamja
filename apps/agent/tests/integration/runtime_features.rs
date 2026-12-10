@@ -733,7 +733,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         "서울역 고속철도 rust nvme storage 엔진".as_bytes(),
         ObjectCondition::Any,
         &[],
-    )?;
+    )?
+    .into_info();
     push_evt(
         "e1",
         "io.gamja.storage.object.put",
@@ -875,7 +876,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         paras.concat().as_bytes(),
         ObjectCondition::Any,
         &[],
-    )?;
+    )?
+    .into_info();
     push_evt(
         "m1",
         "io.gamja.storage.object.put",
@@ -895,7 +897,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         paras.concat().as_bytes(),
         ObjectCondition::Any,
         &[],
-    )?;
+    )?
+    .into_info();
     push_evt(
         "m2",
         "io.gamja.storage.object.put",
@@ -930,7 +933,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         b"dlq test payload",
         ObjectCondition::Any,
         &[],
-    )?;
+    )?
+    .into_info();
     push_evt(
         "m3",
         "io.gamja.storage.object.put",
@@ -1048,7 +1052,8 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         b"gamja storage-native auto-rag replay document",
         ObjectCondition::Any,
         &[],
-    )?;
+    )?
+    .into_info();
     let evt = CloudEvent::new(
         "evt-dlq-1",
         "gamja/gw-s3",

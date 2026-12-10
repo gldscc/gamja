@@ -41,7 +41,8 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
         model::ObjectCondition::Missing,
         digest.as_bytes(),
     )
-    .unwrap();
+    .unwrap()
+    .into_info();
 
     let mut cfg = crate::Config::stateless(ds);
     cfg.storage_workers = 1;

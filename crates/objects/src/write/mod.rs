@@ -3,7 +3,7 @@ use std::io::Read;
 
 use contracts::{BlobPort, NamespacePort};
 
-use model::{Error, ObjectCondition, ObjectInfo, Result};
+use model::{Error, ObjectCondition, PutOutcome, Result};
 
 use crate::{FileObjects, object_error};
 
@@ -41,17 +41,20 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<PutOutcome> {
         contracts::object_meta::validate_application_metadata(metadata)?;
         let (parent, name) = self.resolve_parent(key, true)?;
         let condition = self.entry_condition(key, condition)?;
-        let (attributes, hash, mutation) = self
+        let (attributes, hash, mutation, stored_bytes) = self
             .filesystem
-            .replace_object(parent, name, input, condition, metadata)
+            .replace_object_with_size(parent, name, input, condition, metadata)
             .map_err(object_error)?;
-        Ok(self
-            .describe(key, &attributes, Some(hash), metadata.to_vec())?
-            .with_mutation(mutation))
+        Ok(PutOutcome::Committed {
+            info: self
+                .describe(key, &attributes, Some(hash), metadata.to_vec())?
+                .with_mutation(mutation),
+            stored_bytes,
+        })
     }
 
     pub(crate) fn delete(&self, key: &str, condition: ObjectCondition) -> Result<()> {

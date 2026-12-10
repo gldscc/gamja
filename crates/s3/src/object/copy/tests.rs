@@ -197,9 +197,13 @@ impl ObjectService for CountingCloneStore {
         input: &mut dyn Read,
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_calls.fetch_add(1, Ordering::SeqCst);
         self.insert_object(dataset, key, input, condition, application_metadata)
+            .map(|info| model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
     }
 
     fn put_object_bytes(
@@ -209,9 +213,13 @@ impl ObjectService for CountingCloneStore {
         mut input: &[u8],
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_calls.fetch_add(1, Ordering::SeqCst);
         self.insert_object(dataset, key, &mut input, condition, application_metadata)
+            .map(|info| model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
     }
 
     fn get_range(

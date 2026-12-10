@@ -135,7 +135,8 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             ObjectCondition::Missing,
             b"",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let pt1 = PlatformTableClient::from_unified(Arc::new(pki.platform_table(addr).unwrap()));
     let tid1 = pt1.ensure_table(&s3_buckets_spec()).unwrap();
     pt1.tables()

@@ -92,7 +92,7 @@ impl ObjectService for MemoryStore {
         r: &mut dyn Read,
         c: ObjectCondition,
         meta: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if let Some(g) = self.put_gate.lock().unwrap().clone() {
             g.calls.fetch_add(1, Ordering::Relaxed);
             g.started.store(true, Ordering::Release);
@@ -129,7 +129,10 @@ impl ObjectService for MemoryStore {
             .unwrap()
             .insert((ds.0, op.0), bytes.clone());
         objs.insert((ds.0, k.into()), (obj.clone(), bytes));
-        Ok(obj)
+        Ok(model::PutOutcome::Committed {
+            stored_bytes: obj.size,
+            info: obj,
+        })
     }
     fn put_object_bytes(
         &self,
@@ -138,7 +141,7 @@ impl ObjectService for MemoryStore {
         mut b: &[u8],
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.buffered_puts.fetch_add(1, Ordering::Relaxed);
         self.put_object(ds, k, &mut b, c, m)
     }
@@ -216,9 +219,9 @@ impl ObjectPublication for MemoryStore {
         &self,
         req: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if let Some(info) = self.lookup_publication(req)? {
-            return Ok(info);
+            return Ok(model::PutOutcome::Replayed { info });
         }
         let info = self.put_object(
             req.dataset_id,
@@ -229,7 +232,7 @@ impl ObjectPublication for MemoryStore {
         )?;
         self.publications.lock().unwrap().insert(
             (req.dataset_id.0, req.request_id.0),
-            (req.signature, info.clone()),
+            (req.signature, info.info().clone()),
         );
         Ok(info)
     }

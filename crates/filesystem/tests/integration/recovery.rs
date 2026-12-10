@@ -30,13 +30,13 @@ impl BoundaryBlob {
     }
 }
 impl BlobPort for BoundaryBlob {
-    fn prepare(
+    fn prepare_with_size(
         &self,
         d: DatasetId,
         o: OperationId,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
-        let r = self.inner.prepare(d, o, input)?;
+    ) -> Result<contracts::PreparedBlob> {
+        let r = self.inner.prepare_with_size(d, o, input)?;
         if self.point == "prepared" {
             self.stop();
         }

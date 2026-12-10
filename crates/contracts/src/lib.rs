@@ -182,7 +182,7 @@ pub trait ObjectService: Send + Sync {
         input: &mut dyn Read,
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo>;
+    ) -> Result<model::PutOutcome>;
     /// Publish complete verified bytes already held under the caller's byte budget.
     fn put_object_bytes(
         &self,
@@ -191,7 +191,7 @@ pub trait ObjectService: Send + Sync {
         mut input: &[u8],
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_object(dataset, key, &mut input, condition, application_metadata)
     }
     fn put_verified_buffered(
@@ -201,7 +201,7 @@ pub trait ObjectService: Send + Sync {
         input: puts::VerifiedBufferedPut,
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_object_bytes(
             dataset,
             key,
@@ -273,7 +273,7 @@ pub trait ObjectPublication: Send + Sync {
         &self,
         request: &model::PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo>;
+    ) -> Result<model::PutOutcome>;
     fn put_composed_once(
         &self,
         request: &model::PublicationRequest,
@@ -385,6 +385,14 @@ pub trait MetadataPort {
     fn head(&self, dataset: DatasetId, key: &str) -> Result<CommittedObject>;
 }
 
+/// In-memory result of durable Blob preparation; never part of a receipt or codec.
+#[cfg(feature = "object")]
+#[derive(Debug)]
+pub struct PreparedBlob {
+    pub receipt: PreparedReceipt,
+    pub stored_bytes: u64,
+}
+
 /// Content-addressed streaming blob store contract backing prepared object payloads.
 ///
 /// Implementations stream data without whole-object buffering, persist durable immutable
@@ -406,7 +414,17 @@ pub trait BlobPort {
         dataset: DatasetId,
         operation: OperationId,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt>;
+    ) -> Result<PreparedReceipt> {
+        self.prepare_with_size(dataset, operation, input)
+            .map(|prepared| prepared.receipt)
+    }
+    /// Same durable preparation, carrying the writer's exact stored payload total.
+    fn prepare_with_size(
+        &self,
+        dataset: DatasetId,
+        operation: OperationId,
+        input: &mut dyn Read,
+    ) -> Result<PreparedBlob>;
     /// Validate the range with checked arithmetic; never return truncated/corrupt success.
     fn read_range(
         &self,

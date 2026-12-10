@@ -76,20 +76,22 @@ impl PutBuffer {
         metadata: &[u8],
     ) -> model::Result<model::ObjectInfo> {
         match self.memory {
-            PutMemory::Generic(_memory) => {
-                storage.put_object_bytes(dataset, key, &self.data, condition, metadata)
-            }
-            PutMemory::Native(memory) => storage.put_verified_buffered(
-                dataset,
-                key,
-                contracts::puts::VerifiedBufferedPut::new(
-                    self.data,
-                    self.expected as usize,
-                    memory,
-                )?,
-                condition,
-                metadata,
-            ),
+            PutMemory::Generic(_memory) => storage
+                .put_object_bytes(dataset, key, &self.data, condition, metadata)
+                .map(model::PutOutcome::into_info),
+            PutMemory::Native(memory) => storage
+                .put_verified_buffered(
+                    dataset,
+                    key,
+                    contracts::puts::VerifiedBufferedPut::new(
+                        self.data,
+                        self.expected as usize,
+                        memory,
+                    )?,
+                    condition,
+                    metadata,
+                )
+                .map(model::PutOutcome::into_info),
             PutMemory::Owner(plan) => plan.publish(self.data, condition, metadata),
         }
     }

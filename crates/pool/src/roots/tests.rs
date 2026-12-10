@@ -44,7 +44,8 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
             },
             &mut Cursor::new(b"historical body"),
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let old = pool.raw_store().snapshot().unwrap();
     let current = objects
         .put_object(
@@ -54,7 +55,8 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
             ObjectCondition::Any,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
 
     let fs = pool.filesystem(DatasetId(2), true).unwrap();
     let body = vec![b'b'; 180_000];

@@ -159,7 +159,9 @@ fn put(
     body: &[u8],
     condition: ObjectCondition,
 ) -> Result<ObjectInfo> {
-    objects.put_object(dataset, key, &mut Cursor::new(body), condition, &[])
+    objects
+        .put_object(dataset, key, &mut Cursor::new(body), condition, &[])
+        .map(model::PutOutcome::into_info)
 }
 
 fn put_once(
@@ -171,6 +173,7 @@ fn put_once(
         .publication()
         .expect("user objects publish idempotently")
         .put_object_once(request, &mut Cursor::new(body))
+        .map(model::PutOutcome::into_info)
 }
 
 #[test]

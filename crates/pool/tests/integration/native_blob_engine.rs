@@ -296,13 +296,15 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
         .finalize_xof()
         .fill(&mut base);
 
-    let o1 = objects.put_object(
-        DatasetId(7),
-        "obj-a",
-        &mut &base[..],
-        model::ObjectCondition::Missing,
-        &[],
-    )?;
+    let o1 = objects
+        .put_object(
+            DatasetId(7),
+            "obj-a",
+            &mut &base[..],
+            model::ObjectCondition::Missing,
+            &[],
+        )?
+        .into_info();
     let hits_after_first = fabric.stats().cas_dedup_hits;
     let live_after_first = fabric.cas_index().live_bytes();
     assert!(live_after_first > 0);
@@ -311,13 +313,15 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
     assert_eq!(full, base);
 
     // Identical second blob: FastCDC + SlabFabric CAS must hit on every chunk and add 0 extra slab bytes!
-    let o2 = objects.put_object(
-        DatasetId(7),
-        "obj-b",
-        &mut &base[..],
-        model::ObjectCondition::Missing,
-        &[],
-    )?;
+    let o2 = objects
+        .put_object(
+            DatasetId(7),
+            "obj-b",
+            &mut &base[..],
+            model::ObjectCondition::Missing,
+            &[],
+        )?
+        .into_info();
     assert_eq!(fabric.cas_index().live_bytes(), live_after_first);
     assert!(fabric.stats().cas_dedup_hits > hits_after_first);
     let mut slice_out = Vec::new();

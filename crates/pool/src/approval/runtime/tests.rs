@@ -173,6 +173,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
     let Outcome::Object(info) = wait(p_done)? else {
         unreachable!()
     };
+    let info = info.into_info();
     assert_eq!(
         (&info.application_metadata, rt.pending_status()?.lanes),
         (&vec![43], [4, 0])
@@ -214,7 +215,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
             );
             assert_eq!(f_buf, [0x42; BLOCK_BYTES]);
         }
-        assert_eq!(rt.copy_object(BUCKET, "batched-obj", &mut s_buf)?, *info);
+        assert_eq!(rt.copy_object(BUCKET, "batched-obj", &mut s_buf)?, info);
         assert_eq!(s_buf, vec![0x43; 32 * 1024]);
         if !ckpt {
             assert_eq!(rt.checkpoint(16)?, 7);
@@ -297,6 +298,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
     let Outcome::Object(survivor_obj) = wait(i2)? else {
         unreachable!()
     };
+    let survivor_obj = survivor_obj.into_info();
     assert_eq!(
         (
             survivor_obj.key.as_str(),
@@ -339,6 +341,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
     let Outcome::Object(updated_obj) = wait(upd)? else {
         unreachable!()
     };
+    let updated_obj = updated_obj.into_info();
     assert_eq!(updated_obj.generation, survivor_obj.generation + 1);
 
     let prior = owner.admit_write(
@@ -420,7 +423,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
         let mut s3_out = Vec::new();
         assert_eq!(
             rt.copy_object(BUCKET, "survivor-key", &mut s3_out)?,
-            *updated_obj
+            updated_obj
         );
         assert_eq!(s3_out, vec![0x34; 16 * 1024]);
         let mut head = [99u8; 8];

@@ -47,6 +47,7 @@ fn fixture_with_body(body_len: usize) -> Fixture {
             &[],
         )
         .unwrap()
+        .into_info()
         .reference
     else {
         panic!("expected a blob-backed object");

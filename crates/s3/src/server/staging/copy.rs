@@ -406,7 +406,8 @@ impl Gateway {
             let mut reader = receiver.into_reader();
             let info = dest_service
                 .put_object(dest_dataset, &dest_key, &mut reader, condition, &metadata)
-                .map_err(storage_error)?;
+                .map_err(storage_error)?
+                .into_info();
             if info.size != length {
                 return Err(s3s::s3_error!(
                     InternalError,

@@ -25,7 +25,8 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
             ObjectCondition::Missing,
             b"attrs",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(
         (
             obj.size,
@@ -134,7 +135,8 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
             ObjectCondition::Version(old.version),
             b"a2",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     let ObjectReference::File(nr) = &repl.reference else {
         panic!()
     };
@@ -251,7 +253,10 @@ fn concurrent_write_conflict_owned_read_and_idempotent_publication_reopen() {
     let orig = {
         let objs = FileObjects::new(create_fs(dir.path())).unwrap();
         let recv = objs.publication().unwrap();
-        let o = recv.put_object_once(&req, &mut &b"original"[..]).unwrap();
+        let o = recv
+            .put_object_once(&req, &mut &b"original"[..])
+            .unwrap()
+            .into_info();
         assert_eq!(o.mutation, Some(ObjectMutation::Created));
         objs.delete_object(DATASET, &req.key, ObjectCondition::Any)
             .unwrap();
@@ -263,9 +268,13 @@ fn concurrent_write_conflict_owned_read_and_idempotent_publication_reopen() {
                 ObjectCondition::Missing,
                 b"repl",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         assert_eq!(recreated.mutation, Some(ObjectMutation::Created));
-        let replay = recv.put_object_once(&req, &mut Unreadable).unwrap();
+        let replay = recv
+            .put_object_once(&req, &mut Unreadable)
+            .unwrap()
+            .into_info();
         assert_eq!(replay, o);
         assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
         let replaced = objs
@@ -276,14 +285,18 @@ fn concurrent_write_conflict_owned_read_and_idempotent_publication_reopen() {
                 ObjectCondition::Any,
                 b"repl",
             )
-            .unwrap();
+            .unwrap()
+            .into_info();
         assert_eq!(replaced.mutation, Some(ObjectMutation::Replaced));
         o
     };
     let objs = FileObjects::new(reopen_fs(dir.path())).unwrap();
     let recv = objs.publication().unwrap();
     assert_eq!(recv.lookup_publication(&req).unwrap(), Some(orig.clone()));
-    let replay = recv.put_object_once(&req, &mut Unreadable).unwrap();
+    let replay = recv
+        .put_object_once(&req, &mut Unreadable)
+        .unwrap()
+        .into_info();
     assert_eq!(replay, orig);
     assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
     assert_eq!(read_all(&objs, &req.key).unwrap(), b"replacement");

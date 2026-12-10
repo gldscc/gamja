@@ -24,16 +24,21 @@ struct FaultBlob {
     wrong_receipt: AtomicBool,
 }
 impl BlobPort for FaultBlob {
-    fn prepare(&self, d: DatasetId, o: OperationId, i: &mut dyn Read) -> Result<PreparedReceipt> {
-        let mut r = self.inner.prepare(d, o, i)?;
-        *self.last_receipt.lock().unwrap() = Some(r.clone());
+    fn prepare_with_size(
+        &self,
+        d: DatasetId,
+        o: OperationId,
+        i: &mut dyn Read,
+    ) -> Result<contracts::PreparedBlob> {
+        let mut r = self.inner.prepare_with_size(d, o, i)?;
+        *self.last_receipt.lock().unwrap() = Some(r.receipt.clone());
         if self.prepares.fetch_add(1, Ordering::SeqCst) + 1
             == self.fail_prepare.load(Ordering::SeqCst)
         {
             return Err(model::Error::OutcomeUnknown("lost prepare".into()));
         }
         if self.wrong_receipt.load(Ordering::SeqCst) {
-            r.operation_id = OperationId(o.0 + 1);
+            r.receipt.operation_id = OperationId(o.0 + 1);
         }
         Ok(r)
     }
@@ -289,8 +294,8 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
             d: DatasetId,
             o: OperationId,
             i: &mut dyn Read,
-        ) -> filesystem::model::Result<PreparedReceipt> {
-            self.blob.prepare(d, o, i).map_err(Error::Storage)
+        ) -> filesystem::model::Result<contracts::PreparedBlob> {
+            self.blob.prepare_with_size(d, o, i).map_err(Error::Storage)
         }
         fn encode(
             &self,

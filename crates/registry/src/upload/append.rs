@@ -99,7 +99,7 @@ fn append_inline(
         ObjectCondition::Missing,
         &[],
     ) {
-        Ok(info) => info,
+        Ok(info) => info.into_info(),
         Err(error) => {
             if !matches!(error, model::Error::OutcomeUnknown(_)) {
                 let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);

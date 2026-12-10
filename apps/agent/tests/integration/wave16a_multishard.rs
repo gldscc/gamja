@@ -392,7 +392,8 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
         b"branch-delta-payload",
         ObjectCondition::Missing,
         b"",
-    )?;
+    )?
+    .into_info();
 
     // Branch reads `delta.txt` with exact payload; main must NOT see `delta.txt` before merge.
     let br_info = objs.head_object(ds, &br_key)?;
@@ -525,7 +526,8 @@ fn wave16a_k4_restart_persistent_quota_ledger_and_retirement_eviction() -> Resul
             &vec![0x5Au8; 15_000],
             ObjectCondition::Missing,
             b"",
-        )?;
+        )?
+        .into_info();
         assert_eq!(node.quota_runtime().tracked_dataset_bytes(ds), 15_000);
         node.shutdown()?;
         (ds, created.revision)
@@ -729,7 +731,8 @@ fn wave16a_k4_projection_fail_closed_and_o1_routing_plus_replicated_ops() -> Res
         b"archive-me",
         ObjectCondition::Missing,
         &obj_meta,
-    )?;
+    )?
+    .into_info();
     node.snapshot_runtime().sync_schedules(&[SnapshotSchedule {
         schedule_id: "sched-k4".into(),
         dataset: "proj-src".into(),

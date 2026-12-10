@@ -30,7 +30,8 @@ fn unauthorized_mutations_are_rejected_before_backend_state_changes() -> Result<
         b"keep",
         ObjectCondition::Any,
         &[],
-    )?;
+    )?
+    .into_info();
 
     let mut bad_cfg = config();
     bad_cfg.max_connections = 0;

@@ -20,7 +20,7 @@ mod stats;
 pub use atomic::EncodedBlob;
 pub(crate) use atomic::MaterializedGuard;
 pub use clone::ComposedPins;
-use contracts::slab::{ScopedSlabWrite, SlabPort};
+use contracts::slab::{ExtentPtr, ScopedSlabWrite, SlabPort};
 pub use format::{ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
 use model::{
@@ -48,6 +48,11 @@ pub(crate) const MAX_ATOMIC_CHUNKS: usize = 128;
 pub(crate) const READ_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const STREAM_BATCH_MAX_CHUNKS: usize = 16;
+
+/// Sum the stored payload lengths of the published extent references (including zero-codec extents).
+pub(crate) fn stored_bytes(ptrs: &[ExtentPtr]) -> u64 {
+    ptrs.iter().map(|ptr| u64::from(ptr.stored_len)).sum()
+}
 
 /// Slice an in-memory buffer via canonical `FastCdcParams::DEFAULT` single-pass chunking.
 pub fn slice_bytes<'a>(

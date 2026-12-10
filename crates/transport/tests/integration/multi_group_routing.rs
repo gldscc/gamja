@@ -113,7 +113,7 @@ impl ObjectService for RecordingObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut buf = Vec::new();
         input.read_to_end(&mut buf)?;
         self.put_object_bytes(dataset, key, &buf, condition, metadata)
@@ -126,12 +126,16 @@ impl ObjectService for RecordingObjects {
         input: &[u8],
         _condition: ObjectCondition,
         _metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.hits.lock().push(dataset);
         self.stored
             .lock()
             .insert((dataset, key.to_owned()), input.to_vec());
         self.head_object(dataset, key)
+            .map(|info| model::PutOutcome::Committed {
+                stored_bytes: input.len() as u64,
+                info,
+            })
     }
 
     fn get_range(
@@ -890,7 +894,9 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
     let mut obj_groups_seen = BTreeSet::new();
     for ds_id in 1..=32u64 {
         let ds = DatasetId(ds_id);
-        let put = objects.put_object_bytes(ds, "k", b"payload", ObjectCondition::Any, &[])?;
+        let put = objects
+            .put_object_bytes(ds, "k", b"payload", ObjectCondition::Any, &[])?
+            .into_info();
         let head = objects.head_object(ds, "k")?;
         assert_eq!(put.application_metadata, head.application_metadata);
         let expected_tag = if console_pool

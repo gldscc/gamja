@@ -106,7 +106,8 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
         &mut Cursor::new(&b),
         ObjectCondition::Missing,
         b"",
-    )?;
+    )?
+    .into_info();
     assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 600);
     assert!(
         node.quota_runtime().soft_warnings_total() >= 1,

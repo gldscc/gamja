@@ -24,7 +24,7 @@ impl ObjectService for Watching {
         input: &mut dyn Read,
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let _ = self.started.send(());
         let (mut buf, mut hash, mut len) = ([0u8; 1024], blake3::Hasher::new(), 0);
@@ -51,6 +51,10 @@ impl ObjectService for Watching {
             },
             metadata.to_vec(),
         )
+        .map(|info| model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
         Err(Error::NotFound)

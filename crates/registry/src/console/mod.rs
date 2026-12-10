@@ -285,7 +285,7 @@ mod tests {
             _: &mut dyn Read,
             _: ObjectCondition,
             _: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             Err(Error::NotFound)
         }
         fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {

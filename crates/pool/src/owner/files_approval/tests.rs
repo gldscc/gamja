@@ -222,7 +222,7 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
         let ((r0, b_res), (r1, s_res)) = (it.next().unwrap(), it.next().unwrap());
         assert_eq!((r0, r1), (br, pr));
         b_res?;
-        assert_eq!(s_res?.unwrap().application_metadata, [9]);
+        assert_eq!(s_res?.unwrap().info().application_metadata, [9]);
         resume.send(()).unwrap();
         let (rec, res) = blocked.join().unwrap()?;
         assert_eq!(rec, ow_rec);
@@ -277,7 +277,7 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
         .into_iter()
         .next()
         .unwrap();
-    assert_eq!((rec, res?.generation), (pr, 2));
+    assert_eq!((rec, res?.info().generation), (pr, 2));
 
     drop(files);
     assert_eq!(bound.checkpoint(3)?.count(), 3);

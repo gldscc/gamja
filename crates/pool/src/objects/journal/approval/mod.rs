@@ -129,7 +129,7 @@ pub struct PreparedStage {
 }
 
 pub struct PreparedContext {
-    object: Option<ObjectInfo>,
+    object: Option<model::PutOutcome>,
     staging: MaterializedGuard,
 }
 
@@ -158,7 +158,7 @@ impl PreparedContext {
         Ok(())
     }
 
-    pub fn take_object(&mut self) -> Result<ObjectInfo> {
+    pub fn take_object(&mut self) -> Result<model::PutOutcome> {
         self.object
             .take()
             .ok_or_else(|| Error::Conflict("S3 approval result already consumed".into()))
@@ -236,7 +236,10 @@ impl Mutation {
                 _memory: memory,
             },
             PreparedContext {
-                object: Some(object),
+                object: Some(model::PutOutcome::Committed {
+                    info: object,
+                    stored_bytes: crate::blob::stored_bytes(self.staging.ptrs()),
+                }),
                 staging: self.staging,
             },
         ))

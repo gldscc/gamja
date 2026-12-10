@@ -8,7 +8,7 @@ use contracts::{
     routing::OwnerEpoch,
 };
 use model::{
-    ObjectInfo, Result,
+    PutOutcome, Result,
     io::{
         Class,
         trace::{Span, Trace},
@@ -24,7 +24,7 @@ pub(super) type EpochCheck = Box<dyn FnOnce() -> Result<u64> + Send>;
 
 pub enum Outcome {
     Complete,
-    Object(Box<ObjectInfo>),
+    Object(Box<PutOutcome>),
 }
 
 pub(in crate::approval) enum Action {

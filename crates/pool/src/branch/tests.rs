@@ -331,6 +331,7 @@ fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted
                 ObjectCondition::Missing,
                 &[],
             )?
+            .into_info()
             .reference
         else {
             panic!()

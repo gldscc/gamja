@@ -264,7 +264,7 @@ impl Completion {
         }
     }
 
-    pub(crate) fn blocking_wait_object(self) -> Result<ObjectInfo> {
+    pub(crate) fn blocking_wait_object(self) -> Result<model::PutOutcome> {
         match self.blocking_wait_raw()? {
             Outcome::Object(object) => Ok(*object),
             Outcome::Complete => Err(Error::Corruption(

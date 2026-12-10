@@ -170,7 +170,7 @@ impl ObjectService for MicroStoreObjectRouter {
         input: &mut dyn Read,
         condition: ObjectCondition,
         app_meta: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.resolve_for_write(dataset)?
             .put_object(dataset, key, input, condition, app_meta)
     }
@@ -182,7 +182,7 @@ impl ObjectService for MicroStoreObjectRouter {
         input: &[u8],
         condition: ObjectCondition,
         app_meta: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.resolve_for_write(dataset)?
             .put_object_bytes(dataset, key, input, condition, app_meta)
     }
@@ -194,7 +194,7 @@ impl ObjectService for MicroStoreObjectRouter {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         app_meta: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.resolve_for_write(dataset)?
             .put_verified_buffered(dataset, key, input, condition, app_meta)
     }
@@ -338,7 +338,7 @@ impl ObjectPublication for MicroStoreObjectRouter {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.resolve_for_write(request.dataset_id)?
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?

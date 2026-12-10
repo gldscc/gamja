@@ -35,6 +35,16 @@ fn read_all(blob: &NativeBlob, receipt: &model::PreparedReceipt) -> Result<Vec<u
     Ok(out)
 }
 
+fn assert_stored_size(blob: &NativeBlob, prepared: &contracts::PreparedBlob) -> Result<()> {
+    let mut manifest = blob.manifest(&prepared.receipt)?;
+    let mut expected = 0u64;
+    while let Some((_, extent)) = manifest.next_extent()? {
+        expected += u64::from(extent.expect("native extent pointer").stored_len);
+    }
+    assert_eq!(prepared.stored_bytes, expected);
+    Ok(())
+}
+
 struct FailAfterBytes {
     data: Vec<u8>,
     fail_at: usize,
@@ -70,7 +80,9 @@ fn small_new_blob_prepares_in_one_cow_commit_and_commits_via_wal_with_crash_reco
         let blob = NativeBlob::initialize(store.clone())?;
 
         let gen_before = store.generation()?;
-        let receipt = blob.prepare(ds, op, &mut &data[..])?;
+        let prepared = blob.prepare_with_size(ds, op, &mut &data[..])?;
+        assert_stored_size(&blob, &prepared)?;
+        let receipt = prepared.receipt;
         assert_eq!(store.generation()? - gen_before, 1);
 
         let snap = store.snapshot()?;
@@ -81,8 +93,9 @@ fn small_new_blob_prepares_in_one_cow_commit_and_commits_via_wal_with_crash_reco
 
         // Retry of prepared operation hits terminal path with zero CoW commits.
         let gen_before_retry = store.generation()?;
-        let retry = blob.prepare(ds, op, &mut &data[..])?;
-        assert_eq!(retry, receipt);
+        let retry = blob.prepare_with_size(ds, op, &mut &data[..])?;
+        assert_stored_size(&blob, &retry)?;
+        assert_eq!(retry.receipt, receipt);
         assert_eq!(store.generation()?, gen_before_retry);
 
         let gen_before_commit = store.generation()?;
@@ -177,10 +190,28 @@ fn large_multibatch_blob_falls_back_to_claim_and_streams_batches() -> Result<()>
     assert!(batches > 1);
 
     let gen_before = store.generation()?;
-    let receipt = blob.prepare(DatasetId(7), OperationId(33), &mut &data[..])?;
+    let prepared = blob.prepare_with_size(DatasetId(7), OperationId(33), &mut &data[..])?;
+    assert_stored_size(&blob, &prepared)?;
+    let receipt = prepared.receipt;
     assert_eq!(store.generation()? - gen_before, 1 + batches as u64);
     assert_eq!(read_all(&blob, &receipt)?, data);
     Ok(())
+}
+
+#[test]
+fn zero_codec_stream_returns_real_zero_stored_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("zero.img"), 32 << 20)?,
+        Limits::default(),
+    )?);
+    let blob = NativeBlob::initialize(store)?;
+    let payload = vec![0u8; 128 * 1024];
+    let prepared =
+        blob.prepare_with_size(DatasetId(7), OperationId(34), &mut payload.as_slice())?;
+    assert_eq!(prepared.receipt.logical_bytes, payload.len() as u64);
+    assert_eq!(prepared.stored_bytes, 0);
+    assert_stored_size(&blob, &prepared)
 }
 
 #[test]
@@ -215,7 +246,14 @@ fn existing_pending_stage_hits_resume_path_and_completes() -> Result<()> {
         blob.prepare(ds, op, &mut &b"wrong prefix"[..]),
         Err(Error::Conflict(_))
     ));
-    let receipt = blob.prepare(ds, op, &mut &data[..])?;
+    // Simulate a process restart with only the durable pending prefix left.
+    drop(blob);
+    drop(store);
+    let store = Arc::new(Store::new(Group::open(&[path])?, Limits::default())?);
+    let blob = NativeBlob::open(store.clone())?;
+    let prepared = blob.prepare_with_size(ds, op, &mut &data[..])?;
+    assert_stored_size(&blob, &prepared)?;
+    let receipt = prepared.receipt;
     assert_eq!(read_all(&blob, &receipt)?, data);
     blob.apply_decision(&commit_decision(&receipt))?;
     assert_eq!(
@@ -585,5 +623,94 @@ fn abort_cleanup_rejects_out_of_range_batch_limits() -> Result<()> {
         .blob
         .cleanup_aborted(dataset, operation, stage::MAX_CLEANUP_BLOCKS)?;
     assert!(done.removed_blocks == 0 && !done.more);
+    Ok(())
+}
+
+#[test]
+fn stream_put_outcomes_match_published_extents_including_restart_resume() -> Result<()> {
+    use model::{ObjectCondition, ObjectReference, PublicationRequest, PutOutcome};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("put-outcomes.img");
+    let pool = crate::Pool::create_image(&path, 128 << 20, Limits::default())?;
+    let dataset = DatasetId(7);
+    let service = pool.offline_user_objects();
+    let small = vec![7u8; 128 * 1024];
+    let large: Vec<u8> = (0..2 * MAX_SMALL_BYTES + 137)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let request = |key: &str| PublicationRequest {
+        dataset_id: dataset,
+        key: key.to_owned(),
+        request_id: ChunkId::from_bytes(key.as_bytes()),
+        signature: ChunkId::from_bytes(key.as_bytes()),
+        condition: ObjectCondition::Missing,
+        application_metadata: vec![],
+    };
+    let assert_outcome = |pool: &crate::Pool, outcome: PutOutcome| -> Result<()> {
+        let PutOutcome::Committed { info, stored_bytes } = outcome else {
+            panic!("local stream must be committed");
+        };
+        let ObjectReference::Blob(receipt) = info.reference else {
+            panic!("stream must publish a Blob");
+        };
+        assert_stored_size(
+            &pool.blob(),
+            &contracts::PreparedBlob {
+                receipt,
+                stored_bytes,
+            },
+        )
+    };
+    assert_outcome(
+        &pool,
+        service
+            .publication()
+            .unwrap()
+            .put_object_once(&request("one-shot"), &mut small.as_slice())?,
+    )?;
+    assert_outcome(
+        &pool,
+        service.put_object(
+            dataset,
+            "multi-batch",
+            &mut large.as_slice(),
+            ObjectCondition::Missing,
+            &[],
+        )?,
+    )?;
+
+    let resumable = request("resume-after-reopen");
+    let pending =
+        contracts::NamespacePublication::reserve_publication(pool.metadata().as_ref(), &resumable)?;
+    let mut interrupted = FailAfterBytes {
+        data: large.clone(),
+        fail_at: MAX_SMALL_BYTES + 512 * 1024,
+        pos: 0,
+    };
+    assert!(
+        pool.blob()
+            .prepare_with_size(dataset, pending.operation_id, &mut interrupted)
+            .is_err()
+    );
+    let stage = read::stage(&pool.store.snapshot()?, dataset, pending.operation_id)?;
+    assert_eq!(stage.kind, StageKind::Pending);
+    assert!(stage.logical > 0);
+    drop(service);
+    drop(pool);
+
+    let pool = crate::Pool::open(&[path], Limits::default())?;
+    let service = pool.offline_user_objects();
+    assert_outcome(
+        &pool,
+        service
+            .publication()
+            .unwrap()
+            .put_object_once(&resumable, &mut large.as_slice())?,
+    )?;
+    let replay = service
+        .publication()
+        .unwrap()
+        .put_object_once(&resumable, &mut large.as_slice())?;
+    assert!(matches!(replay, PutOutcome::Replayed { .. }));
     Ok(())
 }

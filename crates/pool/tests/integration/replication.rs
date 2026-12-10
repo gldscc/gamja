@@ -97,13 +97,10 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     let block_data = vec![0xB1; 2 * SECTOR_BYTES];
     p.rt.block_owner(shard).write(access, 0, &block_data)?;
     let s3_data = b"replicated-s3-object-payload-v1";
-    let obj_p = p.rt.user_objects().put_object_bytes(
-        S3_DS,
-        "alpha",
-        s3_data,
-        ObjectCondition::Missing,
-        b"meta",
-    )?;
+    let obj_p =
+        p.rt.user_objects()
+            .put_object_bytes(S3_DS, "alpha", s3_data, ObjectCondition::Missing, b"meta")?
+            .into_info();
     let file_data = vec![0xF2; BLOCK_BYTES];
     assert_eq!(
         p.rt.filesystem(FILES_DS, false)?
@@ -125,13 +122,16 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     f2.peer.set_delay_ms(400);
     f2.peer.set_offline(false);
     let slow_start = Instant::now();
-    let obj_p2 = p.rt.user_objects().put_object_bytes(
-        S3_DS,
-        "beta",
-        b"after-recovery",
-        ObjectCondition::Missing,
-        &[],
-    )?;
+    let obj_p2 =
+        p.rt.user_objects()
+            .put_object_bytes(
+                S3_DS,
+                "beta",
+                b"after-recovery",
+                ObjectCondition::Missing,
+                &[],
+            )?
+            .into_info();
     assert!(slow_start.elapsed() < Duration::from_millis(350));
     f2.peer.set_delay_ms(0);
 
@@ -357,7 +357,8 @@ fn tier1_fetch_log_catchup_after_restart_and_bounded_pruning_fail_closed() -> Re
             format!("payload-{i:02}").as_bytes(),
             ObjectCondition::Missing,
             &[],
-        )?;
+        )?
+        .into_info();
     }
     let batch = p.rt.checkpoint_batch_limit();
     while p.rt.checkpoint(batch)? != 0 {}

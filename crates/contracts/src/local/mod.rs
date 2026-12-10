@@ -73,8 +73,13 @@ impl<T: BlobPort + ?Sized> BlobPort for Arc<T> {
     fn supports_coalesced_reads(&self) -> bool {
         (**self).supports_coalesced_reads()
     }
-    fn prepare(&self, d: DatasetId, o: OperationId, r: &mut dyn Read) -> Result<PreparedReceipt> {
-        (**self).prepare(d, o, r)
+    fn prepare_with_size(
+        &self,
+        d: DatasetId,
+        o: OperationId,
+        r: &mut dyn Read,
+    ) -> Result<crate::PreparedBlob> {
+        (**self).prepare_with_size(d, o, r)
     }
     fn read_range(&self, r: &PreparedReceipt, o: u64, n: u64, w: &mut dyn Write) -> Result<()> {
         (**self).read_range(r, o, n, w)

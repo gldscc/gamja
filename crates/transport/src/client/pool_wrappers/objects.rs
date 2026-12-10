@@ -59,7 +59,7 @@ impl ObjectService for PooledObjectClient {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.client_for_dataset(dataset)?
             .put_object(dataset, key, input, condition, metadata)
     }
@@ -71,7 +71,7 @@ impl ObjectService for PooledObjectClient {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.client_for_dataset(dataset)?
             .put_object_bytes(dataset, key, input, condition, metadata)
     }
@@ -168,7 +168,7 @@ impl ObjectPublication for PooledObjectClient {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.client_for_dataset(request.dataset_id)?
             .put_object_once(request, input)
     }

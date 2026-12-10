@@ -37,7 +37,7 @@ impl PreparingPut for OutboxPreparingPut {
         self: Box<Self>,
         put: VerifiedPut,
         worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         let Self {
             inner,
             emitter,
@@ -46,7 +46,7 @@ impl PreparingPut for OutboxPreparingPut {
         } = *self;
         Box::pin(async move {
             let info = inner.publish(put, worker).await?;
-            emitter.try_emit_put(dataset, &key, &info);
+            emitter.try_emit_put(dataset, &key, info.info());
             Ok(info)
         })
     }
@@ -72,11 +72,11 @@ impl ObjectService for OutboxObjectService {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let info = self
             .inner
             .put_object(dataset, key, input, condition, metadata)?;
-        self.emitter.try_emit_put(dataset, key, &info);
+        self.emitter.try_emit_put(dataset, key, info.info());
         Ok(info)
     }
 
@@ -106,11 +106,11 @@ impl ObjectService for OutboxObjectService {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let info = self
             .inner
             .put_object_bytes(dataset, key, input, condition, metadata)?;
-        self.emitter.try_emit_put(dataset, key, &info);
+        self.emitter.try_emit_put(dataset, key, info.info());
         Ok(info)
     }
 
@@ -121,11 +121,11 @@ impl ObjectService for OutboxObjectService {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let info = self
             .inner
             .put_verified_buffered(dataset, key, input, condition, metadata)?;
-        self.emitter.try_emit_put(dataset, key, &info);
+        self.emitter.try_emit_put(dataset, key, info.info());
         Ok(info)
     }
 
@@ -151,7 +151,7 @@ impl ObjectPublication for OutboxObjectService {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let pub_svc = self
             .inner
             .publication()
@@ -160,7 +160,7 @@ impl ObjectPublication for OutboxObjectService {
             ))?;
         let info = pub_svc.put_object_once(request, input)?;
         self.emitter
-            .try_emit_put(request.dataset_id, &request.key, &info);
+            .try_emit_put(request.dataset_id, &request.key, info.info());
         Ok(info)
     }
 

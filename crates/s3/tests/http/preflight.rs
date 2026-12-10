@@ -350,7 +350,7 @@ async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak()
             _: &mut dyn Read,
             _: ObjectCondition,
             _: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             Err(Error::NotFound)
         }
         fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {

@@ -29,12 +29,12 @@ impl TestBlob {
 }
 #[allow(clippy::disallowed_methods)]
 impl BlobPort for TestBlob {
-    fn prepare(
+    fn prepare_with_size(
         &self,
         d: DatasetId,
         o: OperationId,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+    ) -> Result<contracts::PreparedBlob> {
         let mut data = Vec::new();
         input.read_to_end(&mut data)?;
         let (h, len, p) = (
@@ -46,11 +46,14 @@ impl BlobPort for TestBlob {
             if ex.len() < 33 || ex[0] == 2 || ex[1..33] != h.0 || (ex.len() - 33) as u64 != len {
                 return Err(Error::Conflict("prepare".into()));
             }
-            return Ok(PreparedReceipt {
-                dataset_id: d,
-                operation_id: o,
-                content_hash: h,
-                logical_bytes: len,
+            return Ok(contracts::PreparedBlob {
+                receipt: PreparedReceipt {
+                    dataset_id: d,
+                    operation_id: o,
+                    content_hash: h,
+                    logical_bytes: len,
+                },
+                stored_bytes: len,
             });
         }
         let mut raw = Vec::with_capacity(33 + data.len());
@@ -58,11 +61,14 @@ impl BlobPort for TestBlob {
         raw.extend_from_slice(&h.0);
         raw.extend_from_slice(&data);
         self.put(&p, &raw)?;
-        Ok(PreparedReceipt {
-            dataset_id: d,
-            operation_id: o,
-            content_hash: h,
-            logical_bytes: len,
+        Ok(contracts::PreparedBlob {
+            receipt: PreparedReceipt {
+                dataset_id: d,
+                operation_id: o,
+                content_hash: h,
+                logical_bytes: len,
+            },
+            stored_bytes: len,
         })
     }
     fn read_range(

@@ -53,13 +53,16 @@ fn online_gc_preserves_live_prepared_pending_and_shared_bodies_and_guards_corrup
             )?;
             pool.user_objects()
                 .delete_object(DatasetId(1), "dead", ObjectCondition::Any)?;
-            object = pool.user_objects().put_object(
-                DatasetId(1),
-                "current",
-                &mut Cursor::new(&current),
-                ObjectCondition::Missing,
-                &[],
-            )?;
+            object = pool
+                .user_objects()
+                .put_object(
+                    DatasetId(1),
+                    "current",
+                    &mut Cursor::new(&current),
+                    ObjectCondition::Missing,
+                    &[],
+                )?
+                .into_info();
             shared = clone_object(&pool, &object, "shared-current");
             assert!(
                 native::Stage::decode(
@@ -129,23 +132,27 @@ fn online_gc_preserves_live_prepared_pending_and_shared_bodies_and_guards_corrup
         {
             let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
             let objs = pool.user_objects();
-            let source = objs.put_object(
-                ds,
-                "source",
-                &mut Cursor::new(&expected),
-                ObjectCondition::Missing,
-                &[],
-            )?;
+            let source = objs
+                .put_object(
+                    ds,
+                    "source",
+                    &mut Cursor::new(&expected),
+                    ObjectCondition::Missing,
+                    &[],
+                )?
+                .into_info();
             first = clone_object(&pool, &source, "first");
             second = clone_object(&pool, &first, "second");
             canonical = native::ManifestId(object_receipt(&source).operation_id.0);
-            let src8 = objs.put_object(
-                DatasetId(8),
-                "source",
-                &mut Cursor::new(&expected),
-                ObjectCondition::Missing,
-                &[],
-            )?;
+            let src8 = objs
+                .put_object(
+                    DatasetId(8),
+                    "source",
+                    &mut Cursor::new(&expected),
+                    ObjectCondition::Missing,
+                    &[],
+                )?
+                .into_info();
             other = clone_object(&pool, &src8, "other");
             objs.delete_object(ds, "source", ObjectCondition::Any)?;
             assert!(run_online_gc(&pool)?.ran);
@@ -202,13 +209,16 @@ fn online_gc_preserves_live_prepared_pending_and_shared_bodies_and_guards_corrup
         let object;
         {
             let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
-            let src = pool.user_objects().put_object(
-                DatasetId(7),
-                "source",
-                &mut Cursor::new(pattern_bytes(1024 * 1024, 92)),
-                ObjectCondition::Missing,
-                &[],
-            )?;
+            let src = pool
+                .user_objects()
+                .put_object(
+                    DatasetId(7),
+                    "source",
+                    &mut Cursor::new(pattern_bytes(1024 * 1024, 92)),
+                    ObjectCondition::Missing,
+                    &[],
+                )?
+                .into_info();
             object = clone_object(&pool, &src, "clone");
             let id = native::ManifestId(object_receipt(&src).operation_id.0);
             let header = native::shared_manifest(DatasetId(7), id);
@@ -359,7 +369,7 @@ fn online_gc_preserves_mixed_live_block_files_and_object_lanes_across_reopen() -
                 pub_.commit_batch(&mut records, |_, p, record| {
                     ctx.project(&shared.objects, p, record)
                 })
-                .and_then(|_| ctx.take_object())
+                .and_then(|_| ctx.take_object().map(model::PutOutcome::into_info))
             });
         BatchOutcomes::single((rec, out))
     };
@@ -533,7 +543,8 @@ fn online_gc_protects_live_out_of_line_rows_across_reopen_and_reclaims_once_dele
         &mut Cursor::new(&obj_payload),
         ObjectCondition::Missing,
         &[],
-    )?;
+    )?
+    .into_info();
     pool.raw_store().seal_active_data_segments()?;
     assert!(run_online_gc(&pool)?.ran);
     drop(objs);
@@ -668,25 +679,30 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
         &mut Cursor::new(&live_data),
         ObjectCondition::Missing,
         &[],
-    )?;
-    let clone_src = objs.put_object(
-        DatasetId(1),
-        "clone-src",
-        &mut Cursor::new(&shared_data),
-        ObjectCondition::Missing,
-        &[],
-    )?;
+    )?
+    .into_info();
+    let clone_src = objs
+        .put_object(
+            DatasetId(1),
+            "clone-src",
+            &mut Cursor::new(&shared_data),
+            ObjectCondition::Missing,
+            &[],
+        )?
+        .into_info();
     let _cloned = clone_object(&pool, &clone_src, "cloned");
     objs.delete_object(DatasetId(1), "clone-src", ObjectCondition::Any)?;
 
     // Base object created before branch, then deleted on main (retained via branch pin).
-    let base_pinned = objs.put_object(
-        DatasetId(1),
-        "base-pinned",
-        &mut Cursor::new(&base_pinned_data),
-        ObjectCondition::Missing,
-        &[],
-    )?;
+    let base_pinned = objs
+        .put_object(
+            DatasetId(1),
+            "base-pinned",
+            &mut Cursor::new(&base_pinned_data),
+            ObjectCondition::Missing,
+            &[],
+        )?
+        .into_info();
     let _ = base_pinned;
 
     // 2. Prepared and Aborted blob stages.
@@ -731,7 +747,8 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
         &mut Cursor::new(&dead_data),
         ObjectCondition::Missing,
         &[],
-    )?;
+    )?
+    .into_info();
     objs.delete_object(DatasetId(1), "dead-unshared", ObjectCondition::Any)?;
 
     let branch_rcpt = pool.blob().prepare(

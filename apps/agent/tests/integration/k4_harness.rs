@@ -567,7 +567,8 @@ fn wave18c_k4_agent_object_branch_retire_failover_and_zero_residual() -> Result<
                 &payload,
                 ObjectCondition::Missing,
                 b"",
-            )?;
+            )?
+            .into_info();
 
             let bid = BranchId::parse(format!("feat/w18c-zr-s{shard_id}"))?;
             match br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
@@ -590,7 +591,8 @@ fn wave18c_k4_agent_object_branch_retire_failover_and_zero_residual() -> Result<
                 &deterministic_payload(32 * 1024, 0x90 + shard_id as u8),
                 ObjectCondition::Missing,
                 b"",
-            )?;
+            )?
+            .into_info();
             branch_ids.push(bid);
         }
 

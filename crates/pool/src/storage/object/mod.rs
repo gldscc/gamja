@@ -22,7 +22,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
         params: ObjectCommitParams<'_>,
         input: &mut dyn Read,
         commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<ObjectCommit>,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let ObjectCommitParams {
             dataset,
             key,
@@ -96,15 +96,19 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
             &UploadRequest,
             &PreparedReceipt,
         ) -> Result<ObjectCommit>,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let publication = self.metadata.publication_metadata();
         if let Some(object) = publication.lookup_publication(request)? {
-            return Ok(object.replayed());
+            return Ok(PutOutcome::Replayed {
+                info: object.replayed(),
+            });
         }
         let upload = reserve(publication)?;
         // Check again after reservation: another writer may already have completed this identity.
         if let Some(object) = publication.lookup_publication(request)? {
-            return Ok(object.replayed());
+            return Ok(PutOutcome::Replayed {
+                info: object.replayed(),
+            });
         }
         let outcome = self.upload_committing(&upload, input, |receipt| {
             commit(publication, &upload, receipt)
@@ -168,7 +172,7 @@ where
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         contracts::object_meta::validate_application_metadata(metadata)?;
         let current = match self.head_object(dataset, key) {
             Ok(object) => Some(object),
@@ -268,7 +272,7 @@ where
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_object_once_committing(
             request,
             input,

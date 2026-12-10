@@ -73,7 +73,7 @@ impl PreparingPut for QuotaPreparingPut {
         self: Box<Self>,
         put: VerifiedPut,
         worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         let Self {
             inner,
             objects,
@@ -108,7 +108,7 @@ impl PreparingPut for QuotaPreparingPut {
             quota.record_delta(
                 dataset,
                 &scopes,
-                signed_delta(info.size, prev_size),
+                signed_delta(info.info().size, prev_size),
                 reservation,
             );
             Ok(info)
@@ -148,15 +148,15 @@ impl QuotaObjectService {
         )
     }
 
-    fn admit_buffered_and_commit(
+    fn admit_buffered_and_commit<T: AsRef<ObjectInfo>>(
         &self,
         _target: super::targets::TargetGuard,
         dataset: DatasetId,
         key: &str,
         new_bytes: u64,
         condition: ObjectCondition,
-        commit: impl FnOnce() -> Result<ObjectInfo>,
-    ) -> Result<ObjectInfo> {
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, condition, !scopes.is_empty());
         let net_add = new_bytes.saturating_sub(prev_size);
@@ -167,7 +167,7 @@ impl QuotaObjectService {
         self.quota.record_delta(
             dataset,
             &scopes,
-            signed_delta(info.size, prev_size),
+            signed_delta(info.as_ref().size, prev_size),
             reservation,
         );
         Ok(info)
@@ -182,17 +182,19 @@ impl QuotaObjectService {
         scopes: &[QuotaScope],
         prev_size: u64,
         reservation: QuotaReservation,
-        result: Result<ObjectInfo>,
+        result: Result<model::PutOutcome>,
         exceeded: Option<Error>,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         match result {
             Ok(info) => {
-                self.quota.record_delta(
-                    dataset,
-                    scopes,
-                    signed_delta(info.size, prev_size),
-                    reservation,
-                );
+                if !matches!(info, model::PutOutcome::Replayed { .. }) {
+                    self.quota.record_delta(
+                        dataset,
+                        scopes,
+                        signed_delta(info.info().size, prev_size),
+                        reservation,
+                    );
+                }
                 Ok(info)
             }
             Err(err) => Err(exceeded.unwrap_or(err)),
@@ -219,7 +221,7 @@ impl ObjectService for QuotaObjectService {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let _target = self.quota.object_targets.lock(dataset, &[key]);
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, condition, !scopes.is_empty());
@@ -228,7 +230,7 @@ impl ObjectService for QuotaObjectService {
                 .inner
                 .put_object(dataset, key, input, condition, metadata)?;
             self.quota
-                .record_dataset_delta(dataset, signed_delta(info.size, prev_size));
+                .record_dataset_delta(dataset, signed_delta(info.info().size, prev_size));
             return Ok(info);
         }
         let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
@@ -281,7 +283,7 @@ impl ObjectService for QuotaObjectService {
         input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.admit_buffered_and_commit(
             self.quota.object_targets.lock(dataset, &[key]),
             dataset,
@@ -302,7 +304,7 @@ impl ObjectService for QuotaObjectService {
         input: VerifiedBufferedPut,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let len = input.as_slice().len() as u64;
         self.admit_buffered_and_commit(
             self.quota.object_targets.lock(dataset, &[key]),
@@ -463,7 +465,7 @@ impl ObjectPublication for QuotaObjectService {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let pub_svc = self
             .inner
             .publication()
@@ -471,15 +473,19 @@ impl ObjectPublication for QuotaObjectService {
         let dataset = request.dataset_id;
         let _target = self.quota.object_targets.lock(dataset, &[&request.key]);
         if let Some(existing) = pub_svc.lookup_publication(request)? {
-            return Ok(existing.replayed());
+            return Ok(model::PutOutcome::Replayed {
+                info: existing.replayed(),
+            });
         }
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size =
             self.existing_size(dataset, &request.key, request.condition, !scopes.is_empty());
         if scopes.is_empty() {
             let info = pub_svc.put_object_once(request, input)?;
-            self.quota
-                .record_dataset_delta(dataset, signed_delta(info.size, prev_size));
+            if !matches!(info, model::PutOutcome::Replayed { .. }) {
+                self.quota
+                    .record_dataset_delta(dataset, signed_delta(info.info().size, prev_size));
+            }
             return Ok(info);
         }
         let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;

@@ -47,7 +47,7 @@ impl ObjectService for Failing {
         _: &mut dyn Read,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         Err(Error::Unauthorized)
     }
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, out: &mut dyn Write) -> Result<()> {

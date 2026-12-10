@@ -139,7 +139,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         input: &mut dyn Read,
         condition: ObjectCondition,
         application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.check_dataset(dataset)?;
         self.replace(key, input, condition, application_metadata)
     }
@@ -225,10 +225,12 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> ObjectPublicatio
         &self,
         request: &model::PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.check_dataset(request.dataset_id)?;
         if let Some(object) = self.lookup_publication(request)? {
-            return Ok(object.replayed());
+            return Ok(model::PutOutcome::Replayed {
+                info: object.replayed(),
+            });
         }
         let (parent, name) = self.resolve_parent(&request.key, true)?;
         let condition = self.entry_condition(&request.key, request.condition)?;

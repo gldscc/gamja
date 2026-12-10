@@ -664,7 +664,7 @@ impl SharedViewsHarness {
                             }
                             Context::Files(..) => Ok(()),
                             Context::S3(c) => c.take_object().map(|o| {
-                                *s3_version = Some(o.version);
+                                *s3_version = Some(o.info().version);
                             }),
                         },
                         Err(e) => Err(Error::OutcomeUnknown(e.to_string().into())),

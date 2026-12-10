@@ -306,7 +306,7 @@ mod tests {
             _: &mut dyn Read,
             _: ObjectCondition,
             _: &[u8],
-        ) -> ModelResult<ObjectInfo> {
+        ) -> ModelResult<model::PutOutcome> {
             Err(Error::NotFound)
         }
 

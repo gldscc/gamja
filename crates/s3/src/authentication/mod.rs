@@ -656,7 +656,7 @@ mod tests {
             _: &mut dyn std::io::Read,
             _: model::ObjectCondition,
             _: &[u8],
-        ) -> model::Result<model::ObjectInfo> {
+        ) -> model::Result<model::PutOutcome> {
             Err(model::Error::NotFound)
         }
         fn get_range(

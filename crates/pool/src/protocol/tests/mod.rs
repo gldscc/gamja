@@ -54,7 +54,7 @@ impl PreparingPut for SpyPreparingPut {
         self: Box<Self>,
         put: VerifiedPut,
         _worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         let Self {
             dataset,
             return_key,
@@ -63,12 +63,18 @@ impl PreparingPut for SpyPreparingPut {
         } = *self;
         Box::pin(async move {
             published.fetch_add(1, Ordering::SeqCst);
-            Ok(object_info(
-                dataset,
-                return_key,
-                fed_bytes.load(Ordering::SeqCst) as u64,
-                put.metadata,
-            ))
+            {
+                let info = object_info(
+                    dataset,
+                    return_key,
+                    fed_bytes.load(Ordering::SeqCst) as u64,
+                    put.metadata,
+                );
+                Ok(model::PutOutcome::Committed {
+                    stored_bytes: info.size,
+                    info,
+                })
+            }
         })
     }
 }
@@ -233,16 +239,22 @@ impl ObjectService for SpyObjects {
         input: &mut dyn Read,
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_object_calls.fetch_add(1, Ordering::SeqCst);
         let mut buf = Vec::new();
         input.read_to_end(&mut buf)?;
-        Ok(object_info(
-            dataset,
-            self.result_key(key),
-            buf.len() as u64,
-            metadata.to_vec(),
-        ))
+        {
+            let info = object_info(
+                dataset,
+                self.result_key(key),
+                buf.len() as u64,
+                metadata.to_vec(),
+            );
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
 
     fn put_object_bytes(
@@ -252,14 +264,20 @@ impl ObjectService for SpyObjects {
         input: &[u8],
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_bytes_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(object_info(
-            dataset,
-            self.result_key(key),
-            input.len() as u64,
-            metadata.to_vec(),
-        ))
+        {
+            let info = object_info(
+                dataset,
+                self.result_key(key),
+                input.len() as u64,
+                metadata.to_vec(),
+            );
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
 
     fn put_verified_buffered(
@@ -269,7 +287,7 @@ impl ObjectService for SpyObjects {
         input: VerifiedBufferedPut,
         _: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.put_buffered_calls.fetch_add(1, Ordering::SeqCst);
         if let SpyMode::Buffered { token, .. } = self.mode
             && input
@@ -278,12 +296,18 @@ impl ObjectService for SpyObjects {
         {
             self.reservation_matched.store(true, Ordering::SeqCst);
         }
-        Ok(object_info(
-            dataset,
-            self.result_key(key),
-            input.as_slice().len() as u64,
-            metadata.to_vec(),
-        ))
+        {
+            let info = object_info(
+                dataset,
+                self.result_key(key),
+                input.as_slice().len() as u64,
+                metadata.to_vec(),
+            );
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
 
     fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
@@ -356,7 +380,8 @@ fn scoped_put_object_bytes_and_verified_buffered_forward_natively() {
             ObjectCondition::Any,
             b"m1",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(by_slice.key, "slice.bin");
     assert_eq!(spy.put_bytes_calls.load(Ordering::SeqCst), 1);
     assert_eq!(spy.put_object_calls.load(Ordering::SeqCst), 0);
@@ -371,7 +396,8 @@ fn scoped_put_object_bytes_and_verified_buffered_forward_natively() {
             ObjectCondition::Missing,
             b"m2",
         )
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(by_buf.key, "buf.bin");
     assert_eq!(spy.put_buffered_calls.load(Ordering::SeqCst), 1);
     assert_eq!(spy.put_bytes_calls.load(Ordering::SeqCst), 1);
@@ -400,7 +426,7 @@ fn scoped_prepare_put_ingest_translates_descriptor_and_rejects_escape() {
         &NoopWorker,
     ))
     .unwrap();
-    assert_eq!(obj.key, "stream.bin");
+    assert_eq!(obj.info().key, "stream.bin");
     assert_eq!(ok_spy.ingest_fed_bytes.load(Ordering::SeqCst), 10);
     assert_eq!(ok_spy.ingest_published.load(Ordering::SeqCst), 1);
 

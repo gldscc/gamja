@@ -334,6 +334,7 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
                     Some(&fa),
                 )
                 .unwrap()
+                .info()
                 .mutation
         };
         assert_eq!(
@@ -530,14 +531,14 @@ fn rename_object_branch_is_metadata_only_zero_copy() {
         read_range_calls: AtomicUsize,
     }
     impl BlobPort for CountingBlob {
-        fn prepare(
+        fn prepare_with_size(
             &self,
             ds: DatasetId,
             op: OperationId,
             r: &mut dyn Read,
-        ) -> Result<PreparedReceipt> {
+        ) -> Result<contracts::PreparedBlob> {
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.prepare(ds, op, r)
+            self.inner.prepare_with_size(ds, op, r)
         }
         fn read_range(
             &self,
@@ -874,7 +875,7 @@ fn inherited_main_blob_range_reads_enforce_admission_and_approval_journal() {
             input: &mut dyn Read,
             _condition: ObjectCondition,
             application_metadata: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             self.check_admission()?;
             let mut data = Vec::new();
             input.read_to_end(&mut data)?;
@@ -901,7 +902,10 @@ fn inherited_main_blob_range_reads_enforce_admission_and_approval_journal() {
                 .lock()
                 .unwrap()
                 .insert((dataset, key.to_owned()), info.clone());
-            Ok(info)
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
         }
 
         fn get_range(
@@ -1132,7 +1136,7 @@ fn filesystem_backed_branch_blob_read_holds_admission_lease_through_copy() {
             input: &mut dyn Read,
             condition: ObjectCondition,
             application_metadata: &[u8],
-        ) -> Result<ObjectInfo> {
+        ) -> Result<model::PutOutcome> {
             let _lease = self.enter()?;
             self.inner
                 .put_object(dataset, key, input, condition, application_metadata)

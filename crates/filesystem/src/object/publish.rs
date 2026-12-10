@@ -47,7 +47,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     ChunkId::from_bytes(&[]),
                 ))
             }
-            StagedContent::SingleIntent { intent, receipt } => {
+            StagedContent::SingleIntent {
+                intent, receipt, ..
+            } => {
                 if tx
                     .open_table(PREPARING)
                     .map_err(backend)?
@@ -67,7 +69,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     receipt.content_hash,
                 ))
             }
-            StagedContent::MultiBlock { inode, hash } => {
+            StagedContent::MultiBlock { inode, hash, .. } => {
                 tx.open_table(STAGES)
                     .map_err(backend)?
                     .remove(*inode)
@@ -174,8 +176,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .map_err(backend)?;
                 let attributes = node.attrs;
                 let result = if let Some(request) = publication {
-                    super::StageOutcome::Published(
-                        super::ledger::commit_in(
+                    super::StageOutcome::Published {
+                        info: super::ledger::commit_in(
                             &tx,
                             self.export_id()?,
                             request,
@@ -183,9 +185,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             hash,
                         )?
                         .with_mutation(mutation),
-                    )
+                        stored_bytes: staged.stored_bytes(),
+                    }
                 } else {
-                    super::StageOutcome::New(attributes, hash, mutation)
+                    super::StageOutcome::New(attributes, hash, mutation, staged.stored_bytes())
                 };
                 tx.commit().map_err(uncertain)?;
                 (old_id, result)

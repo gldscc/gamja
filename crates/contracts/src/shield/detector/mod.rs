@@ -7,8 +7,7 @@ mod slots;
 mod tests;
 
 pub use signatures::{
-    COMPRESS_SAMPLE_BYTES, PRECOMPRESSED_EXTENSIONS, estimate_compressed_bytes,
-    is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
+    PRECOMPRESSED_EXTENSIONS, is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
 };
 
 use super::types::{RansomwareAlertPayload, ShieldPolicy};
@@ -166,6 +165,21 @@ impl ShieldDetector {
     /// Number of active `(principal, bucket)` sliding-window slots currently claimed.
     pub fn active_slot_count(&self) -> usize {
         self.buckets.iter().map(SlotBucket::occupied_count).sum()
+    }
+
+    /// Snapshot the active sliding-window `(burst_ops, raw_bytes, compressed_bytes)` for
+    /// `(principal, bucket)` at `now_ms`.
+    pub fn observed_window_totals(
+        &self,
+        principal: &str,
+        bucket: &str,
+        now_ms: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let tag = hash_principal_bucket(principal, bucket);
+        let window_ms = self.window_ms.load(Ordering::Relaxed);
+        slots::with_active_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
+            Some((slot.burst_ops, slot.raw_bytes, slot.compressed_bytes))
+        })
     }
 
     /// Record an object deletion in the `(principal, bucket)` sliding window.

@@ -14,11 +14,24 @@ pub(super) enum StagedContent {
     SingleIntent {
         intent: [u8; 24],
         receipt: ::model::PreparedReceipt,
+        stored_bytes: u64,
     },
     MultiBlock {
         inode: u64,
         hash: ChunkId,
+        stored_bytes: u64,
     },
+}
+
+impl StagedContent {
+    pub(super) fn stored_bytes(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::SingleIntent { stored_bytes, .. } | Self::MultiBlock { stored_bytes, .. } => {
+                *stored_bytes
+            }
+        }
+    }
 }
 
 pub(super) fn new_file_node(
@@ -156,6 +169,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     /// Publish `input` at `parent/name`, reporting whether it created or replaced the entry.
+    /// Files protocol callers do not need the stored payload total.
     pub fn replace_object(
         &self,
         parent: u64,
@@ -164,11 +178,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         condition: EntryCondition,
         metadata: &[u8],
     ) -> Result<(FileAttributes, ChunkId, ObjectMutation)> {
+        self.replace_object_with_size(parent, name, input, condition, metadata)
+            .map(|(attrs, hash, mutation, _)| (attrs, hash, mutation))
+    }
+    pub fn replace_object_with_size(
+        &self,
+        parent: u64,
+        name: &str,
+        input: &mut dyn Read,
+        condition: EntryCondition,
+        metadata: &[u8],
+    ) -> Result<(FileAttributes, ChunkId, ObjectMutation, u64)> {
         match self.replace_staged(parent, name, input, condition, metadata, (None, None))? {
-            super::StageOutcome::New(attributes, hash, mutation) => {
-                Ok((attributes, hash, mutation))
+            super::StageOutcome::New(attributes, hash, mutation, stored_bytes) => {
+                Ok((attributes, hash, mutation, stored_bytes))
             }
-            super::StageOutcome::Replay(_) | super::StageOutcome::Published(_) => {
+            super::StageOutcome::Replay(_) | super::StageOutcome::Published { .. } => {
                 Err(corrupt("unexpected ordinary publication replay"))
             }
         }
@@ -191,7 +216,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             metadata,
             (None, Some(properties)),
         )? {
-            super::StageOutcome::New(a, h, _) => Ok((a, h)),
+            super::StageOutcome::New(a, h, _, _) => Ok((a, h)),
             _ => Err(corrupt("unexpected property publication replay")),
         }
     }
@@ -202,9 +227,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &mut dyn Read,
         condition: EntryCondition,
         request: &::model::PublicationRequest,
-    ) -> Result<::model::ObjectInfo> {
+    ) -> Result<::model::PutOutcome> {
         if let Some(object) = self.reserve_object_publication(request)? {
-            return Ok(object.replayed());
+            return Ok(::model::PutOutcome::Replayed {
+                info: object.replayed(),
+            });
         }
         match self.replace_staged(
             parent,
@@ -215,8 +242,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             (Some(request), None),
         )? {
             super::StageOutcome::New(..) => Err(corrupt("publication ledger result missing")),
-            super::StageOutcome::Replay(object) | super::StageOutcome::Published(object) => {
-                Ok(object)
+            super::StageOutcome::Replay(info) => Ok(::model::PutOutcome::Replayed { info }),
+            super::StageOutcome::Published { info, stored_bytes } => {
+                Ok(::model::PutOutcome::Committed { info, stored_bytes })
             }
         }
     }
@@ -262,7 +290,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             self.cleanup_staged(&staged);
                         }
                     }
-                    super::StageOutcome::New(..) | super::StageOutcome::Published(..) => {
+                    super::StageOutcome::New(..) | super::StageOutcome::Published { .. } => {
                         if let StagedContent::SingleIntent { receipt, .. } = &staged {
                             let _ = self.finalize(receipt);
                         }
@@ -307,18 +335,23 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &mut dyn Read,
     ) -> Result<StagedContent> {
         let (operation, intent) = self.prepare_stage_intent()?;
-        let receipt = match writer.prepare_stream(self.dataset, operation, input) {
+        let prepared = match writer.prepare_stream(self.dataset, operation, input) {
             Ok(receipt) => receipt,
             Err(error) => {
                 let _ = self.abort_intent(&intent);
                 return Err(error);
             }
         };
+        let receipt = prepared.receipt;
         if receipt.dataset_id != self.dataset || receipt.operation_id != operation {
             let _ = self.abort_intent(&intent);
             return Err(corrupt("Blob returned a mismatched base extent"));
         }
-        Ok(StagedContent::SingleIntent { intent, receipt })
+        Ok(StagedContent::SingleIntent {
+            intent,
+            receipt,
+            stored_bytes: prepared.stored_bytes,
+        })
     }
 
     fn prepare_stage_intent(&self) -> Result<(::model::OperationId, [u8; 24])> {
@@ -346,17 +379,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     fn stage_single_block(&self, bytes: &[u8]) -> Result<StagedContent> {
         let expected_hash = ChunkId::from_bytes(bytes);
         let (operation, intent) = self.prepare_stage_intent()?;
-        let receipt =
-            match self
-                .blob
-                .prepare(self.dataset, operation, &mut std::io::Cursor::new(bytes))
-            {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    let _ = self.abort_intent(&intent);
-                    return Err(error.into());
-                }
-            };
+        let prepared = match self.blob.prepare_with_size(
+            self.dataset,
+            operation,
+            &mut std::io::Cursor::new(bytes),
+        ) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let _ = self.abort_intent(&intent);
+                return Err(error.into());
+            }
+        };
+        let receipt = prepared.receipt;
         if receipt.dataset_id != self.dataset
             || receipt.operation_id != operation
             || receipt.logical_bytes != bytes.len() as u64
@@ -365,7 +399,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let _ = self.abort_intent(&intent);
             return Err(corrupt("Blob prepared a mismatched filesystem block"));
         }
-        Ok(StagedContent::SingleIntent { intent, receipt })
+        Ok(StagedContent::SingleIntent {
+            intent,
+            receipt,
+            stored_bytes: prepared.stored_bytes,
+        })
     }
 
     fn stage_via_blocks(&self, input: &mut dyn Read) -> Result<StagedContent> {
@@ -383,15 +421,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let inode = self.begin_stage()?;
         let mut hash = blake3::Hasher::new();
         let mut offset = 0u64;
+        let mut stored_bytes = 0u64;
         let staged = (|| -> Result<()> {
-            self.write_internal(inode, offset, &buffer[..first_len], true)?;
+            stored_bytes += self.write_stage_block(inode, offset, &buffer[..first_len])?;
             hash.update(&buffer[..first_len]);
             offset = first_len as u64;
 
             buffer[0] = next_byte[0];
             let rest = read_full_chunk(input, &mut buffer[1..])?;
             let second_len = 1 + rest;
-            self.write_internal(inode, offset, &buffer[..second_len], true)?;
+            stored_bytes += self.write_stage_block(inode, offset, &buffer[..second_len])?;
             hash.update(&buffer[..second_len]);
             offset = offset
                 .checked_add(second_len as u64)
@@ -402,7 +441,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 if length == 0 {
                     break;
                 }
-                self.write_internal(inode, offset, &buffer[..length], true)?;
+                stored_bytes += self.write_stage_block(inode, offset, &buffer[..length])?;
                 hash.update(&buffer[..length]);
                 offset = offset.checked_add(length as u64).ok_or(Error::Invalid)?;
             }
@@ -415,6 +454,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(StagedContent::MultiBlock {
             inode,
             hash: ChunkId(*hash.finalize().as_bytes()),
+            stored_bytes,
         })
     }
 }
@@ -478,13 +518,13 @@ mod tests {
     }
 
     impl BlobPort for StreamAtomicBlob {
-        fn prepare(
+        fn prepare_with_size(
             &self,
             dataset: DatasetId,
             operation: OperationId,
             input: &mut dyn Read,
-        ) -> ::model::Result<PreparedReceipt> {
-            self.0.prepare(dataset, operation, input)
+        ) -> ::model::Result<contracts::PreparedBlob> {
+            self.0.prepare_with_size(dataset, operation, input)
         }
 
         fn read_range(
@@ -512,9 +552,9 @@ mod tests {
             dataset: DatasetId,
             operation: OperationId,
             input: &mut dyn Read,
-        ) -> Result<PreparedReceipt> {
+        ) -> Result<contracts::PreparedBlob> {
             self.0
-                .prepare(dataset, operation, input)
+                .prepare_with_size(dataset, operation, input)
                 .map_err(Error::Storage)
         }
     }
@@ -880,9 +920,11 @@ mod tests {
                 &req,
             )
             .unwrap();
-        assert_eq!(first, replay);
-        assert_eq!(first.mutation, Some(ObjectMutation::Created));
-        assert_eq!(replay.mutation, Some(ObjectMutation::Replayed));
+        assert_eq!(first.info(), replay.info());
+        assert!(matches!(first, ::model::PutOutcome::Committed { .. }));
+        assert_eq!(first.info().mutation, Some(ObjectMutation::Created));
+        assert!(matches!(replay, ::model::PutOutcome::Replayed { .. }));
+        assert_eq!(replay.info().mutation, Some(ObjectMutation::Replayed));
         assert_eq!(
             atomic_fs
                 .lookup_object_publication(&req)
@@ -941,9 +983,10 @@ mod tests {
         let loser = atomic_fs
             .replace_object_once(1, "race.bin", &mut racing, EntryCondition::Missing, &req2)
             .unwrap();
-        assert_eq!(loser.size, b"winner-body".len() as u64);
+        assert_eq!(loser.info().size, b"winner-body".len() as u64);
         // The loser hit the winner's ledger row inside the publishing transaction.
-        assert_eq!(loser.mutation, Some(ObjectMutation::Replayed));
+        assert!(matches!(loser, ::model::PutOutcome::Replayed { .. }));
+        assert_eq!(loser.info().mutation, Some(ObjectMutation::Replayed));
         assert_stage_tables_empty(&atomic_fs);
     }
 }

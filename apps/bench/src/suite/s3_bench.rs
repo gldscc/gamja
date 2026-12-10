@@ -132,10 +132,14 @@ impl ObjectService for BenchMemObjects {
         input: &mut dyn Read,
         _condition: ObjectCondition,
         metadata: &[u8],
-    ) -> model::Result<ObjectInfo> {
+    ) -> model::Result<model::PutOutcome> {
         let mut buf = Vec::new();
         input.read_to_end(&mut buf)?;
         self.store_bytes(dataset, key, Bytes::from(buf), metadata)
+            .map(|info| model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
     }
 
     fn put_object_bytes(
@@ -145,8 +149,12 @@ impl ObjectService for BenchMemObjects {
         input: &[u8],
         _condition: ObjectCondition,
         metadata: &[u8],
-    ) -> model::Result<ObjectInfo> {
+    ) -> model::Result<model::PutOutcome> {
         self.store_bytes(dataset, key, Bytes::copy_from_slice(input), metadata)
+            .map(|info| model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
     }
 
     fn get_range(

@@ -5,9 +5,7 @@ use crate::branch_codec::{
     BranchObjectEntry, encode_deleted_entry, encode_receipt_entry_meta, entry_to_object_info,
 };
 use contracts::branch::{BranchId, BranchSelector};
-use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, PreparedReceipt, Result,
-};
+use model::{DatasetId, Error, ObjectCondition, ObjectMutation, PreparedReceipt, Result};
 use std::io::Read;
 
 pub(super) fn ensure_mutable_branch(sel: &BranchSelector) -> Result<()> {
@@ -34,7 +32,7 @@ impl BranchedObjectService {
         condition: ObjectCondition,
         application_metadata: &[u8],
         selector: Option<&BranchSelector>,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let Some(sel) = resolve_non_main_selector(selector) else {
             return self
                 .inner
@@ -47,7 +45,8 @@ impl BranchedObjectService {
         let okey = validate_branch_key(dataset, key)?;
 
         let op = self.namespace.allocate_operation(dataset)?;
-        let receipt = self.blob.prepare(dataset, op, input)?;
+        let prepared = self.blob.prepare_with_size(dataset, op, input)?;
+        let receipt = prepared.receipt;
         let modified = Some(model::time::now_secs());
         let meta_hdr = encode_receipt_entry_meta(modified, application_metadata)?;
         let mutation =
@@ -57,11 +56,12 @@ impl BranchedObjectService {
             application_metadata: application_metadata.to_vec(),
             receipt,
         };
-        Ok(
-            entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
+        Ok(model::PutOutcome::Committed {
+            info: entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
                 .ok_or(Error::NotFound)?
                 .with_mutation(mutation),
-        )
+            stored_bytes: prepared.stored_bytes,
+        })
     }
 
     pub(super) fn publish_receipt(

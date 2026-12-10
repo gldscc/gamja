@@ -136,7 +136,8 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
                 ObjectCondition::Missing,
                 b"evac-meta",
             )
-            .expect("put_object failed");
+            .expect("put_object failed")
+            .into_info();
         assert_eq!(written.size, payload.len() as u64);
     }
     // Seed out-of-line B+Tree rows (>5.5 MiB) spilling onto member 1 so device evacuation relocates chunks.
@@ -399,7 +400,8 @@ fn device_replace_pre_commit_failures_preserve_active_serving_state() -> Result<
         &mut std::io::Cursor::new(&body[..]),
         ObjectCondition::Missing,
         &[],
-    )?;
+    )?
+    .into_info();
     let head = objs.head_object(ds, "probe.txt")?;
     assert_eq!(read_all(&objs, &head)?, body);
 

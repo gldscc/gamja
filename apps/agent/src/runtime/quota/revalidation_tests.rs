@@ -42,7 +42,7 @@ impl PreparingPut for BufferingPut {
         self: Box<Self>,
         put: VerifiedPut,
         _worker: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         Box::pin(async move {
             self.inner.put_object_bytes(
                 self.dataset,
@@ -67,7 +67,7 @@ impl ObjectService for StagedObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.inner
             .put_object(dataset, key, input, condition, metadata)
     }
@@ -156,7 +156,7 @@ fn publish(put: Box<dyn PreparingPut>, condition: ObjectCondition) -> Result<Obj
         &InlinePutWorker,
     );
     match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => result,
+        Poll::Ready(result) => result.map(model::PutOutcome::into_info),
         Poll::Pending => Err(Error::InvalidArgument(
             "staged publish unexpectedly pending".into(),
         )),
@@ -189,8 +189,10 @@ fn concurrent_same_target_replacements_credit_the_replaced_version_once() -> Res
         fail_publish: AtomicBool::new(false),
     });
     let svc = fx.quota.wrap_objects(hook.clone());
-    svc.put_object_bytes(ds, "base", &[b'b'; 200], ObjectCondition::Missing, b"")?;
-    svc.put_object_bytes(ds, "obj", &[b'o'; 700], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "base", &[b'b'; 200], ObjectCondition::Missing, b"")?
+        .into_info();
+    svc.put_object_bytes(ds, "obj", &[b'o'; 700], ObjectCondition::Missing, b"")?
+        .into_info();
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 900);
 
     // The target stays exclusively held from sampling the replaced size through publication.
@@ -237,7 +239,8 @@ fn concurrent_same_target_replacements_credit_the_replaced_version_once() -> Res
         ObjectCondition::Missing,
         b""
     )));
-    svc.put_object_bytes(ds, "x", &[b'x'; 400], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "x", &[b'x'; 400], ObjectCondition::Missing, b"")?
+        .into_info();
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, HARD);
 
     // Concurrent deletes of one object credit it once.
@@ -280,7 +283,8 @@ fn staged_put_revalidates_its_hold_against_the_active_quota_before_publish() -> 
     fx.quota.sync_from_quotas(&[])?;
     set_hard(&fx, "bucket:staged", HARD)?;
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
-    svc.put_object_bytes(ds, "other", &[b'o'; 500], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "other", &[b'o'; 500], ObjectCondition::Missing, b"")?
+        .into_info();
     assert!(is_exhausted(&publish(recreated, ObjectCondition::Missing)));
     assert!(svc.head_object(ds, "recreated").is_err());
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 500);
@@ -302,19 +306,22 @@ fn soft_warning_ignores_a_pending_hold_that_later_aborts() -> Result<()> {
     let scope = QuotaScope::bucket("pending");
     let ds = fx.dataset;
     let svc = staged_service(&fx);
-    svc.put_object_bytes(ds, "a", &[b'a'; 650], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "a", &[b'a'; 650], ObjectCondition::Missing, b"")?
+        .into_info();
 
     // A separate 200-byte staged put is pending while a 100-byte write commits: committed usage
     // (750) stays below the threshold, so no warning is raised. The staged put then aborts.
     let pending = prepare(&svc, ds, "pending", 200)?;
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 200);
-    svc.put_object_bytes(ds, "b", &[b'b'; 100], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "b", &[b'b'; 100], ObjectCondition::Missing, b"")?
+        .into_info();
     drop(pending);
     assert_eq!(fx.quota.soft_warnings_total(), 0);
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
 
     // This write's own committed growth crosses the threshold.
-    svc.put_object_bytes(ds, "c", &[b'c'; 100], ObjectCondition::Missing, b"")?;
+    svc.put_object_bytes(ds, "c", &[b'c'; 100], ObjectCondition::Missing, b"")?
+        .into_info();
     assert_eq!(fx.quota.soft_warnings_total(), 1);
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, 850);
     Ok(())
@@ -344,7 +351,9 @@ fn concurrent_idempotent_publications_settle_each_receipt_once() -> Result<()> {
             if let Some(ref source) = source {
                 publisher.put_composed_once(&request, domain, std::slice::from_ref(source))
             } else {
-                publisher.put_object_once(&request, &mut body.as_slice())
+                publisher
+                    .put_object_once(&request, &mut body.as_slice())
+                    .map(model::PutOutcome::into_info)
             }
         };
         let start = Barrier::new(8);
@@ -465,7 +474,8 @@ fn staged_prepare_put_and_principal_tenant_scope_enforce_quota() -> Result<()> {
         &vec![b'y'; 60_000],
         ObjectCondition::Missing,
         b"",
-    )?;
+    )?
+    .into_info();
     assert_eq!(
         quota
             .enforcer()

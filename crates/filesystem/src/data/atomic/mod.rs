@@ -66,7 +66,7 @@ pub trait AtomicBlockWriter: Send + Sync {
         dataset: model::DatasetId,
         operation: model::OperationId,
         input: &mut dyn std::io::Read,
-    ) -> Result<PreparedReceipt>;
+    ) -> Result<contracts::PreparedBlob>;
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {

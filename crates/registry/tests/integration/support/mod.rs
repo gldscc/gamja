@@ -158,10 +158,10 @@ impl ObjectService for HookObjects {
         r: &mut dyn Read,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let info = self.inner.put_object(d, k, r, c, m)?;
         if let Some(h) = &self.on_put {
-            h(k, info.size);
+            h(k, info.info().size);
         }
         Ok(info)
     }
@@ -172,7 +172,7 @@ impl ObjectService for HookObjects {
         b: &[u8],
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if let Some(h) = &self.on_put {
             h(k, b.len() as u64);
         }

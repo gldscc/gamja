@@ -328,7 +328,7 @@ impl contracts::ObjectService for PrincipalRecordingObjects {
         input: &mut dyn std::io::Read,
         condition: model::ObjectCondition,
         metadata: &[u8],
-    ) -> Result<model::ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.principals
             .lock()
             .unwrap()
@@ -344,7 +344,7 @@ impl contracts::ObjectService for PrincipalRecordingObjects {
         input: &[u8],
         condition: model::ObjectCondition,
         metadata: &[u8],
-    ) -> Result<model::ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.principals
             .lock()
             .unwrap()
@@ -377,7 +377,7 @@ impl contracts::ObjectPublication for PrincipalRecordingObjects {
         &self,
         request: &model::PublicationRequest,
         input: &mut dyn std::io::Read,
-    ) -> Result<model::ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.principals
             .lock()
             .unwrap()

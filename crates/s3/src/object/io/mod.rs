@@ -334,7 +334,11 @@ impl Gateway {
                 metadata: encode_meta(&metadata)?,
                 hold: Box::new((staged, crate::server::hold_request())),
             };
-            return session.publish(input, self).await.map_err(storage_error);
+            return session
+                .publish(input, self)
+                .await
+                .map(model::PutOutcome::into_info)
+                .map_err(storage_error);
         }
         let state = self.state.clone();
         self.blocking(move || {

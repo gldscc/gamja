@@ -131,6 +131,7 @@ impl PartStreamTask {
                     ObjectCondition::Missing,
                     &[],
                 )
+                .map(model::PutOutcome::into_info)
                 .map_err(storage_error)
         });
         Ok(Self {

@@ -488,7 +488,13 @@ mod tests {
             )
             .unwrap();
         let empty = gw_buffered
-            .stage_range_for_part(empty_obj, 0, 0, model::DatasetId(1), "data/u1/empty".into())
+            .stage_range_for_part(
+                empty_obj.into_info(),
+                0,
+                0,
+                model::DatasetId(1),
+                "data/u1/empty".into(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -525,7 +531,7 @@ mod tests {
             .unwrap();
         let mut buffered = gw_buffered
             .stage_range_for_part(
-                payload_obj.clone(),
+                payload_obj.info().clone(),
                 0,
                 payload.len() as u64,
                 model::DatasetId(1),
@@ -583,7 +589,7 @@ mod tests {
         let gw_stream = Gateway::build(storage, stream_cfg, false).unwrap();
         let mut streamed = gw_stream
             .stage_range_for_part(
-                stream_obj,
+                stream_obj.into_info(),
                 0,
                 stream_payload.len() as u64,
                 model::DatasetId(1),
@@ -686,7 +692,7 @@ mod tests {
                 input: &mut dyn std::io::Read,
                 condition: model::ObjectCondition,
                 metadata: &[u8],
-            ) -> model::Result<model::ObjectInfo> {
+            ) -> model::Result<model::PutOutcome> {
                 self.inner
                     .put_object(dataset, key, input, condition, metadata)
             }
@@ -697,7 +703,7 @@ mod tests {
                 bytes: &[u8],
                 condition: model::ObjectCondition,
                 metadata: &[u8],
-            ) -> model::Result<model::ObjectInfo> {
+            ) -> model::Result<model::PutOutcome> {
                 self.inner
                     .put_object_bytes(dataset, key, bytes, condition, metadata)
             }

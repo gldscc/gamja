@@ -75,8 +75,9 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             vec![0x3C; BLOCK_BYTES],
         );
         block.write(access, 0, &block_data)?;
-        let obj =
-            objects.put_object_bytes(BUCKET, "k1", &s3_data, ObjectCondition::Missing, b"m")?;
+        let obj = objects
+            .put_object_bytes(BUCKET, "k1", &s3_data, ObjectCondition::Missing, b"m")?
+            .into_info();
         files.write(inode, 0, &file_data)?;
 
         assert_eq!(runtime.pending_status()?.total, 3);
@@ -158,21 +159,27 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         panic!()
     };
     let obj_b = plan.publish(b"pending-b-01".to_vec(), ObjectCondition::Missing, b"mb1")?;
-    let obj_c1 = objects.put_object_bytes(BUCKET, "c", b"v2-c", ObjectCondition::Any, b"mc2")?;
-    let obj_c2 = objects.put_object_bytes(
-        BUCKET,
-        "c",
-        b"v3-c-final",
-        ObjectCondition::Version(obj_c1.version),
-        b"mc3",
-    )?;
-    let obj_d = objects.put_object(
-        BUCKET,
-        "d",
-        &mut Cursor::new(Vec::<u8>::new()),
-        ObjectCondition::Missing,
-        b"empty",
-    )?;
+    let obj_c1 = objects
+        .put_object_bytes(BUCKET, "c", b"v2-c", ObjectCondition::Any, b"mc2")?
+        .into_info();
+    let obj_c2 = objects
+        .put_object_bytes(
+            BUCKET,
+            "c",
+            b"v3-c-final",
+            ObjectCondition::Version(obj_c1.version),
+            b"mc3",
+        )?
+        .into_info();
+    let obj_d = objects
+        .put_object(
+            BUCKET,
+            "d",
+            &mut Cursor::new(Vec::<u8>::new()),
+            ObjectCondition::Missing,
+            b"empty",
+        )?
+        .into_info();
     objects.put_object_bytes(BUCKET, "f", b"pend-f", ObjectCondition::Missing, b"mf")?;
 
     let reply_b = objects.open_read(BUCKET, "b").unwrap()?;
@@ -243,8 +250,9 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     )?;
     assert_eq!(read_object(objects.as_ref(), &cloned), b"pending-b-01");
 
-    let pending_c =
-        objects.put_object_bytes(BUCKET, "c", b"before-rename", ObjectCondition::Any, &[])?;
+    let pending_c = objects
+        .put_object_bytes(BUCKET, "c", b"before-rename", ObjectCondition::Any, &[])?
+        .into_info();
     objects.rename_object(BUCKET, "c", "g")?;
     assert!(matches!(
         objects.head_object(BUCKET, "c"),
@@ -255,39 +263,46 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         pending_c.content_hash
     );
 
-    let del_target =
-        objects.put_object_bytes(BUCKET, "del", b"bye", ObjectCondition::Missing, &[])?;
+    let del_target = objects
+        .put_object_bytes(BUCKET, "del", b"bye", ObjectCondition::Missing, &[])?
+        .into_info();
     assert!(matches!(
         objects.delete_object(BUCKET, "del", ObjectCondition::Version(obj_b.version)),
         Err(Error::Conflict(_))
     ));
     objects.delete_object(BUCKET, "del", ObjectCondition::Version(del_target.version))?;
 
-    let small_prev =
-        objects.put_object_bytes(BUCKET, "big", b"small", ObjectCondition::Missing, &[])?;
+    let small_prev = objects
+        .put_object_bytes(BUCKET, "big", b"small", ObjectCondition::Missing, &[])?
+        .into_info();
     let big_body = vec![0x77; (1024 * 1024) + 17 * 1024];
-    let big = objects.put_object(
-        BUCKET,
-        "big",
-        &mut Cursor::new(&big_body),
-        ObjectCondition::Version(small_prev.version),
-        b"bigmeta",
-    )?;
+    let big = objects
+        .put_object(
+            BUCKET,
+            "big",
+            &mut Cursor::new(&big_body),
+            ObjectCondition::Version(small_prev.version),
+            b"bigmeta",
+        )?
+        .into_info();
     assert_eq!(read_object(objects.as_ref(), &big), big_body);
 
     let streaming_only = runtime.user_objects();
-    let s0 = streaming_only.put_object_bytes(
-        BUCKET,
-        "stream0",
-        b"hello-stream0",
-        ObjectCondition::Missing,
-        &[],
-    )?;
+    let s0 = streaming_only
+        .put_object_bytes(
+            BUCKET,
+            "stream0",
+            b"hello-stream0",
+            ObjectCondition::Missing,
+            &[],
+        )?
+        .into_info();
     runtime.checkpoint(64)?;
     assert!(streaming_only.verified_frames(&s0).is_some());
 
-    let pending_pub =
-        objects.put_object_bytes(BUCKET, "once", b"old", ObjectCondition::Missing, &[])?;
+    let pending_pub = objects
+        .put_object_bytes(BUCKET, "once", b"old", ObjectCondition::Missing, &[])?
+        .into_info();
     let pub_req = PublicationRequest {
         dataset_id: BUCKET,
         request_id: ChunkId::from_bytes(b"req-once-1"),
@@ -298,9 +313,13 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     };
     let pub_iface = objects.publication().expect("publication supported");
     assert!(pub_iface.lookup_publication(&pub_req)?.is_none());
-    let published = pub_iface.put_object_once(&pub_req, &mut Cursor::new(b"new-once-body"))?;
+    let published = pub_iface
+        .put_object_once(&pub_req, &mut Cursor::new(b"new-once-body"))?
+        .into_info();
     assert_eq!(
-        pub_iface.put_object_once(&pub_req, &mut Cursor::new(b"new-once-body"))?,
+        pub_iface
+            .put_object_once(&pub_req, &mut Cursor::new(b"new-once-body"))?
+            .into_info(),
         published
     );
 
@@ -640,13 +659,15 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         None,
     )?;
     files.write(inode, 0, &[0x55; BLOCK_BYTES])?;
-    let obj = objects.put_object_bytes(
-        BUCKET,
-        "journaled",
-        &[0x66; 32 * 1024],
-        ObjectCondition::Missing,
-        b"jmeta",
-    )?;
+    let obj = objects
+        .put_object_bytes(
+            BUCKET,
+            "journaled",
+            &[0x66; 32 * 1024],
+            ObjectCondition::Missing,
+            b"jmeta",
+        )?
+        .into_info();
     assert_eq!(runtime.pending_status()?.total, 2);
 
     drop((files, objects));
@@ -678,13 +699,16 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     let reopened = Owner::open_for_serving(&paths, limits.clone())?;
     let rt2 = reopened.runtime().clone();
     let workers2 = Workers::start(&rt2, 1, false);
-    let obj2 = reopened.user_objects().put_object_bytes(
-        BUCKET,
-        "pending-before-offline",
-        b"offline-must-settle-me",
-        ObjectCondition::Missing,
-        b"ok",
-    )?;
+    let obj2 = reopened
+        .user_objects()
+        .put_object_bytes(
+            BUCKET,
+            "pending-before-offline",
+            b"offline-must-settle-me",
+            ObjectCondition::Missing,
+            b"ok",
+        )?
+        .into_info();
     assert_eq!(rt2.pending_status()?.total, 1);
     workers2.shutdown()?;
     drop((rt2, reopened));

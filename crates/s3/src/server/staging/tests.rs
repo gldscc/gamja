@@ -105,7 +105,7 @@ impl PreparingPut for CapturePrepare {
         self: Box<Self>,
         _: VerifiedPut,
         _: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         Box::pin(async { Err(Error::InvalidArgument("unused in staging unit test".into())) })
     }
 }
@@ -136,7 +136,7 @@ impl ObjectService for StubStorage {
         _: &mut dyn Read,
         _: ObjectCondition,
         _: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         Err(Error::NotFound)
     }
 

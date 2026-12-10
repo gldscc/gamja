@@ -248,7 +248,8 @@ async fn verified_clone_zero_redownload_and_version_tamper_fallback() {
         .unwrap();
     let replaced = objs
         .put_object_bytes(DATASET, &staged.key, &tampered, ObjectCondition::Any, &[])
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_ne!(replaced.version, staged.version);
     assert_eq!(replaced.size, staged.size);
 

@@ -399,7 +399,7 @@ impl ActiveStream {
             )?;
             let (sha256, bytes_read, cumulative_sha256) = reader.finish_hash();
             Ok(StagedPutResult {
-                info,
+                info: info.into_info(),
                 sha256,
                 bytes_read,
                 cumulative_sha256,

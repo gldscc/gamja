@@ -78,7 +78,7 @@ impl ObjectService for Backend {
         _: &mut dyn Read,
         _: ObjectCondition,
         _: &[u8],
-    ) -> model::Result<ObjectInfo> {
+    ) -> model::Result<model::PutOutcome> {
         Err(Error::NotFound)
     }
     fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> model::Result<()> {

@@ -167,7 +167,9 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
         let key = format!("quic-stream-{idx}");
         let payload: Vec<u8> = (0..len).map(|i| ((i * 13) % 251) as u8).collect();
         let mut reader = payload.as_slice();
-        let obj = oc.put_object(DatasetId(7), &key, &mut reader, ObjectCondition::Any, &[])?;
+        let obj = oc
+            .put_object(DatasetId(7), &key, &mut reader, ObjectCondition::Any, &[])?
+            .into_info();
         assert_eq!(obj.size, len as u64);
 
         let mut dl = vec![];

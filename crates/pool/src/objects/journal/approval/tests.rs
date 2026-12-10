@@ -51,7 +51,21 @@ fn approve_s3(
             publication.commit_batch(&mut records, |_, payload, record| {
                 ctx.project(view, payload, record)
             })?;
-            ctx.take_object()
+            let expected = ctx
+                .staging
+                .ptrs()
+                .iter()
+                .map(|ptr| u64::from(ptr.stored_len))
+                .sum::<u64>();
+            let model::PutOutcome::Committed { info, stored_bytes } = ctx.take_object()? else {
+                panic!("new journal publication must be Committed");
+            };
+            assert_eq!(stored_bytes, expected);
+            let ObjectReference::Blob(receipt) = &info.reference else {
+                panic!("journal publication must have a Blob receipt");
+            };
+            assert!(matches!(pool.blob.manifest(receipt), Err(Error::NotFound)));
+            Ok(info)
         });
     BatchOutcomes::single((receipt, outcome))
 }

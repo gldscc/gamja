@@ -283,7 +283,7 @@ pub(super) async fn write(
                     }
                 };
                 let mut result = Encoder::response();
-                result.publication_result(&object)?;
+                result.publication_result(object.info())?;
                 result.finish()
             })
         },

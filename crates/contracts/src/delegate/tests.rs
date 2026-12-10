@@ -130,8 +130,14 @@ impl ObjectPublication for MockBackend {
         &self,
         request: &PublicationRequest,
         _input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
-        Ok(sample_info(request.dataset_id, &request.key))
+    ) -> Result<model::PutOutcome> {
+        {
+            let info = sample_info(request.dataset_id, &request.key);
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
 }
 
@@ -177,9 +183,15 @@ impl ObjectService for MockBackend {
         _input: &mut dyn Read,
         _condition: ObjectCondition,
         _metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(sample_info(dataset, key))
+        {
+            let info = sample_info(dataset, key);
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
     fn put_object_bytes(
         &self,
@@ -188,9 +200,15 @@ impl ObjectService for MockBackend {
         _input: &[u8],
         _condition: ObjectCondition,
         _metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.bytes_puts.fetch_add(1, Ordering::Relaxed);
-        Ok(sample_info(dataset, key))
+        {
+            let info = sample_info(dataset, key);
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
     fn put_verified_buffered(
         &self,
@@ -199,9 +217,15 @@ impl ObjectService for MockBackend {
         _input: VerifiedBufferedPut,
         _condition: ObjectCondition,
         _metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(sample_info(dataset, key))
+        {
+            let info = sample_info(dataset, key);
+            Ok(model::PutOutcome::Committed {
+                stored_bytes: info.size,
+                info,
+            })
+        }
     }
     fn get_range(
         &self,
@@ -563,7 +587,13 @@ fn leased_cloning_publication_and_frames_delegation_work() -> Result<()> {
         signature: ChunkId::from_bytes(b"sig-ok"),
     };
     assert_eq!(wrapper.lookup_publication(&ok_pub)?.unwrap().key, "p");
-    assert_eq!(wrapper.put_object_once(&ok_pub, &mut &b"x"[..])?.key, "p");
+    assert_eq!(
+        wrapper
+            .put_object_once(&ok_pub, &mut &b"x"[..])?
+            .into_info()
+            .key,
+        "p"
+    );
 
     let bad_pub = PublicationRequest {
         key: "forbidden".into(),

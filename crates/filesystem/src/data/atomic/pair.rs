@@ -65,7 +65,7 @@ mod tests {
             _: DatasetId,
             _: OperationId,
             _: &mut dyn std::io::Read,
-        ) -> Result<PreparedReceipt> {
+        ) -> Result<contracts::PreparedBlob> {
             Err(Error::Invalid)
         }
     }

@@ -252,13 +252,15 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
     // After GC reclaim, writes succeed cleanly and all live objects survive reopen.
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
     let objects = pool.offline_user_objects();
-    let recovered = objects.put_object_bytes(
-        BUCKET,
-        "blocked/by-reserve",
-        &blocked_payload,
-        ObjectCondition::Missing,
-        b"recovered-after-gc",
-    )?;
+    let recovered = objects
+        .put_object_bytes(
+            BUCKET,
+            "blocked/by-reserve",
+            &blocked_payload,
+            ObjectCondition::Missing,
+            b"recovered-after-gc",
+        )?
+        .into_info();
     assert_eq!(read_object(objects.as_ref(), &recovered), blocked_payload);
     assert_eq!(
         read_object(objects.as_ref(), &objects.head_object(BUCKET, "live/a")?),
@@ -339,13 +341,15 @@ fn memory_budget_and_write_limit_exhaustion_fails_closed_and_recovers_on_release
         ));
         assert!(store.get(b"budget/raw-denied")?.is_none());
 
-        let ok = objects.put_object_bytes(
-            BUCKET,
-            "budget/denied",
-            &blocked_payload,
-            ObjectCondition::Missing,
-            b"restored",
-        )?;
+        let ok = objects
+            .put_object_bytes(
+                BUCKET,
+                "budget/denied",
+                &blocked_payload,
+                ObjectCondition::Missing,
+                b"restored",
+            )?
+            .into_info();
         assert_eq!(read_object(objects.as_ref(), &ok), blocked_payload);
         assert_eq!(
             read_object(objects.as_ref(), &objects.head_object(BUCKET, "seed/1")?),
@@ -441,8 +445,9 @@ fn memory_budget_and_write_limit_exhaustion_fails_closed_and_recovers_on_release
         let allowed = enforcer.admit_write(&scope, chunk_sz, chunk_sz, chunk_sz, 1_000)?;
         assert!(allowed.is_allowed());
         let data3 = pattern_bytes(chunk_sz as usize, 73);
-        let obj3 =
-            objects.put_object_bytes(BUCKET, "q/3", &data3, ObjectCondition::Missing, b"q3")?;
+        let obj3 = objects
+            .put_object_bytes(BUCKET, "q/3", &data3, ObjectCondition::Missing, b"q3")?
+            .into_info();
         enforcer.apply_usage_delta(&scope, chunk_sz as i64, chunk_sz as i64)?;
         assert_eq!(read_object(objects.as_ref(), &obj3), data3);
         assert_eq!(enforcer.usage(&scope)?.logical_bytes, 2 * chunk_sz);
@@ -513,13 +518,15 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
             Err(Error::NotFound)
         ));
 
-        let beta = objects.put_object_bytes(
-            BUCKET,
-            "beta",
-            &v3,
-            ObjectCondition::Missing,
-            b"post-recovery",
-        )?;
+        let beta = objects
+            .put_object_bytes(
+                BUCKET,
+                "beta",
+                &v3,
+                ObjectCondition::Missing,
+                b"post-recovery",
+            )?
+            .into_info();
         assert_eq!(read_object(objects.as_ref(), &beta), v3);
         assert!(pool.metadata().scan_outbox(None, 128)?.is_empty());
     }

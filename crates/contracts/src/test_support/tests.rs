@@ -16,7 +16,9 @@ fn mem_objects_crud_conditions_pagination_and_publication() -> Result<()> {
     let store = Arc::new(MemObjects::new().with_export_id([9; 16]));
     let ds = DatasetId(10);
 
-    let v1 = store.put_object_bytes(ds, "a.txt", b"hello", ObjectCondition::Missing, b"m1")?;
+    let v1 = store
+        .put_object_bytes(ds, "a.txt", b"hello", ObjectCondition::Missing, b"m1")?
+        .into_info();
     assert_eq!(v1.size, 5);
     assert_eq!(v1.application_metadata, b"m1");
     assert_eq!(
@@ -31,13 +33,15 @@ fn mem_objects_crud_conditions_pagination_and_publication() -> Result<()> {
     ));
 
     // Version condition succeeds on match and fails on stale version.
-    let v2 = store.put_object_bytes(
-        ds,
-        "a.txt",
-        b"hello world",
-        ObjectCondition::Version(v1.version),
-        b"m2",
-    )?;
+    let v2 = store
+        .put_object_bytes(
+            ds,
+            "a.txt",
+            b"hello world",
+            ObjectCondition::Version(v1.version),
+            b"m2",
+        )?
+        .into_info();
     assert_ne!(v1.version, v2.version);
     assert!(matches!(
         store.put_object_bytes(
@@ -97,8 +101,10 @@ fn mem_objects_crud_conditions_pagination_and_publication() -> Result<()> {
         signature: ChunkId::from_bytes(b"sig-1"),
     };
     assert!(store.lookup_publication(&req)?.is_none());
-    let first = store.put_object_once(&req, &mut &b"first"[..])?;
-    let second = store.put_object_once(&req, &mut &b"second"[..])?;
+    let first = store.put_object_once(&req, &mut &b"first"[..])?.into_info();
+    let second = store
+        .put_object_once(&req, &mut &b"second"[..])?
+        .into_info();
     assert_eq!(first.version, second.version);
     assert_eq!(
         store.get_bytes(ds, "once.txt").as_deref(),

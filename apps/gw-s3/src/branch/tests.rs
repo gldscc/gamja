@@ -55,7 +55,7 @@ impl ObjectService for TestObjects {
         r: &mut dyn Read,
         _: ObjectCondition,
         meta: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut buf = Vec::new();
         r.read_to_end(&mut buf)?;
         self.put_object_bytes(ds, k, &buf, ObjectCondition::Any, meta)
@@ -68,7 +68,7 @@ impl ObjectService for TestObjects {
         buf: &[u8],
         _: ObjectCondition,
         meta: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut m = self.objects.lock().unwrap();
         let n = m.len() as u64 + 1;
         let f = FileReference {
@@ -87,7 +87,10 @@ impl ObjectService for TestObjects {
             Some(1_700_000_000),
         )?;
         m.insert((ds.0, k.into()), (info.clone(), buf.to_vec()));
-        Ok(info)
+        Ok(model::PutOutcome::Committed {
+            stored_bytes: info.size,
+            info,
+        })
     }
 
     fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
@@ -156,9 +159,9 @@ impl ObjectPublication for TestObjects {
         &self,
         request: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         if let Some(existing) = self.lookup_publication(request)? {
-            return Ok(existing);
+            return Ok(model::PutOutcome::Replayed { info: existing });
         }
         let info = self.put_object(
             request.dataset_id,
@@ -169,7 +172,7 @@ impl ObjectPublication for TestObjects {
         )?;
         self.pubs.lock().unwrap().insert(
             (request.dataset_id.0, request.request_id.0),
-            (request.signature, info.clone()),
+            (request.signature, info.info().clone()),
         );
         Ok(info)
     }
@@ -347,7 +350,8 @@ fn branching_object_service_isolates_envelopes_and_blocks_as_of_writes() {
     // Unscoped write lands directly on main.
     let main_info = svc
         .put_object_bytes(ds, "a.txt", b"main-val", ObjectCondition::Any, &[])
-        .unwrap();
+        .unwrap()
+        .into_info();
     assert_eq!(main_info.key, "a.txt");
 
     // Branch-scoped write lands under \x1ebr\x1e envelope, but returns clean keys.
@@ -358,7 +362,8 @@ fn branching_object_service_isolates_envelopes_and_blocks_as_of_writes() {
     with_request_scope_sync(Some(exp.clone()), || {
         let info = svc
             .put_object_bytes(ds, "a.txt", b"exp-val", ObjectCondition::Any, &[])
-            .unwrap();
+            .unwrap()
+            .into_info();
         assert_eq!(info.key, "a.txt");
 
         let head = svc.head_object(ds, "a.txt").unwrap();

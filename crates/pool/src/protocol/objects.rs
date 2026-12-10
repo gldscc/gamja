@@ -182,10 +182,12 @@ impl ObjectService for ScopedObjects {
         r: &mut dyn Read,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.dataset(d)?;
         let key = self.key(k)?;
-        self.published(d, &key, self.inner.put_object(d, &key, r, c, m)?)
+        self.inner
+            .put_object(d, &key, r, c, m)?
+            .map_info(|info| self.published(d, &key, info))
     }
     fn prepare_put(
         self: Arc<Self>,
@@ -219,10 +221,12 @@ impl ObjectService for ScopedObjects {
         input: &[u8],
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.dataset(d)?;
         let key = self.key(k)?;
-        self.published(d, &key, self.inner.put_object_bytes(d, &key, input, c, m)?)
+        self.inner
+            .put_object_bytes(d, &key, input, c, m)?
+            .map_info(|info| self.published(d, &key, info))
     }
     fn put_verified_buffered(
         &self,
@@ -231,14 +235,12 @@ impl ObjectService for ScopedObjects {
         input: contracts::puts::VerifiedBufferedPut,
         c: ObjectCondition,
         m: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         self.dataset(d)?;
         let key = self.key(k)?;
-        self.published(
-            d,
-            &key,
-            self.inner.put_verified_buffered(d, &key, input, c, m)?,
-        )
+        self.inner
+            .put_verified_buffered(d, &key, input, c, m)?
+            .map_info(|info| self.published(d, &key, info))
     }
     fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
         let object = self.scoped_source(o, &o.application_metadata)?;
@@ -350,16 +352,19 @@ impl ObjectPublication for ScopedObjects {
             .map(|o| self.descriptor(o))
             .transpose()
     }
-    fn put_object_once(&self, r: &PublicationRequest, input: &mut dyn Read) -> Result<ObjectInfo> {
+    fn put_object_once(
+        &self,
+        r: &PublicationRequest,
+        input: &mut dyn Read,
+    ) -> Result<model::PutOutcome> {
         let request = self.publication_request(r)?;
-        self.descriptor(
-            self.inner
-                .publication()
-                .ok_or(Error::InvalidArgument(
-                    "publication receiver unavailable".into(),
-                ))?
-                .put_object_once(&request, input)?,
-        )
+        self.inner
+            .publication()
+            .ok_or(Error::InvalidArgument(
+                "publication receiver unavailable".into(),
+            ))?
+            .put_object_once(&request, input)?
+            .map_info(|info| self.descriptor(info))
     }
     fn put_composed_once(
         &self,
@@ -432,7 +437,7 @@ impl contracts::puts::PreparingPut for ScopedPreparingPut {
         self: Box<Self>,
         put: contracts::puts::VerifiedPut,
         worker: &'a dyn contracts::puts::PutWorker,
-    ) -> contracts::puts::PutFuture<'a, ObjectInfo> {
+    ) -> contracts::puts::PutFuture<'a, model::PutOutcome> {
         let Self {
             scope,
             dataset,
@@ -441,7 +446,7 @@ impl contracts::puts::PreparingPut for ScopedPreparingPut {
         } = *self;
         Box::pin(async move {
             let object = body.publish(put, worker).await?;
-            scope.published(dataset, &key, object)
+            object.map_info(|info| scope.published(dataset, &key, info))
         })
     }
 }

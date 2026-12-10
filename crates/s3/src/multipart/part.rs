@@ -314,7 +314,11 @@ async fn publish_part_payload(
             metadata: Vec::new(),
             hold: Box::new((staged, crate::server::hold_request())),
         };
-        let info = session.publish(verified, gateway).await.map_err(error)?;
+        let info = session
+            .publish(verified, gateway)
+            .await
+            .map_err(error)?
+            .into_info();
         if info.size != bytes {
             return Err(s3s::s3_error!(
                 InternalError,
@@ -365,6 +369,7 @@ fn write_part_payload(
                 &[],
             )
             .map_err(error)?
+            .into_info()
     } else {
         let mut input = staged.reader()?;
         parts
@@ -376,6 +381,7 @@ fn write_part_payload(
                 &[],
             )
             .map_err(error)?
+            .into_info()
     };
     if payload.size != bytes {
         return Err(s3s::s3_error!(

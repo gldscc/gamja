@@ -51,13 +51,16 @@ pub(crate) fn finish(
         if digest != empty_digest {
             return Err(digest_failure(state, &mut value, rev)?);
         }
-        state.objects.put_object_bytes(
-            state.config.dataset,
-            &wire::blob_key(repo, digest),
-            &[],
-            ObjectCondition::Any,
-            digest.as_bytes(),
-        )?
+        state
+            .objects
+            .put_object_bytes(
+                state.config.dataset,
+                &wire::blob_key(repo, digest),
+                &[],
+                ObjectCondition::Any,
+                digest.as_bytes(),
+            )?
+            .into_info()
     } else if value.parts == 1 {
         let source = match clone::verified_source(state, &value, digest) {
             Err(error) if error.code == "DIGEST_INVALID" => {

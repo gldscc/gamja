@@ -121,8 +121,13 @@ impl BlobPort for SpyBlob {
     fn verified_frames(&self) -> Option<&dyn VerifiedBlobSource> {
         Some(self)
     }
-    fn prepare(&self, d: DatasetId, o: OperationId, i: &mut dyn Read) -> Result<PreparedReceipt> {
-        self.inner.prepare(d, o, i)
+    fn prepare_with_size(
+        &self,
+        d: DatasetId,
+        o: OperationId,
+        i: &mut dyn Read,
+    ) -> Result<contracts::PreparedBlob> {
+        self.inner.prepare_with_size(d, o, i)
     }
     fn read_range(
         &self,
@@ -296,13 +301,15 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
     let pool = Pool::create_image(dir.path().join("cow.img"), 128 << 20, Limits::default())?;
     let (proj, objects) = (pool.projection_store(), pool.user_objects());
     let src_bytes = pattern_bytes(16 * 1024, 777);
-    let src_obj = objects.put_object(
-        DatasetId(10),
-        "dataset/train.csv",
-        &mut Cursor::new(&src_bytes),
-        ObjectCondition::Any,
-        &[],
-    )?;
+    let src_obj = objects
+        .put_object(
+            DatasetId(10),
+            "dataset/train.csv",
+            &mut Cursor::new(&src_bytes),
+            ObjectCondition::Any,
+            &[],
+        )?
+        .into_info();
     let ObjectReference::Blob(ref src_rcpt) = src_obj.reference else {
         panic!()
     };
@@ -478,13 +485,15 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
     {
         let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
         let objects = pool.user_objects();
-        let obj = objects.put_object(
-            DatasetId(1),
-            "models/checkpoint.bin",
-            &mut Cursor::new(&file_bytes),
-            ObjectCondition::Any,
-            &[],
-        )?;
+        let obj = objects
+            .put_object(
+                DatasetId(1),
+                "models/checkpoint.bin",
+                &mut Cursor::new(&file_bytes),
+                ObjectCondition::Any,
+                &[],
+            )?
+            .into_info();
         let ObjectReference::Blob(receipt) = obj.reference else {
             panic!()
         };
