@@ -71,7 +71,11 @@ fn quota_enforcer_sync_rules_headroom_and_removal_preserve_counters() -> Result<
     assert!(enforcer.has_rules() && enforcer.has_scope(&s_bucket) && enforcer.has_scope(&s_tenant));
 
     enforcer.apply_usage_delta(&s_bucket, 700, 700)?;
-    assert!(enforcer.try_reserve(std::slice::from_ref(&s_bucket), 301).is_none());
+    assert!(
+        enforcer
+            .try_reserve(std::slice::from_ref(&s_bucket), 301)
+            .is_none()
+    );
     let held = enforcer.try_reserve(std::slice::from_ref(&s_bucket), 300);
     assert_eq!(enforcer.reserved_bytes(&s_bucket), 300);
     drop(held);
@@ -100,8 +104,16 @@ fn quota_enforcer_sync_rules_headroom_and_removal_preserve_counters() -> Result<
     };
     enforcer.sync_rules(&[(s_bucket.clone(), raised)], 0)?;
     assert_eq!(enforcer.usage(&s_bucket)?.logical_bytes, 700);
-    assert!(enforcer.try_reserve(std::slice::from_ref(&s_bucket), 1_301).is_none());
-    assert!(enforcer.try_reserve(std::slice::from_ref(&s_bucket), 1_300).is_some());
+    assert!(
+        enforcer
+            .try_reserve(std::slice::from_ref(&s_bucket), 1_301)
+            .is_none()
+    );
+    assert!(
+        enforcer
+            .try_reserve(std::slice::from_ref(&s_bucket), 1_300)
+            .is_some()
+    );
     assert_eq!(enforcer.reserved_bytes(&s_bucket), 0);
     assert!(!enforcer.has_scope(&s_tenant));
     // Unchanged max_iops token bucket stays depleted at t=0 until time advances.
