@@ -1,6 +1,8 @@
+#[cfg(any(feature = "scim-admin", test))]
+use super::types::ScimGroupRecord;
 use super::{
     http::validate_scim_id,
-    types::{ScimEnrichment, ScimGroupRecord, ScimTokenIssued, ScimTokenRecord, ScimUserRecord},
+    types::{ScimEnrichment, ScimTokenIssued, ScimTokenRecord, ScimUserRecord},
 };
 use crate::{Authority, identity::Identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -60,6 +62,7 @@ impl Authority {
             .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))?
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) async fn load_all_scim_groups(&self) -> Result<Vec<ScimGroupRecord>> {
         let store = Arc::clone(&self.idp_directory);
         tokio::task::spawn_blocking(move || store.list_groups(512))
