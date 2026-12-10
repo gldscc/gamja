@@ -11,7 +11,9 @@
 //! Zero `ScanReq` operations and zero `"__*"` magic keys: all list operations run indexed
 //! `QueryReq`s (`gsi_kind` for users/groups and base PK `SCIM_TOKEN` for tokens).
 
-use super::types::{ScimGroupMember, ScimGroupRecord, ScimTokenRecord, ScimUserRecord};
+#[cfg(any(feature = "scim-admin", test))]
+use super::types::{ScimGroupMember, ScimGroupRecord};
+use super::types::{ScimTokenRecord, ScimUserRecord};
 #[cfg(any(feature = "scim-admin", test))]
 use contracts::table::DeleteItemReq;
 use contracts::table::{
@@ -31,6 +33,7 @@ const SK_META: &str = "META";
 const PK_SCIM_TOKEN: &str = "SCIM_TOKEN";
 const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
+#[cfg(any(feature = "scim-admin", test))]
 const KIND_GROUP: &str = "GROUP";
 
 fn default_tenant() -> String {
@@ -133,6 +136,7 @@ impl IdpUserRow {
 }
 
 /// Wire-compatible projection of `id_vault::idp::types::GroupRecord` preserving IdP `principal_tags`.
+#[cfg(any(feature = "scim-admin", test))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IdpGroupRow {
     #[serde(default = "default_tenant")]
@@ -152,8 +156,8 @@ struct IdpGroupRow {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+#[cfg(any(feature = "scim-admin", test))]
 impl IdpGroupRow {
-    #[cfg(any(feature = "scim-admin", test))]
     fn from_scim(group: &ScimGroupRecord, existing: Option<Self>) -> Self {
         let updated_at_ms = group.updated_at.saturating_mul(1_000);
         match existing {
@@ -291,6 +295,7 @@ impl IdpDirectoryStore {
         Ok(Some((row.into_scim(), rev)))
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn list_groups(&self, max_items: usize) -> Result<Vec<ScimGroupRecord>> {
         self.list_kind(KIND_GROUP, max_items, IdpGroupRow::into_scim)
     }
