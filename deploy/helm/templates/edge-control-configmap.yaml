@@ -1,0 +1,35 @@
+{{- if include "gamja.edgeControlEnabled" . }}
+{{- include "gamja.validateAdminConsoleHost" . }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $routes := include "gamja.edgeControlRoutes" . | fromJsonArray }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-edge-control
+  labels:
+    {{- include "gamja.componentLabels" (list . "edge-control") | nindent 4 }}
+data:
+  edge-control.toml: |
+    # gamja-edge --role control (#647): the Admin Console host and the shared data host's
+    # control-only paths (`gamja-edge control-paths`), plaintext h2c from the Ingress controller,
+    # HTTP/2 cluster mTLS as PeerRole::Edge (ServiceAccount `{{ $fullname }}-edge`) upstream.
+    role = "control"
+    bind = {{ printf "0.0.0.0:%d" (int .Values.edgeControl.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.edgeControl.metricsPort) | quote }}
+    upstream_tls = true
+    # Only the Ingress hop is CIDR-trusted; X-Forwarded-For is collapsed to one client IP.
+    trusted_outer_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    drain_timeout_seconds = {{ int .Values.edgeControl.drainTimeoutSeconds }}
+
+    [downstream_tls]
+    mode = "plaintext"
+
+    [router]
+    admin_console_host = {{ .Values.ingress.adminConsoleHost | quote }}
+
+    [upstreams]
+    {{- range $routes }}
+    {{- $svc := printf "%s-%s" $fullname .component }}
+    {{ .upstreamKey }} = { addr = {{ printf "%s:%d" $svc (int .port) | quote }}, sni = {{ $svc | quote }} }
+    {{- end }}
+{{- end }}

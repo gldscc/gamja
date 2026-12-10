@@ -5,33 +5,10 @@
 	skip_install_trust
 }
 
-(s3) {
-	reverse_proxy gamja-gw-s3:9000 {
-		transport http {
-			compression off
-			max_conns_per_host {$GAMJA_S3_UPSTREAM_MAX_CONNECTIONS:16}
-			expect_continue_timeout {$GAMJA_EXPECT_CONTINUE_TIMEOUT:1s}
-		}
-		header_up Host {http.request.hostport}
-		header_up X-Forwarded-Proto https
-	}
-}
-
-# OCI Distribution `/v2/*` plus AWS ECR JSON 1.1 (`X-Amz-Target` / SigV4 `ecr`) traffic.
-(registry) {
-	reverse_proxy gamja-gw-registry:5000 {
-		transport http {
-			compression off
-			expect_continue_timeout {$GAMJA_EXPECT_CONTINUE_TIMEOUT:1s}
-		}
-		header_up Host {http.request.hostport}
-		header_up X-Forwarded-Proto https
-	}
-}
-
-# #646: gw-table/sqs/function/rdb Data API and gamja-id accept cluster mTLS peers only. Caddy
-# terminates public TLS and forwards plaintext h2c to gamja-edge-data, which re-routes by the same
-# SigV4 service / X-Amz-Target / path rules and dials the gateway as `PeerRole::Edge`.
+# #646/#647: every gateway and both consoles accept cluster mTLS `PeerRole::Edge` peers only.
+# Caddy terminates public TLS and forwards plaintext h2c to gamja-edge, which applies the routing
+# SSOT (apps/edge/src/router.rs) and dials the upstream over HTTP/2 mTLS. Caddy never routes by
+# service itself; it only splits the two Edge roles.
 (edge_data) {
 	reverse_proxy gamja-edge-data:8443 {
 		transport http {
@@ -43,109 +20,36 @@
 	}
 }
 
-(id_vault) {
-	import edge_data
+(edge_control) {
+	reverse_proxy gamja-edge-control:8443 {
+		transport http {
+			versions h2c
+		}
+		header_up Host {http.request.hostport}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {http.request.hostport}
+	}
 }
 
+# Admin Console host: everything goes to the control-role Edge (`admin_console_host`).
+https://{$GAMJA_ADMIN_HOST:admin.localhost}:8443 {
+	tls internal
+	import edge_control
+}
+
+# Data host: exactly `gamja-edge control-paths` goes to the control-role Edge (parity-checked by
+# scripts/ci/deploy_edge.py against the real binary); everything else (S3, registry, WebDAV, the
+# User Portal at /console/, table/sqs/lambda/rds-data, id-vault) goes to the data-role Edge.
 https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 	tls internal
-	# Literal ordering matters: signed S3 bucket names may overlap console/auth/dav/v2 paths.
-	route {
-		@signed header_regexp s3_auth Authorization "Credential=[^ ,]+/s3/aws4_request[, ]"
-		handle @signed {
-			import s3
-		}
-		@presigned query X-Amz-Algorithm=AWS4-HMAC-SHA256
-		handle @presigned {
-			import s3
-		}
-		@registry path /v2 /v2/*
-		handle @registry {
-			import registry
-		}
-		@ecr_target header X-Amz-Target AmazonEC2ContainerRegistry_V20150921.*
-		handle @ecr_target {
-			import registry
-		}
-		@ecr_signed header_regexp ecr_auth Authorization "Credential=[^ ,]+/ecr/aws4_request[, ]"
-		handle @ecr_signed {
-			import registry
-		}
-		@webdav path /dav /dav/*
-		handle @webdav {
-			reverse_proxy gamja-gw-webdav:8081 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-				header_up X-Forwarded-Host {http.request.hostport}
-			}
-		}
-		@sqs_target header X-Amz-Target AmazonSQS.*
-		handle @sqs_target {
-			import edge_data
-		}
-		@sqs_signed header_regexp sqs_auth Authorization "Credential=[^ ,]+/sqs/aws4_request[, ]"
-		handle @sqs_signed {
-			import edge_data
-		}
-		@lambda_signed header_regexp lambda_auth Authorization "Credential=[^ ,]+/lambda/aws4_request[, ]"
-		handle @lambda_signed {
-			import edge_data
-		}
-		@rdb_data_signed header_regexp rdb_auth Authorization "Credential=[^ ,]+/rds-data/aws4_request[, ]"
-		handle @rdb_data_signed {
-			import edge_data
-		}
-		@rdb_data_paths {
-			method POST
-			path /Execute /BatchExecute /BeginTransaction /CommitTransaction /RollbackTransaction
-		}
-		handle @rdb_data_paths {
-			import edge_data
-		}
-		@id_vault_target header_regexp id_target X-Amz-Target ^(TrentService\.|secretsmanager\.)
-		handle @id_vault_target {
-			import id_vault
-		}
-		@id_vault_signed header_regexp id_auth Authorization "Credential=[^ ,]+/(kms|secretsmanager|sts)/aws4_request[, ]"
-		handle @id_vault_signed {
-			import id_vault
-		}
-		@id_vault_sts {
-			method POST
-			path /sts
-		}
-		handle @id_vault_sts {
-			import id_vault
-		}
-		@id_vault_paths path /.well-known/* /oauth/* /oauth2/* /verify-email /v1/idp/email/* /v1/secret/* /v1/auth/* /v1/pki/* /v1/ssh/*
-		handle @id_vault_paths {
-			import id_vault
-		}
-		@table_target header_regexp table_target X-Amz-Target ^(DynamoDB_|GamjaVector_)
-		handle @table_target {
-			import edge_data
-		}
-		# User Portal -> gamja-console-user; every other console/auth route -> gamja-console-admin.
-		@console_user path /console/user /console/user/* /console/api/user /console/api/user/*
-		handle @console_user {
-			reverse_proxy gamja-console-user:8080 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-				header_up X-Forwarded-Host {http.request.hostport}
-			}
-		}
-		@console path /console /console/* /auth/*
-		handle @console {
-			reverse_proxy gamja-console-admin:8080 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-				header_up X-Forwarded-Host {http.request.hostport}
-			}
-		}
-		@root path /
-		redir @root /console/ 302
-		handle {
-			import s3
-		}
+	@edge_control {
+		path /v1/sys /v1/sys/* /v1/idp/jwks/rotate /v1/idp/tenants /v1/idp/tenants/* /v1/idp/users /v1/idp/users/* /v1/idp/groups /v1/idp/groups/* /v1/idp/clients /v1/idp/clients/* /v1/idp/settings/email /v1/idp/settings/email/* /v1/idp/simulate-token /v1/kvstore /v1/kvstore/* /v1/rdb /v1/rdb/* /auth/scim /auth/scim/* /auth/admin/disable /auth/v1/authz /auth/v1/authz/* /console/api/snapshot /console/api/snapshot/* /console/api/cluster /console/api/cluster/* /console/api/admin /console/api/admin/* /console/api/ops /console/api/ops/* /console/api/autopilot /console/api/autopilot/* /console/api/events /console/api/events/* /console/api/hooks /console/api/hooks/* /console/api/tables /console/api/tables/* /console/api/placement/preview /console/api/operations
+		not path /auth/v1/authz/capabilities
+	}
+	handle @edge_control {
+		import edge_control
+	}
+	handle {
+		import edge_data
 	}
 }

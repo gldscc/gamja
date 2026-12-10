@@ -674,11 +674,31 @@ networkPolicy:
 
 # Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-function, gw-rdb Data API, id-vault).
 # Never exposes gamja-agent:7000, gamja-controller:7443, or gamja-gw-nfs:2049.
+# Every Ingress backend is a gamja-edge role (#646/#647); gateways and consoles accept cluster-mTLS
+# `PeerRole::Edge` peers only, so `ingress.enabled` requires `connection.mode=cluster`.
+# BREAKING (#647): the Admin Console is served only on `adminConsoleHost` (through
+# `<fullname>-edge-control`); `consoleHost/console/` is the User Portal. There is no redirect from
+# the old `consoleHost/console/` admin URL. `adminConsoleHost` is required with the console
+# enabled and must differ from `consoleHost`.
+#
+# | Host / path                                      | Backend                    |
+# | ------------------------------------------------ | -------------------------- |
+# | adminConsoleHost `/`                             | edge-control (Admin)       |
+# | consoleHost `gamja-edge control-paths` set       | edge-control               |
+# | consoleHost `/auth/v1/authz/capabilities` Exact  | edge-data                  |
+# | consoleHost `/` (User Portal, /dav, /v2, S3 ...) | edge-data                  |
+# | s3/registry/webdav/table/sqs/function/rdbData    | edge-data                  |
+# | idVaultHost public OIDC/OAuth2/STS paths         | edge-data                  |
+#
+# `auth.trustedProxyCIDRs` must cover the Ingress controller (edge `trusted_outer_cidrs`) and the
+# gamja-edge pod CIDR (the hop that now forwards to console/gw-s3/gw-webdav), as must
+# `registry.trustedProxyCIDRs` for gw-registry.
 ingress:
   enabled: false
   className: ""
   annotations: {} # No Host/path rewrite annotations (they break S3 SigV4).
   consoleHost: gamja.example.invalid
+  adminConsoleHost: "" # Required with console.enabled: Admin Console host (edge-control).
   s3Host: s3.gamja.example.invalid
   registryHost: registry.example.invalid
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
@@ -689,11 +709,10 @@ ingress:
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""
 
-# Data-plane edge (#646): rendered automatically whenever the Ingress publishes gw-table, gw-sqs,
-# gw-function, the gw-rdb Data API, or gamja-id (dedicated hosts). The Ingress controller
+# Data-plane edge (#646/#647): rendered whenever the Ingress is enabled. The Ingress controller
 # terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a
-# `PeerRole::Edge` identity via ServiceAccount `<fullname>-edge` and dials the gateways over HTTP/2
-# cluster mTLS. Requires `connection.mode=cluster`.
+# `PeerRole::Edge` identity via ServiceAccount `<fullname>-edge` and dials the User Portal and every
+# data-plane gateway over HTTP/2 cluster mTLS. Requires `connection.mode=cluster`.
 edgeData:
   replicaCount: 2
   port: 8443
@@ -707,6 +726,27 @@ edgeData:
     limits:
       cpu: "2"
       memory: 256Mi
+      ephemeral-storage: 256Mi
+  affinity: {}
+  topologySpreadConstraints: []
+
+# Control-plane edge (#647): the same gamja-edge image with `--role control`, rendered with the
+# Ingress and the console. Serves `ingress.adminConsoleHost` and the data host's control-only paths
+# (`gamja-edge control-paths`), dialing only the Admin Console and gamja-id over cluster mTLS.
+# Sized for operator/control traffic (no object or streaming payloads).
+edgeControl:
+  replicaCount: 2
+  port: 8443
+  metricsPort: 9090
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
       ephemeral-storage: 256Mi
   affinity: {}
   topologySpreadConstraints: []

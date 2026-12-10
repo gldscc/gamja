@@ -304,6 +304,12 @@ services:
   gamja-id:
     environment:
       <<: *ha-seeds
+  gamja-edge-data:
+    environment:
+      <<: *ha-seeds
+  gamja-edge-control:
+    environment:
+      <<: *ha-seeds
 
 volumes:
   controller-state-1:

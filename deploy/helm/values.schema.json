@@ -603,6 +603,7 @@
         "className": { "type": "string" },
         "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "consoleHost": { "type": "string" },
+        "adminConsoleHost": { "type": "string", "maxLength": 253 },
         "s3Host": { "type": "string" },
         "registryHost": { "type": "string" },
         "webdavHost": { "type": "string" },
@@ -615,6 +616,19 @@
       }
     },
     "edgeData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" }
+      }
+    },
+    "edgeControl": {
       "type": "object",
       "additionalProperties": false,
       "properties": {

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Compose deploy smoke for #646: the five cluster-mTLS API routes reach their gateways only via
-# gamja-proxy (:443, public TLS) -> gamja-edge-data (h2c in, HTTP/2 mTLS out as PeerRole::Edge).
+# Compose deploy smoke for #646/#647: every gateway and both consoles are reached only via
+# gamja-proxy (:443, public TLS) -> gamja-edge-data / gamja-edge-control (h2c in, HTTP/2 mTLS out
+# as PeerRole::Edge). The admin host (admin.localhost) goes wholly to edge-control; on the data
+# host (localhost) exactly `gamja-edge control-paths` goes to edge-control, the rest to edge-data.
 #
 #   1. Compile all images' binaries (incl. the `gamja` CLI behind init-storage) ONCE inside the
 #      edge Dockerfile's `toolchain` stage (pinned bookworm Rust image + cmake; the runner's glibc
@@ -9,10 +11,14 @@
 #      The production compose files are used unchanged: the io_uring data-plane services run
 #      under deploy/seccomp/gamja-io_uring.json exactly as in a real Docker >= 25 deployment.
 #   2. init-storage / init-controller, issue one join token per service, `up --wait`.
-#   3. Assert: one request per route through Caddy :443 is non-5xx (DynamoDB ListTables, SQS
-#      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); the
-#      edge-data mTLS upstream metric is > 0; a direct plaintext request from inside the Compose
-#      network to a migrated gateway port is rejected.
+#   3. Assert through Caddy :443: one non-5xx request per API route (DynamoDB ListTables, SQS
+#      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); S3 PUT+GET,
+#      a /v2/ manifest read and a WebDAV PROPFIND answered by their gateways (protocol-shaped
+#      bodies/statuses, never the Edge's 404 deny); the User Portal shell at /console/ on the data
+#      host; the Admin Console shell and an admin API on the admin host; an admin API on the data
+#      host that edge-control demonstrably served (its request counter rises, deny counter flat);
+#      the edge-data mTLS upstream metric is > 0; direct plaintext from inside the Compose network
+#      to every Edge-fronted listener is rejected.
 #
 # Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized build, cached by CI),
 #      GAMJA_SMOKE_CARGO_HOME (isolated CARGO_HOME for the container; must not point inside
@@ -33,6 +39,8 @@ COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-co
   console-user:gamja-console:gamja-console-user:gamja-console-user:local
   console-admin:gamja-console:gamja-console-admin:gamja-console-admin:local
   gw-s3:gamja-gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:gamja-edge:local
+  gw-registry:gamja-gw-registry:gamja-gw-registry:gamja-gw-registry:local
+  gw-webdav:gamja-gw-webdav:gamja-gw-webdav:gamja-gw-webdav:local
   gw-table:gamja-gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
   gw-function:gamja-gw-function:gamja-gw-function:gamja-gw-function:local
   gw-rdb:gamja-gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
@@ -43,6 +51,9 @@ ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
   gamja-console-admin:console:gamja-console-admin-1:GAMJA_CONSOLE_ADMIN_JOIN_TOKEN
   gamja-gw-s3:gateway-s3:gamja-gw-s3-1:GAMJA_GW_S3_JOIN_TOKEN
   gamja-edge-data:edge:gamja-edge-data-1:GAMJA_EDGE_DATA_JOIN_TOKEN
+  gamja-edge-control:edge:gamja-edge-control-1:GAMJA_EDGE_CONTROL_JOIN_TOKEN
+  gamja-gw-registry:gateway-registry:gamja-gw-registry-1:GAMJA_GW_REGISTRY_JOIN_TOKEN
+  gamja-gw-webdav:gateway-webdav:gamja-gw-webdav-1:GAMJA_GW_WEBDAV_JOIN_TOKEN
   gamja-gw-table:gateway-table:gamja-gw-table-1:GAMJA_GW_TABLE_JOIN_TOKEN
   gamja-gw-sqs:gateway-sqs:gamja-gw-sqs-1:GAMJA_GW_SQS_JOIN_TOKEN
   gamja-gw-function:gateway-function:gamja-gw-function-1:GAMJA_GW_FUNCTION_JOIN_TOKEN
@@ -55,7 +66,8 @@ fail() { log "FAIL: $*"; exit 1; }
 compose() {
   [[ -f "${WORK}/.env" ]] || fail "internal: ${WORK}/.env missing; write_env must run before compose"
   docker compose -p "${PROJECT}" --env-file "${WORK}/.env" -f "${DOCKER_DIR}/compose.yaml" \
-    --profile table --profile sqs --profile function --profile rdb --profile id-vault "$@"
+    --profile registry --profile webdav --profile table --profile sqs --profile function --profile rdb \
+    --profile id-vault "$@"
 }
 
 cleanup() {
@@ -227,45 +239,90 @@ internal_wget() {
   docker run --rm --network "${PROJECT}_gamja-internal" --entrypoint wget "${caddy_image}" "$@"
 }
 
+ADMIN_HOST="admin.localhost"
+RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1" --resolve "${ADMIN_HOST}:${HTTPS_PORT}:127.0.0.1")
+
+# route NAME CODE_RE BODY_RE curl-args...: the status must match CODE_RE and, when BODY_RE is
+# non-empty, the body must match it (the Edge's own deny is a bare 404, so a protocol-shaped
+# answer proves the request crossed the Edge mTLS hop to the intended upstream).
 route() {
-  local name="$1"; shift
+  local name="$1" code_re="$2" body_re="$3"; shift 3
   local code
-  code="$(curl -sk -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
+  code="$(curl -sk "${RESOLVE[@]}" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
   log "${name}: HTTP ${code}"
-  [[ "${code}" =~ ^[1-4][0-9][0-9]$ ]] || fail "${name} via :${HTTPS_PORT} returned ${code}: $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
+  [[ "${code}" =~ ^(${code_re})$ ]] || fail "${name} via :${HTTPS_PORT} returned ${code} (want ${code_re}): $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
+  [[ -z "${body_re}" ]] || grep -Eqi -- "${body_re}" "${WORK}/${name}.body" \
+    || fail "${name} body does not match /${body_re}/: $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
 }
 
 assert_routes() {
-  local base="https://localhost:${HTTPS_PORT}" creds="AKIASMOKEEDGE0000000:smoke-secret-key"
+  local base="https://localhost:${HTTPS_PORT}" admin="https://${ADMIN_HOST}:${HTTPS_PORT}"
+  local creds="AKIASMOKEEDGE0000000:smoke-secret-key" ok='[1-4][0-9][0-9]'
   local sig=(--user "${creds}")
-  route dynamodb-list-tables "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:dynamodb" \
+  route dynamodb-list-tables "${ok}" '' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:dynamodb" \
     -H 'X-Amz-Target: DynamoDB_20120810.ListTables' -H 'Content-Type: application/x-amz-json-1.0' \
     --data '{}' "${base}/"
-  route sqs-list-queues "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:sqs" \
+  route sqs-list-queues "${ok}" '' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:sqs" \
     -H 'X-Amz-Target: AmazonSQS.ListQueues' -H 'Content-Type: application/x-amz-json-1.0' \
     --data '{}' "${base}/"
-  route lambda-list-functions "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:lambda" \
+  route lambda-list-functions "${ok}" '' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:lambda" \
     "${base}/2015-03-31/functions/"
-  route rds-data-execute-statement "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:rds-data" \
+  route rds-data-execute-statement "${ok}" '' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:rds-data" \
     -H 'Content-Type: application/json' \
     --data '{"resourceArn":"arn:aws:rds:us-east-1:000000000000:cluster:default","secretArn":"arn:aws:secretsmanager:us-east-1:000000000000:secret:smoke","sql":"SELECT 1"}' \
     "${base}/Execute"
-  route oidc-discovery "${base}/.well-known/openid-configuration"
+  route oidc-discovery "${ok}" '' "${base}/.well-known/openid-configuration"
+  # Streaming gateways via edge-data (#647): S3 PUT+GET, OCI manifest read, WebDAV PROPFIND.
+  route s3-put-object "${ok}" '<Code>[A-Za-z]+</Code>' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    -X PUT --data-binary 'smoke' "${base}/smoke-edge/object.txt"
+  route s3-get-object "${ok}" '<Code>[A-Za-z]+</Code>' "${sig[@]}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    "${base}/smoke-edge/object.txt"
+  route registry-manifest "${ok}" '"errors"' -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+    "${base}/v2/smoke/edge/manifests/latest"
+  route webdav-propfind '207|401' '' -X PROPFIND -H 'Depth: 0' "${base}/dav/"
+  # Consoles: User Portal on the data host (edge-data), Admin Console on the admin host (edge-control).
+  route user-console-shell 200 '<html' "${base}/console/"
+  route admin-console-shell 200 '<html' "${admin}/console/"
+  route admin-api-admin-host 401 '' "${admin}/console/api/cluster/snapshot"
+}
+
+edge_counter() {
+  local metrics
+  metrics="$(internal_wget -qO- "http://$1:9090/metrics")" || fail "$1 metrics unreachable"
+  awk -v m="$2" '$1 == m { s += $2 } END { print s + 0 }' <<<"${metrics}"
+}
+
+# An admin API on the DATA host must be split off by gamja-proxy to edge-control (#647): it is
+# answered by console-admin (401, not the Edge's 404 deny) and edge-control counts the request.
+assert_data_host_admin_api() {
+  local before denied_before after denied_after
+  before="$(edge_counter gamja-edge-control gamja_edge_requests_total)"
+  denied_before="$(edge_counter gamja-edge-control gamja_edge_denied_total)"
+  route admin-api-data-host 401 '' "https://localhost:${HTTPS_PORT}/console/api/cluster/snapshot"
+  after="$(edge_counter gamja-edge-control gamja_edge_requests_total)"
+  denied_after="$(edge_counter gamja-edge-control gamja_edge_denied_total)"
+  log "gamja-edge-control requests_total ${before} -> ${after}, denied_total ${denied_before} -> ${denied_after}"
+  awk -v a="${after}" -v b="${before}" 'BEGIN { exit !(a > b) }' \
+    || fail "data-host admin API did not reach gamja-edge-control"
+  [[ "${denied_after}" == "${denied_before}" ]] || fail "gamja-edge-control denied the data-host admin API"
 }
 
 assert_edge_metric() {
-  local metrics count
-  metrics="$(internal_wget -qO- http://gamja-edge-data:9090/metrics)" || fail "edge-data metrics unreachable"
-  count="$(awk '/^gamja_edge_upstream_mtls_handshakes_total/ { s += $2 } END { print s + 0 }' <<<"${metrics}")"
+  local count
+  count="$(edge_counter gamja-edge-data gamja_edge_upstream_mtls_handshakes_total)"
   log "gamja_edge_upstream_mtls_handshakes_total=${count}"
   awk -v c="${count}" 'BEGIN { exit !(c > 0) }' || fail "edge-data established no mTLS upstream connections"
 }
 
 assert_plaintext_rejected() {
-  if internal_wget -qO- -T 5 http://gamja-gw-table:8000/ >/dev/null 2>&1; then
-    fail "plaintext HTTP to gamja-gw-table:8000 from the Compose network was served"
-  fi
-  log "plaintext HTTP to gamja-gw-table:8000 rejected (cluster mTLS only)"
+  local target
+  for target in gamja-gw-table:8000 gamja-gw-s3:9000 gamja-gw-registry:5000 gamja-gw-webdav:8081 \
+    gamja-console-user:8080 gamja-console-admin:8080; do
+    if internal_wget -qO- -T 5 "http://${target}/" >/dev/null 2>&1; then
+      fail "plaintext HTTP to ${target} from the Compose network was served"
+    fi
+    log "plaintext HTTP to ${target} rejected (cluster mTLS only)"
+  done
 }
 
 main() {
@@ -275,9 +332,10 @@ main() {
   check_images
   start_stack
   assert_routes
+  assert_data_host_admin_api
   assert_edge_metric
   assert_plaintext_rejected
-  log "PASS: 5 routes via gamja-proxy -> gamja-edge-data mTLS, metric > 0, plaintext rejected"
+  log "PASS: API, S3, registry, WebDAV and both console routes via gamja-proxy -> gamja-edge-{data,control} mTLS, metric > 0, plaintext rejected"
 }
 
 main "$@"

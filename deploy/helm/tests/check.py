@@ -178,19 +178,6 @@ def check_console_split(docs):
     for np in autopilot:
         sel = np["spec"]["ingress"][0]["from"][0]["podSelector"]
         assert {"key": "app.kubernetes.io/component", "operator": "NotIn", "values": ["console-user"]} in sel["matchExpressions"], sel
-    # The shared console host sends the User Portal to console-user and everything else to console-admin.
-    ing = one(docs, "Ingress")["spec"]
-    console_paths = {
-        p["path"]: p["backend"]["service"]["name"]
-        for rule in ing["rules"]
-        for p in rule["http"]["paths"]
-        if p["backend"]["service"]["name"].startswith("test-gamja-console")
-    }
-    assert console_paths == {
-        "/console/user": "test-gamja-console-user",
-        "/console/api/user": "test-gamja-console-user",
-        "/": "test-gamja-console-admin",
-    }, console_paths
 
 
 def check_controller_chart(bin_dir: Path) -> int:
@@ -466,50 +453,91 @@ def assert_projected_k8s_sa_token(pod_spec, expected_sa: str, *, expected_pin: s
         assert env.get("GAMJA_CA_SHA256_PIN") == expected_pin
 
 
-EDGE_ROUTES = {
-    # component: (port, router key, upstream key)
+EDGE_DATA_ROUTES = {
+    # component: (port, dedicated-host router key or None, upstream key)
+    "console-user": (8080, None, "user_console"),
+    "gw-s3": (9000, "s3_host", "gw_s3"),
+    "gw-registry": (5000, "registry_host", "gw_registry"),
+    "gw-webdav": (8081, None, "gw_webdav"),
     "gw-table": (8000, "table_host", "gw_table"),
     "gw-sqs": (8085, "sqs_host", "gw_sqs"),
     "gw-function": (8087, "function_host", "gw_function"),
     "gw-rdb": (8086, "rdb_data_host", "gw_rdb"),
     "id-vault": (8084, "id_vault_host", "id_vault"),
 }
+EDGE_CONTROL_ROUTES = {
+    "console-admin": (8080, "admin_console"),
+    "id-vault": (8084, "id_vault"),
+}
+# Every Edge-fronted listener requests its Service DNS name as SAN for the Edge's SNI.
+EDGE_FRONTED = ("console-user", "console-admin", "gw-s3", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb")
 
 
-def check_edge_data(docs, edge_hosts):
-    """#646: ingress -> edge-data (plaintext h2c) -> cluster-mTLS API gateways as PeerRole::Edge."""
-    dep = one(docs, "Deployment", suffix="-edge-data")["spec"]["template"]["spec"]
+def check_edge_role(docs, role, *, config_key):
+    """Common shape of both gamja-edge roles: shared `-edge` SA, h2c Service, plaintext downstream."""
+    dep = one(docs, "Deployment", suffix=f"-edge-{role}")["spec"]["template"]["spec"]
     assert_projected_k8s_sa_token(dep, "test-gamja-edge")
-    one(docs, "ServiceAccount", suffix="-edge")
     container = dep["containers"][0]
-    assert container["args"] == ["serve", "--role", "data", "/etc/gamja/edge-data.toml"]
+    assert container["command"] == ["/usr/local/bin/gamja-edge"], container["command"]
+    assert container["args"] == ["serve", "--role", role, f"/etc/gamja/{config_key}"], container["args"]
     env = {e["name"]: e.get("value") for e in container["env"]}
     assert env["GAMJA_PKI_DIR"] == "/run/gamja/pki" and env["GAMJA_CONTROLLER"]
     assert not any("CERT" in name or "KEY" in name for name in env if name.startswith("GAMJA_EDGE")), env
-    assert not [v for v in dep["volumes"] if "secret" in v], "edge-data must not mount static cert secrets"
-    svc = one(docs, "Service", suffix="-edge-data")["spec"]
+    assert not [v for v in dep["volumes"] if "secret" in v], f"edge-{role} must not mount static cert secrets"
+    svc = one(docs, "Service", suffix=f"-edge-{role}")["spec"]
     http_port = next(p for p in svc["ports"] if p["name"] == "http")
     assert http_port["port"] == 8443 and http_port["appProtocol"] == "kubernetes.io/h2c"
-    cfg = tomllib.loads(one(docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
-    assert cfg["role"] == "data" and cfg["upstream_tls"] is True
+    cfg = tomllib.loads(one(docs, "ConfigMap", suffix=f"-edge-{role}")["data"][config_key])
+    assert cfg["role"] == role and cfg["upstream_tls"] is True
     assert cfg["downstream_tls"] == {"mode": "plaintext"}
-    assert set(cfg["router"]) - {"unified_root_redirect"} == {key for _, key, _ in EDGE_ROUTES.values()}
-    assert {cfg["router"][key] for _, key, _ in EDGE_ROUTES.values()} == edge_hosts
-    for comp, (port, _, upstream_key) in EDGE_ROUTES.items():
+    return cfg
+
+
+def check_edge_routes(docs, role, routes):
+    """Each route target admits only its Edge role on its port; the role egresses only to those."""
+    for comp, port in routes.items():
+        from_edge = one(docs, "NetworkPolicy", suffix=f"-{comp}-from-edge-{role}")["spec"]
+        assert from_edge["ingress"][0]["ports"] == [{"port": port, "protocol": "TCP"}], (comp, role)
+    egress = one(docs, "NetworkPolicy", suffix=f"-edge-{role}-egress")["spec"]["egress"]
+    egress_ports = {p["port"] for rule in egress for p in rule["ports"]}
+    assert egress_ports == {7443, 53} | set(routes.values()), (role, egress_ports)
+
+
+def check_edge_data(docs, dedicated_hosts, admin_host):
+    """#646/#647: ingress -> edge-data (plaintext h2c) -> User Portal + every data-plane gateway as PeerRole::Edge."""
+    one(docs, "ServiceAccount", suffix="-edge")
+    cfg = check_edge_role(docs, "data", config_key="edge-data.toml")
+    assert cfg["router"] == {
+        "unified_root_redirect": True,
+        "admin_console_host": admin_host,
+        **dedicated_hosts,
+    }, cfg["router"]
+    for comp, (port, _, upstream_key) in EDGE_DATA_ROUTES.items():
         assert cfg["upstreams"][upstream_key] == {
             "addr": f"test-gamja-{comp}:{port}", "sni": f"test-gamja-{comp}",
         }, (comp, cfg["upstreams"].get(upstream_key))
+    assert set(cfg["upstreams"]) == {u for _, _, u in EDGE_DATA_ROUTES.values()}, cfg["upstreams"]
+    check_edge_routes(docs, "data", {comp: port for comp, (port, _, _) in EDGE_DATA_ROUTES.items()})
+    for comp in EDGE_FRONTED:
         gw = one(docs, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]["containers"][0]
         gw_env = {e["name"]: e.get("value") for e in gw["env"]}
         assert gw_env["GAMJA_CERT_DNS"] == f"test-gamja-{comp},test-gamja-{comp}.storage.svc", (comp, gw_env)
-        from_edge = one(docs, "NetworkPolicy", suffix=f"-{comp}-from-edge-data")["spec"]
-        assert from_edge["ingress"][0]["ports"] == [{"port": port, "protocol": "TCP"}]
-    egress = one(docs, "NetworkPolicy", suffix="-edge-data-egress")["spec"]["egress"]
-    egress_ports = {p["port"] for rule in egress for p in rule["ports"]}
-    assert egress_ports == {7443, 53} | {port for port, _, _ in EDGE_ROUTES.values()}, egress_ports
     function_cfg = tomllib.loads(config_map(docs)["gw-function.toml"])["internal_gateways"]
     assert function_cfg["sqs_endpoint"] == "https://test-gamja-gw-sqs:8085"
     assert function_cfg["table_endpoint"] == "https://test-gamja-gw-table:8000"
+
+
+def check_edge_control(docs, admin_host):
+    """#647: the Admin Console host and the data host's control paths -> edge-control -> console-admin / gamja-id."""
+    cfg = check_edge_role(docs, "control", config_key="edge-control.toml")
+    assert cfg["router"] == {"admin_console_host": admin_host}, cfg["router"]
+    assert cfg["upstreams"] == {
+        upstream_key: {"addr": f"test-gamja-{comp}:{port}", "sni": f"test-gamja-{comp}"}
+        for comp, (port, upstream_key) in EDGE_CONTROL_ROUTES.items()
+    }, cfg["upstreams"]
+    check_edge_routes(docs, "control", {comp: port for comp, (port, _) in EDGE_CONTROL_ROUTES.items()})
+    # Both roles enroll the one PeerRole::Edge identity (ServiceAccount `-edge`); no per-role SA.
+    assert not [sa for sa in all_of(docs, "ServiceAccount") if sa["metadata"]["name"].startswith("test-gamja-edge-")]
 
 
 def read_chart_app_version(chart: Path) -> str:
@@ -747,6 +775,7 @@ def main():
             "enabled": True,
             "className": "nginx",
             "consoleHost": "gamja.example.com",
+            "adminConsoleHost": "admin.gamja.example.com",
             "s3Host": "s3.gamja.example.com",
             "registryHost": "registry.example.com",
             "tableHost": "table.gamja.example.com",
@@ -780,30 +809,39 @@ def main():
         dep = one(production, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
         one(production, "Service", suffix=f"-{comp}")
-    # Verify Ingress exposes ONLY streaming gateways/console directly and routes the cluster-mTLS API
-    # gateways (#646) through edge-data — NEVER agent:7000, controller:7443, or nfs:2049.
+    # #646/#647: every Ingress backend is a gamja-edge role (plaintext h2c) — NEVER a console or
+    # gateway Service, agent:7000, controller:7443, or nfs:2049. The admin host goes wholly to
+    # edge-control; the data host sends exactly the router's control paths to edge-control (the
+    # capabilities exclusion as an Exact edge-data path) and the rest to edge-data.
     ing = one(production, "Ingress")["spec"]
     assert ing["ingressClassName"] == "nginx"
     assert "annotations" not in one(production, "Ingress")["metadata"]
-    backend_services = {
-        path["backend"]["service"]["name"]
+    edge_data_be, edge_control_be = ("test-gamja-edge-data", "http"), ("test-gamja-edge-control", "http")
+    backends_by_host = {
+        rule["host"]: [(p["path"], p["pathType"], (p["backend"]["service"]["name"], p["backend"]["service"]["port"]["name"]))
+                       for p in rule["http"]["paths"]]
         for rule in ing["rules"]
-        for path in rule["http"]["paths"]
     }
-    assert backend_services == {
-        "test-gamja-console-user", "test-gamja-console-admin", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-edge-data",
+    assert {be for paths in backends_by_host.values() for _, _, be in paths} == {edge_data_be, edge_control_be}
+    assert backends_by_host["admin.gamja.example.com"] == [("/", "Prefix", edge_control_be)]
+    data_paths = backends_by_host["gamja.example.com"]
+    assert data_paths[-1] == ("/", "Prefix", edge_data_be), data_paths
+    assert ("/auth/v1/authz/capabilities", "Exact", edge_data_be) in data_paths, data_paths
+    control_on_data = {(path, kind) for path, kind, be in data_paths if be == edge_control_be}
+    assert ("/v1/sys", "Prefix") in control_on_data and ("/console/api/admin", "Prefix") in control_on_data, control_on_data
+    assert ("/auth/v1/authz", "Prefix") in control_on_data, control_on_data
+    assert {path for path, _, be in data_paths if be == edge_data_be} == {"/auth/v1/authz/capabilities", "/"}, data_paths
+    dedicated_hosts = {
+        "s3_host": "s3.gamja.example.com", "registry_host": "registry.example.com",
+        "table_host": "table.gamja.example.com", "sqs_host": "sqs.gamja.example.com",
+        "function_host": "function.gamja.example.com", "rdb_data_host": "rds-data.gamja.example.com",
+        "id_vault_host": "id.gamja.example.com",
     }
-    edge_hosts = {
-        "table.gamja.example.com", "sqs.gamja.example.com", "function.gamja.example.com",
-        "rds-data.gamja.example.com", "id.gamja.example.com",
-    }
-    for rule in ing["rules"]:
-        backends = {(p["backend"]["service"]["name"], p["backend"]["service"]["port"]["name"]) for p in rule["http"]["paths"]}
-        if rule["host"] in edge_hosts:
-            assert backends == {("test-gamja-edge-data", "http")}, (rule["host"], backends)
-        else:
-            assert ("test-gamja-edge-data", "http") not in backends, (rule["host"], backends)
-    check_edge_data(production, edge_hosts)
+    assert set(backends_by_host) == set(dedicated_hosts.values()) | {"gamja.example.com", "admin.gamja.example.com"}
+    for host in dedicated_hosts.values():
+        assert {be for _, _, be in backends_by_host[host]} == {edge_data_be}, (host, backends_by_host[host])
+    check_edge_data(production, dedicated_hosts, "admin.gamja.example.com")
+    check_edge_control(production, "admin.gamja.example.com")
     check_console_split(production)
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
     id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
@@ -822,11 +860,11 @@ def main():
     assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
     public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
     public_components = set(public_np["podSelector"]["matchExpressions"][0]["values"])
-    assert public_components == {"console-user", "console-admin", "gw-s3", "gw-registry", "gw-webdav", "edge-data"}, public_components
-    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8443}
+    assert public_components == {"edge-data", "edge-control"}, public_components
+    assert [p["port"] for p in public_np["ingress"][0]["ports"]] == [8443], public_np["ingress"]
     mtls_np = one(production, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
     mtls_components = set(mtls_np["podSelector"]["matchExpressions"][0]["values"])
-    assert mtls_components == {"gw-table", "gw-sqs", "gw-function", "gw-rdb"}, mtls_components
+    assert mtls_components == set(EDGE_FRONTED), mtls_components
     assert mtls_np["policyTypes"] == ["Ingress"]
     assert mtls_np["ingress"] == [{
         "from": [{"ipBlock": {"cidr": "10.240.99.0/24"}}],
@@ -841,8 +879,9 @@ def main():
     })
     no_ing_np = one(no_ingress_mtls, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
     assert set(no_ing_np["podSelector"]["matchExpressions"][0]["values"]) == {
-        "gw-table", "gw-sqs", "gw-function", "gw-rdb",
+        "console-user", "console-admin", "gw-s3", "gw-table", "gw-sqs", "gw-function", "gw-rdb",
     }, no_ing_np
+    assert not [d for d in no_ingress_mtls if d["kind"] == "NetworkPolicy" and "-edge-" in d["metadata"]["name"]]
     assert no_ing_np["policyTypes"] == ["Ingress"] and no_ing_np["ingress"] == [], no_ing_np
     id_np = one(production, "NetworkPolicy", suffix="-id-vault")["spec"]
     id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
@@ -900,7 +939,7 @@ def main():
 
     # 9. Main chart rejection matrix
     ingress_base = {
-        "ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "tls"},
+        "ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "tls", "adminConsoleHost": "admin.gamja.example.invalid"},
         "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]},
     }
     invalid = [
@@ -961,6 +1000,12 @@ def main():
             invalid.append({proto: {field: val}})
     for bad in invalid:
         render(bad, ok=False)
+    render(ingress_base)
+    # #647: the Admin Console host is required and must differ from the shared data host.
+    no_admin = {**ingress_base, "ingress": {**ingress_base["ingress"], "adminConsoleHost": ""}}
+    assert "ingress.adminConsoleHost is required" in render(no_admin, ok=False)
+    same_admin = {**ingress_base, "ingress": {**ingress_base["ingress"], "adminConsoleHost": "GAMJA.example.invalid"}}
+    assert "ingress.adminConsoleHost must differ from ingress.consoleHost" in render(same_admin, ok=False)
     assert "function.enabled requires networkPolicy.enabled=true" in render({"function": {"enabled": True}}, ok=False)
     function_values = {"networkPolicy": {"enabled": True}, "function": {"enabled": True}}
     function_values["function"]["maxBlockingWorkers"] = 4
@@ -983,7 +1028,7 @@ def main():
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
     csi_rejections = check_csi_chart(bin_dir)
-    total_rejections = ctrl_rejections + len(invalid) + 6 + csi_rejections
+    total_rejections = ctrl_rejections + len(invalid) + 8 + csi_rejections
     print(
         f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."

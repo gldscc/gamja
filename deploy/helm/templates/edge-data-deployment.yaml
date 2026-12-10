@@ -1,6 +1,6 @@
 {{- if include "gamja.edgeDataEnabled" . }}
 {{- if ne .Values.connection.mode "cluster" }}
-{{- fail "gamja-edge-data enrolls its PeerRole::Edge identity through the controller: ingress routes to gw-table/gw-sqs/gw-function/gw-rdb/gamja-id require connection.mode=cluster" }}
+{{- fail "gamja-edge enrolls its PeerRole::Edge identity through the controller: ingress.enabled requires connection.mode=cluster" }}
 {{- end }}
 {{- $fullname := include "gamja.fullname" . }}
 apiVersion: apps/v1

@@ -61,15 +61,65 @@ pub(super) fn route_amz_target(target: &str) -> Option<UpstreamService> {
     }
 }
 
+/// One control-only path rule. `Under` matches the path itself and every `/`-separated
+/// descendant (Caddy `p p/*`, Ingress `Prefix`); `Exact` matches the path only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathRule {
+    Exact(&'static str),
+    Under(&'static str),
+}
+
+impl PathRule {
+    pub fn matches(self, path: &str) -> bool {
+        match self {
+            Self::Exact(p) => path == p,
+            Self::Under(p) => path_is_or_under(path, p),
+        }
+    }
+}
+
+/// id-vault Control Plane native paths (`--role control` only).
+pub(super) const ID_VAULT_CONTROL_PATHS: &[PathRule] = &[
+    PathRule::Under("/v1/sys"),
+    PathRule::Exact("/v1/idp/jwks/rotate"),
+    PathRule::Under("/v1/idp/tenants"),
+    PathRule::Under("/v1/idp/users"),
+    PathRule::Under("/v1/idp/groups"),
+    PathRule::Under("/v1/idp/clients"),
+    PathRule::Under("/v1/idp/settings/email"),
+    PathRule::Exact("/v1/idp/simulate-token"),
+];
+
+/// Every other control-only path. Together with [`ID_VAULT_CONTROL_PATHS`] minus
+/// [`CONTROL_ONLY_EXCEPTIONS`] this is the single path set a data host sends to `--role control`.
+pub(super) const CONTROL_ONLY_PATHS: &[PathRule] = &[
+    PathRule::Under("/v1/kvstore"),
+    PathRule::Under("/v1/rdb"),
+    PathRule::Under("/auth/scim"),
+    PathRule::Exact("/auth/admin/disable"),
+    PathRule::Under("/auth/v1/authz"),
+    PathRule::Under("/console/api/snapshot"),
+    PathRule::Under("/console/api/cluster"),
+    PathRule::Under("/console/api/admin"),
+    PathRule::Under("/console/api/ops"),
+    PathRule::Under("/console/api/autopilot"),
+    PathRule::Under("/console/api/events"),
+    PathRule::Under("/console/api/hooks"),
+    PathRule::Under("/console/api/tables"),
+    PathRule::Exact("/console/api/placement/preview"),
+    PathRule::Exact("/console/api/operations"),
+];
+
+/// Session-scoped probes under a control-only prefix that stay on `--role data`.
+pub(super) const CONTROL_ONLY_EXCEPTIONS: &[PathRule] =
+    &[PathRule::Exact("/auth/v1/authz/capabilities")];
+
+fn any_rule(rules: &[PathRule], path: &str) -> bool {
+    rules.iter().any(|r| r.matches(path))
+}
+
 pub(super) fn is_id_vault_control_path(path: &str) -> bool {
-    path_is_or_under(path, "/v1/sys")
-        || path == "/v1/idp/jwks/rotate"
-        || path_is_or_under(path, "/v1/idp/tenants")
-        || path_is_or_under(path, "/v1/idp/users")
-        || path.starts_with("/v1/idp/groups")
-        || path_is_or_under(path, "/v1/idp/clients")
-        || path.starts_with("/v1/idp/settings/email")
-        || path == "/v1/idp/simulate-token"
+    any_rule(ID_VAULT_CONTROL_PATHS, path)
 }
 
 pub(super) fn is_id_vault_data_path(method: &str, path: &str) -> bool {
@@ -153,36 +203,8 @@ fn is_shared_auth_session_path(path: &str) -> bool {
 }
 
 pub(super) fn is_control_only_path(path: &str) -> bool {
-    if is_id_vault_control_path(path)
-        || path_is_or_under(path, "/v1/kvstore")
-        || path_is_or_under(path, "/v1/rdb")
-        || path_is_or_under(path, "/auth/scim")
-        || path == "/auth/admin/disable"
-    {
-        return true;
-    }
-    if path_is_or_under(path, "/auth/v1/authz") && path != "/auth/v1/authz/capabilities" {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix("/console/api/") {
-        return rest == "snapshot"
-            || rest.starts_with("snapshot/")
-            || rest == "cluster"
-            || rest.starts_with("cluster/")
-            || rest == "admin"
-            || rest.starts_with("admin/")
-            || rest == "ops"
-            || rest.starts_with("ops/")
-            || rest == "autopilot"
-            || rest.starts_with("autopilot/")
-            || rest == "events"
-            || rest.starts_with("events/")
-            || rest.starts_with("hooks")
-            || rest.starts_with("tables/")
-            || rest == "placement/preview"
-            || rest == "operations";
-    }
-    false
+    (is_id_vault_control_path(path) || any_rule(CONTROL_ONLY_PATHS, path))
+        && !any_rule(CONTROL_ONLY_EXCEPTIONS, path)
 }
 
 pub(super) fn is_data_only_path(method: &str, path: &str) -> bool {

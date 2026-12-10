@@ -1,5 +1,8 @@
 {{- if and .Values.daemon.enabled .Values.ingress.enabled }}
+{{- include "gamja.validateAdminConsoleHost" . }}
 {{- $fullname := include "gamja.fullname" . }}
+{{- $edgeData := printf "%s-edge-data" $fullname }}
+{{- $edgeControl := printf "%s-edge-control" $fullname }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -17,6 +20,7 @@ spec:
       hosts:
         {{- if .Values.console.enabled }}
         - {{ .Values.ingress.consoleHost | quote }}
+        - {{ .Values.ingress.adminConsoleHost | quote }}
         {{- end }}
         {{- if .Values.s3.enabled }}
         - {{ .Values.ingress.s3Host | quote }}
@@ -42,118 +46,59 @@ spec:
         {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.idVaultHost | quote }}
         {{- end }}
-  # gw-table / gw-sqs / gw-function / gw-rdb Data API / gamja-id serve cluster mTLS only (#646):
-  # their hosts route to `<fullname>-edge-data` (plaintext h2c), which dials them as PeerRole::Edge.
+  # #646/#647: every backend is a gamja-edge role (plaintext h2c); gateways and consoles accept
+  # cluster-mTLS PeerRole::Edge peers only. The Admin Console host goes wholly to edge-control;
+  # on the shared data host exactly `gamja-edge control-paths` goes to edge-control and the rest
+  # (User Portal at /console/, /dav, /v2, S3, SigV4 APIs, id-vault data) to edge-data.
   rules:
     {{- if .Values.console.enabled }}
+    - host: {{ .Values.ingress.adminConsoleHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $edgeControl }}
+                port: {name: http}
     - host: {{ .Values.ingress.consoleHost | quote }}
       http:
         paths:
-          {{- if and .Values.webdav.enabled (or (empty .Values.ingress.webdavHost) (eq .Values.ingress.webdavHost .Values.ingress.consoleHost)) }}
-          - path: /dav
-            pathType: Prefix
+          {{- range (include "gamja.edgeControlPaths" . | fromJsonArray) }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
             backend:
               service:
-                name: {{ $fullname }}-gw-webdav
-                port: {name: webdav}
+                name: {{ $edgeControl }}
+                port: {name: http}
           {{- end }}
-          # User Portal (`gamja-console-user`): SPA under /console/user/ and its /console/api/user/* API.
-          - path: /console/user
-            pathType: Prefix
+          {{- range (include "gamja.edgeControlPathExceptions" . | fromJsonArray) }}
+          - path: {{ . }}
+            pathType: Exact
             backend:
               service:
-                name: {{ $fullname }}-console-user
+                name: {{ $edgeData }}
                 port: {name: http}
-          - path: /console/api/user
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-console-user
-                port: {name: http}
-          # Admin Console (`gamja-console-admin`): /console/*, /auth/* and the root redirect.
+          {{- end }}
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-console-admin
+                name: {{ $edgeData }}
                 port: {name: http}
     {{- end }}
-    {{- if .Values.s3.enabled }}
-    - host: {{ .Values.ingress.s3Host | quote }}
+    {{- range (include "gamja.edgeDataRoutes" . | fromJsonArray) }}
+    {{- if and .host (ne .component "id-vault") }}
+    - host: {{ .host | quote }}
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ $fullname }}-gw-s3
-                port: {name: s3}
-    {{- end }}
-    {{- if .Values.registry.enabled }}
-    - host: {{ .Values.ingress.registryHost | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-gw-registry
-                port: {name: registry}
-    {{- end }}
-    {{- if and .Values.webdav.enabled .Values.ingress.webdavHost (ne .Values.ingress.webdavHost .Values.ingress.consoleHost) }}
-    - host: {{ .Values.ingress.webdavHost | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-gw-webdav
-                port: {name: webdav}
-    {{- end }}
-    {{- if and .Values.table.enabled .Values.ingress.tableHost (ne .Values.ingress.tableHost .Values.ingress.consoleHost) }}
-    - host: {{ .Values.ingress.tableHost | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-edge-data
+                name: {{ $edgeData }}
                 port: {name: http}
     {{- end }}
-    {{- if and .Values.sqs.enabled .Values.ingress.sqsHost (ne .Values.ingress.sqsHost .Values.ingress.consoleHost) }}
-    - host: {{ .Values.ingress.sqsHost | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-edge-data
-                port: {name: http}
-    {{- end }}
-    {{- if and .Values.function.enabled .Values.ingress.functionHost (ne .Values.ingress.functionHost .Values.ingress.consoleHost) }}
-    - host: {{ .Values.ingress.functionHost | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-edge-data
-                port: {name: http}
-    {{- end }}
-    {{- if and .Values.rdb.enabled .Values.ingress.rdbDataHost (ne .Values.ingress.rdbDataHost .Values.ingress.consoleHost) }}
-    - host: {{ .Values.ingress.rdbDataHost | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $fullname }}-edge-data
-                port: {name: http}
     {{- end }}
     {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.idVaultHost | quote }}

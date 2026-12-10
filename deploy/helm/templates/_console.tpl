@@ -77,6 +77,7 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             {{- include "gamja.k8sEnrollEnv" $root | nindent 12 }}
+            {{- include "gamja.certDnsEnv" (list $root $component) | nindent 12 }}
             {{- if and $autopilotProxy $root.Values.autopilot.enabled }}
             - name: GAMJA_AUTOPILOT_URL
               value: {{ printf "https://%s-autopilot:%d" $fullname (int $root.Values.autopilot.port) | quote }}

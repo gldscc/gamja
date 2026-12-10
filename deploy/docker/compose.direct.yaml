@@ -1,10 +1,11 @@
 # Single-node direct bypass override (`GAMJA_AGENT=gamja-agent:7000`, ZERO gamja-controller).
 # Usage: docker compose --env-file .env -f compose.yaml -f compose.direct.yaml up -d
 
-# The table/sqs/function/rdb-data/id-vault APIs (#646) accept cluster mTLS peers only and never
-# publish a plaintext port. `gamja-edge-data` is their published entry point here: it terminates
-# public TLS with its own rustls listener and dials the gateways over HTTP/2 mTLS as
-# PeerRole::Edge. Each of those six services mounts its own static leaf from
+# Every gateway and both consoles (#646, #647) accept cluster mTLS `PeerRole::Edge` peers only and
+# never publish a plaintext port. `gamja-edge-data` (data host, :8444) and `gamja-edge-control`
+# (admin host, :8445) are the published entry points here: each terminates public TLS with its own
+# rustls listener and dials the upstreams over HTTP/2 mTLS, so gamja-proxy is disabled. Each
+# Edge-fronted service mounts its own static leaf from
 # `${GAMJA_DIRECT_TLS_DIR}/<service>/{ca.crt,tls.crt,tls.key}` (same CA as `gamja-agent`; the
 # service's PeerRole and its Compose service name as DNS SAN).
 
@@ -13,6 +14,9 @@ services:
     profiles: [disabled-direct]
 
   init-controller:
+    profiles: [disabled-direct]
+
+  gamja-proxy:
     profiles: [disabled-direct]
 
   gamja-agent:
@@ -31,7 +35,7 @@ services:
       GAMJA_AGENT: gamja-agent:7000
       GAMJA_TLS_DIR: /etc/gamja/tls
     volumes:
-      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-console-user:/etc/gamja/tls:ro
 
   gamja-console-admin:
     environment:
@@ -40,7 +44,7 @@ services:
       GAMJA_AGENT: gamja-agent:7000
       GAMJA_TLS_DIR: /etc/gamja/tls
     volumes:
-      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-console-admin:/etc/gamja/tls:ro
 
   gamja-gw-s3:
     environment:
@@ -49,7 +53,7 @@ services:
       GAMJA_AGENT: gamja-agent:7000
       GAMJA_TLS_DIR: /etc/gamja/tls
     volumes:
-      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-gw-s3:/etc/gamja/tls:ro
 
   gamja-gw-nfs:
     environment:
@@ -67,7 +71,7 @@ services:
       GAMJA_AGENT: gamja-agent:7000
       GAMJA_TLS_DIR: /etc/gamja/tls
     volumes:
-      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-gw-registry:/etc/gamja/tls:ro
 
   gamja-gw-webdav:
     environment:
@@ -76,7 +80,7 @@ services:
       GAMJA_AGENT: gamja-agent:7000
       GAMJA_TLS_DIR: /etc/gamja/tls
     volumes:
-      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-gw-webdav:/etc/gamja/tls:ro
 
   gamja-gw-table:
     environment:
@@ -136,3 +140,17 @@ services:
       - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_EDGE_DATA_HTTPS_PORT:-8444}:8443"
     volumes:
       - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-edge-data:/etc/gamja/tls:ro
+
+  gamja-edge-control:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+      GAMJA_EDGE_TLS_MODE: tls
+      GAMJA_EDGE_TLS_DIR: /run/gamja/pki/edge-tls
+      GAMJA_EDGE_TRUSTED_OUTER_CIDRS: ""
+    ports:
+      - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_EDGE_CONTROL_HTTPS_PORT:-8445}:8443"
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}/gamja-edge-control:/etc/gamja/tls:ro

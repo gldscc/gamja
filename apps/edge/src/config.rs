@@ -435,6 +435,9 @@ impl EdgeConfig {
         if let Some(v) = get("GAMJA_EDGE_TRUSTED_OUTER_CIDRS") {
             self.trusted_outer_cidrs = parse_cidr_list("GAMJA_EDGE_TRUSTED_OUTER_CIDRS", &v)?;
         }
+        if let Some(v) = get("GAMJA_EDGE_ADMIN_CONSOLE_HOST").filter(|s| !s.trim().is_empty()) {
+            self.router.admin_console_host = Some(v.trim().to_owned());
+        }
         if let Some(v) = get("GAMJA_EDGE_KVSTORE_UPSTREAM").filter(|s| !s.trim().is_empty()) {
             self.upstreams.gw_kvstore = Some(UpstreamTarget::new(v.trim(), "gamja-gw-kvstore"));
             self.router.kvstore_enabled = true;

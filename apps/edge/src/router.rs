@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 #[path = "router_match.rs"]
 mod matchers;
 
-pub use matchers::{extract_sigv4_service, strip_host_port};
 use matchers::{
-    host_matches, is_admin_console_path, is_console_static_asset, is_control_only_path,
-    is_data_only_host, is_data_only_path, is_id_vault_control_path, is_id_vault_data_path,
-    is_rdb_data_path, is_unsigned, is_user_console_path, path_is_or_under,
-    query_has_cache_cluster_action, route_amz_target, route_data_by_host,
+    CONTROL_ONLY_EXCEPTIONS, CONTROL_ONLY_PATHS, ID_VAULT_CONTROL_PATHS, host_matches,
+    is_admin_console_path, is_console_static_asset, is_control_only_path, is_data_only_host,
+    is_data_only_path, is_id_vault_control_path, is_id_vault_data_path, is_rdb_data_path,
+    is_unsigned, is_user_console_path, path_is_or_under, query_has_cache_cluster_action,
+    route_amz_target, route_data_by_host,
 };
+pub use matchers::{PathRule, extract_sigv4_service, strip_host_port};
 
 /// Mandatory fail-closed deployment role. There is intentionally no `Both` variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -143,6 +144,33 @@ pub struct RequestMeta<'a> {
     pub query: Option<&'a str>,
     pub authorization: Option<&'a str>,
     pub amz_target: Option<&'a str>,
+}
+
+/// The control-only path set a shared data host forwards to `--role control` (deploy SSOT).
+///
+/// Yields `(rule, included)`: included rules first, then the exceptions that stay on
+/// `--role data`. `gamja-edge control-paths` prints it so every deploy surface (Caddy, Helm
+/// Ingress) is parity-checked against this router instead of a hand-copied list.
+pub fn control_only_path_rules() -> impl Iterator<Item = (PathRule, bool)> {
+    ID_VAULT_CONTROL_PATHS
+        .iter()
+        .chain(CONTROL_ONLY_PATHS)
+        .map(|r| (*r, true))
+        .chain(CONTROL_ONLY_EXCEPTIONS.iter().map(|r| (*r, false)))
+}
+
+/// One `<include|exclude> <exact|under> <path>` line per [`control_only_path_rules`].
+pub fn render_control_paths() -> String {
+    control_only_path_rules()
+        .map(|(rule, included)| {
+            let (kind, path) = match rule {
+                PathRule::Exact(p) => ("exact", p),
+                PathRule::Under(p) => ("under", p),
+            };
+            let verb = if included { "include" } else { "exclude" };
+            format!("{verb} {kind} {path}\n")
+        })
+        .collect()
 }
 
 /// Returns true for Console SSE event stream requests (`GET /console/api/events/stream`).
