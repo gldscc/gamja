@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 mod matchers;
 
 use matchers::{
-    CONTROL_ONLY_EXCEPTIONS, CONTROL_ONLY_PATHS, ID_VAULT_CONTROL_PATHS, host_matches,
-    is_admin_console_path, is_console_static_asset, is_control_only_path, is_data_only_host,
-    is_data_only_path, is_id_vault_control_path, is_id_vault_data_path, is_rdb_data_path,
-    is_unsigned, is_user_console_path, path_is_or_under, query_has_cache_cluster_action,
-    route_amz_target, route_data_by_host,
+    CONTROL_ONLY_EXCEPTIONS, CONTROL_ONLY_PATHS, host_matches, is_admin_console_path,
+    is_console_static_asset, is_control_only_path, is_data_only_host, is_data_only_path,
+    is_id_vault_control_path, is_id_vault_data_path, is_rdb_data_path, is_s3_host, is_unsigned,
+    is_user_console_path, path_is_or_under, query_has_cache_cluster_action, route_amz_target,
+    route_data_by_host,
 };
 pub use matchers::{PathRule, extract_sigv4_service, strip_host_port};
 
@@ -146,15 +146,16 @@ pub struct RequestMeta<'a> {
     pub amz_target: Option<&'a str>,
 }
 
-/// The control-only path set a shared data host forwards to `--role control` (deploy SSOT).
+/// The public control-only path set a shared data host forwards to `--role control` (deploy
+/// SSOT). The internal-only id-vault management paths are never part of it: `--role data`
+/// denies them, so the public ingress rejects them on the data host.
 ///
 /// Yields `(rule, included)`: included rules first, then the exceptions that stay on
 /// `--role data`. `gamja-edge control-paths` prints it so every deploy surface (Caddy, Helm
 /// Ingress) is parity-checked against this router instead of a hand-copied list.
 pub fn control_only_path_rules() -> impl Iterator<Item = (PathRule, bool)> {
-    ID_VAULT_CONTROL_PATHS
+    CONTROL_ONLY_PATHS
         .iter()
-        .chain(CONTROL_ONLY_PATHS)
         .map(|r| (*r, true))
         .chain(CONTROL_ONLY_EXCEPTIONS.iter().map(|r| (*r, false)))
 }
@@ -310,14 +311,18 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     let sigv4 = extract_sigv4_service(req.authorization, req.query);
     let sigv4_svc = sigv4.as_deref();
 
-    // 0. Fail-closed deny for any control-plane-only SigV4 service, path, or host.
+    // 0. Fail-closed deny for any control-plane-only SigV4 service, path, or host. An S3
+    //    request (dedicated S3 host, or `s3` SigV4 header/presigned scope) is resolved first:
+    //    its path is a path-style bucket/key, so an object key that spells a control prefix
+    //    (`/console/api/admin/...`) still reaches gw-s3 and never a control upstream.
     if matches!(sigv4_svc, Some("iam" | "rds" | "kvstore" | "elasticache")) {
         return RouteTarget::Deny {
             status: 404,
             reason: "control service denied on data role",
         };
     }
-    if is_control_only_path(req.path) {
+    let s3_request = sigv4_svc == Some("s3") || is_s3_host(cfg, host);
+    if !s3_request && is_control_only_path(req.path) {
         return RouteTarget::Deny {
             status: 404,
             reason: "control path denied on data role",
@@ -339,13 +344,29 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     };
     let amz_target_svc = req.amz_target.and_then(route_amz_target);
 
-    // 1. Native IdVault data endpoints paired with their accepted SigV4 scopes
+    // 1. S3 precedence: a signed/presigned `s3` request or the dedicated S3 host is gw-s3
+    //    whatever its path spells, unless another routing signal names a different upstream.
+    if s3_request {
+        let conflicting = host_svc.is_some_and(|h| h != UpstreamService::GwS3)
+            || amz_target_svc.is_some()
+            || sigv4_svc.is_some_and(|s| s != "s3");
+        return if conflicting {
+            RouteTarget::Deny {
+                status: 404,
+                reason: "conflicting routing signals for s3 request",
+            }
+        } else {
+            RouteTarget::Proxy(UpstreamService::GwS3)
+        };
+    }
+
+    // 2. Native IdVault data endpoints paired with their accepted SigV4 scopes
     //    (e.g. signed PKI `/v1/pki/issue/*` with `pki` scope, SSH `/v1/ssh/sign/*` with `ssh` scope).
     if let Some(native) = route_native_id_vault_data(req, sigv4_svc, host_svc, amz_target_svc) {
         return native;
     }
 
-    // 2. Generic SigV4 Authorization service scope & presigned query.
+    // 3. Generic SigV4 Authorization service scope & presigned query.
     let resolved_sigv4 = if let Some(svc) = sigv4_svc {
         match svc {
             "s3" => Some(UpstreamService::GwS3),
@@ -366,7 +387,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         None
     };
 
-    // 3. Reject conflicting routing signals across host, SigV4 scope, and X-Amz-Target.
+    // 4. Reject conflicting routing signals across host, SigV4 scope, and X-Amz-Target.
     if let (Some(s), Some(t)) = (resolved_sigv4, amz_target_svc)
         && s != t
     {
@@ -402,7 +423,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         return RouteTarget::Proxy(target);
     }
 
-    // 4. Path/method dispatch.
+    // 5. Path/method dispatch.
     if path_is_or_under(req.path, "/v2") {
         return RouteTarget::Proxy(UpstreamService::GwRegistry);
     }
@@ -419,7 +440,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         return RouteTarget::Proxy(UpstreamService::ConsoleUser);
     }
 
-    // 5. Unsigned `/` -> 302 /console/ (unified single-host mode).
+    // 6. Unsigned `/` -> 302 /console/ (unified single-host mode).
     if req.path == "/" && is_unsigned(req) && cfg.unified_root_redirect {
         return RouteTarget::Redirect {
             status: 302,
@@ -427,7 +448,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         };
     }
 
-    // 6. Default fallback -> gw-s3 (anonymous public bucket reads).
+    // 7. Default fallback -> gw-s3 (anonymous public bucket reads).
     RouteTarget::Proxy(UpstreamService::GwS3)
 }
 

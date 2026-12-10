@@ -17,9 +17,7 @@ pub(super) fn route_data_by_host(
         }
         return Some(RouteTarget::Proxy(UpstreamService::ConsoleUser));
     }
-    if let Some(s3_host) = cfg.s3_host.as_deref().map(strip_host_port)
-        && (h.eq_ignore_ascii_case(s3_host) || is_subdomain_of(h, s3_host))
-    {
+    if is_s3_host(cfg, Some(h)) {
         return Some(RouteTarget::Proxy(UpstreamService::GwS3));
     }
     if host_matches(Some(h), cfg.registry_host.as_deref()) {
@@ -44,6 +42,14 @@ pub(super) fn route_data_by_host(
         return Some(RouteTarget::Proxy(UpstreamService::IdVault));
     }
     None
+}
+
+/// The dedicated S3 host or one of its virtual-hosted-style bucket subdomains.
+pub(super) fn is_s3_host(cfg: &RouterConfig, host: Option<&str>) -> bool {
+    let (Some(h), Some(s3_host)) = (host, cfg.s3_host.as_deref().map(strip_host_port)) else {
+        return false;
+    };
+    !s3_host.is_empty() && (h.eq_ignore_ascii_case(s3_host) || is_subdomain_of(h, s3_host))
 }
 
 pub(super) fn route_amz_target(target: &str) -> Option<UpstreamService> {
@@ -78,7 +84,9 @@ impl PathRule {
     }
 }
 
-/// id-vault Control Plane native paths (`--role control` only).
+/// id-vault Control Plane native paths (vault lifecycle and IdP directory/settings management).
+/// Internal-only: `--role data` denies them, no public ingress forwards them, and `--role
+/// control` dials gamja-id only for clients inside the restricting `id_vault_admin_cidrs`.
 pub(super) const ID_VAULT_CONTROL_PATHS: &[PathRule] = &[
     PathRule::Under("/v1/sys"),
     PathRule::Exact("/v1/idp/jwks/rotate"),
@@ -90,12 +98,14 @@ pub(super) const ID_VAULT_CONTROL_PATHS: &[PathRule] = &[
     PathRule::Exact("/v1/idp/simulate-token"),
 ];
 
-/// Every other control-only path. Together with [`ID_VAULT_CONTROL_PATHS`] minus
-/// [`CONTROL_ONLY_EXCEPTIONS`] this is the single path set a data host sends to `--role control`.
+/// Public control-only paths. Minus [`CONTROL_ONLY_EXCEPTIONS`] this is the single path set a
+/// shared data host forwards to `--role control`; [`ID_VAULT_CONTROL_PATHS`] are never in it.
 pub(super) const CONTROL_ONLY_PATHS: &[PathRule] = &[
     PathRule::Under("/v1/kvstore"),
     PathRule::Under("/v1/rdb"),
     PathRule::Under("/auth/scim"),
+    // SCIM 2.0 provisioning (`crates/auth` `/scim/v2/*`, Admin Console only).
+    PathRule::Under("/scim"),
     PathRule::Exact("/auth/admin/disable"),
     PathRule::Under("/auth/v1/authz"),
     PathRule::Under("/console/api/snapshot"),
@@ -173,6 +183,7 @@ pub(super) fn is_admin_console_path(path: &str) -> bool {
     }
     path_is_or_under(path, "/auth/v1/authz")
         || path_is_or_under(path, "/auth/scim")
+        || path_is_or_under(path, "/scim")
         || path == "/auth/admin/disable"
         || is_shared_auth_session_path(path)
 }
@@ -222,9 +233,7 @@ pub(super) fn is_data_only_path(method: &str, path: &str) -> bool {
 
 pub(super) fn is_data_only_host(cfg: &RouterConfig, host: Option<&str>) -> bool {
     let Some(h) = host else { return false };
-    if let Some(s3_host) = cfg.s3_host.as_deref().map(strip_host_port)
-        && (h.eq_ignore_ascii_case(s3_host) || is_subdomain_of(h, s3_host))
-    {
+    if is_s3_host(cfg, Some(h)) {
         return true;
     }
     host_matches(Some(h), cfg.console_host.as_deref())

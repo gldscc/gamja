@@ -314,7 +314,7 @@ services:
   # ---------------------------------------------------------------------------
   # Control-plane edge (#647): the same gamja-edge image with `--role control`, its own
   # `PeerRole::Edge` join token and PKI volume. Serves the Admin Console host and the
-  # control-only paths (`is_control_only_path`) of the shared host via cluster mTLS.
+  # public control-only paths (`gamja-edge control-paths`) of the shared host via cluster mTLS.
   # ---------------------------------------------------------------------------
   gamja-edge-control:
     <<: *security
@@ -332,6 +332,8 @@ services:
       GAMJA_EDGE_UPSTREAM_TLS: "true"
       GAMJA_EDGE_TRUSTED_OUTER_CIDRS: ${GAMJA_PROXY_IP:-172.30.94.2}/32
       GAMJA_EDGE_CONTROL_ALLOWED_CIDRS: ${GAMJA_EDGE_CONTROL_ALLOWED_CIDRS:-}
+      # Internal-only id-vault management entry point (empty -> 403 for every client).
+      GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS: ${GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS:-}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_EDGE_ADMIN_CONSOLE_HOST: ${GAMJA_ADMIN_HOST:-admin.localhost}
       GAMJA_JOIN_TOKEN: ${GAMJA_EDGE_CONTROL_JOIN_TOKEN:-}

@@ -202,9 +202,11 @@ fn helm_ingress_matches(rules: &[(String, String)], req_path: &str) -> bool {
 }
 
 /// #647: the Docker Caddyfile data host only splits the two Edge roles. A path matched by
-/// `@edge_control` (the `gamja-edge control-paths` SSOT, parity-checked by
+/// `@edge_control` (the public `gamja-edge control-paths` SSOT, parity-checked by
 /// `scripts/ci/deploy_edge.py`) goes to `gamja-edge-control`; every other path goes to
-/// `gamja-edge-data`, whose router sends id-vault data paths to gamja-id.
+/// `gamja-edge-data`, whose router sends id-vault data paths to gamja-id and denies the
+/// internal-only id-vault management paths. Unsigned requests only (the S3-precedence
+/// `not header_regexp` / `not query` lines never apply to them).
 fn caddy_routes_to_edge_control(caddyfile: &str, req_path: &str) -> bool {
     let matcher = caddyfile
         .split("@edge_control {")
@@ -223,6 +225,7 @@ fn caddy_routes_to_edge_control(caddyfile: &str, req_path: &str) -> bool {
         match tokens.as_slice() {
             ["not", "path", rest @ ..] => exclude.extend_from_slice(rest),
             ["path", rest @ ..] => include.extend_from_slice(rest),
+            ["not", "header_regexp", "Authorization", ..] | ["not", "query", _] => {}
             [] => {}
             other => panic!("unexpected @edge_control matcher line: {other:?}"),
         }
@@ -581,8 +584,8 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
             "internal path {forbidden} must NEVER be exposed on Helm idVaultHost Ingress"
         );
         assert!(
-            caddy_routes_to_edge_control(&caddyfile, forbidden),
-            "internal path {forbidden} must ALWAYS go to Caddyfile @edge_control, never edge-data"
+            !caddy_routes_to_edge_control(&caddyfile, forbidden),
+            "internal path {forbidden} must NEVER be forwarded to Caddyfile @edge_control (edge-data denies it)"
         );
     }
 

@@ -31,7 +31,9 @@
 	}
 }
 
-# Admin Console host: everything goes to the control-role Edge (`admin_console_host`).
+# Admin Console host: everything goes to the control-role Edge (`admin_console_host`). id-vault
+# management (vault lifecycle, IdP directory/settings, IAM) is internal-only: edge-control dials
+# gamja-id only for clients inside GAMJA_EDGE_CONTROL_ALLOWED_CIDRS (default empty -> 403).
 https://{$GAMJA_ADMIN_HOST:admin.localhost}:8443 {
 	tls internal
 	import edge_control
@@ -39,12 +41,16 @@ https://{$GAMJA_ADMIN_HOST:admin.localhost}:8443 {
 
 # Data host: exactly `gamja-edge control-paths` goes to the control-role Edge (parity-checked by
 # scripts/ci/deploy_edge.py against the real binary); everything else (S3, registry, WebDAV, the
-# User Portal at /console/user/, table/sqs/lambda/rds-data, id-vault) goes to the data-role Edge.
+# User Portal at /console/user/, table/sqs/lambda/rds-data, id-vault data) goes to the data-role
+# Edge, which also rejects the internal-only id-vault management paths. Signed and presigned S3
+# requests keep precedence over the control paths: a path-style bucket/key may spell one.
 https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 	tls internal
 	@edge_control {
-		path /v1/sys /v1/sys/* /v1/idp/jwks/rotate /v1/idp/tenants /v1/idp/tenants/* /v1/idp/users /v1/idp/users/* /v1/idp/groups /v1/idp/groups/* /v1/idp/clients /v1/idp/clients/* /v1/idp/settings/email /v1/idp/settings/email/* /v1/idp/simulate-token /v1/kvstore /v1/kvstore/* /v1/rdb /v1/rdb/* /auth/scim /auth/scim/* /auth/admin/disable /auth/v1/authz /auth/v1/authz/* /console/api/snapshot /console/api/snapshot/* /console/api/cluster /console/api/cluster/* /console/api/admin /console/api/admin/* /console/api/ops /console/api/ops/* /console/api/autopilot /console/api/autopilot/* /console/api/events /console/api/events/* /console/api/hooks /console/api/hooks/* /console/api/tables /console/api/tables/* /console/api/placement/preview /console/api/operations
+		path /v1/kvstore /v1/kvstore/* /v1/rdb /v1/rdb/* /auth/scim /auth/scim/* /scim /scim/* /auth/admin/disable /auth/v1/authz /auth/v1/authz/* /console/api/snapshot /console/api/snapshot/* /console/api/cluster /console/api/cluster/* /console/api/admin /console/api/admin/* /console/api/ops /console/api/ops/* /console/api/autopilot /console/api/autopilot/* /console/api/events /console/api/events/* /console/api/hooks /console/api/hooks/* /console/api/tables /console/api/tables/* /console/api/placement/preview /console/api/operations
 		not path /auth/v1/authz/capabilities
+		not header_regexp Authorization "Credential=[^ ,]+/s3/aws4_request[, ]"
+		not query X-Amz-Algorithm=AWS4-HMAC-SHA256
 	}
 	handle @edge_control {
 		import edge_control

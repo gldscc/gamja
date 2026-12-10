@@ -19,6 +19,9 @@ data:
     upstream_tls = true
     # Only the Ingress hop is CIDR-trusted; X-Forwarded-For is collapsed to one client IP.
     trusted_outer_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    # Restricted entry point for internal-only id-vault management (vault lifecycle, IdP
+    # directory/settings, IAM): empty (default) rejects it with 403 for every client.
+    id_vault_admin_cidrs = {{ .Values.edgeControl.idVaultAdminCIDRs | toJson }}
     drain_timeout_seconds = {{ int .Values.edgeControl.drainTimeoutSeconds }}
 
     [downstream_tls]

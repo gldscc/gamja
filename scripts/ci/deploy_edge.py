@@ -30,6 +30,14 @@ EDGE_IP_TRUSTING = {
 }
 
 
+# #647: signed and presigned S3 requests never take the control split (path-style keys may spell a
+# control path); edge-data's router gives the same S3 precedence.
+CADDY_S3_PRECEDENCE = {
+    'not header_regexp Authorization "Credential=[^ ,]+/s3/aws4_request[, ]"',
+    "not query X-Amz-Algorithm=AWS4-HMAC-SHA256",
+}
+
+
 def control_path_rules(bin_dir: Path) -> list[tuple[str, str, str]]:
     """`(include|exclude, exact|under, path)` from the real router (`gamja-edge control-paths`)."""
     out = subprocess.run([str(bin_dir / "gamja-edge"), "control-paths"], text=True, capture_output=True,
@@ -71,15 +79,20 @@ def check_caddy_edge_routes(caddy: str, bin_dir: Path):
     data = caddy_site(caddy, "https://{$GAMJA_PUBLIC_HOST:localhost}:8443")
     matcher = data[data.index("@edge_control {"):]
     matcher = matcher[:matcher.index("}")]
-    include, exclude = set(), set()
+    include, exclude, s3_precedence = set(), set(), set()
     for line in matcher.splitlines()[1:]:
         tokens = line.split()
         if tokens[:2] == ["not", "path"]:
             exclude.update(tokens[2:])
         elif tokens[:1] == ["path"]:
             include.update(tokens[1:])
+        elif line.strip() in CADDY_S3_PRECEDENCE:
+            s3_precedence.add(line.strip())
         elif tokens:
             raise SystemExit(f"Caddyfile @edge_control has an unexpected matcher line: {line.strip()}")
+    if s3_precedence != CADDY_S3_PRECEDENCE:
+        raise SystemExit(f"Caddyfile @edge_control must keep signed/presigned S3 on edge-data: missing "
+                         f"{sorted(CADDY_S3_PRECEDENCE - s3_precedence)}")
     want_include, want_exclude = set(), set()
     for verb, kind, path in control_path_rules(bin_dir):
         if verb == "exclude":

@@ -26,6 +26,15 @@ use common::{
     RunningEdge, free_loopback_addr, loopback_upstreams, send_h1_request, send_h2c_request,
 };
 
+/// `(method, uri, authorization, expected status, expected upstream tag)`.
+type RouteCase<U> = (
+    &'static str,
+    U,
+    Option<String>,
+    StatusCode,
+    Option<&'static str>,
+);
+
 async fn spawn_tagged_backend(
     tag: &'static str,
     shutdown: Arc<Notify>,
@@ -300,6 +309,94 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
     assert_eq!(presign_resp.headers()["x-received-uri"], presign_uri);
     let _ = presign_resp.into_body().collect().await;
 
+    // #647: path-style S3 object keys that spell a control-route or id-vault prefix stay on
+    // gw-s3 when signed or presigned for `s3`; the same paths unsigned are control-only.
+    let presign_q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20261209%2Fus-east-1%2Fs3%2Faws4_request";
+    let overlap: &[RouteCase<String>] = &[
+        (
+            "PUT",
+            "/console/api/admin/obj".into(),
+            Some(sigv4("s3")),
+            StatusCode::OK,
+            Some("gw-s3"),
+        ),
+        (
+            "GET",
+            format!("/console/api/admin/obj?{presign_q}"),
+            None,
+            StatusCode::OK,
+            Some("gw-s3"),
+        ),
+        (
+            "PUT",
+            "/v1/sys/init".into(),
+            Some(sigv4("s3")),
+            StatusCode::OK,
+            Some("gw-s3"),
+        ),
+        (
+            "GET",
+            format!("/scim/v2/Users?{presign_q}"),
+            None,
+            StatusCode::OK,
+            Some("gw-s3"),
+        ),
+        (
+            "PUT",
+            "/v1/secret/data/k".into(),
+            Some(sigv4("s3")),
+            StatusCode::OK,
+            Some("gw-s3"),
+        ),
+        (
+            "GET",
+            "/console/api/admin/obj".into(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "GET",
+            "/scim/v2/Users".into(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "POST",
+            "/v1/sys/init".into(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "GET",
+            "/v1/idp/users".into(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+    ];
+    for (method, uri, auth, status, tag) in overlap {
+        let mut b = Request::builder()
+            .method(*method)
+            .uri(uri.as_str())
+            .header(header::HOST, "edge.gamja.local");
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a.as_str());
+        }
+        let resp = send_h1_request(data_edge.addr, b.body(Empty::<Bytes>::new()).unwrap()).await;
+        assert_eq!(resp.status(), *status, "data overlap {method} {uri}");
+        assert_eq!(
+            resp.headers()
+                .get("x-upstream-tag")
+                .map(|v| v.to_str().unwrap()),
+            *tag,
+            "data overlap {method} {uri}"
+        );
+        let _ = resp.into_body().collect().await;
+    }
+
     // Control role edge
     let mut ctrl_cfg = EdgeConfig::for_role(EdgeRole::Control);
     ctrl_cfg.bind = free_loopback_addr();
@@ -311,12 +408,17 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
         rdb_mgmt_enabled: true,
         ..RouterConfig::unified_default()
     };
-    ctrl_cfg.upstreams = upstreams;
+    ctrl_cfg.upstreams = upstreams.clone();
+    // Restricted entry point: id-vault management is dialed only for allowlisted clients.
+    ctrl_cfg.id_vault_admin_cidrs = vec!["127.0.0.0/8".parse().unwrap()];
     let ctrl_edge = RunningEdge::start(ctrl_cfg, None, EdgeMetrics::new(true, 0)).await;
 
     let ctrl_cases: &[(&str, &str, Option<String>, &str)] = &[
         ("GET", "/console/api/snapshot", None, "console-admin"),
+        ("GET", "/scim/v2/Users", None, "console-admin"),
         ("GET", "/v1/sys/seal-status", Some(sigv4("sts")), "id-vault"),
+        ("POST", "/v1/idp/users", None, "id-vault"),
+        ("POST", "/", Some(sigv4("iam")), "id-vault"),
         ("GET", "/v1/kvstore/clusters", None, "gw-kvstore"),
         ("POST", "/", Some(sigv4("rds")), "gw-rdb-mgmt"),
     ];
@@ -337,8 +439,112 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
         let _ = resp.into_body().collect().await;
     }
 
+    // A control edge behind the public ingress keeps the default (empty) id-vault admin entry
+    // point and no client restriction: it still serves the Admin Console and SCIM, but rejects every id-vault management route (paths and IAM SigV4,
+    // including IAM SigV4 smuggled onto a forwarded control path) without dialing gamja-id.
+    let mut public_cfg = EdgeConfig::for_role(EdgeRole::Control);
+    public_cfg.bind = free_loopback_addr();
+    public_cfg.metrics_bind = None;
+    public_cfg.downstream_tls = DownstreamTlsMode::Plaintext;
+    public_cfg.upstream_tls = false;
+    public_cfg.router = RouterConfig {
+        admin_console_host: Some("admin.gamja.local".into()),
+        ..RouterConfig::unified_default()
+    };
+    public_cfg.upstreams = upstreams;
+    let public_edge = RunningEdge::start(public_cfg, None, EdgeMetrics::new(true, 0)).await;
+    let (admin, edge) = ("admin.gamja.local", "edge.gamja.local");
+    let public_cases: &[(&str, RouteCase<&str>)] = &[
+        (
+            admin,
+            (
+                "GET",
+                "/console/api/snapshot",
+                None,
+                StatusCode::OK,
+                Some("console-admin"),
+            ),
+        ),
+        (
+            admin,
+            (
+                "POST",
+                "/scim/v2/Users",
+                None,
+                StatusCode::OK,
+                Some("console-admin"),
+            ),
+        ),
+        (
+            edge,
+            (
+                "GET",
+                "/auth/scim/v2/Users",
+                None,
+                StatusCode::OK,
+                Some("console-admin"),
+            ),
+        ),
+        (
+            admin,
+            ("POST", "/v1/sys/init", None, StatusCode::FORBIDDEN, None),
+        ),
+        (
+            admin,
+            (
+                "GET",
+                "/v1/sys/seal-status",
+                Some(sigv4("sts")),
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+        ),
+        (
+            admin,
+            ("POST", "/v1/idp/users", None, StatusCode::FORBIDDEN, None),
+        ),
+        (
+            edge,
+            ("POST", "/v1/idp/tenants", None, StatusCode::FORBIDDEN, None),
+        ),
+        (
+            edge,
+            ("POST", "/", Some(sigv4("iam")), StatusCode::FORBIDDEN, None),
+        ),
+        (
+            edge,
+            (
+                "POST",
+                "/v1/kvstore/x",
+                Some(sigv4("iam")),
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+        ),
+    ];
+    for (host, (method, uri, auth, status, tag)) in public_cases {
+        let mut b = Request::builder()
+            .method(*method)
+            .uri(*uri)
+            .header(header::HOST, *host);
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a.as_str());
+        }
+        let resp = send_h1_request(public_edge.addr, b.body(Empty::<Bytes>::new()).unwrap()).await;
+        assert_eq!(resp.status(), *status, "public ctrl {host} {method} {uri}");
+        assert_eq!(
+            resp.headers()
+                .get("x-upstream-tag")
+                .map(|v| v.to_str().unwrap()),
+            *tag,
+            "public ctrl {host} {method} {uri}"
+        );
+        let _ = resp.into_body().collect().await;
+    }
+
     data_edge.stop();
     ctrl_edge.stop();
+    public_edge.stop();
     shutdown.notify_waiters();
     for h in [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12] {
         let _ = h.await;

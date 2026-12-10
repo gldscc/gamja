@@ -683,8 +683,8 @@ networkPolicy:
 #
 # | Host / path                                      | Backend                    |
 # | ------------------------------------------------ | -------------------------- |
-# | adminConsoleHost `/`                             | edge-control (Admin)       |
-# | consoleHost `gamja-edge control-paths` set       | edge-control               |
+# | adminConsoleHost `/`                             | edge-control (Admin, SCIM) |
+# | consoleHost public `gamja-edge control-paths`    | edge-control               |
 # | consoleHost `/auth/v1/authz/capabilities` Exact  | edge-data                  |
 # | consoleHost `/` (User Portal, /dav, /v2, S3 ...) | edge-data                  |
 # | s3/registry/webdav/table/sqs/function/rdbData    | edge-data                  |
@@ -737,6 +737,11 @@ edgeData:
 edgeControl:
   replicaCount: 2
   port: 8443
+  # Restricted entry point for internal-only id-vault management (`/v1/sys/*`, `/v1/idp/{tenants,
+  # users,groups,clients,settings/email,...}`, IAM SigV4): effective client CIDRs edge-control may
+  # dial gamja-id for. Empty (default) rejects them with 403, so the public Ingress never reaches
+  # them; the data host never forwards them (edge-data denies them with 404).
+  idVaultAdminCIDRs: []
   metricsPort: 9090
   drainTimeoutSeconds: 30
   resources:

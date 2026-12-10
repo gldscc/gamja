@@ -290,6 +290,10 @@ pub struct EdgeConfig {
     pub upstreams: UpstreamEndpoints,
     /// Optional IP CIDR allowlist enforced fail-closed (`403`) on `--role control`.
     pub control_allowed_cidrs: Vec<IpNet>,
+    /// Restricted entry point for internal-only id-vault management on `--role control`
+    /// (vault lifecycle, IdP directory/settings, IAM): gamja-id is dialed only for an effective
+    /// client inside this list, and an empty list (the default) rejects it fail-closed (`403`).
+    pub id_vault_admin_cidrs: Vec<IpNet>,
     /// Outer reverse-proxy CIDRs (e.g. Cilium Ingress) trusted to supply `X-Forwarded-*`.
     pub trusted_outer_cidrs: Vec<IpNet>,
     pub control_rate_limit_rps: f64,
@@ -322,6 +326,7 @@ impl EdgeConfig {
             router: RouterConfig::unified_default(),
             upstreams: UpstreamEndpoints::default(),
             control_allowed_cidrs: Vec::new(),
+            id_vault_admin_cidrs: Vec::new(),
             trusted_outer_cidrs: Vec::new(),
             control_rate_limit_rps: rl.requests_per_sec,
             control_rate_limit_burst: rl.burst,
@@ -431,6 +436,9 @@ impl EdgeConfig {
         }
         if let Some(v) = get("GAMJA_EDGE_CONTROL_ALLOWED_CIDRS") {
             self.control_allowed_cidrs = parse_cidr_list("GAMJA_EDGE_CONTROL_ALLOWED_CIDRS", &v)?;
+        }
+        if let Some(v) = get("GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS") {
+            self.id_vault_admin_cidrs = parse_cidr_list("GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS", &v)?;
         }
         if let Some(v) = get("GAMJA_EDGE_TRUSTED_OUTER_CIDRS") {
             self.trusted_outer_cidrs = parse_cidr_list("GAMJA_EDGE_TRUSTED_OUTER_CIDRS", &v)?;

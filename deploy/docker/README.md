@@ -18,13 +18,15 @@ This table is the single routing reference for the Compose stack. `deploy/docker
 
 | Public host (`.env`) | Request | `gamja-proxy` sends to | Upstream (HTTP/2 mTLS as `PeerRole::Edge`) |
 | --- | --- | --- | --- |
-| Admin host `GAMJA_ADMIN_HOST` (default `admin.localhost`) | everything (Admin Console shell `/console/`, `/console/api/*` admin APIs) | `gamja-edge-control` | `gamja-console-admin:8080`; `gamja-id:8084` for IdP/Vault control paths |
-| Data host `GAMJA_PUBLIC_HOST` (default `localhost`) | control-only paths (`gamja-edge control-paths`: `/v1/sys*`, IdP directory/settings, `/v1/kvstore*`, `/v1/rdb*`, `/auth/scim*`, `/auth/admin/disable`, `/auth/v1/authz*` except `/auth/v1/authz/capabilities`, and the admin `/console/api/{snapshot,cluster,admin,ops,autopilot,events,hooks,tables,placement/preview,operations}` APIs) | `gamja-edge-control` | `gamja-console-admin:8080`, `gamja-id:8084` |
+| Admin host `GAMJA_ADMIN_HOST` (default `admin.localhost`) | everything (Admin Console shell `/console/`, `/console/api/*` admin APIs, SCIM `/scim/v2/*`) | `gamja-edge-control` | `gamja-console-admin:8080` |
+| Data host `GAMJA_PUBLIC_HOST` (default `localhost`) | public control-only paths (`gamja-edge control-paths`: `/v1/kvstore*`, `/v1/rdb*`, `/auth/scim*`, `/scim*`, `/auth/admin/disable`, `/auth/v1/authz*` except `/auth/v1/authz/capabilities`, and the admin `/console/api/{snapshot,cluster,admin,ops,autopilot,events,hooks,tables,placement/preview,operations}` APIs), unless the request is SigV4 `s3` signed or presigned | `gamja-edge-control` | `gamja-console-admin:8080` |
 | Data host | `/console/*` User Portal and `/console/api/user*` | `gamja-edge-data` | `gamja-console-user:8080` |
-| Data host | SigV4 `s3`, presigned S3, and unmatched paths | `gamja-edge-data` | `gamja-gw-s3:9000` |
+| Data host | SigV4 `s3`, presigned S3 (whatever the path-style bucket/key spells), and unmatched paths | `gamja-edge-data` | `gamja-gw-s3:9000` |
 | Data host | `/v2/*` | `gamja-edge-data` | `gamja-gw-registry:5000` (`--profile registry`) |
 | Data host | `/dav/*` | `gamja-edge-data` | `gamja-gw-webdav:8081` (`--profile webdav`) |
 | Data host | DynamoDB/Vector, SQS, Lambda, RDS Data API, KMS/Secrets/STS, OIDC/OAuth2 | `gamja-edge-data` | `gamja-gw-table:8000`, `gamja-gw-sqs:8085`, `gamja-gw-function:8087`, `gamja-gw-rdb:8086`, `gamja-id:8084` |
+
+id-vault management (`/v1/sys/*`, `/v1/idp/{tenants,users,groups,clients,settings/email,jwks/rotate,simulate-token}`, IAM SigV4) is internal-only. `gamja-edge-data` answers it with 404 on the data host, and `gamja-edge-control` answers it with 403 on the admin host. `gamja-edge-control` dials `gamja-id:8084` for it only when the effective client IP is inside `GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS` (empty by default). That is the restricted entry point, for example an operator container on `gamja-internal` calling `http://gamja-edge-control:8443` directly. Public clients behind `gamja-proxy` are never inside it.
 
 > **Breaking change (#647): the Admin Console moved to the admin host.** It is served only at `https://${GAMJA_ADMIN_HOST}/console/` (default `https://admin.localhost/console/`). `https://localhost/console/` now serves the User Portal, and the old admin URL does not redirect. Add `GAMJA_ADMIN_HOST` to an existing `.env` (copy it from `.env.example`), make the name resolve to the proxy (`admin.localhost` resolves to loopback in most browsers; otherwise add a hosts entry), issue an `edge` join token for `gamja-edge-control`, and update admin bookmarks and automation.
 - `gamja-controller` and `gamja-agent` attach only to `gamja-internal` and publish zero host ports.

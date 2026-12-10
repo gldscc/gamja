@@ -37,7 +37,8 @@ is the dedicated-host router key, emitted only for a host distinct from the shar
 
 {{/*
 `gamja.edgeControlRoutes`: the `--role control` upstreams (`route_control` targets): the Admin
-Console and, for the id-vault control paths, gamja-id.
+Console and, for id-vault management, gamja-id. edge-control dials gamja-id only for clients inside
+`edgeControl.allowedCIDRs` (the restricted entry point; empty -> 403 fail-closed).
 */}}
 {{- define "gamja.edgeControlRoutes" -}}
 {{- $v := .Values -}}
@@ -56,24 +57,19 @@ Console and, for the id-vault control paths, gamja-id.
 {{- end -}}
 
 {{/*
-`gamja-edge control-paths` (apps/edge/src/router_match.rs `is_control_only_path`) as Ingress paths:
+`gamja-edge control-paths` (apps/edge/src/router_match.rs public control-only set) as Ingress paths:
+the internal-only id-vault management paths are never in it, so the data host sends them to
+edge-data, which denies them.
 `under` -> Prefix, `exact` -> Exact. `exclude` rules stay on edge-data (rendered as Exact, which
 wins over any Prefix). deploy/helm/tests/check.py and scripts/ci/deploy_edge.py fail on any drift
 from the real binary's output.
 */}}
 {{- define "gamja.edgeControlPaths" -}}
 {{- toJson (list
-  (dict "path" "/v1/sys" "pathType" "Prefix")
-  (dict "path" "/v1/idp/jwks/rotate" "pathType" "Exact")
-  (dict "path" "/v1/idp/tenants" "pathType" "Prefix")
-  (dict "path" "/v1/idp/users" "pathType" "Prefix")
-  (dict "path" "/v1/idp/groups" "pathType" "Prefix")
-  (dict "path" "/v1/idp/clients" "pathType" "Prefix")
-  (dict "path" "/v1/idp/settings/email" "pathType" "Prefix")
-  (dict "path" "/v1/idp/simulate-token" "pathType" "Exact")
   (dict "path" "/v1/kvstore" "pathType" "Prefix")
   (dict "path" "/v1/rdb" "pathType" "Prefix")
   (dict "path" "/auth/scim" "pathType" "Prefix")
+  (dict "path" "/scim" "pathType" "Prefix")
   (dict "path" "/auth/admin/disable" "pathType" "Exact")
   (dict "path" "/auth/v1/authz" "pathType" "Prefix")
   (dict "path" "/console/api/snapshot" "pathType" "Prefix")
@@ -104,6 +100,11 @@ from the real binary's output.
 {{- fail "ingress.adminConsoleHost must differ from ingress.consoleHost (the data host serves the User Portal)" -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/* The Admin Console's public origin (its own host); console-user keeps `auth.publicOrigin`. */}}
+{{- define "gamja.adminConsoleOrigin" -}}
+{{- printf "https://%s" .Values.ingress.adminConsoleHost -}}
 {{- end -}}
 
 {{/* NetworkPolicy `from` peers: (list cidrs namespaceSelector podSelector). */}}
