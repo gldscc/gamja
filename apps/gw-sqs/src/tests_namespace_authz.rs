@@ -23,6 +23,87 @@ const FORM: &str = "application/x-www-form-urlencoded";
 struct Key {
     ak: String,
     sk: String,
+    /// STS session token for `ASIA...` role-session credentials.
+    token: Option<String>,
+}
+
+fn sqs_policy(resource: &str) -> String {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"sqs:*","Resource":"{resource}"}}]}}"#
+    )
+}
+
+/// Issue `tenant-a` STS role-session credentials whose only grant is `sqs:*` on `resource`.
+async fn tenant_a_session(authority: &auth::Authority, role: &str, resource: &str) -> Key {
+    use auth::authz::{ActorAuthority, UpsertPolicyInput, UpsertRoleInput};
+    let actor = ActorAuthority::root();
+    let store = authority.authz_store();
+    store
+        .upsert_policy(
+            &actor,
+            UpsertPolicyInput {
+                namespace: "tenant-a".into(),
+                name: role.into(),
+                description: None,
+                policy_json: sqs_policy(resource),
+            },
+        )
+        .unwrap();
+    store
+        .upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "tenant-a".into(),
+                name: role.into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![format!("tenant-a/{role}")],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    let role_arn = format!("arn:gamja:iam::tenant-a:role/{role}");
+    let issued = authority
+        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+            identity: auth::identity::Identity {
+                provider: auth::identity::IdentityProvider::Oidc,
+                issuer: "https://idp.gamja.test".into(),
+                subject: format!("workload-{role}"),
+                display_name: None,
+                email: None,
+                groups: Vec::new(),
+                roles: Vec::new(),
+                claims: Default::default(),
+                aud: vec!["gamja-sts".into()],
+                tags: Default::default(),
+                transitive_tag_keys: Vec::new(),
+                source_identity: None,
+            },
+            token_exp: model::time::now_secs() + 3600,
+            email_verified: Some(true),
+            role_arn: &role_arn,
+            session_name: "gw-sqs-namespace-authz",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await
+        .unwrap();
+    Key {
+        ak: issued.credentials.access_key_id,
+        sk: issued
+            .credentials
+            .secret_access_key
+            .expose_secret()
+            .to_owned(),
+        token: Some(issued.credentials.session_token),
+    }
 }
 
 struct Harness {
@@ -36,12 +117,16 @@ struct Harness {
     root_scoped: Key,
     /// Root-namespace principal allowed `sqs:*` only on `tenant-b` queue ARNs.
     other_scoped: Key,
+    /// `tenant-a` STS role session allowed `sqs:*` only on root queue ARNs.
+    tenant_root_scoped: Key,
+    /// `tenant-a` STS role session allowed `sqs:*` only on `tenant-a` queue ARNs.
+    tenant_scoped: Key,
 }
 
 impl Harness {
     async fn start() -> Self {
         let backend = Arc::new(StubSqsBackend::default());
-        for ns in ["root", "tenant-b"] {
+        for ns in ["root", "tenant-a", "tenant-b"] {
             backend
                 .create_queue(&CreateQueueReq {
                     namespace: ns.into(),
@@ -75,9 +160,7 @@ impl Harness {
                         description: "gw-sqs namespace authz test".into(),
                         namespace: None,
                         role_arn: None,
-                        policy_json: Some(format!(
-                            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"sqs:*","Resource":"{resource}"}}]}}"#
-                        )),
+                        policy_json: Some(sqs_policy(resource)),
                         expires_at: None,
                     },
                 )
@@ -86,6 +169,7 @@ impl Harness {
             keys.push(Key {
                 ak: created.access_key,
                 sk: created.secret_access_key.expose_secret().to_owned(),
+                token: None,
             });
         }
         let other_scoped = keys.pop().unwrap();
@@ -93,7 +177,28 @@ impl Harness {
         let all = Key {
             ak: all_ak,
             sk: all_sk,
+            token: None,
         };
+        authority
+            .authz_store()
+            .upsert_namespace(
+                &auth::authz::ActorAuthority::root(),
+                auth::authz::UpsertNamespaceInput {
+                    namespace: "tenant-a".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        let tenant_root_scoped =
+            tenant_a_session(&authority, "root-scoped", "arn:aws:sqs:us-east-1:root:*").await;
+        let tenant_scoped = tenant_a_session(
+            &authority,
+            "tenant-scoped",
+            "arn:aws:sqs:us-east-1:tenant-a:*",
+        )
+        .await;
 
         let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
         let app = SqsGatewayApp::new(
@@ -128,38 +233,40 @@ impl Harness {
             all,
             root_scoped,
             other_scoped,
+            tenant_root_scoped,
+            tenant_scoped,
         }
+    }
+
+    async fn send(
+        &self,
+        key: &Key,
+        path: &str,
+        mut headers: Vec<(&str, &str)>,
+        body: &[u8],
+    ) -> (u16, String) {
+        if let Some(token) = key.token.as_deref() {
+            headers.push((contracts::headers::amz::SECURITY_TOKEN, token));
+        }
+        let (st, _, body) =
+            send_signed_http(self.addr, &key.ak, &key.sk, path, &headers, body).await;
+        (st, body)
     }
 
     async fn json(&self, key: &Key, op: &str, body: serde_json::Value) -> (u16, String) {
         let target = format!("AmazonSQS.{op}");
-        let (st, _, body) = send_signed_http(
-            self.addr,
-            &key.ak,
-            &key.sk,
-            "/",
-            &[
-                ("X-Amz-Target", target.as_str()),
-                ("Content-Type", SQS_JSON_CONTENT_TYPE),
-            ],
-            body.to_string().as_bytes(),
-        )
-        .await;
-        (st, body)
+        let headers = vec![
+            ("X-Amz-Target", target.as_str()),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ];
+        self.send(key, "/", headers, body.to_string().as_bytes())
+            .await
     }
 
     async fn query(&self, key: &Key, path: &str, form: &str) -> (u16, String) {
         let body = format!("{form}&Version=2012-11-05");
-        let (st, _, body) = send_signed_http(
-            self.addr,
-            &key.ak,
-            &key.sk,
-            path,
-            &[("Content-Type", FORM)],
-            body.as_bytes(),
-        )
-        .await;
-        (st, body)
+        self.send(key, path, vec![("Content-Type", FORM)], body.as_bytes())
+            .await
     }
 
     async fn queue_exists(&self, ns: &str, name: &str) -> bool {
@@ -210,6 +317,78 @@ async fn query_create_queue_authorizes_caller_namespace_arn() {
         .await;
     assert_eq!(st, 200, "caller-namespace grant must be allowed: {body}");
     assert!(h.queue_exists("root", "q-ok").await);
+    h.stop().await;
+}
+
+/// A `tenant-a` STS role session is authorized against `tenant-a` queue ARNs only: a grant on
+/// root queue ARNs (the pre-#589 placeholder namespace) is denied and creates nothing.
+#[tokio::test]
+async fn tenant_sts_session_create_and_get_queue_url_authorize_tenant_arn() {
+    let h = Harness::start().await;
+    let create = |name: &str| serde_json::json!({ "QueueName": name });
+    let existing = serde_json::json!({ "QueueName": "existing" });
+
+    let (st, body) = h
+        .json(&h.tenant_root_scoped, "CreateQueue", create("tj-root"))
+        .await;
+    assert_eq!(st, 403, "JSON CreateQueue root-scoped grant: {body}");
+    let (st, body) = h
+        .query(
+            &h.tenant_root_scoped,
+            "/",
+            "Action=CreateQueue&QueueName=tq-root",
+        )
+        .await;
+    assert_eq!(st, 403, "Query CreateQueue root-scoped grant: {body}");
+    for (ns, name) in [("root", "tj-root"), ("tenant-a", "tj-root")] {
+        assert!(
+            !h.queue_exists(ns, name).await,
+            "{ns}/{name} must not exist"
+        );
+    }
+    for (ns, name) in [("root", "tq-root"), ("tenant-a", "tq-root")] {
+        assert!(
+            !h.queue_exists(ns, name).await,
+            "{ns}/{name} must not exist"
+        );
+    }
+    let (st, body) = h
+        .json(&h.tenant_root_scoped, "GetQueueUrl", existing.clone())
+        .await;
+    assert_eq!(st, 403, "JSON GetQueueUrl root-scoped grant: {body}");
+    let (st, body) = h
+        .query(
+            &h.tenant_root_scoped,
+            "/",
+            "Action=GetQueueUrl&QueueName=existing",
+        )
+        .await;
+    assert_eq!(st, 403, "Query GetQueueUrl root-scoped grant: {body}");
+
+    let (st, body) = h
+        .json(&h.tenant_scoped, "CreateQueue", create("tj-ok"))
+        .await;
+    assert_eq!(st, 200, "JSON CreateQueue tenant grant: {body}");
+    let (st, body) = h
+        .query(&h.tenant_scoped, "/", "Action=CreateQueue&QueueName=tq-ok")
+        .await;
+    assert_eq!(st, 200, "Query CreateQueue tenant grant: {body}");
+    assert!(h.queue_exists("tenant-a", "tj-ok").await);
+    assert!(h.queue_exists("tenant-a", "tq-ok").await);
+    assert!(!h.queue_exists("root", "tj-ok").await);
+    assert!(!h.queue_exists("root", "tq-ok").await);
+    let (st, body) = h.json(&h.tenant_scoped, "GetQueueUrl", existing).await;
+    assert_eq!(st, 200, "JSON GetQueueUrl tenant grant: {body}");
+    assert!(body.contains("tenant-a/existing"), "{body}");
+    let (st, body) = h
+        .query(
+            &h.tenant_scoped,
+            "/",
+            "Action=GetQueueUrl&QueueName=existing",
+        )
+        .await;
+    assert_eq!(st, 200, "Query GetQueueUrl tenant grant: {body}");
+    assert!(body.contains("tenant-a/existing"), "{body}");
     h.stop().await;
 }
 
@@ -406,6 +585,34 @@ async fn tenant_caller_binds_namespace_before_building_queue_arn() {
     .await;
     for res in send_cross {
         assert_eq!(res.unwrap_err().code, SqsErrorCode::AccessDenied);
+    }
+
+    // A message move may not write into another namespace's queue (`DestinationArn`).
+    let src = "arn:aws:sqs:us-east-1:tenant-a:orders";
+    for (dest, allowed) in [
+        ("arn:aws:sqs:us-east-1:tenant-a:orders", true),
+        ("arn:aws:sqs:us-east-1:tenant-b:orders", false),
+    ] {
+        let moves = bound_ctx(
+            &backend,
+            tenant,
+            (
+                "StartMessageMoveTask",
+                serde_json::json!({ "SourceArn": src, "DestinationArn": dest }),
+            ),
+            (
+                "/",
+                &format!("Action=StartMessageMoveTask&SourceArn={src}&DestinationArn={dest}"),
+            ),
+        )
+        .await;
+        for res in moves {
+            match (allowed, res) {
+                (true, Ok((_, arn))) => assert_eq!(arn, arn_a),
+                (false, Err(e)) => assert_eq!(e.code, SqsErrorCode::AccessDenied),
+                (_, other) => panic!("destination {dest}: unexpected {other:?}"),
+            }
+        }
     }
 
     // Anonymous callers own no namespace: namespace-scoped operations fail closed.

@@ -97,7 +97,13 @@ pub(crate) async fn authz_context(
             get_queue_url_namespace(&r.namespace, r.queue_owner_aws_account_id.as_deref()),
             r.queue_name.clone(),
         )),
-        SqsRpcRequest::StartMessageMoveTask(r) => Some(arn_target(&r.source_arn)?),
+        SqsRpcRequest::StartMessageMoveTask(r) => {
+            // The move writes into the destination queue: it must sit in the caller namespace too.
+            if let Some(destination_arn) = r.destination_arn.as_deref() {
+                ensure_caller_namespace(caller_ns, &arn_target(destination_arn)?.0)?;
+            }
+            Some(arn_target(&r.source_arn)?)
+        }
         SqsRpcRequest::ListMessageMoveTasks(r) => Some(arn_target(&r.source_arn)?),
         _ => match queue_url(req) {
             Some(url) => Some(match backend.get_queue_authz_info(url).await {
@@ -113,16 +119,20 @@ pub(crate) async fn authz_context(
         },
     };
     if let Some((namespace, queue_name)) = target {
-        if let Some(caller_ns) = caller_ns
-            && caller_ns != namespace
-        {
-            return Err(SqsError::access_denied(
-                "cross-namespace SQS queue access is not allowed",
-            ));
-        }
+        ensure_caller_namespace(caller_ns, &namespace)?;
         ctx.resource_arn = format_queue_arn(region, &namespace, &queue_name);
     }
     Ok(ctx)
+}
+
+/// Deny fail-closed when an authenticated caller targets a queue outside its own namespace.
+fn ensure_caller_namespace(caller_ns: Option<&str>, namespace: &str) -> SqsResult<()> {
+    match caller_ns {
+        Some(caller_ns) if caller_ns != namespace => Err(SqsError::access_denied(
+            "cross-namespace SQS queue access is not allowed",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Effective `GetQueueUrl` namespace, mirroring backend resolution: owner account, else caller.
