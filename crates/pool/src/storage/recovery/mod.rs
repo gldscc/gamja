@@ -43,6 +43,8 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
         Ok(batch)
     }
 
+    /// Acknowledge only after the blob port fully applied the decision (an abort has released
+    /// every upload reference); any failure keeps the outbox entry as the replay continuation.
     fn finalize_decision(&self, decision: &OperationDecision) -> Result<()> {
         self.blob.apply_decision(decision)?;
         self.metadata.decision_outbox().acknowledge(decision)?;
