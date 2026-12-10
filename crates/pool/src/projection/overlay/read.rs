@@ -283,7 +283,7 @@ mod tests {
         },
     };
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use volume::Limits;
 
     fn test_cow_projection(
@@ -457,11 +457,9 @@ mod tests {
             &["stable.txt"],
         )?;
 
-        let done = Arc::new(AtomicBool::new(false));
         let writer_store = Arc::clone(&store);
         let writer_durability = Arc::clone(&durability);
         let writer_record = record.clone();
-        let writer_done = Arc::clone(&done);
 
         let writer = std::thread::spawn(move || -> Result<()> {
             let ctx = OverlayStoreContext {
@@ -491,39 +489,48 @@ mod tests {
                 )?;
                 unlink_entry_overlay(ctx, &writer_record, ROOT_INODE, "ephemeral-b.txt")?;
             }
-            writer_done.store(true, Ordering::Release);
             Ok(())
         });
 
-        while !done.load(Ordering::Acquire) {
-            for target in ["ephemeral-a.txt", "ephemeral-b.txt", "stable.txt"] {
-                match lookup_child(&store, &record, ROOT_INODE, target) {
-                    Ok(inode) => assert_eq!(inode.name, target),
-                    Err(Error::NotFound) if target != "stable.txt" => {}
-                    Err(err) => return Err(err),
+        // Capture reader failures (including assertions) so the writer is always joined.
+        let reader_result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+            while !writer.is_finished() {
+                for target in ["ephemeral-a.txt", "ephemeral-b.txt", "stable.txt"] {
+                    match lookup_child(&store, &record, ROOT_INODE, target) {
+                        Ok(inode) => assert_eq!(inode.name, target),
+                        Err(Error::NotFound) if target != "stable.txt" => {}
+                        Err(err) => return Err(err),
+                    }
                 }
+
+                let entries = list_dir(&store, &record, ROOT_INODE)?;
+                let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                assert!(names.contains("stable.txt"));
+                assert_eq!(names.len(), entries.len());
+                assert!(
+                    !(names.contains("ephemeral-a.txt") && names.contains("ephemeral-b.txt")),
+                    "torn rename visible in list_dir: {names:?}"
+                );
+
+                let page = list_dir_page(&store, &record, ROOT_INODE, None, 10)?;
+                assert!(page.eof);
+                let page_names: HashSet<&str> =
+                    page.entries.iter().map(|e| e.name.as_str()).collect();
+                assert!(page_names.contains("stable.txt"));
+                assert!(
+                    !(page_names.contains("ephemeral-a.txt")
+                        && page_names.contains("ephemeral-b.txt")),
+                    "torn rename visible in list_dir_page: {page_names:?}"
+                );
             }
-
-            let entries = list_dir(&store, &record, ROOT_INODE)?;
-            let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-            assert!(names.contains("stable.txt"));
-            assert_eq!(names.len(), entries.len());
-            assert!(
-                !(names.contains("ephemeral-a.txt") && names.contains("ephemeral-b.txt")),
-                "torn rename visible in list_dir: {names:?}"
-            );
-
-            let page = list_dir_page(&store, &record, ROOT_INODE, None, 10)?;
-            assert!(page.eof);
-            let page_names: HashSet<&str> = page.entries.iter().map(|e| e.name.as_str()).collect();
-            assert!(page_names.contains("stable.txt"));
-            assert!(
-                !(page_names.contains("ephemeral-a.txt") && page_names.contains("ephemeral-b.txt")),
-                "torn rename visible in list_dir_page: {page_names:?}"
-            );
-        }
+            Ok(())
+        }));
 
         writer.join().expect("writer thread panicked")?;
+        match reader_result {
+            Ok(result) => result?,
+            Err(panic) => resume_unwind(panic),
+        }
         assert_eq!(store.activity().read_views, 0);
         Ok(())
     }
