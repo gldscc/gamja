@@ -7,7 +7,10 @@ use crate::catalog::Catalog;
 use contracts::{
     containers::Directory,
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-    unified_view::{CreateProjectionReq, ProjectionId, ProjectionRef, ProjectionSource},
+    unified_view::{
+        CreateProjectionReq, ProjectionId, ProjectionRef, ProjectionSource,
+        ValidatedMountProjectionSpec,
+    },
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -115,14 +118,14 @@ impl AgentProjectionRpc {
         create_on_shard: F,
     ) -> Result<ProjectionRef>
     where
-        F: FnOnce(&MicroStoreShard, &CreateProjectionReq) -> Result<ProjectionRef>,
+        F: FnOnce(&MicroStoreShard, ValidatedMountProjectionSpec<'_>) -> Result<ProjectionRef>,
     {
-        req.validate()?;
+        let validated = req.spec.validated()?;
         self.validate_source(&req.spec.source)?;
         let _guard = self.mutation_lock.lock();
         let route_key = Self::route_key(&req.spec.projection_id);
         let (shard, newly_pinned) = self.router.pin_key_healthy_with_status(&route_key)?;
-        match create_on_shard(&shard, req) {
+        match create_on_shard(&shard, validated) {
             Ok(proj) => Ok(proj),
             Err(cause) => Err(self.reconcile_failed_create(
                 &shard,
@@ -156,8 +159,8 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                 }
             }
             ProjectionRpcReq::Create(req) => {
-                let proj = self.create_projection_with(&req, |shard, req| {
-                    Self::store_for_shard(shard).create_projection(req)
+                let proj = self.create_projection_with(&req, |shard, validated| {
+                    Self::store_for_shard(shard).create_validated_projection(validated)
                 })?;
                 Ok(ProjectionRpcResp::Create(proj))
             }
@@ -193,7 +196,8 @@ mod tests {
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
         routing::{OwnerEpoch, ShardId},
         unified_view::{
-            DeleteProjectionReq, MountProjectionSpec, ProjectionMode, ProjectionRbacScope,
+            DeleteProjectionReq, MountProjectionSpec, ProjectedSourceObject, ProjectionMode,
+            ProjectionRbacScope,
         },
     };
     use model::DatasetId;
@@ -358,6 +362,17 @@ mod tests {
         })
     }
 
+    fn empty_objects(paths: &[&str]) -> Vec<ProjectedSourceObject> {
+        paths
+            .iter()
+            .map(|path| ProjectedSourceObject {
+                logical_path: (*path).into(),
+                size_bytes: 0,
+                chunks: vec![],
+            })
+            .collect()
+    }
+
     #[test]
     fn definite_catalog_failure_reconciles_new_pin_and_leaves_no_orphan_after_reopen() -> Result<()>
     {
@@ -479,8 +494,9 @@ mod tests {
         let committed_req = make_create_req(committed_id, ProjectionMode::ReadOnly);
         let err = env
             .rpc
-            .create_projection_with(&committed_req, |shard, req| {
-                let _ = AgentProjectionRpc::store_for_shard(shard).create_projection(req)?;
+            .create_projection_with(&committed_req, |shard, validated| {
+                let _ = AgentProjectionRpc::store_for_shard(shard)
+                    .create_validated_projection(validated)?;
                 Err(Error::Conflict("post-commit conflict".into()))
             })
             .expect_err("injected conflict must propagate");
@@ -1038,6 +1054,8 @@ mod tests {
 
         let rejected_injected = "proj-k4-failover-reject-injected";
         let rejected_branch = "proj-k4-failover-reject-branch";
+        let rejected_duplicate = "proj-k4-failover-reject-duplicate";
+        let rejected_collision = "proj-k4-failover-reject-collision";
         let committed_indet = "proj-k4-failover-indet-commit";
         let indet_pid = ProjectionId::parse(committed_indet)?;
         let indet_rk = projection_route_key(committed_indet.as_bytes());
@@ -1072,6 +1090,31 @@ mod tests {
             ));
             assert_eq!(follower.router.pinned_route_count(), 0);
             assert_eq!(count_prefix_keys(&follower.router, ROUTE_KV_PREFIX)?, 0);
+
+            // Invalid paths must fail at both direct storage and RPC admission,
+            // before reserving a route or staging any inode rows.
+            for (id, paths) in [
+                (rejected_duplicate, &["file", "/file"][..]),
+                (rejected_collision, &["a", "a!", "a/child"][..]),
+            ] {
+                let mut req = make_create_req(id, ProjectionMode::ReadOnly);
+                req.spec.entries = empty_objects(paths);
+                let shard = primary.rpc.shard_for_projection(&req.spec.projection_id)?;
+                assert!(matches!(
+                    AgentProjectionRpc::store_for_shard(&shard).create_projection(&req),
+                    Err(Error::InvalidArgument(_))
+                ));
+                assert!(matches!(
+                    primary.rpc.handle(ProjectionRpcReq::Create(Box::new(req))),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+            assert_eq!(primary.router.pinned_route_count(), 0);
+            assert_eq!(count_prefix_keys(&primary.router, ROUTE_KV_PREFIX)?, 0);
+            assert_eq!(
+                count_prefix_keys(&primary.router, pool::projection::PROJ_INODE_PREFIX)?,
+                0
+            );
 
             // 2. Definite rejections on Primary (injected Conflict + real CowBranchOverlay
             //    with inactive branch) reconcile their pins to exact zero residual route records.
@@ -1123,11 +1166,13 @@ mod tests {
 
             // 3. Indeterminate catalog outcome AFTER the projection commits on Primary preserves
             //    its route pin and replicates the committed projection to the Follower.
-            let indet_req = make_create_req(committed_indet, ProjectionMode::ReadOnly);
+            let mut indet_req = make_create_req(committed_indet, ProjectionMode::ReadOnly);
+            indet_req.spec.entries = empty_objects(&["a", "a!", "/ab/child", "a-/child"]);
             let err = primary
                 .rpc
-                .create_projection_with(&indet_req, |shard, req| {
-                    let _ = AgentProjectionRpc::store_for_shard(shard).create_projection(req)?;
+                .create_projection_with(&indet_req, |shard, validated| {
+                    let _ = AgentProjectionRpc::store_for_shard(shard)
+                        .create_validated_projection(validated)?;
                     Err(Error::OutcomeUnknown(
                         "post-commit acknowledgement lost".into(),
                     ))
@@ -1187,7 +1232,12 @@ mod tests {
 
             // Promoted Follower has zero residual route records for rejected projections and
             // reaches the committed projection on its owning shard.
-            for rejected in [rejected_injected, rejected_branch] {
+            for rejected in [
+                rejected_injected,
+                rejected_branch,
+                rejected_duplicate,
+                rejected_collision,
+            ] {
                 assert!(
                     !follower
                         .router
@@ -1217,7 +1267,10 @@ mod tests {
                 .rpc
                 .handle(ProjectionRpcReq::Get(indet_pid.clone()))?
             {
-                ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, indet_pid),
+                ProjectionRpcResp::Get(Some(proj)) => {
+                    assert_eq!(proj.projection_id, indet_pid);
+                    assert_eq!(proj.file_count, 4);
+                }
                 other => panic!("expected committed projection after failover, got {other:?}"),
             }
 
@@ -1250,7 +1303,12 @@ mod tests {
         // 5. Restart the promoted Follower from disk: startup backfill pins only the committed
         //    projection to its owning shard, with exact zero residual routes for rejected creates.
         let mut restarted = K4ReplReplica::open(dir.path(), "follower", group, follower_id, true)?;
-        for rejected in [rejected_injected, rejected_branch] {
+        for rejected in [
+            rejected_injected,
+            rejected_branch,
+            rejected_duplicate,
+            rejected_collision,
+        ] {
             assert!(
                 !restarted
                     .router
@@ -1268,7 +1326,10 @@ mod tests {
             .rpc
             .handle(ProjectionRpcReq::Get(indet_pid.clone()))?
         {
-            ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, indet_pid),
+            ProjectionRpcResp::Get(Some(proj)) => {
+                assert_eq!(proj.projection_id, indet_pid);
+                assert_eq!(proj.file_count, 4);
+            }
             other => panic!("expected committed projection after restart, got {other:?}"),
         }
 
