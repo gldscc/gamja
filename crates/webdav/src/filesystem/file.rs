@@ -530,15 +530,21 @@ mod tests {
         fn as_collection(&self) -> Option<&dyn CollectionStorage> {
             Some(self)
         }
-        fn shares(&self) -> Result<Vec<Share>> {
-            Ok(vec![Share {
+        fn share(&self, id: &str) -> Result<Arc<Share>> {
+            if id != "test" {
+                return Err(Error::NotFound);
+            }
+            Ok(Arc::new(Share {
                 id: "test".into(),
                 name: "test".into(),
                 host: "127.0.0.1".into(),
                 port: 2049,
                 read_only: false,
                 export_path: "/".into(),
-            }])
+            }))
+        }
+        fn shares(&self) -> Result<Vec<Share>> {
+            Ok(vec![self.share("test")?.as_ref().clone()])
         }
         fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
             Ok(Directory {

@@ -267,6 +267,85 @@ fn share(name: &str, dataset: u64, slot: u32) -> Container {
     }
 }
 
+#[derive(Default)]
+struct CountingPolicy {
+    materializations: AtomicUsize,
+}
+
+impl RemoteFilesPolicy for CountingPolicy {
+    fn is_share_read_only(&self, share: &Container) -> bool {
+        self.materializations.fetch_add(1, Ordering::AcqRel);
+        share.read_only
+    }
+}
+
+#[test]
+fn point_share_materializes_only_target_on_cold_and_warm_catalog() {
+    let mut containers: Vec<_> = (0..512)
+        .map(|slot| share(&format!("s{slot}"), u64::from(slot) + 1, slot))
+        .collect();
+    containers[511].read_only = true;
+    let cat = Arc::new(CountingCatalog::new(containers));
+    let st = RemoteFilesStorage::with_policy(
+        cat.clone(),
+        Arc::new(|_| panic!("share metadata must not open the file port")),
+        "localhost".into(),
+        2049,
+        CountingPolicy::default(),
+    );
+    for expected_count in [1, 2] {
+        let metadata = st.share("share-s511").unwrap();
+        assert_eq!(metadata.id, "share-s511");
+        assert_eq!(metadata.name, "s511");
+        assert_eq!(metadata.host, "localhost");
+        assert_eq!(metadata.port, 2049);
+        assert_eq!(metadata.export_path, "/s511");
+        assert!(metadata.read_only);
+        assert_eq!(
+            st.policy().materializations.load(Ordering::Acquire),
+            expected_count
+        );
+        assert_eq!(cat.calls(), 1);
+    }
+    // Matching a display name would change WebDAV's advertised-ID boundary.
+    assert!(matches!(st.share("s511"), Err(Error::NotFound)));
+    assert!(matches!(st.share("missing"), Err(Error::NotFound)));
+    assert_eq!(st.policy().materializations.load(Ordering::Acquire), 2);
+    let root = st.share("share-s0").unwrap();
+    assert_eq!(root.export_path, "/");
+    assert!(!root.read_only);
+    assert_eq!(st.policy().materializations.load(Ordering::Acquire), 3);
+    assert_eq!(cat.calls(), 1);
+}
+
+#[test]
+fn cold_point_lookups_join_one_catalog_flight() {
+    let cat = Arc::new(CountingCatalog::new(vec![
+        share("root", 1, 0),
+        share("docs", 2, 1),
+    ]));
+    let st = RemoteFilesStorage::with_policy(
+        cat.clone(),
+        Arc::new(|_| panic!("share metadata must not open the file port")),
+        "localhost".into(),
+        2049,
+        CountingPolicy::default(),
+    );
+    let release = cat.pause.arm();
+    std::thread::scope(|scope| {
+        let leader = scope.spawn(|| st.share("share-root"));
+        wait_for(|| cat.pause.0.lock().is_none());
+        let follower = scope.spawn(|| st.share("share-docs"));
+        wait_for(|| st.shares_cache.callers() == 2);
+        assert_eq!(st.policy().materializations.load(Ordering::Acquire), 0);
+        release.send(()).unwrap();
+        assert_eq!(leader.join().unwrap().unwrap().name, "root");
+        assert_eq!(follower.join().unwrap().unwrap().name, "docs");
+    });
+    assert_eq!(cat.calls(), 1);
+    assert_eq!(st.policy().materializations.load(Ordering::Acquire), 2);
+}
+
 #[test]
 fn share_and_export_info_caches_ttl_invalidation_and_retry() {
     let cat = Arc::new(CountingCatalog::new(vec![
@@ -364,6 +443,7 @@ fn policy_enforces_read_only_max_file_bytes_and_conditional_overwrite() {
         true,
     );
     assert!(ro.shares().unwrap()[0].read_only);
+    assert!(ro.share("share-docs").unwrap().read_only);
     assert!(matches!(ro.mkdir("docs", "sub"), Err(Error::Unauthorized)));
 
     let c30_b = f30.clone();
@@ -505,14 +585,17 @@ fn shares_propagates_catalog_failures_distinct_from_empty_catalog() {
     );
 
     assert!(st.shares().unwrap().is_empty());
+    assert!(matches!(st.share("missing"), Err(Error::NotFound)));
     assert!(matches!(st.bind("missing"), Err(Error::NotFound)));
 
     st.invalidate_cache();
     *cat.fail_containers.write() = Some("catalog unavailable");
     assert!(matches!(st.shares(), Err(Error::Backend(_))));
+    assert!(matches!(st.share("missing"), Err(Error::Backend(_))));
     assert!(matches!(st.bind("missing"), Err(Error::Backend(_))));
 
     *cat.fail_containers.write() = None;
     cat.shares.write().push(share("docs", 10, 1));
+    assert_eq!(st.share("share-docs").unwrap().name, "docs");
     assert_eq!(st.shares().unwrap().len(), 1);
 }
