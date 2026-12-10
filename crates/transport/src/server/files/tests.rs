@@ -5,7 +5,9 @@ use contracts::files::{
     FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
     FilesResult, FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
 };
+use parking_lot::Mutex;
 use std::{
+    borrow::Cow,
     io::Read,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -28,10 +30,13 @@ fn sample_attrs(inode: u64) -> FileAttributes {
     }
 }
 
+type RecordedPatch = (u64, String, EntryCondition, Vec<PropertyChange>);
+
 #[derive(Default)]
 struct CountingReaddirPort {
     readdir_calls: AtomicUsize,
     readdir_plus_calls: AtomicUsize,
+    patched: Mutex<Option<RecordedPatch>>,
 }
 
 impl FilesMetaPort for CountingReaddirPort {
@@ -164,12 +169,13 @@ impl FilesPropertyPort for CountingReaddirPort {
     }
     fn properties_patch(
         &self,
-        _: u64,
-        _: &str,
-        _: EntryCondition,
-        _: &[PropertyChange],
+        parent: u64,
+        name: &str,
+        condition: EntryCondition,
+        changes: &[PropertyChange],
     ) -> FilesResult<FileAttributes> {
-        Err(FilesError::ReadOnly)
+        *self.patched.lock() = Some((parent, name.to_owned(), condition, changes.to_vec()));
+        Ok(sample_attrs(parent + 1))
     }
     fn metadata_for_version(
         &self,
@@ -238,4 +244,62 @@ fn cmd_readdir_wire_round_trip_and_dispatch_include_attrs() {
         serde_json::from_str(r#"{"directory":1,"after_cookie":0,"after_name":null,"limit":64}"#)
             .unwrap();
     assert!(!legacy.include_attrs);
+}
+
+#[test]
+fn cmd_properties_patch_borrowed_wire_round_trip_and_dispatch() {
+    let port = CountingReaddirPort::default();
+    let changes = vec![
+        PropertyChange {
+            set: true,
+            property: FileProperty {
+                namespace: "urn:example".into(),
+                name: "author".into(),
+                value: b"<v>gamja</v>".to_vec(),
+            },
+        },
+        PropertyChange {
+            set: false,
+            property: FileProperty {
+                namespace: String::new(),
+                name: "obsolete".into(),
+                value: Vec::new(),
+            },
+        },
+    ];
+    let condition = EntryCondition::Version {
+        inode: 42,
+        generation: 3,
+        change: 7,
+    };
+    let req = files_wire::PropertiesPatchReq {
+        parent: 10,
+        name: Cow::Borrowed("doc.txt"),
+        condition,
+        changes: Cow::Borrowed(changes.as_slice()),
+    };
+
+    // Borrowed wire request must serialize byte-identically to the owned JSON layout.
+    let encoded = files_wire::encode_json_request(files_wire::CMD_PROPERTIES_PATCH, &req)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (cmd, mut dec) = Decoder::request(&encoded).unwrap();
+    assert_eq!(cmd, files_wire::CMD_PROPERTIES_PATCH);
+    let decoded: files_wire::PropertiesPatchReq<'static> =
+        files_wire::decode_json_payload(&mut dec).unwrap();
+    dec.finish().unwrap();
+    assert_eq!(decoded, req);
+
+    // Server dispatch decodes into owned request and forwards exact changes to FilesPropertyPort.
+    let reply_bytes = dispatch(&port, &encoded).unwrap();
+    let mut reply_dec = Decoder::response(&reply_bytes).unwrap();
+    let attrs: FileAttributes = files_wire::decode_files_result(&mut reply_dec)
+        .unwrap()
+        .unwrap();
+    reply_dec.finish().unwrap();
+    assert_eq!(attrs, sample_attrs(11));
+
+    let recorded = port.patched.lock().clone().unwrap();
+    assert_eq!(recorded, (10, "doc.txt".to_owned(), condition, changes));
 }

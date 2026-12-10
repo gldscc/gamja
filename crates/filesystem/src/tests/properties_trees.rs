@@ -2,7 +2,7 @@ use super::*;
 use crate::format::{NODES, RETIRED_TREES, TREE_OWNERS, TREE_STAGES};
 use crate::trees::ABORTED;
 use contracts::FileProperty;
-use contracts::files::{EntryCondition, FileAttributes, FileKind};
+use contracts::files::{EntryCondition, FileAttributes, FileKind, PropertyChange};
 use std::{
     sync::{atomic::AtomicBool, mpsc},
     thread,
@@ -73,7 +73,15 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
 
     let p = prop("urn:example", "tag", "v1");
     let a1 = fs
-        .patch_file_properties(1, "doc.txt", vc(&a0), &[(true, p.clone())])
+        .patch_file_properties(
+            1,
+            "doc.txt",
+            vc(&a0),
+            &[PropertyChange {
+                set: true,
+                property: p.clone(),
+            }],
+        )
         .unwrap();
     assert!(a1.change > a0.change && fs.file_properties(file).unwrap() == vec![p]);
     assert!(matches!(
@@ -81,7 +89,10 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
             1,
             "doc.txt",
             vc(&a0),
-            &[(false, prop("urn:example", "tag", ""))]
+            &[PropertyChange {
+                set: false,
+                property: prop("urn:example", "tag", ""),
+            }]
         ),
         Err(Error::Conflict)
     ));
@@ -89,7 +100,10 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
         1,
         "doc.txt",
         vc(&a1),
-        &[(false, prop("urn:example", "tag", ""))],
+        &[PropertyChange {
+            set: false,
+            property: prop("urn:example", "tag", ""),
+        }],
     )
     .unwrap();
     assert!(fs.file_properties(file).unwrap().is_empty());
@@ -100,7 +114,15 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
     let fa = fs.getattr(folder).unwrap();
     let cp = prop("urn:example", "owner", "team");
     let fa1 = fs
-        .patch_file_properties(1, "folder", vc(&fa), &[(true, cp.clone())])
+        .patch_file_properties(
+            1,
+            "folder",
+            vc(&fa),
+            &[PropertyChange {
+                set: true,
+                property: cp.clone(),
+            }],
+        )
         .unwrap();
     assert!(fa1.change > fa.change && fs.file_properties(folder).unwrap() == vec![cp]);
     let old = fs

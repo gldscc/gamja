@@ -21,7 +21,7 @@ impl<P: RemoteFilesPolicy> PropertyStorage for RemoteFilesStorage<P> {
         share: &str,
         path: &str,
         version: &str,
-        changes: &[(bool, FileProperty)],
+        changes: &[PropertyChange],
     ) -> Result<Node> {
         self.with_share(share, |a, c, shares| {
             self.check_writable_path(c, shares, path)?;
@@ -32,13 +32,6 @@ impl<P: RemoteFilesPolicy> PropertyStorage for RemoteFilesStorage<P> {
             } else {
                 a.parent(path)?
             };
-            let wire_changes: Vec<PropertyChange> = changes
-                .iter()
-                .map(|(set, property)| PropertyChange {
-                    set: *set,
-                    property: property.clone(),
-                })
-                .collect();
             let next = a.files.properties_patch(
                 parent,
                 &name,
@@ -47,7 +40,7 @@ impl<P: RemoteFilesPolicy> PropertyStorage for RemoteFilesStorage<P> {
                     generation: attrs.generation,
                     change: attrs.change,
                 },
-                &wire_changes,
+                changes,
             )?;
             Ok(to_node(name, next))
         })

@@ -159,13 +159,14 @@ fn dispatch_meta_and_tree_op(port: &dyn FilesPort, cmd: u8, mut d: Decoder<'_>) 
             files_wire::encode_files_result(port.commit(req.inode, req.offset, req.count))
         }
         files_wire::CMD_PROPERTIES_PATCH => {
-            let req: files_wire::PropertiesPatchReq = files_wire::decode_json_payload(&mut d)?;
+            let req: files_wire::PropertiesPatchReq<'static> =
+                files_wire::decode_json_payload(&mut d)?;
             d.finish()?;
             files_wire::encode_files_result(port.properties_patch(
                 req.parent,
-                &req.name,
+                req.name.as_ref(),
                 req.condition,
-                &req.changes,
+                req.changes.as_ref(),
             ))
         }
         files_wire::CMD_TREE_COPY_MOVE => {

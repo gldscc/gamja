@@ -1,7 +1,7 @@
 //! Canonical user-facing file/bucket share storage traits.
 
 use super::{Binding, Collection, Directory, MoveOutcome, Node, Share};
-use contracts::FileProperty;
+use contracts::{FileProperty, files::PropertyChange};
 use model::{Error, Result};
 use std::{
     io::{Read, Write},
@@ -31,7 +31,7 @@ pub trait PropertyStorage: Send + Sync {
         share: &str,
         path: &str,
         version: &str,
-        changes: &[(bool, FileProperty)],
+        changes: &[PropertyChange],
     ) -> Result<Node>;
 }
 
