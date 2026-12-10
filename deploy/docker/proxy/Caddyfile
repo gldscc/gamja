@@ -39,7 +39,7 @@ https://{$GAMJA_ADMIN_HOST:admin.localhost}:8443 {
 
 # Data host: exactly `gamja-edge control-paths` goes to the control-role Edge (parity-checked by
 # scripts/ci/deploy_edge.py against the real binary); everything else (S3, registry, WebDAV, the
-# User Portal at /console/, table/sqs/lambda/rds-data, id-vault) goes to the data-role Edge.
+# User Portal at /console/user/, table/sqs/lambda/rds-data, id-vault) goes to the data-role Edge.
 https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 	tls internal
 	@edge_control {

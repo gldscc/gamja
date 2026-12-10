@@ -14,8 +14,9 @@
 #   3. Assert through Caddy :443: one non-5xx request per API route (DynamoDB ListTables, SQS
 #      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); S3 PUT+GET,
 #      a /v2/ manifest read and a WebDAV PROPFIND answered by their gateways (protocol-shaped
-#      bodies/statuses, never the Edge's 404 deny); the User Portal shell at /console/ on the data
-#      host; the Admin Console shell and an admin API on the admin host; an admin API on the data
+#      bodies/statuses, never the Edge's 404 deny); the User Portal entry redirect (/console/ ->
+#      303 /console/user/) and shell (/console/user/) on the data host; the Admin Console shell and
+#      an admin API on the admin host; an admin API on the data
 #      host that edge-control demonstrably served (its request counter rises, deny counter flat);
 #      the edge-data mTLS upstream metric is > 0; direct plaintext from inside the Compose network
 #      to every Edge-fronted listener is rejected.
@@ -248,7 +249,7 @@ RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1" --resolve "${ADMIN_HOST}:
 route() {
   local name="$1" code_re="$2" body_re="$3"; shift 3
   local code
-  code="$(curl -sk "${RESOLVE[@]}" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
+  code="$(curl -sk "${RESOLVE[@]}" -D "${WORK}/${name}.headers" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
   log "${name}: HTTP ${code}"
   [[ "${code}" =~ ^(${code_re})$ ]] || fail "${name} via :${HTTPS_PORT} returned ${code} (want ${code_re}): $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
   [[ -z "${body_re}" ]] || grep -Eqi -- "${body_re}" "${WORK}/${name}.body" \
@@ -280,8 +281,12 @@ assert_routes() {
   route registry-manifest "${ok}" '"errors"' -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
     "${base}/v2/smoke/edge/manifests/latest"
   route webdav-propfind '207|401' '' -X PROPFIND -H 'Depth: 0' "${base}/dav/"
-  # Consoles: User Portal on the data host (edge-data), Admin Console on the admin host (edge-control).
-  route user-console-shell 200 '<html' "${base}/console/"
+  # Consoles: User Portal on the data host (edge-data: /console/ -> 303 /console/user/, shell at
+  # /console/user/), Admin Console on the admin host (edge-control: shell at /console/).
+  route user-console-entry 303 '' "${base}/console/"
+  tr -d '\r' <"${WORK}/user-console-entry.headers" | grep -Eiq '^location:[[:space:]]*/console/user/$' \
+    || fail "user-console-entry missing Location: /console/user/: $(tr '\r\n' ' ' <"${WORK}/user-console-entry.headers" 2>/dev/null)"
+  route user-console-shell 200 '<html' "${base}/console/user/"
   route admin-console-shell 200 '<html' "${admin}/console/"
   route admin-api-admin-host 401 '' "${admin}/console/api/cluster/snapshot"
 }
