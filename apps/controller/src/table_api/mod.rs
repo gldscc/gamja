@@ -2,6 +2,8 @@
 //! and the platform-table `TableId` catalog routes `/v1/ctrl/tables/platform/{ensure,adopt}`.
 
 mod crud;
+#[cfg(test)]
+mod peer_scope_tests;
 mod platform;
 mod platform_ids;
 mod rpc;
@@ -135,7 +137,7 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/tables/compact" => {
-            dispatch_read(
+            dispatch_read_with_peer(
                 consensus,
                 req,
                 TABLE_ADMIN_ROLES,
@@ -189,28 +191,6 @@ where
     };
     let consensus = Arc::clone(consensus);
     run_blocking(worker_label, move || handler(&consensus, peer_role, body)).await
-}
-
-async fn dispatch_read<Req, F>(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-    roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(&ConsensusEngine, Req) -> ControllerHttpResponse + Send + 'static,
-{
-    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
-        return resp;
-    }
-    let body: Req = match parse_json_body(&req.body) {
-        Ok(v) => v,
-        Err(err) => return error_response(err),
-    };
-    let consensus = Arc::clone(consensus);
-    run_blocking(worker_label, move || handler(&consensus, body)).await
 }
 
 async fn dispatch_write<Req, F>(

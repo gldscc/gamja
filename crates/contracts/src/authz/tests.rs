@@ -987,7 +987,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "shield",
         "_gamja.shield.events"
     ));
-    assert!(check_peer(
+    assert!(!check_peer(
         "gateway-table",
         "peer:PlatformTableWrite",
         "auth",
@@ -1022,7 +1022,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
             "gateway-table must have 0 access to {forbidden}"
         );
     }
-    assert!(check_peer(
+    assert!(!check_peer(
         "gateway-s3",
         "peer:PlatformTableWrite",
         "auth",
@@ -1067,11 +1067,11 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         assert!(
             check_peer(
                 auth_gw,
-                "peer:PlatformTableWrite",
+                "peer:PlatformTableRead",
                 "auth",
                 "_gamja.auth.sessions"
             ),
-            "{auth_gw} must be able to write _gamja.auth.sessions for Authority bootstrap"
+            "{auth_gw} must read _gamja.auth.sessions for read-only Authority verification"
         );
         assert!(
             !check_peer(
@@ -2190,5 +2190,96 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             1_700_000_000,
         );
         assert_eq!(evaluate(&eff, &req, &mut NoTrace), Decision::Allow);
+    }
+}
+
+/// Evaluates `action` on `resource` against the built-in `PEER_POLICIES` entry for `role`.
+fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
+    let policy = builtin::peer_policy_for_role_name(role).expect("missing peer policy");
+    let set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![AuthzDoc {
+            doc_id: format!("peer-{role}"),
+            authoring_namespace: "root".into(),
+            kind: PolicyKind::Managed,
+            policy,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let peer = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::Peer,
+        arn: format!("arn:gamja:peer:::{role}/n1"),
+        namespace: "root".into(),
+        userid: format!("{role}/n1"),
+        role_name: Some(role.into()),
+        role_session_name: None,
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: vec![],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::PeerMtls,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: Some("n1".into()),
+    })
+    .unwrap();
+    evaluate(
+        &set,
+        &RequestContext::new(&peer, action, resource, 100),
+        &mut NoTrace,
+    )
+    .is_allow()
+}
+
+#[test]
+fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_user_tables() {
+    const SESSIONS: &str = "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions";
+    const TABLE_OP: &str = "arn:gamja:rpc:::/v1/table/op";
+    // Exactly two tracked exceptions; `assert_eq!` below also fails once a listed role loses the
+    // grant, so an exception cannot outlive its fix.
+    const PENDING_SESSION_WRITERS: &[&str] = &[
+        "gateway-function", // sigee-hub/gamja#961: execution-role STS minting moves to gamja-id.
+        "gateway-webdav",   // sigee-hub/gamja#962: auth HTTP front door moves off gw-webdav.
+    ];
+    let gateways: Vec<&str> = builtin::PEER_POLICIES
+        .iter()
+        .map(|spec| spec.role)
+        .filter(|role| role.starts_with("gateway-"))
+        .collect();
+    assert!(
+        gateways.len() >= 8,
+        "gateway roles missing from PEER_POLICIES"
+    );
+    for role in gateways {
+        let writes_sessions = builtin_peer_allows(role, "peer:PlatformTableWrite", SESSIONS);
+        assert_eq!(
+            writes_sessions,
+            PENDING_SESSION_WRITERS.contains(&role),
+            "{role}: stateless gateways must not write _gamja.auth.sessions"
+        );
+        if role != "gateway-nfs" {
+            assert!(
+                builtin_peer_allows(role, "peer:PlatformTableRead", SESSIONS),
+                "{role} must keep read-only Authority verification"
+            );
+        }
+        for other in ["idp", "vault", "console", "autopilot"] {
+            let res = format!("arn:gamja:platform-table:::service/{other}/_gamja.{other}.t");
+            assert!(
+                !builtin_peer_allows(role, "peer:PlatformTableWrite", &res),
+                "{role} must not write {other} platform tables"
+            );
+        }
+        assert_eq!(
+            builtin_peer_allows(role, "peer:RpcInvoke", TABLE_OP),
+            role == "gateway-table",
+            "{role}: only gateway-table may invoke /v1/table/op"
+        );
     }
 }

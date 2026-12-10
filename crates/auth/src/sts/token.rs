@@ -260,17 +260,16 @@ impl Authority {
             Err(Error::Unauthorized) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some((issued, raw)) = self.json::<Issued>(key.clone()).await? else {
+        let Some((issued, _)) = self.json::<Issued>(key).await? else {
             return Ok(None);
         };
         issued
             .identity
             .validate()
             .map_err(|_| Error::Corruption("invalid stored STS identity".into()))?;
+        // Verification never writes: expired records are reclaimed by the credential authority's
+        // bounded `prune_expired` maintenance.
         if issued.expires <= crate::now()? {
-            let _ = self
-                .delete_counted(crate::records::Kind::Credential, &key, &raw)
-                .await;
             return Ok(None);
         }
         if issued.revoked {

@@ -16,6 +16,8 @@ mod typed;
 #[cfg(test)]
 mod platform_id_tests;
 #[cfg(test)]
+mod test_seed;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use apply::ops::preserve_hook_secret;

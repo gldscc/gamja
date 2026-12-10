@@ -47,6 +47,7 @@ impl Counters {
     }
 }
 
+/// Credential-authority boot: create the master secret and counters on first start, then load them.
 pub(crate) async fn initialize(store: AuthTable) -> Result<[u8; 32]> {
     tokio::task::spawn_blocking(move || {
         if store.load(MASTER)?.is_none() {
@@ -73,20 +74,39 @@ pub(crate) async fn initialize(store: AuthTable) -> Result<[u8; 32]> {
                 return Err(error);
             }
         }
-        let record = store
-            .load(MASTER)?
-            .ok_or_else(|| Error::Corruption("authority master key unavailable".into()))?;
-        if record.len() != 40 || &record[..8] != model::binary::Magic::AuthMasterKey.as_bytes() {
-            return Err(Error::Corruption("unknown authority key format".into()));
-        }
-        let counts = store
-            .load(COUNTERS)?
-            .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
-        decode::<Counters>(&counts)?;
-        model::binary::read_bytes(&record[8..])
+        read_master(&store)?
+            .ok_or_else(|| Error::Corruption("authority master key unavailable".into()))
     })
     .await
     .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?
+}
+
+/// Stateless-verifier boot: load the master secret without ever writing `_gamja.auth.sessions`.
+/// Fails closed (retryable) until the credential authority (id-vault/console) has initialized it.
+pub(crate) async fn load_master(store: AuthTable) -> Result<[u8; 32]> {
+    tokio::task::spawn_blocking(move || {
+        read_master(&store)?.ok_or_else(|| {
+            Error::ResourceExhausted(
+                "auth state not initialized yet; waiting for the credential authority".into(),
+            )
+        })
+    })
+    .await
+    .map_err(|_| Error::ResourceExhausted("authority load worker failed".into()))?
+}
+
+fn read_master(store: &AuthTable) -> Result<Option<[u8; 32]>> {
+    let Some(record) = store.load(MASTER)? else {
+        return Ok(None);
+    };
+    if record.len() != 40 || &record[..8] != model::binary::Magic::AuthMasterKey.as_bytes() {
+        return Err(Error::Corruption("unknown authority key format".into()));
+    }
+    let counts = store
+        .load(COUNTERS)?
+        .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
+    decode::<Counters>(&counts)?;
+    model::binary::read_bytes(&record[8..]).map(Some)
 }
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(Error::backend)?;

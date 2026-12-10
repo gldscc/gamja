@@ -274,16 +274,20 @@ impl ControllerStore {
         exclusive_start: Option<&str>,
         limit: usize,
         scope: transport::ListTablesScope,
+        visible: impl Fn(&TableSchema) -> bool,
     ) -> Result<(Vec<TableSchema>, bool)> {
         let snap = self.snapshot.load();
         Ok(list_catalog_tables_page(
             &snap.catalog.table_catalog,
             exclusive_start,
             limit,
-            |table| match scope {
-                transport::ListTablesScope::UserOnly => !table.is_platform_managed(),
-                transport::ListTablesScope::PlatformOnly => table.is_platform_managed(),
-                transport::ListTablesScope::All => true,
+            |table| {
+                let in_scope = match scope {
+                    transport::ListTablesScope::UserOnly => !table.is_platform_managed(),
+                    transport::ListTablesScope::PlatformOnly => table.is_platform_managed(),
+                    transport::ListTablesScope::All => true,
+                };
+                in_scope && visible(table)
             },
         ))
     }
@@ -680,7 +684,9 @@ mod tests {
         store.snapshot.store(Arc::new(snapshot));
 
         let assert_page = |scope, cursor, limit, expected_names: &[&str], expected_has_more| {
-            let (tables, has_more) = store.list_tables_page(cursor, limit, scope).unwrap();
+            let (tables, has_more) = store
+                .list_tables_page(cursor, limit, scope, |_| true)
+                .unwrap();
             let names: Vec<_> = tables.iter().map(|table| table.name.as_str()).collect();
             assert_eq!(names, expected_names, "{scope:?} after {cursor:?}");
             assert_eq!(has_more, expected_has_more, "{scope:?} after {cursor:?}");

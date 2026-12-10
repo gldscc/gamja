@@ -515,11 +515,7 @@ mod tests {
         PeerRole::Autopilot,
     ];
     const ROLES_TABLE_OP: &[PeerRole] = &[
-        PeerRole::GatewayS3,
-        PeerRole::GatewayNfs,
         PeerRole::GatewayTable,
-        PeerRole::GatewayRegistry,
-        PeerRole::GatewayWebdav,
         PeerRole::Console,
         PeerRole::Agent,
         PeerRole::Controller,
@@ -778,6 +774,28 @@ mod tests {
             rbac::authorize_route("/v1/not-a-route", &HeaderMap::new(), false, None, false),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn non_table_gateways_are_denied_user_table_op_at_dispatch() {
+        let headers = &HeaderMap::new();
+        for role in [
+            PeerRole::GatewayNfs,
+            PeerRole::GatewayRegistry,
+            PeerRole::GatewayWebdav,
+            PeerRole::GatewayS3,
+        ] {
+            let p = principal(role);
+            assert!(
+                matches!(
+                    rbac::authorize_route("/v1/table/op", headers, true, Some(&p), false),
+                    Err(Error::Unauthorized)
+                ),
+                "{role:?} must be denied /v1/table/op"
+            );
+        }
+        let p = principal(PeerRole::GatewayTable);
+        assert!(rbac::authorize_route("/v1/table/op", headers, true, Some(&p), false).is_ok());
     }
 
     #[test]
