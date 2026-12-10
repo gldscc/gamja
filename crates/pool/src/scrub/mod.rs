@@ -71,6 +71,30 @@ pub enum ScrubPassSummary {
     },
 }
 
+/// Identity of a physical Tier 2 shard, shared by detection and repair outcomes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tier2ShardIdentity {
+    pub segment: String,
+    pub shard_index: u8,
+    pub replica: String,
+    pub node: String,
+    pub digest: String,
+    pub shard_bytes: u64,
+}
+
+/// Bounded, machine-readable reason a detected corrupt shard could not be repaired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier2RepairFailure {
+    ReconstructionFailed,
+    MissingOffset,
+    InvalidReconstructedShard,
+    WriteFailed,
+    ReadbackFailed,
+    ReadbackMismatch,
+}
+
 /// Strongly typed diagnostic finding emitted by [`BitRotScrubber`].
 ///
 /// Serializes into the canonical CloudEvents `data` JSON object while keeping internal scrub
@@ -92,14 +116,17 @@ pub enum ScrubFinding {
         hash: String,
         detail: String,
     },
-    Tier2ShardRepaired {
-        segment: String,
-        shard_index: u8,
-        replica: String,
-        node: String,
-        digest: String,
-        shard_bytes: u64,
+    Tier2ShardDetected {
+        #[serde(flatten)]
+        shard: Tier2ShardIdentity,
+        detail: String,
     },
+    Tier2ShardRepairFailed {
+        #[serde(flatten)]
+        shard: Tier2ShardIdentity,
+        repair_failure: Tier2RepairFailure,
+    },
+    Tier2ShardRepaired(Tier2ShardIdentity),
     PassCompleted(ScrubPassSummary),
 }
 
@@ -107,10 +134,11 @@ impl ScrubFinding {
     /// CloudEvents `type` string for this scrub finding.
     pub const fn event_type(&self) -> &'static str {
         match self {
-            Self::ExtentCorruption { .. } | Self::LocatorCorruption { .. } => {
-                "scrub.corruption_detected"
-            }
-            Self::Tier2ShardRepaired { .. } => "scrub.corruption_repaired",
+            Self::ExtentCorruption { .. }
+            | Self::LocatorCorruption { .. }
+            | Self::Tier2ShardDetected { .. } => "scrub.corruption_detected",
+            Self::Tier2ShardRepairFailed { .. } => "scrub.repair_failed",
+            Self::Tier2ShardRepaired(_) => "scrub.corruption_repaired",
             Self::PassCompleted(_) => "scrub.pass_completed",
         }
     }
@@ -120,7 +148,9 @@ impl ScrubFinding {
         match self {
             Self::ExtentCorruption { .. }
             | Self::LocatorCorruption { .. }
-            | Self::Tier2ShardRepaired { .. } => EventSeverity::Warning,
+            | Self::Tier2ShardDetected { .. }
+            | Self::Tier2ShardRepaired(_) => EventSeverity::Warning,
+            Self::Tier2ShardRepairFailed { .. } => EventSeverity::Critical,
             Self::PassCompleted(_) => EventSeverity::Info,
         }
     }
@@ -137,11 +167,9 @@ impl ScrubFinding {
             Self::LocatorCorruption {
                 dataset, handle, ..
             } => format!("locator:{dataset}:{handle}"),
-            Self::Tier2ShardRepaired {
-                segment,
-                shard_index,
-                ..
-            } => format!("{segment}:{shard_index}"),
+            Self::Tier2ShardDetected { shard, .. }
+            | Self::Tier2ShardRepairFailed { shard, .. }
+            | Self::Tier2ShardRepaired(shard) => format!("{}:{}", shard.segment, shard.shard_index),
             Self::PassCompleted(ScrubPassSummary::Extents { .. }) => "local-extents".to_owned(),
             Self::PassCompleted(ScrubPassSummary::Tier2Stripes { .. }) => {
                 "tier2-stripes".to_owned()

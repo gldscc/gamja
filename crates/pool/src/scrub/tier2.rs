@@ -1,7 +1,13 @@
 //! Tier 2 `SlabFabric` BLAKE3 shard bit-rot verification and RS/LRC reconstruction repair.
 
-use super::{BitRotScrubber, ScrubFinding, ScrubPassSummary, ScrubReport};
-use contracts::{replication::ReplicaId, slab::SlabId};
+use super::{
+    BitRotScrubber, ScrubFinding, ScrubPassSummary, ScrubReport, Tier2RepairFailure,
+    Tier2ShardIdentity,
+};
+use contracts::{
+    replication::ReplicaId,
+    slab::{ShardLoc, SlabId},
+};
 use model::{ChunkId, Result, crypto::ct_eq, exec::global_fanout_pool, io};
 use replication::{SlabFabric, StripeRecord};
 use std::sync::Arc;
@@ -104,50 +110,83 @@ impl BitRotScrubber {
             .iter()
             .map(|(loc, _, _)| usize::from(loc.index))
             .collect();
-        let Ok(recon) = fabric.reconstruct_stripe_shards(record, &skip) else {
-            return Ok(counts);
-        };
-
-        let transport = fabric.transport();
-        let shard_len = record.header.shard_bytes as usize;
-        for (shard_loc, offset, digest) in corrupt {
-            let Some(off) = offset else { continue };
-            let shard_idx = shard_loc.index;
-            let s = usize::from(shard_idx);
-            let replica = ReplicaId(shard_loc.replica);
-            let payload = &recon.shards[s];
-            if payload.len() != shard_len {
-                continue;
-            }
-            if transport
-                .repair_range(replica, slab_id, shard_idx, off, payload)
-                .is_err()
-            {
-                continue;
-            }
-            let verified = matches!(
-                transport.read_range(replica, slab_id, shard_idx, off, shard_len),
-                Ok(buf)
-                    if buf.len() == shard_len
-                        && ct_eq(&ChunkId::from_bytes(&buf).0, &digest.0)
-            );
-            if !verified {
-                continue;
-            }
-            counts.corruptions_repaired += 1;
-            let finding = ScrubFinding::Tier2ShardRepaired {
+        let reconstruction = fabric.reconstruct_stripe_shards(record, &skip);
+        for (loc, offset, digest) in corrupt {
+            let shard = Tier2ShardIdentity {
                 segment: format!("slab-{:016x}:{}", slab_id.0, record.header.stripe_index),
-                shard_index: shard_idx,
-                replica: replica.to_hex(),
-                node: shard_loc.node.clone(),
+                shard_index: loc.index,
+                replica: ReplicaId(loc.replica).to_hex(),
+                node: loc.node.clone(),
                 digest: model::hex::encode(&digest.0),
                 shard_bytes: u64::from(record.header.shard_bytes),
+            };
+            self.record_finding(
+                report,
+                ScrubFinding::Tier2ShardDetected {
+                    shard: shard.clone(),
+                    detail: "shard integrity check failed".into(),
+                },
+            )?;
+
+            let repair = match &reconstruction {
+                Ok(recon) => repair_shard(
+                    fabric,
+                    record,
+                    loc,
+                    offset,
+                    digest,
+                    recon.shards.get(usize::from(loc.index)).map(Vec::as_slice),
+                ),
+                Err(_) => Err(Tier2RepairFailure::ReconstructionFailed),
+            };
+            let finding = match repair {
+                Ok(()) => {
+                    counts.corruptions_repaired += 1;
+                    ScrubFinding::Tier2ShardRepaired(shard)
+                }
+                Err(repair_failure) => ScrubFinding::Tier2ShardRepairFailed {
+                    shard,
+                    repair_failure,
+                },
             };
             self.record_finding(report, finding)?;
         }
 
         Ok(counts)
     }
+}
+
+/// A repair is successful only once the physical shard has been read back and verified.
+fn repair_shard(
+    fabric: &SlabFabric,
+    record: &StripeRecord,
+    loc: &ShardLoc,
+    offset: Option<u64>,
+    digest: ChunkId,
+    payload: Option<&[u8]>,
+) -> std::result::Result<(), Tier2RepairFailure> {
+    let offset = offset.ok_or(Tier2RepairFailure::MissingOffset)?;
+    let shard_len = record.header.shard_bytes as usize;
+    let payload = payload
+        .filter(|p| p.len() == shard_len)
+        .ok_or(Tier2RepairFailure::InvalidReconstructedShard)?;
+    let transport = fabric.transport();
+    let replica = ReplicaId(loc.replica);
+    let slab = record.header.slab_id;
+    transport
+        .repair_range(replica, slab, loc.index, offset, payload)
+        .map_err(|_| Tier2RepairFailure::WriteFailed)?;
+    let readback = transport
+        .read_range(replica, slab, loc.index, offset, shard_len)
+        .map_err(|_| Tier2RepairFailure::ReadbackFailed)?;
+    if !shard_matches(&readback, shard_len, digest) {
+        return Err(Tier2RepairFailure::ReadbackMismatch);
+    }
+    Ok(())
+}
+
+fn shard_matches(buf: &[u8], shard_len: usize, digest: ChunkId) -> bool {
+    buf.len() == shard_len && ct_eq(&ChunkId::from_bytes(buf).0, &digest.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,12 +216,7 @@ fn verify_slab_stripe_shards<'a>(
                 return ShardHealthCheck::Unavailable;
             }
             match tr.read_range(rep, slab_id, shard_idx, offset, shard_len) {
-                Ok(buf)
-                    if buf.len() == shard_len
-                        && ct_eq(&ChunkId::from_bytes(&buf).0, &expected.0) =>
-                {
-                    ShardHealthCheck::Healthy
-                }
+                Ok(buf) if shard_matches(&buf, shard_len, expected) => ShardHealthCheck::Healthy,
                 Ok(_) | Err(model::Error::Corruption(_)) => ShardHealthCheck::Corrupt,
                 Err(_) => ShardHealthCheck::Unavailable,
             }
