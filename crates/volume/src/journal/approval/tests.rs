@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+mod partial_checkpoint;
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Resource {
     Volume(u128),

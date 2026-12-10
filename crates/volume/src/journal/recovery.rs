@@ -3,6 +3,17 @@
 use super::{Record, SLOTS, Shard, format::Cursor, offsets, proof};
 use crate::{Error, PAGE_BYTES, Result};
 
+/// The uncheckpointed members of one publication batch, starting at the recovery cursor.
+#[derive(Clone, Copy)]
+struct BatchSpan {
+    /// Sequence of the batch head, at or below the checkpoint when the batch continues.
+    start: u64,
+    /// Sequence of the first uncheckpointed member.
+    first: u64,
+    declared: usize,
+    remaining: usize,
+}
+
 enum BatchStep {
     Advance { tail: Cursor, consumed: usize },
     Stop(Cursor),
@@ -12,19 +23,20 @@ fn matches_batch(record: &Record, expected_seq: u64, batch_len: usize) -> bool {
     record.batch_start == expected_seq && usize::from(record.batch_len) == batch_len
 }
 
-/// Check the `batch.len()` effective members of a batch whose records declare `declared`.
+/// Check the `members.len()` effective members after `members[0]` of the batch starting at
+/// `batch_start` whose records declare `declared`.
 fn inspect_batch_members(
-    batch: &[Option<Record>],
-    expected_seq: u64,
+    members: &[Option<Record>],
+    batch_start: u64,
     declared: usize,
 ) -> Result<bool> {
     let mut complete = true;
-    for slot in batch.iter().skip(1) {
+    for slot in members.iter().skip(1) {
         let Some(member) = slot.as_ref() else {
             complete = false;
             continue;
         };
-        if !matches_batch(member, expected_seq, declared) {
+        if !matches_batch(member, batch_start, declared) {
             return Err(Error::corruption("conflicting shard publication batch"));
         }
     }
@@ -137,7 +149,9 @@ impl Shard {
                 self.recover_missing_head(expected_seq, &slots[i..valid_len])?;
                 break;
             }
-            match self.recover_present_batch(expected_seq, tail, &mut slots[i..valid_len])? {
+            let span =
+                self.batch_span(checkpointed.sequence, expected_seq, &slots[i..valid_len])?;
+            match self.recover_present_batch(span, tail, &mut slots[i..valid_len])? {
                 BatchStep::Advance {
                     tail: next_tail,
                     consumed,
@@ -155,37 +169,68 @@ impl Shard {
         Ok(tail)
     }
 
-    fn recover_present_batch(
+    /// Locate the members of the batch that `window[0]` (sequence `expected_seq`) belongs to.
+    ///
+    /// Only the first record above the checkpoint may continue a batch whose head the bounded
+    /// checkpoint already covered; its uncovered remainder is the effective batch length (the
+    /// durable head override of a shortened batch, else the declared length) minus the members
+    /// at or below the checkpoint. Every later record must open a new batch.
+    fn batch_span(
         &self,
+        checkpoint: u64,
         expected_seq: u64,
-        mut tail: Cursor,
-        window: &mut [Option<Record>],
-    ) -> Result<BatchStep> {
+        window: &[Option<Record>],
+    ) -> Result<BatchSpan> {
         let Some(first) = window[0].as_ref() else {
             return Err(Error::corruption("shard publication batch member missing"));
         };
-        if first.batch_start != expected_seq {
+        let start = first.batch_start;
+        let continues = start <= checkpoint && expected_seq == checkpoint + 1;
+        if start != expected_seq && !continues {
             return Err(Error::corruption(
                 "shard publication batch boundary mismatch",
             ));
         }
         let declared = usize::from(first.batch_len);
-        let batch_len = self.effective_batch_len(expected_seq, declared)?;
-        if batch_len > window.len() {
+        let effective = self.effective_batch_len(start, declared)? as u64;
+        let covered = expected_seq - start;
+        if effective <= covered {
+            return Err(Error::corruption(
+                "shard publication continues a checkpointed batch",
+            ));
+        }
+        let remaining = (effective - covered) as usize;
+        if remaining > window.len() {
             return Err(Error::corruption(
                 "shard publication batch exceeds slot window",
             ));
         }
-        if !inspect_batch_members(&window[..batch_len], expected_seq, declared)? {
+        Ok(BatchSpan {
+            start,
+            first: expected_seq,
+            declared,
+            remaining,
+        })
+    }
+
+    fn recover_present_batch(
+        &self,
+        span: BatchSpan,
+        mut tail: Cursor,
+        window: &mut [Option<Record>],
+    ) -> Result<BatchStep> {
+        let members = &window[..span.remaining];
+        if !inspect_batch_members(members, span.start, span.declared)? {
+            // A checkpointed head proves its whole batch was published: a hole is a gap.
             // Incomplete batch: valid ONLY if no later batch exists beyond it.
-            if window[batch_len..].iter().any(Option::is_some) {
+            if span.start != span.first || window[span.remaining..].iter().any(Option::is_some) {
                 return Err(Error::corruption("shard publication has a gap"));
             }
-            self.clear_torn_tail(expected_seq, &window[..batch_len])?;
+            self.clear_torn_tail(span.first, members)?;
             return Ok(BatchStep::Stop(tail));
         }
 
-        for slot in &mut window[..batch_len] {
+        for slot in &mut window[..span.remaining] {
             let Some(mut record) = slot.take() else {
                 return Err(Error::corruption("shard publication batch member missing"));
             };
@@ -195,7 +240,7 @@ impl Shard {
         }
         Ok(BatchStep::Advance {
             tail,
-            consumed: batch_len,
+            consumed: span.remaining,
         })
     }
 
