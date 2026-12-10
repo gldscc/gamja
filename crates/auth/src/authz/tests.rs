@@ -19,7 +19,7 @@ use contracts::{
     security_shield::{QuarantineTarget, QuarantinedPrincipal},
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::Algorithm as JwtAlgorithm;
@@ -1517,6 +1517,152 @@ async fn http_authz_routes_crud_lint_pagination_actions_explain_and_capabilities
     );
 
     srv.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_authz_simulation_respects_canonical_action_and_resource_scope() -> Result<()> {
+    use crate::{
+        identity::{Identity, IdentityProvider},
+        session::Principal as SessionPrincipal,
+    };
+    use contracts::iam_actions::{iam, s3};
+
+    let idp = CustomOidcServer::start().await;
+    let mut cfg = loopback_cfg();
+    let mut oidc = OidcConfig::new(&idp.issuer, "simulation-client");
+    oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
+    cfg.providers.oidc = Some(oidc);
+    let origin = cfg.network.public_origin.origin().ascii_serialization();
+    let auth = Authority::new(mem_tables(), cfg).await?;
+    let root = ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "simulation".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    let target = "arn:gamja:iam::simulation:role/simulation-target";
+    let other = "arn:gamja:iam::simulation:role/simulation-reader";
+    let resource = "arn:aws:s3:::ledger/q1.csv";
+    let simulation_policy = |resource: &str| {
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": iam::SIMULATE_PRINCIPAL_POLICY,
+                "Resource": resource
+            }]
+        })
+        .to_string()
+    };
+    for (name, policy) in [
+        ("simulation-reader", s3_allow(resource)),
+        ("simulation-target", s3_allow(resource)),
+        ("simulation-scoped", simulation_policy(target)),
+        ("simulation-global", simulation_policy("*")),
+    ] {
+        auth.authz_store().upsert_role(
+            &root,
+            UpsertRoleInput {
+                namespace: "simulation".into(),
+                name: name.into(),
+                description: None,
+                trust_policy_json: trust_all_web(false),
+                attached_policies: vec![],
+                inline_policy_json: Some(policy),
+                permission_boundary: None,
+                max_session_secs: 300,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+    }
+
+    let checks = json!([
+        {"action": s3::GET_OBJECT, "resource": resource},
+        {"action": s3::DELETE_OBJECT, "resource": resource}
+    ]);
+    let allowed_results = json!({"results": [
+        {"action": s3::GET_OBJECT, "resource": resource, "decision": "allow"},
+        {"action": s3::DELETE_OBJECT, "resource": resource, "decision": {"deny": "implicit_deny"}}
+    ]});
+    // Explain requires the action on `*`; explicit-role capabilities require it on
+    // the target ARN. Omitting the role evaluates the caller without that grant.
+    for (role, explain_allowed, target_allowed, other_allowed) in [
+        ("simulation-reader", false, false, false),
+        ("simulation-scoped", false, true, false),
+        ("simulation-global", true, true, true),
+    ] {
+        let session = auth
+            .create_session(SessionPrincipal::External {
+                identity: Box::new(Identity {
+                    provider: IdentityProvider::Oidc,
+                    issuer: idp.issuer.clone(),
+                    subject: role.into(),
+                    ..Identity::default()
+                }),
+                role_arn: auth
+                    .authz_store()
+                    .get_role("simulation", role)?
+                    .unwrap()
+                    .arn(),
+            })
+            .await?;
+
+        let cases = [
+            (
+                "explain",
+                json!({"role_arn": target, "action": s3::GET_OBJECT, "resource": resource}),
+                explain_allowed,
+            ),
+            (
+                "capabilities",
+                json!({"role_arn": target, "checks": checks}),
+                target_allowed,
+            ),
+            (
+                "capabilities",
+                json!({"role_arn": other, "checks": checks}),
+                other_allowed,
+            ),
+        ];
+        for (route, body, allowed) in cases.into_iter().chain(
+            (role == "simulation-reader")
+                .then(|| ("capabilities", json!({"checks": checks}), true)),
+        ) {
+            let request = Request::post(format!("/auth/v1/authz/{route}"))
+                .header("origin", &origin)
+                .header("cookie", format!("gamja_session={}", session.cookie))
+                .header("x-csrf-token", &session.csrf_token)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap();
+            let response = auth
+                .handle_buffered_http_request(request, std::net::Ipv4Addr::LOCALHOST.into())
+                .await;
+            assert_eq!(
+                response.status().as_u16(),
+                if allowed { 200 } else { 401 },
+                "{role}: {route} {body}"
+            );
+            let response_body = response.into_body().collect().await.unwrap().to_bytes();
+            if !allowed {
+                assert_eq!(&response_body[..], b"request denied");
+            } else {
+                let reply: Value = serde_json::from_slice(&response_body).unwrap();
+                if route == "explain" {
+                    assert_eq!(reply["decision"], json!("allow"));
+                    assert!(reply["trace"].is_object());
+                } else {
+                    assert_eq!(reply, allowed_results);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

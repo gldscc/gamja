@@ -9,7 +9,7 @@ use crate::{
     http::wire,
 };
 use bytes::Bytes;
-use contracts::iam_actions::{ACTION_CATALOG, s3 as s3_actions};
+use contracts::iam_actions::{ACTION_CATALOG, iam, s3 as s3_actions};
 use http::{Method, Request, Response};
 use http_body_util::{BodyExt, Full};
 use model::{Error, Result};
@@ -367,7 +367,7 @@ impl Authority {
             }
             (&Method::POST, "/explain") => {
                 let caller = self
-                    .authorize_authz_route(cookie, Some(csrf), "iam:SimulatePrincipalPolicy", "*")
+                    .authorize_authz_route(cookie, Some(csrf), iam::SIMULATE_PRINCIPAL_POLICY, "*")
                     .await?;
                 let body: HttpExplainBody = read_authz_json_body(request).await?;
                 self.exec_explain(caller, body).await
