@@ -10,6 +10,7 @@ use contracts::{
     ops::{QuotaRule, TenantQuota},
     puts::{PreparingPut, PutFuture, PutPreparation, PutWork, PutWorker, VerifiedPut},
     test_support::MemFiles,
+    upload::UploadControl,
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result, time::Clock};
 use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, QuotaScope, RateLimitDecision};
@@ -17,33 +18,60 @@ use std::{
     io::{Cursor, Read},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
-struct ControlledClock(AtomicU64);
+struct ControlledClock {
+    now: AtomicU64,
+    stalled: AtomicBool,
+    waiting: tokio::sync::Notify,
+}
 
 impl ControlledClock {
     fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(start_ms)))
+        Arc::new(Self {
+            now: AtomicU64::new(start_ms),
+            stalled: AtomicBool::new(false),
+            waiting: tokio::sync::Notify::new(),
+        })
     }
 
     fn advance(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::AcqRel);
+        self.now.fetch_add(delta_ms, Ordering::AcqRel);
     }
 }
 
 impl Clock for ControlledClock {
     fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.now.load(Ordering::Acquire)
     }
 }
 
 impl PacingClock for ControlledClock {
+    #[allow(clippy::disallowed_methods)] // Exercise the real bounded blocking pacing wait.
     fn wait(&self, delay: Duration) {
-        self.advance(u64::try_from(delay.as_millis()).unwrap());
+        if self.stalled.load(Ordering::Acquire) {
+            self.waiting.notify_one();
+            std::thread::sleep(delay);
+        } else {
+            self.advance(u64::try_from(delay.as_millis()).unwrap());
+        }
+    }
+
+    fn wait_async<'a>(&'a self, delay: Duration, control: &'a UploadControl) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            if self.stalled.load(Ordering::Acquire) {
+                self.waiting.notify_one();
+                control.run(std::future::pending::<()>()).await?;
+            } else {
+                self.advance(u64::try_from(delay.as_millis()).unwrap());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -230,7 +258,7 @@ impl ObjectService for SizedObjects {
         input: &mut dyn Read,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<ObjectInfo> {
+    ) -> Result<model::PutOutcome> {
         let mut buffer = vec![0; self.read_size];
         let mut body = Vec::new();
         loop {
@@ -267,16 +295,23 @@ struct TestPut {
 }
 
 impl PreparingPut for TestPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.body.extend_from_slice(bytes);
-        Ok(())
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            self.body.extend_from_slice(bytes);
+            Ok(())
+        })
     }
 
     fn publish<'a>(
         self: Box<Self>,
         put: VerifiedPut,
         _: &'a dyn PutWorker,
-    ) -> PutFuture<'a, ObjectInfo> {
+    ) -> PutFuture<'a, model::PutOutcome> {
         Box::pin(async move {
             self.inner.put_object_bytes(
                 self.dataset,
@@ -332,7 +367,7 @@ fn streaming_and_staged_publication_paces_independently_of_buffer_and_feed_size(
                 ObjectCondition::Any,
                 b"",
             )?;
-            assert_published(&fix, &info, &payload, &scope)?;
+            assert_published(&fix, info.info(), &payload, &scope)?;
             // Only the production pacing loop advances this clock during the upload. The
             // initial burst plus 2 seconds of refill suffice, including the final EOF probe.
             assert_eq!(fix.clock.now_ms() - start, 2_000);
@@ -344,8 +379,16 @@ fn streaming_and_staged_publication_paces_independently_of_buffer_and_feed_size(
             else {
                 panic!("expected prepared ingest");
             };
+            let control = UploadControl::current();
             for chunk in payload.chunks(size) {
-                put.feed(chunk)?;
+                let mut ingestion = put.ingest(chunk, &control);
+                let Poll::Ready(result) = ingestion
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                else {
+                    panic!("deterministic pacing clock must complete without parking");
+                };
+                result?;
             }
             let mut publish = put.publish(
                 VerifiedPut {
@@ -364,7 +407,7 @@ fn streaming_and_staged_publication_paces_independently_of_buffer_and_feed_size(
                 panic!("uncontended staged publication did not finish");
             };
             let info = info?;
-            assert_published(&fix, &info, &payload, &scope)?;
+            assert_published(&fix, info.info(), &payload, &scope)?;
             assert_eq!(fix.clock.now_ms() - start, 2_000);
             assert_eq!(
                 fix.quota.enforcer().usage(&scope)?.logical_bytes,
@@ -389,7 +432,7 @@ fn streaming_and_staged_publication_paces_independently_of_buffer_and_feed_size(
             .publication()
             .unwrap()
             .put_object_once(&request, &mut Cursor::new(&payload))?;
-        assert_published(&fix, &info, &payload, &scope)?;
+        assert_published(&fix, info.info(), &payload, &scope)?;
         assert_eq!(fix.clock.now_ms() - start, 2_000);
     }
     Ok(())
@@ -445,5 +488,155 @@ fn file_stream_paces_to_eof_and_hard_quota_refusal_does_not_wait() -> Result<()>
     assert_eq!(fix.clock.now_ms(), start);
     assert_eq!(fix.quota.enforcer().reserved_bytes(&scope), 0);
     assert_eq!(fix.quota.hard_rejections_total(), 1);
+    Ok(())
+}
+
+#[test]
+fn real_rpc_upload_paces_then_releases_target_reservation_and_worker_on_expiry_or_cancel()
+-> Result<()> {
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let rate = 32 * 1024;
+    let payload = vec![0xAC; (3 * rate) as usize];
+    for cancel in [false, true] {
+        let mut rule = bw_quota("bucket:rpc-paced", 100, rate);
+        rule.limits.hard_bytes = 16 * rate;
+        let fix = fixture("rpc-paced", &[rule])?;
+        let scope = QuotaScope::bucket("rpc-paced");
+        let service = fix.quota.wrap_objects(fix.objects.clone());
+        let mut config = transport::ServerConfig::loopback(0, TOKEN);
+        config.max_workers = 1;
+        config.request_timeout = if cancel {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(1)
+        };
+        let server = transport::start_objects(config, service.clone(), 1)?;
+        let client = transport::ObjectClient::with_config(
+            transport::ClientConfig::new(server.address(), TOKEN),
+            1,
+        )?;
+        let start = fix.clock.now_ms();
+        let committed = client.put_object(
+            fix.dataset,
+            "paced",
+            &mut Cursor::new(&payload),
+            ObjectCondition::Missing,
+            b"",
+        )?;
+        assert_published(&fix, committed.info(), &payload, &scope)?;
+        assert_eq!(fix.clock.now_ms() - start, 2_000);
+
+        // The bucket is empty. Freeze refill and enter the actual RPC write's
+        // paced read with a hard quota reservation and its target lock held.
+        // In the cancellation case the client's deadline is much shorter than
+        // the server deadline and must reset the stream instead of parking a worker.
+        fix.clock.stalled.store(true, Ordering::Release);
+        let mut client_config = transport::ClientConfig::new(server.address(), TOKEN);
+        client_config.timeout = if cancel {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        };
+        let client = transport::ObjectClient::with_config(client_config, 1)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dataset = fix.dataset;
+        let input = payload.clone();
+        runtime.block_on(async {
+            let upload = tokio::task::spawn_blocking(move || {
+                client.put_object(
+                    dataset,
+                    "aborted",
+                    &mut Cursor::new(input),
+                    ObjectCondition::Missing,
+                    b"",
+                )
+            });
+            tokio::time::timeout(Duration::from_secs(2), fix.clock.waiting.notified())
+                .await
+                .unwrap();
+            assert!(fix.quota.object_targets.is_held(dataset, "aborted"));
+            assert!(fix.quota.enforcer().reserved_bytes(&scope) > 0);
+            assert!(matches!(
+                upload.await.unwrap(),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fix.quota.object_targets.is_held(dataset, "aborted")
+                    || fix.quota.enforcer().reserved_bytes(&scope) != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert!(matches!(
+            service.head_object(dataset, "aborted"),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            fix.quota.enforcer().usage(&scope)?.logical_bytes,
+            payload.len() as u64
+        );
+
+        // Retry the same target through the sole RPC worker: all three holds
+        // were released and the aborted upload never published.
+        fix.clock.stalled.store(false, Ordering::Release);
+        fix.clock.advance(1_000);
+        let client = transport::ObjectClient::with_config(
+            transport::ClientConfig::new(server.address(), TOKEN),
+            1,
+        )?;
+        let retry = client.put_object(
+            dataset,
+            "aborted",
+            &mut Cursor::new(&payload),
+            ObjectCondition::Missing,
+            b"",
+        )?;
+        assert_published(&fix, retry.info(), &payload, &scope)?;
+        server.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn actual_quota_staged_ingress_can_be_canceled_while_waiting_on_the_reactor() -> Result<()> {
+    let mut rule = bw_quota("bucket:stage-cancel", 100, 1_000);
+    rule.limits.hard_bytes = 10_000;
+    let fix = fixture("stage-cancel", &[rule])?;
+    let scope = QuotaScope::bucket("stage-cancel");
+    let service = fix.quota.wrap_objects(Arc::new(SizedObjects {
+        inner: fix.objects.clone(),
+        read_size: 1024,
+    }));
+    let Some(PutPreparation::Ingest(mut put)) =
+        service.clone().prepare_put(fix.dataset, "aborted", 3_000)?
+    else {
+        panic!("expected staged ingest");
+    };
+    fix.clock.stalled.store(true, Ordering::Release);
+    let control = UploadControl::new(Duration::from_secs(30), None);
+    let task_control = control.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let task = tokio::spawn(async move {
+            put.ingest(&[0xAC; 3_000], &task_control).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), fix.clock.waiting.notified()).await.unwrap();
+        assert_eq!(fix.quota.enforcer().reserved_bytes(&scope), 3_000);
+        control.fail(std::io::ErrorKind::ConnectionAborted);
+        assert!(matches!(task.await.unwrap(), Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::ConnectionAborted));
+    });
+    assert_eq!(fix.quota.enforcer().reserved_bytes(&scope), 0);
+    assert_eq!(fix.quota.enforcer().usage(&scope)?.logical_bytes, 0);
+    assert!(matches!(
+        service.head_object(fix.dataset, "aborted"),
+        Err(Error::NotFound)
+    ));
     Ok(())
 }

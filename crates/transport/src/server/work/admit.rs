@@ -269,9 +269,11 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
 
+        let control = contracts::upload::UploadControl::new(t, None);
+        let reader_control = control.clone();
         let (tx, rx) = mpsc::channel(4);
         let rdr = tokio::task::spawn_blocking(move || {
-            let (mut r, mut out) = (limits::InputReader::new(rx), Vec::new());
+            let (mut r, mut out) = (limits::InputReader::new(rx, reader_control), Vec::new());
             std::io::Read::read_to_end(&mut r, &mut out).unwrap();
             out
         });
@@ -280,6 +282,7 @@ mod tests {
             tx,
             64,
             t,
+            &control,
         )
         .await;
         assert_eq!(rdr.await.unwrap(), b"inline-pump");

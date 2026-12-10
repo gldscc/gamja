@@ -416,7 +416,7 @@ impl FilesIoPort for QuotaFilesPort {
             .quota
             .admit_known_write(self.dataset, &scopes, 0, 0)
             .map_err(Self::map_quota_err)?;
-        let (result, exceeded) = {
+        let (result, failure) = {
             let mut reader =
                 QuotaCountingReader::new(input, &self.quota, &scopes, &mut reservation, prev_size);
             let result = self.inner.replace_file(
@@ -427,7 +427,7 @@ impl FilesIoPort for QuotaFilesPort {
                 properties,
                 &mut reader,
             );
-            (result, reader.take_exceeded())
+            (result, reader.take_failure())
         };
         match result {
             Ok(attrs) => {
@@ -439,7 +439,7 @@ impl FilesIoPort for QuotaFilesPort {
                 );
                 Ok(attrs)
             }
-            Err(err) => Err(exceeded.map_or(err, Self::map_quota_err)),
+            Err(err) => Err(failure.map_or(err, Self::map_quota_err)),
         }
     }
 

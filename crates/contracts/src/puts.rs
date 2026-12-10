@@ -196,12 +196,18 @@ pub struct VerifiedPut {
 
 /// Incremental upload preparation state machine for streaming object ingest.
 ///
-/// Protocol handlers feed incoming body slices via [`PreparingPut::feed`] (CPU-only
-/// hashing/framing) and invoke [`PreparingPut::publish`] once length, digest, and
-/// protocol preconditions succeed, handing blocking durability work to a [`PutWorker`].
+/// Protocol handlers asynchronously admit incoming body slices via [`PreparingPut::ingest`],
+/// then perform CPU-only hashing/framing in the implementation. They invoke
+/// [`PreparingPut::publish`] once length, digest, and protocol preconditions succeed,
+/// handing blocking durability work to a [`PutWorker`].
 pub trait PreparingPut: Send {
-    /// CPU-only preparation while receiving the body.
-    fn feed(&mut self, bytes: &[u8]) -> Result<()>;
+    /// Async ingress boundary: await any bandwidth budget before CPU-only
+    /// preparation; implementations must not block the reactor.
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a crate::upload::UploadControl,
+    ) -> PutFuture<'a, ()>;
     /// Called only after length, digest and protocol checks have completed.
     fn publish<'a>(
         self: Box<Self>,

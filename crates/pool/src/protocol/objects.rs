@@ -429,8 +429,12 @@ struct ScopedPreparingPut {
 }
 
 impl contracts::puts::PreparingPut for ScopedPreparingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.body.feed(bytes)
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> contracts::puts::PutFuture<'a, ()> {
+        self.body.ingest(bytes, control)
     }
 
     fn publish<'a>(

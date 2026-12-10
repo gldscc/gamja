@@ -33,9 +33,16 @@ struct BufferingPut {
 }
 
 impl PreparingPut for BufferingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.body.extend_from_slice(bytes);
-        Ok(())
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            self.body.extend_from_slice(bytes);
+            Ok(())
+        })
     }
 
     fn publish<'a>(
@@ -141,6 +148,18 @@ fn prepare(
         _ => Err(Error::InvalidArgument(
             "staged backend must prepare an ingest put".into(),
         )),
+    }
+}
+
+fn feed(put: &mut dyn PreparingPut, bytes: &[u8]) -> Result<()> {
+    let control = contracts::upload::UploadControl::current();
+    let mut future = put.ingest(bytes, &control);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("unthrottled ingress unexpectedly pending"),
     }
 }
 
@@ -267,7 +286,7 @@ fn staged_put_revalidates_its_hold_against_the_active_quota_before_publish() -> 
 
     // Every byte is already held when the cap drops below the hold: publication fails closed.
     let mut lowered = prepare(&svc, ds, "lowered", 600)?;
-    lowered.feed(&[b'l'; 600])?;
+    feed(lowered.as_mut(), &[b'l'; 600])?;
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 600);
     set_hard(&fx, "bucket:staged", 500)?;
     assert!(is_exhausted(&publish(lowered, ObjectCondition::Missing)));
@@ -279,7 +298,7 @@ fn staged_put_revalidates_its_hold_against_the_active_quota_before_publish() -> 
     // another writer fills to 500 bytes, so the staged 600 bytes no longer fit.
     set_hard(&fx, "bucket:staged", HARD)?;
     let mut recreated = prepare(&svc, ds, "recreated", 600)?;
-    recreated.feed(&[b'r'; 600])?;
+    feed(recreated.as_mut(), &[b'r'; 600])?;
     fx.quota.sync_from_quotas(&[])?;
     set_hard(&fx, "bucket:staged", HARD)?;
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
@@ -292,7 +311,7 @@ fn staged_put_revalidates_its_hold_against_the_active_quota_before_publish() -> 
 
     // A staged put that still fits the active rule publishes and settles exactly.
     let mut fits = prepare(&svc, ds, "fits", 500)?;
-    fits.feed(&[b'f'; 500])?;
+    feed(fits.as_mut(), &[b'f'; 500])?;
     assert_eq!(publish(fits, ObjectCondition::Missing)?.size, 500);
     assert_eq!(fx.quota.enforcer().usage(&scope)?.logical_bytes, HARD);
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
@@ -423,7 +442,7 @@ fn staged_prepare_put_and_principal_tenant_scope_enforce_quota() -> Result<()> {
     // and updates BOTH bucket:staged and tenant:acme usage counters.
     let prep = with_shield_principal("acme", || svc.clone().prepare_put(ds, "big1", 200_000))?;
     if let Some(PutPreparation::Ingest(mut ingest)) = prep {
-        ingest.feed(&vec![b'z'; 200_000])?;
+        feed(ingest.as_mut(), &vec![b'z'; 200_000])?;
         let info = publish(ingest, ObjectCondition::Missing)?;
         assert_eq!(info.size, 200_000);
     } else {

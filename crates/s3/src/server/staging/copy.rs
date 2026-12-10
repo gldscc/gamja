@@ -12,7 +12,7 @@ use super::{PutBuffer, PutMemory, StagedBacking, StagedBody, reserve_buffered};
 use crate::{
     Gateway,
     object::{encode_meta, now, storage_error},
-    server::internal,
+    server::{internal, request::upload_error},
 };
 
 struct HashingLimitedWriter<'a, W: Write> {
@@ -65,6 +65,7 @@ impl<W: Write> Write for HashingLimitedWriter<'_, W> {
 struct IngestWriter<'a> {
     put: &'a mut dyn contracts::puts::PreparingPut,
     remaining: u64,
+    control: contracts::upload::UploadControl,
 }
 
 impl Write for IngestWriter<'_> {
@@ -72,9 +73,14 @@ impl Write for IngestWriter<'_> {
         if bytes.len() as u64 > self.remaining {
             return Err(std::io::Error::other("storage exceeded requested range"));
         }
-        self.put
-            .feed(bytes)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        // get_range invokes this writer on a blocking storage worker, never
+        // on the async reactor. Its request control also cancels detached copies.
+        tokio::runtime::Handle::current()
+            .block_on(self.control.run(self.put.ingest(bytes, &self.control)))?
+            .map_err(|err| match err {
+                model::Error::Io(err) => err,
+                other => std::io::Error::other(other.to_string()),
+            })?;
         self.remaining -= bytes.len() as u64;
         Ok(bytes.len())
     }
@@ -168,12 +174,13 @@ impl Gateway {
                         let mut ingest = IngestWriter {
                             put: put.as_mut(),
                             remaining: length,
+                            control: contracts::upload::UploadControl::current(),
                         };
                         let mut writer = HashingLimitedWriter::new(&mut ingest, length);
                         state
                             .storage
                             .get_range(&object, offset, length, &mut writer)
-                            .map_err(storage_error)?;
+                            .map_err(upload_error)?;
                         if writer.remaining != 0 {
                             return Err(s3s::s3_error!(
                                 InternalError,
@@ -280,11 +287,12 @@ impl Gateway {
                         let mut writer = IngestWriter {
                             put: put.as_mut(),
                             remaining: length,
+                            control: contracts::upload::UploadControl::current(),
                         };
                         state
                             .storage
                             .get_range(&source, 0, length, &mut writer)
-                            .map_err(storage_error)?;
+                            .map_err(upload_error)?;
                         if writer.remaining != 0 {
                             return Err(s3s::s3_error!(
                                 InternalError,
@@ -401,11 +409,22 @@ impl Gateway {
             Ok(hashes)
         });
 
+        let control =
+            crate::server::request::upload_control(self.state.config.limits.request_timeout);
+        let cancel = control.cancel_on_drop();
         let consumer = crate::server::storage_task(move || {
             let _permit = write_permit;
             let mut reader = receiver.into_reader();
-            let info = dest_service
-                .put_object(dest_dataset, &dest_key, &mut reader, condition, &metadata)
+            let info = control
+                .with_sync(|| {
+                    dest_service.put_object(
+                        dest_dataset,
+                        &dest_key,
+                        &mut reader,
+                        condition,
+                        &metadata,
+                    )
+                })
                 .map_err(storage_error)?
                 .into_info();
             if info.size != length {
@@ -418,6 +437,7 @@ impl Gateway {
         });
 
         let (prod_res, cons_res) = tokio::join!(producer, consumer);
+        cancel.disarm();
         let hashes = prod_res.map_err(|_| internal("copy producer task failed"))??;
         cons_res.map_err(|_| internal("copy consumer task failed"))??;
         Ok(hashes)

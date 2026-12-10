@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-object = []
+object = ["dep:tokio"]
 files = ["object", "dep:blake3"]
 block = []
 table = ["dep:base64"]
@@ -28,7 +28,7 @@ getrandom.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true
 bytes.workspace = true
-tokio = { workspace = true, features = ["sync", "time"], optional = true }
+tokio = { workspace = true, features = ["sync", "time", "macros"], optional = true }
 
 [dev-dependencies]
 toml.workspace = true

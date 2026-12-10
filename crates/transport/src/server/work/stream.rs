@@ -10,6 +10,7 @@ use crate::{
     wire,
 };
 use bytes::Bytes;
+use contracts::upload::UploadControl;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::Response;
 use model::{
@@ -39,11 +40,19 @@ pub(crate) async fn upload_class(
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };
+    let control = UploadControl::new(state.config.request_timeout, None);
+    let _cancel = control.cancel_on_drop();
+    let worker_control = control.clone();
     let (sender, receiver) = mpsc::channel(2);
     let task = tokio::task::spawn_blocking(move || {
         let _hold = &permit;
         model::io::with_class(permit.class, || {
-            dispatch(&mut limits::InputReader::new(receiver))
+            worker_control.with_sync(|| {
+                dispatch(&mut limits::InputReader::new(
+                    receiver,
+                    worker_control.clone(),
+                ))
+            })
         })
         .map_err(upload_error)
     });
@@ -52,7 +61,8 @@ pub(crate) async fn upload_class(
             body,
             sender,
             state.config.max_stream_bytes + prefix_limit as u64,
-            state.config.request_timeout
+            state.config.request_timeout,
+            &control,
         ),
         task
     );
@@ -204,13 +214,14 @@ fn upload_error(error: Error) -> Error {
         Error::Io(error) if error.kind() == io::ErrorKind::FileTooLarge => {
             Error::ResourceExhausted("upload exceeds RPC server stream limit".into())
         }
-        Error::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut
-            ) =>
-        {
+        Error::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
             Error::OutcomeUnknown("upload stream interrupted; query operation decision".into())
+        }
+        Error::Io(error) if error.kind() == io::ErrorKind::TimedOut => Error::OutcomeUnknown(
+            "upload stream deadline exceeded; query operation decision".into(),
+        ),
+        Error::Io(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+            Error::OutcomeUnknown("upload stream canceled; query operation decision".into())
         }
         error => error,
     }
@@ -243,5 +254,95 @@ impl Write for Output<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::pending, time::Duration};
+    use tokio::sync::{Semaphore, oneshot};
+
+    fn state(timeout: Duration) -> Arc<ServerState> {
+        let mut config = crate::ServerConfig::loopback(0, "0123456789abcdef0123456789abcdef");
+        config.request_timeout = timeout;
+        config.max_workers = 1;
+        Arc::new(ServerState {
+            config,
+            workers: Arc::new(Semaphore::new(1)),
+            services: crate::MultiplexServices::default(),
+            authorization: None,
+            catalog_leases: Arc::default(),
+            rpc_metrics: crate::RpcMetrics::new(),
+            keep_alive: false,
+            block_checkpoint: None,
+            attachment_recovery: None,
+            block_ready: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn paced_upload_expiry_and_request_drop_release_the_worker() {
+        for cancel in [false, true] {
+            let state = state(if cancel {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(1)
+            });
+            let request_state = state.clone();
+            let (started, ready) = oneshot::channel();
+            let (finished, result) = oneshot::channel();
+            let request = tokio::spawn(async move {
+                upload_class(
+                    InboundBody::Inline(Some(Bytes::from_static(b"body"))),
+                    &request_state,
+                    Class::S3,
+                    0,
+                    move |input| {
+                        input.read_exact(&mut [0; 1])?;
+                        let control = UploadControl::current();
+                        started.send(()).unwrap();
+                        let error = tokio::runtime::Handle::current()
+                            .block_on(control.run(pending::<()>()))
+                            .unwrap_err();
+                        finished.send(error.kind()).unwrap();
+                        Err(error.into())
+                    },
+                )
+                .await
+            });
+            ready.await.unwrap();
+            assert_eq!(state.workers.available_permits(), 0);
+            if cancel {
+                request.abort();
+                assert!(request.await.unwrap_err().is_cancelled());
+            } else {
+                let response = request.await.unwrap();
+                assert_eq!(
+                    response.status().as_u16(),
+                    model::ErrorKind::OutcomeUnknown.rpc_status()
+                );
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), result)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                if cancel {
+                    io::ErrorKind::ConnectionAborted
+                } else {
+                    io::ErrorKind::TimedOut
+                },
+            );
+            let permit = tokio::time::timeout(
+                Duration::from_secs(2),
+                state.workers.clone().acquire_owned(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(permit);
+            assert_eq!(state.workers.available_permits(), 1);
+        }
     }
 }

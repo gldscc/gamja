@@ -34,6 +34,8 @@ use contracts::{
     ObjectService,
     containers::{Directory, Kind as ContainerKind},
     files::FilesPort,
+    puts::PutFuture,
+    upload::UploadControl,
 };
 use model::{
     DatasetId,
@@ -53,22 +55,23 @@ use std::{
 pub(super) const QUOTA_HARD_LIMIT_MSG: &str = "tenant quota hard_bytes exceeded";
 pub(super) const QUOTA_RATE_LIMIT_MSG: &str = "tenant quota rate limit exceeded";
 
-/// Clock plus the blocking wait required by the synchronous Read/PreparingPut ports.
+/// Clock and wait adapters used by the same bandwidth-grant state machine.
 trait PacingClock: Clock {
     fn wait(&self, delay: Duration);
+    fn wait_async<'a>(&'a self, delay: Duration, control: &'a UploadControl) -> PutFuture<'a, ()>;
 }
 
 impl PacingClock for SystemClock {
-    #[allow(clippy::disallowed_methods)] // Synchronous upload ports require blocking backpressure.
+    #[allow(clippy::disallowed_methods)] // The synchronous Read port runs off the reactor.
     fn wait(&self, delay: Duration) {
-        // PreparingPut::feed may also run in a multi-thread Tokio runtime. Hand the
-        // reactor thread back to Tokio before performing a synchronous wait.
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| std::thread::sleep(delay))
-            }
-            _ => std::thread::sleep(delay),
-        }
+        std::thread::sleep(delay);
+    }
+
+    fn wait_async<'a>(&'a self, delay: Duration, control: &'a UploadControl) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.run(tokio::time::sleep(delay)).await?;
+            Ok(())
+        })
     }
 }
 

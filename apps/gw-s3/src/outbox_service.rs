@@ -29,8 +29,12 @@ struct OutboxPreparingPut {
 }
 
 impl PreparingPut for OutboxPreparingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.inner.feed(bytes)
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        self.inner.ingest(bytes, control)
     }
 
     fn publish<'a>(

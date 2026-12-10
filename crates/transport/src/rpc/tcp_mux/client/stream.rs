@@ -22,33 +22,40 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// RAII guard removing `stream_id` from `in_flight` across normal returns, early drops, and panics.
+/// On a dropped request, remove its queued upload frames and send the existing
+/// reset frame. A received FIN has already removed the entry; only a still
+/// running uploader needs a reset in that case.
 struct InFlightGuard {
     stream_id: u32,
     inner: Arc<TcpMuxInner>,
+    qos: QosTier,
+    opcode: u8,
+    upload: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl InFlightGuard {
-    fn new(stream_id: u32, inner: Arc<TcpMuxInner>) -> Self {
-        Self { stream_id, inner }
+    fn new(stream_id: u32, inner: Arc<TcpMuxInner>, qos: QosTier, opcode: u8) -> Self {
+        Self {
+            stream_id,
+            inner,
+            qos,
+            opcode,
+            upload: None,
+        }
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.inner
-            .shard_for(self.stream_id)
-            .lock()
-            .remove(&self.stream_id);
-    }
-}
-
-/// RAII wrapper aborting a spawned `tokio::task::JoinHandle` on drop.
-struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDropHandle<T> {
-    fn drop(&mut self) {
-        self.0.abort();
+        let unfinished = self.upload.take().is_some_and(|upload| {
+            let unfinished = !upload.is_finished();
+            upload.abort();
+            unfinished
+        });
+        let mut map = self.inner.shard_for(self.stream_id).lock();
+        if map.remove(&self.stream_id).is_some() || unfinished {
+            reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
+        }
     }
 }
 
@@ -79,9 +86,9 @@ pub(super) async fn execute(
             },
         );
     }
-    let guard = InFlightGuard::new(stream_id, inner.clone());
+    let mut guard = InFlightGuard::new(stream_id, inner.clone(), qos, opcode);
 
-    let upload_guard = send_request(
+    guard.upload = send_request(
         inner,
         stream_id,
         opcode,
@@ -110,7 +117,6 @@ pub(super) async fn execute(
             spawn_response_pump(PumpCtx {
                 inner: inner.clone(),
                 guard,
-                upload_guard,
                 stream_id,
                 isolated,
                 resp_rx,
@@ -125,7 +131,6 @@ pub(super) async fn execute(
 struct PumpCtx {
     inner: Arc<TcpMuxInner>,
     guard: InFlightGuard,
-    upload_guard: Option<AbortOnDropHandle<()>>,
     stream_id: u32,
     isolated: Arc<AtomicU8>,
     resp_rx: mpsc::Receiver<Result<(FrameHeader, Bytes)>>,
@@ -138,7 +143,6 @@ fn spawn_response_pump(mut ctx: PumpCtx) {
     tokio::spawn(async move {
         let _lifetime_token = lifetime_token;
         let _guard = ctx.guard;
-        let _upload_guard = ctx.upload_guard;
         loop {
             let next = tokio::select! {
                 _ = ctx.tx.closed() => return,
@@ -203,7 +207,7 @@ async fn send_request(
     head_bytes: Bytes,
     upload_rx: Option<mpsc::Receiver<Result<Bytes>>>,
     inline_body: Option<Bytes>,
-) -> Result<Option<AbortOnDropHandle<()>>> {
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if let Some(mut rx) = upload_rx {
         let (first_parts, overflow, eof) = next_upload_first_frame(
             qos,
@@ -233,7 +237,13 @@ async fn send_request(
                             0,
                             inner.credit_gate.window_units(),
                         ) {
-                            let _ = inner.sched.push(qos, FrameParts::empty(fin_err));
+                            push_upload_frame(
+                                &inner,
+                                qos,
+                                opcode,
+                                stream_id,
+                                FrameParts::empty(fin_err),
+                            );
                         }
                         return;
                     };
@@ -249,10 +259,10 @@ async fn send_request(
                     0,
                     inner.credit_gate.window_units(),
                 ) {
-                    let _ = inner.sched.push(qos, FrameParts::empty(fin));
+                    push_upload_frame(&inner, qos, opcode, stream_id, FrameParts::empty(fin));
                 }
             });
-            return Ok(Some(AbortOnDropHandle(handle)));
+            return Ok(Some(handle));
         }
         return Ok(None);
     }
@@ -295,35 +305,68 @@ fn push_upload_chunk(
         ) else {
             return false;
         };
-        if inner
-            .sched
-            .push(qos, FrameParts::single(hdr, chunk.slice(offset..end)))
-            .is_err()
-        {
-            if let Ok(fin_err) = FrameHeader::new(
-                qos,
-                FLAG_FIN | FLAG_ERROR,
-                opcode,
-                stream_id,
-                0,
-                inner.credit_gate.window_units(),
-            ) {
-                let _ = inner
-                    .sched
-                    .push_reset_replacing(qos, FrameParts::empty(fin_err), |f| {
-                        f.header.stream_id == stream_id
-                    });
-            }
-            if let Some(entry) = inner.shard_for(stream_id).lock().remove(&stream_id) {
-                let _ = entry.tx.try_send(Err(Error::ResourceExhausted(
-                    "GJRPC01 outbound upload queue exhausted".into(),
-                )));
-            }
+        if !push_upload_frame(
+            inner,
+            qos,
+            opcode,
+            stream_id,
+            FrameParts::single(hdr, chunk.slice(offset..end)),
+        ) {
             return false;
         }
         offset = end;
     }
     true
+}
+
+/// Serialize a producer's enqueue with cancellation so no data can be
+/// appended after a reset that discarded the stream's queued frames.
+fn push_upload_frame(
+    inner: &TcpMuxInner,
+    qos: QosTier,
+    opcode: u8,
+    stream_id: u32,
+    parts: FrameParts,
+) -> bool {
+    let mut map = inner.shard_for(stream_id).lock();
+    if !map.contains_key(&stream_id) {
+        return false;
+    }
+    if inner.sched.push(qos, parts).is_ok() {
+        return true;
+    }
+    reset_upload(inner, qos, opcode, stream_id);
+    if let Some(entry) = map.remove(&stream_id) {
+        let _ = entry.tx.try_send(Err(Error::ResourceExhausted(
+            "GJRPC01 outbound upload queue exhausted".into(),
+        )));
+    }
+    false
+}
+
+fn reset_upload(inner: &TcpMuxInner, qos: QosTier, opcode: u8, stream_id: u32) {
+    let Ok(reset) = FrameHeader::new(
+        qos,
+        FLAG_FIN | FLAG_ERROR,
+        opcode,
+        stream_id,
+        0,
+        inner.credit_gate.window_units(),
+    ) else {
+        inner.sched.close();
+        return;
+    };
+    if inner
+        .sched
+        .push_reset_replacing(qos, FrameParts::empty(reset), |f| {
+            f.header.stream_id == stream_id
+        })
+        .is_err()
+    {
+        // Reset headroom is bounded. When no reset fits, closing the
+        // connection is the only way to cancel the server-side request.
+        inner.sched.close();
+    }
 }
 
 async fn send_terminal_error(tx: &mpsc::Sender<Result<Bytes>>, err: Error, timeout: Duration) {

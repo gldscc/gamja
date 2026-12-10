@@ -55,19 +55,28 @@ struct QuotaPreparingPut {
 }
 
 impl PreparingPut for QuotaPreparingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        let next = self.fed_bytes.saturating_add(bytes.len() as u64);
-        let scopes = self.quota.active_scopes(&self.candidates);
-        self.quota.grow_reservation(
-            &mut self.reservation,
-            &scopes,
-            next.saturating_sub(self.prev_size),
-        )?;
-        self.quota
-            .pace_stream_bandwidth(&scopes, bytes.len() as u64);
-        self.inner.feed(bytes)?;
-        self.fed_bytes = next;
-        Ok(())
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            let next = self.fed_bytes.saturating_add(bytes.len() as u64);
+            let scopes = self.quota.active_scopes(&self.candidates);
+            self.quota.grow_reservation(
+                &mut self.reservation,
+                &scopes,
+                next.saturating_sub(self.prev_size),
+            )?;
+            self.quota
+                .pace_staged_bandwidth(&scopes, bytes.len() as u64, control)
+                .await?;
+            self.inner.ingest(bytes, control).await?;
+            self.fed_bytes = next;
+            control.progress()?;
+            Ok(())
+        })
     }
 
     fn publish<'a>(
@@ -184,7 +193,7 @@ impl QuotaObjectService {
         prev_size: u64,
         reservation: QuotaReservation,
         result: Result<model::PutOutcome>,
-        exceeded: Option<Error>,
+        failure: Option<Error>,
     ) -> Result<model::PutOutcome> {
         match result {
             Ok(info) => {
@@ -198,7 +207,7 @@ impl QuotaObjectService {
                 }
                 Ok(info)
             }
-            Err(err) => Err(exceeded.unwrap_or(err)),
+            Err(err) => Err(failure.unwrap_or(err)),
         }
     }
 }
@@ -235,15 +244,15 @@ impl ObjectService for QuotaObjectService {
             return Ok(info);
         }
         let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
-        let (result, exceeded) = {
+        let (result, failure) = {
             let mut reader =
                 QuotaCountingReader::new(input, &self.quota, &scopes, &mut reservation, prev_size);
             let result = self
                 .inner
                 .put_object(dataset, key, &mut reader, condition, metadata);
-            (result, reader.take_exceeded())
+            (result, reader.take_failure())
         };
-        self.commit_streamed(dataset, &scopes, prev_size, reservation, result, exceeded)
+        self.commit_streamed(dataset, &scopes, prev_size, reservation, result, failure)
     }
 
     fn prepare_put(
@@ -490,13 +499,13 @@ impl ObjectPublication for QuotaObjectService {
             return Ok(info);
         }
         let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
-        let (result, exceeded) = {
+        let (result, failure) = {
             let mut reader =
                 QuotaCountingReader::new(input, &self.quota, &scopes, &mut reservation, prev_size);
             let result = pub_svc.put_object_once(request, &mut reader);
-            (result, reader.take_exceeded())
+            (result, reader.take_failure())
         };
-        self.commit_streamed(dataset, &scopes, prev_size, reservation, result, exceeded)
+        self.commit_streamed(dataset, &scopes, prev_size, reservation, result, failure)
     }
 }
 

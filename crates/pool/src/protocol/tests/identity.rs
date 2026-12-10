@@ -124,8 +124,15 @@ impl Forger {
 struct ForgedIngest(ObjectInfo);
 
 impl PreparingPut for ForgedIngest {
-    fn feed(&mut self, _: &[u8]) -> Result<()> {
-        Ok(())
+    fn ingest<'a>(
+        &'a mut self,
+        _: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            Ok(())
+        })
     }
     fn publish<'a>(
         self: Box<Self>,

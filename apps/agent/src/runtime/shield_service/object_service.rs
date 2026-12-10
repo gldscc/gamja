@@ -55,13 +55,17 @@ struct ShieldPreparingPut {
 }
 
 impl PreparingPut for ShieldPreparingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
         if self.magic_len < self.magic.len() && !bytes.is_empty() {
             let take = (self.magic.len() - self.magic_len).min(bytes.len());
             self.magic[self.magic_len..self.magic_len + take].copy_from_slice(&bytes[..take]);
             self.magic_len += take;
         }
-        self.inner.feed(bytes)
+        self.inner.ingest(bytes, control)
     }
 
     fn publish<'a>(

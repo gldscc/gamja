@@ -250,11 +250,18 @@ async fn serve_quic_stream(
         remote_addr: None,
         body,
     };
-    let response = dispatch::handle_rpc(rpc_req, state).await;
+    // A reset of the response side cancels the request even when all upload
+    // bytes have already been queued and the storage consumer is still pacing.
+    let response = tokio::select! {
+        _ = send.stopped() => None,
+        response = dispatch::handle_rpc(rpc_req, state) => Some(response),
+    };
     if let Some(h) = pump_handle {
         h.abort();
     }
-    let _ = write_quic_response(&mut send, &first_hdr, response, &credit_gate).await;
+    if let Some(response) = response {
+        let _ = write_quic_response(&mut send, &first_hdr, response, &credit_gate).await;
+    }
 }
 
 async fn write_quic_response(

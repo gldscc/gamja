@@ -239,13 +239,18 @@ async fn handle_http_request(
             call.await
         }
     });
-    let response = match Box::pin(tokio::time::timeout_at(token.at, async {
-        if let Some(io) = request_io {
-            request::IO.scope(io, work).await
-        } else {
-            work.await
-        }
-    }))
+    let upload = contracts::upload::UploadControl::new(runtime.timeout, Some(token.at));
+    let _cancel_upload = upload.cancel_on_drop();
+    let response = match Box::pin(tokio::time::timeout_at(
+        token.at,
+        request::UPLOAD.scope(upload, async {
+            if let Some(io) = request_io {
+                request::IO.scope(io, work).await
+            } else {
+                work.await
+            }
+        }),
+    ))
     .await
     {
         Ok(response) => response,
