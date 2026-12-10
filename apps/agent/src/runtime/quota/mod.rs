@@ -8,6 +8,8 @@
 mod files_port;
 mod ledger;
 mod object_service;
+#[cfg(test)]
+mod pacing_tests;
 mod policy;
 #[cfg(test)]
 mod reservation_tests;
@@ -32,8 +34,13 @@ use contracts::{
     ObjectService,
     containers::{Directory, Kind as ContainerKind},
     files::FilesPort,
+    puts::PutFuture,
+    upload::UploadControl,
 };
-use model::DatasetId;
+use model::{
+    DatasetId,
+    time::{Clock, SystemClock},
+};
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, QuotaEnforcer};
 use std::{
@@ -42,16 +49,38 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 pub(super) const QUOTA_HARD_LIMIT_MSG: &str = "tenant quota hard_bytes exceeded";
 pub(super) const QUOTA_RATE_LIMIT_MSG: &str = "tenant quota rate limit exceeded";
+
+/// Clock and wait adapters used by the same bandwidth-grant state machine.
+trait PacingClock: Clock {
+    fn wait(&self, delay: Duration);
+    fn wait_async<'a>(&'a self, delay: Duration, control: &'a UploadControl) -> PutFuture<'a, ()>;
+}
+
+impl PacingClock for SystemClock {
+    #[allow(clippy::disallowed_methods)] // The synchronous Read port runs off the reactor.
+    fn wait(&self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+
+    fn wait_async<'a>(&'a self, delay: Duration, control: &'a UploadControl) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.run(tokio::time::sleep(delay)).await?;
+            Ok(())
+        })
+    }
+}
 
 /// Agent-local data-plane quota runtime backed by [`pool::QuotaEnforcer`] and [`MicroStoreRouter`].
 pub struct AgentQuotaRuntime {
     pub(super) enforcer: Arc<QuotaEnforcer>,
     pub(super) router: Arc<MicroStoreRouter>,
     pub(super) catalog: Arc<Catalog>,
+    clock: Arc<dyn PacingClock>,
     pub(super) bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     pub(super) share_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     pub(super) cache_write: Mutex<()>,
@@ -66,6 +95,14 @@ pub struct AgentQuotaRuntime {
 
 impl AgentQuotaRuntime {
     pub fn new(router: Arc<MicroStoreRouter>, catalog: Arc<Catalog>) -> Self {
+        Self::with_clock(router, catalog, Arc::new(SystemClock))
+    }
+
+    fn with_clock(
+        router: Arc<MicroStoreRouter>,
+        catalog: Arc<Catalog>,
+        clock: Arc<dyn PacingClock>,
+    ) -> Self {
         let mut initial_buckets = BTreeMap::new();
         if let Ok(entries) = catalog.containers(ContainerKind::Bucket) {
             for entry in entries {
@@ -83,6 +120,7 @@ impl AgentQuotaRuntime {
             enforcer: Arc::new(QuotaEnforcer::new()),
             router,
             catalog,
+            clock,
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
             share_cache: ArcSwap::from_pointee(initial_shares),
             cache_write: Mutex::new(()),
@@ -93,6 +131,11 @@ impl AgentQuotaRuntime {
             hard_rejections_total: AtomicU64::new(0),
             last_sync_ok_ms: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
     }
 
     pub fn enforcer(&self) -> &Arc<QuotaEnforcer> {

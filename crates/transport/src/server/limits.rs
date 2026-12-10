@@ -1,10 +1,11 @@
 use bytes::Bytes;
+use contracts::upload::UploadControl;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use std::time::Duration;
 use streaming::http::BodyReadError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) const HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const HEADER_COUNT: usize = 16;
@@ -16,10 +17,38 @@ pub(crate) enum InboundBody {
         declared_len: Option<u64>,
         rx: mpsc::Receiver<Result<Bytes>>,
         eof: bool,
+        upload: watch::Sender<Option<UploadControl>>,
     },
 }
 
 impl InboundBody {
+    /// The mux reader observes the upload lifetime as soon as streaming work is admitted.
+    /// Buffered requests never install a streaming lifetime.
+    pub(crate) fn mux(
+        declared_len: Option<u64>,
+        rx: mpsc::Receiver<Result<Bytes>>,
+        eof: bool,
+    ) -> (Self, watch::Receiver<Option<UploadControl>>) {
+        let (upload, ingress) = watch::channel(None);
+        (
+            Self::Mux {
+                declared_len,
+                rx,
+                eof,
+                upload,
+            },
+            ingress,
+        )
+    }
+
+    pub(crate) fn upload_control(&self, timeout: Duration) -> UploadControl {
+        let control = UploadControl::new(timeout, None);
+        if let Self::Mux { upload, .. } = self {
+            upload.send_replace(Some(control.clone()));
+        }
+        control
+    }
+
     pub(crate) fn is_end_stream(&self) -> bool {
         match self {
             Self::Hyper(body) => body.is_end_stream(),
@@ -199,7 +228,6 @@ fn append_bounded_chunk(
 pub(crate) enum Input {
     Data(Bytes),
     End,
-    Failed(std::io::ErrorKind),
 }
 
 pub(crate) struct InputReader {
@@ -207,34 +235,36 @@ pub(crate) struct InputReader {
     current: Bytes,
     position: usize,
     ended: bool,
+    control: UploadControl,
 }
 
 impl InputReader {
-    pub fn new(receiver: mpsc::Receiver<Input>) -> Self {
+    pub fn new(receiver: mpsc::Receiver<Input>, control: UploadControl) -> Self {
         Self {
             receiver,
             current: Bytes::new(),
             position: 0,
             ended: false,
+            control,
         }
     }
 }
 
 impl std::io::Read for InputReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.control.check()?;
         if buffer.is_empty() {
             return Ok(0);
         }
         while self.position == self.current.len() && !self.ended {
-            match self.receiver.blocking_recv() {
+            let input = self.receiver.blocking_recv();
+            self.control.check()?;
+            match input {
                 Some(Input::Data(bytes)) => {
                     self.current = bytes;
                     self.position = 0
                 }
                 Some(Input::End) => self.ended = true,
-                Some(Input::Failed(kind)) => {
-                    return Err(std::io::Error::new(kind, "RPC upload body failed"));
-                }
                 None => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -246,99 +276,107 @@ impl std::io::Read for InputReader {
         let count = buffer.len().min(self.current.len() - self.position);
         buffer[..count].copy_from_slice(&self.current[self.position..self.position + count]);
         self.position += count;
+        if count != 0 {
+            self.control.progress()?;
+        }
         Ok(count)
     }
 }
 
+/// Charge only time spent awaiting ingress against the body-read budget. Queue
+/// backpressure is governed by the same progress deadline used by the paced
+/// consumer. A failed or dropped pump signals the reader out of band.
 pub(crate) async fn pump(
     mut body: InboundBody,
     sender: mpsc::Sender<Input>,
     limit: u64,
     timeout: Duration,
+    control: &UploadControl,
 ) {
-    if let InboundBody::Inline(slot) = &mut body {
-        if let Some(bytes) = slot.take()
-            && !bytes.is_empty()
-        {
-            if bytes.len() as u64 > limit {
-                let _ = sender
-                    .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
-                    .await;
-                return;
-            }
-            let mut offset = 0usize;
-            while offset < bytes.len() {
-                let end = (offset + crate::wire::FRAME_BYTES).min(bytes.len());
-                if sender
-                    .send(Input::Data(bytes.slice(offset..end)))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                offset = end;
-            }
-        }
-        let _ = sender.send(Input::End).await;
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
+    use std::io::ErrorKind;
+    let inline = matches!(body, InboundBody::Inline(_));
+    let mut body_budget = timeout;
     let mut received = 0u64;
     loop {
-        let chunk = tokio::time::timeout_at(deadline, body.next_chunk()).await;
-        match chunk {
-            Err(_) => {
-                let _ = sender
-                    .send(Input::Failed(std::io::ErrorKind::TimedOut))
-                    .await;
+        // Don't start charging network time until the downstream queue has room.
+        let reservation = match control.run(sender.reserve()).await {
+            Ok(Ok(reservation)) => reservation,
+            Ok(Err(_)) => return,
+            Err(err) => {
+                control.fail(err.kind());
                 return;
             }
-            Ok(None) => {
-                let _ = sender.send(Input::End).await;
+        };
+        let started = tokio::time::Instant::now();
+        let chunk = control
+            .run(tokio::time::timeout(body_budget, body.next_chunk()))
+            .await;
+        body_budget = body_budget.saturating_sub(started.elapsed());
+        let bytes = match chunk {
+            Err(err) => {
+                control.fail(err.kind());
                 return;
             }
-            Ok(Some(Err(Error::ResourceExhausted(_)))) => {
-                let _ = sender
-                    .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
-                    .await;
+            Ok(Err(_)) => {
+                control.fail(ErrorKind::TimedOut);
                 return;
             }
-            Ok(Some(Err(Error::OutcomeUnknown(_)))) => {
-                let _ = sender
-                    .send(Input::Failed(std::io::ErrorKind::TimedOut))
-                    .await;
+            Ok(Ok(None)) => {
+                reservation.send(Input::End);
                 return;
             }
-            Ok(Some(Err(_))) => {
-                let _ = sender
-                    .send(Input::Failed(std::io::ErrorKind::UnexpectedEof))
-                    .await;
-                return;
-            }
-            Ok(Some(Ok(bytes))) => {
-                received = match received.checked_add(bytes.len() as u64) {
-                    Some(n) if n <= limit => n,
-                    _ => {
-                        let _ = sender
-                            .send(Input::Failed(std::io::ErrorKind::FileTooLarge))
-                            .await;
-                        return;
-                    }
+            Ok(Ok(Some(Err(err)))) => {
+                let kind = match err {
+                    Error::ResourceExhausted(_) => ErrorKind::FileTooLarge,
+                    Error::OutcomeUnknown(_) => ErrorKind::TimedOut,
+                    _ => ErrorKind::UnexpectedEof,
                 };
-                for chunk in bytes.chunks(crate::wire::FRAME_BYTES) {
-                    if sender
-                        .send(Input::Data(Bytes::copy_from_slice(chunk)))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                control.fail(kind);
+                return;
+            }
+            Ok(Ok(Some(Ok(bytes)))) => bytes,
+        };
+        received = match received.checked_add(bytes.len() as u64) {
+            Some(n) if n <= limit => n,
+            _ => {
+                control.fail(ErrorKind::FileTooLarge);
+                return;
+            }
+        };
+        if let Err(err) = control.progress() {
+            control.fail(err.kind());
+            return;
+        }
+        let mut offset = 0;
+        if !bytes.is_empty() {
+            offset = bytes.len().min(crate::wire::FRAME_BYTES);
+            let frame = if inline {
+                bytes.slice(..offset)
+            } else {
+                Bytes::copy_from_slice(&bytes[..offset])
+            };
+            reservation.send(Input::Data(frame));
+        } else {
+            drop(reservation);
+        }
+        while offset < bytes.len() {
+            let end = (offset + crate::wire::FRAME_BYTES).min(bytes.len());
+            let frame = if inline {
+                bytes.slice(offset..end)
+            } else {
+                Bytes::copy_from_slice(&bytes[offset..end])
+            };
+            match control.run(sender.send(Input::Data(frame))).await {
+                Ok(Ok(())) => offset = end,
+                Ok(Err(_)) => return,
+                Err(err) => {
+                    control.fail(err.kind());
+                    return;
                 }
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,14 +384,65 @@ mod tests {
 
     fn mux(declared_len: Option<u64>) -> (mpsc::Sender<Result<Bytes>>, InboundBody) {
         let (tx, rx) = mpsc::channel(4);
-        (
-            tx,
-            InboundBody::Mux {
-                declared_len,
-                rx,
-                eof: false,
-            },
-        )
+        (tx, InboundBody::mux(declared_len, rx, false).0)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_queue_backpressure_does_not_consume_the_transport_body_budget() {
+        let timeout = Duration::from_secs(10);
+        let control = UploadControl::new(timeout, None);
+        let (tx, body) = mux(None);
+        for part in [b"one", b"two", b"end"] {
+            tx.send(Ok(Bytes::from_static(part))).await.unwrap();
+        }
+        drop(tx);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let task_control = control.clone();
+        let pump_task =
+            tokio::spawn(async move { pump(body, sender, 64, timeout, &task_control).await });
+        tokio::task::yield_now().await;
+        assert_eq!(receiver.len(), 1);
+        // The first frame remains queued while the storage consumer receives
+        // incremental bandwidth grants. More wall time passes than the entire
+        // network body budget, but no read is pending on the wire.
+        for _ in 0..4 {
+            tokio::time::advance(timeout / 2).await;
+            control.progress().unwrap();
+        }
+        for expected in [b"one", b"two", b"end"] {
+            let Some(Input::Data(data)) = receiver.recv().await else {
+                panic!("paced upload dropped data");
+            };
+            assert_eq!(data.as_ref(), expected);
+            control.progress().unwrap();
+        }
+        assert!(matches!(receiver.recv().await, Some(Input::End)));
+        pump_task.await.unwrap();
+        control.check().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_queued_send_expires_out_of_band() {
+        let timeout = Duration::from_secs(10);
+        let control = UploadControl::new(timeout, None);
+        let (tx, body) = mux(None);
+        tx.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"second"))).await.unwrap();
+        drop(tx);
+        let (sender, receiver) = mpsc::channel(1);
+        let task_control = control.clone();
+        let pump_task =
+            tokio::spawn(async move { pump(body, sender, 64, timeout, &task_control).await });
+        tokio::task::yield_now().await;
+        assert_eq!(receiver.len(), 1);
+        tokio::time::advance(timeout + Duration::from_millis(1)).await;
+        pump_task.await.unwrap();
+        assert_eq!(
+            control.check().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        // The error is visible even while a data frame occupies the entire queue.
+        assert_eq!(receiver.len(), 1);
     }
 
     #[tokio::test]

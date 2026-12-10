@@ -69,6 +69,8 @@ pub mod shard;
 mod shared_ids;
 #[cfg(feature = "control")]
 pub mod shield;
+#[cfg(feature = "object")]
+pub mod upload;
 #[cfg(feature = "control")]
 pub use shield::types as security_shield;
 pub mod slab;

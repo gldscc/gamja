@@ -98,8 +98,12 @@ struct AdmittedPut {
 }
 
 impl PreparingPut for AdmittedPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.body.feed(bytes)
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        self.body.ingest(bytes, control)
     }
 
     fn publish<'a>(

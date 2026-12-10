@@ -96,9 +96,16 @@ struct StubStorage {
 struct CapturePrepare(Arc<Mutex<Vec<u8>>>);
 
 impl PreparingPut for CapturePrepare {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.0.lock().extend_from_slice(bytes);
-        Ok(())
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            self.0.lock().extend_from_slice(bytes);
+            Ok(())
+        })
     }
 
     fn publish<'a>(

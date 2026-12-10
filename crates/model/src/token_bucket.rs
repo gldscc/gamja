@@ -80,7 +80,10 @@ impl fmt::Debug for AtomicTokenBucket {
 }
 
 impl AtomicTokenBucket {
-    /// Creates a lock-free token bucket starting full at `burst = rate_per_sec` tokens.
+    /// Creates a lock-free token bucket starting full at a 1-second burst (`burst = rate_per_sec`).
+    ///
+    /// Use [`Self::try_consume_with_debt`] when single supported charges larger than `burst` must
+    /// still make finite progress via refill debt instead of failing permanently.
     pub fn new(rate_per_sec: u64, initial_now_ms: u64) -> Result<Self> {
         Self::with_burst(rate_per_sec, rate_per_sec, initial_now_ms)
     }
@@ -236,6 +239,14 @@ impl AtomicTokenBucket {
         self.refill_at(self.current_ms());
     }
 
+    #[inline]
+    fn retry_after_for_deficit(&self, required_milli: i128, cur_milli: i64) -> u64 {
+        let deficit_milli = (required_milli - i128::from(cur_milli)) as u128;
+        u64::try_from(deficit_milli.div_ceil(u128::from(self.rate_per_sec)))
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
     /// Refills up to `now_ms`, then atomically attempts to consume `units` tokens without debt.
     pub fn try_consume(&self, units: u64, now_ms: u64) -> RateLimitDecision {
         if units == 0 {
@@ -253,12 +264,9 @@ impl AtomicTokenBucket {
         let mut cur = self.milli_tokens.load(Ordering::Acquire);
         loop {
             if i128::from(cur) < cost_milli {
-                let deficit_milli = (cost_milli - i128::from(cur)) as u128;
-                let retry_after_ms =
-                    u64::try_from(deficit_milli.div_ceil(u128::from(self.rate_per_sec)))
-                        .unwrap_or(u64::MAX)
-                        .max(1);
-                return RateLimitDecision::Throttled { retry_after_ms };
+                return RateLimitDecision::Throttled {
+                    retry_after_ms: self.retry_after_for_deficit(cost_milli, cur),
+                };
             }
             let next = (i128::from(cur) - cost_milli) as i64;
             match self.milli_tokens.compare_exchange_weak(
@@ -270,6 +278,62 @@ impl AtomicTokenBucket {
                 Ok(_) => return RateLimitDecision::Allow,
                 Err(observed) => cur = observed,
             }
+        }
+    }
+
+    /// Refills up to `now_ms`, then atomically attempts to consume `units` tokens, permitting a
+    /// single charge larger than `burst` once the bucket has refilled to full burst and recording
+    /// any overshoot as negative refill debt.
+    ///
+    /// Unlike [`Self::try_consume`], `retry_after_ms` is always finite for supported charges so
+    /// writes larger than `burst` make finite progress at `rate_per_sec`.
+    pub fn try_consume_with_debt(&self, units: u64, now_ms: u64) -> RateLimitDecision {
+        self.refill_at(now_ms);
+        if units == 0 {
+            return RateLimitDecision::Allow;
+        }
+        let cost_milli = i128::from(units).saturating_mul(i128::from(MILLI_PER_TOKEN));
+        let max_i128 = i128::from(self.max_milli_tokens);
+        let required_milli = cost_milli.min(max_i128);
+        let min_i128 = i128::from(i64::MIN);
+        let mut cur = self.milli_tokens.load(Ordering::Acquire);
+        loop {
+            if i128::from(cur) < required_milli {
+                return RateLimitDecision::Throttled {
+                    retry_after_ms: self.retry_after_for_deficit(required_milli, cur),
+                };
+            }
+            let next = i128::from(cur)
+                .saturating_sub(cost_milli)
+                .clamp(min_i128, max_i128) as i64;
+            match self.milli_tokens.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return RateLimitDecision::Allow,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Refills up to `now_ms` and returns the [`Self::try_consume_with_debt`] decision for `units`
+    /// without debiting any tokens.
+    pub fn peek_with_debt(&self, units: u64, now_ms: u64) -> RateLimitDecision {
+        self.refill_at(now_ms);
+        if units == 0 {
+            return RateLimitDecision::Allow;
+        }
+        let cost_milli = i128::from(units).saturating_mul(i128::from(MILLI_PER_TOKEN));
+        let required_milli = cost_milli.min(i128::from(self.max_milli_tokens));
+        let cur = self.milli_tokens.load(Ordering::Acquire);
+        if i128::from(cur) < required_milli {
+            RateLimitDecision::Throttled {
+                retry_after_ms: self.retry_after_for_deficit(required_milli, cur),
+            }
+        } else {
+            RateLimitDecision::Allow
         }
     }
 
@@ -311,33 +375,10 @@ impl AtomicTokenBucket {
     /// Refills up to `now_ms` and atomically reserves `units` if permitted under [`Self::can_spend`],
     /// recording overshoot debt when `units > burst` and the bucket is full.
     pub fn try_acquire_with_debt(&self, units: u64, now_ms: u64) -> bool {
-        self.refill_at(now_ms);
-        if units == 0 {
-            return true;
-        }
-        let cost_milli = i128::from(units).saturating_mul(i128::from(MILLI_PER_TOKEN));
-        let min_i128 = i128::from(i64::MIN);
-        let max_i128 = i128::from(self.max_milli_tokens);
-        let mut cur = self.milli_tokens.load(Ordering::Acquire);
-        loop {
-            let available = Self::milli_to_whole_tokens(cur);
-            let allowed = available >= units || (units > self.burst && available >= self.burst);
-            if !allowed {
-                return false;
-            }
-            let next = i128::from(cur)
-                .saturating_sub(cost_milli)
-                .clamp(min_i128, max_i128) as i64;
-            match self.milli_tokens.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => cur = observed,
-            }
-        }
+        matches!(
+            self.try_consume_with_debt(units, now_ms),
+            RateLimitDecision::Allow
+        )
     }
 
     /// Refills using the configured [`Clock`] (or system time) and calls
@@ -522,5 +563,54 @@ mod tests {
             }
         });
         assert_eq!(admitted.load(AtomicOrdering::Relaxed), 50);
+    }
+
+    #[test]
+    fn try_consume_with_debt_paces_oversized_charges() {
+        let bucket = AtomicTokenBucket::new(1_000, 0).unwrap();
+        // Oversized charge (> 1s burst) succeeds when full and records overshoot debt.
+        assert_eq!(
+            bucket.try_consume_with_debt(2_500, 0),
+            RateLimitDecision::Allow
+        );
+        assert_eq!(
+            (bucket.available_tokens(), bucket.debt_tokens()),
+            (0, 1_500)
+        );
+
+        // While in debt, retry_after_ms is finite and matches exact refill time.
+        assert_eq!(
+            bucket.peek_with_debt(2_500, 1_000),
+            RateLimitDecision::Throttled {
+                retry_after_ms: 1_500
+            }
+        );
+        assert_eq!(
+            bucket.try_consume_with_debt(2_500, 1_000),
+            RateLimitDecision::Throttled {
+                retry_after_ms: 1_500
+            }
+        );
+        // Advancing by retry_after_ms refills to full burst and admits the next oversized charge.
+        assert_eq!(
+            bucket.try_consume_with_debt(2_500, 2_500),
+            RateLimitDecision::Allow
+        );
+        assert_eq!(
+            (bucket.available_tokens(), bucket.debt_tokens()),
+            (0, 1_500)
+        );
+
+        // A non-debiting check leaves the debt unchanged until the next refill.
+        assert_eq!(
+            bucket.peek_with_debt(400, 2_500),
+            RateLimitDecision::Throttled {
+                retry_after_ms: 1_900
+            }
+        );
+        assert_eq!(
+            (bucket.available_tokens(), bucket.debt_tokens()),
+            (0, 1_500)
+        );
     }
 }

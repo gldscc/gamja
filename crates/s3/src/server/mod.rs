@@ -50,6 +50,7 @@ pub(crate) fn storage_task<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     let request = hold_request();
+    let upload = request::UPLOAD.try_with(Clone::clone).ok();
     let trace = request.as_ref().and_then(|io| io.trace.clone());
     let scope = middleware::capture_request_scope();
     let principal = middleware::capture_request_principal();
@@ -63,7 +64,15 @@ pub(crate) fn storage_task<T: Send + 'static>(
         let storage = trace.as_ref().map(|trace| trace.span(Stage::Storage));
         let result = middleware::with_request_scope_sync(scope, || {
             middleware::with_request_principal_sync(principal.as_deref(), || {
-                with_trace(trace.clone(), || model::io::with_class(Class::S3, work))
+                with_trace(trace.clone(), || {
+                    model::io::with_class(Class::S3, || {
+                        if let Some(upload) = upload {
+                            upload.with_sync(work)
+                        } else {
+                            work()
+                        }
+                    })
+                })
             })
         });
         drop(storage);
@@ -248,13 +257,20 @@ impl Gateway {
         let permit = self.acquire_worker(false).await?;
         drop(queue);
         let slot = request::storage_slot().await?;
-        storage_task(move || {
-            let _permit = permit;
-            let _slot = slot;
-            work()
-        })
-        .await
-        .map_err(|_| s3s::s3_error!(InternalError))?
+        let control = request::upload_control(self.state.config.limits.request_timeout);
+        let cancel = control.cancel_on_drop();
+        let result = request::UPLOAD
+            .scope(control, async {
+                storage_task(move || {
+                    let _permit = permit;
+                    let _slot = slot;
+                    work()
+                })
+                .await
+            })
+            .await;
+        cancel.disarm();
+        result.map_err(|_| s3s::s3_error!(InternalError))?
     }
 }
 

@@ -4,7 +4,11 @@
 use std::io::{self, Read};
 
 use bytes::Bytes;
-use contracts::{ObjectService, puts::PutPreparation};
+use contracts::{
+    ObjectService,
+    puts::PutPreparation,
+    upload::{UploadCancelGuard, UploadControl},
+};
 use futures_util::StreamExt;
 use model::{DatasetId, ObjectCondition};
 use s3s::{S3Result, dto::StreamingBlob, stream::ByteStream};
@@ -17,7 +21,7 @@ use super::{
 use crate::{
     Gateway,
     object::storage_error,
-    server::{internal, md5_batch},
+    server::{internal, md5_batch, request::upload_error},
 };
 
 enum PlannedBacking {
@@ -47,23 +51,26 @@ enum ReceiveSink {
 enum PartStreamMsg {
     Data(Bytes),
     Eof,
-    Abort(io::Error),
 }
 
 struct PartStreamReader {
     rx: mpsc::Receiver<PartStreamMsg>,
     current: Bytes,
     done: bool,
+    control: UploadControl,
 }
 
 impl Read for PartStreamReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.control.check()?;
         if out.is_empty() || self.done {
             return Ok(0);
         }
         while self.current.is_empty() {
             self.current = Bytes::new();
-            match self.rx.blocking_recv() {
+            let message = self.rx.blocking_recv();
+            self.control.check()?;
+            match message {
                 Some(PartStreamMsg::Data(chunk)) if !chunk.is_empty() => {
                     self.current = chunk;
                 }
@@ -71,10 +78,6 @@ impl Read for PartStreamReader {
                 Some(PartStreamMsg::Eof) => {
                     self.done = true;
                     return Ok(0);
-                }
-                Some(PartStreamMsg::Abort(err)) => {
-                    self.done = true;
-                    return Err(err);
                 }
                 None => {
                     self.done = true;
@@ -88,6 +91,7 @@ impl Read for PartStreamReader {
         let take = out.len().min(self.current.len());
         out[..take].copy_from_slice(&self.current[..take]);
         let _ = self.current.split_to(take);
+        self.control.progress()?;
         Ok(take)
     }
 }
@@ -98,6 +102,8 @@ struct PartStreamTask {
     dataset: DatasetId,
     key: String,
     chunk_size: usize,
+    control: UploadControl,
+    cancel: UploadCancelGuard,
 }
 
 impl PartStreamTask {
@@ -115,6 +121,10 @@ impl PartStreamTask {
         let chunk_size = gateway.state.config.limits.stream_buffer_bytes.max(1);
         let (tx, rx) = mpsc::channel(buffer_count);
         let key_put = key.clone();
+        let control =
+            crate::server::request::upload_control(gateway.state.config.limits.request_timeout);
+        let cancel = control.cancel_on_drop();
+        let worker_control = control.clone();
         let handle = crate::server::storage_task(move || {
             let _permit = permit;
             let _slot = slot;
@@ -122,17 +132,20 @@ impl PartStreamTask {
                 rx,
                 current: Bytes::new(),
                 done: false,
+                control: worker_control.clone(),
             };
-            parts
-                .put_object(
-                    dataset,
-                    &key_put,
-                    &mut reader,
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .map(model::PutOutcome::into_info)
-                .map_err(storage_error)
+            worker_control.with_sync(|| {
+                parts
+                    .put_object(
+                        dataset,
+                        &key_put,
+                        &mut reader,
+                        ObjectCondition::Missing,
+                        &[],
+                    )
+                    .map(model::PutOutcome::into_info)
+                    .map_err(upload_error)
+            })
         });
         Ok(Self {
             tx: Some(tx),
@@ -140,6 +153,8 @@ impl PartStreamTask {
             dataset,
             key,
             chunk_size,
+            control,
+            cancel,
         })
     }
 
@@ -150,7 +165,13 @@ impl PartStreamTask {
         while !data.is_empty() {
             let take = data.len().min(self.chunk_size);
             let piece = data.split_to(take);
-            if tx.send(PartStreamMsg::Data(piece)).await.is_err() {
+            if self
+                .control
+                .run(tx.send(PartStreamMsg::Data(piece)))
+                .await
+                .map_err(|err| upload_error(err.into()))?
+                .is_err()
+            {
                 return Err(s3s::s3_error!(
                     InternalError,
                     "Part storage writer exited early"
@@ -161,16 +182,18 @@ impl PartStreamTask {
     }
 
     async fn abort(mut self, err: io::Error) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.try_send(PartStreamMsg::Abort(err));
-            drop(tx);
-        }
+        self.control.fail(err.kind());
+        drop(self.tx.take());
         let _ = self.handle.await;
     }
 
     async fn finish(mut self, expected_bytes: u64) -> S3Result<(DatasetId, String)> {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(PartStreamMsg::Eof).await;
+            let _ = self
+                .control
+                .run(tx.send(PartStreamMsg::Eof))
+                .await
+                .map_err(|err| upload_error(err.into()))?;
             drop(tx);
         }
         let info = self
@@ -183,6 +206,7 @@ impl PartStreamTask {
                 "Uploaded part length mismatch"
             ));
         }
+        self.cancel.disarm();
         Ok((self.dataset, self.key))
     }
 }
@@ -345,7 +369,13 @@ impl Gateway {
                     StagedBody::empty(self.state.quota.clone()),
                     ReceiveSink::Prepared {
                         expected,
-                        input: preparation::Preparation::new(put, charge),
+                        input: preparation::Preparation::new(
+                            put,
+                            charge,
+                            crate::server::request::upload_control(
+                                self.state.config.limits.request_timeout,
+                            ),
+                        ),
                     },
                 )
             }

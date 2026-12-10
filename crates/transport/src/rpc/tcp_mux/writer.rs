@@ -14,7 +14,7 @@ const MAX_COALESCED_FRAMES: usize = 16;
 const MAX_BATCH_FRAMES: usize = MAX_COALESCED_FRAMES + 1;
 const MAX_BATCH_IOVECS: usize = MAX_BATCH_FRAMES * 3;
 
-const TCP_FRAME_ERRORS: FrameReadErrorMessages = FrameReadErrorMessages {
+pub(super) const TCP_FRAME_ERRORS: FrameReadErrorMessages = FrameReadErrorMessages {
     header_timeout: "GJRPC01 TCP frame header timed out",
     header_eof: "GJRPC01 TCP connection closed",
     body_timeout: "GJRPC01 TCP frame body timed out",
@@ -26,7 +26,7 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     buf: &mut BytesMut,
     timeout: Duration,
 ) -> Result<(FrameHeader, Bytes)> {
-    read_frame_with_buf(reader, buf, timeout, &TCP_FRAME_ERRORS).await
+    read_frame_with_buf(reader, buf, timeout, &TCP_FRAME_ERRORS, || false).await
 }
 
 async fn write_all_vectored<W: AsyncWrite + Unpin>(
@@ -91,6 +91,14 @@ pub(crate) async fn run_writer<W: AsyncWrite + Unpin>(
     {
         batch.push(first);
         coalesce_ready_frames(&mut batch, &sched, &credit_gate);
+
+        // The receive window can change while responses from independent
+        // streams are queued. Advertise the current window in wire order,
+        // rather than letting a stale response undo a later credit release.
+        let window = credit_gate.window_units();
+        for frame in &mut batch {
+            frame.header.credit_window = window;
+        }
 
         if write_frame_batch(&mut writer, &batch).await.is_err() || writer.flush().await.is_err() {
             break;

@@ -1,4 +1,5 @@
-use super::token_bucket::{AtomicTokenBucket, RateLimitDecision};
+#[path = "token_bucket.rs"]
+mod token_bucket;
 use crate::MicroStoreRouter;
 pub use contracts::ops::QuotaRule;
 use model::{Error, Result};
@@ -11,6 +12,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use token_bucket::ScopeRateBuckets;
+pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 
 /// Scope to which a [`QuotaRule`] applies.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -97,13 +100,12 @@ type ScopeLedger = Mutex<LedgerState>;
 struct ScopeEntry {
     rule: QuotaRule,
     ledger: Arc<ScopeLedger>,
-    iops_bucket: Option<Arc<AtomicTokenBucket>>,
-    bw_bucket: Option<Arc<AtomicTokenBucket>>,
+    rate: Mutex<ScopeRateBuckets>,
 }
 
 /// Thread-safe per-tenant/bucket/volume quota tracker and atomic rate-limiter.
 pub struct QuotaEnforcer {
-    scopes: RwLock<BTreeMap<QuotaScope, Arc<ScopeEntry>>>,
+    scopes: RwLock<BTreeMap<QuotaScope, ScopeEntry>>,
     rule_count: AtomicUsize,
 }
 
@@ -143,16 +145,13 @@ impl QuotaEnforcer {
     }
 
     /// Install or update the [`QuotaRule`] for `scope`, preserving existing byte counters.
+    ///
+    /// Rate-limit buckets start full at a 1-second burst (`burst = rate_per_sec`); single
+    /// supported charges larger than `burst` are admitted with refill debt once full so writes
+    /// make finite progress at the configured rate.
     pub fn set_rule(&self, scope: QuotaScope, rule: QuotaRule, now_ms: u64) -> Result<()> {
         rule.validate()?;
-        let iops_bucket = rule
-            .max_iops
-            .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
-            .transpose()?;
-        let bw_bucket = rule
-            .max_bandwidth_bps
-            .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
-            .transpose()?;
+        let rate = ScopeRateBuckets::from_rule(&rule, now_ms)?;
 
         let mut map = self.scopes.write();
         let ledger = map
@@ -160,12 +159,11 @@ impl QuotaEnforcer {
             .map_or_else(Arc::default, |entry| Arc::clone(&entry.ledger));
         map.insert(
             scope,
-            Arc::new(ScopeEntry {
+            ScopeEntry {
                 rule,
                 ledger,
-                iops_bucket,
-                bw_bucket,
-            }),
+                rate: Mutex::new(rate),
+            },
         );
         self.rule_count.store(map.len(), Ordering::Release);
         Ok(())
@@ -188,48 +186,37 @@ impl QuotaEnforcer {
         for (_, rule) in rules {
             rule.validate()?;
         }
-        let mut prepared = Vec::with_capacity(rules.len());
+        let mut prepared = BTreeMap::new();
         for (scope, rule) in rules {
-            let iops_bucket = rule
-                .max_iops
-                .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
-                .transpose()?;
-            let bw_bucket = rule
-                .max_bandwidth_bps
-                .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
-                .transpose()?;
-            prepared.push((scope.clone(), *rule, iops_bucket, bw_bucket));
+            prepared.insert(
+                scope.clone(),
+                (*rule, ScopeRateBuckets::from_rule(rule, now_ms)?),
+            );
         }
 
         let mut map = self.scopes.write();
         let mut next = BTreeMap::new();
-        for (scope, rule, fresh_iops, fresh_bw) in prepared {
-            let entry = if let Some(prev) = map.get(&scope) {
-                let iops_bucket = if prev.rule.max_iops == rule.max_iops {
-                    prev.iops_bucket.clone()
-                } else {
-                    fresh_iops
-                };
-                let bw_bucket = if prev.rule.max_bandwidth_bps == rule.max_bandwidth_bps {
-                    prev.bw_bucket.clone()
-                } else {
-                    fresh_bw
-                };
-                Arc::new(ScopeEntry {
-                    rule,
-                    ledger: Arc::clone(&prev.ledger),
-                    iops_bucket,
-                    bw_bucket,
-                })
-            } else {
-                Arc::new(ScopeEntry {
-                    rule,
-                    ledger: Arc::default(),
-                    iops_bucket: fresh_iops,
-                    bw_bucket: fresh_bw,
-                })
+        for (scope, (rule, fresh_rate)) in prepared {
+            let (ledger, rate) = match map.remove(&scope) {
+                Some(prev) => (
+                    prev.ledger,
+                    ScopeRateBuckets::preserve_unchanged(
+                        &prev.rule,
+                        prev.rate.into_inner(),
+                        &rule,
+                        fresh_rate,
+                    ),
+                ),
+                None => (Arc::default(), fresh_rate),
             };
-            next.insert(scope, entry);
+            next.insert(
+                scope,
+                ScopeEntry {
+                    rule,
+                    ledger,
+                    rate: Mutex::new(rate),
+                },
+            );
         }
         self.rule_count.store(next.len(), Ordering::Release);
         *map = next;
@@ -404,32 +391,6 @@ impl QuotaEnforcer {
         true
     }
 
-    /// Atomically consume IOPS and bandwidth tokens for `scope` at `now_ms`.
-    pub fn check_rate_limit(
-        &self,
-        scope: &QuotaScope,
-        iops: u64,
-        bytes: u64,
-        now_ms: u64,
-    ) -> Result<(RateLimitDecision, RateLimitDecision)> {
-        let entry = {
-            let map = self.scopes.read();
-            map.get(scope).cloned()
-        };
-        let Some(entry) = entry else {
-            return Ok((RateLimitDecision::Allow, RateLimitDecision::Allow));
-        };
-        let iops_decision = entry
-            .iops_bucket
-            .as_ref()
-            .map_or(RateLimitDecision::Allow, |b| b.try_consume(iops, now_ms));
-        let bw_decision = entry
-            .bw_bucket
-            .as_ref()
-            .map_or(RateLimitDecision::Allow, |b| b.try_consume(bytes, now_ms));
-        Ok((iops_decision, bw_decision))
-    }
-
     /// Check both capacity quota and atomic token-bucket rate limits for a prospective write.
     pub fn admit_write(
         &self,
@@ -600,3 +561,7 @@ const fn apply_signed(current: u64, delta: i64) -> u64 {
         current.saturating_sub(delta.unsigned_abs())
     }
 }
+
+#[cfg(test)]
+#[path = "pacing_tests.rs"]
+mod pacing_tests;

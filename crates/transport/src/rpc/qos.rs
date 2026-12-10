@@ -341,13 +341,50 @@ impl CreditGate {
         (bytes / CREDIT_UNIT_BYTES).min(usize::from(u16::MAX)) as u16
     }
 
+    /// Whether a nonempty receive lease still holds window space.
+    pub(crate) fn has_pending_receive(&self) -> bool {
+        self.available_bytes.load(Ordering::Acquire) < self.max_window_bytes
+    }
+
     /// Non-blocking attempt to reserve `bytes` from receive window + `MemoryReserve`.
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<CreditLease> {
-        if bytes > self.max_window_bytes {
+        self.try_reserve_buffer(bytes, bytes)
+    }
+
+    /// Reserve payload credit and the capacity of its backing buffer.
+    ///
+    /// A pending ingress slab can subsequently append payload without making
+    /// a new allocation or retaining a separate memory guard for every frame.
+    pub(crate) fn try_reserve_buffer(
+        self: &Arc<Self>,
+        bytes: usize,
+        capacity: usize,
+    ) -> Result<CreditLease> {
+        if bytes > capacity || capacity > self.max_window_bytes {
             return Err(Error::ResourceExhausted(
                 "frame exceeds connection credit window".into(),
             ));
         }
+        self.try_charge(bytes)?;
+        let mem = match &self.memory_reserve {
+            Some(reserve) if capacity > 0 => match reserve(capacity) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    self.release(bytes);
+                    return Err(err);
+                }
+            },
+            _ => None,
+        };
+        Ok(CreditLease {
+            gate: (capacity > 0).then(|| self.clone()),
+            bytes,
+            capacity,
+            _memory: mem,
+        })
+    }
+
+    fn try_charge(&self, bytes: usize) -> Result<()> {
         let mut cur = self.available_bytes.load(Ordering::Acquire);
         loop {
             if cur < bytes {
@@ -361,30 +398,10 @@ impl CreditGate {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return Ok(()),
                 Err(actual) => cur = actual,
             }
         }
-        let mem = match &self.memory_reserve {
-            Some(reserve) if bytes > 0 => match reserve(bytes) {
-                Ok(guard) => Some(guard),
-                Err(err) => {
-                    self.available_bytes.fetch_add(bytes, Ordering::Release);
-                    self.recv_notify.notify_waiters();
-                    return Err(err);
-                }
-            },
-            _ => None,
-        };
-        Ok(CreditLease {
-            gate: if bytes > 0 || mem.is_some() {
-                Some(self.clone())
-            } else {
-                None
-            },
-            bytes,
-            _memory: mem,
-        })
     }
 
     /// Acquire receive credit + `MemoryReserve`, applying backpressure up to `timeout` when empty.
@@ -508,6 +525,7 @@ impl CreditGate {
 pub struct CreditLease {
     gate: Option<Arc<CreditGate>>,
     bytes: usize,
+    capacity: usize,
     _memory: Option<Box<dyn Send + Sync>>,
 }
 
@@ -521,6 +539,23 @@ impl std::fmt::Debug for CreditLease {
 }
 
 impl CreditLease {
+    /// Extend a lease within its already reserved backing buffer capacity.
+    pub(crate) fn try_extend(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.capacity - self.bytes {
+            return Err(Error::ResourceExhausted(
+                "receive buffer capacity exhausted".into(),
+            ));
+        }
+        if bytes != 0 {
+            let gate = self.gate.as_ref().ok_or_else(|| {
+                Error::ResourceExhausted("receive buffer capacity exhausted".into())
+            })?;
+            gate.try_charge(bytes)?;
+            self.bytes += bytes;
+        }
+        Ok(())
+    }
+
     /// Explicitly release this credit lease before scope exit.
     pub fn release(mut self) {
         self.release_inner();

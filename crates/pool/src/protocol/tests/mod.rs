@@ -45,9 +45,16 @@ struct SpyPreparingPut {
 }
 
 impl PreparingPut for SpyPreparingPut {
-    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.fed_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-        Ok(())
+    fn ingest<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        control: &'a contracts::upload::UploadControl,
+    ) -> PutFuture<'a, ()> {
+        Box::pin(async move {
+            control.check()?;
+            self.fed_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            Ok(())
+        })
     }
 
     fn publish<'a>(
@@ -416,7 +423,8 @@ fn scoped_prepare_put_ingest_translates_descriptor_and_rejects_escape() {
     else {
         panic!("expected ingest preparation");
     };
-    ingest.feed(b"0123456789").unwrap();
+    let control = contracts::upload::UploadControl::current();
+    poll_ready(ingest.ingest(b"0123456789", &control)).unwrap();
     let obj = poll_ready(ingest.publish(
         VerifiedPut {
             condition: ObjectCondition::Any,

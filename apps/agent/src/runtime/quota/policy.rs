@@ -3,11 +3,13 @@
 
 use super::{AgentQuotaRuntime, QUOTA_HARD_LIMIT_MSG, QUOTA_RATE_LIMIT_MSG};
 use crate::runtime::shield::current_principal;
-use model::{DatasetId, Error, Result, time::now_ms};
-use pool::{QuotaDecision, QuotaReservation, QuotaScope, RateLimitDecision};
+use contracts::upload::UploadControl;
+use model::{DatasetId, Error, Result};
+use pool::{QuotaReservation, QuotaScope, RateLimitDecision};
 use std::{
     io::{self, Read},
     sync::atomic::Ordering,
+    time::Duration,
 };
 
 /// Parse a `TenantQuota.tenant_id` string into a [`QuotaScope`].
@@ -125,20 +127,19 @@ impl AgentQuotaRuntime {
             return Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()));
         };
 
-        let ts = now_ms();
-        for scope in scopes {
-            // The reservation already holds this write's growth, so only the store availability
-            // gate and the token buckets are evaluated here.
-            let adm = shard.admit_quota_write(&self.enforcer, scope, 0, 0, io_bytes, ts)?;
-            if !adm.is_allowed() {
-                self.record_hard_rejection();
-                let msg = if matches!(adm.capacity, QuotaDecision::RejectHardLimit) {
-                    QUOTA_HARD_LIMIT_MSG
-                } else {
-                    QUOTA_RATE_LIMIT_MSG
-                };
-                return Err(Error::ResourceExhausted(msg.into()));
-            }
+        if shard.is_fenced() || shard.is_draining() {
+            return Err(Error::ResourceExhausted(
+                "pool storage is fenced or draining".into(),
+            ));
+        }
+        let ts = self.now_ms();
+        let (iops_limit, bandwidth_limit) =
+            self.enforcer.check_rate_limits(scopes, 1, io_bytes, ts)?;
+        if !matches!(iops_limit, RateLimitDecision::Allow)
+            || !matches!(bandwidth_limit, RateLimitDecision::Allow)
+        {
+            self.record_hard_rejection();
+            return Err(Error::ResourceExhausted(QUOTA_RATE_LIMIT_MSG.into()));
         }
         Ok(reservation)
     }
@@ -160,23 +161,75 @@ impl AgentQuotaRuntime {
         Err(Error::ResourceExhausted(QUOTA_HARD_LIMIT_MSG.into()))
     }
 
-    pub(super) fn check_stream_bandwidth(
+    /// Debit only actual grants, with the same admission state machine for the
+    /// synchronous reader and async staging boundary. Every successful grant
+    /// is progress; cancellation and deadline expiry are checked even if the
+    /// bucket has available tokens.
+    fn pacing_step(
         &self,
         scopes: &[QuotaScope],
-        chunk_bytes: u64,
-    ) -> Result<()> {
-        if scopes.is_empty() || chunk_bytes == 0 {
-            return Ok(());
-        }
-        let ts = now_ms();
-        for scope in scopes {
-            let (_, bw) = self.enforcer.check_rate_limit(scope, 0, chunk_bytes, ts)?;
-            if !matches!(bw, RateLimitDecision::Allow) {
-                self.record_hard_rejection();
-                return Err(Error::ResourceExhausted(QUOTA_RATE_LIMIT_MSG.into()));
+        remaining: &mut u64,
+        control: &UploadControl,
+    ) -> Result<Option<Duration>> {
+        control.check()?;
+        while *remaining > 0 && !scopes.is_empty() {
+            match self
+                .enforcer
+                .grant_stream_bandwidth(scopes, *remaining, self.now_ms())
+            {
+                Ok(granted) => {
+                    *remaining -= granted;
+                    control.progress()?;
+                }
+                Err(delay) => {
+                    // Batch fractional/small grants and periodically recheck changed rules.
+                    return Ok(Some(
+                        delay.clamp(Duration::from_millis(10), Duration::from_secs(1)),
+                    ));
+                }
             }
         }
+        Ok(None)
+    }
+
+    pub(super) fn pace_stream_bandwidth(
+        &self,
+        scopes: &[QuotaScope],
+        mut remaining: u64,
+        control: &UploadControl,
+    ) -> Result<()> {
+        while let Some(delay) = self.pacing_step(scopes, &mut remaining, control)? {
+            // Read is synchronous, so bound cancellation latency without holding
+            // any accounting locks or sleeping on an async reactor.
+            self.clock.wait(
+                delay
+                    .min(control.remaining()?)
+                    .min(Duration::from_millis(20)),
+            );
+        }
         Ok(())
+    }
+
+    pub(super) async fn pace_staged_bandwidth(
+        &self,
+        scopes: &[QuotaScope],
+        mut remaining: u64,
+        control: &UploadControl,
+    ) -> Result<()> {
+        while let Some(delay) = self.pacing_step(scopes, &mut remaining, control)? {
+            self.clock.wait_async(delay, control).await?;
+        }
+        Ok(())
+    }
+
+    fn stream_read_cap(&self, scopes: &[QuotaScope], requested: usize) -> usize {
+        self.enforcer
+            .bandwidth_read_budget(scopes, self.now_ms())
+            .map_or(requested, |budget| {
+                // Probe one byte when empty: EOF must never wait for refill, nor may an
+                // exhausted limiter return a false EOF for a nonempty input.
+                requested.min(usize::try_from(budget.max(1)).unwrap_or(usize::MAX))
+            })
     }
 
     pub(super) fn record_hard_rejection(&self) {
@@ -195,7 +248,8 @@ pub(super) struct QuotaCountingReader<'a> {
     reservation: &'a mut QuotaReservation,
     reclaim_bytes: u64,
     read_bytes: u64,
-    exceeded: Option<Error>,
+    failure: Option<Error>,
+    control: UploadControl,
 }
 
 impl<'a> QuotaCountingReader<'a> {
@@ -213,46 +267,64 @@ impl<'a> QuotaCountingReader<'a> {
             reservation,
             reclaim_bytes,
             read_bytes: 0,
-            exceeded: None,
+            failure: None,
+            control: UploadControl::current(),
         }
     }
 
-    pub(super) fn take_exceeded(&mut self) -> Option<Error> {
-        self.exceeded.take()
+    pub(super) fn take_failure(&mut self) -> Option<Error> {
+        self.failure.take()
+    }
+
+    /// Preserve the domain error across storage engines that wrap Read errors.
+    fn fail(&mut self, err: Error) -> io::Error {
+        let read_err = read_error(&err);
+        self.failure = Some(err);
+        read_err
+    }
+
+    fn check(&mut self) -> io::Result<()> {
+        self.control.check().map_err(|err| self.fail(err.into()))
+    }
+}
+
+fn read_error(err: &Error) -> io::Error {
+    match err {
+        Error::Io(err) => io::Error::new(err.kind(), err.to_string()),
+        Error::ResourceExhausted(_) => {
+            io::Error::new(io::ErrorKind::StorageFull, QUOTA_HARD_LIMIT_MSG)
+        }
+        err => io::Error::other(err.to_string()),
     }
 }
 
 impl Read for QuotaCountingReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.exceeded.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                QUOTA_HARD_LIMIT_MSG,
-            ));
+        if let Some(failure) = &self.failure {
+            return Err(read_error(failure));
         }
-        let n = self.inner.read(buf)?;
+        self.check()?;
+        let cap = self.quota.stream_read_cap(self.scopes, buf.len());
+        let n = match self.inner.read(&mut buf[..cap]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
+            Err(err) => return Err(self.fail(err.into())),
+        };
+        self.check()?;
         if n == 0 {
             return Ok(0);
         }
         let next = self.read_bytes.saturating_add(n as u64);
         let growth = next.saturating_sub(self.reclaim_bytes);
-        if let Err(err) = self
-            .quota
+        self.quota
             .grow_reservation(self.reservation, self.scopes, growth)
-        {
-            self.exceeded = Some(err);
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                QUOTA_HARD_LIMIT_MSG,
-            ));
-        }
-        if let Err(err) = self.quota.check_stream_bandwidth(self.scopes, n as u64) {
-            self.exceeded = Some(err);
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                QUOTA_RATE_LIMIT_MSG,
-            ));
-        }
+            .map_err(|err| self.fail(err))?;
+        self.quota
+            .pace_stream_bandwidth(self.scopes, n as u64, &self.control)
+            .map_err(|err| self.fail(err))?;
+        self.control
+            .progress()
+            .map_err(|err| self.fail(err.into()))?;
         self.read_bytes = next;
         Ok(n)
     }

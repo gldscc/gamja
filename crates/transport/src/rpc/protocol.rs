@@ -42,12 +42,26 @@ pub(crate) async fn read_frame_with_buf<R: AsyncRead + Unpin>(
     buf: &mut BytesMut,
     timeout: Duration,
     msgs: &FrameReadErrorMessages,
+    mut extend_idle: impl FnMut() -> bool,
 ) -> Result<(FrameHeader, Bytes)> {
     let mut raw_hdr = [0u8; HEADER_BYTES];
-    tokio::time::timeout(timeout, reader.read_exact(&mut raw_hdr))
-        .await
-        .map_err(|_| Error::OutcomeUnknown(msgs.header_timeout.into()))?
-        .map_err(|_| Error::OutcomeUnknown(msgs.header_eof.into()))?;
+    let (count, deadline) = loop {
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Only an idle frame boundary can be extended. A partial header or
+        // payload still has the normal fixed wire-read deadline.
+        match tokio::time::timeout_at(deadline, reader.read(&mut raw_hdr)).await {
+            Ok(Ok(count)) if count != 0 => break (count, deadline),
+            Ok(_) => return Err(Error::OutcomeUnknown(msgs.header_eof.into())),
+            Err(_) if extend_idle() => continue,
+            Err(_) => return Err(Error::OutcomeUnknown(msgs.header_timeout.into())),
+        }
+    };
+    if count < HEADER_BYTES {
+        tokio::time::timeout_at(deadline, reader.read_exact(&mut raw_hdr[count..]))
+            .await
+            .map_err(|_| Error::OutcomeUnknown(msgs.header_timeout.into()))?
+            .map_err(|_| Error::OutcomeUnknown(msgs.header_eof.into()))?;
+    }
     let hdr = FrameHeader::decode(&raw_hdr)?;
     let payload_len = hdr.payload_len as usize;
     if payload_len == 0 {
@@ -559,9 +573,10 @@ mod tests {
         };
         let mut buf = BytesMut::new();
         for (_, _, sid, exp) in items {
-            let (h, p) = read_frame_with_buf(&mut sr, &mut buf, Duration::from_secs(5), &msgs)
-                .await
-                .unwrap();
+            let (h, p) =
+                read_frame_with_buf(&mut sr, &mut buf, Duration::from_secs(5), &msgs, || false)
+                    .await
+                    .unwrap();
             assert_eq!((h.stream_id, p), (sid, exp));
             if sid >= 3 {
                 assert!(buf.capacity() <= RETAINED_READ_BUF_CAP);

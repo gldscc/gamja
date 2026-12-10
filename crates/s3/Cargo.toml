@@ -34,6 +34,7 @@ ring.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 contracts = { path = "../contracts", features = ["files", "test-support"] }
 hmac.workspace = true
 http-body-util.workspace = true
