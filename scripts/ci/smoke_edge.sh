@@ -192,6 +192,7 @@ write_env() {
   chmod 0444 "${WORK}/secrets/admin-password"
   set_env GAMJA_BOOTSTRAP_PASSWORD_FILE "${WORK}/secrets/admin-password"
   set_env GAMJA_HTTPS_PORT "${HTTPS_PORT}"
+  set_env GAMJA_PUBLIC_HOST "${PUBLIC_HOST}"
   set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
   set_env GAMJA_ADMIN_ORIGIN "${ADMIN_ORIGIN}"
@@ -260,17 +261,38 @@ internal_http_get() {
     _ "${host}" "${port}" "${path}"
 }
 
+PUBLIC_HOST="data.smoke.example.invalid"
 ADMIN_HOST="admin.localhost"
 ADMIN_ORIGIN="https://${ADMIN_HOST}$([[ "${ADMIN_HTTPS_PORT}" == 443 ]] || echo ":${ADMIN_HTTPS_PORT}")"
-RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1" --resolve "${ADMIN_HOST}:${ADMIN_HTTPS_PORT}:127.0.0.1")
+RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1"
+  --resolve "${PUBLIC_HOST}:${HTTPS_PORT}:127.0.0.1"
+  --resolve "${ADMIN_HOST}:${ADMIN_HTTPS_PORT}:127.0.0.1")
+
+export_edge_bundles() {
+  compose cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${WORK}/data-ca.crt"
+  compose cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${WORK}/control-ca.crt"
+}
+
+assert_public_tls_hostname() {
+  # Unlike localhost, this hostname must come from GAMJA_PUBLIC_HOST in the rendered deployment.
+  curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+    --max-time 20 -o /dev/null "https://${PUBLIC_HOST}:${HTTPS_PORT}/console/" \
+    || fail "data TLS certificate does not verify for configured public host ${PUBLIC_HOST}"
+  curl -sS --noproxy '*' --cacert "${WORK}/control-ca.crt" "${RESOLVE[@]}" \
+    --max-time 20 -o /dev/null "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/console/" \
+    || fail "control TLS certificate does not verify for admin host ${ADMIN_HOST}"
+}
 
 # route NAME CODE_RE BODY_RE curl-args...: the status must match CODE_RE and, when BODY_RE is
 # non-empty, the body must match it (the Edge's own deny is a bare 404, so a protocol-shaped
 # answer proves the request crossed the Edge mTLS hop to the intended upstream).
 route() {
   local name="$1" code_re="$2" body_re="$3"; shift 3
-  local code
-  code="$(curl -sk "${RESOLVE[@]}" -D "${WORK}/${name}.headers" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
+  local code bundle="${WORK}/data-ca.crt"
+  if [[ "${!#}" == "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/"* ]]; then
+    bundle="${WORK}/control-ca.crt"
+  fi
+  code="$(curl -sS --noproxy '*' --cacert "${bundle}" "${RESOLVE[@]}" -D "${WORK}/${name}.headers" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
   log "${name}: HTTP ${code}"
   [[ "${code}" =~ ^(${code_re})$ ]] || fail "${name} returned ${code} (want ${code_re}): $(head -c 300 "${WORK}/${name}.body" 2>/dev/null)"
   [[ -z "${body_re}" ]] || grep -Eqi -- "${body_re}" "${WORK}/${name}.body" \
@@ -401,6 +423,8 @@ main() {
   [[ "${GAMJA_SMOKE_SKIP_BUILD:-0}" == 1 ]] || build_images
   check_images
   start_stack
+  export_edge_bundles
+  assert_public_tls_hostname
   assert_routes
   assert_admin_login_and_mutation
   assert_control_and_isolation

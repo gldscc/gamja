@@ -471,44 +471,37 @@ def check_compose_host_port_overrides(compose: list[str]):
     # Verify host-port overrides change only published host ports, never container targets or internal binds.
     override_env = clean_gamja_env()
     override_env.update({
+        "GAMJA_PUBLIC_HOST": "data.example.invalid",
+        "GAMJA_ADMIN_HOST": "admin.example.invalid",
         "GAMJA_HTTPS_PORT": "18443",
         "GAMJA_EDGE_CONTROL_HTTPS_PORT": "18445",
+        "GAMJA_EDGE_PGWIRE_PORT": "15432",
+        "GAMJA_EDGE_KVSTORE_TCP_PORT": "16379",
         "GAMJA_NFS_PORT": "12049",
     })
-    rendered = json.loads(
-        run(
-            compose + ["--env-file", ".env.example", "-f", "compose.yaml", "--profile", "nfs", "config", "--format", "json"],
-            cwd=DOCKER_DIR,
-            environment=override_env,
+    published_ports = {
+        "gamja-edge-data": [("18443", 8443), ("15432", 5432), ("16379", 6379)],
+        "gamja-edge-control": [("18445", 8443)],
+    }
+    for label, overlay in (("base", []), ("direct", ["-f", "compose.direct.yaml"]),
+                           ("ha", ["-f", "compose.ha.yaml"])):
+        rendered = json.loads(
+            run(
+                compose + ["--env-file", ".env.example", "-f", "compose.yaml", *overlay,
+                           "--profile", "nfs", "--profile", "rdb", "config", "--format", "json"],
+                cwd=DOCKER_DIR,
+                environment=override_env,
+            )
         )
-    )
-    svcs = rendered["services"]
-    data_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-edge-data"].get("ports") or []]
-    control_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-edge-control"].get("ports") or []]
-    nfs_ports = [(str(p.get("published")), int(p["target"])) for p in svcs["gamja-gw-nfs"].get("ports") or []]
-    if data_ports != [("18443", 8443)]:
-        raise SystemExit(f"Compose host-port override: expected gamja-edge-data 18443->8443, got {data_ports}")
-    if control_ports != [("18445", 8443)]:
-        raise SystemExit(f"Compose host-port override: expected gamja-edge-control 18445->8443, got {control_ports}")
-    if nfs_ports != [("12049", 2049)]:
-        raise SystemExit(f"Compose host-port override: expected gamja-gw-nfs 12049->2049, got {nfs_ports}")
-    check_compose_internal_ports("host-port-override", svcs)
-
-    direct = json.loads(
-        run(
-            compose + ["--env-file", ".env.example", "-f", "compose.yaml", "-f", "compose.direct.yaml", "config", "--format", "json"],
-            cwd=DOCKER_DIR,
-            environment=override_env,
-        )
-    )
-    edge_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-data"].get("ports") or []]
-    if edge_ports != [("18443", 8443)]:
-        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-data 18443->8443, got {edge_ports}")
-    direct_control_ports = [(str(p.get("published")), int(p["target"])) for p in direct["services"]["gamja-edge-control"].get("ports") or []]
-    if direct_control_ports != [("18445", 8443)]:
-        raise SystemExit(f"Compose direct host-port override: expected gamja-edge-control 18445->8443, got {direct_control_ports}")
-    check_compose_internal_ports("direct-host-port-override", direct["services"])
-    print("Compose host-port overrides: published host ports override cleanly without mutating internal listener ports")
+        services = rendered["services"]
+        nfs_ports = [(str(p.get("published")), int(p["target"])) for p in services["gamja-gw-nfs"].get("ports") or []]
+        if nfs_ports != [("12049", 2049)]:
+            raise SystemExit(f"Compose {label} host-port override: expected gamja-gw-nfs 12049->2049, got {nfs_ports}")
+        check_edge_services(f"{label}-host-port-override", services, published_ports,
+                            public_host="data.example.invalid", admin_host="admin.example.invalid",
+                            admin_origin="https://admin.example.invalid:18445")
+        check_compose_internal_ports(f"{label}-host-port-override", services)
+    print("Compose host-port overrides: HTTPS and TCP TLS host ports, public DNS and admin origin override cleanly")
 
 
 def check_docker(bin_dir: Path):
@@ -559,8 +552,8 @@ def check_docker(bin_dir: Path):
         if label == "direct" and "gamja-controller" in services:
             raise SystemExit("Compose direct: gamja-controller must NOT be active in direct bypass mode")
 
-        # 2. Verify strict port exposure: ONLY gamja-edge-data (:443 -> 8443), gamja-edge-control
-        #    (:8445 -> 8443), and optional gamja-gw-nfs (:2049 -> 2049) publish host ports.
+        # 2. Verify strict port exposure: ONLY gamja-edge-data (HTTPS, pgwire, kvstore),
+        #    gamja-edge-control (HTTPS), and optional gamja-gw-nfs (:2049) publish host ports.
         for svc_name, svc in services.items():
             ports = svc.get("ports") or []
             if svc_name in ("gamja-edge-data", "gamja-edge-control"):
@@ -595,7 +588,7 @@ def check_docker(bin_dir: Path):
             if "GAMJA_AUTOPILOT_URL" in (services["gamja-console-user"].get("environment") or {}):
                 raise SystemExit("Compose autopilot: gamja-console-user must have no autopilot proxy")
 
-        print(f"Compose {label}: 2-Zone/4-Port topology & real MSA binary check-config verified ({len(services)} services)")
+        print(f"Compose {label}: 2-Zone Edge topology & real MSA binary check-config verified ({len(services)} services)")
 
     check_compose_host_port_overrides(compose)
 

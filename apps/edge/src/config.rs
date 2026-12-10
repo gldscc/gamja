@@ -281,6 +281,8 @@ pub struct EdgeConfig {
     pub bind: SocketAddr,
     pub metrics_bind: Option<SocketAddr>,
     pub downstream_tls: DownstreamTlsMode,
+    /// Additional public host for the auto-generated downstream certificate, not a routing rule.
+    pub downstream_public_host: Option<String>,
     /// Use HTTP/2 + mTLS to upstream gateways (true in production; false strictly for local
     /// loopback tests). The `PeerRole::Edge` client identity is enrolled with
     /// `gamja-controller` through `transport` bootstrap (`GAMJA_CONTROLLER` + join token or
@@ -322,6 +324,7 @@ impl EdgeConfig {
                 DEFAULT_METRICS_PORT,
             )),
             downstream_tls: DownstreamTlsMode::default(),
+            downstream_public_host: None,
             upstream_tls: true,
             router: RouterConfig::unified_default(),
             upstreams: UpstreamEndpoints::default(),
@@ -434,6 +437,9 @@ impl EdgeConfig {
                 *auto_cert_dir = PathBuf::from(d);
             }
         }
+        if let Some(v) = get(model::env::EDGE_PUBLIC_HOST).filter(|s| !s.trim().is_empty()) {
+            self.downstream_public_host = Some(v.trim().to_owned());
+        }
         if let Some(raw) = get(model::env::EDGE_UPSTREAM_TLS).filter(|s| !s.trim().is_empty()) {
             self.upstream_tls = parse_bool_env(&raw)?;
         }
@@ -509,6 +515,9 @@ impl EdgeConfig {
                 "both downstream TLS cert_path and key_path must be set together".into(),
             ));
         }
+        if let Some(host) = &self.downstream_public_host {
+            pki::tls::parse_server_name(host)?;
+        }
         for (name, target) in self.upstreams.iter_configured() {
             let (host, port) = parse_host_port(&target.addr)?;
             if port == FORBIDDEN_NFS_PORT {
@@ -566,6 +575,7 @@ impl EdgeConfig {
         .flatten()
         .map(|h| crate::router::strip_host_port(h).to_string())
         .collect();
+        sans.extend(self.downstream_public_host.iter().cloned());
         sans.extend(self.tcp.configured_sni_hosts());
         sans
     }

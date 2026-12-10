@@ -192,7 +192,7 @@ services:
       GAMJA_NODE_ID: ${GAMJA_CONSOLE_ADMIN_NODE_ID:-gamja-console-admin-1}
       GAMJA_CONSOLE_BIND: 0.0.0.0:8080
       GAMJA_METRICS_BIND: 0.0.0.0:9090
-      GAMJA_PUBLIC_ORIGIN: ${GAMJA_ADMIN_ORIGIN:-https://admin.localhost:8445}
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_ADMIN_ORIGIN:-https://${GAMJA_ADMIN_HOST:-admin.localhost}:${GAMJA_EDGE_CONTROL_HTTPS_PORT:-8445}}
       # Edge-fronted (#647): only gamja-edge-control reaches this listener (cluster mTLS, PeerRole::Edge);
       # X-Forwarded-* is trusted from that Edge hop only.
       GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_CONTROL_PUBLIC_IP:-172.30.94.22},${GAMJA_EDGE_CONTROL_INTERNAL_IP:-172.30.95.52}
@@ -271,7 +271,8 @@ services:
   # ---------------------------------------------------------------------------
   # Data-plane edge (#646, #647, #648): public rustls HTTPS (:443 -> 8443), HTTP/2 cluster
   # mTLS (`PeerRole::Edge`, controller-enrolled via join token) to console-user, gw-s3,
-  # gw-registry, gw-webdav, gw-table/sqs/function/rdb and gamja-id.
+  # gw-registry, gw-webdav, gw-table/sqs/function/rdb and gamja-id. TCP TLS (:5432/:6379)
+  # is terminated here too; those connections dial the private gateways over cluster mTLS.
   # ---------------------------------------------------------------------------
   gamja-edge-data:
     <<: *security
@@ -291,10 +292,18 @@ services:
       GAMJA_EDGE_TRUSTED_OUTER_CIDRS: ${GAMJA_EDGE_TRUSTED_OUTER_CIDRS:-}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_EDGE_ADMIN_CONSOLE_HOST: ${GAMJA_ADMIN_HOST:-admin.localhost}
+      GAMJA_EDGE_PUBLIC_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
+      GAMJA_EDGE_PGWIRE_BIND: 0.0.0.0:5432
+      GAMJA_EDGE_PGWIRE_UPSTREAM: gamja-gw-rdb:5432
+      GAMJA_EDGE_KVSTORE_TCP_BIND: 0.0.0.0:6379
+      # The kvstore gateway is separately provisioned on gamja-internal (same DNS SAN).
+      GAMJA_EDGE_KVSTORE_TCP_UPSTREAM: gamja-gw-kvstore:6379
       GAMJA_JOIN_TOKEN: ${GAMJA_EDGE_DATA_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
     ports:
       - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_HTTPS_PORT:-443}:8443"
+      - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_EDGE_PGWIRE_PORT:-5432}:5432"
+      - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_EDGE_KVSTORE_TCP_PORT:-6379}:6379"
     volumes:
       - edge-data-pki:/run/gamja/pki
     tmpfs:

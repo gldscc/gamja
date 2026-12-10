@@ -16,7 +16,17 @@ EDGE_BIN = "/usr/local/bin/gamja-edge"
 EDGE_DOCKERFILE = Path(__file__).resolve().parents[2] / "deploy" / "docker" / "edge" / "Dockerfile"
 
 EDGE_ROLES = {"gamja-edge-data": "data", "gamja-edge-control": "control"}
-EDGE_PUBLISHED_PORTS = {"gamja-edge-data": "443", "gamja-edge-control": "8445"}
+EDGE_PUBLISHED_PORTS = {
+    "gamja-edge-data": [("443", 8443), ("5432", 5432), ("6379", 6379)],
+    "gamja-edge-control": [("8445", 8443)],
+}
+# The data role terminates client TLS and dials these private, cluster-mTLS services.
+EDGE_TCP_ENV = {
+    "GAMJA_EDGE_PGWIRE_BIND": "0.0.0.0:5432",
+    "GAMJA_EDGE_PGWIRE_UPSTREAM": "gamja-gw-rdb:5432",
+    "GAMJA_EDGE_KVSTORE_TCP_BIND": "0.0.0.0:6379",
+    "GAMJA_EDGE_KVSTORE_TCP_UPSTREAM": "gamja-gw-kvstore:6379",
+}
 # #646: cluster-mTLS gateways that trust forwarded headers only from the verified Edge peer.
 EDGE_DATA_GATEWAYS = {
     "gamja-gw-table": "8000", "gamja-gw-sqs": "8085", "gamja-gw-function": "8087",
@@ -46,7 +56,11 @@ def service_ips(svc: dict) -> list[str]:
     return [n["ipv4_address"] for n in (svc.get("networks") or {}).values() if n and n.get("ipv4_address")]
 
 
-def check_edge_services(label: str, services: dict):
+def check_edge_services(label: str, services: dict, published_ports=None,
+                        public_host="localhost", admin_host="admin.localhost",
+                        admin_origin="https://admin.localhost:8445"):
+    if published_ports is None:
+        published_ports = EDGE_PUBLISHED_PORTS
     admin_hosts = set()
     for name, role in EDGE_ROLES.items():
         edge = services.get(name)
@@ -61,14 +75,35 @@ def check_edge_services(label: str, services: dict):
             raise SystemExit(f"Compose {label}: {name} must attach to gamja-internal to reach the upstreams")
         admin_hosts.add(env.get("GAMJA_EDGE_ADMIN_CONSOLE_HOST"))
         published = [(str(p.get("published")), int(p["target"])) for p in edge.get("ports") or []]
-        want = EDGE_PUBLISHED_PORTS[name]
-        if env.get("GAMJA_EDGE_TLS_MODE") != "tls" or published != [(want, 8443)]:
+        want = published_ports[name]
+        if env.get("GAMJA_EDGE_TLS_MODE") != "tls" or sorted(published) != sorted(want):
             raise SystemExit(
-                f"Compose {label}: {name} must publish only {want}->8443 over rustls TLS, "
+                f"Compose {label}: {name} must publish only {want} over rustls TLS, "
                 f"got {published} mode={env.get('GAMJA_EDGE_TLS_MODE')}"
             )
-    if len(admin_hosts) != 1 or None in admin_hosts:
-        raise SystemExit(f"Compose {label}: both Edge roles must share one admin host, got {admin_hosts}")
+        if any(key in env for key in ("GAMJA_EDGE_NFS_BIND", "GAMJA_EDGE_NFS_UPSTREAM")):
+            raise SystemExit(f"Compose {label}: {name} must not configure NFS")
+        if role == "data":
+            for key, value in EDGE_TCP_ENV.items():
+                if env.get(key) != value:
+                    raise SystemExit(f"Compose {label}: {name} must set {key}={value}")
+            if env.get("GAMJA_EDGE_PUBLIC_HOST") != public_host:
+                raise SystemExit(f"Compose {label}: {name} must include {public_host} in the public TLS certificate")
+        elif any(key in env for key in (*EDGE_TCP_ENV, "GAMJA_EDGE_PUBLIC_HOST")):
+            raise SystemExit(f"Compose {label}: {name} must remain HTTPS-only")
+    if admin_hosts != {admin_host}:
+        raise SystemExit(f"Compose {label}: both Edge roles must share admin host {admin_host}, got {admin_hosts}")
+    console_origin = services["gamja-console-admin"]["environment"].get("GAMJA_PUBLIC_ORIGIN")
+    if console_origin != admin_origin:
+        raise SystemExit(f"Compose {label}: Admin Console origin {console_origin!r} must be {admin_origin!r}")
+    rdb = services.get("gamja-gw-rdb")
+    if rdb is not None:
+        rdb_env = rdb.get("environment") or {}
+        if (rdb_env.get("GAMJA_RDB_BIND") != "0.0.0.0:5432"
+                or rdb_env.get("GAMJA_CERT_DNS") != "gamja-gw-rdb"
+                or "gamja-internal" not in (rdb.get("networks") or {})
+                or rdb.get("ports")):
+            raise SystemExit(f"Compose {label}: pgwire upstream must be private, with the matching cluster TLS DNS SAN")
     volumes = [tuple(sorted(str(v.get("source")) for v in services[n].get("volumes") or [])) for n in EDGE_ROLES]
     if volumes[0] == volumes[1]:
         raise SystemExit(f"Compose {label}: gamja-edge-data and gamja-edge-control must not share a PKI volume")

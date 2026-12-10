@@ -87,6 +87,40 @@ fn env_override_parses_cidrs_and_plaintext_mode() {
 }
 
 #[test]
+fn compose_data_tcp_listeners_resolve_private_mtls_targets() {
+    let env = |key: &str| match key {
+        model::env::EDGE_PGWIRE_BIND => Some("0.0.0.0:5432".into()),
+        model::env::EDGE_PGWIRE_UPSTREAM => Some("gamja-gw-rdb:5432".into()),
+        model::env::EDGE_KVSTORE_TCP_BIND => Some("0.0.0.0:6379".into()),
+        model::env::EDGE_KVSTORE_TCP_UPSTREAM => Some("gamja-gw-kvstore:6379".into()),
+        _ => None,
+    };
+    let mut data = valid_tls_config(EdgeRole::Data);
+    data.apply_env(env).expect("data env");
+    data.validate().expect("data TCP config");
+    let pg = data.tcp.pgwire.expect("pgwire enabled");
+    assert_eq!(pg.bind, "0.0.0.0:5432".parse().unwrap());
+    assert_eq!(
+        pg.resolve_upstream(None),
+        Some(&UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"))
+    );
+    let kv = data.tcp.kvstore.expect("kvstore enabled");
+    assert_eq!(kv.bind, "0.0.0.0:6379".parse().unwrap());
+    assert_eq!(
+        kv.resolve_upstream(None),
+        Some(&UpstreamTarget::new(
+            "gamja-gw-kvstore:6379",
+            "gamja-gw-kvstore"
+        ))
+    );
+
+    let mut control = valid_tls_config(EdgeRole::Control);
+    assert!(!control.tcp.is_enabled());
+    control.apply_env(env).expect("control env");
+    assert!(control.validate().is_err());
+}
+
+#[test]
 fn reject_tcp_frontdoor_on_control_role_and_forbid_nfs_2049() {
     use crate::tcp_config::TcpListenerConfig;
 

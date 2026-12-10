@@ -2,10 +2,10 @@
 # Usage: docker compose --env-file .env -f compose.yaml -f compose.direct.yaml up -d
 
 # Every gateway and both consoles (#646, #647, #648) accept cluster mTLS `PeerRole::Edge` peers
-# only and never publish a plaintext port. `gamja-edge-data` (data host, :443) and
+# only and never publish a plaintext port. `gamja-edge-data` (data host, :443, :5432, :6379) and
 # `gamja-edge-control` (admin host, :8445) are the published entry points inherited from
 # `compose.yaml`: each terminates public TLS with its own rustls listener and dials the upstreams
-# over HTTP/2 mTLS. Each Edge-fronted service mounts its own static leaf from
+# over cluster mTLS. Each Edge-fronted service mounts its own static leaf from
 # `${GAMJA_DIRECT_TLS_DIR}/<service>/{ca.crt,tls.crt,tls.key}` (same CA as `gamja-agent`; the
 # service's PeerRole and its Compose service name as DNS SAN).
 

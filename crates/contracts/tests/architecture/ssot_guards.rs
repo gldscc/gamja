@@ -3136,6 +3136,45 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
     );
 }
 
+#[test]
+fn edge_deployment_env_keys_are_registered_in_model() {
+    let root = workspace_root();
+    let registry = model::fs::read_text(&root.join("crates/model/src/env.rs"), MAX_SOURCE_BYTES)
+        .expect("canonical model env registry");
+    let mut files = Vec::new();
+    // Check the checked-in templates, not an operator's private .env or TLS directories.
+    for rel in [
+        "deploy/docker/.env.example",
+        "deploy/docker/compose.yaml",
+        "deploy/docker/compose.direct.yaml",
+        "deploy/docker/compose.ha.yaml",
+        "deploy/docker/compose.autopilot.yaml",
+        "scripts/ci/deploy.py",
+        "scripts/ci/deploy_edge.py",
+        "scripts/ci/smoke_edge.sh",
+    ] {
+        files.push(root.join(rel));
+    }
+    collect_rs_files(&root.join("apps/edge/src"), &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path).display();
+        let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for key in content
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|s| s.starts_with("GAMJA_EDGE_") && s.len() > "GAMJA_EDGE_".len())
+        {
+            if !registry.contains(&format!("\"{key}\"")) {
+                violations.push(format!("{rel}: {key} is missing from model::env"));
+            }
+        }
+    }
+    violations.sort_unstable();
+    violations.dedup();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
 const WAVE7F_TRACK3_FORBIDDEN_IDENTS: &[&str] =
     &["PoolBlobStageV1", "UnwiredSlabPort", "default_slab_port"];
 const MICROSTORE_ROUTING_PREFIXES: &[&str] = &[
