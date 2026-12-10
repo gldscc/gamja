@@ -1,10 +1,10 @@
 //! Single committed-stage classifier for base bodies retained by generation pins.
 //!
 //! Active COW branch pins (`\x82branch_pin/`) and WORM pins (`\x82worm_pin/`) both retain every
-//! committed native blob stage whose first manifest block was written at or before the pinned
-//! generation. This module is the only owner of that rule: callers aggregate the applicable pin
-//! bounds into one [`PinBounds`] and walk the stage keyspace exactly once, while each visited stage
-//! still carries per-domain [`PinDomains`] attribution for extent auditing.
+//! committed native blob stage whose lowest remaining manifest block was written at or before the
+//! pinned generation. This module is the only owner of that rule: callers aggregate the applicable
+//! pin bounds into one [`PinBounds`] and walk the stage keyspace exactly once, while each visited
+//! stage still carries per-domain [`PinDomains`] attribution for extent auditing.
 
 use super::{RootReason, RootReference};
 use crate::blob::{format as blob_format, gc as blob_gc, keys as blob_keys};
@@ -88,7 +88,8 @@ pub(crate) struct PinnedStage {
 /// Visit every non-retired committed stage retained by `bounds` in one bounded stage-keyspace scan.
 ///
 /// Pending/Prepared stages are never classified here; in-flight retention stays with the GC
-/// in-flight stage pass. A malformed stage key, stage value, or first manifest block fails closed.
+/// in-flight stage pass. A malformed stage key, stage value, or lowest remaining manifest block
+/// fails closed.
 pub(crate) fn visit_pinned_committed_stages(
     source: &Snapshot,
     bounds: PinBounds,
@@ -142,7 +143,13 @@ pub fn visit_pinned_stage_receipts(
     })
 }
 
-/// Store generation of the first manifest block of a live committed, non-empty stage body.
+/// Store generation of the lowest remaining manifest block of a live committed, non-empty body.
+///
+/// Online GC pruning deletes a manifest prefix in bounded batches and writes the retired record
+/// only with the final batch, so a committed, non-retired stage may legitimately have lost block 0
+/// while later blocks remain. The lowest remaining block keeps such a partially pruned body pinned
+/// until pruning completes; a body with no remaining block carries no pinned extents. The lowest
+/// remaining block must decode: corruption fails closed instead of dropping the pin.
 fn committed_body_generation(
     source: &Snapshot,
     dataset: DatasetId,
@@ -155,10 +162,14 @@ fn committed_body_generation(
     if blob_gc::retired(source, dataset, operation)?.is_some() {
         return Ok(None);
     }
-    let first_block = blob_keys::manifest(dataset, stage.manifest_id(operation), 0);
-    source.get_with(&first_block, |raw| {
-        Ok(blob_format::Block::decode(raw)?.store_generation)
-    })
+    let prefix = blob_keys::manifest_prefix(dataset, stage.manifest_id(operation));
+    let mut blocks = source.try_clone()?.export(Some(&prefix))?;
+    match blocks.next_row()? {
+        Some(row) if row.key().starts_with(&prefix) => Ok(Some(
+            blob_format::Block::decode(row.value())?.store_generation,
+        )),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

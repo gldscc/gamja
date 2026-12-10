@@ -119,7 +119,7 @@ fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_exte
         pool.raw_store().transaction(|tx| {
             let gen_num = tx.generation();
             let encoded = crate::blob::format::Block::encode_extents(gen_num, slice)?;
-            tx.put(&blob_keys::manifest(ds, op, offset), &encoded)
+            tx.put(&blob_keys::manifest_key(ds, op, offset), &encoded)
         })?;
         offset += slice.iter().map(|p| u64::from(p.raw_len)).sum::<u64>();
     }

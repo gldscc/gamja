@@ -25,6 +25,11 @@ struct Fixture {
 
 /// Publish and delete one blob object so its committed stage is retained only by pins.
 fn fixture() -> Fixture {
+    fixture_with_body(180_000)
+}
+
+/// [`fixture`] with a `body_len`-byte object body.
+fn fixture_with_body(body_len: usize) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         dir.path().join("pinned.img"),
@@ -37,7 +42,7 @@ fn fixture() -> Fixture {
         .put_object(
             DatasetId(1),
             "pinned-base",
-            &mut Cursor::new(vec![b'p'; 180_000]),
+            &mut Cursor::new(vec![b'p'; body_len]),
             ObjectCondition::Missing,
             &[],
         )
@@ -284,7 +289,7 @@ fn pinned_scan_skips_in_flight_stages_and_fails_closed_on_invalid_first_manifest
         )
         .unwrap()
         .unwrap();
-    let first_block = blob_keys::manifest(
+    let first_block = blob_keys::manifest_key(
         fx.receipt.dataset_id,
         stage.manifest_id(fx.receipt.operation_id),
         0,
@@ -318,4 +323,127 @@ fn pinned_scan_skips_in_flight_stages_and_fails_closed_on_invalid_first_manifest
             .is_err(),
         "online GC must fail closed instead of skipping an undecodable pinned block"
     );
+}
+
+/// Committed, non-retired manifest rows of the fixture body, in key order.
+fn manifest_rows(fx: &Fixture) -> Vec<Vec<u8>> {
+    let snap = fx.pool.raw_store().snapshot().unwrap();
+    let stage = snap
+        .get_with(
+            &blob_keys::stage(fx.receipt.dataset_id, fx.receipt.operation_id),
+            blob_format::Stage::decode,
+        )
+        .unwrap()
+        .unwrap();
+    let prefix = blob_keys::manifest_prefix(
+        fx.receipt.dataset_id,
+        stage.manifest_id(fx.receipt.operation_id),
+    );
+    let mut rows = snap.try_clone().unwrap().export(Some(&prefix)).unwrap();
+    let mut keys = Vec::new();
+    while let Some(row) = rows.next_row().unwrap() {
+        if !row.key().starts_with(&prefix) {
+            break;
+        }
+        keys.push(row.key().to_vec());
+    }
+    keys
+}
+
+#[test]
+fn partially_pruned_pinned_body_stays_rooted_by_its_lowest_remaining_manifest_block() {
+    let fx = fixture_with_body(8 << 20);
+    let blocks = manifest_rows(&fx);
+    assert!(
+        blocks.len() >= 2,
+        "fixture body must span several manifest blocks to model a partial prune batch"
+    );
+
+    // Model the intermediate state of an online GC prune split across batches: a manifest prefix
+    // (including block 0) is deleted while the retired record is deferred to the final batch.
+    fx.pool
+        .raw_store()
+        .transaction(|tx| tx.delete(&blocks[0]))
+        .unwrap();
+    let pruned = fx.pool.raw_store().snapshot().unwrap();
+    let stage = pruned
+        .get_with(
+            &blob_keys::stage(fx.receipt.dataset_id, fx.receipt.operation_id),
+            blob_format::Stage::decode,
+        )
+        .unwrap()
+        .unwrap();
+    let remaining = committed_body_generation(
+        &pruned,
+        fx.receipt.dataset_id,
+        fx.receipt.operation_id,
+        &stage,
+    )
+    .unwrap()
+    .expect("a partially pruned body is still classified by its lowest remaining block");
+    assert!(remaining >= fx.generation);
+    pin_both_domains(&fx.pool, remaining);
+    let snap = fx.pool.raw_store().snapshot().unwrap();
+    assert!(
+        blob_gc::retired(&snap, fx.receipt.dataset_id, fx.receipt.operation_id)
+            .unwrap()
+            .is_none()
+    );
+
+    // The stage is still classified at the remaining blocks' generation for both domains.
+    let both = PinDomains {
+        branch: true,
+        worm: true,
+    };
+    assert_eq!(classify(&fx, PinBounds::read(&snap).unwrap()), vec![both]);
+    assert_eq!(
+        classify(
+            &fx,
+            PinBounds {
+                branch: Some(remaining - 1),
+                worm: Some(remaining - 1)
+            }
+        ),
+        vec![],
+        "the inclusive generation bound still applies to the remaining blocks"
+    );
+    assert_eq!(
+        count_receipt(&fx.receipt, |emit| visit_live_receipts(&snap, emit)),
+        1
+    );
+    assert_eq!(
+        count_receipt(&fx.receipt, |emit| visit_branch_live_receipts(&snap, emit)),
+        1
+    );
+    assert_eq!(
+        count_receipt(&fx.receipt, |emit| visit_worm_live_receipts(&snap, emit)),
+        1
+    );
+
+    // Online GC keeps marking the pinned remainder: it is neither retired nor pruned further.
+    let report = OnlineGcEngine::for_pool(&fx.pool, OnlineGcConfig::default())
+        .unwrap()
+        .run_once(OnlineGcRequest::default())
+        .unwrap();
+    assert!(report.ran);
+    assert_eq!(manifest_rows(&fx), blocks[1..].to_vec());
+    let after = fx.pool.raw_store().snapshot().unwrap();
+    assert!(
+        blob_gc::retired(&after, fx.receipt.dataset_id, fx.receipt.operation_id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Once every block is gone the body carries no pinned extents and is no longer classified.
+    fx.pool
+        .raw_store()
+        .transaction(|tx| {
+            for key in &blocks[1..] {
+                tx.delete(key)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let empty = fx.pool.raw_store().snapshot().unwrap();
+    assert_eq!(classify(&fx, PinBounds::read(&empty).unwrap()), vec![]);
 }
