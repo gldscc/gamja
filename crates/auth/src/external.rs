@@ -149,15 +149,30 @@ impl ExternalAuthState {
             scim: redact_scim(scim),
         }
     }
-    pub fn validate(&self, allow_insecure_loopback: bool) -> Result<()> {
-        if let Some(oidc) = &self.oidc {
+    /// Validate borrowed OIDC, SAML, and SCIM provider configurations once without cloning.
+    pub(crate) fn validate_providers(
+        oidc: Option<&OidcConfig>,
+        saml: Option<&SamlConfig>,
+        scim: &ScimConfig,
+        allow_insecure_loopback: bool,
+    ) -> Result<()> {
+        if let Some(oidc) = oidc {
             oidc.validate(allow_insecure_loopback)?;
         }
-        if let Some(saml) = &self.saml {
+        if let Some(saml) = saml {
             saml.validate(allow_insecure_loopback)?;
         }
-        self.scim.validate()?;
+        scim.validate()?;
         Ok(())
+    }
+
+    pub fn validate(&self, allow_insecure_loopback: bool) -> Result<()> {
+        Self::validate_providers(
+            self.oidc.as_ref(),
+            self.saml.as_ref(),
+            &self.scim,
+            allow_insecure_loopback,
+        )
     }
 
     pub fn validate_claim_mappings(
