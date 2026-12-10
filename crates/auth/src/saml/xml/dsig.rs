@@ -251,6 +251,40 @@ mod tests {
         signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},
     };
 
+    #[test]
+    fn x509_rejects_non_canonical_der_length() {
+        // Self-signed P-256 certificate used only to exercise key extraction.
+        let canonical = STANDARD
+            .decode(concat!(
+                "MIIBdTCCARqgAwIBAgIUXf7Z2krn0CeKKVnPq28gfuAqlfEwCgYIKoZIzj0EAwIw",
+                "IDEeMBwGA1UEAwwVZ2FtamEtZGVyLWxlbmd0aC10ZXN0MB4XDTI2MTIxMDEwMTkw",
+                "OFoXDTI3MTIxMDEwMTkwOFowIDEeMBwGA1UEAwwVZ2FtamEtZGVyLWxlbmd0aC10",
+                "ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFR4/nfk+dBzp1b4i/4tAky5g",
+                "2BNj2Fr5kB3RmCmSqZZL9uuAuzSIE8xiDT44yHUhL9UFplFNw1e8MJXowEyqXKMy",
+                "MDAwHQYDVR0OBBYEFNkPe038RvltFLrG7s7z1Fb7O8mmMA8GA1UdEwEB/wQFMAMB",
+                "Af8wCgYIKoZIzj0EAwIDSQAwRgIhAOEPg2xmU+mln0e5rmf6Uah9fEYxuoKmiKGE",
+                "KgkMUQ3KAiEAzfdA9CUHJG20bKavQJlg9w90W6SKS64MXg9Y/6g4C4w=",
+            ))
+            .unwrap();
+        let to_pem = |der: &[u8]| {
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----",
+                STANDARD.encode(der)
+            )
+        };
+        assert!(parse_x509_pem(&to_pem(&canonical)).is_ok());
+
+        // Add one redundant octet to the outer SEQUENCE length.
+        assert_eq!(canonical[..2], [0x30, 0x82]);
+        let mut non_canonical = canonical;
+        non_canonical[1] = 0x83;
+        non_canonical.insert(2, 0);
+        assert!(matches!(
+            parse_x509_pem(&to_pem(&non_canonical)),
+            Err(Error::InvalidArgument(message)) if message == "non-canonical DER length"
+        ));
+    }
+
     fn test_keypair_and_cert() -> (EcdsaKeyPair, CertPublicKey) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
