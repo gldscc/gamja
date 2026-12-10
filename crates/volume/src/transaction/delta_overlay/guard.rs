@@ -24,7 +24,13 @@ pub(super) fn apply_kv_ops_to_transaction(
     Ok(())
 }
 
-pub(super) fn validate_and_measure_ops(ops: &[KvOp<'_>]) -> Result<(usize, Option<usize>)> {
+/// Validate `ops` and measure their overlay charge and encoded WAL body. The WAL size is `None`
+/// when the batch exceeds `wal_body_limit` ([`overlay_wal::max_batch_body_len`]) and must take
+/// the atomic CoW path instead.
+pub(super) fn validate_and_measure_ops(
+    ops: &[KvOp<'_>],
+    wal_body_limit: usize,
+) -> Result<(usize, Option<usize>)> {
     let mut added_bytes = Some(0usize);
     let mut wal_bytes = Some(0usize);
     for &op in ops {
@@ -36,14 +42,14 @@ pub(super) fn validate_and_measure_ops(ops: &[KvOp<'_>]) -> Result<(usize, Optio
         });
     }
     let added_bytes = added_bytes.ok_or_else(crate::budget::exhausted)?;
-    let wal_bytes = wal_bytes.filter(|&bytes| bytes <= overlay_wal::MAX_WAL_FRAME_BODY);
+    let wal_bytes = wal_bytes.filter(|&bytes| bytes <= wal_body_limit);
     Ok((added_bytes, wal_bytes))
 }
 
 impl<'a> OverlayWriteGuard<'a> {
     /// Commits staged KV operations using this active overlay session guard (without re-waiting
     /// on CoW writers), transparently upgrading to an exclusive CoW `Transaction` when the batch
-    /// exceeds [`overlay_wal::MAX_WAL_FRAME_BODY`].
+    /// exceeds the formatted overlay WAL lane ([`overlay_wal::max_batch_body_len`]).
     ///
     /// Preserves the exact durability boundary classification on failure via [`KvCommitFailure`]
     /// so callers with external resource rollback guards can roll back on pre-append rejection
@@ -65,7 +71,8 @@ impl<'a> OverlayWriteGuard<'a> {
             ));
         }
         let (added_bytes, wal_bytes) =
-            validate_and_measure_ops(ops).map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            validate_and_measure_ops(ops, self.store.overlay_wal_body_limit())
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         if let Some(wal_bytes) = wal_bytes {
             return self.store.inner.delta_overlay.group_committer.submit(
                 self.store,

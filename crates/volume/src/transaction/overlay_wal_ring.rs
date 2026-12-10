@@ -23,37 +23,64 @@ where
     Ok(last_seq)
 }
 
-pub(super) fn encode_ring_ops<'a, I>(
-    buf: &mut Vec<u8>,
-    ops: I,
-    op_count: u32,
-    body_len: usize,
-) -> Result<()>
+/// Encode `ops` directly into the prepared ring frame payload `out` (exactly sized by the
+/// caller from [`super::overlay_wal::wal_op_bytes`]); fails closed on any size or count mismatch.
+pub(super) fn encode_ring_ops<'a, I>(out: &mut [u8], ops: I, op_count: u32) -> Result<()>
 where
     I: IntoIterator<Item = KvOp<'a>>,
 {
-    buf.clear();
-    buf.reserve(4 + body_len);
-    buf.extend_from_slice(&op_count.to_le_bytes());
+    let mut w = PayloadFill { out, pos: 0 };
+    w.put(&op_count.to_le_bytes())?;
+    let mut encoded = 0u32;
     for op in ops {
+        encoded = encoded
+            .checked_add(1)
+            .ok_or_else(|| mismatch("overlay WAL op count overflow"))?;
         match op {
             KvOp::Put(key, value) => {
                 let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
                 let val_len = checked_u32_len(value.len(), "overlay_wal_value")?;
-                buf.push(1);
-                buf.extend_from_slice(&key_len.to_le_bytes());
-                buf.extend_from_slice(key);
-                buf.extend_from_slice(&val_len.to_le_bytes());
-                buf.extend_from_slice(value);
+                w.put(&[1])?;
+                w.put(&key_len.to_le_bytes())?;
+                w.put(key)?;
+                w.put(&val_len.to_le_bytes())?;
+                w.put(value)?;
             }
             KvOp::Delete(key) => {
                 let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
-                buf.push(0);
-                buf.extend_from_slice(&key_len.to_le_bytes());
-                buf.extend_from_slice(key);
+                w.put(&[0])?;
+                w.put(&key_len.to_le_bytes())?;
+                w.put(key)?;
             }
         }
     }
-    debug_assert_eq!(buf.len(), 4 + body_len);
+    if encoded != op_count || w.pos != w.out.len() {
+        return Err(mismatch(
+            "overlay WAL payload does not match its measured size",
+        ));
+    }
     Ok(())
+}
+
+fn mismatch(msg: &'static str) -> Error {
+    Error::InvalidArgument(msg.into())
+}
+
+/// Bounds-checked sequential writer over the prepared frame payload slice.
+struct PayloadFill<'b> {
+    out: &'b mut [u8],
+    pos: usize,
+}
+
+impl PayloadFill<'_> {
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        let end = self
+            .pos
+            .checked_add(bytes.len())
+            .filter(|&end| end <= self.out.len())
+            .ok_or_else(|| mismatch("overlay WAL payload exceeds its measured size"))?;
+        self.out[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
 }

@@ -220,7 +220,8 @@ impl Store {
         if self.inner.reserve_exhausted.load(Ordering::Acquire) {
             return Err(Error::segment_reserve_exhausted());
         }
-        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        let (added_bytes, wal_bytes) =
+            validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
             return Err(Error::InvalidArgument(
                 "oversized WAL batch requires OverlayWriteGuard::commit_kv_ops".into(),
@@ -235,7 +236,8 @@ impl Store {
 
     /// Canonical SSOT commit entry point for pure KV mutations.
     ///
-    /// Batches within [`overlay_wal::MAX_WAL_FRAME_BODY`] commit via the RPO=0 delta overlay WAL
+    /// Batches that fit the formatted overlay WAL lane ([`overlay_wal::max_batch_body_len`])
+    /// commit via the RPO=0 delta overlay WAL
     /// and coalesced `GroupCommitter` (one `sync_data` per epoch). Larger batches transparently
     /// fall back to [`Store::transaction_wait`] so callers never have to split frames manually.
     pub fn commit_kv_ops(&self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
@@ -248,7 +250,8 @@ impl Store {
         if self.inner.reserve_exhausted.load(Ordering::Acquire) {
             return Err(Error::segment_reserve_exhausted());
         }
-        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        let (added_bytes, wal_bytes) =
+            validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
             return self.transaction_wait(timeout, |tx| apply_kv_ops_to_transaction(tx, ops));
         };
@@ -289,7 +292,8 @@ impl Store {
         if self.inner.reserve_exhausted.load(Ordering::Acquire) {
             return Err(Error::segment_reserve_exhausted());
         }
-        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        let (added_bytes, wal_bytes) =
+            validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(_wal_bytes) = wal_bytes else {
             return self.transaction_wait(timeout, |tx| {
                 if !evaluate_guards_tx(tx, guards)? {
@@ -359,6 +363,11 @@ impl Store {
         Ok(())
     }
 
+    /// Largest encoded KV batch body routed to the overlay WAL; larger batches commit via CoW.
+    pub(super) fn overlay_wal_body_limit(&self) -> usize {
+        overlay_wal::max_batch_body_len(self.block_container())
+    }
+
     #[cfg(any(test, feature = "test-fast-sync"))]
     pub fn overlay_wal_ring_capacity(&self) -> Result<u64> {
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
@@ -375,6 +384,12 @@ impl Store {
     pub(in crate::transaction) fn overlay_wal_sync_count(&self) -> Result<usize> {
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
         Ok(state.wal.syncs())
+    }
+
+    #[cfg(test)]
+    pub(in crate::transaction) fn overlay_wal_frame_capacity(&self) -> Result<usize> {
+        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        Ok(state.wal.frame_capacity())
     }
 
     pub(super) fn commit_overlay_epoch(

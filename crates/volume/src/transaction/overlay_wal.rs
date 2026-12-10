@@ -10,11 +10,25 @@ use super::{
 };
 use crate::{
     Error, PAGE_BYTES, Result,
-    block_container::{BlockContainer, RingLane, RingWal},
+    block_container::{BlockContainer, RingFrameBuf, RingLane, RingWal},
     tree,
 };
 
-pub(super) const MAX_WAL_FRAME_BODY: usize = 64 * 1024 * 1024;
+/// Ring frame payload prefix carrying the little-endian `u32` op count.
+pub(super) const OP_COUNT_BYTES: usize = 4;
+
+/// Frame buffer capacity retained across checkpoints; larger epochs release it.
+const RETAINED_FRAME_BYTES: usize = 256 * 1024;
+
+/// Largest encoded op body one overlay WAL epoch may carry, derived solely from the formatted
+/// `RingLane::OverlayWal` geometry. Batch routing and group-commit coalescing use this bound so
+/// every batch routed to the WAL fits an empty ring; larger batches take the atomic CoW path.
+pub(super) fn max_batch_body_len(container: &BlockContainer) -> usize {
+    container
+        .ring_wal(RingLane::OverlayWal)
+        .max_payload_len()
+        .saturating_sub(OP_COUNT_BYTES)
+}
 
 pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
     match op {
@@ -30,7 +44,7 @@ pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
 pub(super) struct OverlayWal {
     ring: Arc<RingWal>,
     ring_last_seq: u64,
-    ring_buf: Vec<u8>,
+    frame: RingFrameBuf,
     #[cfg(any(test, feature = "test-fast-sync"))]
     fail_next_checkpoint: bool,
     #[cfg(test)]
@@ -48,10 +62,16 @@ impl OverlayWal {
     }
 
     pub(super) fn needs_ring_flush(&self, body_len: usize) -> bool {
-        let padded = (64 + 4 + body_len).next_multiple_of(PAGE_BYTES) as u64;
+        let Some(padded) = OP_COUNT_BYTES
+            .checked_add(body_len)
+            .and_then(|payload| RingWal::padded_frame_len(payload).ok())
+        else {
+            return true;
+        };
         self.ring
             .used_bytes()
-            .saturating_add(padded + PAGE_BYTES as u64)
+            .saturating_add(padded)
+            .saturating_add(PAGE_BYTES as u64)
             >= self.ring.data_capacity()
     }
 
@@ -64,7 +84,7 @@ impl OverlayWal {
         Ok(Self {
             ring,
             ring_last_seq,
-            ring_buf: Vec::new(),
+            frame: RingFrameBuf::default(),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_checkpoint: false,
             #[cfg(test)]
@@ -101,25 +121,31 @@ impl OverlayWal {
     where
         I: IntoIterator<Item = KvOp<'a>>,
     {
-        if body_len > MAX_WAL_FRAME_BODY {
-            return Err(KvCommitFailure::RejectedBeforeDurability(
-                Error::InvalidArgument("delta overlay WAL batch exceeds frame limit".into()),
-            ));
-        }
-        let op_count = u32::try_from(op_len).map_err(|_| {
-            KvCommitFailure::RejectedBeforeDurability(Error::InvalidArgument(
-                "overlay batch op count overflow".into(),
-            ))
-        })?;
-        overlay_wal_ring::encode_ring_ops(&mut self.ring_buf, ops, op_count, body_len)
+        let reject = |msg: &'static str| {
+            KvCommitFailure::RejectedBeforeDurability(Error::InvalidArgument(msg.into()))
+        };
+        let payload_len = OP_COUNT_BYTES
+            .checked_add(body_len)
+            .filter(|&len| len <= self.ring.max_payload_len())
+            .ok_or_else(|| reject("delta overlay WAL batch exceeds formatted lane capacity"))?;
+        let op_count =
+            u32::try_from(op_len).map_err(|_| reject("overlay batch op count overflow"))?;
+        let payload = self
+            .frame
+            .prepare(payload_len)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        let seq = self.ring.append_frame(&self.ring_buf).map_err(|error| {
-            if matches!(error, Error::OutcomeUnknown(_)) {
-                KvCommitFailure::MayBeDurable(error)
-            } else {
-                KvCommitFailure::RejectedBeforeDurability(error)
-            }
-        })?;
+        overlay_wal_ring::encode_ring_ops(payload, ops, op_count)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        let seq = self
+            .ring
+            .append_prepared(&mut self.frame)
+            .map_err(|error| {
+                if matches!(error, Error::OutcomeUnknown(_)) {
+                    KvCommitFailure::MayBeDurable(error)
+                } else {
+                    KvCommitFailure::RejectedBeforeDurability(error)
+                }
+            })?;
         #[cfg(test)]
         {
             self.syncs += 1;
@@ -143,6 +169,11 @@ impl OverlayWal {
         self.syncs
     }
 
+    #[cfg(test)]
+    pub(super) fn frame_capacity(&self) -> usize {
+        self.frame.capacity()
+    }
+
     pub(super) fn checkpoint(&mut self) -> Result<()> {
         #[cfg(any(test, feature = "test-fast-sync"))]
         if std::mem::take(&mut self.fail_next_checkpoint) {
@@ -150,9 +181,7 @@ impl OverlayWal {
                 "injected overlay WAL checkpoint failure",
             )));
         }
-        if self.ring_buf.capacity() > 256 * 1024 {
-            self.ring_buf = Vec::new();
-        }
+        self.frame.release_above(RETAINED_FRAME_BYTES);
         if self.ring_last_seq > self.ring.checkpoint_seq() {
             self.ring.checkpoint(self.ring_last_seq, None)?;
         }
@@ -208,6 +237,10 @@ where
     cursor.finish()?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "overlay_wal_lane_tests.rs"]
+mod lane_tests;
 
 #[cfg(test)]
 mod tests {

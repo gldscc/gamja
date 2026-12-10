@@ -445,7 +445,7 @@ fn commit_kv_ops_rpo0_wal_recovery_and_oversized_frame_fallback() -> Result<()> 
     assert_eq!(reopened.get(b"kv/c")?.unwrap().as_slice(), b"gamma");
     drop(reopened);
 
-    // Oversized (> MAX_WAL_FRAME_BODY = 64 MiB) batch transparently falls back to transaction_wait.
+    // Batches beyond the formatted overlay WAL lane transparently fall back to transaction_wait.
     let big_limits = Limits {
         memory_bytes: 256 << 20,
         cache_bytes: 32 << 20,

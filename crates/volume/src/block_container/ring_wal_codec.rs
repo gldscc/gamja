@@ -31,6 +31,9 @@ pub(super) struct RingState {
     pub last_seq: u64,
     pub used_bytes: u64,
     pub frames: VecDeque<FrameSpan>,
+    /// Header slot (`0` or `1`) holding `header` on disk. Header rotation always writes the
+    /// other slot, so the active header stays decodable until its successor is durable.
+    pub active_slot: u64,
 }
 
 impl RingState {
@@ -38,6 +41,7 @@ impl RingState {
         Self {
             delegated,
             recovered: true,
+            active_slot: 0,
             header,
             write_pos: 0,
             last_seq: 0,
@@ -46,12 +50,13 @@ impl RingState {
         }
     }
 
-    pub(super) fn new_unrecovered(header: RingWalHeader) -> Self {
+    pub(super) fn new_unrecovered(header: RingWalHeader, active_slot: u64) -> Self {
         let write_pos = header.head_offset;
         let last_seq = header.checkpoint_seq;
         Self {
             delegated: false,
             recovered: false,
+            active_slot,
             header,
             write_pos,
             last_seq,
@@ -174,24 +179,87 @@ pub(super) fn frame_padded_len(payload_len: usize) -> Result<usize> {
     Ok(raw.next_multiple_of(PAGE_BYTES))
 }
 
-pub(super) fn encode_frame(epoch: u64, seq: u64, payload: &[u8]) -> Result<Vec<u8>> {
-    let payload_len = checked_u32_len(payload.len(), "ring_wal_payload")?;
-    if payload_len == WRAP_LEN_SENTINEL || seq == 0 {
-        return Err(Error::InvalidArgument(
-            "invalid ring WAL frame metadata".into(),
-        ));
+/// Largest payload whose padded frame an empty lane of `data_len` data bytes admits.
+///
+/// This is the single admission bound for [`super::RingWal`] frames: `append_prepared` rejects
+/// anything larger, and lane consumers size their batch routing from it.
+pub(super) fn max_frame_payload_len(data_len: u64) -> usize {
+    let max_padded = data_len.saturating_sub(PAGE_BYTES as u64);
+    let raw = max_padded.saturating_sub((FRAME_HEADER_BYTES + BLAKE3_TRAILER_LEN) as u64);
+    usize::try_from(raw)
+        .unwrap_or(usize::MAX)
+        .min(WRAP_LEN_SENTINEL as usize - 1)
+}
+
+/// Reusable, exactly-sized ring WAL frame buffer.
+///
+/// Callers encode the payload in place into the slice returned by [`Self::prepare`]; the ring
+/// stamps the frame header and BLAKE3 trailer when it appends, so the payload is never staged
+/// in a second full-size buffer.
+#[derive(Default)]
+pub struct RingFrameBuf {
+    buf: Vec<u8>,
+    prepared_payload: Option<usize>,
+}
+
+impl RingFrameBuf {
+    /// Size the buffer to exactly one zeroed padded frame and return its payload region.
+    pub fn prepare(&mut self, payload_len: usize) -> Result<&mut [u8]> {
+        let len_u32 = checked_u32_len(payload_len, "ring_wal_payload")?;
+        if len_u32 == WRAP_LEN_SENTINEL {
+            return Err(Error::InvalidArgument(
+                "invalid ring WAL frame metadata".into(),
+            ));
+        }
+        let padded = frame_padded_len(payload_len)?;
+        self.prepared_payload = None;
+        self.buf.clear();
+        self.buf.reserve_exact(padded);
+        self.buf.resize(padded, 0);
+        self.prepared_payload = Some(payload_len);
+        Ok(&mut self.buf[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + payload_len])
     }
-    let padded = frame_padded_len(payload.len())?;
-    let mut buf = vec![0u8; padded];
-    buf[..8].copy_from_slice(Magic::VolumeRingWalFrame.as_bytes());
-    buf[8..16].copy_from_slice(&epoch.to_be_bytes());
-    buf[16..24].copy_from_slice(&seq.to_be_bytes());
-    buf[24..28].copy_from_slice(&payload_len.to_be_bytes());
-    let payload_end = FRAME_HEADER_BYTES + payload.len();
-    buf[FRAME_HEADER_BYTES..payload_end].copy_from_slice(payload);
-    let digest = blake3::hash(&buf[..payload_end]);
-    buf[payload_end..payload_end + BLAKE3_TRAILER_LEN].copy_from_slice(digest.as_bytes());
-    Ok(buf)
+
+    /// Padded on-disk length of the currently prepared frame.
+    pub fn padded_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Allocated bytes retained by this buffer.
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Drop the allocation when it exceeds `max_retained` bytes.
+    pub fn release_above(&mut self, max_retained: usize) {
+        if self.buf.capacity() > max_retained {
+            *self = Self::default();
+        }
+    }
+
+    /// Stamp the frame header and BLAKE3 trailer over the prepared payload. Each prepared
+    /// payload seals at most once; resubmitting requires a fresh [`Self::prepare`].
+    pub(super) fn seal(&mut self, epoch: u64, seq: u64) -> Result<&[u8]> {
+        let payload_len = self
+            .prepared_payload
+            .take()
+            .ok_or_else(|| Error::InvalidArgument("ring WAL frame is not prepared".into()))?;
+        if seq == 0 {
+            return Err(Error::InvalidArgument(
+                "invalid ring WAL frame metadata".into(),
+            ));
+        }
+        let payload_len_u32 = checked_u32_len(payload_len, "ring_wal_payload")?;
+        let buf = &mut self.buf;
+        buf[..8].copy_from_slice(Magic::VolumeRingWalFrame.as_bytes());
+        buf[8..16].copy_from_slice(&epoch.to_be_bytes());
+        buf[16..24].copy_from_slice(&seq.to_be_bytes());
+        buf[24..28].copy_from_slice(&payload_len_u32.to_be_bytes());
+        let payload_end = FRAME_HEADER_BYTES + payload_len;
+        let digest = blake3::hash(&buf[..payload_end]);
+        buf[payload_end..payload_end + BLAKE3_TRAILER_LEN].copy_from_slice(digest.as_bytes());
+        Ok(&self.buf)
+    }
 }
 
 pub(super) fn encode_wrap_sentinel(epoch: u64) -> Result<Vec<u8>> {
