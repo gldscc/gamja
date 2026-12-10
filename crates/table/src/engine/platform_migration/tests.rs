@@ -1,4 +1,6 @@
 use super::{specs::MigrationKind, *};
+
+mod function_aliases;
 use contracts::{
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     table::{
@@ -530,6 +532,7 @@ fn migration_state_codec_contract() {
     for kind in [
         MigrationKind::SqsQueuesV1ToV2,
         MigrationKind::SqsMoveTasksV1ToV2,
+        MigrationKind::FunctionAliasesV1ToV2,
     ] {
         for phase in [
             MigrationPhase::Staging,

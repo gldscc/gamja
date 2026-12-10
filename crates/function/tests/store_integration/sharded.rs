@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
-use std::{io::Read, path::Path};
+use std::{
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use contracts::slab::{CompactReport, ExtentPtr, SlabPort};
 use contracts::table::*;
@@ -51,11 +55,15 @@ impl SlabPort for InlineOnly {
 
 /// Routes requests to four independent volume images, with Lambda tables on
 /// distinct shards. The table engines perform all actual writes and locking.
-struct ShardedTables([TableEngine; SHARD_COUNT]);
+struct ShardedTables {
+    shards: [TableEngine; SHARD_COUNT],
+    /// Rows returned by queries on the alias table, to prove indexed reads stay bounded.
+    alias_rows_read: AtomicUsize,
+}
 
 impl ShardedTables {
     fn open(dir: &Path) -> Arc<Self> {
-        let tables = Arc::new(Self(std::array::from_fn(|shard| {
+        let shards = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
                 Group::open(&[path]).unwrap()
@@ -66,7 +74,11 @@ impl ShardedTables {
                 Arc::new(Store::new(group, Limits::default()).unwrap()),
                 Arc::new(InlineOnly),
             )
-        })));
+        });
+        let tables = Arc::new(Self {
+            shards,
+            alias_rows_read: AtomicUsize::new(0),
+        });
 
         for (index, spec) in function_platform_table_specs().iter().enumerate() {
             let id = TableId(index as u64 + 1);
@@ -81,7 +93,7 @@ impl ShardedTables {
     }
 
     fn engine(&self, table: TableId) -> &TableEngine {
-        &self.0[(table.get() as usize - 1) % SHARD_COUNT]
+        &self.shards[(table.get() as usize - 1) % SHARD_COUNT]
     }
 }
 
@@ -98,7 +110,7 @@ impl PlatformTableEnsurePort for ShardedTables {
                 .position(|entry| entry.name == spec.name)
                 .unwrap();
             tables.extend(
-                self.0[index % SHARD_COUNT]
+                self.shards[index % SHARD_COUNT]
                     .ensure_platform_tables(&EnsurePlatformTablesRequest {
                         tables: vec![spec.clone()],
                     })?
@@ -127,7 +139,12 @@ impl TablePort for ShardedTables {
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.engine(req.table_id).query(req)
+        let resp = self.engine(req.table_id).query(req)?;
+        if req.table_id == ALIASES_TABLE {
+            self.alias_rows_read
+                .fetch_add(resp.items.len(), Ordering::SeqCst);
+        }
+        Ok(resp)
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
@@ -454,4 +471,94 @@ async fn cleanup_survives_outage_and_gateway_restart_on_four_shards() {
     for table in [FUNCTIONS_TABLE, VERSIONS_TABLE, ALIASES_TABLE] {
         assert_eq!(tables.table_metrics(table).unwrap().item_count, 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_filtered_aliases_read_only_the_target_range_on_four_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = ShardedTables::open(dir.path());
+    let (_, store) = service(tables.clone(), Arc::new(MemObjects::new()));
+    store.create_function(record(NS, "big")).await.unwrap();
+    let mut revision = "initial".to_owned();
+    for version in 1..=3 {
+        store
+            .publish_version(NS, "big", publish(version), &revision)
+            .await
+            .unwrap();
+        revision = format!("latest-{version}");
+    }
+    let alias = |name: &str, target| AliasRecord {
+        namespace: NS.into(),
+        function_name: "big".into(),
+        name: name.into(),
+        target,
+        description: String::new(),
+        revision_id: format!("rev-{name}"),
+    };
+    // A large alias set where only the last alias name points at version 2.
+    for i in 0..60 {
+        store
+            .create_alias(alias(&format!("a{i:02}"), VersionRef::Latest))
+            .await
+            .unwrap();
+    }
+    store
+        .create_alias(alias("zz-late", VersionRef::Published(2)))
+        .await
+        .unwrap();
+    let reads = || tables.alias_rows_read.swap(0, Ordering::SeqCst);
+    reads();
+
+    // No-match target: nothing is read.
+    let none = store
+        .list_aliases(NS, "big", Some(VersionRef::Published(1)), None, 10)
+        .await
+        .unwrap();
+    assert!(none.items.is_empty() && !none.has_more);
+    assert_eq!(reads(), 0);
+
+    // Late-match target: only the matching row is read.
+    let late = store
+        .list_aliases(NS, "big", Some(VersionRef::Published(2)), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(late.items, vec![alias("zz-late", VersionRef::Published(2))]);
+    assert!(!late.has_more);
+    assert_eq!(reads(), 1);
+
+    // Marker pagination inside one target reads the marker row plus the page.
+    let page = store
+        .list_aliases(NS, "big", Some(VersionRef::Latest), Some("a56"), 2)
+        .await
+        .unwrap();
+    let names: Vec<_> = page.items.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["a57", "a58"]);
+    assert!(page.has_more);
+    assert!(reads() <= 4);
+
+    // The version-delete reference check is bounded by the index range.
+    assert!(matches!(
+        store.delete_function(NS, "big", Some(2)).await,
+        Err(FunctionError::ResourceConflict(_))
+    ));
+    assert_eq!(reads(), 1);
+    let deleted = store.delete_function(NS, "big", Some(3)).await.unwrap();
+    assert_eq!(deleted.deleted_blob_keys, ["bundle-3"]);
+    assert_eq!(reads(), 0);
+
+    // Retargeting moves the index entry in the same write: version 2 becomes deletable.
+    store
+        .update_alias(alias("zz-late", VersionRef::Published(1)), "rev-zz-late")
+        .await
+        .unwrap();
+    let retargeted = store
+        .list_aliases(NS, "big", Some(VersionRef::Published(1)), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(retargeted.items.len(), 1);
+    store.delete_function(NS, "big", Some(2)).await.unwrap();
+    store.delete_alias(NS, "big", "zz-late").await.unwrap();
+    reads();
+    store.delete_function(NS, "big", Some(1)).await.unwrap();
+    assert_eq!(reads(), 0);
 }

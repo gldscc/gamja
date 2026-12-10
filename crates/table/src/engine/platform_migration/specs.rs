@@ -10,7 +10,10 @@ use contracts::{
     table::{
         AttributeType, AttributeValue, EnsurePlatformTableSpec, Item, KeyScalar, KeySchema,
         PlatformService, ProvisionedThroughput, TableId, TableKey, TableOwnership, TableSchema,
-        platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
+        platform_specs::{
+            FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_ROW_PAYLOAD_ATTR,
+            SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, function_alias_target_key_from_payload,
+        },
     },
 };
 use model::{
@@ -138,6 +141,8 @@ pub(crate) enum MigrationKind {
     SqsQueuesV1ToV2 = 1,
     /// `_gamja.sqs.move_tasks`: PK `(source_arn, task_id)` -> `(source_arn, task_handle)`.
     SqsMoveTasksV1ToV2 = 2,
+    /// `_gamja.function.aliases`: adds the `by_target` LSI and its `target_key` attribute.
+    FunctionAliasesV1ToV2 = 3,
 }
 
 impl MigrationKind {
@@ -145,6 +150,7 @@ impl MigrationKind {
         match v {
             1 => Ok(Self::SqsQueuesV1ToV2),
             2 => Ok(Self::SqsMoveTasksV1ToV2),
+            3 => Ok(Self::FunctionAliasesV1ToV2),
             other => Err(Error::Corruption(
                 format!("unknown platform migration kind {other}").into(),
             )),
@@ -160,7 +166,7 @@ pub(crate) enum MigrationPhase {
     Staging = 1,
     /// `/mig/*` is complete; legacy `/row/*`, `/gsi/*`, `/lsi/*`, `/ttl/*` are being deleted.
     Switching = 2,
-    /// Legacy data is gone; `/mig/*` rows are being written into `/row/*` + `/gsi/*` before schema swap.
+    /// Legacy data is gone; `/mig/*` rows are written into `/row/*`, `/lsi/*`, `/gsi/*` before schema swap.
     Applying = 3,
     /// Target schema is live; `/mig/*` and `meta/platform_migration` are being deleted.
     Cleanup = 4,
@@ -290,6 +296,26 @@ pub(super) fn detect_migration(
             return Some(MigrationKind::SqsMoveTasksV1ToV2);
         }
     }
+    if spec.service == PlatformService::Function
+        && spec.name == FUNCTION_ALIASES_TABLE
+        && is_plain_platform_schema(existing, PlatformService::Function)
+        && existing.gsis.is_empty()
+        && spec.gsis.is_empty()
+        && spec.ttl.is_none()
+        && existing.key_schema == spec.key_schema
+        && key_schema_is(
+            &existing.key_schema,
+            "function_key",
+            AttributeType::String,
+            Some(("alias_name", AttributeType::String)),
+        )
+        && spec
+            .lsis
+            .iter()
+            .any(|lsi| lsi.sort_key.name == FUNCTION_ALIAS_TARGET_KEY_ATTR)
+    {
+        return Some(MigrationKind::FunctionAliasesV1ToV2);
+    }
     None
 }
 
@@ -368,6 +394,29 @@ pub(super) fn transform_item(kind: MigrationKind, mut item: Item) -> Result<(Tab
             let key = TableKey {
                 pk: KeyScalar::String(source_arn),
                 sk: Some(KeyScalar::String(task_handle)),
+            };
+            Ok((key, item))
+        }
+        MigrationKind::FunctionAliasesV1ToV2 => {
+            let (Some(function_key), Some(alias_name)) = (
+                attr_string(&item, "function_key").filter(|s| !s.is_empty()),
+                attr_string(&item, "alias_name").filter(|s| !s.is_empty()),
+            ) else {
+                return Err(Error::Corruption(
+                    "legacy _gamja.function.aliases row missing function_key/alias_name".into(),
+                ));
+            };
+            let payload = attr_string(&item, FUNCTION_ROW_PAYLOAD_ATTR).ok_or_else(|| {
+                Error::Corruption("legacy _gamja.function.aliases row missing payload".into())
+            })?;
+            let target_key = function_alias_target_key_from_payload(&payload, &alias_name)?;
+            item.insert(
+                FUNCTION_ALIAS_TARGET_KEY_ATTR.into(),
+                AttributeValue::S(target_key),
+            );
+            let key = TableKey {
+                pk: KeyScalar::String(function_key),
+                sk: Some(KeyScalar::String(alias_name)),
             };
             Ok((key, item))
         }

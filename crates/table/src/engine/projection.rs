@@ -190,7 +190,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
     Ok(())
 }
 
-fn project_lsis(
+pub(crate) fn project_lsis(
     tx: &mut TableWriteTx,
     schema: &TableSchema,
     key: &TableKey,

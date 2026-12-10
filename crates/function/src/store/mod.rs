@@ -1,6 +1,7 @@
 //! Durable Function metadata and code bundle adapters.
 #![forbid(unsafe_code)]
 
+mod alias_target;
 mod children;
 mod cleanup;
 mod code;

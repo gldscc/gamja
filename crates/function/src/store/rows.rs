@@ -6,6 +6,7 @@ use contracts::table::{
     AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
     KeyScalar, KeySchema, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableConflict,
     TableConflictReason, TableId, TableKey, TransactWriteAction,
+    platform_specs::FUNCTION_ROW_PAYLOAD_ATTR,
 };
 use model::Error;
 use serde::{Serialize, de::DeserializeOwned};
@@ -15,7 +16,7 @@ use crate::{FunctionError, FunctionResult, ports::Page};
 
 const REVISION: &str = "revision_id";
 const ETAG: &str = "row_etag";
-const PAYLOAD: &str = "record";
+const PAYLOAD: &str = FUNCTION_ROW_PAYLOAD_ATTR;
 
 fn condition_failed(error: &Error) -> bool {
     TableConflict::of(error).is_some_and(|c| c.reason() == TableConflictReason::ConditionFailed)
@@ -234,16 +235,55 @@ impl RowTable {
                 .insert(":marker".into(), AttributeValue::S(marker.into()));
         }
 
+        self.collect(client, None, key_condition, max_items, 1, matches)
+    }
+
+    /// Pages one partition of the local secondary index `index` over the inclusive sort-key
+    /// range `[low, high]`, so only rows inside that range are read. `skip` drops at most one
+    /// inclusive-bound row (a marker) from the result.
+    pub fn page_index_range<T: DeserializeOwned>(
+        &self,
+        client: &PlatformTableClient,
+        index: &str,
+        pk: &str,
+        (sort_attr, low, high): (&str, String, String),
+        max_items: usize,
+        skip: impl Fn(&T) -> bool,
+    ) -> FunctionResult<Page<T>> {
+        let key_condition = KeyCondition {
+            expression: "#pk = :pk AND #isk BETWEEN :low AND :high".into(),
+            expr_attr_names: [("#pk".into(), self.pk()), ("#isk".into(), sort_attr.into())].into(),
+            expr_attr_values: [
+                (":pk".into(), AttributeValue::S(pk.into())),
+                (":low".into(), AttributeValue::S(low)),
+                (":high".into(), AttributeValue::S(high)),
+            ]
+            .into(),
+        };
+        self.collect(client, Some(index), key_condition, max_items, 2, |r| {
+            !skip(r)
+        })
+    }
+
+    fn collect<T: DeserializeOwned>(
+        &self,
+        client: &PlatformTableClient,
+        index: Option<&str>,
+        key_condition: KeyCondition,
+        max_items: usize,
+        extra: usize,
+        matches: impl Fn(&T) -> bool,
+    ) -> FunctionResult<Page<T>> {
         let mut query = QueryReq {
             table_id: self.id,
             key_condition,
-            index_name: None,
+            index_name: index.map(str::to_owned),
             filter: None,
             projection_expr: None,
             expr_attr_names: Default::default(),
             consistent_read: true,
             scan_index_forward: true,
-            limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),
+            limit: max_items.saturating_add(extra).clamp(1, MAX_QUERY_LIMIT),
             exclusive_start_key: None,
         };
         let mut items = Vec::new();
