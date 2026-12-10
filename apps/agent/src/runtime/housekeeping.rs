@@ -178,13 +178,14 @@ impl NodeHousekeeping {
         // Its cached scrubber owns Tier 2 progress and event identity even if
         // the anchor itself is fenced or draining. Only node health gates this
         // fabric-wide scope; the local extent loop above owns per-store admission.
-        if let Some(fabric) = fabric
-            && healthy
-                .iter()
-                .any(|shard| !shard.is_fenced() && !shard.is_draining())
-        {
+        if let Some(fabric) = fabric {
             let owner = self.scrubber_for_shard(&self.router.primary_shard())?;
-            report.merge(owner.scrub_tier2_stripes(fabric)?);
+            report.merge(owner.scrub_tier2_stripes(fabric, || {
+                self.router
+                    .shards()
+                    .iter()
+                    .any(|shard| !shard.is_fenced() && !shard.is_draining())
+            })?);
         }
         Ok(report)
     }

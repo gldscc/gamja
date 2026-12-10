@@ -130,7 +130,7 @@ fn run_repair(
         );
     }
 
-    let report = scrubber.scrub_tier2_stripes(&fabric)?;
+    let report = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(
         (report.corruptions_detected, report.corruptions_repaired),
         (1, 1)
@@ -159,7 +159,7 @@ fn run_repair(
         fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
         payload.as_slice()
     );
-    let clean = scrubber.scrub_tier2_stripes(&fabric)?;
+    let clean = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(
         (clean.corruptions_detected, clean.corruptions_repaired),
         (0, 0)
@@ -1062,7 +1062,7 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
 
     tx.gate_enabled.store(true, Ordering::Release);
     let scrubber = BitRotScrubber::new(store)?;
-    let report = scrubber.scrub_tier2_stripes(&fabric)?;
+    let report = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     tx.gate_enabled.store(false, Ordering::Release);
 
     assert_eq!(stats.gate_timeouts.load(Ordering::Acquire), 0);
@@ -1093,6 +1093,110 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     assert_eq!(
         fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
         payload.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_tier2_tick_rechecks_node_eligibility_before_advancing() -> Result<()> {
+    use crate::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+    use placement::MediaClass;
+    use tokio::sync::mpsc::channel;
+
+    let dir = tempfile::tempdir()?;
+    let fabric = Arc::new(SlabFabric::open_embedded_image(
+        dir.path().join("queued-scrub-slabs.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        None,
+    )?);
+    let disks = (0..4)
+        .map(|i| DiskSpec {
+            disk_id: format!("disk-{i}"),
+            control_path: dir.path().join(format!("disk-{i}")),
+            devices: Vec::new(),
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        })
+        .collect();
+    let router = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        disks,
+        16 << 20,
+        Some(Arc::clone(&fabric)),
+    )?;
+    assert_eq!(router.shards().len(), 4);
+    for shard in &router.shards()[..3] {
+        assert!(shard.fence("test unavailable store"));
+    }
+    let last = Arc::clone(&router.shards()[3]);
+    let scrubber = router.primary_shard().bit_rot_scrubber(ScrubConfig {
+        max_stripes_per_tick: 1,
+        ..ScrubConfig::default()
+    })?;
+    let eligible = || {
+        router
+            .shards()
+            .iter()
+            .any(|shard| !shard.is_fenced() && !shard.is_draining())
+    };
+    for seed in 1..=2 {
+        fabric.put(&pattern_bytes(60 * 1024, seed))?;
+    }
+    let slab = fabric.seal_active_slab()?;
+    assert_eq!(fabric.directory().slab_stripes(slab).len(), 2);
+
+    let (first, skipped) = std::thread::scope(|scope| -> Result<_> {
+        let (admitted_tx, mut admitted_rx) = channel(1);
+        let (resume_tx, mut resume_rx) = channel(1);
+        let scrubber = &scrubber;
+        let fabric = &fabric;
+
+        // Pause the first tick at admission while it owns the progress lock.
+        let first = scope.spawn(move || {
+            scrubber.scrub_tier2_stripes(fabric, || {
+                assert!(eligible());
+                assert!(scrubber.tier2_progress.try_lock().is_none());
+                admitted_tx.blocking_send(()).unwrap();
+                resume_rx.blocking_recv().unwrap();
+                true
+            })
+        });
+        admitted_rx.blocking_recv().unwrap();
+
+        // The competing tick sees the last Store available and attempts to
+        // acquire progress while the first tick still owns it.
+        let (queued_tx, mut queued_rx) = channel(1);
+        let queued = scope.spawn(move || {
+            assert!(eligible());
+            assert!(scrubber.tier2_progress.try_lock().is_none());
+            queued_tx.blocking_send(()).unwrap();
+            scrubber.scrub_tier2_stripes(fabric, eligible)
+        });
+        queued_rx.blocking_recv().unwrap();
+
+        let drained = last.drain(Duration::from_secs(2));
+        assert!(!eligible());
+        resume_tx.blocking_send(()).unwrap();
+        drained?;
+        Ok((first.join().unwrap()?, queued.join().unwrap()?))
+    })?;
+    assert_eq!(first.shards_checked, 1);
+    assert!(first.findings.is_empty());
+    assert_eq!(skipped, ScrubReport::default());
+
+    // Explicitly admit an independent fabric-only tick to inspect the shared
+    // checkpoint: the skipped tick must not have consumed the second stripe.
+    let remaining = scrubber.scrub_tier2_stripes(&fabric, || true)?;
+    assert_eq!(remaining.shards_checked, 1);
+    assert_eq!(
+        remaining.findings,
+        [ScrubFinding::PassCompleted(
+            ScrubPassSummary::Tier2Stripes {
+                shards_checked: 2,
+                corruptions_detected: 0,
+                corruptions_repaired: 0,
+            }
+        )]
     );
     Ok(())
 }
@@ -1152,7 +1256,7 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
             ..ScrubConfig::default()
         },
     )?;
-    let first = scrubber.scrub_tier2_stripes(&fabric)?;
+    let first = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(first.shards_checked, 12);
     assert_eq!(
         (first.corruptions_detected, first.corruptions_repaired),
@@ -1170,12 +1274,12 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
         failed_stripe.shard_disk_offsets[0].unwrap(),
     ));
     assert!(matches!(
-        scrubber.scrub_tier2_stripes(&fabric),
+        scrubber.scrub_tier2_stripes(&fabric, || true),
         Err(Error::OutcomeUnknown(_))
     ));
     assert!(tx.panic_read.lock().is_none());
 
-    let retry = scrubber.scrub_tier2_stripes(&fabric)?;
+    let retry = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(retry.shards_checked, 6);
     assert_eq!(
         (retry.corruptions_detected, retry.corruptions_repaired),
@@ -1194,10 +1298,10 @@ fn tier2_scrub_caps_stripes_and_resumes_failed_page_with_pass_totals() -> Result
     );
     assert_eq!(retry.events[2].event_type, "scrub.pass_completed");
 
-    let next_first = scrubber.scrub_tier2_stripes(&fabric)?;
+    let next_first = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(next_first.shards_checked, 12);
     assert!(next_first.events.is_empty());
-    let next_last = scrubber.scrub_tier2_stripes(&fabric)?;
+    let next_last = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(next_last.shards_checked, 12);
     assert_eq!(next_last.events.len(), 1);
     assert_eq!(next_last.events[0].event_type, "scrub.pass_completed");

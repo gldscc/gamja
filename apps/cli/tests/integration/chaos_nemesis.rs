@@ -557,7 +557,7 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     });
     assert_eq!(bad.load(Ordering::Acquire), 0);
     let scrubber = BitRotScrubber::new(store)?;
-    let rep = scrubber.scrub_tier2_stripes(&fabric)?;
+    let rep = scrubber.scrub_tier2_stripes(&fabric, || true)?;
     assert_eq!(
         (
             rep.shards_checked,
@@ -570,7 +570,9 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
         |e| e.event_type == "scrub.corruption_repaired" && e.severity == EventSeverity::Warning
     ));
     assert_eq!(
-        scrubber.scrub_tier2_stripes(&fabric)?.corruptions_detected,
+        scrubber
+            .scrub_tier2_stripes(&fabric, || true)?
+            .corruptions_detected,
         0
     );
     let rec_bytes = fabric.get_extent_bypass_cache(&ptr)?;
