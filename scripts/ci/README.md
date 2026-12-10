@@ -106,16 +106,20 @@ Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run tes
 
 CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `lld`, Rust `1.99.1`, `cargo-nextest` `0.9.152`, Helm `4.3.1`, Docker Compose, Ruby, and Node `22`.
 
-1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`):
+1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`) runs exactly 12 checks on a pull request; `python3 scripts/ci/pipeline.py check-workflow` fails the Lint job if the expanded count exceeds 12, a required name changes, or a job hands artifacts to another job:
    - `fmt` — `cargo fmt --all --check`
-   - `web` — `crates/dashboard/web` `npm ci` + `typecheck` + `build` + `test` (`crates/dashboard/ui/dist` is built on demand and not tracked in Git)
-   - `lint` — `bash scripts/ci/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `test-and-deploy`:
-     - Build 11 MSA binaries (`bash scripts/ci/run.sh build bins`)
-     - Run `GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast`
-     - Run `GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability`
-     - Run CLI/profile smoke (`scripts/ci/run.sh --help`, `scripts/ci/affected.py list --json`, `cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e`) and `python3 scripts/ci/deploy.py` to validate 2-Zone Compose profiles and `deploy/controller`, `deploy/helm`, and `charts/csi` rendering against real `check-config` binaries (without touching a cluster)
-2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): builds the 11 MSA binaries and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
+   - `web` — `crates/dashboard/web` `npm ci` + concurrent `typecheck`, `build:verify`, Vitest, sticky-comment tests and `npm audit`
+   - `lint` — one workspace-wide `cargo clippy --locked --workspace --all-targets -- -D warnings` running concurrently (`pipeline.py parallel`) with `scripts/ci/dag.sh`, `pipeline.py check-workflow`, `sync_nextest_filters.sh --check`, `cargo audit` and `cargo deny check advisories licenses bans sources`
+   - `test (1)`–`test (6)` — each job restores the cached dashboard UI dist, builds only its own packages' tests (or its nextest `count:k/N` shard of a split package) with sccache and runs them under both the `fast` (`GAMJA_TEST_FAST_SYNC=1`) and `durability` (`GAMJA_TEST_FAST_SYNC=0`) profiles (`pipeline.py run-job`), with `CARGO_BUILD_JOBS` and nextest `--test-threads` set to the runner CPU count. The `gamja`, `deploy` (`deploy.py` render, Helm and script smoke, the path-filtered Compose edge-data smoke) and `metrics` (CI metrics collect/compare and the sticky metrics comment) units each take a separate job, and each of those jobs runs `cargo build --workspace --bins` first. Each job reports per-phase wall time, `/proc/stat` CPU and iowait in its step summary and uploads `test-report-<run_attempt>-N`
+   - `test-and-deploy` — zero-checkout aggregate over `test (1..6)`
+   - `review-signal-reset` / `review-signal` — label reset and the ready-for-review signal with its stale-head guard
+2. **`nightly`** (`schedule` / `workflow_dispatch`, `.github/workflows/nightly.yml`): builds the workspace and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`. It never runs on pull requests.
+
+#### Test job packing (`scripts/ci/pipeline.py`, `scripts/ci/timings.json`)
+
+- `CRATE_GROUPS` in `pipeline.py` is the only hand-kept package list; every workspace member belongs to exactly one group, and each package is one LPT unit. A package whose modeled cost exceeds 90s is split into nextest `count:k/N` shards on distinct jobs; each shard job lists all N partitions of the built package and fails unless they are pairwise disjoint and their union equals the unpartitioned list.
+- `timings.json` holds the measured cost of each unit (test-target compile share, serial `fast`/`durability` nextest seconds and the longest single test of each), the runner CPU count, the per-job setup and external-dependency compile prefix, the MSA binary build, and the `deploy`/`metrics` units. `pipeline.py plan` packs the units into six jobs by longest-processing-time and refines with single moves and swaps; `check-workflow` fails if the max-min spread exceeds 15% or the units do not cover every package exactly once (which makes the union of the six jobs equal to the unsharded run).
+- New packages get a locally measured seed with `python3 scripts/ci/pipeline.py seed-timings`. Refresh the manifest from every attempt of a run: download each `test-report-<attempt>-<job>` artifact into a directory of the same name (`gh run download <run> -n test-report-<attempt>-<job> -D test-report-<attempt>-<job>`), optionally save raw logs with `gh run view <run> --attempt <attempt> --log`, and run `python3 scripts/ci/pipeline.py measure --reports 'test-report-*/job-report.json' --log <attempt log> ...`; each unit keeps the slowest attempt observed.
 
 ## Docker and Deployment Config Checks
 
