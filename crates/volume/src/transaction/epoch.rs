@@ -13,7 +13,10 @@ use crate::{Error, Result};
 
 use super::{
     Inner,
-    pins::{EPOCH_SLOT_COUNT, EpochSlot, PinHandle, SLOT_PENDING, SnapshotPin},
+    pins::{
+        EPOCH_SLOT_COUNT, EpochSlot, EpochSlotAdmission, PinHandle, RetireOutcome, SLOT_PENDING,
+        SnapshotPin,
+    },
     read,
 };
 
@@ -65,15 +68,20 @@ pub(super) fn current_view_shard() -> usize {
 pub(crate) struct RetiredPins {
     slots: Vec<u16>,
     overflow: Vec<Arc<SnapshotPin>>,
+    revoked_admitting: u64,
 }
 
 impl RetiredPins {
     pub(crate) fn is_empty(&self) -> bool {
-        self.slots.is_empty() && self.overflow.is_empty()
+        self.slots.is_empty() && self.overflow.is_empty() && self.revoked_admitting == 0
+    }
+
+    pub(crate) fn needs_read_barrier(&self) -> bool {
+        !self.slots.is_empty() || !self.overflow.is_empty()
     }
 
     pub(crate) fn len(&self) -> u64 {
-        (self.slots.len() + self.overflow.len()) as u64
+        (self.slots.len() + self.overflow.len()) as u64 + self.revoked_admitting
     }
 }
 
@@ -128,38 +136,79 @@ pub(crate) struct ViewSlotGuard<'a> {
     registry: &'a ReadViewRegistry,
     inner: &'a Inner,
     armed: bool,
-    epoch_slot: Option<(u16, u64)>,
+    epoch_slot: Option<(u16, EpochSlotAdmission)>,
 }
 
 impl ViewSlotGuard<'_> {
-    pub(crate) fn epoch_slot(&self) -> Option<(u16, u64)> {
-        self.epoch_slot
+    pub(crate) fn has_epoch_slot(&self) -> bool {
+        self.epoch_slot.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn epoch_slot_index(&self) -> Option<u16> {
+        self.epoch_slot.as_ref().map(|(idx, _)| *idx)
+    }
+
+    pub(crate) fn is_epoch_slot_expired(&self) -> bool {
+        match self.epoch_slot.as_ref() {
+            Some((idx, admission)) => {
+                self.registry.slots[*idx as usize].is_admission_expired(admission)
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn stage_epoch_generation(&self, generation: u64) -> Result<()> {
+        let Some((idx, admission)) = self.epoch_slot.as_ref() else {
+            return Err(Error::Corruption(
+                "missing epoch slot admission guard".into(),
+            ));
+        };
+        self.registry.slots[*idx as usize].stage_generation(admission, generation)
+    }
+
+    /// Finalize the owned epoch slot admission (`STATE_ADMITTING -> STATE_LIVE`), disarm this
+    /// RAII guard, and transfer ownership into the returned `PinHandle`.
+    pub(crate) fn finalize_epoch_slot(&mut self) -> Result<PinHandle> {
+        let Some((idx, admission)) = self.epoch_slot.take() else {
+            return Err(Error::Corruption(
+                "missing epoch slot admission guard".into(),
+            ));
+        };
+        match self.registry.slots[idx as usize].finalize_admission(admission) {
+            Ok(live_seq) => {
+                self.armed = false;
+                Ok(PinHandle::EpochSlot { idx, seq: live_seq })
+            }
+            Err(admission) => {
+                self.epoch_slot = Some((idx, admission));
+                Err(read::pin_expired())
+            }
+        }
     }
 
     pub(crate) fn release_epoch_slot_for_overflow(&mut self) {
-        if let Some((idx, seq)) = self.epoch_slot.take() {
-            self.registry.slots[idx as usize].release(seq);
+        if let Some((idx, admission)) = self.epoch_slot.take() {
+            self.registry.slots[idx as usize].abort_admission(admission);
         }
     }
 
     pub(crate) fn disarm(&mut self) {
+        debug_assert!(self.epoch_slot.is_none());
         self.armed = false;
-        self.epoch_slot = None;
     }
 }
 
 impl Drop for ViewSlotGuard<'_> {
     fn drop(&mut self) {
         if !self.armed {
+            debug_assert!(self.epoch_slot.is_none());
             return;
         }
-        let notify = match self.epoch_slot.take() {
-            Some((idx, seq)) => self
-                .registry
-                .release_view(&PinHandle::EpochSlot { idx, seq }),
-            None => self.registry.release_slot(),
-        };
-        if notify {
+        if let Some((idx, admission)) = self.epoch_slot.take() {
+            self.registry.slots[idx as usize].abort_admission(admission);
+        }
+        if self.registry.release_slot() {
             let _admission = self.inner.lock_admission();
             self.inner.changed.notify_all();
         }
@@ -255,11 +304,10 @@ impl ReadViewRegistry {
         generation: u64,
     ) -> Result<PinHandle> {
         let mut guard = self.acquire_view_guard(inner, max_read_views, allow_closed)?;
-        if let Some((idx, seq)) = guard.epoch_slot() {
+        if guard.has_epoch_slot() {
             if generation < SLOT_PENDING {
-                self.slots[idx as usize].publish_generation(generation);
-                guard.disarm();
-                return Ok(PinHandle::EpochSlot { idx, seq });
+                guard.stage_epoch_generation(generation)?;
+                return guard.finalize_epoch_slot();
             }
             guard.release_epoch_slot_for_overflow();
         }
@@ -278,6 +326,7 @@ impl ReadViewRegistry {
         self.shards[shard_idx & (READ_VIEW_SHARDS - 1)].lock()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn epoch_slot(&self, idx: u16) -> &EpochSlot {
         &self.slots[idx as usize]
@@ -402,8 +451,11 @@ impl ReadViewRegistry {
         let is_expired = |created| now.saturating_duration_since(created) >= ttl;
         let mut retired = RetiredPins::default();
         for (idx, slot) in self.slots.iter().enumerate() {
-            if slot.try_retire_if_stale(|created_ns| is_expired(self.decode_created(created_ns))) {
-                retired.slots.push(idx as u16);
+            match slot.try_retire_if_stale(|created_ns| is_expired(self.decode_created(created_ns)))
+            {
+                RetireOutcome::NotExpired => {}
+                RetireOutcome::RetiredLive => retired.slots.push(idx as u16),
+                RetireOutcome::RevokedAdmitting => retired.revoked_admitting += 1,
             }
         }
         for shard in &self.shards {
@@ -458,10 +510,11 @@ mod tests {
             let registry = ReadViewRegistry::default();
             let created = registry.epoch_origin + offset;
             let slot = registry.epoch_slot(0);
-            let seq = slot
+            let admission = slot
                 .try_acquire(registry.encode_created(created).unwrap())
                 .unwrap();
-            slot.publish_generation(1);
+            slot.stage_generation(&admission, 1).unwrap();
+            let seq = slot.finalize_admission(admission).unwrap();
             let slot_pin = PinHandle::EpochSlot { idx: 0, seq };
             let overflow_pin = PinHandle::Overflow(registry.lock_shard(0).insert(0, 1, created));
 
