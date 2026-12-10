@@ -132,8 +132,6 @@ impl LiveRdbStack {
             ..Default::default()
         };
         gw_cfg.auth.allow_insecure_loopback = true;
-        let gw = RdbGatewayNode::start(gw_cfg).await.unwrap();
-
         let (sc, sk) = sign_leaf(
             &ca,
             now,
@@ -166,6 +164,9 @@ impl LiveRdbStack {
             })
             .await
             .unwrap();
+        // The gateway opens its `Authority` read-only, so the credential authority (id-vault)
+        // must have initialized the auth state first.
+        let gw = RdbGatewayNode::start(gw_cfg).await.unwrap();
         let _ = id_authority.authz_store().upsert_namespace(
             &ActorAuthority::root(),
             UpsertNamespaceInput {

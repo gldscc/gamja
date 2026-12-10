@@ -214,7 +214,7 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
             issue_token_rpc(&cc, PeerRole::Agent, "agent-1"),
             issue_token_rpc(&cc, PeerRole::Agent, "agent-2"),
             issue_token_rpc(&cc, PeerRole::Agent, "agent-3"),
-            issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-table-1"),
+            issue_token_rpc(&cc, PeerRole::GatewayTable, "gw-table-1"),
             issue_token_rpc(&cc, PeerRole::Console, "console-tbl"),
         );
 
@@ -380,7 +380,7 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
         let (_rcfg, [mut a1, _a2, _a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rep_ids, ag_addrs, ag_metrics, &logs);
         let tcon = issue_token_rpc(&cc, PeerRole::Console, "console-tbl-fo");
         let (ak, sk) = provision_e2e_sa(dir.path(), "tbl-fo", a[10], a[11], &format!("GAMJA_CONTROLLER={co}\nGAMJA_JOIN_TOKEN={tcon}\nGAMJA_PKI_DIR={}", dir.path().join("pki-con").display()), &logs, TABLE_SA_POLICY).await;
-        let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-table-1"), &logs);
+        let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &issue_token_rpc(&cc, PeerRole::GatewayTable, "gw-table-1"), &logs);
         let (http, gw) = (EdgePeerClient::enroll(&cc, &co, "edge-data-1"), a[8]);
 
         dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"failover_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":16,"DistanceMetric":"COSINE","Quantization":"RABITQ4","Nlist":2}]}"#).unwrap()).await;

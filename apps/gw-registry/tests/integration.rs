@@ -235,6 +235,18 @@ fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
     svc
 }
 
+/// Boot the credential authority (the id-vault/Console writer role) over the shared platform
+/// tables so `_gamja.auth.sessions` holds the auth master before a gateway starts: the gateway
+/// only opens its `Authority` read-only and fails closed until that state exists.
+async fn seed_credential_authority(mem: &Arc<MemTable>) -> Result<Arc<auth::Authority>> {
+    let cfg = auth::OriginAuthFileSettings {
+        allow_insecure_loopback: true,
+        ..Default::default()
+    }
+    .to_auth_config()?;
+    auth::Authority::new(PlatformTableClient::from_unified(Arc::clone(mem)), cfg).await
+}
+
 struct AllowAll;
 
 #[async_trait::async_trait]
@@ -268,6 +280,7 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         &mtls.srv_key,
         &mtls.ca,
     )?;
+    seed_credential_authority(&mem_tables).await?;
     let make_cfg = || {
         let mut cfg = RegistryGatewayConfig::default();
         cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -685,6 +698,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         cert_ips: Vec::new(),
     });
 
+    seed_credential_authority(&mem_tables).await?;
     let gw = RegistryGatewayNode::start(cfg).await?;
     let auth = gw.authority().unwrap();
     let seed_store = auth::authz::AuthzStore::new(
