@@ -18,7 +18,7 @@ pub use port::{
 use crate::branch::BranchId;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{cmp::Ordering, collections::BTreeSet, fmt, str::FromStr};
 
 /// Maximum byte length of a validated [`ProjectionId`].
 pub const MAX_PROJECTION_ID_BYTES: usize = 128;
@@ -428,9 +428,56 @@ pub struct MountProjectionSpec {
     pub entries: Vec<ProjectedSourceObject>,
 }
 
+/// Proof of complete mount validation, borrowing the immutable input so it
+/// cannot be changed between admission and storage.
+#[derive(Debug)]
+pub struct ValidatedMountProjectionSpec<'a>(&'a MountProjectionSpec);
+
+impl<'a> ValidatedMountProjectionSpec<'a> {
+    pub fn spec(&self) -> &'a MountProjectionSpec {
+        self.0
+    }
+}
+
+/// Sort by components rather than raw path bytes so a file sorts immediately
+/// before its first descendant, even if a sibling name sorts before '/'.
+#[derive(PartialEq, Eq)]
+struct NormalizedFilePath(String);
+
+impl Ord for NormalizedFilePath {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.split('/').cmp(other.0.split('/'))
+    }
+}
+
+impl PartialOrd for NormalizedFilePath {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn validated_file_paths(entries: &[ProjectedSourceObject]) -> Result<BTreeSet<NormalizedFilePath>> {
+    let mut paths = BTreeSet::new();
+    for entry in entries {
+        // Retain just one complete normalized path per file, never directory
+        // prefixes. Entry validation still runs in request order.
+        if !paths.insert(NormalizedFilePath(entry.validate()?.join("/"))) {
+            return Err(Error::InvalidArgument(
+                "duplicate projected logical_path".into(),
+            ));
+        }
+    }
+    Ok(paths)
+}
+
 impl MountProjectionSpec {
     /// Validate mount spec, export path, RBAC scope, and unique normalized entry paths.
     pub fn validate(&self) -> Result<()> {
+        self.validated().map(|_| ())
+    }
+
+    /// Validate once and carry the proof across in-process create boundaries.
+    pub fn validated(&self) -> Result<ValidatedMountProjectionSpec<'_>> {
         validate_export_path(&self.export_path)?;
         self.source.validate()?;
         self.mode.validate()?;
@@ -440,31 +487,147 @@ impl MountProjectionSpec {
                 "projection mount entries exceed maximum bound".into(),
             ));
         }
-        let mut file_paths = BTreeSet::new();
-        let mut dir_prefixes = BTreeSet::new();
-        for entry in &self.entries {
-            let segments = entry.validate()?;
-            if !file_paths.insert(segments.join("/")) {
+        let file_paths = validated_file_paths(&self.entries)?;
+        for (parent, next) in file_paths.iter().zip(file_paths.iter().skip(1)) {
+            if next
+                .0
+                .strip_prefix(parent.0.as_str())
+                .is_some_and(|suffix| suffix.starts_with('/'))
+            {
                 return Err(Error::InvalidArgument(
-                    "duplicate projected logical_path".into(),
+                    "projected file path collides with synthetic directory path".into(),
                 ));
             }
-            for end in 1..segments.len() {
-                dir_prefixes.insert(segments[..end].join("/"));
-            }
         }
-        if file_paths.iter().any(|p| dir_prefixes.contains(p)) {
-            return Err(Error::InvalidArgument(
-                "projected file path collides with synthetic directory path".into(),
-            ));
-        }
-        Ok(())
+        Ok(ValidatedMountProjectionSpec(self))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mount_with_paths(paths: impl IntoIterator<Item = String>) -> Result<MountProjectionSpec> {
+        Ok(MountProjectionSpec {
+            projection_id: ProjectionId::parse("path-validation")?,
+            export_path: "/exports/test".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "bucket-a".into(),
+                prefix: String::new(),
+            },
+            mode: ProjectionMode::ReadOnly,
+            rbac: ProjectionRbacScope {
+                owner_principal: "alice".into(),
+                allowed_principals: vec![],
+                allow_read_roles: vec![],
+                allow_write_roles: vec![],
+                read_only_for_non_owners: true,
+            },
+            entries: paths
+                .into_iter()
+                .map(|logical_path| ProjectedSourceObject {
+                    logical_path,
+                    size_bytes: 0,
+                    chunks: vec![],
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn projection_path_validation_preserves_normalized_duplicates_and_component_collisions()
+    -> Result<()> {
+        let mount = |paths: &[&str]| mount_with_paths(paths.iter().map(|p| (*p).to_owned()));
+        // Bytewise ordering would put punctuation between "a" and "a/child".
+        // A shared string prefix alone is not a file/directory collision.
+        mount(&["a", "a!", "a-/child", "ab/child", "/dir/α", "dir/β"])?.validate()?;
+
+        for (paths, message) in [
+            (&["file", "/file"][..], "duplicate projected logical_path"),
+            (&["/dir/α", "dir/α"][..], "duplicate projected logical_path"),
+            (
+                &["a", "a!", "a/child"][..],
+                "projected file path collides with synthetic directory path",
+            ),
+            (
+                &["/a/child/grandchild", "a!", "a"][..],
+                "projected file path collides with synthetic directory path",
+            ),
+            (
+                &["a", "a/child", "/a"][..],
+                "duplicate projected logical_path",
+            ),
+            (
+                &["x", "/x", "bad/../path"][..],
+                "duplicate projected logical_path",
+            ),
+        ] {
+            assert!(matches!(
+                mount(paths)?.validated(),
+                Err(Error::InvalidArgument(reason)) if reason.as_ref() == message
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_path_validation_indexes_only_complete_paths_at_deep_and_wide_bounds() -> Result<()>
+    {
+        let deep = format!("{}xy", "x/".repeat((MAX_PROJECTION_PATH_BYTES - 2) / 2));
+        assert_eq!(deep.len(), MAX_PROJECTION_PATH_BYTES);
+        let spec = mount_with_paths([format!("/{deep}")])?;
+        let paths = validated_file_paths(&spec.entries)?;
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths.first().map(|p| p.0.as_str()), Some(deep.as_str()));
+        assert!(std::ptr::eq(spec.validated()?.spec(), &spec));
+        assert!(mount_with_paths([format!("{deep}z")])?.validate().is_err());
+
+        let mut wide = mount_with_paths((0..MAX_MOUNTS).map(|i| format!("shared/{i:05}")))?;
+        let paths = validated_file_paths(&wide.entries)?;
+        assert_eq!(paths.len(), MAX_MOUNTS);
+        assert_eq!(
+            paths.iter().map(|p| p.0.len()).sum::<usize>(),
+            wide.entries
+                .iter()
+                .map(|e| e.logical_path.len())
+                .sum::<usize>()
+        );
+        wide.validate()?;
+        wide.entries.push(wide.entries[0].clone());
+        assert!(matches!(
+            wide.validated(),
+            Err(Error::InvalidArgument(reason))
+                if reason.as_ref() == "projection mount entries exceed maximum bound"
+        ));
+
+        let shared = "ancestor/".repeat(64);
+        let deep_wide = mount_with_paths((0..128).map(|i| format!("{shared}{i:03}")))?;
+        let paths = validated_file_paths(&deep_wide.entries)?;
+        assert_eq!(paths.len(), 128);
+        assert_eq!(
+            paths.iter().map(|p| p.0.len()).sum::<usize>(),
+            128 * (shared.len() + 3)
+        );
+        deep_wide.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn projection_path_validation_still_rejects_invalid_names_and_chunks() -> Result<()> {
+        mount_with_paths(["a".repeat(255)])?.validate()?;
+        for bad in ["", "/", "//a", "a//b", "a/", "a/../b", "a/./b", "a/\0b"] {
+            assert!(mount_with_paths([bad.to_owned()])?.validate().is_err());
+        }
+        assert!(mount_with_paths(["a".repeat(256)])?.validate().is_err());
+        let mut spec = mount_with_paths(["valid".to_owned()])?;
+        spec.entries[0].size_bytes = 1;
+        assert!(matches!(
+            spec.validated(),
+            Err(Error::InvalidArgument(reason))
+                if reason.as_ref() == "non-empty projected object must provide chunk spans"
+        ));
+        Ok(())
+    }
 
     #[test]
     fn projection_validation_rbac_and_receipt_roundtrip() -> Result<()> {

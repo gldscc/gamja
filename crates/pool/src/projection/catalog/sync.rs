@@ -10,7 +10,7 @@ use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
-        ProjectionMode, ProjectionRef,
+        ProjectionMode, ProjectionRef, ValidatedMountProjectionSpec,
     },
 };
 use model::{CachePadded, Error, Result};
@@ -57,8 +57,16 @@ impl ProjectionStore {
     /// visible row (identical spec or not) is a `Conflict`, while an unpublished attempt's
     /// staging is reconciled and rebuilt.
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
-        req.validate()?;
-        let spec = &req.spec;
+        self.create_validated_projection(req.spec.validated()?)
+    }
+
+    /// Create from a fully validated immutable spec, without repeating the
+    /// validation performed at an in-process admission boundary.
+    pub fn create_validated_projection(
+        &self,
+        validated: ValidatedMountProjectionSpec<'_>,
+    ) -> Result<ProjectionRef> {
+        let spec = validated.spec();
         let _catalog_guard =
             PROJECTION_CATALOG_LOCKS[catalog_lock_shard(&spec.projection_id)].lock();
         let now_ms = self.now_ms();
