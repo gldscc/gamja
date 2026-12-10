@@ -6,8 +6,8 @@ use crate::filesystem::{CATALOGUE, namespace, read_registration};
 pub use crate::projection::visit_projection_live_receipts;
 
 mod pinned;
-pub use pinned::{PinBounds, PinDomains, visit_pinned_stage_receipts};
 pub(crate) use pinned::visit_pinned_committed_stages;
+pub use pinned::{PinBounds, PinDomains, visit_pinned_stage_receipts};
 
 /// Decode and validate a single filesystem catalogue `(key, value)` entry.
 ///
