@@ -349,6 +349,10 @@ pub struct OutboxReplayRequest {
     pub from_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_seq: Option<u64>,
+    /// When set, the replayed records are re-dispatched to this hook. Dispatch is a
+    /// leader-only side effect fenced to the current leadership term: a follower
+    /// answers with a leader redirect and never reports success without delivery.
+    /// When unset, the replay is a read-only listing servable by readable followers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_id: Option<String>,
     #[serde(default = "default_outbox_replay_limit")]

@@ -79,6 +79,24 @@ impl ConsensusEngine {
         Ok(AuthorityTerm(term))
     }
 
+    /// Canonical fence for leader-only external side effects (webhook delivery,
+    /// outbox replay dispatch): the node must still be the quorum-backed leader
+    /// *and* still hold exactly the `authority` term that authorized the effect.
+    /// A follower or a leader whose term has moved on fails closed with a
+    /// `NotLeader` redirect before the effect runs.
+    pub fn require_leader_term(
+        &self,
+        authority: AuthorityTerm,
+    ) -> std::result::Result<(), ProposeError> {
+        let current = self.require_leader()?;
+        if current != authority {
+            return Err(ProposeError::NotLeader(self.leader_redirect(
+                "controller leadership term superseded; side effect fenced",
+            )));
+        }
+        Ok(())
+    }
+
     /// Ensure this controller (Leader or healthy Follower) has an active quorum lease
     /// so read-only discovery, topology, partition directories, and `/v1/ctrl/watch-delta`
     /// can be served directly from wait-free `ArcSwap<ControllerReadSnapshot>`.

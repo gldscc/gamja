@@ -3,6 +3,8 @@
 
 mod dispatcher;
 mod election;
+#[cfg(test)]
+mod outbox_fence_tests;
 mod peers;
 mod propose;
 mod rpc;
