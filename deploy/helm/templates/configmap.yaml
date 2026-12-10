@@ -297,6 +297,10 @@ data:
     max_payload_bytes = {{ int64 .Values.function.maxPayloadBytes }}
     request_timeout_seconds = {{ int64 .Values.function.requestTimeoutSeconds }}
     drain_timeout_seconds = {{ int64 .Values.function.drainTimeoutSeconds }}
+    {{- if .Values.idVault.enabled }}
+    # Execution-role STS sessions are minted and revoked only by gamja-id over cluster mTLS.
+    id_vault_url = {{ printf "https://%s-id-vault:%d" $fullname (int .Values.idVault.port) | quote }}
+    {{- end }}
 
     [runtime]
     max_isolates = {{ int .Values.function.runtime.maxIsolates }}

@@ -300,7 +300,7 @@ spec:
 {{- end }}
 {{- end }}
 ---
-# gw-function runs tenant code: egress ONLY to agent/controller RPC, opted-in data gateways, DNS, and public HTTPS :443.
+# gw-function runs tenant code: egress ONLY to agent/controller RPC, opted-in data gateways, gamja-id STS, DNS, and public HTTPS :443.
 # Every :443 peer is an explicit ipBlock; private, cluster, and cloud-metadata ranges are always excluded.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -339,6 +339,15 @@ spec:
               {{- include "gamja.componentSelector" (list $ $gw.name) | nindent 14 }}
       ports:
         - {port: {{ int $gw.values.port }}, protocol: TCP}
+    {{- end }}
+    {{- if .Values.idVault.enabled }}
+    # Execution-role STS mint/revoke peer RPCs on gamja-id (cluster mTLS, PeerRole::GatewayFunction).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list . "id-vault") | nindent 14 }}
+      ports:
+        - {port: {{ int .Values.idVault.port }}, protocol: TCP}
     {{- end }}
     - to:
         - namespaceSelector:
