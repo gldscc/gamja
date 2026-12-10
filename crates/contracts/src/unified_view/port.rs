@@ -252,25 +252,18 @@ pub fn normalize_relative_path(raw: &str) -> Result<Vec<String>> {
 }
 
 fn split_valid_segments(trimmed: &str, msg: &'static str) -> Result<Vec<String>> {
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_PROJECTION_PATH_BYTES
-        || trimmed.ends_with('/')
-        || trimmed.contains("//")
-        || trimmed.chars().any(char::is_control)
-    {
+    if trimmed.len() > MAX_PROJECTION_PATH_BYTES {
         return Err(Error::InvalidArgument(msg.into()));
     }
     let mut segments = Vec::new();
     for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(Error::InvalidArgument(msg.into()));
-        }
+        validate_entry_name(seg).map_err(|_| Error::InvalidArgument(msg.into()))?;
         segments.push(seg.to_owned());
     }
     Ok(segments)
 }
 
-/// Validate a single POSIX child entry name (no `/`, empty, `.`, `..`, or control bytes).
+/// Validate a single POSIX child entry name (1–255 UTF-8 bytes, no `/`, `.`, `..`, or controls).
 pub fn validate_entry_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 255
@@ -284,4 +277,59 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mounted_path_components_use_entry_name_validation() -> Result<()> {
+        // The limit is measured in UTF-8 bytes, not Unicode scalar values.
+        for valid in [
+            "a".repeat(254),
+            "a".repeat(255),
+            "é".repeat(127),
+            format!("{}a", "é".repeat(127)),
+        ] {
+            validate_entry_name(&valid)?;
+            validate_export_path(&format!("/{valid}/dir"))?;
+            validate_export_path(&format!("/dir/{valid}"))?;
+            assert_eq!(
+                normalize_relative_path(&format!("{valid}/file"))?,
+                [valid.as_str(), "file"]
+            );
+            assert_eq!(
+                normalize_relative_path(&format!("dir/{valid}"))?,
+                ["dir", valid.as_str()]
+            );
+        }
+
+        for invalid in [
+            "a".repeat(256),
+            "é".repeat(128),
+            "".into(),
+            ".".into(),
+            "..".into(),
+            "control\n".into(),
+        ] {
+            assert!(matches!(
+                validate_entry_name(&invalid),
+                Err(Error::InvalidArgument(_))
+            ));
+            for path in [format!("/{invalid}/file"), format!("/dir/{invalid}")] {
+                assert!(matches!(
+                    validate_export_path(&path),
+                    Err(Error::InvalidArgument(_))
+                ));
+                assert!(matches!(
+                    normalize_relative_path(&path),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+        }
+        validate_export_path("/")?;
+        assert!(normalize_relative_path("/").is_err());
+        Ok(())
+    }
 }

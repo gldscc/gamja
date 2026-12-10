@@ -1272,3 +1272,251 @@ fn projection_late_encode_failure_cleans_staged_rows_and_retry_is_clean() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn mounted_path_components_match_lookup_byte_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("component-limit.img");
+    let pid = ProjectionId::parse("component-limit")?;
+    let branch_id = BranchId::parse("exp/component-limit")?;
+    let ascii_254 = "a".repeat(254);
+    let ascii_255 = "a".repeat(255);
+    let ascii_256 = "a".repeat(256);
+    let utf8_254 = "é".repeat(127);
+    let utf8_255 = format!("{utf8_254}a");
+    let utf8_256 = "é".repeat(128);
+
+    {
+        let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+        let proj = pool.projection_store();
+        let branches = BranchStore::new(pool.raw_store());
+        let mode = ProjectionMode::CowBranchOverlay {
+            branch_id: branch_id.clone(),
+        };
+        let export = format!("/{ascii_255}/{utf8_255}");
+
+        for invalid in [&ascii_256, &utf8_256] {
+            // Reject oversized export components and both directory and leaf components
+            // before publishing any catalog row, tree records, or COW branch.
+            for (path, logical) in [
+                (format!("/{invalid}/mount"), "valid/file".to_owned()),
+                (format!("/mount/{invalid}"), "valid/file".to_owned()),
+                (export.clone(), format!("{invalid}/file")),
+                (export.clone(), format!("dir/{invalid}")),
+            ] {
+                let req = mount_spec(
+                    pid.as_str(),
+                    &path,
+                    mode.clone(),
+                    false,
+                    vec![
+                        entry("earlier/valid", 0, vec![]),
+                        entry(&logical, 0, vec![]),
+                    ],
+                );
+                assert!(matches!(req.validate(), Err(Error::InvalidArgument(_))));
+                assert!(matches!(
+                    proj.create_projection(&req),
+                    Err(Error::InvalidArgument(_))
+                ));
+                assert!(proj.list_projections()?.is_empty());
+                assert!(matches!(proj.get_projection(&pid), Err(Error::NotFound)));
+                assert!(matches!(
+                    branches.get_branch(&branch_id),
+                    Err(Error::NotFound)
+                ));
+                assert!(
+                    pool.raw_store()
+                        .snapshot()?
+                        .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?
+                        .entries
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    // Reopen after rejection: no catalog/route or tree state survived. A corrected
+    // same-id mount succeeds, including exactly 255 UTF-8 bytes in every component.
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let proj = pool.projection_store();
+    assert!(proj.list_projections()?.is_empty());
+    assert!(matches!(
+        BranchStore::new(pool.raw_store()).get_branch(&branch_id),
+        Err(Error::NotFound)
+    ));
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?
+            .entries
+            .is_empty()
+    );
+    let export = format!("/{ascii_255}/{utf8_255}");
+    let expected = [
+        (&ascii_254, &utf8_254),
+        (&ascii_255, &utf8_255),
+        (&utf8_255, &ascii_255),
+    ];
+    let req = mount_spec(
+        pid.as_str(),
+        &export,
+        ProjectionMode::ReadOnly,
+        true,
+        expected
+            .iter()
+            .map(|(dir, file)| entry(&format!("{dir}/{file}"), 0, vec![]))
+            .collect(),
+    );
+    let record = proj.create_projection(&req)?;
+    assert_eq!(record.export_path, export);
+    assert_eq!(record.file_count, expected.len() as u64);
+    for (dir_name, file_name) in expected {
+        let dir_node = proj.lookup(&pid, 1, dir_name, "alice", &[])?;
+        let file_node = proj.lookup(&pid, dir_node.inode, file_name, "alice", &[])?;
+        assert_eq!(file_node.full_path, format!("/{dir_name}/{file_name}"));
+        assert_eq!(
+            proj.readdir(&pid, dir_node.inode, "alice", &[])?,
+            vec![file_node.clone()]
+        );
+        assert_eq!(
+            proj.readdir_page(&pid, dir_node.inode, None, 1, "alice", &[])?
+                .entries,
+            vec![file_node]
+        );
+    }
+    assert_eq!(proj.readdir(&pid, 1, "alice", &[])?.len(), expected.len());
+    for invalid in [&ascii_256, &utf8_256] {
+        assert!(matches!(
+            proj.lookup(&pid, 1, invalid, "alice", &[]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            keys::proj_dentry_key(&pid, 1, invalid),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn mounted_path_legacy_invalid_names_fail_closed_but_can_be_unmounted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("legacy-component.img");
+    let pid = ProjectionId::parse("legacy-component")?;
+    let invalid = "é".repeat(128);
+    {
+        let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+        let proj = pool.projection_store();
+        proj.create_projection(&mount_spec(
+            pid.as_str(),
+            "/legacy-component",
+            ProjectionMode::ReadOnly,
+            true,
+            vec![entry("old", 0, vec![]), entry("still-valid", 0, vec![])],
+        ))?;
+        // Emulate the old mount encoder's persisted dentry and inode, bypassing
+        // the newly validated key constructor only in this fixture.
+        let mut node = proj.lookup(&pid, 1, "old", "alice", &[])?;
+        let old_key = keys::proj_dentry_key(&pid, 1, "old")?;
+        let mut invalid_key = keys::proj_dentry_prefix(&pid, 1);
+        invalid_key.extend_from_slice(invalid.as_bytes());
+        let inode_key = keys::proj_inode_key(&pid, node.inode);
+        let inode_value = node.inode.to_be_bytes();
+        node.name = invalid.clone();
+        node.full_path = format!("/{invalid}");
+        let encoded = keys::encode_inode(&node)?;
+        let store = pool.raw_store();
+        let guard = store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
+        guard
+            .commit_kv_ops(
+                &[
+                    volume::KvOp::Delete(&old_key),
+                    volume::KvOp::Put(&invalid_key, &inode_value),
+                    volume::KvOp::Put(&inode_key, &encoded),
+                ],
+                crate::WRITE_WAIT,
+            )
+            .map_err(volume::KvCommitFailure::into_error)?;
+    }
+
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let proj = pool.projection_store();
+    // Fail closed when listing an invalid persisted dentry, not by silently hiding it.
+    assert!(matches!(
+        proj.readdir(&pid, 1, "alice", &[]),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        proj.readdir_page(&pid, 1, Some("still-valid"), 1, "alice", &[]),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        proj.lookup(&pid, 1, &invalid, "alice", &[]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        proj.lookup(&pid, 1, "still-valid", "alice", &[])?.name,
+        "still-valid"
+    );
+
+    // Unmount by id works without decoding invalid names and removes all tree state.
+    proj.delete_projection(&DeleteProjectionReq {
+        projection_id: pid.clone(),
+    })?;
+    assert!(proj.list_projections()?.is_empty());
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn mounted_path_legacy_invalid_export_fails_closed_but_can_be_unmounted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("legacy-export.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let pid = ProjectionId::parse("legacy-export")?;
+    let proj = pool.projection_store();
+    let mut record = proj.create_projection(&mount_spec(
+        pid.as_str(),
+        "/legacy-export",
+        ProjectionMode::ReadOnly,
+        true,
+        vec![],
+    ))?;
+    record.export_path = format!("/{}", "a".repeat(256));
+    // The pre-fix mount accepted this export path; reproduce its catalog row.
+    let key = keys::proj_meta_key(&pid);
+    let encoded = keys::encode_projection_ref(&record)?;
+    let store = pool.raw_store();
+    let guard = store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
+    guard
+        .commit_kv_ops(&[volume::KvOp::Put(&key, &encoded)], crate::WRITE_WAIT)
+        .map_err(volume::KvCommitFailure::into_error)?;
+
+    assert!(matches!(
+        proj.get_projection(&pid),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(proj.list_projections(), Err(Error::Corruption(_))));
+    proj.delete_projection(&DeleteProjectionReq {
+        projection_id: pid.clone(),
+    })?;
+    assert!(proj.list_projections()?.is_empty());
+    assert!(
+        store
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
