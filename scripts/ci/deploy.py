@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -233,7 +234,108 @@ def check_component_manifest():
         if upstream and upstream not in caddy:
             raise SystemExit(f"Caddyfile missing SSOT upstream {upstream} for component {cid}")
 
-    print(f"Component SSOT ({COMPONENTS_MANIFEST.relative_to(ROOT)}): all {len(MANIFEST['components'])} images, tags, and internal ports verified")
+    check_release_workflow()
+    print(f"Component SSOT ({COMPONENTS_MANIFEST.relative_to(ROOT)}): all {len(MANIFEST['components'])} images, tags, release workflow, and internal ports verified")
+
+
+def check_release_workflow():
+    release_path = ROOT / ".github" / "workflows" / "release.yml"
+    wf = parse_yaml_file(release_path)
+    jobs = wf.get("jobs") or {}
+
+    expected_components = [
+        {"id": c["id"], "image": c["image"], "dockerfile": c["dockerfile"]}
+        for c in MANIFEST["components"]
+    ]
+    if not expected_components:
+        raise SystemExit("deploy/components.json must declare at least one component")
+    for field in ("id", "image", "dockerfile"):
+        values = [c[field] for c in expected_components]
+        if len(set(values)) != len(values):
+            raise SystemExit(f"deploy/components.json has duplicate {field!r} entries: {values}")
+
+    # 1. prepare job must derive the component matrix from deploy/components.json and emit outputs.components.
+    prepare = jobs.get("prepare") or {}
+    prepare_outputs = prepare.get("outputs") or {}
+    if prepare_outputs.get("components") != "${{ steps.resolve.outputs.components }}":
+        raise SystemExit(
+            f"{release_path}: prepare.outputs.components must expose steps.resolve.outputs.components, "
+            f"got {prepare_outputs.get('components')!r}"
+        )
+    resolve_step = next((s for s in (prepare.get("steps") or []) if s.get("id") == "resolve"), None)
+    if not resolve_step:
+        raise SystemExit(f"{release_path}: prepare job missing step id 'resolve'")
+    resolve_run = resolve_step.get("run") or ""
+    if "deploy/components.json" not in resolve_run or "components=" not in resolve_run:
+        raise SystemExit(f"{release_path}: prepare resolve step must derive components output from deploy/components.json")
+
+    jq_match = re.search(r"jq\s+-c\s+'([^']+)'\s+deploy/components\.json", resolve_run)
+    if not jq_match:
+        raise SystemExit(f"{release_path}: prepare resolve step must extract components via `jq -c '...' deploy/components.json`")
+    if shutil.which("jq"):
+        jq_out = run(["jq", "-c", jq_match.group(1), str(COMPONENTS_MANIFEST)])
+        actual_components = json.loads(jq_out)
+        if actual_components != expected_components:
+            raise SystemExit(
+                f"{release_path}: prepare jq output disagrees with deploy/components.json: "
+                f"got {actual_components}, expected {expected_components}"
+            )
+
+    # 2. build-images must use the dynamic matrix from prepare (no hand-written component list) and matrix.component.{id,image,dockerfile}.
+    build_job = jobs.get("build-images") or {}
+    build_matrix = ((build_job.get("strategy") or {}).get("matrix") or {})
+    comp_matrix = build_matrix.get("component")
+    if not isinstance(comp_matrix, str) or "fromJSON(needs.prepare.outputs.components)" not in comp_matrix:
+        raise SystemExit(
+            f"{release_path}: build-images.strategy.matrix.component must be driven by "
+            f"fromJSON(needs.prepare.outputs.components) (no hand-written list), got {comp_matrix!r}"
+        )
+    build_steps = build_job.get("steps") or []
+    build_push = next((s for s in build_steps if str(s.get("uses") or "").startswith("docker/build-push-action@")), None)
+    if not build_push:
+        raise SystemExit(f"{release_path}: build-images missing docker/build-push-action step")
+    bp_with = build_push.get("with") or {}
+    if bp_with.get("file") != "${{ matrix.component.dockerfile }}":
+        raise SystemExit(
+            f"{release_path}: build-images docker/build-push-action file must be "
+            f"'${{{{ matrix.component.dockerfile }}}}', got {bp_with.get('file')!r}"
+        )
+    bp_outputs = str(bp_with.get("outputs") or "")
+    if "/${{ matrix.component.image }}," not in bp_outputs or "gamja-${{ matrix.component" in bp_outputs:
+        raise SystemExit(
+            f"{release_path}: build-images outputs must push using matrix.component.image "
+            f"(not hardcoded gamja-${{{{ matrix.component }}}}), got {bp_outputs!r}"
+        )
+    upload_step = next((s for s in build_steps if str(s.get("uses") or "").startswith("actions/upload-artifact@")), None)
+    if not upload_step:
+        raise SystemExit(f"{release_path}: build-images missing actions/upload-artifact step")
+    up_with = upload_step.get("with") or {}
+    if up_with.get("name") != "digest-${{ matrix.component.id }}-${{ matrix.platform.arch }}":
+        raise SystemExit(
+            f"{release_path}: build-images upload-artifact name must use matrix.component.id, got {up_with.get('name')!r}"
+        )
+
+    # 3. merge-manifests must iterate over needs.prepare.outputs.components (no hand-written list or gamja-${comp}).
+    merge_job = jobs.get("merge-manifests") or {}
+    merge_step = next(
+        (s for s in (merge_job.get("steps") or []) if "imagetools create" in str(s.get("run") or "")),
+        None,
+    )
+    if not merge_step:
+        raise SystemExit(f"{release_path}: merge-manifests missing imagetools create step")
+    merge_env = merge_step.get("env") or {}
+    if merge_env.get("COMPONENTS_JSON") != "${{ needs.prepare.outputs.components }}":
+        raise SystemExit(
+            f"{release_path}: merge-manifests must pass COMPONENTS_JSON=${{{{ needs.prepare.outputs.components }}}}, "
+            f"got {merge_env.get('COMPONENTS_JSON')!r}"
+        )
+    merge_run = str(merge_step.get("run") or "")
+    if "components=(" in merge_run:
+        raise SystemExit(f"{release_path}: merge-manifests must not contain a hand-written components=() array")
+    if "gamja-${comp}" in merge_run or "gamja-${{ " in merge_run:
+        raise SystemExit(f"{release_path}: merge-manifests must use image names from COMPONENTS_JSON, not gamja-${{comp}}")
+    if 'image="ghcr.io/${OWNER}/${image_name}"' not in merge_run or "[.id, .image]" not in merge_run:
+        raise SystemExit(f"{release_path}: merge-manifests must iterate (.id, .image) from COMPONENTS_JSON")
 
 
 def check_compose_internal_ports(label: str, services: dict):
