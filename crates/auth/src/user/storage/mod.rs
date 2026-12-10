@@ -42,23 +42,38 @@ mod tests {
 
     struct MinimalStorage {
         shares: Vec<Share>,
+        fail_shares: Option<&'static str>,
     }
 
     impl MinimalStorage {
         fn empty() -> Self {
-            Self { shares: Vec::new() }
+            Self {
+                shares: Vec::new(),
+                fail_shares: None,
+            }
         }
 
         fn with_share(id: &str) -> Self {
             Self {
                 shares: vec![sample_share(id)],
+                fail_shares: None,
+            }
+        }
+
+        fn failing(message: &'static str) -> Self {
+            Self {
+                shares: Vec::new(),
+                fail_shares: Some(message),
             }
         }
     }
 
     impl Storage for MinimalStorage {
-        fn shares(&self) -> Vec<Share> {
-            self.shares.clone()
+        fn shares(&self) -> Result<Vec<Share>> {
+            if let Some(message) = self.fail_shares {
+                return Err(Error::backend_message(message));
+            }
+            Ok(self.shares.clone())
         }
         fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
             Err(Error::NotFound)
@@ -127,9 +142,16 @@ mod tests {
     }
 
     #[test]
+    fn bind_propagates_share_discovery_errors_instead_of_not_found() {
+        let storage: Arc<dyn Storage> = Arc::new(MinimalStorage::failing("catalog down"));
+        assert!(matches!(storage.shares(), Err(Error::Backend(_))));
+        assert!(matches!(storage.bind("alpha"), Err(Error::Backend(_))));
+    }
+
+    #[test]
     fn storage_defaults_bind_known_share_and_forward_unconditional_ops() {
         let storage: Arc<dyn Storage> = Arc::new(MinimalStorage::with_share("alpha"));
-        assert_eq!(storage.shares().len(), 1);
+        assert_eq!(storage.shares().unwrap().len(), 1);
         assert_eq!(storage.bind("alpha").unwrap().id, "alpha");
         assert!(matches!(storage.bind("missing"), Err(Error::NotFound)));
 

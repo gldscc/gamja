@@ -113,7 +113,7 @@ impl ConsoleHttpHandler {
         if space == Space::Files
             && self
                 .storage_port(space)?
-                .shares()
+                .shares()?
                 .iter()
                 .find(|s| s.id == q.share)
                 .is_none_or(|s| s.read_only)

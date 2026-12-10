@@ -165,7 +165,7 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
         2049,
         false,
     );
-    assert_eq!(remote.shares().len(), 1);
+    assert_eq!(remote.shares()?.len(), 1);
     remote.mkdir("docs", "notes")?;
     let up = remote.upload_typed(
         "docs",

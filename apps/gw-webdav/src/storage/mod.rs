@@ -49,7 +49,7 @@ mod tests {
             2049,
             true,
         );
-        assert!(storage.shares()[0].read_only);
+        assert!(storage.shares().unwrap()[0].read_only);
         assert!(storage.as_collection().is_some());
         assert!(storage.as_properties().is_some());
         storage.invalidate_cache();

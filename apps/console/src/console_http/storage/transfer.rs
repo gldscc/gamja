@@ -157,7 +157,7 @@ impl ConsoleHttpHandler {
             .await?;
         let files = self.storage_port(space)?;
         if files
-            .shares()
+            .shares()?
             .iter()
             .find(|s| s.id == share)
             .is_none_or(|s| s.read_only)

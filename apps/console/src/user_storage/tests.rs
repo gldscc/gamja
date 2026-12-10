@@ -33,6 +33,7 @@ macro_rules! ret_stub {
 struct StubCatalog {
     buckets: RwLock<Vec<Container>>,
     shares: RwLock<Vec<Container>>,
+    fail_containers: RwLock<Option<&'static str>>,
     fail_enter: RwLock<BTreeSet<u64>>,
     conflict_enter: RwLock<BTreeSet<u64>>,
     b_calls: AtomicUsize,
@@ -43,6 +44,7 @@ impl StubCatalog {
         Self {
             buckets: RwLock::new(b),
             shares: RwLock::new(s),
+            fail_containers: RwLock::new(None),
             fail_enter: Default::default(),
             conflict_enter: Default::default(),
             b_calls: 0.into(),
@@ -58,6 +60,9 @@ impl StubCatalog {
 }
 impl ContainerDirectory for StubCatalog {
     fn containers(&self, kind: CK) -> Result<Vec<Container>> {
+        if let Some(msg) = *self.fail_containers.read() {
+            return Err(Error::backend_message(msg));
+        }
         Ok(match kind {
             CK::Bucket => {
                 self.b_calls.fetch_add(1, Ordering::AcqRel);
@@ -243,7 +248,7 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
     let st = RemoteBucketStorage::new(Arc::clone(&cat) as _, Arc::new(StubObjects(rows)));
     assert!(
         st.buckets() == ["alpha"]
-            && st.shares().len() == 1
+            && st.shares().unwrap().len() == 1
             && st.supports_mkdir("alpha")
             && st.stat("alpha", "hello.txt").unwrap().name == "hello.txt"
             && UserCatalog::list(&st, "alpha", "", None, 16)
@@ -364,14 +369,14 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
 
     let _b = st.bind("docs").unwrap();
     assert!(
-        st.shares().len() == 1
+        st.shares().unwrap().len() == 1
             && st.stat("docs", "").unwrap().kind == "directory"
             && st.list("docs", "", None, 32).unwrap().entries.is_empty()
             && cat.calls().1 == 1
             && f10.export_calls.load(Ordering::Acquire) == 1
     );
     st.invalidate_cache();
-    assert_eq!(st.shares().len(), 1);
+    assert_eq!(st.shares().unwrap().len(), 1);
     st.set_cache_ttl(Duration::ZERO);
     assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
     st.set_cache_ttl(CONTAINER_CACHE_TTL);
@@ -403,4 +408,29 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
                 .0[0]
                 .truncated
     );
+}
+
+#[test]
+fn bucket_shares_propagates_catalog_failures_distinct_from_empty_catalog() {
+    let cat = Arc::new(StubCatalog::new(vec![], vec![]));
+    let st = RemoteBucketStorage::new(
+        Arc::clone(&cat) as _,
+        Arc::new(StubObjects(BTreeMap::new())),
+    );
+
+    assert!(st.shares().unwrap().is_empty());
+    assert!(matches!(st.bind("missing"), Err(Error::NotFound)));
+
+    st.invalidate_cache();
+    *cat.fail_containers.write() = Some("bucket catalog unavailable");
+    assert!(matches!(st.shares(), Err(Error::Backend(_))));
+    assert!(matches!(st.bind("missing"), Err(Error::Backend(_))));
+
+    *cat.fail_containers.write() = None;
+    cat.buckets
+        .write()
+        .push(ctr(CK::Bucket, "alpha", 1, 0, false));
+    let shares = st.shares().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0].id, "alpha");
 }

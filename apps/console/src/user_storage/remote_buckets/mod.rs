@@ -214,7 +214,7 @@ impl Storage for RemoteBucketStorage {
         self.check_mkdir(bucket).is_ok()
     }
 
-    fn shares(&self) -> Vec<Share> {
+    fn shares(&self) -> Result<Vec<Share>> {
         self.buckets_cache
             .get_or_load(self.catalog.as_ref())
             .map(|(buckets, _)| {
@@ -230,7 +230,6 @@ impl Storage for RemoteBucketStorage {
                     })
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<ListingDir> {

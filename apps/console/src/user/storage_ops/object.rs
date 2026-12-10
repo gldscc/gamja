@@ -145,7 +145,7 @@ impl UserOpsService {
         let exists = tokio::task::spawn_blocking(move || {
             Ok::<_, Error>(
                 buckets
-                    .shares()
+                    .shares()?
                     .into_iter()
                     .any(|s| s.id == bucket_name || s.name == bucket_name),
             )

@@ -49,7 +49,7 @@ impl UserOpsService {
         let b_name = bucket.to_owned();
         let (spaces, _) = tokio::task::spawn_blocking(move || {
             let exists = buckets
-                .shares()
+                .shares()?
                 .into_iter()
                 .any(|s| s.id == b_name || s.name == b_name);
             if !exists {

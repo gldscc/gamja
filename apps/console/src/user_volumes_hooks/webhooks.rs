@@ -263,7 +263,7 @@ impl UserOpsService {
                 let buckets = Arc::clone(&self.bucket_storage);
                 let names: Vec<String> = ProxyTransport::run_blocking(
                     "list buckets for webhook scope failed",
-                    move || Ok(buckets.shares().into_iter().map(|s| s.name).collect()),
+                    move || Ok(buckets.shares()?.into_iter().map(|s| s.name).collect()),
                 )
                 .await?;
                 let checks: Vec<(String, String)> = names
@@ -286,7 +286,7 @@ impl UserOpsService {
                 let files = Arc::clone(&self.file_share_storage);
                 let names: Vec<String> = ProxyTransport::run_blocking(
                     "list shares for webhook scope failed",
-                    move || Ok(files.shares().into_iter().map(|s| s.name).collect()),
+                    move || Ok(files.shares()?.into_iter().map(|s| s.name).collect()),
                 )
                 .await?;
                 let checks: Vec<(String, String)> = names

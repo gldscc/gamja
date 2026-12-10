@@ -132,15 +132,18 @@ pub(super) async fn root(
                 return Ok(response(403, "infinite depth is disabled"));
             }
             let depth = request.headers().get("depth").is_none_or(|v| v != "0");
+            let shares = if depth {
+                state.files.shares()?
+            } else {
+                Vec::new()
+            };
             let mut xml = String::from(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
             );
             for (id, name) in std::iter::once((String::new(), "Shares".into())).chain(
-                state
-                    .files
-                    .shares()
+                shares
                     .into_iter()
-                    .filter(|s| depth && auth.permissions.allows(&s.id, "", "share"))
+                    .filter(|s| auth.permissions.allows(&s.id, "", "share"))
                     .map(|s| (s.id, s.name)),
             ) {
                 xml.push_str(&format!(
@@ -164,6 +167,7 @@ pub(super) async fn root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::Error;
     use std::collections::BTreeSet;
     use tokio::sync::Semaphore;
 
@@ -296,5 +300,200 @@ mod tests {
             authorize_source_request(&full_subtree, "s1", "private", "MOVE", Some(&dir), &headers,)
                 .is_none()
         );
+    }
+
+    struct StubStorage {
+        shares: Result<Vec<auth::user::storage::Share>>,
+    }
+
+    impl auth::user::storage::Storage for StubStorage {
+        fn shares(&self) -> Result<Vec<auth::user::storage::Share>> {
+            self.shares.as_ref().cloned().map_err(Error::duplicate)
+        }
+        fn list(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<auth::user::storage::Directory> {
+            Err(Error::NotFound)
+        }
+        fn stat(&self, _: &str, _: &str) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn download(&self, _: &str, _: &str, _: &str, _: &mut dyn std::io::Write) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn upload(&self, _: &str, _: &str, _: &mut dyn std::io::Read) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn replace(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &mut dyn std::io::Read,
+            _: &str,
+        ) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn mkdir(&self, _: &str, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn copy(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> Result<Node> {
+            Err(Error::NotFound)
+        }
+        fn move_item(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> Result<auth::user::storage::MoveOutcome> {
+            Err(Error::NotFound)
+        }
+    }
+
+    struct MemIo {
+        input: Vec<u8>,
+        pos: usize,
+        output: Vec<u8>,
+    }
+
+    impl hyper::rt::Read for MemIo {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let remaining = &self.input[self.pos..];
+            if remaining.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            let count = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..count]);
+            self.pos += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for MemIo {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.output.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn run_handle(
+        storage: StubStorage,
+        raw_request: &str,
+        allowed: &[(&str, &str, &str)],
+    ) -> Result<auth::webdav::Reply> {
+        let mem = Arc::new(contracts::test_support::MemTable::default());
+        let tables = contracts::table::PlatformTableClient::new(Arc::clone(&mem) as _, mem);
+        let gw = crate::Gateway::new(Arc::new(storage), tables, crate::Config::default()).unwrap();
+        let state = gw.0;
+        let outcome = Arc::new(parking_lot::Mutex::new(None));
+        let out_slot = Arc::clone(&outcome);
+        let allowed_owned: Vec<(String, String, String)> = allowed
+            .iter()
+            .map(|(s, p, a)| ((*s).into(), (*p).into(), (*a).into()))
+            .collect();
+        let io = MemIo {
+            input: raw_request.as_bytes().to_vec(),
+            pos: 0,
+            output: Vec::new(),
+        };
+        let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+            let state = Arc::clone(&state);
+            let out_slot = Arc::clone(&out_slot);
+            let allowed_refs: Vec<(&str, &str, &str)> = allowed_owned
+                .iter()
+                .map(|(s, p, a)| (s.as_str(), p.as_str(), a.as_str()))
+                .collect();
+            let ctx = context(&allowed_refs, &[]);
+            async move {
+                let res = super::super::handle(state, req, ctx).await;
+                *out_slot.lock() = Some(res);
+                Ok::<_, std::convert::Infallible>(response(200, Bytes::new()))
+            }
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(io, service)
+            .await
+            .expect("serve_connection should succeed");
+        outcome
+            .lock()
+            .take()
+            .expect("handler should be invoked once")
+    }
+
+    #[tokio::test]
+    async fn webdav_share_discovery_distinguishes_backend_failure_from_empty_and_missing() {
+        let root_req =
+            "PROPFIND /dav HTTP/1.1\r\nHost: localhost\r\nDepth: 1\r\nConnection: close\r\n\r\n";
+        let empty_root = run_handle(StubStorage { shares: Ok(vec![]) }, root_req, &[])
+            .await
+            .unwrap();
+        assert_eq!(empty_root.status(), http::StatusCode::MULTI_STATUS);
+
+        let failed_root = run_handle(
+            StubStorage {
+                shares: Err(Error::backend_message("catalog down")),
+            },
+            root_req,
+            &[],
+        )
+        .await;
+        assert!(matches!(failed_root, Err(Error::Backend(_))));
+
+        let share_req = "PROPFIND /dav/docs/ HTTP/1.1\r\nHost: localhost\r\nDepth: 1\r\nConnection: close\r\n\r\n";
+        let missing_share = run_handle(
+            StubStorage { shares: Ok(vec![]) },
+            share_req,
+            &[("docs", "", "share")],
+        )
+        .await;
+        assert!(matches!(missing_share, Err(Error::NotFound)));
+
+        let failed_share = run_handle(
+            StubStorage {
+                shares: Err(Error::backend_message("catalog down")),
+            },
+            share_req,
+            &[("docs", "", "share")],
+        )
+        .await;
+        assert!(matches!(failed_share, Err(Error::Backend(_))));
     }
 }
