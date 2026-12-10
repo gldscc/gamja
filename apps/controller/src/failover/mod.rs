@@ -752,6 +752,12 @@ mod tests {
         };
         apply_store_cmd(
             &store,
+            &ControllerCommand::UpsertAgent {
+                record: Box::new((*mk_agent(2, ReplicaRole::Follower, NodeState::Active)).clone()),
+            },
+        );
+        apply_store_cmd(
+            &store,
             &ControllerCommand::UpsertReplicaGroup {
                 record: Box::new(initial),
             },
@@ -778,11 +784,11 @@ mod tests {
                         &store,
                         &ControllerCommand::RecordPromotionAudit(Box::new(
                             RecordPromotionAuditCmd {
-                                epoch: 3,
+                                epoch: 1,
                                 promotions: vec![transport::control::GroupPromotionResult {
                                     group_id: gid(1),
                                     new_leader: rid(2),
-                                    term: AuthorityTerm(4),
+                                    term: AuthorityTerm(2),
                                     durable_order: 42,
                                     surviving_members: vec![rid(2), rid(3)],
                                 }],
@@ -792,7 +798,7 @@ mod tests {
                                     actor: "agent-2".into(),
                                     actor_role: PeerRole::Agent,
                                     action: "promotion_audit".into(),
-                                    target: "epoch:3".into(),
+                                    target: "epoch:1".into(),
                                     confirmation_digest: None,
                                     outcome: "ok".into(),
                                     detail: "concurrent quorum promotion".into(),
@@ -811,7 +817,7 @@ mod tests {
         assert!(matches!(err, Error::Conflict(_)));
         let persisted = store.find_replica_group(gid(1)).unwrap().unwrap();
         assert_eq!(persisted.leader_replica, rid(2));
-        assert_eq!(persisted.term, AuthorityTerm(4));
+        assert_eq!(persisted.term, AuthorityTerm(2));
         assert_eq!(persisted.members, vec![rid(1), rid(2), rid(3)]);
         assert!(!persisted.sub_quorum_fail_closed);
         assert_eq!(persisted.last_promotion_ms, 7_000);
