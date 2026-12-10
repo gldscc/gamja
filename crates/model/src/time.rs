@@ -178,30 +178,27 @@ pub fn format_amz_date(unix_secs: u64) -> String {
     format_amz_date_utc(unix_secs)
 }
 
-fn parse_ascii_digits_u64(raw: &str, err: &'static str) -> Result<u64> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::InvalidArgument(err.into()));
+fn parse_two_digits(raw: &[u8], err: &'static str) -> Result<u8> {
+    match raw {
+        [tens @ b'0'..=b'9', ones @ b'0'..=b'9'] => Ok((tens - b'0') * 10 + (ones - b'0')),
+        _ => Err(Error::InvalidArgument(err.into())),
     }
-    raw.parse::<u64>()
-        .map_err(|_| Error::InvalidArgument(err.into()))
 }
 
-fn parse_ascii_digits_u8(raw: &str, err: &'static str) -> Result<u8> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    raw.parse::<u8>()
-        .map_err(|_| Error::InvalidArgument(err.into()))
+fn parse_four_digit_year(raw: &[u8], err: &'static str) -> Result<i64> {
+    let century = parse_two_digits(&raw[..2], err)?;
+    let year = parse_two_digits(&raw[2..], err)?;
+    Ok(i64::from(century) * 100 + i64::from(year))
 }
 
-fn parse_mmdd_hhmmss(year: i64, mmdd: &str, hhmmss: &str, err: &'static str) -> Result<u64> {
+fn parse_mmdd_hhmmss(year: i64, mmdd: &[u8], hhmmss: &[u8], err: &'static str) -> Result<u64> {
     let dt = UtcDateTime {
         year,
-        month: parse_ascii_digits_u8(&mmdd[0..2], err)?,
-        day: parse_ascii_digits_u8(&mmdd[2..4], err)?,
-        hour: parse_ascii_digits_u8(&hhmmss[0..2], err)?,
-        minute: parse_ascii_digits_u8(&hhmmss[2..4], err)?,
-        second: parse_ascii_digits_u8(&hhmmss[4..6], err)?,
+        month: parse_two_digits(&mmdd[0..2], err)?,
+        day: parse_two_digits(&mmdd[2..4], err)?,
+        hour: parse_two_digits(&hhmmss[0..2], err)?,
+        minute: parse_two_digits(&hhmmss[2..4], err)?,
+        second: parse_two_digits(&hhmmss[4..6], err)?,
     };
     dt.to_unix_secs().ok_or(Error::InvalidArgument(err.into()))
 }
@@ -211,16 +208,18 @@ fn parse_mmdd_hhmmss(year: i64, mmdd: &str, hhmmss: &str, err: &'static str) -> 
 /// Rejects out-of-range months/days including invalid leap days (e.g. `2025-02-29`),
 /// `2025-02-31`, `2025-04-31`, month `0`/`13`, and day `0`/`32`.
 pub fn parse_civil_date(raw: &str) -> Result<(i64, u8, u8)> {
-    const ERR: &str = "invalid civil calendar date";
-    let b = raw.as_bytes();
+    parse_civil_date_bytes(raw.as_bytes(), "invalid civil calendar date")
+}
+
+fn parse_civil_date_bytes(b: &[u8], err: &'static str) -> Result<(i64, u8, u8)> {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return Err(Error::InvalidArgument(ERR.into()));
+        return Err(Error::InvalidArgument(err.into()));
     }
-    let year = parse_ascii_digits_u64(&raw[0..4], ERR)? as i64;
-    let month = parse_ascii_digits_u8(&raw[5..7], ERR)?;
-    let day = parse_ascii_digits_u8(&raw[8..10], ERR)?;
+    let year = parse_four_digit_year(&b[..4], err)?;
+    let month = parse_two_digits(&b[5..7], err)?;
+    let day = parse_two_digits(&b[8..10], err)?;
     if days_from_civil(year, month, day).is_none() {
-        return Err(Error::InvalidArgument(ERR.into()));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok((year, month, day))
 }
@@ -232,8 +231,8 @@ pub fn parse_amz_date_utc(raw: &str) -> Result<u64> {
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
         return Err(Error::InvalidArgument(ERR.into()));
     }
-    let year = parse_ascii_digits_u64(&raw[0..4], ERR)? as i64;
-    parse_mmdd_hhmmss(year, &raw[4..8], &raw[9..15], ERR)
+    let year = parse_four_digit_year(&b[..4], ERR)?;
+    parse_mmdd_hhmmss(year, &b[4..8], &b[9..15], ERR)
 }
 
 /// Parse an X.509 ASN.1 `UTCTime` (`YYMMDDHHMMSSZ`, RFC 5280 §4.1.2.5.1) into Unix epoch seconds.
@@ -243,9 +242,9 @@ pub fn parse_asn1_utctime(raw: &str) -> Result<u64> {
     if b.len() != 13 || b[12] != b'Z' {
         return Err(Error::InvalidArgument(ERR.into()));
     }
-    let yy = i64::from(parse_ascii_digits_u8(&raw[0..2], ERR)?);
+    let yy = i64::from(parse_two_digits(&b[..2], ERR)?);
     let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-    parse_mmdd_hhmmss(year, &raw[2..6], &raw[6..12], ERR)
+    parse_mmdd_hhmmss(year, &b[2..6], &b[6..12], ERR)
 }
 
 /// Parse an X.509 ASN.1 `GeneralizedTime` (`YYYYMMDDHHMMSSZ`, RFC 5280 §4.1.2.5.2) into Unix epoch seconds.
@@ -255,8 +254,8 @@ pub fn parse_asn1_generalized_time(raw: &str) -> Result<u64> {
     if b.len() != 15 || b[14] != b'Z' {
         return Err(Error::InvalidArgument(ERR.into()));
     }
-    let year = parse_ascii_digits_u64(&raw[0..4], ERR)? as i64;
-    parse_mmdd_hhmmss(year, &raw[4..8], &raw[8..14], ERR)
+    let year = parse_four_digit_year(&b[..4], ERR)?;
+    parse_mmdd_hhmmss(year, &b[4..8], &b[8..14], ERR)
 }
 
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into Unix epoch seconds.
@@ -278,15 +277,14 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
     if b.len() != 19 || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
         return Err(Error::InvalidArgument(ERR.into()));
     }
-    let (year, month, day) =
-        parse_civil_date(&core[0..10]).map_err(|_| Error::InvalidArgument(ERR.into()))?;
+    let (year, month, day) = parse_civil_date_bytes(&b[..10], ERR)?;
     let dt = UtcDateTime {
         year,
         month,
         day,
-        hour: parse_ascii_digits_u8(&core[11..13], ERR)?,
-        minute: parse_ascii_digits_u8(&core[14..16], ERR)?,
-        second: parse_ascii_digits_u8(&core[17..19], ERR)?,
+        hour: parse_two_digits(&b[11..13], ERR)?,
+        minute: parse_two_digits(&b[14..16], ERR)?,
+        second: parse_two_digits(&b[17..19], ERR)?,
     };
     dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR.into()))
 }
@@ -538,5 +536,42 @@ mod tests {
         ] {
             assert!(parse_amz_date_utc(bad_amz).is_err(), "bad_amz={bad_amz}");
         }
+    }
+
+    #[test]
+    fn timestamp_parsers_reject_reported_utf8_inputs() {
+        for (parse, raw) in [
+            (
+                parse_asn1_utctime as fn(&str) -> Result<u64>,
+                "1é123456789Z",
+            ),
+            (parse_asn1_generalized_time, "123é123456789Z"),
+            (parse_amz_date_utc, "123é456T010101Z"),
+        ] {
+            assert!(
+                matches!(parse(raw), Err(Error::InvalidArgument(_))),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_parsers_reject_multibyte_characters_at_byte_boundaries() {
+        fn assert_rejected<T>(parse: impl Fn(&str) -> Result<T>, valid: &str) {
+            for boundary in 1..valid.len() {
+                // A two-byte character straddles the boundary without changing the byte length.
+                let raw = format!("{}é{}", &valid[..boundary - 1], &valid[boundary + 1..]);
+                assert!(
+                    matches!(parse(&raw), Err(Error::InvalidArgument(_))),
+                    "{raw:?} straddles byte boundary {boundary} in {valid:?}",
+                );
+            }
+        }
+
+        assert_rejected(parse_asn1_utctime, "240229010203Z");
+        assert_rejected(parse_asn1_generalized_time, "20240229010203Z");
+        assert_rejected(parse_amz_date_utc, "20240229T010203Z");
+        assert_rejected(parse_rfc3339_utc, "2024-02-29T01:02:03.123Z");
+        assert_rejected(parse_civil_date, "2024-02-29");
     }
 }
