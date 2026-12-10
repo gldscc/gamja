@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 fn mock_agent_telemetry(node_id: &str, table: Option<TableTelemetrySummary>) -> AgentTelemetry {
     AgentTelemetry {
+        io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
         status: AgentStatus {
             replica_id: ReplicaId([1; 16]),
             pool_id: "pool-1".into(),

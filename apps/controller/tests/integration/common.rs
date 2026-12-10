@@ -614,6 +614,7 @@ impl AgentAdmin for MockAgentAdmin {
     }
     fn telemetry(&self) -> Result<AgentTelemetry> {
         Ok(AgentTelemetry {
+            io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
             status: self.status()?,
             io: IoTelemetryCounters::default(),
             devices: vec![],

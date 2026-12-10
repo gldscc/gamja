@@ -276,6 +276,7 @@ mod tests {
             fenced: false,
             node_state: contracts::agent::NodeState::Active,
             telemetry: Some(AgentTelemetry {
+                io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
                 status: AgentStatus {
                     replica_id: r2,
                     pool_id: "pool-1".into(),

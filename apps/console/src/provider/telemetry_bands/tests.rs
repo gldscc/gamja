@@ -158,6 +158,7 @@ fn telemetry(node_id: &str, latency_bucket: usize, maintenance: MaintenanceKind)
     };
     io.latency[latency_bucket] = 1;
     AgentTelemetry {
+        io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
         status: AgentStatus {
             replica_id: ReplicaId([1; 16]),
             pool_id: String::new(),

@@ -167,6 +167,7 @@ impl MockAdmin {
     fn sample(&self) -> AgentTelemetry {
         let st = *self.0.lock().unwrap();
         AgentTelemetry {
+            io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
             status: AgentStatus {
                 replica_id: ReplicaId(id16(1)),
                 pool_id: "pool-01".into(),

@@ -15,6 +15,7 @@ const MAX_SNAPSHOT_USAGE_BYTES: usize = 18 * 1024;
 
 impl ClusterProvider {
     pub(super) fn map_snapshot(&self, telemetry: AgentTelemetry) -> Result<Snapshot> {
+        let source = TelemetrySource::from_telemetry(&telemetry);
         let s = telemetry.status;
         let state = match s.node_state {
             NodeState::Fenced => "fenced",
@@ -28,7 +29,6 @@ impl ClusterProvider {
         let (services, sub_quorum_groups) = build_services(self.controller.as_ref(), &s);
         let notices = build_notices(&s, sub_quorum_groups);
 
-        let source = TelemetrySource::from_status(&s);
         let performance = self
             .performance
             .lock()
@@ -236,7 +236,9 @@ fn build_notices(s: &AgentStatus, sub_quorum_groups: usize) -> Vec<Notice> {
 mod tests {
     use super::*;
     use contracts::{
-        agent::{DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, StoreActivity},
+        agent::{
+            DiskGcStats, ElasticMemoryStats, IoCounterEpoch, IoTelemetryCounters, StoreActivity,
+        },
         replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     };
     use std::net::{Ipv4Addr, SocketAddr};
@@ -308,6 +310,7 @@ mod tests {
                 metrics_addr: None,
                 in_flight_maintenance: Vec::new(),
             },
+            io_counter_epoch: IoCounterEpoch([1; 16]),
             io,
             devices: Vec::new(),
             table: None,
@@ -323,6 +326,51 @@ mod tests {
         assert!(perf.p50_ms.is_none());
         assert!(perf.p95_ms.is_none());
         assert!(perf.p99_ms.is_none());
+    }
+
+    #[test]
+    fn same_agent_restart_with_monotonic_counters_rebaselines_snapshot() -> Result<()> {
+        let provider = test_provider();
+        let first_io = IoTelemetryCounters {
+            reads: 100,
+            writes: 50,
+            read_bytes: 1_024,
+            write_bytes: 512,
+            errors: 1,
+            latency: [1; 64],
+        };
+        let first = provider.map_snapshot(telemetry("agent-a", 1, 2, first_io))?;
+        assert_unknown(&first.performance);
+
+        let caught_up = IoTelemetryCounters {
+            reads: 200,
+            writes: 100,
+            read_bytes: 2_048,
+            write_bytes: 1_024,
+            errors: 2,
+            latency: [2; 64],
+        };
+        let mut new_epoch = telemetry("agent-a", 1, 15, caught_up);
+        new_epoch.io_counter_epoch = IoCounterEpoch([2; 16]);
+
+        // Exercise the required epoch field across the telemetry JSON boundary.
+        let mut wire = serde_json::to_value(&new_epoch).map_err(model::Error::backend)?;
+        let decoded: AgentTelemetry =
+            serde_json::from_value(wire.clone()).map_err(model::Error::backend)?;
+        assert_eq!(decoded.io_counter_epoch, new_epoch.io_counter_epoch);
+        wire.as_object_mut().unwrap().remove("io_counter_epoch");
+        assert!(serde_json::from_value::<AgentTelemetry>(wire).is_err());
+
+        let reset = provider.map_snapshot(decoded)?;
+        assert_unknown(&reset.performance);
+
+        new_epoch.status.uptime_secs += 2;
+        new_epoch.io.reads += 12;
+        new_epoch.io.latency[11] += 12;
+        let after_reset = provider.map_snapshot(new_epoch)?;
+        assert!(after_reset.performance.read_iops.unwrap_or(0.0) > 0.0);
+        assert_eq!(after_reset.performance.p99_ms, Some(0.002048));
+        Ok(())
     }
 
     #[test]

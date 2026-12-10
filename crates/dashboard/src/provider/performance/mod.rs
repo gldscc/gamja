@@ -1,17 +1,18 @@
 use crate::model::Performance;
 use contracts::{
-    agent::{AgentStatus, IoTelemetryCounters},
+    agent::{AgentTelemetry, IoCounterEpoch, IoTelemetryCounters},
     replication::ReplicaId,
 };
 use std::time::Instant;
 
-/// Stable identity of the telemetry producer whose cumulative I/O counters are
-/// being differenced.
+/// Identity of the telemetry producer and the lifetime of its cumulative I/O
+/// counters. Stable agent identities alone cannot distinguish restarts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TelemetrySource {
     pub pool_id: String,
     pub node_id: String,
     pub replica_id: ReplicaId,
+    pub io_counter_epoch: IoCounterEpoch,
 }
 
 impl TelemetrySource {
@@ -19,20 +20,24 @@ impl TelemetrySource {
         pool_id: impl Into<String>,
         node_id: impl Into<String>,
         replica_id: ReplicaId,
+        io_counter_epoch: IoCounterEpoch,
     ) -> Self {
         Self {
             pool_id: pool_id.into(),
             node_id: node_id.into(),
             replica_id,
+            io_counter_epoch,
         }
     }
 
-    pub fn from_status(status: &AgentStatus) -> Self {
-        Self {
-            pool_id: status.pool_id.clone(),
-            node_id: status.node_id.clone(),
-            replica_id: status.replica_id,
-        }
+    pub fn from_telemetry(telemetry: &AgentTelemetry) -> Self {
+        let status = &telemetry.status;
+        Self::new(
+            &status.pool_id,
+            &status.node_id,
+            status.replica_id,
+            telemetry.io_counter_epoch,
+        )
     }
 }
 
@@ -143,7 +148,12 @@ mod tests {
     use std::time::Duration;
 
     fn source(pool: &str, node: &str, replica_byte: u8) -> TelemetrySource {
-        TelemetrySource::new(pool, node, ReplicaId([replica_byte; 16]))
+        TelemetrySource::new(
+            pool,
+            node,
+            ReplicaId([replica_byte; 16]),
+            IoCounterEpoch([1; 16]),
+        )
     }
 
     fn assert_unknown(perf: &Performance) {
@@ -326,6 +336,56 @@ mod tests {
         };
         let rate = window.sample_at(src, 5, next, t0 + Duration::from_secs(4));
         assert_eq!(rate.read_iops, Some(40.0));
+    }
+
+    #[test]
+    fn same_source_restart_rebaselines_even_when_all_counters_and_uptime_increase() {
+        let mut window = Window::new();
+        let original = source("pool-1", "agent-a", 1);
+        let restarted = TelemetrySource {
+            io_counter_epoch: IoCounterEpoch([2; 16]),
+            ..original.clone()
+        };
+        let t0 = Instant::now();
+        let before = IoTelemetryCounters {
+            reads: 100,
+            writes: 50,
+            read_bytes: 1_024,
+            write_bytes: 512,
+            errors: 1,
+            latency: [2; 64],
+        };
+        assert_unknown(&window.sample_at(original, 2, before, t0));
+
+        // A restart during a long sampling gap can catch up on every counter,
+        // including every histogram bucket, and exceed the previous uptime.
+        let caught_up = IoTelemetryCounters {
+            reads: 200,
+            writes: 100,
+            read_bytes: 2_048,
+            write_bytes: 1_024,
+            errors: 2,
+            latency: [3; 64],
+        };
+        let after_restart = t0 + Duration::from_secs(20);
+        assert_unknown(&window.sample_at(restarted.clone(), 15, caught_up, after_restart));
+
+        let mut next = caught_up;
+        next.reads += 40;
+        next.writes += 20;
+        next.read_bytes += 4_096;
+        next.write_bytes += 2_048;
+        next.errors += 2;
+        next.latency[10] += 60;
+        let rate = window.sample_at(restarted, 17, next, after_restart + Duration::from_secs(2));
+        assert_eq!(rate.read_iops, Some(20.0));
+        assert_eq!(rate.write_iops, Some(10.0));
+        assert_eq!(rate.read_bytes_per_second, Some(2_048.0));
+        assert_eq!(rate.write_bytes_per_second, Some(1_024.0));
+        assert_eq!(rate.errors_per_second, Some(1.0));
+        assert_eq!(rate.p50_ms, Some(0.001024));
+        assert_eq!(rate.p95_ms, Some(0.001024));
+        assert_eq!(rate.p99_ms, Some(0.001024));
     }
 
     #[test]

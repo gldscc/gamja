@@ -247,6 +247,7 @@ impl AgentAdmin for MockAgent {
         status.disk.gc_runs_total = gc;
         status.disk.gc_reclaimed_bytes_total = gc * (4 << 20);
         Ok(AgentTelemetry {
+            io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
             status,
             io: Default::default(),
             devices: de(

@@ -171,6 +171,7 @@ impl AgentAdmin for MockTelemetryAgent {
         .map_err(Error::backend)?;
         status.rpc_addr = self.rpc_addr.clone();
         Ok(AgentTelemetry {
+            io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
             status,
             io: Default::default(),
             devices: Vec::new(),

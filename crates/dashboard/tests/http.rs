@@ -456,6 +456,7 @@ fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() 
         "pool-1",
         "agent-1",
         contracts::replication::ReplicaId([1; 16]),
+        contracts::agent::IoCounterEpoch([1; 16]),
     );
     let initial = contracts::agent::IoTelemetryCounters::default();
     let mut window = dashboard::provider::PerformanceWindow::new();
