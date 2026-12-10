@@ -26,8 +26,9 @@ impl QuorumCoordinator {
 
     /// Gracefully step down leadership from `expected_term`:
     /// 1. Stops admitting new batches (`begin_batch` / `read_fence` reject with `Conflict`).
-    /// 2. Waits up to `timeout` for all already-admitted in-flight quorum batches to finish
-    ///    and flushes queued peer replication work, then hands the final commit index to peers.
+    /// 2. Waits up to `timeout` for all already-admitted in-flight quorum batches and read
+    ///    fences to settle and flushes queued peer replication work, then hands the final
+    ///    commit index to peers.
     /// 3. Persists the committed order cursor and fences local authority for `expected_term`.
     pub fn planned_step_down(
         &self,
