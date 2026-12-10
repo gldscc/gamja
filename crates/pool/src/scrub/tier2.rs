@@ -79,24 +79,30 @@ impl BitRotScrubber {
         report: &mut ScrubReport,
     ) -> Result<Tier2Counts> {
         let slab_id = record.header.slab_id;
-        let checks = verify_slab_stripe_shards(fabric, slab_id, record)?;
+        let shards = record.validated_shards()?;
+        let checks = verify_slab_stripe_shards(
+            fabric,
+            slab_id,
+            record.header.shard_bytes as usize,
+            shards.clone(),
+        )?;
         let shards_checked = checks.len() as u64;
-        let corrupt_indices: Vec<_> = checks
-            .into_iter()
-            .filter_map(|(index, health)| (health == ShardHealthCheck::Corrupt).then_some(index))
+        let corrupt: Vec<_> = shards
+            .zip(checks)
+            .filter_map(|(shard, health)| (health == ShardHealthCheck::Corrupt).then_some(shard))
             .collect();
         let mut counts = Tier2Counts {
             shards_checked,
-            corruptions_detected: corrupt_indices.len() as u64,
+            corruptions_detected: corrupt.len() as u64,
             corruptions_repaired: 0,
         };
-        if corrupt_indices.is_empty() {
+        if corrupt.is_empty() {
             return Ok(counts);
         }
 
-        let skip: Vec<usize> = corrupt_indices
+        let skip: Vec<usize> = corrupt
             .iter()
-            .map(|&idx| usize::from(idx))
+            .map(|(loc, _, _)| usize::from(loc.index))
             .collect();
         let Ok(recon) = fabric.reconstruct_stripe_shards(record, &skip) else {
             return Ok(counts);
@@ -104,12 +110,10 @@ impl BitRotScrubber {
 
         let transport = fabric.transport();
         let shard_len = record.header.shard_bytes as usize;
-        for shard_idx in corrupt_indices {
+        for (shard_loc, offset, digest) in corrupt {
+            let Some(off) = offset else { continue };
+            let shard_idx = shard_loc.index;
             let s = usize::from(shard_idx);
-            let Some(off) = record.shard_disk_offsets[s] else {
-                continue;
-            };
-            let shard_loc = &record.location.shards[s];
             let replica = ReplicaId(shard_loc.replica);
             let payload = &recon.shards[s];
             if payload.len() != shard_len {
@@ -125,7 +129,7 @@ impl BitRotScrubber {
                 transport.read_range(replica, slab_id, shard_idx, off, shard_len),
                 Ok(buf)
                     if buf.len() == shard_len
-                        && ct_eq(&ChunkId::from_bytes(&buf).0, &record.shard_digests[s].0)
+                        && ct_eq(&ChunkId::from_bytes(&buf).0, &digest.0)
             );
             if !verified {
                 continue;
@@ -136,7 +140,7 @@ impl BitRotScrubber {
                 shard_index: shard_idx,
                 replica: replica.to_hex(),
                 node: shard_loc.node.clone(),
-                digest: model::hex::encode(&record.shard_digests[s].0),
+                digest: model::hex::encode(&digest.0),
                 shard_bytes: u64::from(record.header.shard_bytes),
             };
             self.record_finding(report, finding)?;
@@ -153,33 +157,26 @@ enum ShardHealthCheck {
     Unavailable,
 }
 
-fn verify_slab_stripe_shards(
+fn verify_slab_stripe_shards<'a>(
     fabric: &SlabFabric,
     slab_id: SlabId,
-    record: &StripeRecord,
-) -> Result<Vec<(u8, ShardHealthCheck)>> {
-    let total = record.location.shards.len();
-    let shard_len = record.header.shard_bytes as usize;
-    let transport = Arc::clone(fabric.transport());
-    let mut jobs = Vec::with_capacity(total);
-    for (s, shard_loc) in record.location.shards.iter().enumerate() {
-        let rep = ReplicaId(shard_loc.replica);
-        let off = record.shard_disk_offsets.get(s).copied().flatten();
-        let expected = record.shard_digests[s];
-        let tr = Arc::clone(&transport);
-        jobs.push((shard_loc.index, rep, off, expected, tr));
-    }
-
+    shard_len: usize,
+    shards: impl Iterator<Item = (&'a contracts::slab::ShardLoc, Option<u64>, ChunkId)>,
+) -> Result<Vec<ShardHealthCheck>> {
+    let tr = Arc::clone(fabric.transport());
+    let jobs = shards
+        .map(|(loc, offset, digest)| (loc.index, ReplicaId(loc.replica), offset, digest))
+        .collect();
     let io_class = io::current();
-    global_fanout_pool().map(jobs, move |(shard_idx, rep, off, expected, tr)| {
+    global_fanout_pool().map(jobs, move |(shard_idx, rep, off, expected)| {
         io::with_class(io_class, || {
             let Some(offset) = off else {
-                return (shard_idx, ShardHealthCheck::Unavailable);
+                return ShardHealthCheck::Unavailable;
             };
             if !tr.is_healthy(rep) {
-                return (shard_idx, ShardHealthCheck::Unavailable);
+                return ShardHealthCheck::Unavailable;
             }
-            let health = match tr.read_range(rep, slab_id, shard_idx, offset, shard_len) {
+            match tr.read_range(rep, slab_id, shard_idx, offset, shard_len) {
                 Ok(buf)
                     if buf.len() == shard_len
                         && ct_eq(&ChunkId::from_bytes(&buf).0, &expected.0) =>
@@ -188,8 +185,7 @@ fn verify_slab_stripe_shards(
                 }
                 Ok(_) | Err(model::Error::Corruption(_)) => ShardHealthCheck::Corrupt,
                 Err(_) => ShardHealthCheck::Unavailable,
-            };
-            (shard_idx, health)
+            }
         })
     })
 }

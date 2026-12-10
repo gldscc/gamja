@@ -143,15 +143,8 @@ pub fn row_key(prefix: &[u8], kind: Kind, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(key)
 }
 pub fn successor(prefix: &[u8]) -> Result<Vec<u8>> {
-    let mut result = prefix.to_vec();
-    for i in (0..result.len()).rev() {
-        if result[i] != 255 {
-            result[i] += 1;
-            result.truncate(i + 1);
-            return Ok(result);
-        }
-    }
-    Err(Error::corruption("invalid native table prefix"))
+    model::binary::prefix_end(prefix)
+        .ok_or_else(|| Error::corruption("invalid native table prefix"))
 }
 
 #[derive(Clone)]
@@ -242,5 +235,19 @@ impl Registry {
             value_name,
             rows,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::successor;
+    use crate::Error;
+
+    #[test]
+    fn successor_preserves_prefix_bounds_and_maps_exhausted_prefix_to_corruption() {
+        assert_eq!(successor(b"tbl/").unwrap(), b"tbl0");
+        assert_eq!(successor(b"ab\xff").unwrap(), b"ac");
+        assert!(matches!(successor(b""), Err(Error::Corruption(_))));
+        assert!(matches!(successor(b"\xff\xff"), Err(Error::Corruption(_))));
     }
 }
