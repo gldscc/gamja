@@ -17,6 +17,7 @@ PKG="gamja-console"
 # lint fan-out (#976), and the shared `target/` build lock would serialize the two.
 export CARGO_TARGET_DIR="${REPO_ROOT}/target/console-audit"
 TARGET_DIR="${CARGO_TARGET_DIR}"
+CI_PROFILE="$(python3 scripts/ci/pipeline.py ci-profile)"
 
 # Admin Console route strings and UI components that must never ship in `gamja-console-user`.
 USER_FORBIDDEN=(
@@ -58,14 +59,14 @@ audit_binary() {
   local forbidden=("$@")
 
   echo "==> ${bin}: isolated clippy (--no-default-features --features ${feature})"
-  cargo clippy --locked -p "${PKG}" --no-default-features --features "${feature}" \
+  cargo clippy --locked --profile "${CI_PROFILE}" -p "${PKG}" --no-default-features --features "${feature}" \
     --bin "${bin}" -- -D warnings
 
   echo "==> ${bin}: isolated build"
-  cargo build --locked -p "${PKG}" --no-default-features --features "${feature}" \
+  cargo build --locked --profile "${CI_PROFILE}" -p "${PKG}" --no-default-features --features "${feature}" \
     --bin "${bin}"
 
-  local path="${TARGET_DIR}/debug/${bin}"
+  local path="${TARGET_DIR}/${CI_PROFILE}/${bin}"
   if [[ ! -f "${path}" ]]; then
     echo "ERROR: ${bin} binary missing at ${path}" >&2
     exit 1

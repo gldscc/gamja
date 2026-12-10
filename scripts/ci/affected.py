@@ -16,7 +16,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 # Workspace-wide inputs: a change to any of them selects every workspace crate (local loops and
-# the CI lint scope alike), because each one can change how every crate compiles or lints.
+# the CI scope alike), because each one can change how every crate compiles or lints.
 WORKSPACE_TRIGGER_FILES = frozenset({
     "Cargo.toml",
     "Cargo.lock",
@@ -29,28 +29,54 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     ".clippy.toml",
     ".github/workflows/ci.yml",
     "scripts/ci/affected.py",
+    "scripts/ci/pipeline.py",
+    "scripts/ci/timings.json",
+    "scripts/ci/run.sh",
+    "scripts/ci/deploy.py",
+    "scripts/ci/seccomp_profile.py",
+    "scripts/ci/smoke_edge.sh",
 })
 # The feature-isolated console audit (#717) runs when `gamja-console` is in the affected closure
 # or the audit script itself changed (#976).
 CONSOLE_PACKAGE = "gamja-console"
+# Compose, Helm, and deploy unit render/check-config inputs.
+CI_WORKSPACE_TRIGGER_PREFIXES = ("deploy/",)
 CONSOLE_AUDIT_SCRIPT = "scripts/ci/console_binary_audit.sh"
-MSA_BIN_PACKAGES = (
-    "gamja-controller",
-    "gamja-agent",
-    "gamja-console",
-    "gamja-autopilot",
-    "gamja-gw-s3",
-    "gamja-gw-nfs",
-    "gamja-gw-registry",
-    "gamja-gw-webdav",
-    "gamja-gw-table",
-    "gamja-gw-sqs",
-    "gamja-gw-function",
-    "gamja-gw-rdb",
-    "gamja-id",
-    "gamja-csi",
-    "gamja",
+# Reverse spawn edges: a change to an MSA package (including through Cargo's
+# reverse closure) selects its process-spawning consumers. The inverse of this
+# same table supplies the extra packages to compile when a consumer is selected.
+# The metrics unit measures the staged binaries, including its own bench binary.
+MSA_BIN_PACKAGES = {
+    pkg: ("gamja", "deploy", "metrics") for pkg in (
+        "gamja-controller", "gamja-agent", "gamja-console", "gamja-autopilot",
+        "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav",
+        "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb",
+        "gamja-id", "gamja-edge", "gamja-csi", "gamja",
+    )
+} | {"bench": ("metrics",)}
+FIXED_CONSUMERS = frozenset({"deploy", "metrics"})
+# Non-Rust inputs with a known owner. All other unowned CI paths select full scope.
+NON_RUST_PACKAGE_INPUTS = {"docs/openapi/gamja-console.yaml": CONSOLE_PACKAGE}
+DOC_FILES = frozenset({
+    "README.md", "AGENTS.md", "SECURITY.md", "LICENSE", "LICENSE.md", "CONTRIBUTING.md",
+    "CHANGELOG.md", "scripts/ci/README.md", ".github/pull_request_template.md",
+})
+SMOKE_PREFIXES = (
+    "deploy/", "apps/edge/", "crates/gateway-kit/", "crates/pki/",
+    "apps/gw-table/", "apps/gw-sqs/", "apps/gw-function/", "apps/gw-rdb/",
+    "apps/id-vault/", "crates/id-vault/", "apps/cli/",
 )
+
+
+def is_non_rust_input(path: str) -> bool:
+    return (
+        path in NON_RUST_PACKAGE_INPUTS or path == CONSOLE_AUDIT_SCRIPT
+        or path in DOC_FILES or (path.startswith(("docs/", "apps/website/")) and path.endswith((".md", ".mdx")))
+    )
+
+
+def spawn_build_packages(consumers: set[str]) -> set[str]:
+    return {pkg for pkg, edges in MSA_BIN_PACKAGES.items() if consumers.intersection(edges)}
 
 
 def run_capture(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -86,7 +112,7 @@ def collect_changed_files(base_ref: str | None, *, committed_only: bool = False)
         ["git", "ls-files", "--others", "--exclude-standard"],
     ]
     if base_ref:
-        commands.insert(0, ["git", "diff", "--name-only", f"{base_ref}...HEAD"])
+        commands.insert(0, ["git", "diff", "--name-only", "--no-renames", f"{base_ref}...HEAD"])
     for cmd in commands:
         # The CI scope fails closed: an unreadable base diff must never shrink the lint scope.
         res = run_capture(cmd, check=committed_only)
@@ -114,6 +140,7 @@ def compute_affected(
     metadata: dict,
     *,
     changed_only: bool,
+    ci: bool = False,
 ) -> tuple[bool, list[str], list[str], list[str]]:
     ws_root = Path(metadata["workspace_root"]).resolve()
     members = set(metadata["workspace_members"])
@@ -133,11 +160,16 @@ def compute_affected(
     all_names = sorted(pkg_by_name)
     workspace_fallback = (
         not changed_only
-        and any(path in WORKSPACE_TRIGGER_FILES for path in changed_files)
+        and any(path in WORKSPACE_TRIGGER_FILES or (ci and path.startswith(CI_WORKSPACE_TRIGGER_PREFIXES))
+                for path in changed_files)
     )
 
     direct: set[str] = set()
     for rel_path in changed_files:
+        mapped = NON_RUST_PACKAGE_INPUTS.get(rel_path)
+        if mapped in pkg_by_name:
+            direct.add(mapped)
+            continue
         for rel_dir, name in dir_to_pkg:
             if rel_dir == ".":
                 direct.add(name)
@@ -145,6 +177,9 @@ def compute_affected(
             if rel_path == rel_dir or rel_path.startswith(f"{rel_dir}/"):
                 direct.add(name)
                 break
+        else:
+            if ci and not is_non_rust_input(rel_path):
+                workspace_fallback = True
 
     if workspace_fallback:
         return True, sorted(direct), all_names, all_names
@@ -162,6 +197,12 @@ def compute_affected(
             if dep_name in pkg_by_name and dep_name != src:
                 rev_deps[dep_name].add(src)
 
+    # Cargo does not know about processes spawned by tests. Treat the declared
+    # package-to-package spawn edges like dev dependencies for reverse closure.
+    for pkg, consumers in MSA_BIN_PACKAGES.items():
+        if pkg in rev_deps:
+            rev_deps[pkg].update(c for c in consumers if c in pkg_by_name and c != pkg)
+
     affected: set[str] = set(direct)
     queue: deque[str] = deque(sorted(direct))
     while queue:
@@ -174,22 +215,41 @@ def compute_affected(
     return False, sorted(direct), sorted(affected), all_names
 
 
-def ci_scope(changed_files: list[str], metadata: dict) -> dict[str, object]:
-    """CI lint scope (#976): clippy over the changed crates plus their reverse-dependency closure
-    (the whole workspace when a workspace-wide input changed), and whether the console audit runs."""
-    workspace_fallback, _direct, affected, _all = compute_affected(changed_files, metadata, changed_only=False)
+def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) -> dict[str, object]:
+    """One committed-diff scope for all CI jobs, including reverse spawn consumers."""
+    fallback, _direct, affected, all_names = compute_affected(
+        changed_files, metadata, changed_only=False, ci=True,
+    )
+    full = full or fallback
+    packages = set(all_names if full else affected)
+    fixed = set(FIXED_CONSUMERS) if full else {
+        c for pkg in packages for c in MSA_BIN_PACKAGES.get(pkg, ()) if c in FIXED_CONSUMERS
+    }
+    build = packages | spawn_build_packages(packages | fixed)
     return {
-        "full": workspace_fallback,
-        "clippy": None if workspace_fallback else affected,
-        "console": workspace_fallback or CONSOLE_PACKAGE in affected or CONSOLE_AUDIT_SCRIPT in changed_files,
+        "full": full,
+        "packages": sorted(packages),
+        "build_packages": sorted(build & set(all_names)),
+        "fixed_units": sorted(fixed),
+        "console": full or CONSOLE_PACKAGE in packages or CONSOLE_AUDIT_SCRIPT in changed_files,
+        "web": full or "dashboard" in packages,
+        "smoke": full or any(p.startswith(SMOKE_PREFIXES) or p == "scripts/ci/smoke_edge.sh" for p in changed_files),
     }
 
 
 def format_ci_scope(scope: dict[str, object]) -> list[str]:
-    """`$GITHUB_OUTPUT` lines: `clippy_scope` is `--workspace`, `-p` flags, or empty (no clippy)."""
-    crates = scope["clippy"]
-    clippy = "--workspace" if crates is None else " ".join(f"-p {name}" for name in crates)  # type: ignore[union-attr]
-    return [f"clippy_scope={clippy}", f"console={'true' if scope['console'] else 'false'}"]
+    """Serialize the sole scope for GitHub job outputs, plus gates for individual steps."""
+    packages = scope["packages"]
+    clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in packages)
+    active = bool(packages or scope["console"] or scope["smoke"] or scope["web"])
+    return [
+        f"scope={json.dumps(scope, separators=(',', ':'))}",
+        f"clippy_scope={clippy}",
+        f"active={str(active).lower()}",
+        f"build={str(bool(scope['build_packages'])).lower()}",
+        f"metrics={str('metrics' in scope['fixed_units']).lower()}",
+        *(f"{key}={str(scope[key]).lower()}" for key in ("console", "web", "smoke")),
+    ]
 
 
 def run_passthrough(args: list[str], *, env: dict[str, str] | None = None) -> int:
@@ -202,7 +262,7 @@ def main() -> int:
     parser.add_argument(
         "mode",
         choices=("build", "test", "lint", "list", "ci-scope"),
-        help="Action to execute on affected workspace crates (`ci-scope`: CI lint scope as $GITHUB_OUTPUT lines)",
+        help="Action to execute on affected workspace crates (`ci-scope`: shared CI scope as $GITHUB_OUTPUT lines)",
     )
     parser.add_argument(
         "--base",
@@ -233,14 +293,17 @@ def main() -> int:
     if args.mode == "ci-scope":
         if extra_args or args.changed_only or args.json:
             parser.error("ci-scope takes only --base or --full")
-        if args.full:
-            scope: dict[str, object] = {"full": True, "clippy": None, "console": True}
-        else:
-            if not args.base:
-                parser.error("ci-scope needs --base <ref> (or --full)")
-            changed = collect_changed_files(detect_base_ref(args.base), committed_only=True)
-            scope = ci_scope(changed, load_workspace_metadata())
-            print(f"affected.py ci-scope: {len(changed)} changed files vs {args.base}", file=sys.stderr)
+        if not args.full and not args.base:
+            parser.error("ci-scope needs --base <ref> (or --full)")
+        full = args.full
+        changed: list[str] = []
+        if not full:
+            try:
+                changed = collect_changed_files(detect_base_ref(args.base), committed_only=True)
+            except SystemExit as exc:
+                print(f"affected.py ci-scope: {exc}; selecting full scope", file=sys.stderr)
+                full = True
+        scope = ci_scope(changed, load_workspace_metadata(), full=full)
         for line in format_ci_scope(scope):
             print(line)
             print(f"affected.py ci-scope: {line}", file=sys.stderr)
@@ -298,7 +361,7 @@ def main() -> int:
 
     if args.mode == "test":
         if workspace_fallback or "gamja" in affected:
-            build_flags = [flag for pkg in MSA_BIN_PACKAGES for flag in ("-p", pkg)]
+            build_flags = [flag for pkg in sorted(spawn_build_packages({"gamja"})) for flag in ("-p", pkg)]
             rc = run_passthrough(["cargo", "build", "--locked", *build_flags])
             if rc != 0:
                 return rc

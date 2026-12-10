@@ -20,6 +20,8 @@ import pipeline  # noqa: E402
 CI_YML = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 SMOKE_EDGE = (pipeline.REPO_ROOT / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
 CARGO_TOML = (pipeline.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+PIPELINE_PY = pathlib.Path(pipeline.__file__).read_text(encoding="utf-8")
+CONSOLE_AUDIT = (pipeline.REPO_ROOT / "scripts/ci/console_binary_audit.sh").read_text(encoding="utf-8")
 
 
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
@@ -108,9 +110,9 @@ class PlanTests(unittest.TestCase):
             (target / "deps").mkdir()
             (target / "deps" / "pool-1").write_bytes(b"x" * 300)
             (target / "deps" / "ci_metrics-1").write_bytes(b"x" * 100)
-            (target / "debug").mkdir()
-            (target / "debug" / "pool-cli").write_bytes(b"x" * 100)
-            (target / "debug" / "gamja-agent").write_bytes(b"x" * 400)
+            (target / pipeline.CI_CARGO_PROFILE).mkdir()
+            (target / pipeline.CI_CARGO_PROFILE / "pool-cli").write_bytes(b"x" * 100)
+            (target / pipeline.CI_CARGO_PROFILE / "gamja-agent").write_bytes(b"x" * 400)
             binaries = {
                 "rust-binaries": {
                     "pool::it": {"binary-name": "it", "package-id": "pool-id", "binary-path": str(target / "deps" / "pool-1")},
@@ -119,12 +121,12 @@ class PlanTests(unittest.TestCase):
                         "binary-path": str(target / "deps" / "ci_metrics-1"),
                     },
                 },
-                "rust-build-meta": {"non-test-binaries": {"pool-id": [{"name": "pool-cli", "kind": "bin", "path": "debug/pool-cli"}]}},
+                "rust-build-meta": {"non-test-binaries": {"pool-id": [{"name": "pool-cli", "kind": "bin", "path": f"{pipeline.CI_CARGO_PROFILE}/pool-cli"}]}},
             }
             sizes = pipeline.content_key_sizes(binaries, target, pipeline.path_bytes)
         self.assertEqual(sizes["pool"], 400)
         self.assertEqual(sizes[pipeline.METRICS_UNIT], 100)
-        self.assertEqual(sizes[pipeline.INCLUDE_KEY_PREFIX + "debug/gamja-agent"], 400)
+        self.assertEqual(sizes[pipeline.INCLUDE_KEY_PREFIX + f"{pipeline.CI_CARGO_PROFILE}/gamja-agent"], 400)
         self.assertEqual(pipeline.shard_content_bytes(["pool", pipeline.METRICS_UNIT], 1000, sizes),
                          {"pool": 800, pipeline.METRICS_UNIT: 200, pipeline.INCLUDE_KEY_PREFIX + "ci-bins": 0})
         self.assertEqual(pipeline.shard_content_bytes([pipeline.DEPLOY_UNIT], 10, {}),
@@ -324,7 +326,7 @@ class ShardArchiveTests(unittest.TestCase):
     def test_shard_extras_follow_the_units_that_read_them(self) -> None:
         spec = pipeline.shard_archive_spec(["gamja", pipeline.DEPLOY_UNIT])
         self.assertIn("ci-bins", spec["includes"])
-        self.assertIn("debug/gamja-controller", spec["includes"])
+        self.assertIn(f"{pipeline.CI_CARGO_PROFILE}/gamja-controller", spec["includes"])
         self.assertEqual(spec["runtime_files"], [])
         self.assertEqual(pipeline.shard_archive_spec(["pool", "kv"]), {
             "filterset": f"((package(=kv) | package(=pool)) - ({pipeline.METRICS_TEST_FILTER}))",
@@ -406,16 +408,50 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--plan-file target/ci-archive/plan.json", CI_YML)
         self.assertEqual(pipeline.PLAN_FILE, "target/ci-archive/plan.json")
 
-    def test_archive_profile_enforces_line_tables_only(self) -> None:
-        self.assertEqual(pipeline.validate_archive_profile(CARGO_TOML), [])
+    def test_ci_profile_is_debug_free_and_dev_unchanged(self) -> None:
+        self.assertEqual(pipeline.validate_ci_profile(CARGO_TOML), [])
         zero_dbg = CARGO_TOML.replace('debug = "line-tables-only"', "debug = 0", 1)
-        self.assertIn('debug = "line-tables-only"', "\n".join(pipeline.validate_archive_profile(zero_dbg)))
-        full_dbg = CARGO_TOML.replace('debug = "line-tables-only"', "debug = true", 1)
-        self.assertIn('debug = "line-tables-only"', "\n".join(pipeline.validate_archive_profile(full_dbg)))
+        self.assertIn('debug = "line-tables-only"', "\n".join(pipeline.validate_ci_profile(zero_dbg)))
         deps_dbg = CARGO_TOML.replace("debug = false", "debug = true", 1)
-        self.assertIn("debug = false", "\n".join(pipeline.validate_archive_profile(deps_dbg)))
-        test_override = CARGO_TOML + '\n[profile.test]\ndebug = 2\n'
-        self.assertIn("[profile.test]", "\n".join(pipeline.validate_archive_profile(test_override)))
+        self.assertIn("debug = false", "\n".join(pipeline.validate_ci_profile(deps_dbg)))
+        ci_dbg = CARGO_TOML.replace('[profile.ci]\ninherits = "dev"\ndebug = 0',
+                                   '[profile.ci]\ninherits = "dev"\ndebug = 2')
+        self.assertIn("debug = 0", "\n".join(pipeline.validate_ci_profile(ci_dbg)))
+        release = CARGO_TOML.replace('[profile.ci]\ninherits = "dev"', '[profile.ci]\ninherits = "release"')
+        self.assertIn('inherits = "dev"', "\n".join(pipeline.validate_ci_profile(release)))
+
+    def test_build_graph_compiles_once_and_archives_are_fresh(self) -> None:
+        self.assertEqual(pipeline.validate_build_commands(PIPELINE_PY, CONSOLE_AUDIT), [])
+        def errs(src: str) -> str:
+            return "\n".join(pipeline.validate_build_commands(src, CONSOLE_AUDIT))
+        self.assertIn("exactly one compiling", errs(PIPELINE_PY.replace(
+            '["cargo", "nextest", "list", *graph', '["cargo", "build", "--bins", *graph', 1)))
+        self.assertIn("forbid compilation", errs(PIPELINE_PY.replace("forbid_compile=True,", "forbid_compile=False,", 1)))
+        self.assertIn("same CI Cargo graph", errs(PIPELINE_PY.replace(
+            '["cargo", "nextest", "archive", *graph', '["cargo", "nextest", "archive", "--workspace"', 1)))
+        self.assertIn("--cargo-profile", errs(PIPELINE_PY.replace(
+            '"--cargo-profile", CI_CARGO_PROFILE', '"--cargo-profile", "dev"', 1)))
+        self.assertIn("console_binary_audit.sh must use the CI profile", "\n".join(
+            pipeline.validate_build_commands(PIPELINE_PY, CONSOLE_AUDIT.replace(
+                'cargo build --locked --profile "${CI_PROFILE}"', "cargo build --locked", 1))))
+        self.assertIn("target-profile directory", "\n".join(
+            pipeline.validate_build_commands(PIPELINE_PY, CONSOLE_AUDIT.replace(
+                '${TARGET_DIR}/${CI_PROFILE}/${bin}', '${TARGET_DIR}/debug/${bin}'))))
+
+    def test_compiling_jobs_install_and_verify_mold(self) -> None:
+        for original, replacement in (
+            ("mold --version", "true"),
+            ("--no-install-recommends mold", "--no-install-recommends lld"),
+            ("-fuse-ld=mold", "-fuse-ld=lld"),
+        ):
+            self.assertIn("mold", self._errors(CI_YML.replace(original, replacement, 1)))
+
+    def test_staged_binary_packages_have_integration_tests(self) -> None:
+        metadata = pipeline.workspace_metadata()
+        self.assertEqual(pipeline.validate_staged_binary_targets(metadata), [])
+        owner = next(p for p in metadata["packages"] if p["name"] == "gamja-gw-s3")
+        owner["targets"] = [t for t in owner["targets"] if "test" not in t["kind"]]
+        self.assertIn("gamja-gw-s3", "\n".join(pipeline.validate_staged_binary_targets(metadata)))
 
     def test_rejects_retries_and_reusable_nesting(self) -> None:
         bad = CI_YML.replace("cargo fmt --all --check", "cargo fmt --all --check --retries 2")
@@ -465,9 +501,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("not a combined actions/cache step", self._errors(combined))
         # #976 hard cut: compiler output is shared only through sccache, never a cached target dir.
         self.assertNotIn("smoke-bookworm", CI_YML)
-        smoke_dirs = "            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}\n          key: sccache-"
+        smoke_dirs = "            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}\n          key: "
         for mutated in (
-            CI_YML.replace(smoke_dirs, "            target/smoke-bookworm\n          key: sccache-", 1),
+            CI_YML.replace(smoke_dirs, "            target/smoke-bookworm\n          key: ", 1),
             CI_YML.replace(smoke_dirs, smoke_dirs.replace("\n", "\n            target/console-audit\n", 1), 1),
         ):
             self.assertNotEqual(mutated, CI_YML)
@@ -482,6 +518,64 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(rederived, CI_YML)
         self.assertIn("instead of redefining it", self._errors(rederived))
+
+    def test_main_rolling_key_is_the_pr_exact_restore_key(self) -> None:
+        old_sha, main_sha, merge_sha = "1" * 40, "2" * 40, "3" * 40
+        fingerprint = "a" * 64
+        for job in pipeline.COMPILE_JOBS:
+            params = (job, "Linux", "X64", fingerprint)
+            old_key, old_prefix = pipeline.compiler_cache_keys(*params, old_sha)
+            main_key, main_prefix = pipeline.compiler_cache_keys(*params, main_sha)
+            pr_key, pr_prefix = pipeline.compiler_cache_keys(*params, merge_sha, main_sha)
+            expected_prefix = f"sccache-{job}-Linux-X64-{fingerprint}-"
+            self.assertEqual(main_prefix, expected_prefix)
+            self.assertEqual(old_prefix, main_prefix)
+            self.assertEqual(main_key, expected_prefix + main_sha)
+            self.assertNotEqual(main_key, old_key)  # a main push can refresh an immutable entry
+            self.assertEqual((pr_key, pr_prefix), (main_key, main_prefix))
+            self.assertTrue(old_key.startswith(pr_prefix))  # same-fingerprint fallback
+            other_key, _ = pipeline.compiler_cache_keys(job, "Linux", "X64", "b" * 64, main_sha)
+            self.assertFalse(other_key.startswith(pr_prefix))
+            # Exercise the actual workflow command for both event contexts. The workflow
+            # guard (tested above) is the sole write authority; the PR command emits exactly
+            # the restore key that the main action saves, never a PR merge-ref key.
+            for sha, base, write in ((main_sha, "", "true"), (merge_sha, main_sha, "false")):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = pathlib.Path(tmp) / "output"
+                    env = {
+                        "GITHUB_JOB": job,
+                        "RUNNER_OS": "Linux",
+                        "RUNNER_ARCH": "X64",
+                        "CI_CACHE_FINGERPRINT": fingerprint,
+                        "GITHUB_SHA": sha,
+                        "CI_CACHE_BASE_SHA": base,
+                        "CI_CACHE_WRITE": write,
+                        "GITHUB_OUTPUT": str(output),
+                    }
+                    with mock.patch.dict(pipeline.os.environ, env, clear=True), mock.patch("builtins.print") as log:
+                        self.assertEqual(pipeline.main(["compiler-cache-key"]), 0)
+                    self.assertEqual(output.read_text(), f"key={main_key}\nrestore_prefix={main_prefix}\n")
+                    log.assert_called_once_with(f"Compiler cache restore order: exact={main_key}, prefix={main_prefix}")
+        with self.assertRaises(ValueError):
+            pipeline.compiler_cache_keys("build", "Linux", "X64", "", main_sha)
+
+    def test_compiler_cache_rejects_incompatible_restore_and_stale_save_keys(self) -> None:
+        for mutation, message in (
+            (CI_YML.replace("restore-keys: " + pipeline.CACHE_PREFIX_OUTPUT, "restore-keys: sccache-", 1),
+             "must restore only its exact key and fingerprint prefix"),
+            (CI_YML.replace("key: " + pipeline.CACHE_KEY_OUTPUT, "key: sccache-Linux-static", 1),
+             "must restore only its exact key and fingerprint prefix"),
+            (CI_YML.replace("key: ${{ steps.sccache-cache.outputs.cache-primary-key }}", "key: sccache-Linux-static", 1),
+             "must save rolling main snapshots only on success"),
+            (CI_YML.replace("success() && " + pipeline.CACHE_WRITE_GUARD,
+                            "!cancelled() && " + pipeline.CACHE_WRITE_GUARD, 1),
+             "must save rolling main snapshots only on success"),
+            (CI_YML.replace("CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+                            "CI_CACHE_BASE_SHA: ${{ github.sha }}", 1),
+             "must derive and log its main compiler cache keys"),
+        ):
+            self.assertNotEqual(mutation, CI_YML)
+            self.assertIn(message, self._errors(mutation))
 
     def test_compiling_jobs_share_one_compile_fingerprint(self) -> None:
         # (b) #976: lint and build must hash identically in sccache.
@@ -499,7 +593,7 @@ class WorkflowTests(unittest.TestCase):
         dropped = CI_YML.replace('  CARGO_INCREMENTAL: "0"\n', "", 1)
         self.assertIn("compile fingerprint `CARGO_INCREMENTAL", self._errors(dropped))
         toolchain = CI_YML.replace(
-            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        with:\n          components: clippy",
+            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        if: needs.fmt.outputs.active == 'true'\n        with:\n          components: clippy",
             "dtolnay/rust-toolchain@0000000000000000000000000000000000000000 # 1.98.0\n        with:\n          components: clippy",
         )
         self.assertIn("exactly one Rust toolchain", self._errors(toolchain))
@@ -521,11 +615,15 @@ class WorkflowTests(unittest.TestCase):
     def test_lint_clippy_and_console_follow_the_affected_scope(self) -> None:
         # #976: clippy and the console audit are gated by `affected.py ci-scope`.
         self.assertEqual(self._errors(CI_YML), "")
-        for needle in (pipeline.LINT_SCOPE_PR, pipeline.LINT_SCOPE_FULL, pipeline.LINT_CLIPPY_CMD):
+        for needle in (pipeline.SCOPE_PR, pipeline.SCOPE_FULL, pipeline.LINT_CLIPPY_CMD):
             self.assertIn(needle, self._errors(CI_YML.replace(needle, "true", 1)), needle)
-        unscoped = CI_YML.replace("cargo clippy --locked ${CLIPPY_SCOPE}", "cargo clippy --locked --workspace", 1)
+        unscoped = CI_YML.replace("cargo clippy --locked --profile ci ${CLIPPY_SCOPE}", "cargo clippy --locked --profile ci --workspace", 1)
         self.assertNotEqual(unscoped, CI_YML)
         self.assertIn(pipeline.LINT_CLIPPY_CMD, self._errors(unscoped))
+        self.assertIn(pipeline.LINT_CLIPPY_CMD, self._errors(CI_YML.replace("--profile ci", "", 1)))
+        extra_build = CI_YML.replace("      - id: build-archive",
+                                          "      - run: cargo build --bins\n      - id: build-archive", 1)
+        self.assertIn("must compile only via build-archive", self._errors(extra_build))
         twice = CI_YML.replace(
             "            --cmd 'dag=bash scripts/ci/dag.sh'\n",
             "            --cmd 'dag=bash scripts/ci/dag.sh'\n            --cmd 'all=cargo clippy --workspace'\n",
@@ -550,6 +648,9 @@ class WorkflowTests(unittest.TestCase):
         as_root = SMOKE_EDGE.replace('--user "$(id -u):$(id -g)" ', "", 1)
         self.assertNotEqual(as_root, SMOKE_EDGE)
         self.assertIn("must pass `--user`", "\n".join(pipeline.validate_smoke_isolation(CI_YML, as_root)))
+        inherited_flags = SMOKE_EDGE.replace("-e CARGO_HOME=/cargo-home ", "-e RUSTFLAGS -e CARGO_HOME=/cargo-home ", 1)
+        self.assertIn("must not inherit host RUSTFLAGS", "\n".join(
+            pipeline.validate_smoke_isolation(CI_YML, inherited_flags)))
         no_env = SMOKE_EDGE.replace("-e CARGO_HOME=/cargo-home ", "", 1)
         self.assertIn("isolated CARGO_HOME at /cargo-home", "\n".join(pipeline.validate_smoke_isolation(CI_YML, no_env)))
         missing_ci_env = CI_YML.replace("          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home\n", "", 1)
@@ -695,6 +796,30 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(out["runner_cpus"], 4)
 
 
+    def test_measure_preserves_unobserved_archive_weights_for_scoped_build(self) -> None:
+        ci_bins = pipeline.INCLUDE_KEY_PREFIX + pipeline.CI_BINS_DIR.removeprefix("target/")
+        previous = {"pool": 32.0, "volume": 24.0, ci_bins: 50.0}
+        timings = _timings({"pool": (1.0, 0.0), "volume": (2.0, 0.0)}, archive_mib=previous)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bdir = root / "build-report-1"
+            bdir.mkdir()
+            build = bdir / "build-report.json"
+            build.write_text(json.dumps({
+                "shard_archive_bytes": [16 * 2**20, 0, 0, 0, 0],
+                "shard_assignments": [["pool"], [], [], [], []],
+                "shard_content_bytes": [{"pool": 16 * 2**20}, {}, {}, {}, {}],
+            }), encoding="utf-8")
+            rdir = root / pipeline.report_artifact_name(1, 1)
+            rdir.mkdir()
+            report = rdir / "job-report.json"
+            report.write_text(json.dumps({"job": 1, "units": ["pool"], "phases": []}), encoding="utf-8")
+
+            out = pipeline.measure_timings(timings, [report], [], [build])
+
+        self.assertEqual(out["archive_mib"], {"pool": 16.0, "volume": 24.0, ci_bins: 50.0})
+        self.assertEqual(timings["archive_mib"], {"pool": 32.0, "volume": 24.0, ci_bins: 50.0})
+
     def _run_job_with_fake_phases(self, fail_phase: str | None = None) -> tuple[int, list[tuple[str, list[str], dict]], list[tuple[str, str]], dict]:
         """Run cmd_run_job for a job holding a package, a shard, deploy and metrics with every
         phase faked; record each phase's command and env and every pair of overlapping phases."""
@@ -703,7 +828,7 @@ class ExecutionTests(unittest.TestCase):
         calls: list[tuple[str, list[str], dict]] = []
         overlaps: list[tuple[str, str]] = []
 
-        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
+        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None, *, forbid_compile=False):  # noqa: ANN001
             with lock:
                 overlaps.extend((name, other) for other in active)
                 active.add(name)
@@ -743,6 +868,8 @@ class ExecutionTests(unittest.TestCase):
         for phase in ("nextest fast packages", "nextest durability big:1/2", "deploy: deploy render", "metrics: ci_metrics tests"):
             self.assertIn(phase, names)
         for name, cmd, env in calls:
+            if name.startswith(("deploy:", "metrics:")):
+                self.assertNotIn("GAMJA_TEST_FAST_SYNC", env)
             joined = " ".join(cmd)
             for token in pipeline.COMPILE_TOKENS:
                 self.assertNotIn(token, joined, name)
@@ -760,44 +887,57 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("archive extract", report["failed"])
         self.assertEqual([c[0] for c in calls], ["archive extract"])
 
-    def _build_archive(self, archived: list[set[str]] | None = None) -> tuple[int, list[tuple[str, list[str]]], dict, pathlib.Path, list[str]]:
+    def _build_archive(self, archived: list[set[str]] | None = None, *, scope=None, missing=()) -> tuple[int, list[tuple[str, list[str]]], dict, pathlib.Path, list[str]]:
         """Run cmd_build_archive with every cargo phase faked against the real plan; return the
         exit code, phase calls, report, and the staged overlay files (relative)."""
         calls: list[tuple[str, list[str]]] = []
         lock = threading.Lock()
-        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        timings = pipeline.load_timings()
+        if scope is None:
+            scope = {"full": True, "packages": sorted(timings["units"]),
+                     "build_packages": sorted(timings["units"]), "fixed_units": list(pipeline.FIXED_UNITS)}
+        plan = pipeline.plan_test_jobs(pipeline.scoped_timings(timings, scope))
         built = _built_for(plan)
+        for pkg in set(scope["build_packages"]) - set(scope["packages"]):
+            built[pkg] = pkg
         shards = archived if archived is not None else _archive_like_nextest(plan, built)
 
-        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
+        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None, *, forbid_compile=False):  # noqa: ANN001
             with lock:
                 calls.append((name, list(cmd)))
             if "--archive-file" in cmd:
                 pathlib.Path(cmd[cmd.index("--archive-file") + 1]).write_bytes(b"z" * 1000)
             if stdout_path:
-                deps = root / "target" / "debug" / "deps"
+                deps = root / pipeline.CI_TARGET_DIR / "deps"
                 deps.mkdir(parents=True, exist_ok=True)
                 rust = {}
                 for binary_id, name in built.items():
                     (deps / binary_id.replace("::", "-")).write_bytes(b"t" * 10)
                     rust[binary_id] = {"binary-name": name, "package-id": binary_id.split("::")[0] + "-id",
                                        "binary-path": str(deps / binary_id.replace("::", "-"))}
-                pathlib.Path(stdout_path).write_text(json.dumps({"rust-binaries": rust}), encoding="utf-8")
+                meta = {"non-test-binaries": {"staged": [
+                    {"path": f"{pipeline.CI_CARGO_PROFILE}/{b}"} for b in pipeline.STAGED_BINARIES
+                ]}}
+                pathlib.Path(stdout_path).write_text(json.dumps({"rust-binaries": rust, "rust-build-meta": meta}), encoding="utf-8")
+            if "--archive-file" in cmd:
+                self.assertTrue(forbid_compile)
             return 0
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = pathlib.Path(tmp.name).resolve()
-        debug_dir = root / "target" / "debug"
-        debug_dir.mkdir(parents=True)
+        ci_dir = root / pipeline.CI_TARGET_DIR
+        ci_dir.mkdir(parents=True)
         for b in pipeline.STAGED_BINARIES:
-            (debug_dir / b).write_bytes(b"bin")
+            if b not in missing:
+                (ci_dir / b).write_bytes(b"bin")
+                (ci_dir / b).chmod(0o755)
         for rel in pipeline.UI_DIST_DIRS:
             (root / rel).mkdir(parents=True)
             (root / rel / "index.html").write_text("ui", encoding="utf-8")
         report_out = root / "build-report.json"
         args = argparse.Namespace(workspace=str(root), config_file=".config/nextest.toml",
-                                  report_out=str(report_out), timings=str(pipeline.TIMINGS_PATH))
+                                  report_out=str(report_out), timings=str(pipeline.TIMINGS_PATH), scope=json.dumps(scope))
         archives = [str(root / pipeline.shard_stage_dir(j) / pipeline.ARCHIVE_FILE) for j in range(1, pipeline.TEST_JOBS + 1)]
         with mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
                 mock.patch.object(pipeline, "built_binaries", return_value=built), \
@@ -813,10 +953,13 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 0, report["failed"])
         plan = pipeline.plan_test_jobs(pipeline.load_timings())
         names = [c[0] for c in calls]
-        self.assertEqual(names[:2], ["build bins", "build tests"])
-        self.assertEqual(sorted(names[2:]), [f"archive test ({j})" for j in range(1, pipeline.TEST_JOBS + 1)])
+        self.assertEqual(names[:1], ["build tests"])
+        self.assertEqual(sorted(names[1:]), [f"archive test ({j})" for j in range(1, pipeline.TEST_JOBS + 1)])
         self.assertEqual(names.count("build tests"), 1)
-        for name, cmd in calls[2:]:
+        for name, cmd in calls:
+            self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], pipeline.CI_CARGO_PROFILE)
+            self.assertNotEqual(cmd[:2], ["cargo", "build"])
+        for name, cmd in calls[1:]:
             job = int(name.split("(")[1].rstrip(")"))
             spec = pipeline.shard_archive_spec(plan["assignments"][job - 1])
             self.assertEqual(cmd[cmd.index("-E") + 1], spec["filterset"])
@@ -852,6 +995,78 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("archive partition proof", report["failed"])
         self.assertTrue(report["archive_partition_errors"])
+
+    def test_build_archive_only_plans_in_scope_units(self) -> None:
+        scope = {"full": False, "packages": ["model"], "build_packages": ["model"], "fixed_units": []}
+        rc, calls, report, _, _ = self._build_archive(scope=scope)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(sorted(u for a in report["shard_assignments"] for u in a), ["model"])
+        self.assertEqual(len(calls), 2)  # one compile and one active shard
+        for _, cmd in calls:
+            self.assertNotIn("--workspace", cmd)
+            self.assertEqual(cmd[cmd.index("-p") + 1], "model")
+        scope.update(packages=[], build_packages=[])
+        rc, calls, report, _, _ = self._build_archive(scope=scope)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(calls, [])
+        self.assertEqual(report["shard_assignments"], [[]] * pipeline.TEST_JOBS)
+
+    def test_msa_scope_compiles_spawn_inputs_without_running_their_tests(self) -> None:
+        scope = pipeline.affected.ci_scope(["apps/agent/src/main.rs"], pipeline.workspace_metadata())
+        self.assertFalse(scope["full"])
+        self.assertGreater(len(scope["build_packages"]), len(scope["packages"]))
+        rc, calls, report, _, _ = self._build_archive(scope=scope)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(
+            {pipeline.unit_archive_key(unit) for a in report["shard_assignments"] for unit in a},
+            set(scope["packages"]) | set(scope["fixed_units"]),
+        )
+        for _, cmd in calls:
+            actual = sorted(cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p")
+            self.assertEqual(actual, scope["build_packages"])
+
+    def test_build_archive_reports_all_missing_staged_binaries(self) -> None:
+        missing = ["gamja-gw-s3", "gamja-csi"]
+        rc, calls, report, _, _ = self._build_archive(missing=missing)
+        self.assertEqual(rc, 1)
+        self.assertEqual([n for n, _ in calls], ["build tests"])
+        for binary in missing:
+            self.assertIn(binary, report["failed"][0])
+
+    def test_staging_rejects_stale_executables_not_from_the_ci_graph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = pathlib.Path(tmp)
+            ci_dir = workspace / pipeline.CI_TARGET_DIR
+            ci_dir.mkdir(parents=True)
+            for binary in pipeline.STAGED_BINARIES:
+                path = ci_dir / binary
+                path.write_bytes(b"stale")
+                path.chmod(0o755)
+            meta = workspace / "binaries.json"
+            meta.write_text(json.dumps({"rust-build-meta": {"non-test-binaries": {}}}))
+            self.assertEqual(pipeline.stage_binaries(workspace, meta), list(pipeline.STAGED_BINARIES))
+
+    def test_build_only_packages_do_not_run_tests_or_leak_into_shards(self) -> None:
+        plan = {"assignments": [["model"], [], [], [], []]}
+        built = {"model": "model", "gamja-gw-s3::staged_binary": "staged_binary"}
+        extras = {"gamja-gw-s3"}
+        self.assertEqual(pipeline.archive_partition_errors(
+            plan, built, [{"model"}, set(), set(), set(), set()], build_only=extras), [])
+        self.assertTrue(pipeline.archive_partition_errors(
+            plan, built, [{"model", "gamja-gw-s3::staged_binary"}, set(), set(), set(), set()],
+            build_only=extras))
+
+    def test_archive_phase_rejects_compilation_even_when_cargo_succeeds(self) -> None:
+        for line in ("   Compiling model v0.1.0", "\x1b[1m   Compiling\x1b[0m model v0.1.0"):
+            rc = pipeline.JobRunner().phase("archive", [sys.executable, "-c", f"print({line!r})"], forbid_compile=True)
+            self.assertEqual(rc, 1)
+        rc = pipeline.JobRunner().phase("archive", [sys.executable, "-c", "print('Finished ci profile')"], forbid_compile=True)
+        self.assertEqual(rc, 0)
+
+    def test_deploy_and_metrics_require_fast_sync_unset(self) -> None:
+        with mock.patch.dict(pipeline.os.environ, {"GAMJA_TEST_FAST_SYNC": "0"}):
+            with self.assertRaisesRegex(SystemExit, "GAMJA_TEST_FAST_SYNC unset"):
+                self._run_job_with_fake_phases()
 
     def test_rustc_guard_fails_any_compile_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
