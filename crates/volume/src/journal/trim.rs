@@ -5,16 +5,26 @@
 //! completes. When the cut falls inside a publication batch, the same transaction records the
 //! batch's surviving head length, so recovery accepts that head as a complete batch instead of
 //! discarding it as a torn tail.
+//!
+//! A head override lives exactly as long as some surviving member of its batch is above the
+//! durable checkpoint: the checkpoint transaction that covers the last surviving member deletes
+//! it, so the cursor advance and the retirement commit together and no crash boundary leaves an
+//! orphan. Recovery sweeps residue left by stores written before retirement existed.
 
 use super::{
     Shard,
     format::{Cursor, Removal},
     offsets, proof,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, Transaction, tree::ScanPage};
 use std::time::Duration;
 
 const TRIM_WRITER_WAIT: Duration = Duration::from_secs(5);
+/// Overrides scanned per page; live overrides above the checkpoint are bounded by the proof ring.
+const HEAD_SCAN_PAGE: usize = 16;
+
+/// Obsolete override keys in one scan page, and the cursor to continue after, if any.
+type HeadPage = (Vec<Vec<u8>>, Option<Vec<u8>>);
 
 impl Shard {
     /// Remove every publication after sequence `keep`, rewinding the shard's committed cursor.
@@ -61,9 +71,11 @@ impl Shard {
         let first_void = self
             .record(keep + 1, checkpointed.sequence)?
             .ok_or_else(|| Error::corruption("journal trim target is missing"))?;
+        // A surviving head the checkpoint already covers is never consulted by recovery again.
         let head = (first_void.batch_start() <= keep).then(|| {
             let start = first_void.batch_start();
-            (start, (keep - start + 1) as u16)
+            let live = keep > checkpointed.sequence;
+            (start, live.then_some((keep - start + 1) as u16))
         });
         // Sequences after `keep` are reused by later publications, so the head lengths of
         // batches that start inside the removed suffix must not outlive it.
@@ -87,11 +99,13 @@ impl Shard {
                 for start in &voided_heads {
                     tx.delete(&self.identity.batch_head_key(*start))?;
                 }
-                if let Some((start, members)) = head {
-                    tx.put(
+                match head {
+                    Some((start, Some(members))) => tx.put(
                         &self.identity.batch_head_key(start),
                         &self.identity.encode_batch_head(members),
-                    )?;
+                    )?,
+                    Some((start, None)) => tx.delete(&self.identity.batch_head_key(start))?,
+                    None => {}
                 }
                 tx.put(&removal_key, &removal_value)
             })
@@ -152,5 +166,72 @@ impl Shard {
             .get_with(&key, |raw| self.identity.decode_batch_head(Some(raw)))?
             .flatten()
             .map_or(declared, |members| usize::from(members).min(declared)))
+    }
+
+    /// Stage, in the checkpoint transaction advancing the cut to `through`, the deletion of every
+    /// override whose surviving members are all at or below `through`.
+    pub(super) fn retire_checkpointed_heads(
+        &self,
+        tx: &mut Transaction<'_>,
+        through: u64,
+    ) -> Result<()> {
+        let mut after = self.identity.batch_head_key(0).to_vec();
+        loop {
+            let (obsolete, next) = {
+                let page = tx.scan(Some(&after), HEAD_SCAN_PAGE)?;
+                self.obsolete_heads(&page, through)?
+            };
+            for key in &obsolete {
+                tx.delete(key)?;
+            }
+            let Some(next) = next else {
+                return Ok(());
+            };
+            after = next;
+        }
+    }
+
+    /// Delete overrides already covered by the durable checkpoint `through` at recovery, one
+    /// bounded page per transaction, so residue from earlier stores cannot accumulate.
+    pub(super) fn retire_residual_heads(&self, through: u64) -> Result<()> {
+        let mut after = self.identity.batch_head_key(0).to_vec();
+        loop {
+            let (obsolete, next) = {
+                let page = self.store.scan(Some(&after), HEAD_SCAN_PAGE)?;
+                self.obsolete_heads(&page, through)?
+            };
+            if !obsolete.is_empty() {
+                self.store.transaction_wait(TRIM_WRITER_WAIT, |tx| {
+                    obsolete.iter().try_for_each(|key| tx.delete(key))
+                })?;
+            }
+            let Some(next) = next else {
+                return Ok(());
+            };
+            after = next;
+        }
+    }
+
+    /// Overrides in `page` that `through` fully covers, and the cursor to continue after while
+    /// the scan is still inside this shard's overrides at or below `through`.
+    fn obsolete_heads(&self, page: &ScanPage, through: u64) -> Result<HeadPage> {
+        let mut obsolete = Vec::new();
+        for (key, value) in &page.entries {
+            let Some(start) = self
+                .identity
+                .batch_head_start(key)
+                .filter(|s| *s <= through)
+            else {
+                return Ok((obsolete, None));
+            };
+            let members = self
+                .identity
+                .decode_batch_head(Some(value))?
+                .ok_or_else(|| Error::corruption("empty shard batch head"))?;
+            if start.saturating_add(u64::from(members) - 1) <= through {
+                obsolete.push(key.clone());
+            }
+        }
+        Ok((obsolete, page.next_cursor.clone()))
     }
 }

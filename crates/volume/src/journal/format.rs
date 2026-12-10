@@ -244,6 +244,15 @@ impl Identity {
         key
     }
 
+    /// Batch start encoded in `key` when it is one of this shard's [`Self::batch_head_key`]s.
+    pub(super) fn batch_head_start(self, key: &[u8]) -> Option<u64> {
+        let prefix = self.batch_head_key(0);
+        if key.len() != prefix.len() || key[..19] != prefix[..19] {
+            return None;
+        }
+        model::binary::read_u64_be(&key[19..]).ok()
+    }
+
     pub(super) fn encode_removal(self, removal: Removal) -> [u8; 32] {
         let mut bytes = [0; 32];
         bytes[..16].copy_from_slice(&self.incarnation);

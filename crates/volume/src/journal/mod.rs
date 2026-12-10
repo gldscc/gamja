@@ -355,7 +355,8 @@ impl Shard {
                 "durable checkpoint and shard cut disagree",
             ));
         }
-        self.identity.put_cursor(tx, cursor)
+        self.identity.put_cursor(tx, cursor)?;
+        self.retire_checkpointed_heads(tx, cursor.sequence)
     }
 
     fn lock_writer(&self) -> Result<MutexGuard<'_, ()>> {
