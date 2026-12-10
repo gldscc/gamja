@@ -1,12 +1,25 @@
 use super::*;
+use crate::blob::ComposedPins;
 
 struct ComposePinGuard<'a> {
     blob: &'a NativeBlob,
-    ptrs: Vec<contracts::slab::ExtentPtr>,
+    pins: ComposedPins,
     armed: bool,
 }
 
-impl ComposePinGuard<'_> {
+impl<'a> ComposePinGuard<'a> {
+    fn new(blob: &'a NativeBlob) -> Self {
+        Self {
+            blob,
+            pins: ComposedPins::default(),
+            armed: true,
+        }
+    }
+
+    fn pins_slot(&mut self) -> &mut ComposedPins {
+        &mut self.pins
+    }
+
     fn disarm(mut self) {
         self.armed = false;
     }
@@ -14,8 +27,8 @@ impl ComposePinGuard<'_> {
 
 impl Drop for ComposePinGuard<'_> {
     fn drop(&mut self) {
-        if self.armed && !self.ptrs.is_empty() {
-            self.blob.release_extents(&self.ptrs);
+        if self.armed && !self.pins.is_empty() {
+            self.blob.release_extents(self.pins.ptrs());
         }
     }
 }
@@ -109,11 +122,7 @@ impl contracts::ObjectCloning for SmallObjects {
         }
         let (dataset, receipts) = extract_compose_receipts(sources)?;
         for _ in 0..RETRIES {
-            let mut guard = ComposePinGuard {
-                blob: &self.blob,
-                ptrs: Vec::new(),
-                armed: true,
-            };
+            let mut guard = ComposePinGuard::new(&self.blob);
             let mut prepared = false;
             let result = self.metadata.commit_native_object(
                 domain,
@@ -125,7 +134,7 @@ impl contracts::ObjectCloning for SmallObjects {
                     prepared = true;
                     tx.with_raw_kv(|raw| {
                         self.blob
-                            .compose_receipts_kv(raw, &receipts, &mut guard.ptrs)
+                            .compose_receipts_kv(raw, &receipts, guard.pins_slot())
                     })
                 },
             );
@@ -189,11 +198,7 @@ impl ObjectPublication for SmallObjects {
             ));
         }
         for _ in 0..RETRIES {
-            let mut guard = ComposePinGuard {
-                blob: &self.blob,
-                ptrs: Vec::new(),
-                armed: true,
-            };
+            let mut guard = ComposePinGuard::new(&self.blob);
             let mut prepared = false;
             let result = self
                 .metadata
@@ -201,7 +206,7 @@ impl ObjectPublication for SmallObjects {
                     prepared = true;
                     tx.with_raw_kv(|raw| {
                         self.blob
-                            .compose_receipts_kv(raw, &receipts, &mut guard.ptrs)
+                            .compose_receipts_kv(raw, &receipts, guard.pins_slot())
                     })
                 });
             match result {
