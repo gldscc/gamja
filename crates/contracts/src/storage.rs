@@ -56,6 +56,8 @@ pub const PENDING_SHARD_DELETE_KEY_PREFIX: &[u8] = b"\x80repl/pending-shard-dele
 /// Exact byte length of a replicated pending shard delete key (`PREFIX + slab_id(8) + shard_index(1) + replica(16)`).
 pub const PENDING_SHARD_DELETE_KEY_BYTES: usize =
     PENDING_SHARD_DELETE_KEY_PREFIX.len() + 8 + 1 + 16;
+/// Reserved `volume::Store` key for the replicated durable count of pending Tier 2 shard deletions.
+pub const PENDING_SHARD_DELETE_COUNT_KEY: &[u8] = b"\x80repl/pending-shard-delete-count/v1";
 
 /// Returns `true` when `key` belongs to one of the authoritative pure-KV engine namespaces
 /// replicated through `TKV1` Tier-1 `ApprovalJournal` batches.
@@ -78,6 +80,7 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
         || (key.starts_with(PENDING_SHARD_DELETE_KEY_PREFIX)
             && key.len() == PENDING_SHARD_DELETE_KEY_BYTES)
+        || key == PENDING_SHARD_DELETE_COUNT_KEY
 }
 
 /// Outcome of committing a conditional `TKV1` batch through [`KvDurabilityPort`].
@@ -453,6 +456,10 @@ mod tests {
                 .concat(),
                 b"pending-delete".to_vec(),
             ),
+            OwnedKvBatchOp::Put(
+                PENDING_SHARD_DELETE_COUNT_KEY.to_vec(),
+                1u64.to_le_bytes().to_vec(),
+            ),
         ];
 
         assert_unchecksummed_codec_contract(
@@ -470,6 +477,7 @@ mod tests {
             b"\x80pool/secret".as_slice(),
             b"\x80repl/meta/v1".as_slice(),
             b"\x80repl/pending-shard-delete/v1/short".as_slice(),
+            b"\x80repl/pending-shard-delete-count/v1/extra".as_slice(),
         ] {
             let bad = encode_tkv1_owned(&[OwnedKvBatchOp::Put(bad_key.to_vec(), b"bad".to_vec())])
                 .unwrap();
