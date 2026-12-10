@@ -58,6 +58,25 @@ pub(super) fn current_view_shard() -> usize {
     SHARD.try_with(|&idx| idx).unwrap_or(0)
 }
 
+/// Pins logically revoked by one expiry pass whose generations still protect reclaim until the
+/// expiring caller crosses every read-epoch barrier. Leaking it fails closed (protection kept).
+#[derive(Default)]
+#[must_use = "retired pins keep reclaim protection until released after the read-epoch barrier"]
+pub(crate) struct RetiredPins {
+    slots: Vec<u16>,
+    overflow: Vec<Arc<SnapshotPin>>,
+}
+
+impl RetiredPins {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.overflow.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        (self.slots.len() + self.overflow.len()) as u64
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ReadViewShard {
     next_seq: u64,
@@ -320,17 +339,17 @@ impl ReadViewRegistry {
         // can never miss an admitted reader on weakly-ordered architectures.
         std::sync::atomic::fence(Ordering::SeqCst);
         let mut min_gen: Option<u64> = None;
+        // Retired (revoked) views stay registered until their read-epoch barrier is crossed, so
+        // every registered generation protects reclaim regardless of its revocation state.
         for slot in &self.slots {
-            if let Some(generation) = slot.active_generation() {
+            if let Some(generation) = slot.protected_generation() {
                 min_gen = Some(min_gen.map_or(generation, |cur| cur.min(generation)));
             }
         }
         for shard in &self.shards {
             let guard = shard.lock();
             for pin in guard.views.values() {
-                if !pin.is_revoked() {
-                    min_gen = Some(min_gen.map_or(pin.generation, |cur| cur.min(pin.generation)));
-                }
+                min_gen = Some(min_gen.map_or(pin.generation, |cur| cur.min(pin.generation)));
             }
         }
         min_gen
@@ -376,36 +395,47 @@ impl ReadViewRegistry {
         count
     }
 
-    pub(crate) fn expire_stale_pins(&self, now: Instant, ttl: Duration) -> u64 {
+    /// Logically revoke every pin that reached `ttl` at `now` while keeping its generation
+    /// protected from reclaim. The returned [`RetiredPins`] must be passed to
+    /// [`Self::release_retired`] only after every read-epoch barrier has been crossed.
+    pub(crate) fn retire_stale_pins(&self, now: Instant, ttl: Duration) -> RetiredPins {
         let is_expired = |created| now.saturating_duration_since(created) >= ttl;
-        let mut expired = 0u64;
-        for slot in &self.slots {
-            if slot.try_revoke_if_stale(|created_ns| is_expired(self.decode_created(created_ns))) {
-                expired = expired.saturating_add(1);
+        let mut retired = RetiredPins::default();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.try_retire_if_stale(|created_ns| is_expired(self.decode_created(created_ns))) {
+                retired.slots.push(idx as u16);
             }
         }
         for shard in &self.shards {
-            let mut guard = shard.lock();
-            let mut revoked_ids = Vec::new();
-            for (&id, pin) in &guard.views {
+            let guard = shard.lock();
+            for pin in guard.views.values() {
                 if !pin.is_revoked() && is_expired(pin.created) {
                     pin.revoked.store(true, Ordering::Release);
-                    revoked_ids.push(id);
-                    expired = expired.saturating_add(1);
+                    retired.overflow.push(Arc::clone(pin));
                 }
             }
-            for id in revoked_ids {
-                guard.views.remove(&id);
-            }
         }
-        expired
+        retired
+    }
+
+    /// Release reclaim protection of pins retired by [`Self::retire_stale_pins`] once their
+    /// in-flight reads have drained.
+    pub(crate) fn release_retired(&self, retired: RetiredPins) {
+        for idx in retired.slots {
+            self.slots[idx as usize].release_retired();
+        }
+        for pin in retired.overflow {
+            let shard_idx = (pin.view_id as usize) & (READ_VIEW_SHARDS - 1);
+            // The owner may already have released its view; `view_id`s are never reused.
+            self.shards[shard_idx].lock().views.remove(&pin.view_id);
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn active_epoch_slot_count(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| slot.active_generation().is_some())
+            .filter(|slot| slot.protected_generation().is_some())
             .count()
     }
 
@@ -438,16 +468,23 @@ mod tests {
             let deadline = created + ttl;
             let before_deadline = deadline - Duration::from_nanos(1);
             assert_eq!(registry.count_expired_pins(before_deadline, ttl), 0);
-            assert_eq!(registry.expire_stale_pins(before_deadline, ttl), 0);
+            assert!(registry.retire_stale_pins(before_deadline, ttl).is_empty());
             assert_eq!(registry.pin_created(&slot_pin), Some(created));
             assert_eq!(registry.pin_created(&overflow_pin), Some(created));
 
             assert_eq!(registry.count_expired_pins(deadline, ttl), 2);
-            assert_eq!(registry.expire_stale_pins(deadline, ttl), 2);
+            let retired = registry.retire_stale_pins(deadline, ttl);
+            assert_eq!(retired.len(), 2);
             assert!(registry.is_pin_revoked(&slot_pin));
             assert!(registry.is_pin_revoked(&overflow_pin));
             assert_eq!(registry.count_expired_pins(deadline, ttl), 0);
-            assert_eq!(registry.expire_stale_pins(deadline, ttl), 0);
+            // Revoked pins keep protecting their generation until released after the barrier.
+            assert_eq!(registry.min_active_reader_gen(), Some(1));
+            assert!(registry.retire_stale_pins(deadline, ttl).is_empty());
+            registry.release_retired(retired);
+            assert_eq!(registry.min_active_reader_gen(), None);
+            assert_eq!(registry.active_epoch_slot_count(), 0);
+            assert_eq!(registry.active_overflow_view_count(), 0);
         }
     }
 }

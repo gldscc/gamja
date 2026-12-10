@@ -67,16 +67,18 @@ impl SnapshotPinPolicy {
 /// Ownership protocol:
 /// - `generation == SLOT_INACTIVE`: slot is idle (`seq` is even).
 /// - `generation == SLOT_PENDING`: caller exclusively owns the slot via `SLOT_INACTIVE -> SLOT_PENDING`
-///   CAS while initializing metadata (`created_ns`, `revoked = false`, odd `seq`) and linearizing
-///   `published` before publishing `generation < SLOT_PENDING`.
-/// - `generation < SLOT_PENDING` and odd `seq`: slot is live; teardown (`release` or `try_expire`)
-///   claims the slot exclusively via `seq -> seq.wrapping_add(1)` CAS before resetting `generation`
-///   to `SLOT_INACTIVE`, preventing ABA across slot reuse.
+///   CAS while initializing metadata (`created_ns`, odd `seq`) and linearizing `published` before
+///   publishing `generation < SLOT_PENDING`.
+/// - `generation < SLOT_PENDING` and odd `seq`: slot is live; teardown (`release` or
+///   `try_retire_if_stale`) claims the slot exclusively via `seq -> seq.wrapping_add(1)` CAS,
+///   preventing ABA across slot reuse.
+/// - `generation < SLOT_PENDING` and even `seq`: slot is retired (logically revoked) but its
+///   generation still protects reclaim until the expiring caller crosses every read-epoch barrier
+///   and calls `release_retired`. Slot reuse is impossible while `generation != SLOT_INACTIVE`.
 pub(crate) struct EpochSlot {
     pub(crate) generation: AtomicU64,
     pub(crate) seq: AtomicU64,
     pub(crate) created_ns: AtomicU64,
-    pub(crate) revoked: AtomicBool,
 }
 
 impl EpochSlot {
@@ -85,7 +87,6 @@ impl EpochSlot {
             generation: AtomicU64::new(SLOT_INACTIVE),
             seq: AtomicU64::new(0),
             created_ns: AtomicU64::new(0),
-            revoked: AtomicBool::new(false),
         }
     }
 
@@ -105,7 +106,6 @@ impl EpochSlot {
         let next_seq = self.seq.load(Ordering::Relaxed).wrapping_add(1);
         debug_assert!((next_seq & 1) == 1);
         self.created_ns.store(created_ns, Ordering::Relaxed);
-        self.revoked.store(false, Ordering::Release);
         self.seq.store(next_seq, Ordering::Release);
         Some(next_seq)
     }
@@ -117,7 +117,7 @@ impl EpochSlot {
 
     #[inline]
     pub(crate) fn is_revoked_for(&self, expected_seq: u64) -> bool {
-        self.revoked.load(Ordering::Acquire) || self.seq.load(Ordering::Acquire) != expected_seq
+        self.seq.load(Ordering::Acquire) != expected_seq
     }
 
     pub(crate) fn release(&self, expected_seq: u64) {
@@ -135,14 +135,12 @@ impl EpochSlot {
         }
     }
 
+    /// Generation protected from reclaim by this slot: live views and retired views whose
+    /// read-epoch barrier has not yet been crossed both count.
     #[inline]
-    pub(crate) fn active_generation(&self) -> Option<u64> {
+    pub(crate) fn protected_generation(&self) -> Option<u64> {
         let generation = self.generation.load(Ordering::SeqCst);
-        if generation < SLOT_PENDING && !self.revoked.load(Ordering::Acquire) {
-            Some(generation)
-        } else {
-            None
-        }
+        (generation < SLOT_PENDING).then_some(generation)
     }
 
     pub(crate) fn snapshot_created_ns(&self, expected_seq: u64) -> Option<u64> {
@@ -150,61 +148,50 @@ impl EpochSlot {
         if seq1 != expected_seq || (seq1 & 1) == 0 {
             return None;
         }
-        let generation = self.generation.load(Ordering::Acquire);
-        if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
-            return None;
-        }
-        let created_ns = self.created_ns.load(Ordering::Acquire);
-        let seq2 = self.seq.load(Ordering::Acquire);
-        if seq1 == seq2 && !self.revoked.load(Ordering::Acquire) {
-            Some(created_ns)
-        } else {
-            None
-        }
+        self.live_created_ns(seq1)
     }
 
     pub(crate) fn active_created_ns(&self) -> Option<u64> {
         let seq1 = self.seq.load(Ordering::Acquire);
-        if (seq1 & 1) == 0 {
-            return None;
-        }
-        let generation = self.generation.load(Ordering::Acquire);
-        if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
-            return None;
-        }
-        let created_ns = self.created_ns.load(Ordering::Acquire);
-        let seq2 = self.seq.load(Ordering::Acquire);
-        if seq1 == seq2 { Some(created_ns) } else { None }
+        self.live_created_ns(seq1)
     }
 
-    pub(crate) fn try_revoke_if_stale(&self, is_expired: impl FnOnce(u64) -> bool) -> bool {
-        let seq = self.seq.load(Ordering::Acquire);
-        if (seq & 1) == 0 {
-            return false;
-        }
-        let generation = self.generation.load(Ordering::Acquire);
-        if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
-            return false;
+    /// Creation timestamp of the live view identified by odd `seq`, or `None` once it is
+    /// released, retired, or still pending publication.
+    fn live_created_ns(&self, seq: u64) -> Option<u64> {
+        if (seq & 1) == 0 || self.generation.load(Ordering::Acquire) >= SLOT_PENDING {
+            return None;
         }
         let created_ns = self.created_ns.load(Ordering::Acquire);
-        if self.seq.load(Ordering::Acquire) != seq || !is_expired(created_ns) {
+        (self.seq.load(Ordering::Acquire) == seq).then_some(created_ns)
+    }
+
+    /// Logically revoke a stale live view while keeping its generation protected from reclaim.
+    ///
+    /// The caller owns the retired slot and must call [`Self::release_retired`] only after every
+    /// read-epoch barrier has been crossed.
+    pub(crate) fn try_retire_if_stale(&self, is_expired: impl FnOnce(u64) -> bool) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        let Some(created_ns) = self.live_created_ns(seq) else {
             return false;
-        }
-        if self
-            .seq
-            .compare_exchange(
-                seq,
-                seq.wrapping_add(1),
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.revoked.store(true, Ordering::Release);
-            self.generation.store(SLOT_INACTIVE, Ordering::SeqCst);
-            return true;
-        }
-        false
+        };
+        is_expired(created_ns)
+            && self
+                .seq
+                .compare_exchange(
+                    seq,
+                    seq.wrapping_add(1),
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    /// Drop the reclaim protection of a slot this caller retired via [`Self::try_retire_if_stale`].
+    pub(crate) fn release_retired(&self) {
+        debug_assert!((self.seq.load(Ordering::Acquire) & 1) == 0);
+        debug_assert!(self.generation.load(Ordering::Acquire) < SLOT_PENDING);
+        self.generation.store(SLOT_INACTIVE, Ordering::SeqCst);
     }
 }
 
@@ -273,8 +260,9 @@ impl Store {
         *policy
     }
 
-    /// Lowest root generation pinned by any currently active, un-revoked read `Snapshot`.
-    /// Returns `None` when no live un-revoked read snapshots exist.
+    /// Lowest root generation protected by any registered read `Snapshot`: live pins and revoked
+    /// pins whose in-flight reads have not yet drained through the expiry read-epoch barrier.
+    /// Returns `None` when no protected read snapshots exist.
     pub fn min_active_reader_gen(&self) -> Option<u64> {
         if self.is_fenced() || self.inner.admission.is_poisoned() {
             // Fail closed if fenced or admission is poisoned so callers never assume zero active readers.
@@ -317,10 +305,12 @@ impl Store {
 
     /// Revoke read `Snapshot` pins that have reached their effective TTL for `disk_usage_pct`.
     ///
-    /// Acquires all 64 `read_epoch` write barriers after marking pins revoked so every in-flight
-    /// physical read on a revoked snapshot finishes before this method returns. Subsequent reads
-    /// through any revoked `Snapshot` fail closed with `Error::Conflict` and never touch freed
-    /// or reused segments, allowing `min_active_reader_gen` to advance safely.
+    /// Revocation is split from the release of reclaim protection: pins are first marked revoked
+    /// while their generations stay visible to `min_active_reader_gen`, then all 64 `read_epoch`
+    /// write barriers are crossed so every in-flight physical read on a revoked snapshot drains,
+    /// and only then is the protection released. Subsequent reads through any revoked `Snapshot`
+    /// fail closed with `Error::Conflict`, so concurrent online reclaim can never free or reuse a
+    /// segment that an admitted read still touches.
     pub fn expire_stale_snapshot_pins(&self, disk_usage_pct: u8) -> u64 {
         self.expire_stale_snapshot_pins_at(Instant::now(), disk_usage_pct)
     }
@@ -331,15 +321,18 @@ impl Store {
             return 0;
         }
         let ttl = self.snapshot_pin_policy().effective_ttl(disk_usage_pct);
-        let expired = self.inner.reads.views.expire_stale_pins(now, ttl);
-        if expired > 0 {
-            // Barrier: wait for all in-flight physical reads across every epoch shard to complete
-            // so no revoked snapshot can ever observe a subsequently reclaimed extent.
-            for shard in &self.inner.reads.epoch {
-                let barrier = shard.0.write();
-                drop(barrier);
-            }
+        let retired = self.inner.reads.views.retire_stale_pins(now, ttl);
+        if retired.is_empty() {
+            return 0;
         }
+        let expired = retired.len();
+        // Barrier: wait for all in-flight physical reads across every epoch shard to complete
+        // while the retired generations still hold back reclaim.
+        for shard in &self.inner.reads.epoch {
+            let barrier = shard.0.write();
+            drop(barrier);
+        }
+        self.inner.reads.views.release_retired(retired);
         expired
     }
 }
