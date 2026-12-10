@@ -31,7 +31,7 @@ max-threads = 4
 
 [test-groups.controller-scale-serial]
 # Serializes the controller 10k-scale suite (paired with threads-required = 2) so its leader
-# grace-window and heartbeat-storm tests never contend with each other for CPU on 4-vCPU shards.
+# grace-window and heartbeat-storm tests never contend with each other for CPU on 4-vCPU CI runners.
 max-threads = 2
 
 [test-groups.ci-metrics-serial]
@@ -63,8 +63,6 @@ archive.include = [
   { path = "debug/gamja-id", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-edge", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-csi", relative-to = "target", on-missing = "error" },
-  { path = "debug/gamja-bench", relative-to = "target", on-missing = "error" },
-  { path = "debug/gamja-ci-metrics", relative-to = "target", on-missing = "error" },
 ]
 
 [[profile.default.overrides]]
@@ -290,7 +288,3 @@ test(/heavy/)
 | (package(registry) & binary(integration) & test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget))
 """
 
-[profile.metrics]
-archive.include = [
-  { path = "debug/gamja-ci-metrics", relative-to = "target", on-missing = "error" },
-]

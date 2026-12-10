@@ -106,17 +106,20 @@ Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run tes
 
 CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `lld`, Rust `1.99.1`, `cargo-nextest` `0.9.152`, Helm `4.3.1`, Docker Compose, Ruby, and Node `22`.
 
-1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`):
+1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`) runs exactly 12 checks on a pull request; `python3 scripts/ci/pipeline.py check-workflow` fails the Lint job if the expanded count exceeds 12, a required name changes, or a job hands artifacts to another job:
    - `fmt` — `cargo fmt --all --check`
-   - `web` — `crates/dashboard/web` `npm ci` + `typecheck` + `build` + `test` (`crates/dashboard/ui/dist` is built on demand and not tracked in Git)
-   - `lint` — `bash scripts/ci/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `build-tests` builds the workspace and metrics nextest archives; the `test-fast`/`test-durability` shards depend only on those archives
-   - `build-msa-bins` builds and stages the MSA binaries (`msa-bins`) in parallel for `deploy-check` and `metrics`
-   - `test-and-deploy` (aggregate gate over the jobs above):
-     - Run `GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast`
-     - Run `GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability`
-     - Run CLI/profile smoke (`scripts/ci/run.sh --help`, `scripts/ci/affected.py list --json`, `cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e`) and `python3 scripts/ci/deploy.py` to validate 2-Zone Compose profiles and `deploy/controller`, `deploy/helm`, and `charts/csi` rendering against real `check-config` binaries (without touching a cluster)
-2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): builds the 11 MSA binaries and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
+   - `web` — `crates/dashboard/web` `npm ci` + concurrent `typecheck`, `build:verify`, Vitest, sticky-comment tests and `npm audit`
+   - `lint` — one workspace-wide `cargo clippy --locked --workspace --all-targets -- -D warnings` running concurrently (`pipeline.py parallel`) with `scripts/ci/dag.sh`, `pipeline.py check-workflow`, `sync_nextest_filters.sh --check`, `cargo audit` and `cargo deny check advisories licenses bans sources`
+   - `test (1)`–`test (6)` — each job restores the cached dashboard UI dist, builds only its own packages' tests with sccache and runs them under both the `fast` (`GAMJA_TEST_FAST_SYNC=1`) and `durability` (`GAMJA_TEST_FAST_SYNC=0`) profiles (`pipeline.py run-job`). One job also owns the deploy+metrics unit: `cargo build --workspace --bins`, `deploy.py` render, Helm and script smoke, the path-filtered Compose edge-data smoke, CI metrics collect/compare and the sticky metrics comment. Each job reports per-phase wall time, `/proc/stat` CPU and iowait in its step summary and uploads `test-report-N`
+   - `test-and-deploy` — zero-checkout aggregate over `test (1..6)`
+   - `review-signal-reset` / `review-signal` — label reset and the ready-for-review signal with its stale-head guard
+2. **`nightly`** (`schedule` / `workflow_dispatch`, `.github/workflows/nightly.yml`): builds the workspace and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`. It never runs on pull requests.
+
+#### Test job packing (`scripts/ci/pipeline.py`, `scripts/ci/timings.json`)
+
+- `CRATE_GROUPS` in `pipeline.py` is the only hand-kept package list; every workspace member belongs to exactly one group, and each package is one LPT unit.
+- `timings.json` holds the measured cost of each unit (test-target compile share plus serial `fast`/`durability` nextest seconds), the per-job setup and external-dependency compile prefix, and the MSA binary build. `pipeline.py plan` packs the units into six jobs by longest-processing-time and refines with single moves and swaps; `check-workflow` fails if the max-min spread exceeds 15% or the package sets do not partition the workspace (which makes the union of the six jobs equal to the unsharded run).
+- New packages get a locally measured seed with `python3 scripts/ci/pipeline.py seed-timings`; refresh measured test times from downloaded `test-report-*` artifacts with `python3 scripts/ci/pipeline.py update-timings --reports 'reports/**/job-report.json'`.
 
 ## Docker and Deployment Config Checks
 
