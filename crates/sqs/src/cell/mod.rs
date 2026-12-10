@@ -2,6 +2,8 @@
 //! reactive `tokio::sync::Notify` Long Polling, and timing-wheel visibility/delay management.
 
 pub mod codec;
+pub mod fifo_order;
+pub(crate) use fifo_order::enqueue_ready_in_shard;
 pub mod receive;
 mod refill;
 pub mod store;
@@ -37,7 +39,9 @@ pub const NUM_CELLS: usize = 16;
 /// Default maximum non-inflight resident message index entries kept in RAM per cell shard.
 pub const DEFAULT_MAX_RESIDENT_PER_CELL: usize = 256;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
-const MAX_DEDUP_CAS_ATTEMPTS: usize = 16;
+/// Conditional FIFO commit attempts (dedup + group head CAS) before failing the send; sized so
+/// several writers contending on one hot group do not exhaust it.
+const MAX_FIFO_COMMIT_ATTEMPTS: usize = 64;
 pub(crate) const EXPIRED_DELETE_BATCH_SIZE: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -68,6 +72,9 @@ pub(crate) struct CellShard {
     pub(crate) standard_ready: VecDeque<u64>,
     pub(crate) fifo_groups: HashMap<String, FifoGroupLane>,
     pub(crate) fifo_group_order: VecDeque<String>,
+    /// Per-group highest `seq` committed by another runtime before one of this runtime's sends;
+    /// receive withholds the group until every earlier durable message of it is known here.
+    pub(crate) fifo_foreign_floor: HashMap<String, u64>,
     /// Lowest durable `seq` in this cell not currently loaded in `msgs`.
     pub(crate) spill_cursor_seq: Option<u64>,
     /// Lowest durable `seq` of an unloaded delayed message waiting for `earliest_spilled_delay_ms`.
@@ -179,8 +186,10 @@ pub struct QueueRuntime {
     pub(crate) clock: Arc<dyn Clock>,
     pub waiters: Arc<Notify>,
     pub(crate) max_resident_per_cell: usize,
+    /// Queue-wide message `seq`; for FIFO queues it is also the SequenceNumber.
     pub(crate) next_seq: AtomicU64,
-    pub(crate) next_fifo_seq: AtomicU64,
+    pub(crate) writer_id: u64,
+    pub(crate) fifo_publish: fifo_order::FifoPublishStripes,
     pub(crate) rr_cell: AtomicUsize,
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
@@ -301,11 +310,16 @@ impl QueueRuntime {
         };
 
         let max_attempts = if dedup_info.is_some() {
-            MAX_DEDUP_CAS_ATTEMPTS
+            MAX_FIFO_COMMIT_ATTEMPTS
         } else {
             1
         };
 
+        // Lock order: FIFO group publish stripe -> cell shard -> timing wheel.
+        let _publish_guard = group_id
+            .as_deref()
+            .filter(|_| queue.fifo)
+            .map(|g| self.fifo_publish.lock(g));
         for _ in 0..max_attempts {
             let now = self.clock.now_ms();
             let expected_dedup_raw = if let Some((_, ref dkey)) = dedup_info {
@@ -320,7 +334,13 @@ impl QueueRuntime {
                 None
             };
 
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let (seq, fifo_ticket) = match group_id.as_deref() {
+                Some(g) if queue.fifo => {
+                    let (seq, ticket) = self.begin_fifo_publish(g)?;
+                    (seq, Some(ticket))
+                }
+                _ => (self.next_seq.fetch_add(1, Ordering::Relaxed), None),
+            };
             let cell_idx = match &group_id {
                 Some(g) if queue.fifo => {
                     let h = blake3::hash(g.as_bytes());
@@ -329,12 +349,7 @@ impl QueueRuntime {
                 _ => self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
             };
             let cell = cell_idx as u16;
-            let sequence_number = if queue.fifo {
-                let fseq = self.next_fifo_seq.fetch_add(1, Ordering::Relaxed);
-                Some(format!("{fseq:020}"))
-            } else {
-                None
-            };
+            let sequence_number = fifo_ticket.as_ref().map(|_| format!("{seq:020}"));
             let message_id =
                 format_message_id(&self.qhash, cell, seq, now, group_id.as_deref(), &md5_body);
             let (payload, slab_guard) = self.durable.store_payload_staged(req.message_body)?;
@@ -359,7 +374,7 @@ impl QueueRuntime {
                 payload: &payload,
             };
 
-            if let Some((_, ref dkey)) = dedup_info {
+            if let (Some((_, dkey)), Some(ticket)) = (&dedup_info, &fifo_ticket) {
                 let dedup_rec = StoredDedupRecordRef {
                     expires_at_ms: now.saturating_add(FIFO_DEDUP_WINDOW_MS),
                     message_id: &message_id,
@@ -374,6 +389,14 @@ impl QueueRuntime {
                     dkey,
                     &dedup_rec,
                     expected_dedup_raw.as_deref(),
+                    &fifo_order::GroupHeadCas {
+                        key: &ticket.head_key,
+                        expected_raw: ticket.expected_raw.as_deref(),
+                        next: codec::StoredGroupHeadRecord {
+                            last_seq: seq,
+                            writer_id: self.writer_id,
+                        },
+                    },
                 )?;
                 if !committed {
                     drop(slab_guard);
@@ -384,6 +407,7 @@ impl QueueRuntime {
                         return Ok(send_resp_from_dedup(winner));
                     }
                     self.resync_sequences_from_store()?;
+                    std::thread::yield_now();
                     continue;
                 }
             } else {
@@ -397,6 +421,16 @@ impl QueueRuntime {
             let mut old_refill_timer: Option<u64> = None;
             {
                 let mut shard = self.cells[cell_idx].lock();
+                if let (Some(floor), Some(g)) = (
+                    fifo_ticket.as_ref().and_then(|t| t.foreign_floor),
+                    group_id.as_deref(),
+                ) {
+                    let entry = shard
+                        .fifo_foreign_floor
+                        .entry(g.to_owned())
+                        .or_insert(floor);
+                    *entry = (*entry).max(floor);
+                }
                 if shard.spill_cursor_seq.is_none()
                     && shard.non_inflight_count() < self.max_resident_per_cell
                 {
@@ -475,17 +509,15 @@ impl QueueRuntime {
             });
         }
 
-        Err(SqsError::internal(
-            "FIFO deduplication retry limit exceeded",
-        ))
+        Err(SqsError::internal("FIFO commit retry limit exceeded"))
     }
 
     fn resync_sequences_from_store(&self) -> SqsResult<()> {
         let (max_seq, max_fifo_seq) = self.durable.max_queue_sequences(&self.qhash)?;
-        self.next_seq
-            .fetch_max(max_seq.saturating_add(1), Ordering::Relaxed);
-        self.next_fifo_seq
-            .fetch_max(max_fifo_seq.saturating_add(1), Ordering::Relaxed);
+        self.next_seq.fetch_max(
+            max_seq.max(max_fifo_seq).saturating_add(1),
+            Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -512,6 +544,7 @@ impl QueueRuntime {
             shard.standard_ready.clear();
             shard.fifo_groups.clear();
             shard.fifo_group_order.clear();
+            shard.fifo_foreign_floor.clear();
             shard.spill_cursor_seq = None;
             shard.delayed_retry_seq = None;
             shard.pending_spill_seq = None;
@@ -545,28 +578,6 @@ impl QueueRuntime {
         self.durable.delete_message(&self.qhash, cell, seq)?;
         self.durable.release_payload(payload);
         Ok(())
-    }
-}
-
-pub(crate) fn enqueue_ready_in_shard(
-    shard: &mut CellShard,
-    fifo: bool,
-    seq: u64,
-    group_id: Option<&str>,
-) {
-    if fifo && let Some(g) = group_id {
-        let is_new = !shard.fifo_groups.contains_key(g);
-        shard
-            .fifo_groups
-            .entry(g.to_owned())
-            .or_default()
-            .ready
-            .push_back(seq);
-        if is_new {
-            shard.fifo_group_order.push_back(g.to_owned());
-        }
-    } else {
-        shard.standard_ready.push_back(seq);
     }
 }
 

@@ -51,10 +51,19 @@ pub struct StoredDedupRecord {
     pub md5_of_system_attributes: Option<String>,
 }
 
+/// Durable per-`MessageGroupId` FIFO ordering head: the highest committed message `seq` of the
+/// group and the [`crate::cell::QueueRuntime`] writer that committed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGroupHeadRecord {
+    pub last_seq: u64,
+    pub writer_id: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CellKvRecord {
     Message(Box<StoredMessageRecord>),
     Dedup(StoredDedupRecord),
+    GroupHead(StoredGroupHeadRecord),
 }
 
 /// Borrowed view of a single or batch SQS send request avoiding per-entry deep clones.
@@ -174,6 +183,7 @@ impl<'a> From<&'a StoredDedupRecord> for StoredDedupRecordRef<'a> {
 pub enum CellKvRecordRef<'a> {
     Message(&'a StoredMessageRecordRef<'a>),
     Dedup(&'a StoredDedupRecordRef<'a>),
+    GroupHead(&'a StoredGroupHeadRecord),
 }
 
 fn seal_cell_record_json<T: Serialize>(rec: &T) -> Result<Vec<u8>> {
@@ -259,6 +269,23 @@ mod tests {
             encode_cell_record,
             decode_cell_record,
         );
+
+        let head = CellKvRecord::GroupHead(StoredGroupHeadRecord {
+            last_seq: 7,
+            writer_id: 0xfeed,
+        });
+        assert_sealed_codec_contract(
+            &head,
+            Magic::SqsCellRecord,
+            encode_cell_record,
+            decode_cell_record,
+        );
+        if let CellKvRecord::GroupHead(ref h) = head {
+            assert_eq!(
+                encode_cell_record_ref(&CellKvRecordRef::GroupHead(h)).unwrap(),
+                encode_cell_record(&head).unwrap()
+            );
+        }
 
         // Borrowed zero-clone encoder must produce byte-for-byte identical sealed frames.
         if let CellKvRecord::Message(ref m) = msg {
