@@ -18,6 +18,46 @@ use super::{
     format::{self, FORMAT, FORMAT_KEY},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataRole {
+    User,
+    System,
+}
+
+impl MetadataRole {
+    const fn namespace(self) -> &'static [u8] {
+        match self {
+            Self::User => b"metadata",
+            Self::System => b"system_metadata",
+        }
+    }
+}
+
+struct PoolMetadataStores {
+    user: Arc<MetadataStore>,
+    system: Arc<MetadataStore>,
+}
+
+impl PoolMetadataStores {
+    fn open_with(
+        store: &Arc<Store>,
+        blob: &Arc<NativeBlob>,
+        mut open_store: impl FnMut(kv::Database) -> Result<MetadataStore>,
+    ) -> Result<Self> {
+        let allocator = Arc::clone(blob) as Arc<dyn contracts::OperationAllocator>;
+        let mut attach = |role: MetadataRole| -> Result<Arc<MetadataStore>> {
+            let db = kv::Database::raw(Arc::clone(store), role.namespace())?;
+            Ok(Arc::new(
+                open_store(db)?.with_operation_allocator(Arc::clone(&allocator)),
+            ))
+        };
+        Ok(Self {
+            user: attach(MetadataRole::User)?,
+            system: attach(MetadataRole::System)?,
+        })
+    }
+}
+
 impl Pool {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
         Self::initialize_with_fabric(Group::create_image(path, capacity)?, limits, None)
@@ -84,21 +124,13 @@ impl Pool {
             Arc::clone(&store),
             fabric,
         )?);
-        let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
-        let metadata = Arc::new(
-            MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
-                .with_operation_allocator(Arc::clone(&allocator)),
-        );
-        let system_metadata = Arc::new(
-            MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"system_metadata")?)?
-                .with_operation_allocator(allocator),
-        );
+        let metadata = PoolMetadataStores::open_with(&store, &blob, MetadataStore::initialize)?;
         store.transaction(|tx| tx.put(FORMAT_KEY, FORMAT))?;
         Ok(Self::from_components(
             store,
             blob,
-            metadata,
-            system_metadata,
+            metadata.user,
+            metadata.system,
         ))
     }
 
@@ -158,23 +190,12 @@ impl Pool {
             None => open_pool_slab_fabric(&store)?,
         };
         let blob = Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), fabric)?);
-        let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
-        let metadata = Arc::new(
-            MetadataStore::open_database(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
-                .with_operation_allocator(Arc::clone(&allocator)),
-        );
-        let system_metadata = Arc::new(
-            MetadataStore::open_database(kv::Database::raw(
-                Arc::clone(&store),
-                b"system_metadata",
-            )?)?
-            .with_operation_allocator(allocator),
-        );
+        let metadata = PoolMetadataStores::open_with(&store, &blob, MetadataStore::open_database)?;
         Ok(Self::from_components(
             store,
             blob,
-            metadata,
-            system_metadata,
+            metadata.user,
+            metadata.system,
         ))
     }
 
@@ -382,5 +403,113 @@ fn local_pool_replica_target(
         primary_affinity: placement::default_primary_affinity(),
         draining: false,
         unhealthy: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{DatasetId, ObjectCondition};
+    use std::io::Cursor;
+
+    #[test]
+    fn metadata_role_namespace_bytes_are_pinned() {
+        assert_eq!(MetadataRole::User.namespace(), b"metadata");
+        assert_eq!(MetadataRole::System.namespace(), b"system_metadata");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("namespaces.img");
+        let pool = Pool::create_image(&path, 32 << 20, Limits::default()).unwrap();
+        let raw = pool.raw_store();
+        for expected in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
+            let db = kv::Database::raw(Arc::clone(&raw), expected).unwrap();
+            MetadataStore::open_database(db)
+                .expect("pinned metadata namespace must be initialized on disk");
+        }
+    }
+
+    #[test]
+    fn reopen_preserves_user_and_system_metadata_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lifecycle.img");
+        let user_payload = vec![b'u'; 80_000];
+        let system_payload = vec![b's'; 80_000];
+        let reopened_user_payload = vec![b'U'; 80_000];
+        let reopened_system_payload = vec![b'S'; 80_000];
+
+        {
+            let pool = Pool::create_image(&path, 32 << 20, Limits::default()).unwrap();
+            let user = pool.user_objects();
+            user.put_object(
+                DatasetId(1),
+                "user-key",
+                &mut Cursor::new(&user_payload),
+                ObjectCondition::Missing,
+                b"user-meta",
+            )
+            .unwrap();
+
+            let system = pool.protocol_objects("lifecycle-scope").unwrap();
+            system
+                .put_object(
+                    crate::SYSTEM_DATASET,
+                    "system-key",
+                    &mut Cursor::new(&system_payload),
+                    ObjectCondition::Missing,
+                    b"system-meta",
+                )
+                .unwrap();
+        }
+
+        let reopened = Pool::open(&[path], Limits::default()).unwrap();
+
+        let user = reopened.user_objects();
+        let user_info = user.head_object(DatasetId(1), "user-key").unwrap();
+        assert_eq!(user_info.application_metadata, b"user-meta");
+        let mut got_user = Vec::new();
+        user.get_range(&user_info, 0, user_info.size, &mut got_user)
+            .unwrap();
+        assert_eq!(got_user, user_payload);
+
+        let system = reopened.protocol_objects("lifecycle-scope").unwrap();
+        let system_info = system
+            .head_object(crate::SYSTEM_DATASET, "system-key")
+            .unwrap();
+        assert_eq!(system_info.application_metadata, b"system-meta");
+        let mut got_system = Vec::new();
+        system
+            .get_range(&system_info, 0, system_info.size, &mut got_system)
+            .unwrap();
+        assert_eq!(got_system, system_payload);
+
+        // Verify post-reopen writes through both roles (including blob/allocator allocation).
+        let post_user = user
+            .put_object(
+                DatasetId(1),
+                "user-after-reopen",
+                &mut Cursor::new(&reopened_user_payload),
+                ObjectCondition::Missing,
+                b"user-meta-2",
+            )
+            .unwrap();
+        let mut got_post_user = Vec::new();
+        user.get_range(&post_user, 0, post_user.size, &mut got_post_user)
+            .unwrap();
+        assert_eq!(got_post_user, reopened_user_payload);
+
+        let post_system = system
+            .put_object(
+                crate::SYSTEM_DATASET,
+                "system-after-reopen",
+                &mut Cursor::new(&reopened_system_payload),
+                ObjectCondition::Missing,
+                b"system-meta-2",
+            )
+            .unwrap();
+        let mut got_post_system = Vec::new();
+        system
+            .get_range(&post_system, 0, post_system.size, &mut got_post_system)
+            .unwrap();
+        assert_eq!(got_post_system, reopened_system_payload);
     }
 }
