@@ -45,11 +45,20 @@ impl Token {
     }
 }
 
-/// Response body that owns its request [`Token`]: it fails with `TimedOut` (resetting only
-/// this stream) once the request deadline passes and releases the token on end or drop.
+/// Shared slot for the wrapped body: the deadline watchdog drops it on expiry so the
+/// producer (storage read task, request I/O lease) unwinds even while hyper never polls the
+/// body again (a client that stopped reading blocks the HTTP/1.1 write or the HTTP/2 stream
+/// window, and hyper only polls a body it can send).
+type InnerBody = Arc<Mutex<Option<Pin<Box<Body>>>>>;
+
+/// Response body that owns its request [`Token`]: once the request deadline passes, an
+/// independent watchdog drops the wrapped body and releases the token whether or not the
+/// body is still being polled, and the next poll fails with `TimedOut` (resetting only this
+/// stream). The token is released on end, failure, drop, or expiry.
 pub(super) struct ResponseBody {
-    inner: Pin<Box<Body>>,
+    inner: InnerBody,
     expiry: Pin<Box<Sleep>>,
+    watchdog: tokio::task::AbortHandle,
     token: Arc<Token>,
     done: bool,
 }
@@ -76,9 +85,24 @@ impl ResponseBody {
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Self {
         *token.permit.lock() = permit;
+        let inner: InnerBody = Arc::new(Mutex::new(Some(Box::pin(inner))));
+        let watchdog = {
+            let inner = Arc::downgrade(&inner);
+            let token = Arc::clone(&token);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(token.at).await;
+                if let Some(inner) = inner.upgrade() {
+                    let expired = inner.lock().take();
+                    drop(expired);
+                }
+                token.release(false);
+            })
+            .abort_handle()
+        };
         Self {
-            inner: Box::pin(inner),
+            inner,
             expiry: Box::pin(tokio::time::sleep_until(token.at)),
+            watchdog,
             token,
             done: false,
         }
@@ -87,8 +111,22 @@ impl ResponseBody {
     fn finish(&mut self, completed: bool) {
         if !self.done {
             self.done = true;
+            self.watchdog.abort();
+            let inner = self.inner.lock().take();
+            drop(inner);
             self.token.release(completed);
         }
+    }
+
+    fn timed_out(
+        &mut self,
+    ) -> Poll<Option<Result<Frame<bytes::Bytes>, <Body as HttpBody>::Error>>> {
+        self.finish(false);
+        Poll::Ready(Some(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "S3 request deadline exceeded",
+        )
+        .into())))
     }
 }
 
@@ -104,27 +142,37 @@ impl HttpBody for ResponseBody {
             return Poll::Ready(None);
         }
         if this.expiry.as_mut().poll(cx).is_ready() {
-            this.finish(false);
-            return Poll::Ready(Some(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "S3 request deadline exceeded",
-            )
-            .into())));
+            return this.timed_out();
         }
-        let result = this.inner.as_mut().poll_frame(cx);
+        let mut slot = this.inner.lock();
+        let Some(inner) = slot.as_mut() else {
+            drop(slot);
+            return this.timed_out();
+        };
+        let result = inner.as_mut().poll_frame(cx);
+        let ended = inner.is_end_stream();
+        drop(slot);
         match &result {
             Poll::Ready(None) => this.finish(true),
             Poll::Ready(Some(Err(_))) => this.finish(false),
-            Poll::Ready(Some(Ok(_))) if this.inner.is_end_stream() => this.finish(true),
+            Poll::Ready(Some(Ok(_))) if ended => this.finish(true),
             _ => {}
         }
         result
     }
     fn is_end_stream(&self) -> bool {
-        self.done || self.inner.is_end_stream()
+        self.done
+            || self
+                .inner
+                .lock()
+                .as_ref()
+                .is_some_and(|b| b.is_end_stream())
     }
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        self.inner
+            .lock()
+            .as_ref()
+            .map_or_else(SizeHint::default, |b| b.size_hint())
     }
 }
 
@@ -176,5 +224,40 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
         assert!(body.is_end_stream());
         assert!(body.frame().await.is_none());
+
+        // A stalled reader never polls the body again: the watchdog still drops the producer
+        // side and releases the permit at the deadline, and the next poll fails.
+        let (held, closed) = tokio::sync::oneshot::channel::<()>();
+        let mut body = ResponseBody::new(
+            Body::http_body(Stalled(held)),
+            Token::begin(Duration::from_millis(5), None),
+            Some(slots.clone().acquire_owned().await.unwrap()),
+        );
+        assert_eq!(slots.available_permits(), 0);
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .unwrap()
+            .unwrap_err();
+        tokio::task::yield_now().await;
+        assert_eq!(slots.available_permits(), 1);
+        assert!(body.frame().await.unwrap().is_err());
+        assert!(body.frame().await.is_none());
+    }
+
+    /// Body that never yields a frame and holds `0` until dropped.
+    struct Stalled(
+        #[expect(dead_code, reason = "held only for its drop signal")]
+        tokio::sync::oneshot::Sender<()>,
+    );
+
+    impl HttpBody for Stalled {
+        type Data = bytes::Bytes;
+        type Error = io::Error;
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Pending
+        }
     }
 }
