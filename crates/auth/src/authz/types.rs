@@ -467,9 +467,9 @@ pub(crate) fn validate_optional_text(
 
 /// Proof that an IAM policy JSON document has been compiled/validated for `kind`.
 ///
-/// Constructible only inside `authz::types`, allowing `authz::http` to pass pre-validated
-/// documents into `AuthzStore` without recompiling while preserving authoritative store-boundary
-/// validation for all direct `AuthzStore` callers.
+/// Constructible only inside `authz::types`, allowing HTTP and bootstrap callers to pass
+/// pre-validated documents into `AuthzStore` without recompiling while preserving authoritative
+/// store-boundary validation for all direct `AuthzStore` callers.
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedPolicyJson {
     json: String,
@@ -480,6 +480,10 @@ impl ValidatedPolicyJson {
     pub(crate) fn compile(json: String, kind: PolicyKind) -> Result<Self> {
         compile_policy(&json, kind)?;
         Ok(Self { json, kind })
+    }
+
+    pub(crate) fn as_json(&self) -> &str {
+        &self.json
     }
 
     pub(crate) fn into_inner_for(self, expected: PolicyKind) -> Result<String> {

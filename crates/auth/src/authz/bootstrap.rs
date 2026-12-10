@@ -3,15 +3,15 @@
 use super::{
     store::AuthzStore,
     types::{
-        ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput,
-        UpsertRoleInput,
+        ActorAuthority, PolicyInput, UpsertNamespaceInput, UpsertResourcePolicyInput,
+        UpsertRoleInput, ValidatedPolicyJson,
     },
 };
-use contracts::authz::validate_namespace;
 pub use contracts::authz::{
     AuthzManifest, ManifestNamespace, ManifestPolicy, ManifestResourcePolicy, ManifestRole,
     PolicyDocInput,
 };
+use contracts::authz::{PolicyKind, validate_namespace};
 use model::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -108,22 +108,22 @@ pub fn apply_manifest(
     }
 
     for pol in manifest.policies {
-        let policy_json = pol.policy.into_json_string()?;
+        // A persisted match is not proof of validity under the current compiler.
+        let policy =
+            ValidatedPolicyJson::compile(pol.policy.into_json_string()?, PolicyKind::Managed)?;
         if let Some(existing) = store.get_policy(&pol.namespace, &pol.name)?
             && existing.description == pol.description
-            && existing.policy_json == policy_json
+            && existing.policy_json == policy.as_json()
         {
             report.skipped_unchanged += 1;
             continue;
         }
-        let (_, epoch) = store.upsert_policy(
+        let (_, epoch) = store.upsert_policy_with_policy(
             actor,
-            UpsertPolicyInput {
-                namespace: pol.namespace,
-                name: pol.name,
-                description: pol.description,
-                policy_json,
-            },
+            pol.namespace,
+            pol.name,
+            pol.description,
+            PolicyInput::Validated(policy),
         )?;
         report.policies_applied += 1;
         report.epoch = epoch;

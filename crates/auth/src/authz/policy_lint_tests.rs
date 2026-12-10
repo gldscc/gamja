@@ -4,6 +4,7 @@ use super::{
     ActorAuthority, AuthzManifest, AuthzStore, DEFAULT_SESSION_SECS, ManifestPolicy,
     PolicyDocInput, UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput,
     UpsertRoleInput, apply_manifest,
+    store::{encode_json, policy_key},
     types::{PolicyValidationOutcome, ValidatedPolicyJson, validate_policy_doc_and_lint},
 };
 use crate::{Authority, test_support::mem_tables};
@@ -207,7 +208,7 @@ fn direct_authz_store_and_bootstrap_enforce_authoritative_validation() -> Result
     ));
     assert_eq!(store.epoch()?, ns_epoch);
 
-    // Bootstrap manifest rejects malformed managed policy at the store boundary without writing.
+    // Bootstrap manifest rejects malformed managed policy without writing.
     assert!(matches!(
         apply_manifest(
             &store,
@@ -227,23 +228,57 @@ fn direct_authz_store_and_bootstrap_enforce_authoritative_validation() -> Result
     assert_eq!(store.epoch()?, ns_epoch);
     assert!(store.get_policy("finance", "malformed")?.is_none());
 
-    // Valid bootstrap manifest applies once and skips unchanged on replay.
-    let manifest = AuthzManifest {
+    Ok(())
+}
+
+#[test]
+fn bootstrap_revalidates_unchanged_managed_policy() -> Result<()> {
+    let store = AuthzStore::new(mem_tables(), AuthzQuotas::default())?;
+    let root = ActorAuthority::root();
+    let mut manifest = AuthzManifest {
         policies: vec![ManifestPolicy {
             namespace: "finance".into(),
             name: "valid-ro".into(),
-            description: None,
+            description: Some("Read access".into()),
             policy: PolicyDocInput::JsonString(VALID_MANAGED_JSON.into()),
         }],
         ..Default::default()
     };
+
+    // Valid bootstrap manifest applies once and skips unchanged on replay.
+    let initial_epoch = store.epoch()?;
     let applied = apply_manifest(&store, &root, manifest.clone())?;
+    assert_eq!(applied.namespaces_applied, 1);
     assert_eq!(applied.policies_applied, 1);
-    assert_eq!(applied.epoch, ns_epoch + 1);
-    let skipped = apply_manifest(&store, &root, manifest)?;
+    assert_eq!(applied.epoch, initial_epoch + 2);
+    let mut persisted = store.get_policy("finance", "valid-ro")?.unwrap();
+    let skipped = apply_manifest(&store, &root, manifest.clone())?;
     assert_eq!(skipped.policies_applied, 0);
     assert_eq!(skipped.skipped_unchanged, 1);
     assert_eq!(skipped.epoch, applied.epoch);
+    assert_eq!(store.epoch()?, applied.epoch);
+    assert_eq!(
+        store.get_policy("finance", "valid-ro")?,
+        Some(persisted.clone())
+    );
+
+    // Simulate a stored policy from an earlier compiler that is invalid today.
+    persisted.policy_json = INVALID_ACTION_POLICY_JSON.into();
+    store.authz.save(
+        &policy_key(&persisted.namespace, &persisted.name),
+        &encode_json(&persisted)?,
+    )?;
+    manifest.policies[0].policy = PolicyDocInput::JsonString(persisted.policy_json.clone());
+    assert_eq!(
+        store.get_policy("finance", "valid-ro")?,
+        Some(persisted.clone())
+    );
+    assert!(matches!(
+        apply_manifest(&store, &root, manifest),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(store.epoch()?, applied.epoch);
+    assert_eq!(store.get_policy("finance", "valid-ro")?, Some(persisted));
     Ok(())
 }
 
