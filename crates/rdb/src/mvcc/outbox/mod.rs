@@ -1,19 +1,25 @@
-//! Durable BLAKE3-sealed (`GJRDO1`) transactional `aws_sqs` outbox persistence and delivery.
+//! Durable BLAKE3-sealed (`GJRDO1`) transactional `aws_sqs` outbox persistence.
 //!
 //! Staged [`RdbOutboxMessage`] records are written atomically inside the same
-//! `volume::Store::commit_kv_ops` WAL batch as the transaction's row mutations, and each outbox
-//! key is deleted only after `SqsPort::send_message` confirms delivery.
+//! `volume::Store::commit_kv_ops` WAL batch as the transaction's row mutations. Delivery is owned
+//! by [`OutboxDelivery::claim_and_dispatch`], the single claim-gated dispatch authority (#899).
+
+mod delivery;
+
+pub use delivery::{
+    DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, RDB_OUTBOX_CLAIM_PREFIX,
+    outbox_entry_id,
+};
 
 use contracts::{
     rdb::{RdbError, RdbOutboxMessage, RdbResult},
-    sqs::{SendMessageReq, SqsPort, parse_queue_arn},
+    sqs::parse_queue_arn,
 };
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
-use std::collections::BTreeMap;
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
+use volume::Store;
 
 /// Reserved shard KV prefix for committed, pending-delivery RDB SQS outbox records.
 pub const RDB_OUTBOX_PREFIX: &[u8] = b"\x83rdb_ob/";
@@ -108,7 +114,7 @@ pub fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
     })
 }
 
-/// List all persisted undelivered outbox records in `store` in commit order.
+/// List all persisted undelivered (pending or claimed) outbox records in `store` in commit order.
 pub fn list_persisted_outbox(store: &Store) -> Result<Vec<(Vec<u8>, RdbOutboxMessage)>> {
     let snap = store.snapshot()?;
     let mut out = Vec::new();
@@ -121,79 +127,6 @@ pub fn list_persisted_outbox(store: &Store) -> Result<Vec<(Vec<u8>, RdbOutboxMes
     Ok(out)
 }
 
-/// Delete a confirmed-delivered outbox key from `store` via `Store::commit_kv_ops`.
-pub fn delete_outbox_key(store: &Store, key: &[u8]) -> Result<()> {
-    store.commit_kv_ops(&[KvOp::Delete(key)], DEFAULT_KV_COMMIT_TIMEOUT)?;
-    Ok(())
-}
-
-/// Delete a confirmed-delivered outbox key through shard-scoped [`contracts::storage::KvDurabilityPort`].
-pub fn delete_outbox_key_durable(
-    store: &Store,
-    durability: &dyn contracts::storage::KvDurabilityPort,
-    key: &[u8],
-) -> Result<()> {
-    crate::storage::commit_rdb_kv_ops_durable(store, durability, 0, &[KvOp::Delete(key)])
-}
-
-/// Dispatch one staged [`RdbOutboxMessage`] through [`SqsPort`].
-pub async fn dispatch_outbox_message(
-    sqs: &dyn SqsPort,
-    msg: &RdbOutboxMessage,
-) -> RdbResult<String> {
-    let queue_url = resolve_queue_url(sqs, &msg.queue_url_or_arn).await?;
-    let resp = sqs
-        .send_message(&SendMessageReq {
-            queue_url,
-            message_body: msg.body.clone(),
-            delay_seconds: None,
-            message_attributes: BTreeMap::new(),
-            message_system_attributes: BTreeMap::new(),
-            message_deduplication_id: msg.message_deduplication_id.clone(),
-            message_group_id: msg.message_group_id.clone(),
-        })
-        .await
-        .map_err(|e| RdbError::internal(format!("aws_sqs.send_message failed: {e}")))?;
-    Ok(resp.message_id)
-}
-
-/// Deliver all persisted committed outbox records in `store` via `sqs`, deleting each key only
-/// upon confirmed delivery. Returns the number of records delivered and deleted.
-pub async fn drain_outbox_for_store(store: &Store, sqs: &dyn SqsPort) -> RdbResult<usize> {
-    drain_outbox_for_store_durable(store, &contracts::storage::NoopKvDurabilityPort, sqs).await
-}
-
-/// Deliver all persisted committed outbox records in `store` via `sqs`, deleting each confirmed
-/// key through shard-scoped [`contracts::storage::KvDurabilityPort`].
-///
-/// Records whose destination fails canonical SQS ARN validation (SQLSTATE `22P02`, e.g. legacy
-/// pre-upgrade records accepted by the previous loose parser) are permanently undeliverable and
-/// are purged during recovery drain so they cannot block or remain orphaned in the outbox.
-/// Transient delivery failures retain their outbox key for retry.
-pub async fn drain_outbox_for_store_durable(
-    store: &Store,
-    durability: &dyn contracts::storage::KvDurabilityPort,
-    sqs: &dyn SqsPort,
-) -> RdbResult<usize> {
-    let pending = list_persisted_outbox(store).map_err(RdbError::from_model_error)?;
-    let mut delivered = 0usize;
-    for (key, msg) in &pending {
-        match dispatch_outbox_message(sqs, msg).await {
-            Ok(_) => {
-                delete_outbox_key_durable(store, durability, key)
-                    .map_err(RdbError::from_model_error)?;
-                delivered += 1;
-            }
-            Err(err) if err.sqlstate() == "22P02" => {
-                delete_outbox_key_durable(store, durability, key)
-                    .map_err(RdbError::from_model_error)?;
-            }
-            Err(_) => {}
-        }
-    }
-    Ok(delivered)
-}
-
 /// Validate an SQS queue destination (`https://...` URL or canonical `arn:{aws,gamja}:sqs:...`)
 /// before staging a transactional outbox message.
 pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
@@ -202,23 +135,6 @@ pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
             .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;
     }
     Ok(())
-}
-
-async fn resolve_queue_url(sqs: &dyn SqsPort, queue_url_or_arn: &str) -> RdbResult<String> {
-    if !queue_url_or_arn.starts_with("arn:") {
-        return Ok(queue_url_or_arn.to_owned());
-    }
-    let (_region, ns, name) = parse_queue_arn(queue_url_or_arn)
-        .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;
-    let resp = sqs
-        .get_queue_url(&contracts::sqs::GetQueueUrlReq {
-            namespace: ns,
-            queue_name: name,
-            queue_owner_aws_account_id: None,
-        })
-        .await
-        .map_err(|e| RdbError::undefined_object(format!("aws_sqs queue not found: {e}")))?;
-    Ok(resp.queue_url)
 }
 
 #[cfg(test)]

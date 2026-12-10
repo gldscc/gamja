@@ -15,8 +15,8 @@ use conflicts::{
 };
 
 pub use outbox::{
-    RDB_OUTBOX_PREFIX, delete_outbox_key, delete_outbox_key_durable, dispatch_outbox_message,
-    drain_outbox_for_store, drain_outbox_for_store_durable, list_persisted_outbox,
+    DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, list_persisted_outbox,
+    outbox_entry_id,
 };
 pub use tx_state::{
     BeginTxParams, ReservationMode, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState,
@@ -33,7 +33,6 @@ use crate::{
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId},
     slab::SlabPort,
-    sqs::SqsPort,
     storage::KvDurabilityPort,
 };
 use model::{
@@ -418,7 +417,7 @@ impl TxManager {
         &self,
         tx_id: RdbTxId,
         slab: &dyn SlabPort,
-        sqs: Option<&Arc<dyn SqsPort>>,
+        outbox: Option<&OutboxDelivery>,
         vector_indexes: &VectorIndexRegistry,
     ) -> RdbResult<u64> {
         // Peek the target store before acquiring the per-store commit lock so we always follow
@@ -447,7 +446,7 @@ impl TxManager {
                 })?;
                 release_locks_inner(&mut guard.locks, tx_id);
 
-                if !tx.outbox.is_empty() && sqs.is_none() {
+                if !tx.outbox.is_empty() && outbox.is_none() {
                     release_unique_reservations_keys(
                         &mut guard.unique_reservations,
                         tx_id,
@@ -534,17 +533,16 @@ impl TxManager {
             }
         }
 
-        // Deliver atomically persisted outbox records and delete each key only on confirmation.
-        if let Some(sqs_port) = sqs {
-            for ((outbox_key, _), msg) in outbox_kv.iter().zip(tx.outbox.iter()) {
-                if dispatch_outbox_message(sqs_port.as_ref(), msg)
-                    .await
-                    .is_ok()
-                {
-                    let _ =
-                        delete_outbox_key_durable(&tx.store, tx.durability.as_ref(), outbox_key);
-                }
-            }
+        // Commit fast path: hand the just-committed entries to the single claim-gated delivery
+        // authority. The commit is already durable, so a delivery failure leaves the entries
+        // `pending` for the periodic drain instead of failing `COMMIT`.
+        if let Some(delivery) = outbox
+            && !outbox_kv.is_empty()
+        {
+            let keys: Vec<Vec<u8>> = outbox_kv.into_iter().map(|(key, _)| key).collect();
+            let _ = delivery
+                .claim_and_dispatch(&tx.store, tx.durability.as_ref(), &keys)
+                .await;
         }
         Ok(new_seq)
     }

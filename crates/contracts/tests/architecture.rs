@@ -12,6 +12,8 @@ mod catalog_epoch_guards;
 mod meta_guards;
 #[path = "architecture/parity_guards.rs"]
 mod parity_guards;
+#[path = "architecture/rdb_outbox_guards.rs"]
+mod rdb_outbox_guards;
 #[path = "architecture/ssot_guards.rs"]
 mod ssot_guards;
 #[path = "architecture/table_id_guards.rs"]
