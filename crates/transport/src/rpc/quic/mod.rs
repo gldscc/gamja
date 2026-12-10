@@ -160,7 +160,7 @@ async fn read_quic_frame(
     buf: &mut BytesMut,
     timeout: Duration,
 ) -> Result<(FrameHeader, Bytes)> {
-    read_frame_with_buf(recv, buf, timeout, &QUIC_FRAME_ERRORS).await
+    read_frame_with_buf(recv, buf, timeout, &QUIC_FRAME_ERRORS, || false).await
 }
 
 impl FrameEmit for quinn::SendStream {

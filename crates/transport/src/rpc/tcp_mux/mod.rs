@@ -6,6 +6,7 @@
 //! backpressure integrating [`crate::server::MemoryReserve`].
 
 pub mod client;
+mod ingress;
 mod server;
 mod writer;
 

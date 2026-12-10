@@ -1,26 +1,30 @@
 //! Server-side `GJRPC01` multiplexed TCP connection handler and stream table.
 
 use super::{
-    MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS, READER_BACKPRESSURE_TIMEOUT, read_frame,
+    MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS,
+    ingress::{Ingress, IngressFrame, MAX_PENDING_INGRESS_FRAMES},
     run_writer,
+    writer::TCP_FRAME_ERRORS,
 };
 use crate::{
     rpc::{
-        frame::{DEFAULT_WINDOW_BYTES, FLAG_RESPONSE, FrameHeader, MAX_FRAME_BODY, QosTier},
-        protocol::{FrameEmit, FrameParts, decode_inbound_request, stream_response_frames},
-        qos::{CreditGate, QosScheduler},
+        frame::{DEFAULT_WINDOW_BYTES, FLAG_RESPONSE, FrameHeader, MAX_FRAME_BODY},
+        protocol::{
+            FrameEmit, FrameParts, decode_inbound_request, read_frame_with_buf,
+            stream_response_frames,
+        },
+        qos::{CreditGate, CreditLease, QosScheduler},
     },
     server::{PeerConnection, ServerState, dispatch, limits::InboundBody},
 };
 use bytes::{Bytes, BytesMut};
-use contracts::upload::UploadControl;
 use hyper::Response;
 use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
 };
 
 /// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`, matching `MAX_WRITE_GROUP_BYTES`),
@@ -67,6 +71,7 @@ pub(crate) async fn serve_connection<S>(
         state,
         peer: peer.map(Arc::new),
         active_streams: ServerStreams::new(),
+        ingress_slots: Arc::new(Semaphore::new(MAX_PENDING_INGRESS_FRAMES)),
         response_aborts: Arc::new(Mutex::new(HashMap::new())),
         request_tasks: tokio::task::JoinSet::new(),
     };
@@ -80,11 +85,7 @@ pub(crate) async fn serve_connection<S>(
 
 #[derive(Clone)]
 enum StreamSink {
-    Open {
-        tx: mpsc::Sender<Result<Bytes>>,
-        upload: watch::Receiver<Option<UploadControl>>,
-        abort: tokio::task::AbortHandle,
-    },
+    Open { tx: mpsc::Sender<IngressFrame> },
     Discarding,
 }
 
@@ -116,17 +117,8 @@ impl ServerStreams {
         self.entries.get(&stream_id).cloned()
     }
 
-    fn insert_open(
-        &mut self,
-        stream_id: u32,
-        tx: mpsc::Sender<Result<Bytes>>,
-        upload: watch::Receiver<Option<UploadControl>>,
-        abort: tokio::task::AbortHandle,
-    ) {
-        if let Some(prev) = self
-            .entries
-            .insert(stream_id, StreamSink::Open { tx, upload, abort })
-        {
+    fn insert_open(&mut self, stream_id: u32, tx: mpsc::Sender<IngressFrame>) {
+        if let Some(prev) = self.entries.insert(stream_id, StreamSink::Open { tx }) {
             if matches!(prev, StreamSink::Discarding) {
                 self.discarding_count -= 1;
                 self.open_count += 1;
@@ -194,60 +186,29 @@ impl ServerStreams {
     }
 }
 
-async fn deliver_server_stream_frame(
-    tx: &mpsc::Sender<Result<Bytes>>,
-    payload: Bytes,
-    mut upload: watch::Receiver<Option<UploadControl>>,
-) -> std::result::Result<(), bool> {
-    match tx.try_send(Ok(payload)) {
-        Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(false),
-        Err(mpsc::error::TrySendError::Full(item)) => {
-            let send = tx.send(item);
-            tokio::pin!(send);
-            // Ordinary buffered reads retain their short isolation bound.
-            // If streaming admission starts while the queue is already full,
-            // switch the same pending send to the shared upload lifetime.
-            let control = tokio::select! {
-                biased;
-                activated = upload.wait_for(Option::is_some) => {
-                    match activated.ok().and_then(|value| value.clone()) {
-                        Some(control) => control,
-                        None => return Err(false),
-                    }
-                }
-                result = tokio::time::timeout(READER_BACKPRESSURE_TIMEOUT, &mut send) => {
-                    return match result {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(_)) => Err(false),
-                        Err(_) => Err(true),
-                    };
-                }
-            };
-            match control.run(send).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) => Err(false),
-                Err(err) => Err(err.kind() == std::io::ErrorKind::TimedOut),
-            }
-        }
-    }
-}
-
 struct ServerMuxConn {
     sched: Arc<QosScheduler<FrameParts>>,
     credit_gate: Arc<CreditGate>,
     state: Arc<ServerState>,
     peer: Option<Arc<PeerConnection>>,
     active_streams: ServerStreams,
+    ingress_slots: Arc<Semaphore>,
     response_aborts: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
     request_tasks: tokio::task::JoinSet<()>,
 }
 
 impl ServerMuxConn {
-    fn abort_open_streams(&mut self) {
-        for sink in self.active_streams.entries.values() {
-            if let StreamSink::Open { abort, .. } = sink {
-                abort.abort();
+    fn abort_request(&self, stream_id: u32) {
+        let abort = self.response_aborts.lock().remove(&stream_id);
+        if let Some(abort) = abort {
+            abort.abort();
+        }
+    }
+
+    fn abort_open_streams(&self) {
+        for (&stream_id, sink) in &self.active_streams.entries {
+            if matches!(sink, StreamSink::Open { .. }) {
+                self.abort_request(stream_id);
             }
         }
     }
@@ -264,11 +225,21 @@ impl ServerMuxConn {
             if !self.reap_finished_tasks() || self.sched.is_closed() {
                 return false;
             }
+            let has_pending =
+                || self.ingress_slots.available_permits() < MAX_PENDING_INGRESS_FRAMES;
+            let mut was_pending = has_pending();
             let frame = tokio::select! {
                 biased;
                 _ = crate::http_server::wait_for_shutdown_signal(stopping) => return true,
                 _ = self.sched.closed() => return false,
-                res = read_frame(&mut reader, &mut read_buf, timeout) => match res {
+                res = read_frame_with_buf(&mut reader, &mut read_buf, timeout, &TCP_FRAME_ERRORS, || {
+                    // A pending delivery has its own bounded progress deadline.
+                    // Give the connection a fresh idle interval once it drains.
+                    let pending = has_pending();
+                    let extend = was_pending || pending;
+                    was_pending = pending;
+                    extend
+                }) => match res {
                     Ok(frame) => frame,
                     Err(_) => return false,
                 }
@@ -281,14 +252,27 @@ impl ServerMuxConn {
             if hdr.is_response() {
                 return false;
             }
+            if hdr.is_error() {
+                // Resets never depend on receive credit or ingress delivery.
+                // The task registry also covers FIN-received and discarding streams.
+                self.abort_request(hdr.stream_id);
+                if hdr.is_fin() {
+                    self.active_streams.remove(hdr.stream_id);
+                } else if !self.active_streams.mark_discarding(hdr.stream_id) {
+                    return false;
+                }
+                continue;
+            }
             let Ok(lease) = self.credit_gate.try_reserve(payload.len()) else {
-                if !self.handle_window_exhausted(&hdr).await {
+                if !self
+                    .reject_overloaded_stream(&hdr, "GJRPC01 receive window exhausted")
+                    .await
+                {
                     return false;
                 }
                 continue;
             };
-            // A saturated paced queue may wait longer than a socket read.
-            // Shutdown and writer failure must still interrupt that wait.
+            // The connection reader never waits on an individual body consumer.
             let keep_open = tokio::select! {
                 biased;
                 _ = crate::http_server::wait_for_shutdown_signal(stopping) => return true,
@@ -296,12 +280,6 @@ impl ServerMuxConn {
                 keep_open = async {
                     if let Some(sink) = self.active_streams.get(hdr.stream_id) {
                         self.handle_existing_stream_frame(sink, &hdr, payload, lease).await
-                    } else if hdr.is_error() {
-                        drop(lease);
-                        if let Some(abort) = self.response_aborts.lock().remove(&hdr.stream_id) {
-                            abort.abort();
-                        }
-                        hdr.is_fin() || self.active_streams.mark_discarding(hdr.stream_id)
                     } else {
                         self.handle_new_stream_frame(hdr, payload, lease).await
                     }
@@ -324,115 +302,80 @@ impl ServerMuxConn {
         true
     }
 
-    async fn handle_window_exhausted(&mut self, hdr: &FrameHeader) -> bool {
+    async fn reject_overloaded_stream(&mut self, hdr: &FrameHeader, reason: &'static str) -> bool {
         match self.active_streams.get(hdr.stream_id) {
-            None => {
-                if !hdr.is_fin() && !self.active_streams.mark_discarding(hdr.stream_id) {
-                    return false;
-                }
-                let resp = crate::server::reply_error(Error::ResourceExhausted(
-                    "GJRPC01 receive window exhausted".into(),
-                ));
-                push_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
-            }
-            Some(StreamSink::Open { abort, .. }) => {
-                abort.abort();
-                if hdr.is_fin() {
-                    self.active_streams.remove(hdr.stream_id);
-                } else if !self.active_streams.mark_discarding(hdr.stream_id) {
-                    return false;
-                }
-                let resp = crate::server::reply_error(Error::ResourceExhausted(
-                    "GJRPC01 receive window exhausted".into(),
-                ));
-                push_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
-            }
             Some(StreamSink::Discarding) => {
                 if hdr.is_fin() {
                     self.active_streams.remove(hdr.stream_id);
                 }
+                return true;
             }
+            Some(StreamSink::Open { .. }) => self.abort_request(hdr.stream_id),
+            None => {}
         }
+        if hdr.is_fin() {
+            self.active_streams.remove(hdr.stream_id);
+        } else if !self.active_streams.mark_discarding(hdr.stream_id) {
+            return false;
+        }
+        let resp = crate::server::reply_error(Error::ResourceExhausted(reason.into()));
+        push_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
         true
     }
 
-    async fn handle_existing_stream_frame<L>(
+    async fn handle_existing_stream_frame(
         &mut self,
         sink: StreamSink,
         hdr: &FrameHeader,
         payload: Bytes,
-        lease: L,
+        lease: CreditLease,
     ) -> bool {
-        match sink {
-            StreamSink::Discarding => {
+        let StreamSink::Open { tx } = sink else {
+            if hdr.is_fin() {
+                self.active_streams.remove(hdr.stream_id);
+            }
+            return true;
+        };
+
+        if !payload.is_empty() && !tx.is_closed() {
+            let Ok(slot) = self.ingress_slots.clone().try_acquire_owned() else {
                 drop(lease);
-                if hdr.is_fin() {
-                    self.active_streams.remove(hdr.stream_id);
-                }
-            }
-            StreamSink::Open { tx, upload, abort } => {
-                if hdr.is_error() {
-                    drop(lease);
-                    abort.abort();
-                    if hdr.is_fin() {
-                        self.active_streams.remove(hdr.stream_id);
-                    } else if !self.active_streams.mark_discarding(hdr.stream_id) {
-                        return false;
-                    }
-                } else if !payload.is_empty() {
-                    let delivered = deliver_server_stream_frame(&tx, payload, upload).await;
-                    drop(lease);
-                    match delivered {
-                        Ok(()) => {
-                            if hdr.is_fin() {
-                                self.active_streams.remove(hdr.stream_id);
-                            } else {
-                                let _ = self.sched.push(
-                                    QosTier::P0,
-                                    FrameParts::empty(FrameHeader::credit(
-                                        self.credit_gate.window_units(),
-                                    )),
-                                );
-                            }
-                        }
-                        Err(timed_out) => {
-                            if timed_out {
-                                abort.abort();
-                            }
-                            if hdr.is_fin() {
-                                self.active_streams.remove(hdr.stream_id);
-                            } else if !self.active_streams.mark_discarding(hdr.stream_id) {
-                                return false;
-                            }
-                            if timed_out {
-                                push_response_frames(
-                                    &self.sched,
-                                    &self.credit_gate,
-                                    hdr,
-                                    crate::server::reply_error(Error::ResourceExhausted(
-                                        "GJRPC01 stream consumer backpressure timed out".into(),
-                                    )),
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                } else {
-                    drop(lease);
+                return self
+                    .reject_overloaded_stream(hdr, "GJRPC01 pending ingress frame limit exceeded")
+                    .await;
+            };
+            match tx.try_send(IngressFrame::new(payload, lease, slot)) {
+                Ok(()) => {
                     if hdr.is_fin() {
                         self.active_streams.remove(hdr.stream_id);
                     }
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Both the channel and the connection-wide slot budget are bounded.
+                    return self
+                        .reject_overloaded_stream(hdr, "GJRPC01 pending ingress queue exhausted")
+                        .await;
                 }
             }
+        } else if !hdr.is_fin() && !tx.is_closed() {
+            return true;
         }
-        true
+
+        if hdr.is_fin() {
+            self.active_streams.remove(hdr.stream_id);
+            true
+        } else {
+            self.active_streams.mark_discarding(hdr.stream_id)
+        }
     }
 
-    async fn handle_new_stream_frame<L>(
+    async fn handle_new_stream_frame(
         &mut self,
         hdr: FrameHeader,
         payload: Bytes,
-        lease: L,
+        lease: CreditLease,
     ) -> bool {
         if self.request_tasks.len() >= MAX_CONCURRENT_STREAMS
             || self.active_streams.open_len() >= MAX_CONCURRENT_STREAMS
@@ -479,7 +422,7 @@ impl ServerMuxConn {
         {
             drop(lease);
             let body = InboundBody::Inline((!first_body_empty).then_some(first_body));
-            self.spawn_rpc_task(hdr, req_head.path, headers, body);
+            self.spawn_rpc_task(hdr, req_head.path, headers, body, None);
             return true;
         }
 
@@ -491,12 +434,14 @@ impl ServerMuxConn {
 
         let eof = hdr.is_fin() && first_body_empty && req_head.declared_len.is_none_or(|n| n == 0);
         let (body, upload) = InboundBody::mux(req_head.declared_len, rx, eof);
-        let abort = self.spawn_rpc_task(hdr, req_head.path, headers, body);
-        if !hdr.is_fin() {
-            self.active_streams
-                .insert_open(hdr.stream_id, tx, upload, abort);
-        } else {
+        if hdr.is_fin() {
             drop(tx);
+            self.spawn_rpc_task(hdr, req_head.path, headers, body, None);
+        } else {
+            let (ingress_tx, ingress) =
+                Ingress::new(tx, upload, self.sched.clone(), self.credit_gate.clone());
+            self.spawn_rpc_task(hdr, req_head.path, headers, body, Some(ingress));
+            self.active_streams.insert_open(hdr.stream_id, ingress_tx);
         }
         true
     }
@@ -507,27 +452,30 @@ impl ServerMuxConn {
         path: String,
         headers: hyper::HeaderMap,
         body: InboundBody,
-    ) -> tokio::task::AbortHandle {
+        ingress: Option<Ingress>,
+    ) {
         let state_c = self.state.clone();
         let peer_c = self.peer.clone();
         let sched_c = self.sched.clone();
         let gate_c = self.credit_gate.clone();
         let aborts_c = self.response_aborts.clone();
         let stream_id = hdr.stream_id;
+        struct AbortMapCleanup {
+            stream_id: u32,
+            aborts: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
+        }
+        impl Drop for AbortMapCleanup {
+            fn drop(&mut self) {
+                self.aborts.lock().remove(&self.stream_id);
+            }
+        }
+        let cleanup = AbortMapCleanup {
+            stream_id,
+            aborts: aborts_c,
+        };
+        let mut aborts = self.response_aborts.lock();
         let abort = self.request_tasks.spawn(async move {
-            struct AbortMapCleanup {
-                stream_id: u32,
-                aborts: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
-            }
-            impl Drop for AbortMapCleanup {
-                fn drop(&mut self) {
-                    self.aborts.lock().remove(&self.stream_id);
-                }
-            }
-            let _cleanup = AbortMapCleanup {
-                stream_id,
-                aborts: aborts_c,
-            };
+            let _cleanup = cleanup;
             let rpc_req = dispatch::RpcRequest {
                 path,
                 headers,
@@ -535,11 +483,45 @@ impl ServerMuxConn {
                 remote_addr: None,
                 body,
             };
-            let response = dispatch::handle_rpc(rpc_req, state_c).await;
-            push_response_frames(&sched_c, &gate_c, &hdr, response).await;
+            let timed_out = {
+                let request = async {
+                    let response = dispatch::handle_rpc(rpc_req, state_c).await;
+                    push_response_frames(&sched_c, &gate_c, &hdr, response).await;
+                };
+                if let Some(ingress) = ingress {
+                    tokio::pin!(request);
+                    match tokio::select! {
+                        biased;
+                        _ = &mut request => None,
+                        timed_out = ingress.forward() => Some(timed_out),
+                    } {
+                        Some(true) => true,
+                        Some(false) => {
+                            request.await;
+                            false
+                        }
+                        None => false,
+                    }
+                } else {
+                    request.await;
+                    false
+                }
+            };
+            if timed_out {
+                // Dropping the request first signals its upload cancel guard and
+                // releases the body receiver before emitting the terminal response.
+                push_response_frames(
+                    &sched_c,
+                    &gate_c,
+                    &hdr,
+                    crate::server::reply_error(Error::ResourceExhausted(
+                        "GJRPC01 stream consumer backpressure timed out".into(),
+                    )),
+                )
+                .await;
+            }
         });
-        self.response_aborts.lock().insert(stream_id, abort.clone());
-        abort
+        aborts.insert(stream_id, abort);
     }
 
     async fn drain_and_shutdown(
@@ -617,7 +599,9 @@ async fn push_response_frames(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{READER_BACKPRESSURE_TIMEOUT, ingress::deliver_server_stream_frame};
     use super::*;
+    use crate::rpc::frame::QosTier;
 
     #[tokio::test]
     async fn server_streams_bounds_and_backpressure_isolation() {
@@ -679,6 +663,301 @@ mod tests {
         tokio::time::advance(timeout + Duration::from_millis(1)).await;
         assert_eq!(pending.await.unwrap(), Err(true));
         assert_eq!(body.next_chunk().await.unwrap().unwrap(), b"second"[..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_ingress_extends_only_the_idle_frame_boundary() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let timeout = Duration::from_millis(100);
+        let read = tokio::spawn(async move {
+            read_frame_with_buf(
+                &mut reader,
+                &mut BytesMut::new(),
+                timeout,
+                &TCP_FRAME_ERRORS,
+                || true,
+            )
+            .await
+        });
+        tokio::time::sleep(timeout * 3).await;
+        assert!(!read.is_finished());
+        // Once the first header byte has arrived, the wire deadline is fixed.
+        writer.write_all(&[0x47]).await.unwrap();
+        tokio::time::sleep(timeout * 2).await;
+        assert!(
+            matches!(read.await.unwrap(), Err(Error::OutcomeUnknown(message))
+            if message.as_ref() == TCP_FRAME_ERRORS.header_timeout)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paced_ingress_backpressure_isolates_rpcs_and_releases_on_reset() -> Result<()> {
+        use crate::{
+            ServerConfig,
+            control::Request as Ctrl,
+            rpc::{
+                frame::{RequestHead, opcode},
+                tcp_mux::TcpMuxClient,
+            },
+            server::{MultiplexServices, ObjectServices},
+            start_multiplex, wire,
+        };
+        use contracts::{ObjectService, test_support::MemObjects, upload::UploadControl};
+        use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+        use model::{DatasetId, ObjectCondition};
+        use std::{
+            io::{self, Read},
+            num::NonZeroU64,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::Notify;
+
+        // The storage consumer stops pulling chunks but keeps renewing the
+        // admitted upload lifetime, just as a progressing bandwidth limiter can.
+        struct PacedObjects {
+            inner: MemObjects,
+            started: mpsc::Sender<UploadControl>,
+            canceled: mpsc::Sender<io::ErrorKind>,
+        }
+        impl ObjectService for PacedObjects {
+            contracts::delegate_object_service!(self => self.inner;
+                head_object, get_range, list_objects, delete_object, rename_object,
+            );
+
+            fn put_object(
+                &self,
+                _: DatasetId,
+                _: &str,
+                input: &mut dyn Read,
+                _: ObjectCondition,
+                _: &[u8],
+            ) -> Result<model::PutOutcome> {
+                input.read_exact(&mut [0; 1])?;
+                let control = UploadControl::current();
+                self.started.try_send(control.clone()).unwrap();
+                let error = tokio::runtime::Handle::current()
+                    .block_on(control.run(std::future::pending::<()>()))
+                    .unwrap_err();
+                self.canceled.try_send(error.kind()).unwrap();
+                Err(error.into())
+            }
+        }
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        const FRAME: usize = 1024;
+        const FRAME_COUNT: usize = SERVER_STREAM_CHANNEL_CAPACITY + 16;
+
+        #[derive(Default)]
+        struct Leases {
+            acquired: AtomicUsize,
+            live: AtomicUsize,
+            changed: Notify,
+        }
+        struct Hold(Arc<Leases>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.live.fetch_sub(1, Ordering::AcqRel);
+                self.0.changed.notify_one();
+            }
+        }
+
+        // Exercise both reset paths: an open stream and a stream whose FIN
+        // has reached the reader but whose pending data have not drained.
+        for fin in [false, true] {
+            let leases = Arc::new(Leases::default());
+            let (started_tx, mut started) = mpsc::channel(1);
+            let (canceled_tx, mut canceled) = mpsc::channel(1);
+            let mut config = ServerConfig::loopback(0, TOKEN);
+            config.max_workers = if fin { 1 } else { 2 };
+            config.io_worker_threads = Some(2);
+            config.request_timeout = Duration::from_secs(1);
+            config.object_activation_digest = Some([0x3C; 32]);
+            config.memory_reserve = Some(Arc::new({
+                let leases = leases.clone();
+                move |bytes| -> Result<Box<dyn Send + Sync>> {
+                    if bytes == FRAME {
+                        leases.live.fetch_add(1, Ordering::AcqRel);
+                        leases.acquired.fetch_add(1, Ordering::AcqRel);
+                        leases.changed.notify_one();
+                        Ok(Box::new(Hold(leases.clone())))
+                    } else {
+                        Ok(Box::new(()))
+                    }
+                }
+            }));
+            let service = Arc::new(PacedObjects {
+                inner: MemObjects::new(),
+                started: started_tx,
+                canceled: canceled_tx,
+            });
+            let server = start_multiplex(
+                config,
+                MultiplexServices::default()
+                    .with_objects(ObjectServices::single(service, NonZeroU64::new(7).unwrap()))
+                    .with_control(Arc::new(|r| {
+                        assert!(matches!(r, Ctrl::Probe));
+                        Ok(())
+                    })),
+            )?;
+            let client =
+                TcpMuxClient::connect(server.address(), "127.0.0.1", None, Duration::from_secs(10))
+                    .await?;
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                (CONTENT_TYPE.as_str(), "application/x-gamja-rpc"),
+                (AUTHORIZATION.as_str(), &format!("Bearer {TOKEN}")),
+                (contracts::headers::OWNER_EPOCH, "7"),
+                (contracts::headers::OBJECT_SCOPE, "user"),
+            ] {
+                headers.insert(
+                    hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+
+            let mut request = wire::Encoder::request(wire::WRITE_OBJECT);
+            request.dataset(DatasetId(1));
+            request.string("paced")?;
+            request.condition(ObjectCondition::Missing);
+            request.metadata(b"")?;
+            let request = request.finish()?;
+            let mut prefix = BytesMut::new();
+            prefix.extend_from_slice(&(request.len() as u32).to_le_bytes());
+            prefix.extend_from_slice(&request);
+            let head = RequestHead::encode_parts("/v1/objects/write", None, &headers)?;
+            let (upload_tx, upload_rx) = mpsc::channel(FRAME_COUNT + 1);
+            upload_tx.send(Ok(prefix.freeze())).await.unwrap();
+            let upload = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .execute(
+                            opcode::OBJECTS_WRITE,
+                            QosTier::P1,
+                            head,
+                            Some(upload_rx),
+                            None,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                }
+            });
+            let chunk = Bytes::from_static(&[0xAC; FRAME]);
+            upload_tx.send(Ok(chunk.clone())).await.unwrap();
+            let control = tokio::time::timeout(Duration::from_secs(2), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 1..FRAME_COUNT {
+                upload_tx.send(Ok(chunk.clone())).await.unwrap();
+            }
+            let mut upload_tx = Some(upload_tx);
+            if fin {
+                drop(upload_tx.take());
+            }
+
+            // The real downstream queue and pump are full: the remaining
+            // frames must be retained in bounded ingress, not consumed or lost.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while leases.acquired.load(Ordering::Acquire) != FRAME_COUNT
+                    || leases.live.load(Ordering::Acquire) < 8
+                {
+                    leases.changed.notified().await;
+                }
+            })
+            .await
+            .expect("reader must continue past a saturated upload");
+            for _ in 0..12 {
+                tokio::time::sleep(READER_BACKPRESSURE_TIMEOUT * 2).await;
+                control.progress().unwrap();
+                assert!(!upload.is_finished());
+            }
+
+            // A P1 RPC that requires no storage worker must complete on the
+            // same connection, even though the upload is still pacing.
+            let activation =
+                RequestHead::encode_parts(wire::OBJECT_ACTIVATION_PATH, Some(0), &headers)?;
+            let response = client
+                .execute(
+                    opcode::OBJECTS_ACTIVATION,
+                    QosTier::P1,
+                    activation,
+                    None,
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await?;
+            assert_eq!(response.status, 200);
+            assert!(leases.live.load(Ordering::Acquire) >= 8);
+            assert!(!upload.is_finished());
+
+            let mut probe = wire::Encoder::request(1);
+            probe.metadata(&serde_json::to_vec(&Ctrl::Probe).unwrap())?;
+            let probe = Bytes::from(probe.finish()?);
+            let probe_head = RequestHead::encode_parts(
+                crate::control::PATH,
+                Some(probe.len() as u64),
+                &headers,
+            )?;
+            if !fin {
+                assert_eq!(
+                    client
+                        .execute(
+                            opcode::CONTROL,
+                            QosTier::P0,
+                            probe_head.clone(),
+                            None,
+                            Some(probe.clone()),
+                            Duration::from_secs(1),
+                        )
+                        .await?
+                        .status,
+                    200,
+                );
+            }
+
+            // Dropping the client request sends the normal FIN|ERROR reset.
+            // Neither continued quota progress nor a prior FIN may mask it.
+            upload.abort();
+            assert!(matches!(upload.await, Err(error) if error.is_cancelled()));
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), canceled.recv())
+                    .await
+                    .unwrap(),
+                Some(io::ErrorKind::ConnectionAborted),
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while leases.live.load(Ordering::Acquire) != 0 {
+                    leases.changed.notified().await;
+                }
+            })
+            .await
+            .expect("reset must release every pending receive lease");
+            drop(upload_tx);
+
+            // In the FIN case the sole worker must be free again, and the connection
+            // must remain usable for a subsequent P0 request.
+            assert_eq!(
+                client
+                    .execute(
+                        opcode::CONTROL,
+                        QosTier::P0,
+                        probe_head,
+                        None,
+                        Some(probe),
+                        Duration::from_secs(2),
+                    )
+                    .await?
+                    .status,
+                200,
+            );
+            assert!(!client.is_closed());
+            client.close();
+            server.shutdown()?;
+        }
+        Ok(())
     }
 
     #[test]
