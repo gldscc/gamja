@@ -58,6 +58,14 @@ pub struct AuthSessionLimits {
     pub max_credentials: u64,
     pub max_flows: u64,
     pub max_static_keys: u64,
+    /// Monotonic authoritative quota-policy epoch (`>= 1`).
+    ///
+    /// All counted auth families (`Session`, `Credential`, `DavCredential`, `Flow`) transition
+    /// atomically as one cluster-wide policy generation equal to `policy_epoch`. Changing quota
+    /// limits on an existing cluster requires advancing `policy_epoch` strictly above the durable
+    /// generation; boots with an obsolete epoch or conflicting limits at the current epoch fail
+    /// closed.
+    pub policy_epoch: u64,
 }
 
 impl Default for AuthSessionLimits {
@@ -69,6 +77,7 @@ impl Default for AuthSessionLimits {
             max_credentials: 4096,
             max_flows: 1024,
             max_static_keys: 2048,
+            policy_epoch: Self::DEFAULT_POLICY_EPOCH,
         }
     }
 }
@@ -76,6 +85,7 @@ impl Default for AuthSessionLimits {
 impl AuthSessionLimits {
     pub const DEFAULT_SESSION_TTL_SECS: u64 = 3600;
     pub const DEFAULT_CREDENTIAL_MAX_TTL_SECS: u64 = 3600;
+    pub const DEFAULT_POLICY_EPOCH: u64 = crate::table_store::INITIAL_POLICY_GENERATION;
 
     pub const fn default_session_ttl_secs() -> u64 {
         Self::DEFAULT_SESSION_TTL_SECS
@@ -98,6 +108,7 @@ impl AuthSessionLimits {
             || self.max_flows > 8192
             || self.max_static_keys == 0
             || self.max_static_keys > 65536
+            || self.policy_epoch < crate::table_store::INITIAL_POLICY_GENERATION
         {
             return Err(Error::InvalidArgument(
                 "invalid authority configuration or TLS origin".into(),

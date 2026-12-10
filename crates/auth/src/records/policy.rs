@@ -9,24 +9,12 @@ use std::collections::BTreeMap;
 pub(crate) const COUNTER_STRIPES: usize = 16;
 const MAX_RECONCILE_RETRIES: usize = 16;
 
-/// Authoritative per-kind quota policy generations learned at boot (`initialize` or
-/// `load_readonly`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PolicyGenerations([u64; Kind::ALL.len()]);
+// Fresh boot writes MASTER + all counter stripes in one `TransactWriteReq`, and policy
+// transitions atomically update all counter stripes across all kinds in one `TransactWriteReq`.
+const _: () =
+    assert!(Kind::ALL.len() * COUNTER_STRIPES < contracts::table::MAX_TRANSACT_WRITE_ITEMS);
 
-impl PolicyGenerations {
-    pub(crate) const fn initial() -> Self {
-        Self([INITIAL_POLICY_GENERATION; Kind::ALL.len()])
-    }
-
-    pub(crate) const fn get(self, kind: Kind) -> u64 {
-        self.0[kind.index()]
-    }
-
-    pub(crate) fn set(&mut self, kind: Kind, generation: u64) {
-        self.0[kind.index()] = generation;
-    }
-}
+pub(super) type AllKindStripes = [[CounterStripeState; COUNTER_STRIPES]; Kind::ALL.len()];
 
 pub(crate) fn stripe_pk(kind: Kind, stripe: usize) -> String {
     format!("cnt:{}:{stripe:02}", kind.stripe_tag())
@@ -141,6 +129,63 @@ pub(super) fn durable_policy(
     }
 }
 
+/// Coherent cluster-wide quota policy across all counted auth record families.
+///
+/// Every family shares one monotonic `generation` (matching `AuthSessionLimits::policy_epoch`),
+/// and `Credential` and `DavCredential` always share `max_credentials`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DurablePolicySet {
+    pub(super) generation: u64,
+    pub(super) max_sessions: u64,
+    pub(super) max_credentials: u64,
+    pub(super) max_flows: u64,
+}
+
+impl DurablePolicySet {
+    pub(super) fn matches_limits(self, limits: &AuthSessionLimits) -> bool {
+        self.max_sessions == limits.max_sessions
+            && self.max_credentials == limits.max_credentials
+            && self.max_flows == limits.max_flows
+    }
+}
+
+/// Validates that all 64 stripes across all 4 families form one coherent durable policy.
+///
+/// Returns `Ok(Some(policy))` when all families agree on a single `generation >= 1` and
+/// `Credential`/`DavCredential` share one configured limit, `Ok(None)` on a transient torn
+/// cross-shard `BatchGet` during an in-flight 2PC commit, or `Err(Corruption)` on invalid
+/// generations or divergent `Credential`/`DavCredential` limits within the same generation.
+pub(super) fn durable_policy_set(all_stripes: &AllKindStripes) -> Result<Option<DurablePolicySet>> {
+    let mut per_kind = [DurablePolicy {
+        limit: 0,
+        generation: 0,
+        draining: false,
+    }; Kind::ALL.len()];
+    for kind in Kind::ALL {
+        let Some(policy) = durable_policy(&all_stripes[kind.index()])? else {
+            return Ok(None);
+        };
+        per_kind[kind.index()] = policy;
+    }
+    let generation = per_kind[Kind::Session.index()].generation;
+    if per_kind.iter().any(|p| p.generation != generation) {
+        return Ok(None);
+    }
+    let cred_limit = per_kind[Kind::Credential.index()].limit;
+    let dav_limit = per_kind[Kind::DavCredential.index()].limit;
+    if cred_limit != dav_limit {
+        return Err(Error::Corruption(
+            "divergent credential and webdav credential quota limits".into(),
+        ));
+    }
+    Ok(Some(DurablePolicySet {
+        generation,
+        max_sessions: per_kind[Kind::Session.index()].limit,
+        max_credentials: cred_limit,
+        max_flows: per_kind[Kind::Flow.index()].limit,
+    }))
+}
+
 pub(super) fn is_valid_for_policy(
     stripes: &[CounterStripeState; COUNTER_STRIPES],
     limit: u64,
@@ -217,33 +262,66 @@ fn build_reconcile_updates(
         .collect()
 }
 
-/// Boot-time quota policy transition planner.
+/// Authoritative boot-time quota policy transition planner across ALL counted families.
 ///
-/// Advances the monotonic `policy_gen` whenever `limit` changes so stale authority instances
-/// from prior generations are fenced off on admission; preserves `policy_gen` when `limit`
-/// already matches the durable policy.
+/// Enforces a single monotonic cluster-wide `policy_epoch`:
+/// - `limits.policy_epoch < policy.generation`: rejected fail-closed (`Conflict`) so obsolete
+///   startup configurations can never supersede a newer durable policy.
+/// - `limits.policy_epoch == policy.generation`: rejected fail-closed (`Conflict`) if any
+///   configured limit differs from the durable policy; otherwise preserves `policy.generation`
+///   and emits atomic updates across all 64 stripes only when layout normalization is needed.
+/// - `limits.policy_epoch > policy.generation`: atomically publishes all 4 families
+///   (`Session`, `Credential`, `DavCredential`, `Flow`) to `(kind.limit(limits), policy_epoch)`
+///   in one 64-stripe `TransactWriteReq`.
 pub(super) fn plan_policy_transition(
-    kind: Kind,
-    stripes: &[CounterStripeState; COUNTER_STRIPES],
-    policy: DurablePolicy,
-    limit: u64,
+    all_stripes: &AllKindStripes,
+    policy: DurablePolicySet,
+    limits: &AuthSessionLimits,
 ) -> Result<(u64, Vec<CounterStripeUpdate>)> {
-    let total = sum_stripes(stripes)?;
-    let target_gen = if policy.limit == limit {
-        policy.generation
-    } else {
-        policy
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Error::Corruption("authority policy generation overflow".into()))?
-    };
-    if is_valid_for_policy(stripes, limit, target_gen, total) {
+    if limits.policy_epoch < INITIAL_POLICY_GENERATION {
+        return Err(Error::InvalidArgument(
+            "invalid authority quota policy epoch".into(),
+        ));
+    }
+    if limits.policy_epoch < policy.generation {
+        return Err(Error::Conflict(
+            "obsolete authority quota policy epoch; refusing to supersede durable policy".into(),
+        ));
+    }
+    if limits.policy_epoch == policy.generation && !policy.matches_limits(limits) {
+        return Err(Error::Conflict(
+            "conflicting authority quota limits for current policy epoch; advance policy_epoch to transition"
+                .into(),
+        ));
+    }
+
+    let target_gen = limits.policy_epoch;
+    let mut totals = [0u64; Kind::ALL.len()];
+    let mut all_valid = true;
+    for kind in Kind::ALL {
+        let stripes = &all_stripes[kind.index()];
+        let total = sum_stripes(stripes)?;
+        totals[kind.index()] = total;
+        if !is_valid_for_policy(stripes, kind.limit(limits), target_gen, total) {
+            all_valid = false;
+        }
+    }
+    if all_valid {
         return Ok((target_gen, Vec::new()));
     }
-    Ok((
-        target_gen,
-        build_reconcile_updates(kind, stripes, limit, target_gen, total),
-    ))
+
+    let mut updates = Vec::with_capacity(Kind::ALL.len() * COUNTER_STRIPES);
+    for kind in Kind::ALL {
+        let idx = kind.index();
+        updates.extend(build_reconcile_updates(
+            kind,
+            &all_stripes[idx],
+            kind.limit(limits),
+            target_gen,
+            totals[idx],
+        ));
+    }
+    Ok((target_gen, updates))
 }
 
 /// Create-path drain-exit reconciliation planner.
@@ -275,18 +353,27 @@ pub(super) fn plan_drain_exit(
     ))
 }
 
-fn load_consistent_policy(
-    store: &AuthTable,
-    kind: Kind,
-    mut initial: Option<[CounterStripeState; COUNTER_STRIPES]>,
-) -> Result<([CounterStripeState; COUNTER_STRIPES], DurablePolicy)> {
+fn load_consistent_policy_set(store: &AuthTable) -> Result<(AllKindStripes, DurablePolicySet)> {
+    let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
     for attempt in 0..MAX_RECONCILE_RETRIES {
-        let stripes = match initial.take() {
-            Some(arr) => arr,
-            None => load_kind_stripes(store, kind)?,
-        };
-        if let Some(policy) = durable_policy(&stripes)? {
-            return Ok((stripes, policy));
+        let map = store.load_counter_stripes(&all_pks)?;
+        if map.len() != all_pks.len() {
+            return Err(Error::Corruption(
+                "incompatible or incomplete auth counter stripe layout; fresh auth state is required"
+                    .into(),
+            ));
+        }
+        let mut all_stripes = [[CounterStripeState {
+            count: 0,
+            limit: 0,
+            draining: false,
+            generation: 0,
+        }; COUNTER_STRIPES]; Kind::ALL.len()];
+        for kind in Kind::ALL {
+            all_stripes[kind.index()] = extract_kind_stripes(&map, kind)?;
+        }
+        if let Some(policy) = durable_policy_set(&all_stripes)? {
+            return Ok((all_stripes, policy));
         }
         if attempt + 1 < MAX_RECONCILE_RETRIES {
             std::thread::yield_now();
@@ -298,15 +385,10 @@ fn load_consistent_policy(
     ))
 }
 
-fn reconcile_kind(
-    store: &AuthTable,
-    kind: Kind,
-    limit: u64,
-    mut initial: Option<[CounterStripeState; COUNTER_STRIPES]>,
-) -> Result<u64> {
+pub(super) fn reconcile_limits(store: &AuthTable, limits: &AuthSessionLimits) -> Result<u64> {
     for attempt in 0..MAX_RECONCILE_RETRIES {
-        let (stripes, policy) = load_consistent_policy(store, kind, initial.take())?;
-        let (target_gen, updates) = plan_policy_transition(kind, &stripes, policy, limit)?;
+        let (all_stripes, policy) = load_consistent_policy_set(store)?;
+        let (target_gen, updates) = plan_policy_transition(&all_stripes, policy, limits)?;
         if updates.is_empty() {
             return Ok(target_gen);
         }
@@ -321,57 +403,19 @@ fn reconcile_kind(
     ))
 }
 
-pub(super) fn reconcile_limits(
-    store: &AuthTable,
-    limits: &AuthSessionLimits,
-) -> Result<PolicyGenerations> {
-    let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
-    let initial = store.load_counter_stripes(&all_pks)?;
-    if initial.len() != all_pks.len() {
-        return Err(Error::Corruption(
-            "incompatible or incomplete auth counter stripe layout; fresh auth state is required"
-                .into(),
-        ));
-    }
-
-    let mut gens = PolicyGenerations::initial();
-    for kind in Kind::ALL {
-        let stripes = extract_kind_stripes(&initial, kind)?;
-        let generation = reconcile_kind(store, kind, kind.limit(limits), Some(stripes))?;
-        gens.set(kind, generation);
-    }
-    Ok(gens)
-}
-
 /// Read-only policy loader for stateless gateways (`Authority::open_readonly`).
 ///
-/// Never mutates `_gamja.auth.sessions`; reads the durable `(limit, generation)` established
-/// by the credential authority so legitimate STS/credential admissions succeed while stale
+/// Never mutates `_gamja.auth.sessions`; loads the coherent cluster-wide policy established by
+/// the credential authority so legitimate STS/credential admissions succeed while stale
 /// instances remain fenced off if the credential authority later transitions quotas.
 pub(super) fn load_readonly_policy(
     store: &AuthTable,
     mut effective_limits: AuthSessionLimits,
-) -> Result<(PolicyGenerations, AuthSessionLimits)> {
-    let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
-    let initial = store.load_counter_stripes(&all_pks)?;
-    if initial.len() != all_pks.len() {
-        return Err(Error::Corruption(
-            "incompatible or incomplete auth counter stripe layout; fresh auth state is required"
-                .into(),
-        ));
-    }
-
-    let mut gens = PolicyGenerations::initial();
-    for kind in Kind::ALL {
-        let stripes = extract_kind_stripes(&initial, kind)?;
-        let (_, policy) = load_consistent_policy(store, kind, Some(stripes))?;
-        gens.set(kind, policy.generation);
-        match kind {
-            Kind::Session => effective_limits.max_sessions = policy.limit,
-            Kind::Credential => effective_limits.max_credentials = policy.limit,
-            Kind::DavCredential => {}
-            Kind::Flow => effective_limits.max_flows = policy.limit,
-        }
-    }
-    Ok((gens, effective_limits))
+) -> Result<(u64, AuthSessionLimits)> {
+    let (_, policy) = load_consistent_policy_set(store)?;
+    effective_limits.max_sessions = policy.max_sessions;
+    effective_limits.max_credentials = policy.max_credentials;
+    effective_limits.max_flows = policy.max_flows;
+    effective_limits.policy_epoch = policy.generation;
+    Ok((policy.generation, effective_limits))
 }

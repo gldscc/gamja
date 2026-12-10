@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{policy::plan_policy_transition, *};
+use super::{
+    policy::{durable_policy_set, plan_policy_transition},
+    *,
+};
 use crate::{Config, table_store::CounterStripeState, test_support::loopback_cfg};
 use contracts::{
     table::{
@@ -50,12 +53,27 @@ fn rec(id: &str, expires: u64) -> TestRecord {
     }
 }
 
-fn test_cfg(max_sessions: u64, max_credentials: u64, max_flows: u64) -> Config {
+fn test_cfg_with_epoch(
+    max_sessions: u64,
+    max_credentials: u64,
+    max_flows: u64,
+    policy_epoch: u64,
+) -> Config {
     let mut cfg = loopback_cfg();
     cfg.limits.max_sessions = max_sessions;
     cfg.limits.max_credentials = max_credentials;
     cfg.limits.max_flows = max_flows;
+    cfg.limits.policy_epoch = policy_epoch;
     cfg
+}
+
+fn test_cfg(max_sessions: u64, max_credentials: u64, max_flows: u64) -> Config {
+    test_cfg_with_epoch(
+        max_sessions,
+        max_credentials,
+        max_flows,
+        INITIAL_POLICY_GENERATION,
+    )
 }
 
 struct ShardReplicaGroup {
@@ -942,9 +960,9 @@ async fn exact_capacity_limits_expiry_restart_and_failover() -> Result<()> {
     assert_eq!(total_stripe_count(&auth, Kind::Flow).await?, 1);
     assert_eq!(live_record_count(&auth, Kind::Flow).await?, 1);
 
-    // Restart with LOWERED max_sessions (17 -> 10): reconcile_limits enters durable draining state.
+    // Restart with LOWERED max_sessions (17 -> 10, epoch=2): reconcile_limits enters durable draining state.
     drop(auth);
-    let restarted = Authority::new(primary.into_client(), test_cfg(10, 5, 1)).await?;
+    let restarted = Authority::new(primary.into_client(), test_cfg_with_epoch(10, 5, 1, 2)).await?;
     assert_eq!(total_stripe_count(&restarted, Kind::Session).await?, 17);
     let initial_stripes = restarted.load_stripes(Kind::Session).await?;
     assert!(initial_stripes.iter().all(|s| s.draining && s.limit == 10));
@@ -1036,7 +1054,7 @@ async fn exact_capacity_limits_expiry_restart_and_failover() -> Result<()> {
     // Primary -> Follower failover across all 4 shards: verify exact accounting & clean drain.
     drop(restarted);
     let follower = primary.promote_follower();
-    let promoted = Authority::new(follower.into_client(), test_cfg(10, 5, 1)).await?;
+    let promoted = Authority::new(follower.into_client(), test_cfg_with_epoch(10, 5, 1, 2)).await?;
     assert_eq!(total_stripe_count(&promoted, Kind::Session).await?, 10);
     assert_eq!(live_record_count(&promoted, Kind::Session).await?, 10);
     for key in session_keys {
@@ -1056,7 +1074,7 @@ async fn exact_capacity_limits_expiry_restart_and_failover() -> Result<()> {
 async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants() -> Result<()> {
     let table = Arc::new(ShardedMemTable::default());
     let old_auth = Authority::new(table.into_client(), test_cfg(17, 4, 4)).await?;
-    assert_eq!(old_auth.policy_generation(Kind::Session), 1);
+    assert_eq!(old_auth.policy_generation(), 1);
     let future = crate::now()? + 3600;
 
     let mut keys = Vec::new();
@@ -1069,14 +1087,14 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
         keys.push(key);
     }
 
-    // Phase 1: Overlap 4 concurrent Authority::new startups lowering limit 17 -> 10 with
+    // Phase 1: Overlap 4 concurrent Authority::new startups lowering limit 17 -> 10 (epoch 2) with
     // concurrent deletes (draining 17 -> 12, still above limit 10 but below old limit 17)
     // AND concurrent stale admission writers from `old_auth` (limit 17, gen 1).
     let mut boot_handles = Vec::new();
     for _ in 0..4usize {
         let client = table.into_client();
         boot_handles.push(tokio::spawn(async move {
-            Authority::new(client, test_cfg(10, 4, 4)).await
+            Authority::new(client, test_cfg_with_epoch(10, 4, 4, 2)).await
         }));
     }
 
@@ -1098,7 +1116,7 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
     let mut booted_new = Vec::new();
     for handle in boot_handles {
         let booted = handle.await.expect("boot task panicked")?;
-        assert_eq!(booted.policy_generation(Kind::Session), 2);
+        assert_eq!(booted.policy_generation(), 2);
         // With >= 12 sessions live against new limit 10, every create MUST fail closed.
         assert!(matches!(
             booted
@@ -1215,10 +1233,10 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
         Err(Error::Conflict(_))
     ));
 
-    // Phase 3: Raise limit back to 17 (`gen=3`). BOTH `current_new` (`lim=10, gen=2`) AND
+    // Phase 3: Raise limit back to 17 (`epoch=3`). BOTH `current_new` (`lim=10, gen=2`) AND
     // `old_auth` (`lim=17, gen=1` — same numeric limit, stale generation!) MUST be rejected.
-    let raised = Authority::new(table.into_client(), test_cfg(17, 4, 4)).await?;
-    assert_eq!(raised.policy_generation(Kind::Session), 3);
+    let raised = Authority::new(table.into_client(), test_cfg_with_epoch(17, 4, 4, 3)).await?;
+    assert_eq!(raised.policy_generation(), 3);
     assert!(matches!(
         current_new
             .create_counted(
@@ -1254,54 +1272,122 @@ async fn concurrent_reconciliation_and_overlapping_startups_preserve_invariants(
     assert_eq!(total_stripe_count(&raised, Kind::Session).await?, 11);
     assert_eq!(live_record_count(&raised, Kind::Session).await?, 11);
 
-    // Phase 4: Overlapping startups with differing configurations (10 vs 17) racing concurrently.
-    // Exactly one persisted `(durable_limit, durable_gen)` wins; every instance from any other
-    // generation is rejected fail-closed and cannot rewrite the policy.
+    // Phase 4: Overlapping startups racing with obsolete (epoch=2), conflicting same-epoch
+    // (epoch=3 with differing credential/flow limits), and intended authoritative (epoch=4,
+    // changing Session, shared Credential/DavCredential, and Flow simultaneously) configurations.
+    // Obsolete and conflicting publishers MUST fail closed; every authoritative boot succeeds;
+    // the final durable policy across ALL 4 families MUST be deterministically (12, 7, 7, 5) at
+    // generation 4.
+    let boot_specs: [(&str, u64, u64, u64, u64, bool); 6] = [
+        ("obsolete_epoch2_a", 10, 4, 4, 2, false),
+        ("conflicting_epoch3_a", 17, 6, 3, 3, false),
+        ("intended_epoch4_a", 12, 7, 5, 4, true),
+        ("obsolete_epoch2_b", 10, 2, 2, 2, false),
+        ("intended_epoch4_b", 12, 7, 5, 4, true),
+        ("conflicting_epoch3_b", 15, 4, 4, 3, false),
+    ];
     let mut mixed_handles = Vec::new();
-    for (idx, lim) in [10u64, 17, 10, 17].into_iter().enumerate() {
+    for (label, s_lim, c_lim, f_lim, epoch, should_succeed) in boot_specs {
         let client = table.into_client();
         mixed_handles.push(tokio::spawn(async move {
-            let auth = Authority::new(client, test_cfg(lim, 4, 4)).await?;
-            Ok::<(usize, u64, Arc<Authority>), Error>((idx, lim, auth))
+            let res = Authority::new(client, test_cfg_with_epoch(s_lim, c_lim, f_lim, epoch)).await;
+            (label, should_succeed, res)
         }));
     }
-    let mut mixed = Vec::new();
+    let mut authoritative_boots = Vec::new();
     for handle in mixed_handles {
-        mixed.push(handle.await.expect("mixed boot task panicked")?);
-    }
-    let final_stripes = raised.load_stripes(Kind::Session).await?;
-    let final_policy = durable_policy(&final_stripes)?.expect("consistent final policy");
-    let durable_limit = final_policy.limit;
-    let durable_gen = final_policy.generation;
-    assert!(durable_gen >= 3);
-    for (idx, lim, auth) in &mixed {
-        let inst_gen = auth.policy_generation(Kind::Session);
-        if *lim != durable_limit || inst_gen != durable_gen {
+        let (label, should_succeed, res) = handle.await.expect("mixed boot task panicked");
+        if should_succeed {
+            let auth = res.unwrap_or_else(|e| panic!("{label} must succeed: {e:?}"));
+            assert_eq!(auth.policy_generation(), 4, "{label} must adopt gen=4");
+            authoritative_boots.push(auth);
+        } else {
+            let err = res
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be rejected fail-closed"));
             assert!(
-                matches!(
-                    auth.create_counted(
-                        Kind::Session,
-                        format!("auth/v1/session/mixed_stale_{idx}"),
-                        &rec("mixed_stale", future),
-                        *lim
-                    )
-                    .await,
-                    Err(Error::Conflict(_))
-                ),
-                "stale mixed instance idx={idx} (lim={lim}, gen={inst_gen}) must be rejected against durable (lim={durable_limit}, gen={durable_gen})"
+                matches!(err, Error::Conflict(_)),
+                "{label} must fail closed with Conflict, got: {err:?}"
             );
         }
     }
-    let after_probes = raised.load_stripes(Kind::Session).await?;
-    assert_eq!(
-        durable_policy(&after_probes)?,
-        durable_policy(&final_stripes)?
-    );
+    assert_eq!(authoritative_boots.len(), 2);
+
+    // Verify ALL 4 families transitioned atomically to the exact intended durable policy,
+    // including Credential and DavCredential sharing `max_credentials = 7`.
+    for (kind, expected_limit) in [
+        (Kind::Session, 12u64),
+        (Kind::Credential, 7u64),
+        (Kind::DavCredential, 7u64),
+        (Kind::Flow, 5u64),
+    ] {
+        let stripes = authoritative_boots[0].load_stripes(kind).await?;
+        let policy = durable_policy(&stripes)?.expect("consistent durable policy");
+        assert_eq!(policy.limit, expected_limit, "kind {kind:?} limit mismatch");
+        assert_eq!(policy.generation, 4, "kind {kind:?} generation mismatch");
+        assert!(!policy.draining, "kind {kind:?} should not be draining");
+    }
+
+    // Subsequent obsolete (epoch=3) and conflicting same-epoch (epoch=4 with different limits)
+    // boots MUST also fail closed without mutating any family.
+    assert!(matches!(
+        Authority::new(table.into_client(), test_cfg_with_epoch(17, 4, 4, 3)).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        Authority::new(table.into_client(), test_cfg_with_epoch(12, 9, 5, 4)).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Stale `raised` (gen=3) MUST be fenced off across ALL families (including Credential,
+    // DavCredential, and Flow), while a freshly booted `open_readonly` learns the coherent
+    // `(12, 7, 5, epoch=4)` policy and admits both Credential and DavCredential writes.
+    for (kind, key, old_lim) in [
+        (Kind::Session, "auth/v1/session/stale_gen3_s", 17u64),
+        (Kind::Credential, "auth/v1/credential/stale_gen3_c", 4u64),
+        (
+            Kind::DavCredential,
+            "auth/v1/davcredential/stale_gen3_d",
+            4u64,
+        ),
+        (Kind::Flow, "auth/v1/flow/stale_gen3_f", 4u64),
+    ] {
+        assert!(matches!(
+            raised
+                .create_counted(kind, key.into(), &rec("stale_gen3", future), old_lim)
+                .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    let ro = Authority::open_readonly(table.into_client(), loopback_cfg()).await?;
+    assert_eq!(ro.policy_generation(), 4);
+    assert_eq!(ro.config.limits.policy_epoch, 4);
+    assert_eq!(ro.config.limits.max_sessions, 12);
+    assert_eq!(ro.config.limits.max_credentials, 7);
+    assert_eq!(ro.config.limits.max_flows, 5);
+    ro.create_counted(
+        Kind::Credential,
+        "auth/v1/credential/ro_gen4_cred".into(),
+        &rec("ro_gen4_cred", future),
+        ro.config.limits.max_credentials,
+    )
+    .await?;
+    ro.create_counted(
+        Kind::DavCredential,
+        "auth/v1/davcredential/ro_gen4_dav".into(),
+        &rec("ro_gen4_dav", future),
+        ro.config.limits.max_credentials,
+    )
+    .await?;
+
     assert_eq!(total_stripe_count(&raised, Kind::Session).await?, 11);
     assert_eq!(live_record_count(&raised, Kind::Session).await?, 11);
+    assert_eq!(total_stripe_count(&raised, Kind::Credential).await?, 1);
+    assert_eq!(total_stripe_count(&raised, Kind::DavCredential).await?, 1);
     assert_eq!(
         table.assert_replica_parity_and_row_count()?,
-        EXPECTED_BASE_ROWS + 11
+        EXPECTED_BASE_ROWS + 11 + 2
     );
     Ok(())
 }
@@ -1419,6 +1505,42 @@ async fn incompatible_existing_state_is_refused_at_initialization() -> Result<()
             matches!(err, Error::Corruption(_)),
             "unexpected error: {err:?}"
         );
+    }
+
+    // Case 3c: Divergent Credential vs DavCredential limits at the same generation.
+    {
+        let table = Arc::new(ShardedMemTable::default());
+        let _auth = Authority::new(table.into_client(), test_cfg(10, 4, 4)).await?;
+        let table_id = table.session_table_id()?;
+        for s in 0..COUNTER_STRIPES {
+            table.put_item(&PutItemReq {
+                table_id,
+                item: BTreeMap::from([
+                    (
+                        "pk".to_owned(),
+                        AttributeValue::S(stripe_pk(Kind::DavCredential, s)),
+                    ),
+                    ("sk".to_owned(), AttributeValue::S("v1".to_owned())),
+                    ("cnt".to_owned(), AttributeValue::N("0".to_owned())),
+                    ("lim".to_owned(), AttributeValue::N("9".to_owned())),
+                    ("draining".to_owned(), AttributeValue::N("0".to_owned())),
+                    (
+                        "policy_gen".to_owned(),
+                        AttributeValue::N(INITIAL_POLICY_GENERATION.to_string()),
+                    ),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        assert!(matches!(
+            Authority::new(table.into_client(), test_cfg(10, 4, 4)).await,
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Authority::open_readonly(table.into_client(), loopback_cfg()).await,
+            Err(Error::Corruption(_))
+        ));
     }
 
     // Case 4: Orphaned counter stripe present without MASTER.
@@ -1544,51 +1666,83 @@ fn stripe_caps_and_reconcile_preserve_exact_totals() -> Result<()> {
             })
         };
 
-    for (initial, new_limit, expected_gen) in [
+    let make_all = |session_counts: [u64; COUNTER_STRIPES],
+                    old_limit: u64,
+                    draining: bool,
+                    generation: u64| {
+        [
+            make_stripes(session_counts, old_limit, draining, generation),
+            make_stripes([0; COUNTER_STRIPES], 4, false, generation),
+            make_stripes([0; COUNTER_STRIPES], 4, false, generation),
+            make_stripes([0; COUNTER_STRIPES], 4, false, generation),
+        ]
+    };
+
+    for (initial_all, new_session_limit, new_cred_limit, new_flow_limit, target_epoch) in [
         (
-            make_stripes(
+            make_all(
                 [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 16,
                 false,
                 1,
             ),
             10u64,
+            6u64,
+            5u64,
             2u64,
         ),
         (
-            make_stripes(
+            make_all(
                 [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
                 16,
                 false,
                 1,
             ),
             12u64,
-            2u64,
-        ),
-        (
-            make_stripes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4], 4, true, 2),
+            4u64,
             4u64,
             2u64,
         ),
         (
-            make_stripes(
+            make_all([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4], 4, true, 2),
+            4u64,
+            4u64,
+            4u64,
+            2u64,
+        ),
+        (
+            make_all(
                 [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 16,
                 false,
                 1,
             ),
             0u64,
+            4u64,
+            4u64,
             2u64,
         ),
-        (make_stripes([0; COUNTER_STRIPES], 16, true, 3), 0u64, 4u64),
+        (
+            make_all([0; COUNTER_STRIPES], 16, true, 3),
+            0u64,
+            4u64,
+            4u64,
+            4u64,
+        ),
     ] {
-        let policy = durable_policy(&initial)?.expect("consistent test policy");
-        let (target_gen, updates) =
-            plan_policy_transition(Kind::Session, &initial, policy, new_limit)?;
-        assert_eq!(target_gen, expected_gen);
-        assert_eq!(updates.len(), COUNTER_STRIPES);
+        let policy = durable_policy_set(&initial_all)?.expect("consistent test policy");
+        let limits = AuthSessionLimits {
+            max_sessions: new_session_limit,
+            max_credentials: new_cred_limit,
+            max_flows: new_flow_limit,
+            policy_epoch: target_epoch,
+            ..AuthSessionLimits::default()
+        };
+        let (target_gen, updates) = plan_policy_transition(&initial_all, policy, &limits)?;
+        assert_eq!(target_gen, target_epoch);
+        assert_eq!(updates.len(), Kind::ALL.len() * COUNTER_STRIPES);
         let mut pks = BTreeSet::new();
-        let mut after = initial;
+        let mut after_all = initial_all;
         for update in &updates {
             let CounterStripeUpdate::Reconcile {
                 pk,
@@ -1599,16 +1753,63 @@ fn stripe_caps_and_reconcile_preserve_exact_totals() -> Result<()> {
                 panic!("expected Reconcile update");
             };
             assert!(pks.insert(pk.clone()));
-            let idx = (0..COUNTER_STRIPES)
-                .find(|&s| stripe_pk(Kind::Session, s) == *pk)
+            let (kind, idx) = Kind::ALL
+                .into_iter()
+                .find_map(|k| {
+                    (0..COUNTER_STRIPES)
+                        .find(|&s| stripe_pk(k, s) == *pk)
+                        .map(|s| (k, s))
+                })
                 .unwrap();
-            assert_eq!(*expected, initial[idx]);
-            after[idx] = *target;
+            assert_eq!(*expected, initial_all[kind.index()][idx]);
+            after_all[kind.index()][idx] = *target;
         }
-        let total = sum_stripes(&after)?;
-        assert_eq!(sum_stripes(&initial)?, total);
-        assert!(is_valid_for_policy(&after, new_limit, target_gen, total));
+        let after_policy = durable_policy_set(&after_all)?.expect("coherent after policy");
+        assert_eq!(after_policy.generation, target_epoch);
+        assert!(after_policy.matches_limits(&limits));
+        for kind in Kind::ALL {
+            let total = sum_stripes(&after_all[kind.index()])?;
+            assert_eq!(sum_stripes(&initial_all[kind.index()])?, total);
+            assert!(is_valid_for_policy(
+                &after_all[kind.index()],
+                kind.limit(&limits),
+                target_gen,
+                total
+            ));
+        }
     }
+
+    // Obsolete policy_epoch and conflicting limits at the current epoch fail closed.
+    let current_all = make_all([0; COUNTER_STRIPES], 16, false, 3);
+    let current_policy = durable_policy_set(&current_all)?.expect("consistent policy");
+    let obsolete_limits = AuthSessionLimits {
+        max_sessions: 10,
+        max_credentials: 4,
+        max_flows: 4,
+        policy_epoch: 2,
+        ..AuthSessionLimits::default()
+    };
+    assert!(matches!(
+        plan_policy_transition(&current_all, current_policy, &obsolete_limits),
+        Err(Error::Conflict(_))
+    ));
+    let conflicting_same_epoch = AuthSessionLimits {
+        max_sessions: 16,
+        max_credentials: 8,
+        max_flows: 4,
+        policy_epoch: 3,
+        ..AuthSessionLimits::default()
+    };
+    assert!(matches!(
+        plan_policy_transition(&current_all, current_policy, &conflicting_same_epoch),
+        Err(Error::Conflict(_))
+    ));
+    let mut divergent_cred = current_all;
+    divergent_cred[Kind::DavCredential.index()] = make_stripes([0; COUNTER_STRIPES], 9, false, 3);
+    assert!(matches!(
+        durable_policy_set(&divergent_cred),
+        Err(Error::Corruption(_))
+    ));
 
     // Drain-exit reconciliation preserves `(limit, generation)` and rejects stale callers.
     let draining = make_stripes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3], 4, true, 2);
@@ -1641,7 +1842,7 @@ async fn open_readonly_learns_durable_policy_admits_writes_and_fences_stale_gate
 {
     let table = Arc::new(ShardedMemTable::default());
     let writer = Authority::new(table.into_client(), test_cfg(10, 6, 4)).await?;
-    assert_eq!(writer.policy_generation(Kind::Credential), 1);
+    assert_eq!(writer.policy_generation(), 1);
 
     // Stateless gateway boots via `open_readonly` with different local default limits (4096).
     // It must NOT write to `_gamja.auth.sessions`, must adopt the durable `(limit=6, gen=1)`
@@ -1649,7 +1850,7 @@ async fn open_readonly_learns_durable_policy_admits_writes_and_fences_stale_gate
     let writes_before = table.next_tx_id.load(Ordering::SeqCst);
     let gw = Authority::open_readonly(table.into_client(), loopback_cfg()).await?;
     assert_eq!(table.next_tx_id.load(Ordering::SeqCst), writes_before);
-    assert_eq!(gw.policy_generation(Kind::Credential), 1);
+    assert_eq!(gw.policy_generation(), 1);
     assert_eq!(gw.config.limits.max_credentials, 6);
 
     let future = crate::now()? + 3600;
@@ -1663,10 +1864,10 @@ async fn open_readonly_learns_durable_policy_admits_writes_and_fences_stale_gate
     assert_eq!(total_stripe_count(&writer, Kind::Credential).await?, 1);
     assert_eq!(live_record_count(&writer, Kind::Credential).await?, 1);
 
-    // Credential authority restarts with a lowered credential quota (6 -> 3), advancing policy_gen
-    // from 1 -> 2.
-    let writer_v2 = Authority::new(table.into_client(), test_cfg(10, 3, 4)).await?;
-    assert_eq!(writer_v2.policy_generation(Kind::Credential), 2);
+    // Credential authority restarts with a lowered credential quota (6 -> 3, epoch=2), advancing
+    // cluster policy_gen from 1 -> 2.
+    let writer_v2 = Authority::new(table.into_client(), test_cfg_with_epoch(10, 3, 4, 2)).await?;
+    assert_eq!(writer_v2.policy_generation(), 2);
 
     // The already-running `open_readonly` gateway still holds `(limit=6, gen=1)` and MUST be
     // fenced off fail-closed on admission without mutating the durable policy.
@@ -1692,7 +1893,7 @@ async fn open_readonly_learns_durable_policy_admits_writes_and_fences_stale_gate
     let writes_before_v2 = table.next_tx_id.load(Ordering::SeqCst);
     let gw_v2 = Authority::open_readonly(table.into_client(), loopback_cfg()).await?;
     assert_eq!(table.next_tx_id.load(Ordering::SeqCst), writes_before_v2);
-    assert_eq!(gw_v2.policy_generation(Kind::Credential), 2);
+    assert_eq!(gw_v2.policy_generation(), 2);
     assert_eq!(gw_v2.config.limits.max_credentials, 3);
     gw_v2
         .create_counted(

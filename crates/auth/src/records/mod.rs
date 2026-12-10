@@ -1,6 +1,6 @@
 mod policy;
 
-pub(crate) use policy::{COUNTER_STRIPES, PolicyGenerations, stripe_pk};
+pub(crate) use policy::{COUNTER_STRIPES, stripe_pk};
 
 use crate::{
     AuthSessionLimits, Authority,
@@ -74,7 +74,7 @@ impl Kind {
 pub(crate) async fn initialize(
     store: AuthTable,
     limits: AuthSessionLimits,
-) -> Result<([u8; 32], PolicyGenerations)> {
+) -> Result<([u8; 32], u64)> {
     tokio::task::spawn_blocking(move || {
         let all_pks: Vec<String> = Kind::ALL.into_iter().flat_map(all_stripe_pks).collect();
         if store.load(MASTER)?.is_none() {
@@ -99,7 +99,7 @@ pub(crate) async fn initialize(
                     init_stripes.push(CounterStripeUpdate::init(
                         stripe_pk(kind, stripe),
                         limit,
-                        INITIAL_POLICY_GENERATION,
+                        limits.policy_epoch,
                     ));
                 }
             }
@@ -109,15 +109,15 @@ pub(crate) async fn initialize(
                 record,
             )];
             match store.apply_with_counters(&init_stripes, &changes) {
-                Ok(()) => return Ok((key, PolicyGenerations::initial())),
+                Ok(()) => return Ok((key, limits.policy_epoch)),
                 Err(Error::Conflict(_)) => {}
                 Err(error) => return Err(error),
             }
         }
         let master = read_master(&store)?
             .ok_or_else(|| Error::Corruption("authority master key unavailable".into()))?;
-        let gens = reconcile_limits(&store, &limits)?;
-        Ok((master, gens))
+        let policy_gen = reconcile_limits(&store, &limits)?;
+        Ok((master, policy_gen))
     })
     .await
     .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?
@@ -129,15 +129,15 @@ pub(crate) async fn initialize(
 pub(crate) async fn load_readonly(
     store: AuthTable,
     limits: AuthSessionLimits,
-) -> Result<([u8; 32], PolicyGenerations, AuthSessionLimits)> {
+) -> Result<([u8; 32], u64, AuthSessionLimits)> {
     tokio::task::spawn_blocking(move || {
         let master = read_master(&store)?.ok_or_else(|| {
             Error::ResourceExhausted(
                 "auth state not initialized yet; waiting for the credential authority".into(),
             )
         })?;
-        let (gens, effective_limits) = load_readonly_policy(&store, limits)?;
-        Ok((master, gens, effective_limits))
+        let (policy_gen, effective_limits) = load_readonly_policy(&store, limits)?;
+        Ok((master, policy_gen, effective_limits))
     })
     .await
     .map_err(|_| Error::ResourceExhausted("authority load worker failed".into()))?
@@ -219,8 +219,8 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
 
-    pub(crate) fn policy_generation(&self, kind: Kind) -> u64 {
-        self.policy_gens.get(kind)
+    pub(crate) fn policy_generation(&self) -> u64 {
+        self.policy_gen
     }
 
     async fn reconcile_drain_exit_once(
@@ -251,7 +251,7 @@ impl Authority {
                 "authority record limit reached".into(),
             ));
         }
-        let expected_gen = self.policy_generation(kind);
+        let expected_gen = self.policy_generation();
         if expected_gen < INITIAL_POLICY_GENERATION {
             return Err(Error::Conflict(
                 "stale authority quota policy generation; restart required".into(),
