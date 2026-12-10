@@ -233,6 +233,7 @@ impl QueueRuntime {
             next_seq: AtomicU64::new(max_seq.max(max_fifo_seq).saturating_add(1)),
             writer_id: super::fifo_order::new_writer_id(&queue.pk, now),
             fifo_publish: super::fifo_order::FifoPublishStripes::new(),
+            msg_ops: super::msg_gate::MsgOpStripes::new(),
             rr_cell: AtomicUsize::new(0),
             ready_count: AtomicUsize::new(ready_cnt),
             inflight_count: AtomicUsize::new(inflight_cnt),

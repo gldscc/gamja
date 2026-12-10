@@ -10,8 +10,8 @@
 //! a different writer, the cell records that foreign floor and no later message of the group is
 //! delivered while an earlier durable message of the group is still unknown to this runtime.
 //!
-//! Lock order: `FifoPublishStripes` stripe -> cell shard -> timing wheel. Receive, timers, and
-//! refill never take a publish stripe.
+//! Lock order: `write_fence` -> (`FifoPublishStripes` | `MsgOpStripes`) -> cell shard -> timing
+//! wheel. Receive, ack, timers, and refill never take a publish stripe.
 
 use super::{
     CellShard, MsgState, QueueRuntime, TentativePopGuard,

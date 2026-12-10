@@ -372,35 +372,42 @@ impl SqsEngine {
         dlq_arn: &str,
         cand: crate::cell::ExpiredDlqCandidate,
     ) -> SqsResult<()> {
-        let (dlq, dlq_rt) = self.resolve_queue_by_arn(dlq_arn)?;
-        if !dlq.allows_redrive_from(&source.queue_arn) {
-            return Err(SqsError::access_denied(
-                "DLQ RedriveAllowPolicy denies source",
-            ));
+        let res = (|| {
+            let (dlq, dlq_rt) = self.resolve_queue_by_arn(dlq_arn)?;
+            if !dlq.allows_redrive_from(&source.queue_arn) {
+                return Err(SqsError::access_denied(
+                    "DLQ RedriveAllowPolicy denies source",
+                ));
+            }
+            let Some(body) = source_rt.load_dlq_payload(&cand)? else {
+                return Ok(());
+            };
+            let mut sys_attrs = cand.record.message_system_attributes.clone();
+            sys_attrs.insert(
+                "DeadLetterSourceArn".to_owned(),
+                contracts::sqs::SqsMessageAttributeValue {
+                    data_type: "String".to_owned(),
+                    string_value: Some(source.queue_arn.clone()),
+                    ..Default::default()
+                },
+            );
+            dlq_rt.send_message(
+                &dlq,
+                crate::cell::SendMessageInput {
+                    message_body: &body,
+                    delay_seconds: Some(0),
+                    message_attributes: &cand.record.message_attributes,
+                    message_system_attributes: &sys_attrs,
+                    message_deduplication_id: cand.record.dedup_id.as_deref(),
+                    message_group_id: cand.record.group_id.as_deref(),
+                },
+            )?;
+            source_rt.remove_after_dlq_move(source, &cand)
+        })();
+        if res.is_err() {
+            source_rt.abort_dlq_move(source, &cand);
         }
-        let body = source_rt.load_payload(&cand.record.payload)?;
-        let mut sys_attrs = cand.record.message_system_attributes.clone();
-        sys_attrs.insert(
-            "DeadLetterSourceArn".to_owned(),
-            contracts::sqs::SqsMessageAttributeValue {
-                data_type: "String".to_owned(),
-                string_value: Some(source.queue_arn.clone()),
-                ..Default::default()
-            },
-        );
-        dlq_rt.send_message(
-            &dlq,
-            crate::cell::SendMessageInput {
-                message_body: &body,
-                delay_seconds: Some(0),
-                message_attributes: &cand.record.message_attributes,
-                message_system_attributes: &sys_attrs,
-                message_deduplication_id: cand.record.dedup_id.as_deref(),
-                message_group_id: cand.record.group_id.as_deref(),
-            },
-        )?;
-        source_rt.remove_after_dlq_move(cand.cell, cand.seq, &cand.record.payload)?;
-        Ok(())
+        res
     }
 
     pub(crate) async fn receive_with_long_poll(

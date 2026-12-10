@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod fifo_order;
 pub(crate) use fifo_order::enqueue_ready_in_shard;
+mod msg_gate;
 pub mod receive;
 mod refill;
 pub mod store;
@@ -16,10 +17,7 @@ use crate::{
     md5::{md5_of_attributes, md5_of_body},
 };
 pub use codec::SendMessageInput;
-use codec::{
-    PayloadStorage, StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord,
-    StoredMessageRecordRef,
-};
+use codec::{StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef};
 use contracts::sqs::{SendMessageResp, SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
@@ -190,6 +188,7 @@ pub struct QueueRuntime {
     pub(crate) next_seq: AtomicU64,
     pub(crate) writer_id: u64,
     pub(crate) fifo_publish: fifo_order::FifoPublishStripes,
+    pub(crate) msg_ops: msg_gate::MsgOpStripes,
     pub(crate) rr_cell: AtomicUsize,
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
@@ -201,7 +200,9 @@ pub struct QueueRuntime {
 pub struct ExpiredDlqCandidate {
     pub cell: u16,
     pub seq: u64,
+    pub receipt_gen: u64,
     pub record: StoredMessageRecord,
+    pub raw: Vec<u8>,
 }
 
 impl QueueRuntime {
@@ -315,7 +316,8 @@ impl QueueRuntime {
             1
         };
 
-        // Lock order: FIFO group publish stripe -> cell shard -> timing wheel.
+        // Lock order: write_fence -> (FIFO group publish stripe | per-message op stripe)
+        // -> cell shard -> timing wheel.
         let _publish_guard = group_id
             .as_deref()
             .filter(|_| queue.fifo)
@@ -561,22 +563,6 @@ impl QueueRuntime {
         self.delayed_count.store(0, Ordering::Relaxed);
 
         self.durable.purge_queue_records(&self.qhash)?;
-        Ok(())
-    }
-
-    pub fn load_payload(&self, storage: &PayloadStorage) -> SqsResult<String> {
-        self.durable.load_payload(storage)
-    }
-
-    pub fn remove_after_dlq_move(
-        &self,
-        cell: u16,
-        seq: u64,
-        payload: &PayloadStorage,
-    ) -> SqsResult<()> {
-        let _write_guard = self.acquire_write_guard()?;
-        self.durable.delete_message(&self.qhash, cell, seq)?;
-        self.durable.release_payload(payload);
         Ok(())
     }
 }
