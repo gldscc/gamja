@@ -250,7 +250,7 @@ async fn dispatch_dav_request(
     let handler = dav_server::DavHandler::builder()
         .methods(mounted_methods())
         .strip_prefix(mount)
-        .filesystem(Box::new(filesystem::Files(scope.clone())))
+        .filesystem(Box::new(filesystem::Files::new(scope.clone())))
         .locksystem(Box::new(locking::Locks::new(scope.clone())))
         .principal(owner.to_owned())
         .hide_symlinks(true)

@@ -1376,4 +1376,497 @@ mod tests {
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
         assert_eq!(probe.materializations.load(Ordering::SeqCst), 3 + 512);
     }
+
+    mod dead_properties {
+        use super::*;
+        use auth::user::remote_files::RemoteFilesStorage;
+        use contracts::{
+            FileProperty,
+            containers::{Container, Create, Directory, Kind},
+            files::{
+                EntryCondition, FilesError, FilesIoPort, FilesMetaPort, FilesPropertyPort,
+                FilesResult, FilesTreePort, PropertyChange, ROOT_INODE,
+            },
+            test_support::MemFiles,
+        };
+        use http_body_util::BodyExt;
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Catalog;
+
+        impl Directory for Catalog {
+            fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
+                Ok(if kind == Kind::Share {
+                    vec![Container {
+                        kind,
+                        id: "docs".into(),
+                        name: "Docs".into(),
+                        dataset: 30,
+                        revision: 1,
+                        slot: 1,
+                        read_only: false,
+                        creation_token: None,
+                    }]
+                } else {
+                    Vec::new()
+                })
+            }
+
+            fn enter(&self, _: model::DatasetId) -> Result<Box<dyn Send + Sync>> {
+                Ok(Box::new(()))
+            }
+
+            fn create(&self, _: Create) -> Result<Container> {
+                Err(Error::Unauthorized)
+            }
+
+            fn delete(&self, _: Kind, _: &str, _: u64) -> Result<()> {
+                Err(Error::Unauthorized)
+            }
+        }
+
+        struct CountingFiles {
+            inner: MemFiles,
+            reads: Mutex<BTreeMap<u64, usize>>,
+            fail_next: AtomicBool,
+        }
+
+        impl FilesMetaPort for CountingFiles {
+            contracts::delegate_files_meta_port!(self => self.inner; all);
+        }
+
+        impl FilesIoPort for CountingFiles {
+            contracts::delegate_files_io_port!(self => self.inner; all);
+        }
+
+        impl FilesTreePort for CountingFiles {
+            contracts::delegate_files_tree_port!(self => self.inner; all);
+        }
+
+        impl FilesPropertyPort for CountingFiles {
+            fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
+                *self.reads.lock().entry(inode).or_default() += 1;
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(FilesError::io("injected property read failure"));
+                }
+                self.inner.properties_get(inode)
+            }
+
+            contracts::delegate_files_property_port!(
+                self => self.inner; properties_patch, metadata_for_version
+            );
+        }
+
+        fn fixture() -> (crate::Gateway, Arc<CountingFiles>) {
+            let files = Arc::new(CountingFiles {
+                inner: MemFiles::new(30),
+                reads: Mutex::new(BTreeMap::new()),
+                fail_next: AtomicBool::new(false),
+            });
+            let port = files.clone();
+            let gateway = test_gateway(Arc::new(RemoteFilesStorage::new(
+                Arc::new(Catalog),
+                Arc::new(move |_| port.clone()),
+                "localhost".into(),
+                2049,
+                false,
+            )));
+            (gateway, files)
+        }
+
+        impl CountingFiles {
+            fn assert_reads(&self, inodes: impl IntoIterator<Item = u64>) {
+                let expected = inodes.into_iter().map(|inode| (inode, 1)).collect();
+                assert_eq!(std::mem::take(&mut *self.reads.lock()), expected);
+            }
+
+            fn seed_properties(&self, parent: u64, name: &str, props: &[(&str, &str, &str)]) {
+                let changes = props
+                    .iter()
+                    .map(|&(namespace, name, value)| PropertyChange {
+                        set: true,
+                        property: FileProperty {
+                            namespace: namespace.into(),
+                            name: name.into(),
+                            value: if namespace.is_empty() {
+                                format!("<{name}>{value}</{name}>").into_bytes()
+                            } else {
+                                format!(r#"<P:{name} xmlns:P="{namespace}">{value}</P:{name}>"#)
+                                    .into_bytes()
+                            },
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                self.inner
+                    .properties_patch(parent, name, EntryCondition::Any, &changes)
+                    .unwrap();
+            }
+        }
+
+        const FILE_ACCESS: &[(&str, &str, &str)] = &[
+            ("docs", "", "share"),
+            ("docs", "file", "get"),
+            ("docs", "file", "put"),
+        ];
+
+        async fn send(
+            gateway: &crate::Gateway,
+            method: &str,
+            path: &str,
+            depth: &str,
+            body: &str,
+            access: &[(&str, &str, &str)],
+        ) -> auth::webdav::Reply {
+            let raw = format!(
+                "{method} /dav/docs/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nDepth: {depth}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            run_gateway_handle(gateway, &raw, access).await.unwrap()
+        }
+
+        async fn multistatus(reply: auth::webdav::Reply) -> Element {
+            assert_eq!(reply.status(), StatusCode::MULTI_STATUS);
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            Element::parse(body.as_ref()).unwrap()
+        }
+
+        fn resources(xml: &Element) -> impl Iterator<Item = &Element> {
+            xml.children.iter().filter_map(XMLNode::as_element)
+        }
+
+        fn property_values(
+            resource: &Element,
+            status: u16,
+            name: &str,
+            namespace: &str,
+        ) -> Vec<String> {
+            resources(resource)
+                .filter(|stat| stat.name == "propstat")
+                .filter(|stat| {
+                    stat.get_child("status")
+                        .unwrap()
+                        .get_text()
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap()
+                        == status
+                })
+                .flat_map(|stat| resources(stat.get_child("prop").unwrap()))
+                .filter(|p| {
+                    p.name == name && p.namespace.as_deref().unwrap_or_default() == namespace
+                })
+                .map(|p| p.get_text().unwrap_or_default().into_owned())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn named_allprop_propname_read_one_native_record_and_preserve_xml() {
+            let (gateway, files) = fixture();
+            let inode = files
+                .inner
+                .seed_file(ROOT_INODE, "file", b"data")
+                .unwrap()
+                .inode;
+            files.seed_properties(
+                ROOT_INODE,
+                "file",
+                &[
+                    ("urn:one", "label", "one"),
+                    ("urn:two", "label", "two"),
+                    ("", "bare", "plain"),
+                ],
+            );
+            let names = [
+                ("urn:one", "label"),
+                ("urn:two", "label"),
+                ("", "bare"),
+                ("urn:one", "missing"),
+                ("DAV:", "getetag"),
+            ];
+            let named = named_body(&names);
+            for (body, copies) in [
+                (named.as_str(), 2),
+                (r#"<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#, 1),
+                (
+                    r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#,
+                    1,
+                ),
+            ] {
+                let xml =
+                    multistatus(send(&gateway, "PROPFIND", "file", "0", body, FILE_ACCESS).await)
+                        .await;
+                files.assert_reads([inode]);
+                let resource = resources(&xml).next().unwrap();
+                for (namespace, name, value) in [
+                    ("urn:one", "label", "one"),
+                    ("urn:two", "label", "two"),
+                    ("", "bare", "plain"),
+                ] {
+                    // dav-server 0.12 emits named dead properties and then
+                    // enumerates them; its propname enumeration includes XML.
+                    // Preserve these upstream response semantics unchanged.
+                    assert_eq!(
+                        property_values(resource, 200, name, namespace),
+                        vec![value; copies]
+                    );
+                }
+                if copies == 2 {
+                    assert_eq!(property_values(resource, 404, "missing", "urn:one"), [""]);
+                }
+            }
+
+            let denied = send(
+                &gateway,
+                "PROPFIND",
+                "file",
+                "0",
+                &named,
+                &[("docs", "", "share")],
+            )
+            .await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            files.assert_reads([]);
+        }
+
+        #[tokio::test]
+        async fn native_record_at_property_count_and_byte_limits_is_read_once() {
+            let (gateway, files) = fixture();
+            let inode = files
+                .inner
+                .seed_file(ROOT_INODE, "file", b"")
+                .unwrap()
+                .inode;
+            let count = contracts::files::MAX_PROPERTY_CHANGES;
+            let namespace = "urn:one";
+            let names = (0..count).map(|i| format!("p{i:02}")).collect::<Vec<_>>();
+            let xml = |name: &str, value: &str| {
+                format!(r#"<P:{name} xmlns:P="{namespace}">{value}</P:{name}>"#)
+            };
+            // Native encoding is a three-byte header followed by three
+            // length-prefixed fields per property. Fill the 32 KiB record.
+            let overhead = 3 + names
+                .iter()
+                .map(|name| 12 + namespace.len() + name.len() + xml(name, "").len())
+                .sum::<usize>();
+            let payload = 32 * 1024 - overhead;
+            let values = (0..count)
+                .map(|i| {
+                    char::from(b'a' + (i % 26) as u8)
+                        .to_string()
+                        .repeat(payload / count + usize::from(i < payload % count))
+                })
+                .collect::<Vec<_>>();
+            let props = names
+                .iter()
+                .zip(&values)
+                .map(|(name, value)| (namespace, name.as_str(), value.as_str()))
+                .collect::<Vec<_>>();
+            files.seed_properties(ROOT_INODE, "file", &props);
+            let mut body = format!(r#"<D:propfind xmlns:D="DAV:" xmlns:P="{namespace}"><D:prop>"#);
+            for name in &names {
+                body.push_str(&format!("<P:{name}/>"));
+            }
+            body.push_str("</D:prop></D:propfind>");
+
+            let result =
+                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
+                    .await;
+            files.assert_reads([inode]);
+            let resource = resources(&result).next().unwrap();
+            for (name, value) in names.iter().zip(&values) {
+                assert_eq!(
+                    property_values(resource, 200, name, namespace),
+                    [value.as_str(), value.as_str()]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn depth_one_crosses_page_boundary_without_reusing_other_nodes_or_reading_denied_properties()
+         {
+            let (gateway, files) = fixture();
+            let directory = files.inner.seed_dir(ROOT_INODE, "directory").unwrap();
+            files.seed_properties(ROOT_INODE, "directory", &[("urn:one", "label", "parent")]);
+            let mut expected_reads = vec![directory];
+            let mut children = Vec::new();
+            // More than one 64-entry directory page.
+            for i in 0..65 {
+                let name = format!("child-{i:02}");
+                let attrs = files.inner.seed_file(directory, &name, b"").unwrap();
+                expected_reads.push(attrs.inode);
+                files.seed_properties(directory, &name, &[("urn:one", "label", &name)]);
+                children.push((format!("directory/{name}"), name));
+            }
+            let empty = files.inner.seed_file(directory, "empty", b"").unwrap();
+            expected_reads.push(empty.inode);
+            files.inner.seed_file(directory, "hidden", b"").unwrap();
+            files.seed_properties(directory, "hidden", &[("urn:one", "label", "hidden")]);
+            files.inner.seed_dir(directory, "listed").unwrap();
+            files.seed_properties(directory, "listed", &[("urn:one", "label", "private")]);
+
+            let mut access = vec![
+                ("docs", "", "share"),
+                ("docs", "directory/", "list"),
+                ("docs", "directory", "get"),
+                ("docs", "directory/empty", "get"),
+                ("docs", "directory/listed/", "list"),
+            ];
+            access.extend(
+                children
+                    .iter()
+                    .map(|(path, _)| ("docs", path.as_str(), "get")),
+            );
+            let body = named_body(&[("urn:one", "label"), ("urn:one", "missing")]);
+            let xml =
+                multistatus(send(&gateway, "PROPFIND", "directory/", "1", &body, &access).await)
+                    .await;
+            files.assert_reads(expected_reads);
+            let mut found = BTreeMap::new();
+            for resource in resources(&xml) {
+                let href = resource
+                    .get_child("href")
+                    .unwrap()
+                    .get_text()
+                    .unwrap()
+                    .into_owned();
+                assert_eq!(property_values(resource, 404, "missing", "urn:one"), [""]);
+                assert!(
+                    found
+                        .insert(href, property_values(resource, 200, "label", "urn:one"))
+                        .is_none()
+                );
+            }
+            let mut expected = BTreeMap::from([
+                (
+                    "/dav/docs/directory/".into(),
+                    vec!["parent".into(), "parent".into()],
+                ),
+                ("/dav/docs/directory/empty".into(), Vec::new()),
+                ("/dav/docs/directory/listed/".into(), Vec::new()),
+            ]);
+            for (path, value) in children {
+                expected.insert(format!("/dav/docs/{path}"), vec![value.clone(), value]);
+            }
+            assert_eq!(found, expected);
+        }
+
+        #[tokio::test]
+        async fn failed_read_is_reused_for_this_node_but_next_request_is_fresh() {
+            let (gateway, files) = fixture();
+            let inode = files
+                .inner
+                .seed_file(ROOT_INODE, "file", b"")
+                .unwrap()
+                .inode;
+            files.seed_properties(
+                ROOT_INODE,
+                "file",
+                &[("urn:one", "label", "one"), ("urn:two", "label", "two")],
+            );
+            let body = named_body(&[("urn:one", "label"), ("urn:two", "label")]);
+            files.fail_next.store(true, Ordering::SeqCst);
+
+            let failed =
+                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
+                    .await;
+            files.assert_reads([inode]);
+            let resource = resources(&failed).next().unwrap();
+            for ns in ["urn:one", "urn:two"] {
+                assert_eq!(property_values(resource, 404, "label", ns), [""]);
+                assert!(property_values(resource, 200, "label", ns).is_empty());
+            }
+
+            let recovered =
+                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
+                    .await;
+            files.assert_reads([inode]);
+            let resource = resources(&recovered).next().unwrap();
+            assert_eq!(
+                property_values(resource, 200, "label", "urn:one"),
+                ["one", "one"]
+            );
+            assert_eq!(
+                property_values(resource, 200, "label", "urn:two"),
+                ["two", "two"]
+            );
+        }
+
+        #[tokio::test]
+        async fn proppatch_and_external_version_changes_are_visible_to_next_propfind() {
+            let (gateway, files) = fixture();
+            let inode = files
+                .inner
+                .seed_file(ROOT_INODE, "file", b"")
+                .unwrap()
+                .inode;
+            files.seed_properties(
+                ROOT_INODE,
+                "file",
+                &[
+                    ("urn:one", "label", "before"),
+                    ("urn:two", "label", "remove"),
+                ],
+            );
+            let body = named_body(&[
+                ("urn:one", "label"),
+                ("urn:two", "label"),
+                ("DAV:", "getetag"),
+            ]);
+            let before =
+                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
+                    .await;
+            files.assert_reads([inode]);
+            let resource = resources(&before).next().unwrap();
+            assert_eq!(
+                property_values(resource, 200, "label", "urn:one"),
+                ["before", "before"]
+            );
+            let old_etag = property_values(resource, 200, "getetag", "DAV:");
+
+            let patch = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:A="urn:one" xmlns:B="urn:two"><D:set><D:prop><A:label>after</A:label></D:prop></D:set><D:remove><D:prop><B:label/></D:prop></D:remove></D:propertyupdate>"#;
+            let patched =
+                multistatus(send(&gateway, "PROPPATCH", "file", "0", patch, FILE_ACCESS).await)
+                    .await;
+            assert_eq!(
+                response_groups(resources(&patched).next().unwrap()),
+                BTreeMap::from([(
+                    200,
+                    BTreeSet::from([
+                        ("urn:one".into(), "label".into()),
+                        ("urn:two".into(), "label".into())
+                    ])
+                )])
+            );
+            files.assert_reads([]);
+
+            let after =
+                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
+                    .await;
+            files.assert_reads([inode]);
+            let resource = resources(&after).next().unwrap();
+            assert_eq!(
+                property_values(resource, 200, "label", "urn:one"),
+                ["after", "after"]
+            );
+            assert_eq!(property_values(resource, 404, "label", "urn:two"), [""]);
+            let next_etag = property_values(resource, 200, "getetag", "DAV:");
+            assert_ne!(old_etag, next_etag);
+
+            files.seed_properties(ROOT_INODE, "file", &[("urn:one", "label", "external")]);
+            let external =
+                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
+                    .await;
+            files.assert_reads([inode]);
+            let resource = resources(&external).next().unwrap();
+            assert_eq!(
+                property_values(resource, 200, "label", "urn:one"),
+                ["external", "external"]
+            );
+            assert_ne!(property_values(resource, 200, "getetag", "DAV:"), next_etag);
+        }
+    }
 }

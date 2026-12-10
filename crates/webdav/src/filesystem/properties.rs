@@ -65,25 +65,61 @@ fn restore_patch_xml(
     statuses
 }
 
+/// One node's storage result, including failures. The pinned dav-server
+/// PROPFIND writer visits each DAV path once, completing all property callbacks
+/// for that path before advancing to the next node (including at Depth: 1).
+/// Retaining only the current record keeps memory independent of directory size.
+pub(super) struct PropertySnapshot {
+    path: String,
+    result: FsResult<Vec<FileProperty>>,
+}
+
 impl Files {
-    pub(super) async fn properties(&self, p: &str) -> FsResult<Vec<FileProperty>> {
-        let scope = self.0.clone();
-        let path = p.to_owned();
-        self.0
-            .state()
-            .work(move || {
-                scope
-                    .state()
-                    .files
-                    .as_properties()
-                    .ok_or(model::Error::InvalidArgument(
-                        "file properties unsupported".into(),
-                    ))?
-                    .properties(scope.share(), &path)
-            })
-            .await
-            .map_err(|e| error(&self.0, e))
+    pub(super) async fn with_properties<T>(
+        &self,
+        p: &str,
+        select: impl FnOnce(&[FileProperty]) -> FsResult<T>,
+    ) -> FsResult<T> {
+        // Check permissions on every callback, including snapshot hits.
+        self.require(p, "get")?;
+        // The property read callbacks are only used by PROPFIND. Files and
+        // its clones belong to that one request, never to the gateway, so
+        // subsequent requests (including after a version change) start fresh.
+        // Serialize only this request's property reads, not other requests' I/O.
+        let mut snapshot = self.1.lock().await;
+        if snapshot.as_ref().is_none_or(|s| s.path != p) {
+            *snapshot = None;
+            let scope = self.0.clone();
+            let path = p.to_owned();
+            let result = self
+                .0
+                .state()
+                .work(move || {
+                    scope
+                        .state()
+                        .files
+                        .as_properties()
+                        .ok_or(model::Error::InvalidArgument(
+                            "file properties unsupported".into(),
+                        ))?
+                        .properties(scope.share(), &path)
+                })
+                .await
+                .map_err(|e| error(&self.0, e));
+            *snapshot = Some(PropertySnapshot {
+                path: p.to_owned(),
+                result,
+            });
+        }
+        let properties = snapshot
+            .as_ref()
+            .ok_or(FsError::GeneralFailure)?
+            .result
+            .as_ref()
+            .map_err(|e| *e)?;
+        select(properties)
     }
+
     pub(super) async fn patch(
         &self,
         p: &DavPath,
@@ -95,6 +131,9 @@ impl Files {
             Ok(patch) => patch,
             Err(statuses) => return Ok(statuses),
         };
+        // PROPPATCH is dispatched with a fresh Files instance; also discard
+        // any property snapshot before a direct adapter mutation.
+        *self.1.lock().await = None;
         let (changes, statuses) = split_patch(patch);
         let node = self.node(&path).await?;
         let scope = self.0.clone();

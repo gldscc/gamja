@@ -648,7 +648,7 @@ mod tests {
                     None,
                     WebdavOperation::Read,
                 );
-                let fs = Files(scope);
+                let fs = Files::new(scope);
                 let mut f = open(
                     &fs,
                     "doc.txt".into(),
@@ -745,7 +745,7 @@ mod tests {
                         content_type: "text/plain".into(),
                     },
                 );
-                let fs = Files(scope);
+                let fs = Files::new(scope);
                 let opts = OpenOptions {
                     write: true,
                     create: true,
@@ -784,7 +784,7 @@ mod tests {
                         recursive: true,
                     },
                 );
-                Files(scope).copy_collection(dst).await.unwrap();
+                Files::new(scope).copy_collection(dst).await.unwrap();
             }
 
             // File relocate (copy & move) via spawn_blocking.
@@ -803,7 +803,7 @@ mod tests {
                         recursive: false,
                     },
                 );
-                let fs = Files(scope);
+                let fs = Files::new(scope);
                 let from = DavPath::new("/doc.txt").unwrap();
                 let to = DavPath::new(&format!("/copy-{i}.txt")).unwrap();
                 DavFileSystem::copy(&fs, &from, &to).await.unwrap();
