@@ -661,7 +661,8 @@ fn wave16a_k4_projection_fail_closed_and_o1_routing_plus_replicated_ops() -> Res
     let ds = DatasetId(created_bucket.dataset);
 
     let proj_id = ProjectionId::parse("proj-k4-o1")?;
-    let expected_shard = router.shard_for_key_healthy(proj_id.as_str().as_bytes())?;
+    let expected_shard = router
+        .shard_for_key_healthy(&pool::microstore::projection_route_key(proj_id.as_bytes()))?;
     let create_req = CreateProjectionReq {
         spec: MountProjectionSpec {
             projection_id: proj_id.clone(),

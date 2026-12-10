@@ -39,6 +39,13 @@ pub(super) const ROUTE_COMMIT_WAIT: Duration = Duration::from_secs(10);
 /// Prefix shared by SQS queue route keys (`b"SQS1\0" || blake3(queue_pk)[..8]`).
 pub(super) const SQS_ROUTE_KEY_PREFIX: &[u8; 5] = b"SQS1\0";
 
+/// Prefix shared by projection route keys (`b"\x82pool/proj/v1/id\0" || projection_id`).
+///
+/// The 17-byte non-ASCII prefix guarantees projection route keys are strictly longer than
+/// raw 4-byte RDB, 8-byte Table, 13-byte SQS, and 16-byte Block volume route keys while
+/// keeping every validated `ProjectionId` (`<= 128` bytes) within `MAX_ROUTE_KEY_BYTES` (`256`).
+pub(super) const PROJECTION_ROUTE_KEY_PREFIX: &[u8; 17] = b"\x82pool/proj/v1/id\0";
+
 /// Maximum number of durable route pins retained per node (bounded memory and KV footprint).
 pub(crate) const MAX_PINNED_ROUTES: usize = 65_536;
 /// Maximum byte length of an arbitrary pinned route key.
@@ -53,6 +60,18 @@ pub fn sqs_queue_route_key(queue_pk: &[u8]) -> [u8; 13] {
     let mut out = [0u8; 13];
     out[..5].copy_from_slice(SQS_ROUTE_KEY_PREFIX);
     out[5..].copy_from_slice(&digest.as_bytes()[..8]);
+    out
+}
+
+/// Canonical MicroStore route key for a projection (`b"\x82pool/proj/v1/id\0" || projection_id`).
+///
+/// Isolates projection route pins and rollback unpins from raw-key consumers (block volumes,
+/// tables, RDBs, SQS) in [`MicroStoreRouter`]'s key route map and matches startup/expansion
+/// backfill in `discover_unpinned_routes`.
+pub fn projection_route_key(projection_id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PROJECTION_ROUTE_KEY_PREFIX.len() + projection_id.len());
+    out.extend_from_slice(PROJECTION_ROUTE_KEY_PREFIX);
+    out.extend_from_slice(projection_id);
     out
 }
 
@@ -551,6 +570,92 @@ mod tests {
         )?;
         assert!(!reopened_after_unpin.is_key_pinned(key));
         assert_eq!(reopened_after_unpin.pinned_route_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_route_key_is_disjoint_and_backfills_existing_projections_without_touching_raw_pins()
+    -> Result<()> {
+        use super::super::{DiskSpec, MicroStoreConfig};
+        use placement::MediaClass;
+        use tempfile::TempDir;
+
+        let shared_16b = b"shared-vol-id-16";
+        assert_eq!(shared_16b.len(), 16);
+        let proj_rk = projection_route_key(shared_16b);
+        assert_ne!(proj_rk.as_slice(), shared_16b);
+        assert!(proj_rk.len() > 16);
+        assert!(
+            projection_route_key(&[b'a'; contracts::unified_view::MAX_PROJECTION_ID_BYTES]).len()
+                <= MAX_ROUTE_KEY_BYTES
+        );
+
+        let tmp = TempDir::new()?;
+        let cap = 16 << 20;
+        let make_disks = || {
+            (0..4)
+                .map(|i| DiskSpec {
+                    disk_id: format!("disk-{i}"),
+                    control_path: tmp.path().join(format!("disk-{i}")),
+                    devices: Vec::new(),
+                    media_class: MediaClass::Nvme,
+                    shards_override: Some(1),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (proj_owner_id, raw_owner_id) = {
+            let router = MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                make_disks(),
+                cap,
+                None,
+            )?;
+            let rendezvous_proj = router.shard_for_key_healthy(&proj_rk)?.shard_id;
+            let non_rendezvous_proj = (rendezvous_proj + 1) % 4;
+            let proj_shard = router
+                .shard_by_id(non_rendezvous_proj)
+                .expect("non-rendezvous shard");
+
+            // Simulate a pre-existing projection persisted on `non_rendezvous_proj` and a
+            // same-bytes raw 16-byte block route pin in `key_routes`.
+            let mut proj_kv = crate::projection::keys::PROJ_PREFIX.to_vec();
+            proj_kv.extend_from_slice(shared_16b);
+            proj_shard
+                .store
+                .commit_kv_ops(&[KvOp::Put(&proj_kv, b"legacy-proj")], ROUTE_COMMIT_WAIT)?;
+            let raw_shard = router.pin_key_healthy(shared_16b)?;
+            assert!(!router.is_key_pinned(&proj_rk));
+            (non_rendezvous_proj, raw_shard.shard_id)
+        };
+
+        // Reopen: startup backfill pins the dedicated projection route to its owning shard while
+        // preserving the raw 16-byte block route pin untouched.
+        let reopened = MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            make_disks(),
+            cap,
+            None,
+        )?;
+        assert!(reopened.is_key_pinned(&proj_rk));
+        assert_eq!(
+            reopened.shard_for_key_healthy(&proj_rk)?.shard_id,
+            proj_owner_id
+        );
+        assert!(reopened.is_key_pinned(shared_16b));
+        assert_eq!(
+            reopened.shard_for_key_healthy(shared_16b)?.shard_id,
+            raw_owner_id
+        );
+
+        // Unpinning the projection route never removes the raw 16-byte route pin.
+        reopened.unpin_key(&proj_rk)?;
+        assert!(!reopened.is_key_pinned(&proj_rk));
+        assert!(reopened.is_key_pinned(shared_16b));
+        assert_eq!(
+            reopened.shard_for_key_healthy(shared_16b)?.shard_id,
+            raw_owner_id
+        );
         Ok(())
     }
 }

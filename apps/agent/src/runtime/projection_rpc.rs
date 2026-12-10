@@ -44,9 +44,14 @@ impl AgentProjectionRpc {
         }
     }
 
+    fn route_key(id: &ProjectionId) -> Vec<u8> {
+        pool::microstore::projection_route_key(id.as_bytes())
+    }
+
     /// Deterministically resolve the single owning healthy [`MicroStoreShard`] for `id` in `O(1)`.
     pub fn shard_for_projection(&self, id: &ProjectionId) -> Result<Arc<MicroStoreShard>> {
-        self.router.shard_for_key_healthy(id.as_str().as_bytes())
+        let route_key = Self::route_key(id);
+        self.router.shard_for_key_healthy(&route_key)
     }
 
     fn store_for_shard(shard: &MicroStoreShard) -> ProjectionStore {
@@ -115,14 +120,14 @@ impl AgentProjectionRpc {
         req.validate()?;
         self.validate_source(&req.spec.source)?;
         let _guard = self.mutation_lock.lock();
-        let route_key = req.spec.projection_id.as_str().as_bytes();
-        let (shard, newly_pinned) = self.router.pin_key_healthy_with_status(route_key)?;
+        let route_key = Self::route_key(&req.spec.projection_id);
+        let (shard, newly_pinned) = self.router.pin_key_healthy_with_status(&route_key)?;
         match create_on_shard(&shard, req) {
             Ok(proj) => Ok(proj),
             Err(cause) => Err(self.reconcile_failed_create(
                 &shard,
                 &req.spec.projection_id,
-                route_key,
+                &route_key,
                 newly_pinned,
                 cause,
             )),
@@ -159,16 +164,15 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
             ProjectionRpcReq::Delete(req) => {
                 req.validate()?;
                 let _guard = self.mutation_lock.lock();
-                let shard = self.shard_for_projection(&req.projection_id)?;
+                let route_key = Self::route_key(&req.projection_id);
+                let shard = self.router.shard_for_key_healthy(&route_key)?;
                 match Self::store_for_shard(&shard).delete_projection(&req) {
                     Ok(()) => {
-                        self.router
-                            .unpin_key(req.projection_id.as_str().as_bytes())?;
+                        self.router.unpin_key(&route_key)?;
                         Ok(ProjectionRpcResp::Unit)
                     }
                     Err(Error::NotFound) => {
-                        self.router
-                            .unpin_key(req.projection_id.as_str().as_bytes())?;
+                        self.router.unpin_key(&route_key)?;
                         Err(Error::NotFound)
                     }
                     Err(err) => Err(err),
@@ -181,15 +185,39 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::microstore_routing::{MicroStoreBlockRouter, MicroStoreBlockRouterConfig};
     use contracts::{
+        block::{BlockAdmin, SECTOR_BYTES, VolumeId},
         branch::{BranchId, BranchScope, CreateBranchReq, MergeBranchReq, MergeStrategy},
         containers::UploadActivity,
-        unified_view::{MountProjectionSpec, ProjectionMode, ProjectionRbacScope},
+        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+        routing::{OwnerEpoch, ShardId},
+        unified_view::{
+            DeleteProjectionReq, MountProjectionSpec, ProjectionMode, ProjectionRbacScope,
+        },
     };
     use model::DatasetId;
     use placement::MediaClass;
-    use pool::{DiskSpec, MicroStoreConfig};
+    use pool::{DiskSpec, MicroStoreConfig, microstore::projection_route_key};
+    use replication::{
+        DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+        ReplicaApplier,
+    };
+    use std::{sync::Barrier, time::Duration};
     use tempfile::TempDir;
+
+    const ROUTE_KV_PREFIX: &[u8] = b"\x80pool/microstore/route/v1/";
+
+    fn count_prefix_keys(router: &MicroStoreRouter, prefix: &[u8]) -> Result<usize> {
+        let mut total = 0usize;
+        for shard in router.shards().iter() {
+            let snap = shard.snapshot()?;
+            total += snap
+                .scan_prefix_iter(prefix, volume::tree::MAX_SCAN)
+                .count();
+        }
+        Ok(total)
+    }
 
     type ErrorFactory = fn() -> Error;
 
@@ -341,8 +369,9 @@ mod tests {
                 .create_projection_with(&req, |_shard, _req| Err(make_err()))
                 .expect_err("definite failure must propagate");
             assert_eq!(err.kind(), make_err().kind());
+            let rk = projection_route_key(id.as_bytes());
             assert!(
-                !env.router.is_key_pinned(id.as_bytes()),
+                !env.router.is_key_pinned(&rk),
                 "pin for {id} must be removed on definite rejection"
             );
             assert_eq!(env.router.pinned_route_count(), baseline_pins);
@@ -351,8 +380,9 @@ mod tests {
         // 2. Real ProjectionStore definite rejection (CowBranchOverlay with non-active branch)
         //    through ProjectionRpcHandler::handle leaves no orphan pin.
         let cow_id = "proj-fail-inactive-branch";
+        let cow_rk = projection_route_key(cow_id.as_bytes());
         let branch_id = BranchId::parse("archived-branch")?;
-        let target_shard = env.router.shard_for_key_healthy(cow_id.as_bytes())?;
+        let target_shard = env.router.shard_for_key_healthy(&cow_rk)?;
         let branches = target_shard.branch_store();
         branches.create_branch(&CreateBranchReq {
             branch_id: branch_id.clone(),
@@ -379,16 +409,24 @@ mod tests {
             .handle(ProjectionRpcReq::Create(Box::new(cow_req)))
             .expect_err("inactive branch must fail create");
         assert!(matches!(err, Error::Conflict(_)));
-        assert!(!env.router.is_key_pinned(cow_id.as_bytes()));
+        assert!(!env.router.is_key_pinned(&cow_rk));
         assert_eq!(env.router.pinned_route_count(), baseline_pins);
+        assert_eq!(
+            count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?,
+            baseline_pins
+        );
 
         // 3. Reopen router from disk and confirm zero orphan pins persisted.
         let (_dir, reopened) = env.reopen_router()?;
         for (id, _) in cases {
-            assert!(!reopened.is_key_pinned(id.as_bytes()));
+            assert!(!reopened.is_key_pinned(&projection_route_key(id.as_bytes())));
         }
-        assert!(!reopened.is_key_pinned(cow_id.as_bytes()));
+        assert!(!reopened.is_key_pinned(&cow_rk));
         assert_eq!(reopened.pinned_route_count(), baseline_pins);
+        assert_eq!(
+            count_prefix_keys(&reopened, ROUTE_KV_PREFIX)?,
+            baseline_pins
+        );
         Ok(())
     }
 
@@ -416,7 +454,8 @@ mod tests {
                 .expect_err("unknown error must propagate");
             assert_eq!(err.kind(), make_err().kind());
             assert!(
-                env.router.is_key_pinned(id.as_bytes()),
+                env.router
+                    .is_key_pinned(&projection_route_key(id.as_bytes())),
                 "pin for {id} must be preserved on indeterminate outcome"
             );
         }
@@ -432,11 +471,15 @@ mod tests {
             })
             .expect_err("injected conflict must propagate");
         assert!(matches!(err, Error::Conflict(_)));
-        assert!(env.router.is_key_pinned(committed_id.as_bytes()));
+        assert!(
+            env.router
+                .is_key_pinned(&projection_route_key(committed_id.as_bytes()))
+        );
 
         // 3. Pre-existing pin (`newly_pinned == false`) is never removed even on definite rejection.
         let existing_id = "proj-existing-pin";
-        let _ = env.router.pin_key_healthy(existing_id.as_bytes())?;
+        let existing_rk = projection_route_key(existing_id.as_bytes());
+        let _ = env.router.pin_key_healthy(&existing_rk)?;
         let existing_req = make_create_req(existing_id, ProjectionMode::ReadOnly);
         let err = env
             .rpc
@@ -445,15 +488,15 @@ mod tests {
             })
             .expect_err("definite rejection must propagate");
         assert!(matches!(err, Error::InvalidArgument(_)));
-        assert!(env.router.is_key_pinned(existing_id.as_bytes()));
+        assert!(env.router.is_key_pinned(&existing_rk));
 
         // 4. Reopen router from disk and confirm all preserved pins survive restart.
         let (_dir, reopened) = env.reopen_router()?;
         for (id, _) in unknown_cases {
-            assert!(reopened.is_key_pinned(id.as_bytes()));
+            assert!(reopened.is_key_pinned(&projection_route_key(id.as_bytes())));
         }
-        assert!(reopened.is_key_pinned(committed_id.as_bytes()));
-        assert!(reopened.is_key_pinned(existing_id.as_bytes()));
+        assert!(reopened.is_key_pinned(&projection_route_key(committed_id.as_bytes())));
+        assert!(reopened.is_key_pinned(&existing_rk));
         Ok(())
     }
 
@@ -473,7 +516,513 @@ mod tests {
             matches!(err, Error::OutcomeUnknown(_)),
             "expected OutcomeUnknown when unpin fails, got {err:?}"
         );
-        assert!(env.router.is_key_pinned(id.as_bytes()));
+        assert!(
+            env.router
+                .is_key_pinned(&projection_route_key(id.as_bytes()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_projection_create_preserves_concurrent_block_route_and_backfills_legacy_projections()
+    -> Result<()> {
+        let env = TestEnv::open(4)?;
+        let block_router = Arc::new(MicroStoreBlockRouter::new(
+            Arc::clone(&env.router),
+            MicroStoreBlockRouterConfig {
+                pool_id: [0x11; 16],
+                cold: None,
+                standalone_attachment_recovery: false,
+            },
+        ));
+
+        // 16-byte ID that is both a valid ProjectionId and a raw 16-byte block VolumeId.
+        const SHARED_ID: &str = "shared-vol-id-16";
+        let vol_bytes: [u8; 16] = SHARED_ID.as_bytes().try_into().expect("16-byte shared id");
+        let vol_id = VolumeId(vol_bytes);
+        let proj_rk = projection_route_key(SHARED_ID.as_bytes());
+        let stripe_admin = block_router.stripe_admin(ShardId(1));
+
+        // Interleave a concurrent block create on another thread AFTER the failing projection
+        // create reserves its route pin and BEFORE rollback unpins it.
+        let start_block = Arc::new(Barrier::new(2));
+        let block_done = Arc::new(Barrier::new(2));
+        let start_b = Arc::clone(&start_block);
+        let done_b = Arc::clone(&block_done);
+        let admin_b = Arc::clone(&stripe_admin);
+        let block_thread = std::thread::spawn(move || -> Result<()> {
+            start_b.wait();
+            admin_b.create(vol_id, OwnerEpoch(1), (SECTOR_BYTES * 8) as u64)?;
+            done_b.wait();
+            Ok(())
+        });
+
+        let proj_req = make_create_req(SHARED_ID, ProjectionMode::ReadOnly);
+        let err = env
+            .rpc
+            .create_projection_with(&proj_req, |_shard, _req| {
+                start_block.wait();
+                block_done.wait();
+                Err(Error::Conflict(
+                    "injected definite projection failure".into(),
+                ))
+            })
+            .expect_err("definite projection failure must propagate");
+        assert!(matches!(err, Error::Conflict(_)));
+        block_thread.join().expect("block thread must not panic")?;
+
+        // Rollback removed only the projection route; the concurrent block route stays pinned.
+        assert!(!env.router.is_key_pinned(&proj_rk));
+        assert!(env.router.is_key_pinned(&vol_id.0));
+        let proj_rendezvous = env.router.shard_for_key_healthy(&proj_rk)?.shard_id;
+        let block_owner_shard = block_router.shard_for_volume(vol_id)?;
+        let block_owner_id = block_owner_shard.shard_id;
+        assert!(block_router.get_volume(Some(ShardId(1)), vol_id)?.is_some());
+
+        // Fencing the block's owning shard must fail closed instead of falling through to
+        // rendezvous routing on a healthy sibling shard.
+        assert!(block_owner_shard.fence("simulated owner shard fault"));
+        assert!(
+            block_router.get_volume(Some(ShardId(1)), vol_id).is_err(),
+            "pinned block volume must fail closed when its owning shard is fenced"
+        );
+
+        // Also seed a legacy unpinned projection sharing the same 16-byte ID on a non-rendezvous
+        // healthy shard so reopen proves safe backfill without disturbing the block route.
+        let legacy_shard_id = (0..4u32)
+            .find(|&sid| sid != block_owner_id && sid != proj_rendezvous)
+            .expect("healthy non-rendezvous sibling shard");
+        let legacy_shard = env
+            .router
+            .shard_by_id(legacy_shard_id)
+            .expect("legacy projection shard");
+        let _ = AgentProjectionRpc::store_for_shard(&legacy_shard).create_projection(&proj_req)?;
+        assert!(!env.router.is_key_pinned(&proj_rk));
+
+        drop((legacy_shard, block_owner_shard, stripe_admin, block_router));
+        let (_dir, reopened) = env.reopen_router()?;
+        let reopened = Arc::new(reopened);
+
+        // Reopen preserves the block pin AND backfills the existing projection into its
+        // dedicated projection route keyspace on `legacy_shard_id`.
+        assert!(reopened.is_key_pinned(&vol_id.0));
+        assert_eq!(
+            reopened.shard_for_key_healthy(&vol_id.0)?.shard_id,
+            block_owner_id
+        );
+        assert!(reopened.is_key_pinned(&proj_rk));
+        assert_eq!(
+            reopened.shard_for_key_healthy(&proj_rk)?.shard_id,
+            legacy_shard_id
+        );
+
+        // Deleting the backfilled projection unpins only the projection route, never the block pin.
+        let shards_guard = reopened.shards();
+        let specs: Vec<(&pool::approval::Owner, usize)> =
+            shards_guard.iter().map(|s| (s.owner.as_ref(), 1)).collect();
+        let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(shards_guard);
+        let cat_dir = TempDir::new()?;
+        let cat_img = cat_dir.path().join("cat.img");
+        drop(pool::Pool::create_image(
+            &cat_img,
+            16 << 20,
+            volume::Limits::default(),
+        )?);
+        let cat_owner = Arc::new(pool::approval::Owner::open_for_serving(
+            std::slice::from_ref(&cat_img),
+            volume::Limits::default(),
+        )?);
+        let mut cat_workers = crate::lifecycle::ApprovalWorkers::start(&[(cat_owner.as_ref(), 1)])?;
+        let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+        let catalog = Catalog::open(
+            Arc::clone(&cat_owner),
+            Arc::clone(&reopened),
+            &cfg,
+            None,
+            Arc::new(NoUploads),
+        )?;
+        let reopened_rpc = AgentProjectionRpc::new(Arc::clone(&reopened), catalog);
+        let shared_pid = ProjectionId::parse(SHARED_ID)?;
+        match reopened_rpc.handle(ProjectionRpcReq::Get(shared_pid.clone()))? {
+            ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, shared_pid),
+            other => panic!("expected backfilled projection, got {other:?}"),
+        }
+        reopened_rpc.handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+            projection_id: shared_pid,
+        }))?;
+        assert!(!reopened.is_key_pinned(&proj_rk));
+        assert!(reopened.is_key_pinned(&vol_id.0));
+        assert_eq!(
+            reopened.shard_for_key_healthy(&vol_id.0)?.shard_id,
+            block_owner_id
+        );
+
+        let _ = workers.shutdown();
+        let _ = cat_workers.shutdown();
+        Ok(())
+    }
+
+    struct K4ReplReplica {
+        workers: Option<crate::lifecycle::ApprovalWorkers>,
+        rpc: AgentProjectionRpc,
+        router: Arc<MicroStoreRouter>,
+        state: Arc<ReplState>,
+        applier: Arc<ReplicaApplier>,
+        _cat_owner: Arc<pool::approval::Owner>,
+    }
+
+    impl K4ReplReplica {
+        fn open(
+            root: &std::path::Path,
+            tag: &str,
+            group: ReplicaGroupId,
+            replica_id: ReplicaId,
+            start_workers: bool,
+        ) -> Result<Self> {
+            let limits = volume::Limits::default();
+            let node_root = root.join(tag);
+            std::fs::create_dir_all(&node_root)?;
+            let cat_img = node_root.join("catalog.img");
+            if !cat_img.exists() {
+                drop(pool::Pool::create_image(
+                    &cat_img,
+                    16 << 20,
+                    limits.clone(),
+                )?);
+            }
+            let cat_owner = Arc::new(pool::approval::Owner::open_for_serving(
+                std::slice::from_ref(&cat_img),
+                limits.clone(),
+            )?);
+            let router = Arc::new(MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig {
+                    limits,
+                    ..MicroStoreConfig::default()
+                },
+                TestEnv::disk_specs(&node_root, 4),
+                16 << 20,
+                None,
+            )?);
+            assert_eq!(router.shards().len(), 4);
+            router.project_secondary_tails()?;
+            router.install_shard_replication_router();
+
+            let primary_shard = router.primary_shard();
+            let rt0 = primary_shard.owner.runtime().clone();
+            let state = Arc::new(primary_shard.repl_state());
+            let archive =
+                Arc::new(primary_shard.open_catchup_log(
+                    root.join(format!("clog-{tag}")),
+                    DEFAULT_MAX_CATCHUP_BYTES,
+                )?);
+            let applier = Arc::new(ReplicaApplier::new(
+                group,
+                replica_id,
+                rt0,
+                Arc::clone(&state),
+                archive,
+            )?);
+
+            let workers = if start_workers {
+                let shards_guard = router.shards();
+                let mut specs: Vec<(&pool::approval::Owner, usize)> =
+                    Vec::with_capacity(shards_guard.len() + 1);
+                specs.push((cat_owner.as_ref(), 1));
+                for s in shards_guard.iter() {
+                    specs.push((s.owner.as_ref(), 1));
+                }
+                let started = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+                drop(shards_guard);
+                Some(started)
+            } else {
+                let started = crate::lifecycle::ApprovalWorkers::start(&[(cat_owner.as_ref(), 1)])?;
+                Some(started)
+            };
+
+            let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+            let catalog = Catalog::open(
+                Arc::clone(&cat_owner),
+                Arc::clone(&router),
+                &cfg,
+                None,
+                Arc::new(NoUploads),
+            )?;
+            let rpc = AgentProjectionRpc::new(Arc::clone(&router), catalog);
+            Ok(Self {
+                workers,
+                rpc,
+                router,
+                state,
+                applier,
+                _cat_owner: cat_owner,
+            })
+        }
+
+        fn start_all_shard_workers(&mut self) -> Result<()> {
+            if let Some(mut w) = self.workers.take() {
+                let _ = w.shutdown();
+            }
+            let shards_guard = self.router.shards();
+            let mut specs: Vec<(&pool::approval::Owner, usize)> =
+                Vec::with_capacity(shards_guard.len() + 1);
+            specs.push((self._cat_owner.as_ref(), 1));
+            for s in shards_guard.iter() {
+                specs.push((s.owner.as_ref(), 1));
+            }
+            self.workers = Some(crate::lifecycle::ApprovalWorkers::start(&specs)?);
+            Ok(())
+        }
+
+        fn shutdown_workers(&mut self) {
+            if let Some(mut w) = self.workers.take() {
+                let _ = w.shutdown();
+            }
+        }
+    }
+
+    impl Drop for K4ReplReplica {
+        fn drop(&mut self) {
+            self.shutdown_workers();
+        }
+    }
+
+    #[test]
+    fn k4_primary_to_follower_failover_preserves_committed_projection_and_zero_residual_routes()
+    -> Result<()> {
+        let dir = TempDir::new()?;
+        let group = ReplicaGroupId([0x99; 16]);
+        let primary_id = ReplicaId([1; 16]);
+        let follower_id = ReplicaId([2; 16]);
+
+        let rejected_injected = "proj-k4-failover-reject-injected";
+        let rejected_branch = "proj-k4-failover-reject-branch";
+        let committed_indet = "proj-k4-failover-indet-commit";
+        let indet_pid = ProjectionId::parse(committed_indet)?;
+        let indet_rk = projection_route_key(committed_indet.as_bytes());
+
+        let owning_shard_id = {
+            let mut primary = K4ReplReplica::open(dir.path(), "primary", group, primary_id, true)?;
+            let mut follower =
+                K4ReplReplica::open(dir.path(), "follower", group, follower_id, false)?;
+
+            let peer = QuorumPeer {
+                replica: follower_id,
+                node: "follower".into(),
+                client: follower.applier.clone(),
+            };
+            let coord1 = QuorumCoordinator::new(
+                QuorumConfig::new(group, primary_id, AuthorityTerm(1)),
+                vec![peer],
+                Arc::clone(&primary.state),
+                primary.applier.replicated_log().clone(),
+            )?;
+            primary.applier.attach_coordinator(&coord1);
+            primary.router.attach_quorum_all(&coord1)?;
+            follower.router.set_all_follower_mode();
+
+            // 1. Follower write-fencing rejects projection creates and leaves zero route records.
+            let fenced_req = make_create_req("proj-k4-follower-fenced", ProjectionMode::ReadOnly);
+            assert!(matches!(
+                follower
+                    .rpc
+                    .handle(ProjectionRpcReq::Create(Box::new(fenced_req))),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(follower.router.pinned_route_count(), 0);
+            assert_eq!(count_prefix_keys(&follower.router, ROUTE_KV_PREFIX)?, 0);
+
+            // 2. Definite rejections on Primary (injected Conflict + real CowBranchOverlay
+            //    with inactive branch) reconcile their pins to exact zero residual route records.
+            let rej_req = make_create_req(rejected_injected, ProjectionMode::ReadOnly);
+            let err = primary
+                .rpc
+                .create_projection_with(&rej_req, |_shard, _req| {
+                    Err(Error::Conflict("injected definite rejection".into()))
+                })
+                .expect_err("definite rejection must propagate");
+            assert!(matches!(err, Error::Conflict(_)));
+
+            let archived_branch = BranchId::parse("k4-archived-branch")?;
+            let branch_target = primary
+                .router
+                .shard_for_key_healthy(&projection_route_key(rejected_branch.as_bytes()))?;
+            branch_target
+                .branch_store()
+                .create_branch(&CreateBranchReq {
+                    branch_id: archived_branch.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Namespace("k4-failover".into()),
+                    as_of: None,
+                })?;
+            branch_target.branch_store().merge_branch(&MergeBranchReq {
+                source_branch: archived_branch.clone(),
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::FastForward,
+            })?;
+            let cow_req = make_create_req(
+                rejected_branch,
+                ProjectionMode::CowBranchOverlay {
+                    branch_id: archived_branch,
+                },
+            );
+            assert!(matches!(
+                primary
+                    .rpc
+                    .handle(ProjectionRpcReq::Create(Box::new(cow_req))),
+                Err(Error::Conflict(_))
+            ));
+
+            assert_eq!(primary.router.pinned_route_count(), 0);
+            assert_eq!(count_prefix_keys(&primary.router, ROUTE_KV_PREFIX)?, 0);
+            assert_eq!(
+                count_prefix_keys(&primary.router, pool::projection::PROJ_PREFIX)?,
+                0
+            );
+
+            // 3. Indeterminate catalog outcome AFTER the projection commits on Primary preserves
+            //    its route pin and replicates the committed projection to the Follower.
+            let indet_req = make_create_req(committed_indet, ProjectionMode::ReadOnly);
+            let err = primary
+                .rpc
+                .create_projection_with(&indet_req, |shard, req| {
+                    let _ = AgentProjectionRpc::store_for_shard(shard).create_projection(req)?;
+                    Err(Error::OutcomeUnknown(
+                        "post-commit acknowledgement lost".into(),
+                    ))
+                })
+                .expect_err("indeterminate outcome must propagate");
+            assert!(matches!(err, Error::OutcomeUnknown(_)));
+            assert!(primary.router.is_key_pinned(&indet_rk));
+            let owner_id = primary.rpc.shard_for_projection(&indet_pid)?.shard_id;
+            assert_eq!(primary.router.pinned_route_count(), 1);
+            assert_eq!(count_prefix_keys(&primary.router, ROUTE_KV_PREFIX)?, 1);
+
+            // Advance leader_commit on every shard so the Follower projects all Term-1 writes.
+            for shard in primary.router.shards().iter() {
+                shard.owner.runtime().read_fence()?;
+            }
+
+            // 4. Live Primary -> Follower failover to Term 2.
+            let (_, final_order) =
+                coord1.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
+            let _ = primary.router.demote_all_shards_to_follower();
+            primary.shutdown_workers();
+            coord1.shutdown();
+
+            let promoted_order = follower
+                .applier
+                .promote_to_term(AuthorityTerm(2), final_order)?;
+            assert!(promoted_order >= final_order);
+            let old_primary_peer = QuorumPeer {
+                replica: primary_id,
+                node: "old-primary".into(),
+                client: primary.applier.clone(),
+            };
+            let coord2 = follower.applier.assume_leadership(
+                QuorumConfig::new(group, follower_id, AuthorityTerm(2)),
+                vec![old_primary_peer],
+            )?;
+            follower.applier.attach_coordinator(&coord2);
+            let _ = follower.router.replace_quorum_all(&coord2);
+            follower.start_all_shard_workers()?;
+
+            // Old Primary is fenced at Term 2.
+            assert!(matches!(
+                primary
+                    .rpc
+                    .handle(ProjectionRpcReq::Create(Box::new(make_create_req(
+                        "proj-k4-stale-primary",
+                        ProjectionMode::ReadOnly,
+                    )))),
+                Err(Error::Conflict(_))
+            ));
+
+            // Promoted Follower has zero residual route records for rejected projections and
+            // reaches the committed projection on its owning shard.
+            for rejected in [rejected_injected, rejected_branch] {
+                assert!(
+                    !follower
+                        .router
+                        .is_key_pinned(&projection_route_key(rejected.as_bytes()))
+                );
+                assert!(matches!(
+                    follower
+                        .rpc
+                        .handle(ProjectionRpcReq::Get(ProjectionId::parse(rejected)?))?,
+                    ProjectionRpcResp::Get(None)
+                ));
+            }
+            assert_eq!(count_prefix_keys(&follower.router, ROUTE_KV_PREFIX)?, 0);
+            assert_eq!(
+                follower.rpc.shard_for_projection(&indet_pid)?.shard_id,
+                owner_id
+            );
+            match follower
+                .rpc
+                .handle(ProjectionRpcReq::Get(indet_pid.clone()))?
+            {
+                ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, indet_pid),
+                other => panic!("expected committed projection after failover, got {other:?}"),
+            }
+
+            follower.shutdown_workers();
+            coord2.shutdown();
+            owner_id
+        };
+
+        // 5. Restart the promoted Follower from disk: startup backfill pins only the committed
+        //    projection to its owning shard, with exact zero residual routes for rejected creates.
+        let mut restarted = K4ReplReplica::open(dir.path(), "follower", group, follower_id, true)?;
+        for rejected in [rejected_injected, rejected_branch] {
+            assert!(
+                !restarted
+                    .router
+                    .is_key_pinned(&projection_route_key(rejected.as_bytes()))
+            );
+        }
+        assert!(restarted.router.is_key_pinned(&indet_rk));
+        assert_eq!(restarted.router.pinned_route_count(), 1);
+        assert_eq!(count_prefix_keys(&restarted.router, ROUTE_KV_PREFIX)?, 1);
+        assert_eq!(
+            restarted.rpc.shard_for_projection(&indet_pid)?.shard_id,
+            owning_shard_id
+        );
+        match restarted
+            .rpc
+            .handle(ProjectionRpcReq::Get(indet_pid.clone()))?
+        {
+            ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, indet_pid),
+            other => panic!("expected committed projection after restart, got {other:?}"),
+        }
+
+        // Deleting the committed projection on the promoted Follower leaves exact zero residual
+        // route and projection KV records across all K=4 shards.
+        restarted
+            .rpc
+            .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
+                projection_id: indet_pid,
+            }))?;
+        assert_eq!(restarted.router.pinned_route_count(), 0);
+        assert_eq!(count_prefix_keys(&restarted.router, ROUTE_KV_PREFIX)?, 0);
+        assert_eq!(
+            count_prefix_keys(&restarted.router, pool::projection::PROJ_PREFIX)?,
+            0
+        );
+        assert_eq!(
+            count_prefix_keys(&restarted.router, pool::projection::PROJ_INODE_PREFIX)?,
+            0
+        );
+        restarted.shutdown_workers();
+        drop(restarted);
+
+        let final_reopen = K4ReplReplica::open(dir.path(), "follower", group, follower_id, false)?;
+        assert_eq!(final_reopen.router.pinned_route_count(), 0);
+        assert_eq!(count_prefix_keys(&final_reopen.router, ROUTE_KV_PREFIX)?, 0);
+        assert_eq!(
+            count_prefix_keys(&final_reopen.router, pool::projection::PROJ_PREFIX)?,
+            0
+        );
         Ok(())
     }
 }

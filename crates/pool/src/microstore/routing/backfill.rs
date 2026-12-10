@@ -4,7 +4,8 @@
 use super::{
     MAX_PINNED_ROUTES, MAX_ROUTE_KEY_BYTES, ROUTE_COMMIT_WAIT, RouterTopology, SHARD_SELF_KEY,
     SQS_ROUTE_KEY_PREFIX, dataset_route_kv_key, decode_route_entry, encode_route_entry,
-    ensure_route_store_writable, key_route_kv_key, load_persisted_routes, read_persisted_shard_id,
+    ensure_route_store_writable, key_route_kv_key, load_persisted_routes, projection_route_key,
+    read_persisted_shard_id,
 };
 use crate::microstore::MicroStoreShard;
 use contracts::storage::TABLE_KEY_PREFIX;
@@ -261,8 +262,16 @@ fn discover_shard_keys(
     let proj_prefix = crate::projection::keys::PROJ_PREFIX;
     for entry in crate::scan::scan_prefix_paged(snap, proj_prefix) {
         let (key, _) = entry?;
-        if let Some(suffix) = key.strip_prefix(proj_prefix) {
-            record_key_pin(suffix.to_vec(), shard_id, current, discovered, budget)?;
+        if let Some(suffix) = key.strip_prefix(proj_prefix)
+            && !suffix.is_empty()
+        {
+            record_key_pin(
+                projection_route_key(suffix),
+                shard_id,
+                current,
+                discovered,
+                budget,
+            )?;
         }
     }
 
