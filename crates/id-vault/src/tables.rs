@@ -8,7 +8,7 @@ use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
     KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
     PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
-    TablePort,
+    TablePort, TransactWriteAction, TransactWriteReq,
     platform_specs::{
         IDP_DIRECTORY_TABLE, IDP_OIDC_TABLE, IDP_TOKENS_TABLE, VAULT_KMS_AUDIT_TABLE,
         VAULT_SECRETS_TABLE, idp_directory_spec, idp_oidc_spec, idp_tokens_spec,
@@ -105,12 +105,7 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(Error::backend)?;
-        let mut item = BTreeMap::new();
-        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
-        item.insert("payload".to_owned(), AttributeValue::S(json));
-        extra(&mut item);
+        let item = encode_json_item(pk, sk, value, extra)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -130,12 +125,7 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(Error::backend)?;
-        let mut item = BTreeMap::new();
-        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
-        item.insert("payload".to_owned(), AttributeValue::S(json));
-        extra(&mut item);
+        let item = encode_json_item(pk, sk, value, extra)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -160,12 +150,7 @@ impl VaultStore {
         condition: ConditionExpr,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(Error::backend)?;
-        let mut item = BTreeMap::new();
-        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
-        item.insert("payload".to_owned(), AttributeValue::S(json));
-        extra(&mut item);
+        let item = encode_json_item(pk, sk, value, extra)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -174,6 +159,16 @@ impl VaultStore {
         };
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         self.table.put_item(&req)?;
+        Ok(())
+    }
+
+    pub fn transact_write(&self, items: Vec<TransactWriteAction>) -> Result<()> {
+        let req = TransactWriteReq {
+            client_request_token: None,
+            items,
+        };
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+        self.table.transact_write(&req)?;
         Ok(())
     }
 
@@ -364,6 +359,22 @@ impl VaultStore {
         }
         Ok(all)
     }
+}
+
+/// Encode a `(pk, sk, payload)` platform table [`Item`] with optional extra attributes.
+pub(crate) fn encode_json_item<T: Serialize>(
+    pk: &str,
+    sk: &str,
+    value: &T,
+    extra: impl FnOnce(&mut Item),
+) -> Result<Item> {
+    let json = serde_json::to_string(value).map_err(Error::backend)?;
+    let mut item = BTreeMap::new();
+    item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
+    item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
+    item.insert("payload".to_owned(), AttributeValue::S(json));
+    extra(&mut item);
+    Ok(item)
 }
 
 /// Extract and deserialize the JSON `payload` string attribute from a table [`Item`].
