@@ -7,12 +7,11 @@ use auth::{
         boxed_reply,
         front_door::{CsrfOriginGuard, FrontDoorTransport, ParsedAuthorization},
         is_dav_path, quarantine_denial,
-        role_session::RoleSessionResolver,
+        role_session::{CachedRoleSession, RoleSessionResolver},
         text_plain_response,
     },
     webdav::{Context as DavContext, Permissions, Reply as DavReply, Service as DavService},
 };
-use contracts::authz::Principal;
 use gateway_kit::security::SecuritySyncTracker;
 use http::{StatusCode, header};
 use hyper::{Request, body::Incoming};
@@ -106,13 +105,13 @@ impl WebdavRoleGateway {
             .await?
             .ok_or(Error::Unauthorized)?;
 
+        let owner = session.principal_id.clone();
         let permissions = Arc::new(RoleWebdavPermissions {
             authority: Arc::clone(self.roles.authority()),
-            principal: session.principal,
+            session,
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
         });
-        let owner = session.principal_id;
         let origin = self.origin_guard.public_origin().to_owned();
         self.dav
             .handle(
@@ -130,7 +129,7 @@ impl WebdavRoleGateway {
 
 struct RoleWebdavPermissions {
     authority: Arc<auth::Authority>,
-    principal: Principal,
+    session: Arc<CachedRoleSession>,
     source_ip: Option<IpAddr>,
     secure_transport: Option<bool>,
 }
@@ -144,7 +143,7 @@ impl Permissions for RoleWebdavPermissions {
         req.secure_transport = self.secure_transport;
         self.authority
             .authorizer()
-            .authorize(&self.principal, &req)
+            .authorize(&self.session.principal, &req)
             .is_ok_and(|d| d.is_allow())
     }
 
@@ -162,12 +161,12 @@ impl Permissions for RoleWebdavPermissions {
             r2.secure_transport = self.secure_transport;
             self.authority
                 .authorizer()
-                .authorize(&self.principal, &r1)
+                .authorize(&self.session.principal, &r1)
                 .is_ok_and(|d| d.is_allow())
                 && self
                     .authority
                     .authorizer()
-                    .authorize(&self.principal, &r2)
+                    .authorize(&self.session.principal, &r2)
                     .is_ok_and(|d| d.is_allow())
         })
     }
