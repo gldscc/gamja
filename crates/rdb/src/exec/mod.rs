@@ -12,8 +12,7 @@ pub(crate) use projection::{empty_result, eval_projection_row, table_eval_column
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableMeta},
     mvcc::{
-        BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, TxManager,
-        drain_outbox_for_store_durable,
+        BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, OutboxDelivery, TxManager,
     },
     sql::{Statement, parse_sql},
     storage::{RdbStoreRouter, branch_io::read_key, shard_key_for_database},
@@ -73,7 +72,7 @@ pub struct RdbEngine {
     pub(crate) catalog: Arc<RdbCatalog>,
     pub(crate) tx_manager: Arc<TxManager>,
     pub(crate) vector_indexes: Arc<VectorIndexRegistry>,
-    pub(crate) sqs: Option<Arc<dyn SqsPort>>,
+    pub(crate) outbox: Option<OutboxDelivery>,
     pub(crate) config: RdbConfig,
 }
 
@@ -110,6 +109,7 @@ impl RdbEngine {
         // `gamja-agent` nodes do not allocate local `TableId`s before `gamja-controller`
         // assigns cluster-authoritative IDs. Persisted `commit_seq` recovers immediately from
         // all mounted local shard stores so post-restart commits remain strictly monotonic.
+        let outbox = sqs.map(|sqs| OutboxDelivery::new(sqs, Arc::clone(&clock)));
         let tx_manager = Arc::new(TxManager::with_limits(
             config.max_active_txs,
             config.idle_in_transaction_timeout_ms,
@@ -127,7 +127,7 @@ impl RdbEngine {
             catalog,
             tx_manager,
             vector_indexes,
-            sqs,
+            outbox,
             config,
         })
     }
@@ -168,9 +168,10 @@ impl RdbEngine {
         Ok(pruned)
     }
 
-    /// Drain committed but undelivered SQS outbox records across all mounted shard stores.
+    /// Re-claim and deliver pending or lease-expired SQS outbox entries across all mounted shard
+    /// stores through the single [`OutboxDelivery`] authority.
     pub async fn drain_pending_outbox(&self) -> RdbResult<usize> {
-        let Some(sqs) = &self.sqs else {
+        let Some(delivery) = &self.outbox else {
             return Ok(0);
         };
         let mut total = 0usize;
@@ -179,8 +180,7 @@ impl RdbEngine {
                 .store_router
                 .durability_for_store(&store)
                 .map_err(RdbError::from_model_error)?;
-            total +=
-                drain_outbox_for_store_durable(&store, durability.as_ref(), sqs.as_ref()).await?;
+            total += delivery.drain_store(&store, durability.as_ref()).await?;
         }
         Ok(total)
     }
@@ -327,7 +327,7 @@ impl RdbEngine {
                         .commit(
                             tx_id,
                             self.slab.as_ref(),
-                            self.sqs.as_ref(),
+                            self.outbox.as_ref(),
                             &self.vector_indexes,
                         )
                         .await?;
@@ -496,7 +496,7 @@ impl RdbPort for RdbEngine {
                 .commit(
                     tx_id,
                     self.slab.as_ref(),
-                    self.sqs.as_ref(),
+                    self.outbox.as_ref(),
                     &self.vector_indexes,
                 )
                 .await?;

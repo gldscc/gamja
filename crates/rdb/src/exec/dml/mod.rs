@@ -522,7 +522,7 @@ impl RdbEngine {
                         .commit(
                             tx_id,
                             self.slab.as_ref(),
-                            self.sqs.as_ref(),
+                            self.outbox.as_ref(),
                             &self.vector_indexes,
                         )
                         .await?;

@@ -257,11 +257,11 @@ impl RdbEngine {
             if let Some(tx_id) = session.tx_id {
                 self.stage_outbox_in_tx(tx_id, outbox_collected)?;
             } else {
-                let sqs = self.sqs.as_ref().ok_or_else(|| {
+                let delivery = self.outbox.as_ref().ok_or_else(|| {
                     RdbError::feature_not_supported("aws_sqs extension requires SqsPort wiring")
                 })?;
                 for msg in &outbox_collected {
-                    crate::mvcc::dispatch_outbox_message(sqs.as_ref(), msg).await?;
+                    delivery.send_autocommit(msg).await?;
                 }
             }
         }
