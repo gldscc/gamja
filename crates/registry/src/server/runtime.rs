@@ -1,86 +1,80 @@
 use super::*;
+use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
 impl Gateway {
+    /// Serve OCI v2 + ECR as HTTP/2 (`h2`, [`Http2Tuning::streaming`]) + HTTP/1.1 over the
+    /// hot-reloadable cluster mTLS slot (`PeerRole::Edge` allowlist) until `shutdown`
+    /// resolves. Admission, deadlines and permits are scoped per HTTP request/stream, so one
+    /// pooled HTTP/2 connection multiplexes concurrent requests safely. Without cluster PKI
+    /// (`tls = None`) only loopback binds are served.
+    ///
+    /// [`Http2Tuning::streaming`]: gateway_kit::http::Http2Tuning::streaming
     pub async fn serve(
         &self,
         listener: TcpListener,
+        tls: Option<ClusterTlsSlot>,
         shutdown: impl std::future::Future<Output = ()> + Send,
     ) -> DomainResult<()> {
-        let slots = Arc::new(Semaphore::new(self.state.config.max_connections));
-        let mut tasks = tokio::task::JoinSet::new();
-        let (stopping, _) = tokio::sync::watch::channel(false);
+        let timeout = self.state.config.request_timeout;
+        let server_cfg =
+            HttpServerConfig::streaming(self.state.config.max_connections, timeout, timeout)
+                .with_allowed_roles([PeerRole::Edge]);
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let gateway = self.clone();
+        let mut server = tokio::spawn(serve_api_http(
+            listener,
+            tls,
+            server_cfg,
+            stopping,
+            move |request, peer| {
+                let gateway = gateway.clone();
+                async move {
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    let peer = peer.map_or(std::net::IpAddr::from([0, 0, 0, 0]), |p| p.ip());
+                    gateway.handle(request, peer, deadline).await
+                }
+            },
+        ));
         tokio::pin!(shutdown);
         let mut cleanup = tokio::time::interval(Duration::from_secs(60));
         let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
-        loop {
+        let served = loop {
             tokio::select! {
-                _=&mut shutdown=>break,
-                _=cleanup.tick()=>{
-                    if maintenance.as_ref().is_some_and(|task|task.is_finished())&&let Some(task)=maintenance.take(){let _=task.await;}
-                    // Never queue background work behind foreground workers or stall accept.
-                    if maintenance.is_none()&&self.state.workers.available_permits()==self.state.config.storage_workers
-                        &&let Ok(permit)=self.state.workers.clone().try_acquire_owned(){
-                        let state=self.state.clone();
-                        maintenance=Some(tokio::task::spawn_blocking(move||{
-                            let _permit=permit;
-                            let state=state;
-                            let _=crate::upload::cleanup(&state,16).and_then(|_|crate::manifest::cleanup(&state,16));
-                        }));
-                    }
-                },
-                Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-                (socket, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < self.state.config.max_connections => {
-                    let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
-                    let gateway=self.clone();
-                    let mut stopping=stopping.subscribe();
-                    tasks.spawn(async move{
-                        let _permit=permit;
-                        let timeout=gateway.state.config.request_timeout;
-                        let deadline=tokio::time::Instant::now()+timeout;
-                        // One HTTP/1 request per connection; this owner survives response EOF.
-                        let lifetime = Arc::new(parking_lot::Mutex::new(None));
-                        let handler_lifetime=lifetime.clone();
-                        let service=service_fn(move|request|{
-                            let gateway=gateway.clone();
-                            let lifetime=handler_lifetime.clone();
-                            async move{Ok::<_,std::convert::Infallible>(gateway.handle(request,peer.ip(),deadline,lifetime).await)}
-                        });
-                        let mut builder=hyper::server::conn::http1::Builder::new();
-                        builder.keep_alive(false).max_headers(64).max_buf_size(64*1024).timer(TokioTimer::new()).header_read_timeout(timeout);
-                        let connection=builder.serve_connection(TokioIo::new(socket),service);
-                        tokio::pin!(connection);
-                        tokio::select! {
-                            _=tokio::time::sleep_until(deadline)=>{},
-                            result=&mut connection=>{let _=result;},
-                            _=stopping.changed()=>{
-                                connection.as_mut().graceful_shutdown();
-                                let _=tokio::time::timeout_at(deadline,&mut connection).await;
-                            },
-                        }
-                        drop(lifetime);
-                    });
-                }
+                _ = &mut shutdown => break None,
+                res = &mut server => break Some(res),
+                _ = cleanup.tick() => self.tick_maintenance(&mut maintenance).await,
             }
-        }
-        drop(listener);
-        let _ = stopping.send(true);
-        if tokio::time::timeout(self.state.config.request_timeout, async {
-            while tasks.join_next().await.is_some() {}
-        })
-        .await
-        .is_err()
-        {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-        }
+        };
+        let _ = stop.send(true);
+        let served = match served {
+            Some(res) => res,
+            None => server.await,
+        };
         if let Some(mut task) = maintenance
-            && tokio::time::timeout(self.state.config.request_timeout, &mut task)
-                .await
-                .is_err()
+            && tokio::time::timeout(timeout, &mut task).await.is_err()
         {
             task.abort();
         }
         // A started blocking job retains its worker permit; quiesce waits the actual work.
-        Ok(())
+        served.map_err(|_| model::Error::ResourceExhausted("registry listener failed".into()))?
+    }
+    async fn tick_maintenance(&self, maintenance: &mut Option<tokio::task::JoinHandle<()>>) {
+        if maintenance.as_ref().is_some_and(|task| task.is_finished())
+            && let Some(task) = maintenance.take()
+        {
+            let _ = task.await;
+        }
+        // Never queue background work behind foreground workers or stall accept.
+        if maintenance.is_none()
+            && self.state.workers.available_permits() == self.state.config.storage_workers
+            && let Ok(permit) = self.state.workers.clone().try_acquire_owned()
+        {
+            let state = self.state.clone();
+            *maintenance = Some(tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _ = crate::upload::cleanup(&state, 16)
+                    .and_then(|_| crate::manifest::cleanup(&state, 16));
+            }));
+        }
     }
     /// Call after listener shutdown; started blocking work retains its worker lease on cancellation.
     pub async fn quiesce(&self, timeout: Duration) -> DomainResult<()> {
@@ -110,13 +104,12 @@ impl Gateway {
         request: Request<Incoming>,
         peer: std::net::IpAddr,
         deadline: tokio::time::Instant,
-        lifetime: Arc<parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
     ) -> Reply {
         if self.state.is_closed() {
             return Error::busy().response();
         }
-        // HTTP/1 has one service future per accepted connection, so this FIFO has at most
-        // max_connections waiters. No application body is polled before acquiring the permit.
+        // One service future per HTTP request/stream: the FIFO is bounded by
+        // `max_connections * max_concurrent_streams` and no body is polled before admission.
         let permit =
             match tokio::time::timeout_at(deadline, self.state.requests.clone().acquire_owned())
                 .await
@@ -131,14 +124,14 @@ impl Gateway {
         if self.state.is_closed() {
             return Error::busy().response();
         }
-        *lifetime.lock() = Some(permit);
-        match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await {
-            Ok(Ok(reply)) => wire::hold(reply, lifetime),
-            Ok(Err(error)) => wire::hold(error.response(), lifetime),
-            Err(_) => wire::hold(
-                Error::new(408, "UNKNOWN", "registry request deadline exceeded").response(),
-                lifetime,
-            ),
-        }
+        // The admission permit lives until the response body is fully sent or the stream is
+        // reset; the deadline bounds the response body as well as routing.
+        let reply = match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(error)) => error.response(),
+            Err(_) => Error::new(408, "UNKNOWN", "registry request deadline exceeded").response(),
+        };
+        wire::hold(wire::with_deadline(reply, deadline), permit)
     }
 }

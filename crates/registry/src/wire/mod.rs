@@ -343,6 +343,49 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
     response
 }
 
+/// Response body bounded by the per-request deadline: once `deadline` passes the body fails
+/// with `TimedOut`, resetting only this HTTP/2 stream (or closing the HTTP/1.1 connection).
+struct DeadlineBody {
+    inner: Body,
+    expiry: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+impl hyper::body::Body for DeadlineBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        if std::future::Future::poll(self.expiry.as_mut(), cx).is_ready() {
+            return std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "registry request deadline exceeded",
+            ))));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+pub(crate) fn with_deadline(mut response: Reply, deadline: tokio::time::Instant) -> Reply {
+    let inner = std::mem::replace(
+        response.body_mut(),
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.body_mut() = DeadlineBody {
+        inner,
+        expiry: Box::pin(tokio::time::sleep_until(deadline)),
+    }
+    .boxed_unsync();
+    response
+}
+
 #[cfg(test)]
 mod error_tests {
     use super::Error;

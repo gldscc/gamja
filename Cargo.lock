@@ -4067,6 +4067,7 @@ dependencies = [
  "bytes",
  "contracts",
  "futures-util",
+ "gateway-kit",
  "getrandom 0.4.3",
  "http",
  "http-body-util",

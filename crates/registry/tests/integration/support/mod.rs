@@ -648,7 +648,7 @@ impl Running {
         let address = listener.local_addr().unwrap();
         let (stop, rx) = tokio::sync::oneshot::channel();
         let srv = gateway.clone();
-        let task = tokio::spawn(async move { srv.serve(listener, async { _ = rx.await }).await });
+        let task = tokio::spawn(async move { srv.serve(listener, None, async { _ = rx.await }).await });
         Self {
             gateway,
             tables,

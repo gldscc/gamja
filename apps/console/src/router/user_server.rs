@@ -11,6 +11,7 @@ use super::{
 use crate::{console_http::ConsoleHttpHandler, user_ops::UserOpsService};
 use auth::{Authority, http::HttpReply};
 use http::Request;
+use gateway_kit::http::ClusterTlsSlot;
 use hyper::body::Incoming;
 use model::Result;
 use std::{net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
@@ -22,6 +23,8 @@ pub struct UserRouterParams {
     pub user_ops: Arc<UserOpsService>,
     pub cfg: RouterConfig,
     pub drain_timeout: Duration,
+    /// Hot-reloadable cluster mTLS listener slot (`None`: loopback-only plaintext).
+    pub tls: Option<ClusterTlsSlot>,
 }
 
 pub async fn start_user_router(params: UserRouterParams) -> Result<ConsoleHttpServer> {
@@ -32,8 +35,9 @@ pub async fn start_user_router(params: UserRouterParams) -> Result<ConsoleHttpSe
         user_ops,
         cfg,
         drain_timeout,
+        tls,
     } = params;
-    serve_surface(bind, drain_timeout, move |_stopping| UserRouterState {
+    serve_surface(bind, tls, drain_timeout, move |_stopping| UserRouterState {
         authority,
         console_http,
         user_ops,
