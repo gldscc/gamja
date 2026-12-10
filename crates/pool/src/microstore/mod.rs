@@ -18,7 +18,7 @@ mod shard;
 mod tests;
 
 pub use provision::open_primary_shard_store;
-pub use routing::sqs_queue_route_key;
+pub use routing::{PROJECTION_ROUTE_MIGRATION_KEY, projection_route_key, sqs_queue_route_key};
 
 use crate::{
     Pool,

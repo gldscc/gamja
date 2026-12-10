@@ -116,7 +116,10 @@ impl ReplicationCluster {
             self.assume_secondary_lanes_leadership(req.new_term, primary_coord, &quorum_endpoints)?;
 
         // 4. Switch Runtime quorum on ALL shards `0..K-1` and flip to Primary.
-        self.install_primary_lanes(all_coords, Some(quorum_endpoints));
+        if let Err(error) = self.install_primary_lanes(all_coords, Some(quorum_endpoints)) {
+            self.fence_local_at_term(req.new_term)?;
+            return Err(error);
+        }
 
         Ok(PromoteTermReply {
             term: req.new_term,

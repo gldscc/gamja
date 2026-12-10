@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 
 mod backfill;
+mod migrate;
+
+pub use migrate::PROJECTION_ROUTE_MIGRATION_KEY;
 
 pub(crate) use backfill::{
     bootstrap_topology_and_routes, discover_unpinned_routes, persist_discovered_routes,
@@ -39,8 +42,20 @@ pub(super) const ROUTE_COMMIT_WAIT: Duration = Duration::from_secs(10);
 /// Prefix shared by SQS queue route keys (`b"SQS1\0" || blake3(queue_pk)[..8]`).
 pub(super) const SQS_ROUTE_KEY_PREFIX: &[u8; 5] = b"SQS1\0";
 
+/// Prefix shared by projection route keys (`b"\x82pool/proj/v1/id\0" || projection_id`).
+///
+/// The 17-byte non-ASCII prefix guarantees projection route keys are strictly longer than
+/// raw 4-byte RDB, 8-byte Table, 13-byte SQS, and 16-byte Block volume route keys while
+/// keeping every validated `ProjectionId` (`<= 128` bytes) within `MAX_ROUTE_KEY_BYTES` (`256`).
+pub(super) const PROJECTION_ROUTE_KEY_PREFIX: &[u8; 17] = b"\x82pool/proj/v1/id\0";
+
 /// Maximum number of durable route pins retained per node (bounded memory and KV footprint).
-pub(crate) const MAX_PINNED_ROUTES: usize = 65_536;
+///
+/// The pre-namespace bound was 65,536 pins. Every one of those pins could be a shared-width
+/// reservation that must retain its raw route and acquire a projection route. Budget for that
+/// worst-case doubling, including partially persisted migrations, under the same bound used for
+/// loading, recovery/backfill, and new pins.
+pub(crate) const MAX_PINNED_ROUTES: usize = 131_072;
 /// Maximum byte length of an arbitrary pinned route key.
 pub(crate) const MAX_ROUTE_KEY_BYTES: usize = 256;
 
@@ -53,6 +68,18 @@ pub fn sqs_queue_route_key(queue_pk: &[u8]) -> [u8; 13] {
     let mut out = [0u8; 13];
     out[..5].copy_from_slice(SQS_ROUTE_KEY_PREFIX);
     out[5..].copy_from_slice(&digest.as_bytes()[..8]);
+    out
+}
+
+/// Canonical MicroStore route key for a projection (`b"\x82pool/proj/v1/id\0" || projection_id`).
+///
+/// Isolates projection route pins and rollback unpins from raw-key consumers (block volumes,
+/// tables, RDBs, SQS) in [`MicroStoreRouter`]'s key route map and matches startup/expansion
+/// backfill in `discover_unpinned_routes`.
+pub fn projection_route_key(projection_id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PROJECTION_ROUTE_KEY_PREFIX.len() + projection_id.len());
+    out.extend_from_slice(PROJECTION_ROUTE_KEY_PREFIX);
+    out.extend_from_slice(projection_id);
     out
 }
 
@@ -359,20 +386,43 @@ impl MicroStoreRouter {
         Ok(target)
     }
 
-    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths.
+    /// Rebuild durable routes from every mounted shard's own `Store` after this node gains write
+    /// authority (Tier-1 Follower -> Primary promotion).
+    ///
+    /// Route pins are node-local, so a promoted Follower holds none of the old Primary's pins
+    /// while it already holds their replicated data. This re-runs the startup rebuild under
+    /// `route_lock`: persisted pins are reloaded, legacy raw projection pins migrated, and every
+    /// unpinned dataset/key backfill-pinned durably on the shard that owns its data, so committed
+    /// entities keep failing closed on their owning shard instead of drifting to rendezvous.
+    pub fn reconcile_routes(&self) -> Result<()> {
+        let _route_guard = self.lock_routes()?;
+        let shards = self.topology.load().shards.clone();
+        let rebuilt = backfill::rebuild_routes(shards)?;
+        self.topology.store(Arc::new(rebuilt));
+        Ok(())
+    }
+
+    /// Returns `true` if `key` currently has a durable route pin in the router topology.
+    pub fn is_key_pinned(&self, key: &[u8]) -> bool {
+        self.topology.load().key_routes.contains_key(key)
+    }
+
+    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths,
+    /// returning `(shard, newly_pinned)` so callers can distinguish a freshly persisted pin from
+    /// a pre-existing pin.
     ///
     /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
     /// `key` is pinned.
-    pub fn pin_key_healthy(&self, key: &[u8]) -> Result<Arc<MicroStoreShard>> {
+    pub fn pin_key_healthy_with_status(&self, key: &[u8]) -> Result<(Arc<MicroStoreShard>, bool)> {
         let current = self.topology.load();
         if current.key_routes.contains_key(key) {
-            return current.resolve_key_healthy(key);
+            return current.resolve_key_healthy(key).map(|shard| (shard, false));
         }
         let kv_key = key_route_kv_key(key)?;
         let _route_guard = self.lock_routes()?;
         let current = self.topology.load();
         if current.key_routes.contains_key(key) {
-            return current.resolve_key_healthy(key);
+            return current.resolve_key_healthy(key).map(|shard| (shard, false));
         }
         let target = current.resolve_key_healthy(key)?;
         if current.total_pins() >= MAX_PINNED_ROUTES {
@@ -389,7 +439,16 @@ impl MicroStoreRouter {
         let mut updated = (**current).clone();
         updated.key_routes.insert(key.to_vec(), target.shard_id);
         self.topology.store(Arc::new(updated));
-        Ok(target)
+        Ok((target, true))
+    }
+
+    /// Resolve and durably pin `key` to its assigned healthy [`MicroStoreShard`] for write paths.
+    ///
+    /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
+    /// `key` is pinned.
+    pub fn pin_key_healthy(&self, key: &[u8]) -> Result<Arc<MicroStoreShard>> {
+        self.pin_key_healthy_with_status(key)
+            .map(|(shard, _)| shard)
     }
 
     /// Remove a durable dataset route pin (e.g. after dataset retirement) with zero residual KV.
@@ -457,5 +516,296 @@ mod tests {
             decode_route_entry,
         );
         assert_rejects_legacy_json(|bytes| decode_route_entry(bytes).map(|_| ()));
+    }
+
+    #[test]
+    fn pin_key_healthy_with_status_distinguishes_new_and_existing_pins_across_reopen() -> Result<()>
+    {
+        use super::super::{DiskSpec, MicroStoreConfig};
+        use placement::MediaClass;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new()?;
+        let cap = 16 << 20;
+        let make_disks = || {
+            (0..4)
+                .map(|i| DiskSpec {
+                    disk_id: format!("disk-{i}"),
+                    control_path: tmp.path().join(format!("disk-{i}")),
+                    devices: Vec::new(),
+                    media_class: MediaClass::Nvme,
+                    shards_override: Some(1),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let key = b"proj-pin-status";
+        let expected_shard_id = {
+            let router = MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                make_disks(),
+                cap,
+                None,
+            )?;
+            assert!(!router.is_key_pinned(key));
+            assert_eq!(router.pinned_route_count(), 0);
+
+            let (shard1, newly_pinned_1) = router.pin_key_healthy_with_status(key)?;
+            assert!(newly_pinned_1);
+            assert!(router.is_key_pinned(key));
+            assert_eq!(router.pinned_route_count(), 1);
+
+            let (shard2, newly_pinned_2) = router.pin_key_healthy_with_status(key)?;
+            assert!(!newly_pinned_2);
+            assert_eq!(shard1.shard_id, shard2.shard_id);
+
+            router.unpin_key(key)?;
+            assert!(!router.is_key_pinned(key));
+            assert_eq!(router.pinned_route_count(), 0);
+
+            let (shard3, newly_pinned_3) = router.pin_key_healthy_with_status(key)?;
+            assert!(newly_pinned_3);
+            assert_eq!(shard3.shard_id, shard1.shard_id);
+            shard3.shard_id
+        };
+
+        {
+            let reopened = MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                make_disks(),
+                cap,
+                None,
+            )?;
+            assert!(reopened.is_key_pinned(key));
+            let (shard_after_reopen, newly_pinned_after_reopen) =
+                reopened.pin_key_healthy_with_status(key)?;
+            assert!(!newly_pinned_after_reopen);
+            assert_eq!(shard_after_reopen.shard_id, expected_shard_id);
+
+            reopened.unpin_key(key)?;
+            assert!(!reopened.is_key_pinned(key));
+        }
+
+        let reopened_after_unpin = MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            make_disks(),
+            cap,
+            None,
+        )?;
+        assert!(!reopened_after_unpin.is_key_pinned(key));
+        assert_eq!(reopened_after_unpin.pinned_route_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_route_key_is_disjoint_and_backfills_existing_projections_without_touching_raw_pins()
+    -> Result<()> {
+        use super::super::{DiskSpec, MicroStoreConfig};
+        use placement::MediaClass;
+        use tempfile::TempDir;
+
+        let shared_16b = b"shared-vol-id-16";
+        assert_eq!(shared_16b.len(), 16);
+        let proj_rk = projection_route_key(shared_16b);
+        assert_ne!(proj_rk.as_slice(), shared_16b);
+        assert!(proj_rk.len() > 16);
+        assert!(
+            projection_route_key(&[b'a'; contracts::unified_view::MAX_PROJECTION_ID_BYTES]).len()
+                <= MAX_ROUTE_KEY_BYTES
+        );
+
+        let tmp = TempDir::new()?;
+        let cap = 16 << 20;
+        let make_disks = || {
+            (0..4)
+                .map(|i| DiskSpec {
+                    disk_id: format!("disk-{i}"),
+                    control_path: tmp.path().join(format!("disk-{i}")),
+                    devices: Vec::new(),
+                    media_class: MediaClass::Nvme,
+                    shards_override: Some(1),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (proj_owner_id, raw_owner_id) = {
+            let router = MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                make_disks(),
+                cap,
+                None,
+            )?;
+            let rendezvous_proj = router.shard_for_key_healthy(&proj_rk)?.shard_id;
+            let non_rendezvous_proj = (rendezvous_proj + 1) % 4;
+            let proj_shard = router
+                .shard_by_id(non_rendezvous_proj)
+                .expect("non-rendezvous shard");
+
+            // Simulate a pre-existing projection persisted on `non_rendezvous_proj` and a
+            // same-bytes raw 16-byte block route pin in `key_routes`.
+            let mut proj_kv = crate::projection::keys::PROJ_PREFIX.to_vec();
+            proj_kv.extend_from_slice(shared_16b);
+            proj_shard
+                .store
+                .commit_kv_ops(&[KvOp::Put(&proj_kv, b"legacy-proj")], ROUTE_COMMIT_WAIT)?;
+            let raw_shard = router.pin_key_healthy(shared_16b)?;
+            assert!(!router.is_key_pinned(&proj_rk));
+            (non_rendezvous_proj, raw_shard.shard_id)
+        };
+
+        // Reopen: startup backfill pins the dedicated projection route to its owning shard while
+        // preserving the raw 16-byte block route pin untouched.
+        let reopened = MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            make_disks(),
+            cap,
+            None,
+        )?;
+        assert!(reopened.is_key_pinned(&proj_rk));
+        assert_eq!(
+            reopened.shard_for_key_healthy(&proj_rk)?.shard_id,
+            proj_owner_id
+        );
+        assert!(reopened.is_key_pinned(shared_16b));
+        assert_eq!(
+            reopened.shard_for_key_healthy(shared_16b)?.shard_id,
+            raw_owner_id
+        );
+
+        // Unpinning the projection route never removes the raw 16-byte route pin.
+        reopened.unpin_key(&proj_rk)?;
+        assert!(!reopened.is_key_pinned(&proj_rk));
+        assert!(reopened.is_key_pinned(shared_16b));
+        assert_eq!(
+            reopened.shard_for_key_healthy(shared_16b)?.shard_id,
+            raw_owner_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_shared_width_routes_at_old_capacity_migrate_and_reopen_at_new_capacity() -> Result<()>
+    {
+        use super::super::{DiskSpec, MicroStoreConfig};
+        use contracts::unified_view::{
+            CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
+            ProjectionRbacScope, ProjectionSource,
+        };
+        use placement::MediaClass;
+        use tempfile::TempDir;
+
+        const LEGACY_CAPACITY: usize = 65_536;
+        const SHARDS: usize = 4;
+        const PINS_PER_SHARD: usize = LEGACY_CAPACITY / SHARDS;
+        let tmp = TempDir::new()?;
+        let open = || {
+            MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                (0..SHARDS)
+                    .map(|i| DiskSpec {
+                        disk_id: format!("disk-{i}"),
+                        control_path: tmp.path().join(format!("disk-{i}")),
+                        devices: Vec::new(),
+                        media_class: MediaClass::Nvme,
+                        shards_override: Some(1),
+                    })
+                    .collect(),
+                64 << 20,
+                None,
+            )
+        };
+        // Every legacy pin is a valid 8-byte projection ID and a possible raw table reservation.
+        // Seed the historical durable layout directly in bounded batches instead of cloning the
+        // growing immutable route map for each pin.
+        let raw_id = |i: usize| format!("p{i:07}");
+        {
+            let router = open()?;
+            for shard in router.shards().iter() {
+                let first = shard.shard_id as usize * PINS_PER_SHARD;
+                let entry = encode_route_entry(shard.shard_id)?;
+                for start in (first..first + PINS_PER_SHARD).step_by(256) {
+                    let keys = (start..start + 256)
+                        .map(|i| key_route_kv_key(raw_id(i).as_bytes()))
+                        .collect::<Result<Vec<_>>>()?;
+                    let ops = keys
+                        .iter()
+                        .map(|key| KvOp::Put(key, &entry))
+                        .collect::<Vec<_>>();
+                    shard.store.commit_kv_ops(&ops, ROUTE_COMMIT_WAIT)?;
+                }
+                // The first reservation on each shard has committed projection-only metadata;
+                // the remaining ones have indeterminate ownership.
+                let projection_id = ProjectionId::parse(raw_id(first))?;
+                shard
+                    .pool()
+                    .projection_store()
+                    .create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+                        export_path: format!("/exports/{projection_id}"),
+                        projection_id,
+                        source: ProjectionSource::OciRepositoryTag {
+                            repository: "repo/app".into(),
+                            reference: "v1".into(),
+                        },
+                        mode: ProjectionMode::ReadOnly,
+                        rbac: ProjectionRbacScope {
+                            owner_principal: "root".into(),
+                            allowed_principals: Vec::new(),
+                            allow_read_roles: Vec::new(),
+                            allow_write_roles: Vec::new(),
+                            read_only_for_non_owners: true,
+                        },
+                        entries: Vec::new(),
+                    }))?;
+                shard.store.commit_kv_ops(
+                    &[KvOp::Delete(PROJECTION_ROUTE_MIGRATION_KEY)],
+                    ROUTE_COMMIT_WAIT,
+                )?;
+            }
+        }
+
+        // The first boot migrates, and the second loads the expanded durable table without
+        // needing any migration. Neither may lose or reroute a single reservation.
+        for _ in 0..2 {
+            let router = open()?;
+            assert_eq!(router.pinned_route_count(), LEGACY_CAPACITY * 2);
+            assert_eq!(router.pinned_route_count(), MAX_PINNED_ROUTES);
+            let topology = router.topology.load();
+            for i in 0..LEGACY_CAPACITY {
+                let raw = raw_id(i);
+                let expected = (i / PINS_PER_SHARD) as u32;
+                assert_eq!(topology.key_routes.get(raw.as_bytes()), Some(&expected));
+                assert_eq!(
+                    topology
+                        .key_routes
+                        .get(&projection_route_key(raw.as_bytes())),
+                    Some(&expected)
+                );
+            }
+            for shard in router.shards().iter() {
+                let snapshot = shard.store.snapshot()?;
+                assert_eq!(
+                    snapshot.get_with(PROJECTION_ROUTE_MIGRATION_KEY, decode_route_entry)?,
+                    Some(shard.shard_id)
+                );
+                let id = ProjectionId::parse(raw_id(shard.shard_id as usize * PINS_PER_SHARD))?;
+                assert_eq!(
+                    shard.projection_store().get_projection(&id)?.projection_id,
+                    id
+                );
+            }
+            let (existing, newly_pinned) =
+                router.pin_key_healthy_with_status(&projection_route_key(raw_id(0).as_bytes()))?;
+            assert_eq!(existing.shard_id, 0);
+            assert!(!newly_pinned);
+            assert!(matches!(
+                router.pin_key_healthy(b"new-route"),
+                Err(Error::ResourceExhausted(_))
+            ));
+            assert!(matches!(
+                router.pin_dataset_healthy(DatasetId(1)),
+                Err(Error::ResourceExhausted(_))
+            ));
+        }
+        Ok(())
     }
 }
