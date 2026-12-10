@@ -284,14 +284,17 @@ async fn stale_term_dispatch_is_fenced_before_any_delivery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_with_hook_redirects_on_follower_and_dispatches_on_leader() {
-    let dir = tempfile::tempdir().unwrap();
-    let eng = leader_engine(dir.path());
+    let fixture = super::read_tests::NetworkFixture::with_loopback_hooks();
+    fixture.elect(0);
+    let leader = &fixture.nodes[0];
+    let follower = &fixture.nodes[1];
     let (url, hits, srv) = counting_webhook().await;
-    seed_hook_and_events(&eng, url, 2);
-    let term = eng.require_leader().unwrap();
+    seed_hook_and_events(leader, url, 2);
+    let term = leader.require_leader().unwrap();
+    leader.send_leader_heartbeats(term);
 
     // Current leader: dispatches every replayed record, then reports success.
-    let resp = crate::ops_api::handle_request(&eng, replay_request(Some("replay-hook"))).await;
+    let resp = crate::ops_api::handle_request(leader, replay_request(Some("replay-hook"))).await;
     assert_eq!(resp.status, 200);
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -300,18 +303,16 @@ async fn replay_with_hook_redirects_on_follower_and_dispatches_on_leader() {
     );
 
     // Follower with a readable view: a dispatching replay is redirected, never a 200.
-    become_follower(&eng, term.get() + 1);
-    let resp = crate::ops_api::handle_request(&eng, replay_request(Some("replay-hook"))).await;
+    let resp = crate::ops_api::handle_request(follower, replay_request(Some("replay-hook"))).await;
     assert_eq!(
         resp.status, 421,
         "follower must redirect a dispatching replay"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2, "follower never delivers");
 
-    // Read-only replay (no hook) stays servable from the follower.
-    let resp = crate::ops_api::handle_request(&eng, replay_request(None)).await;
+    // Read-only replay (no hook) stays servable from the follower via ReadIndex.
+    let resp = crate::ops_api::handle_request(follower, replay_request(None)).await;
     assert_eq!(resp.status, 200);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    eng.shutdown();
     srv.abort();
 }

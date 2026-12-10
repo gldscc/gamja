@@ -159,15 +159,23 @@ impl PeerRpcTransport for NetworkPeer {
     }
 }
 
-struct NetworkFixture {
+pub(super) struct NetworkFixture {
     // The nodes must shut down before the backing directories are dropped.
-    nodes: [Arc<ConsensusEngine>; 3],
+    pub(super) nodes: [Arc<ConsensusEngine>; 3],
     net: Arc<Network>,
     _dirs: [TempDir; 3],
 }
 
 impl NetworkFixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        Self::build(false)
+    }
+
+    pub(super) fn with_loopback_hooks() -> Self {
+        Self::build(true)
+    }
+
+    fn build(allow_loopback_hooks: bool) -> Self {
         let net = Arc::new(Network::default());
         let dirs = std::array::from_fn(|_| tempfile::tempdir().unwrap());
         let nodes = std::array::from_fn(|i| {
@@ -176,7 +184,9 @@ impl NetworkFixture {
             let mut cfg = test_config(dirs[i].path(), GID, rid(id), peers);
             cfg.node_id = format!("ctrl-{id}");
             cfg.advertise_addr = peer_cfg(id).addr;
+            cfg.allow_loopback_hooks = allow_loopback_hooks;
             let store = Arc::new(ControllerStore::open(dirs[i].path(), GID, rid(id)).unwrap());
+            store.set_allow_loopback_hooks(allow_loopback_hooks);
             let engine = ConsensusEngine::with_test_transport(
                 cfg,
                 store,
@@ -196,7 +206,7 @@ impl NetworkFixture {
         }
     }
 
-    fn elect(&self, i: usize) {
+    pub(super) fn elect(&self, i: usize) {
         self.nodes[i].run_election(&ShutdownSignal::new());
         assert_eq!(self.nodes[i].role(), ConsensusRole::Leader);
         let term = self.nodes[i].store().raft_meta().current_term;
