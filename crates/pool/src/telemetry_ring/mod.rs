@@ -273,9 +273,15 @@ impl TelemetryRingBuffer {
             return Ok(Vec::new());
         }
         let mut state = self.state.lock();
-        // The watermark never regresses across recovery and reserves every
-        // possible append sequence (including the terminal exhausted state).
-        if after_seq.is_some_and(|after| after >= state.header.next_seq - 1) {
+        // The watermark normally bounds all valid sequences exclusively. At
+        // saturation it also admits a recovered record at u64::MAX, although
+        // the writer cannot reserve that sequence.
+        let max_possible_seq = if state.header.next_seq == u64::MAX {
+            u64::MAX
+        } else {
+            state.header.next_seq - 1
+        };
+        if after_seq.is_some_and(|after| after >= max_possible_seq) {
             return Ok(Vec::new());
         }
         let file_len = state.file_len.min(self.capacity_bytes as u64);
@@ -560,8 +566,59 @@ mod tests {
                 assert_eq!(inspection.recent_records.len(), 1);
                 assert_eq!(inspection.recent_records[0].seq, last);
             }
-            scan::SCAN_WINDOW_BYTES_READ.set(0);
+            // At saturation the last reservable sequence is ambiguous: a
+            // recovered terminal record could still be present.
             assert!(ring.read_since(last, 10).unwrap().is_empty());
+            scan::SCAN_WINDOW_BYTES_READ.set(0);
+            assert!(ring.read_since(u64::MAX, 10).unwrap().is_empty());
+            assert_eq!(scan::SCAN_WINDOW_BYTES_READ.get(), 0);
+        }
+    }
+
+    #[test]
+    fn telemetry_ring_recovery_reads_terminal_record_at_saturated_watermark() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = MIN_TELEMETRY_RING_CAPACITY_BYTES;
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+        let path = ring.path().to_owned();
+        let identity = ring.identity();
+        assert_eq!(ring.next_seq().unwrap(), 1);
+        drop(ring);
+
+        // The codec admits this sequence even though append cannot reserve
+        // it. Seed a checksum-valid frame ahead of the persisted watermark.
+        let expected = [RingRecord {
+            seq: u64::MAX,
+            timestamp_ms: 42,
+            payload: b"recovered terminal sequence".to_vec(),
+        }];
+        let terminal = &expected[0];
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(RING_HEADER_BYTES as u64))
+            .unwrap();
+        file.write_all(
+            &codec::encode_record_header(terminal.seq, terminal.timestamp_ms, &terminal.payload)
+                .unwrap(),
+        )
+        .unwrap();
+        file.write_all(&terminal.payload).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // Exercise the first recovery and a subsequent reopen of the
+        // already-saturated header.
+        for _ in 0..2 {
+            let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), capacity).unwrap();
+            assert_eq!(ring.identity(), identity);
+            assert_eq!(ring.next_seq().unwrap(), u64::MAX);
+            assert_eq!(ring.recovery_stats().recovered_records, 1);
+            assert_eq!(ring.read_recent(1).unwrap(), expected);
+            assert_eq!(ring.read_since(u64::MAX - 1, 1).unwrap(), expected);
+
+            scan::SCAN_WINDOW_BYTES_READ.set(0);
+            assert!(ring.read_since(u64::MAX, 1).unwrap().is_empty());
             assert_eq!(scan::SCAN_WINDOW_BYTES_READ.get(), 0);
         }
     }
