@@ -5,6 +5,7 @@ use super::codec::{
     CellKvRecord, CellKvRecordRef, PayloadStorage, StoredDedupRecord, StoredDedupRecordRef,
     StoredMessageRecord, StoredMessageRecordRef, decode_cell_record, encode_cell_record_ref,
 };
+use super::fifo_order::GroupHeadCas;
 use crate::extended::SLAB_SPILL_THRESHOLD_BYTES;
 use contracts::{
     slab::{
@@ -224,9 +225,11 @@ impl CellDurableStore {
         self.commit_durable_kv_ops(scope_id, &[KvOp::Put(&mkey, &mval)])
     }
 
-    /// Atomically commit `msg` and its FIFO deduplication record `drec` under `dkey` if and only
-    /// if `msg_key` does not already exist AND `dkey` matches `expected_dedup_raw` (`None` = key
-    /// must be absent, `Some(raw)` = exact CAS match against an expired dedup record).
+    /// Atomically commit `msg`, its FIFO deduplication record `drec` under `dkey`, and the
+    /// advanced FIFO group head `head` if and only if `msg_key` does not already exist, `dkey`
+    /// matches `expected_dedup_raw` (`None` = key must be absent, `Some(raw)` = exact CAS match
+    /// against an expired dedup record), and the group head still matches `head.expected_raw`.
+    /// The group head CAS makes durable commit order equal SequenceNumber order per group.
     ///
     /// Both standalone (`Store::commit_kv_ops_checked`) and replicated
     /// (`KvDurabilityPort::commit_conditional_kv_ops`) paths evaluate the exact same preconditions
@@ -241,6 +244,7 @@ impl CellDurableStore {
         dkey: &[u8],
         drec: &StoredDedupRecord,
         expected_dedup_raw: Option<&[u8]>,
+        head: &GroupHeadCas<'_>,
     ) -> SqsResult<bool> {
         self.put_message_with_dedup_ref(
             qhash,
@@ -248,6 +252,7 @@ impl CellDurableStore {
             dkey,
             &StoredDedupRecordRef::from(drec),
             expected_dedup_raw,
+            head,
         )
     }
 
@@ -259,11 +264,14 @@ impl CellDurableStore {
         dkey: &[u8],
         drec: &StoredDedupRecordRef<'_>,
         expected_dedup_raw: Option<&[u8]>,
+        head: &GroupHeadCas<'_>,
     ) -> SqsResult<bool> {
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
         let dval = encode_cell_record_ref(&CellKvRecordRef::Dedup(drec))
+            .map_err(SqsError::from_model_error)?;
+        let hval = encode_cell_record_ref(&CellKvRecordRef::GroupHead(&head.next))
             .map_err(SqsError::from_model_error)?;
         let scope_id = u64::from_be_bytes(*qhash);
 
@@ -271,19 +279,28 @@ impl CellDurableStore {
             Some(raw) => KvBatchOp::AssertEq(dkey, raw),
             None => KvBatchOp::AssertAbsent(dkey),
         };
+        let head_batch_guard = match head.expected_raw {
+            Some(raw) => KvBatchOp::AssertEq(head.key, raw),
+            None => KvBatchOp::AssertAbsent(head.key),
+        };
         let encoded = encode_tkv1_ops(
             [
                 KvBatchOp::AssertAbsent(&mkey),
                 dedup_batch_guard,
+                head_batch_guard,
                 KvBatchOp::Put(&mkey, &mval),
                 KvBatchOp::Put(dkey, &dval),
+                KvBatchOp::Put(head.key, &hval),
             ],
             mkey.len()
                 + mval.len()
                 + dkey.len()
                 + dval.len()
+                + 2 * head.key.len()
+                + hval.len()
                 + expected_dedup_raw.map_or(0, <[u8]>::len)
-                + 64,
+                + head.expected_raw.map_or(0, <[u8]>::len)
+                + 96,
         )
         .map_err(SqsError::from_model_error)?;
 
@@ -303,10 +320,18 @@ impl CellDurableStore {
                     Some(raw) => KvGuard::Equal(dkey, raw),
                     None => KvGuard::Absent(dkey),
                 };
+                let head_guard = match head.expected_raw {
+                    Some(raw) => KvGuard::Equal(head.key, raw),
+                    None => KvGuard::Absent(head.key),
+                };
                 self.store
                     .commit_kv_ops_checked(
-                        &[KvGuard::Absent(&mkey), dedup_guard],
-                        &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
+                        &[KvGuard::Absent(&mkey), dedup_guard, head_guard],
+                        &[
+                            KvOp::Put(&mkey, &mval),
+                            KvOp::Put(dkey, &dval),
+                            KvOp::Put(head.key, &hval),
+                        ],
                         KV_COMMIT_TIMEOUT,
                     )
                     .map_err(SqsError::from_model_error)?
@@ -346,7 +371,7 @@ impl CellDurableStore {
         let out = snap
             .get_with(&mkey, |slice| match decode_cell_record(slice)? {
                 CellKvRecord::Message(m) => Ok(*m),
-                CellKvRecord::Dedup(_) => {
+                CellKvRecord::Dedup(_) | CellKvRecord::GroupHead(_) => {
                     Err(model::Error::corruption("expected SQS message record"))
                 }
             })
@@ -359,7 +384,7 @@ impl CellDurableStore {
         let out = snap
             .get_with(dkey, |slice| match decode_cell_record(slice)? {
                 CellKvRecord::Dedup(d) => Ok(d),
-                CellKvRecord::Message(_) => {
+                CellKvRecord::Message(_) | CellKvRecord::GroupHead(_) => {
                     Err(model::Error::corruption("expected SQS dedup record"))
                 }
             })
@@ -372,7 +397,7 @@ impl CellDurableStore {
         let out = snap
             .get_with(dkey, |slice| match decode_cell_record(slice)? {
                 CellKvRecord::Dedup(d) => Ok((d, slice.to_vec())),
-                CellKvRecord::Message(_) => {
+                CellKvRecord::Message(_) | CellKvRecord::GroupHead(_) => {
                     Err(model::Error::corruption("expected SQS dedup record"))
                 }
             })
@@ -685,6 +710,18 @@ mod tests {
             md5_of_system_attributes: None,
         };
 
+        fn head_cas(key: &[u8], seq: u64) -> GroupHeadCas<'_> {
+            GroupHeadCas {
+                key,
+                expected_raw: None,
+                next: crate::cell::codec::StoredGroupHeadRecord {
+                    last_seq: seq,
+                    writer_id: 1,
+                },
+            }
+        }
+        let head_key = |g: &str| crate::cell::fifo_order::group_head_key(&qhash, g);
+
         // Initial claim succeeds when key is absent.
         assert!(
             cell_store
@@ -694,6 +731,7 @@ mod tests {
                     &dkey,
                     &mk_dedup(2_000, "m-1", 1),
                     None,
+                    &head_cas(&head_key("g-1"), 1),
                 )
                 .unwrap()
         );
@@ -706,6 +744,7 @@ mod tests {
                     &dkey,
                     &mk_dedup(3_000, "m-2", 2),
                     None,
+                    &head_cas(&head_key("g-2"), 2),
                 )
                 .unwrap()
         );
@@ -721,6 +760,7 @@ mod tests {
                     &other_dkey,
                     &mk_dedup(3_000, "m-collide", 1),
                     None,
+                    &head_cas(&head_key("g-collide"), 1),
                 )
                 .unwrap()
         );
@@ -750,13 +790,19 @@ mod tests {
                 let id = format!("m-race-{idx}");
                 let msg = mk_msg(seq, &id);
                 let rec = mk_dedup(5_000, &id, seq);
+                let hk = crate::cell::fifo_order::group_head_key(&qhash, &id);
                 b.wait();
-                (
-                    seq,
-                    id,
-                    cs.put_message_with_dedup(&qhash, &msg, &dk, &rec, Some(&raw))
-                        .unwrap(),
-                )
+                let committed = cs
+                    .put_message_with_dedup(
+                        &qhash,
+                        &msg,
+                        &dk,
+                        &rec,
+                        Some(&raw),
+                        &head_cas(&hk, seq),
+                    )
+                    .unwrap();
+                (seq, id, committed)
             }));
         }
         let outcomes: Vec<(u64, String, bool)> =

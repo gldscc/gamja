@@ -76,6 +76,14 @@ impl QueueRuntime {
                     popped.extend(more);
                 }
             }
+            if queue.fifo
+                && !popped.is_empty()
+                && let Err(err) =
+                    self.gate_fifo_predecessors(cell_idx, &mut popped, &mut reservation)
+            {
+                self.requeue_uncommitted(cell_idx, queue.fifo, &popped, &mut reservation);
+                return Err(err);
+            }
             for (idx_pos, (seq, mut receipt_gen, group_id)) in popped.iter().cloned().enumerate() {
                 let Some(mut stored) =
                     self.durable
