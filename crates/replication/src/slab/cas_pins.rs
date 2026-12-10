@@ -5,6 +5,12 @@
 //! check-to-publication window (`batch.rs` validation -> physical shard append ->
 //! `MetaWal::apply_committed_stripes`) **without** mutating durable CAS/WAL refcounts.
 //!
+//! The same `pinned_slabs` table also pins the **target** slab of every in-flight foreground
+//! stripe ([`SlabWritePinGuard`]) from before its physical shard append through
+//! `MetaWal::apply_committed_stripes`, so compaction can never mark that slab `Draining` after the
+//! stripe's durable WAL frame is appended but before its CAS publication (which would fail the
+//! publication after the frame is durable and fence `MetaWal`).
+//!
 //! Lock-ordering invariants:
 //! - `base_pins.state` may be held while taking `cas.entries[shard]` and `cas.slabs[slab_shard]`
 //!   reads (`base_pins -> entries -> slabs`).
@@ -25,6 +31,8 @@ struct BasePinState {
     active_releases: HashMap<ContentId, usize>,
     #[cfg(test)]
     waiting_releasers: usize,
+    #[cfg(test)]
+    waiting_drainers: usize,
 }
 
 /// Lightweight in-memory pin table holding only `(ContentId, SlabId)` dependency pins.
@@ -44,10 +52,25 @@ impl BasePinTable {
     /// [`CasIndex::try_pin_live_bases`].
     pub(super) fn wait_slab_unpinned_and<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> R {
         let mut state = self.state.lock();
+        #[cfg(test)]
+        let waited = state.pinned_slabs.contains_key(&slab_id);
+        #[cfg(test)]
+        if waited {
+            state.waiting_drainers += 1;
+        }
         while state.pinned_slabs.contains_key(&slab_id) {
             self.cv.wait(&mut state);
         }
+        #[cfg(test)]
+        if waited {
+            state.waiting_drainers -= 1;
+        }
         f()
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_drainers(&self) -> usize {
+        self.state.lock().waiting_drainers
     }
 
     #[cfg(test)]
@@ -76,6 +99,48 @@ impl Drop for DeltaBasePinGuard<'_> {
             if !slab_id.is_zero() {
                 decrement_count(&mut state.pinned_slabs, slab_id);
             }
+        }
+        self.cas.base_pins.cv.notify_all();
+    }
+}
+
+/// RAII guard pinning the target slabs of in-flight foreground stripes from before their physical
+/// shard append through `MetaWal` publication; [`CasIndex::begin_drain_slab`] waits for it.
+pub(super) struct SlabWritePinGuard<'a> {
+    cas: &'a CasIndex,
+    slabs: Vec<SlabId>,
+}
+
+impl SlabWritePinGuard<'_> {
+    /// Atomically verify that `slab_id` is neither `Draining` nor retired and pin it until this
+    /// guard drops. Returns `false` (pinning nothing) when the slab is already closed, so the
+    /// caller remaps the not-yet-written stripe to a fresh slab instead.
+    pub(super) fn try_pin(&mut self, slab_id: SlabId) -> bool {
+        if slab_id.is_zero() {
+            return true;
+        }
+        let mut state = self.cas.base_pins.state.lock();
+        if self.cas.slabs[slab_shard(slab_id)]
+            .read()
+            .get(&slab_id)
+            .is_some_and(SlabUsage::is_closed)
+        {
+            return false;
+        }
+        *state.pinned_slabs.entry(slab_id).or_default() += 1;
+        self.slabs.push(slab_id);
+        true
+    }
+}
+
+impl Drop for SlabWritePinGuard<'_> {
+    fn drop(&mut self) {
+        if self.slabs.is_empty() {
+            return;
+        }
+        let mut state = self.cas.base_pins.state.lock();
+        for &slab_id in &self.slabs {
+            decrement_count(&mut state.pinned_slabs, slab_id);
         }
         self.cas.base_pins.cv.notify_all();
     }
@@ -111,6 +176,14 @@ fn decrement_count<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: K)
 }
 
 impl CasIndex {
+    /// Start an empty target-slab write pin set for one foreground stripe batch.
+    pub(super) fn slab_write_pins(&self) -> SlabWritePinGuard<'_> {
+        SlabWritePinGuard {
+            cas: self,
+            slabs: Vec::new(),
+        }
+    }
+
     /// Atomically verify that every base in `bases` is `Live` in an open slab and not undergoing
     /// a concurrent release, then pin them in memory until the returned guard is dropped.
     pub(super) fn try_pin_live_bases(

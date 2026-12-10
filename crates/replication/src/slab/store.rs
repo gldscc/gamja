@@ -502,12 +502,17 @@ impl SlabFabric {
         let mut direct_batch: Vec<(PackedStripe, Arc<PlacementPlan>)> =
             Vec::with_capacity(packed_stripes.len());
         let mut remap_stripes: Vec<PackedStripe> = Vec::new();
+        // Held through `MetaWal` publication: compaction cannot drain a slab with in-flight stripes.
+        let mut slab_pins = self.cas.slab_write_pins();
         {
             let retired = self.retired_slabs.read();
             for packed in packed_stripes {
                 let slab_id = packed.header.slab_id;
                 let plan = self.ensure_plan_for_slab(slab_id)?;
-                if retired.contains(&slab_id) || plan.profile != packed.header.profile {
+                if retired.contains(&slab_id)
+                    || plan.profile != packed.header.profile
+                    || !slab_pins.try_pin(slab_id)
+                {
                     remap_stripes.push(packed);
                 } else {
                     direct_batch.push((packed, plan));

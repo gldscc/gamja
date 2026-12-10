@@ -1,0 +1,216 @@
+//! Deterministic regression test for compaction draining a foreground stripe's **target** slab
+//! inside the physical-append -> `MetaWal::apply_committed_stripes` window.
+//!
+//! Before target-slab write pins, compaction could rotate the foreground packer and mark the
+//! in-flight stripe's slab `Draining` in that window; the CAS publication then failed after the
+//! frame was durable and fenced `MetaWal` ("MetaWal fenced after ambiguous publication failure").
+#![forbid(unsafe_code)]
+
+use super::{
+    block_transport::BlockTransport,
+    format::SlabDescribePayload,
+    store::{SlabConfig, SlabFabric},
+    transport::{ShardAppendItem, ShardTransport},
+};
+use contracts::{
+    replication::ReplicaId,
+    slab::{ExtentPtr, SlabId, SlabPort},
+};
+use model::Result;
+use parking_lot::Mutex;
+use placement::replication::ReplicaTarget;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+type AfterAppendHook = Box<dyn FnOnce() + Send>;
+
+/// Delegating transport that runs a one-shot hook after a stripe is physically appended (the
+/// target slab write pin is already held) and before `MetaWal` publication.
+struct GatedTransport {
+    inner: Arc<BlockTransport>,
+    after_append: Mutex<Option<AfterAppendHook>>,
+}
+
+impl GatedTransport {
+    fn fire(&self) {
+        let hook = self.after_append.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+impl ShardTransport for GatedTransport {
+    fn append_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let off = self.inner.append_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )?;
+        self.fire();
+        Ok(off)
+    }
+
+    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+        let offsets = self.inner.append_batch(items)?;
+        self.fire();
+        Ok(offsets)
+    }
+
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        self.inner
+            .read_range(replica, slab_id, shard_index, offset, len)
+    }
+
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .repair_range(replica, slab_id, shard_index, offset, data)
+    }
+
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        self.inner.delete_shard(replica, slab_id, shard_index)
+    }
+
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        self.inner.describe_slab(replica, slab_id)
+    }
+}
+
+fn target() -> ReplicaTarget {
+    ReplicaTarget {
+        replica: ReplicaId([21; 16]),
+        pool: format!("{:032x}", 21u128),
+        node: "node-21".into(),
+        zone: Some("zone-a".into()),
+        rack: Some("rack-1".into()),
+        backing_devices: vec!["nvme-21".into()],
+        capacity_bytes: 64 << 20,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: 100,
+        unhealthy: false,
+        draining: false,
+    }
+}
+
+fn payload(seed: u8) -> Vec<u8> {
+    (0..48 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ seed)
+        .collect()
+}
+
+fn open_fabric(
+    block: &Arc<BlockTransport>,
+    img: &std::path::Path,
+    transport: Arc<dyn ShardTransport>,
+) -> Result<SlabFabric> {
+    let target = target();
+    let ring = block.open_or_format_disk(target.replica, img, 32 << 20, "disk-21")?;
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.meta_ring = Some(ring);
+    cfg.cache_budget_bytes = 0;
+    SlabFabric::new(cfg, transport)
+}
+
+#[test]
+fn compaction_drain_waits_for_in_flight_target_slab_publication_without_fencing_meta_wal()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let img = dir.path().join("slab-write-pin-race.img");
+    let (first, second, third) = (payload(1), payload(2), payload(3));
+    let second_ptr: ExtentPtr;
+    {
+        let block = Arc::new(BlockTransport::new());
+        let transport = Arc::new(GatedTransport {
+            inner: Arc::clone(&block),
+            after_append: Mutex::new(None),
+        });
+        let fabric = Arc::new(open_fabric(
+            &block,
+            &img,
+            Arc::clone(&transport) as Arc<dyn ShardTransport>,
+        )?);
+
+        // The first write registers slab `S` in CAS usage so draining it is observable.
+        let first_ptr = fabric.put(&first)?;
+        let slab = first_ptr.slab_id;
+        assert!(!slab.is_zero());
+
+        // Interleaving: the second write's stripe for `S` is physically appended, then
+        // compaction drains `S` before that stripe is published through `MetaWal`.
+        let drained = Arc::new(Mutex::new(None));
+        let hook_fabric = Arc::clone(&fabric);
+        let hook_drained = Arc::clone(&drained);
+        *transport.after_append.lock() = Some(Box::new(move || {
+            let drain_fabric = Arc::clone(&hook_fabric);
+            let drainer = std::thread::spawn(move || drain_fabric.cas.begin_drain_slab(slab));
+            while hook_fabric.cas.base_pins.waiting_drainers() == 0 && !drainer.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(
+                !drainer.is_finished(),
+                "compaction drained the target slab of an in-flight, unpublished stripe"
+            );
+            *hook_drained.lock() = Some(drainer);
+        }));
+
+        second_ptr = fabric.put(&second)?;
+        assert_eq!(
+            second_ptr.slab_id, slab,
+            "pinned stripe must stay on slab S"
+        );
+        let drainer = drained.lock().take().expect("after-append hook ran");
+        let to_relocate = drainer.join().expect("drainer thread");
+        assert!(
+            to_relocate
+                .iter()
+                .any(|(cid, _, _)| *cid == second_ptr.content_id),
+            "the drain must observe and relocate the published extent"
+        );
+
+        // `MetaWal` is not fenced: a later write publishes normally (to a fresh, open slab).
+        let third_ptr = fabric.put(&third)?;
+        assert_ne!(third_ptr.slab_id, slab);
+        assert_eq!(fabric.get(&second_ptr)?.as_ref(), second.as_slice());
+        assert_eq!(fabric.get(&third_ptr)?.as_ref(), third.as_slice());
+    }
+
+    // The published stripe survives process restart through `MetaWal` replay.
+    let block = Arc::new(BlockTransport::new());
+    let reopened = open_fabric(&block, &img, Arc::clone(&block) as Arc<dyn ShardTransport>)?;
+    assert_eq!(reopened.cas.refcount_of(second_ptr.content_id), Some(1));
+    assert_eq!(reopened.get(&second_ptr)?.as_ref(), second.as_slice());
+    Ok(())
+}

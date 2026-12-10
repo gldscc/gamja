@@ -44,6 +44,8 @@ mod durability_tests;
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
+mod slab_write_pin_tests;
+#[cfg(test)]
 mod tests;
 
 pub use block_transport::{BlockDiskEntry, BlockTransport, DiskFencedHook};
