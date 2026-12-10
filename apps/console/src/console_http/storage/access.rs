@@ -60,6 +60,22 @@ impl ConsoleHttpHandler {
         path: &str,
         action: &str,
     ) -> Result<auth::user::Access> {
+        self.storage_access_actions(cookie, csrf, space, share, path, &[action])
+            .await
+    }
+
+    pub(super) async fn storage_access_actions(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+        space: Space,
+        share: &str,
+        path: &str,
+        actions: &[&str],
+    ) -> Result<auth::user::Access> {
+        if actions.is_empty() {
+            return Err(Error::InvalidArgument("storage action required".into()));
+        }
         if space == Space::Files {
             validate_path(path)?;
         } else if path.is_empty() || path.len() > 4096 || path.contains('\0') {
@@ -74,34 +90,51 @@ impl ConsoleHttpHandler {
             return Err(Error::InvalidArgument("invalid storage id".into()));
         }
         let access = self.authority.resolve_session_access(cookie, csrf).await?;
-        if matches!(action, "put" | "mkdir" | "delete") {
-            self.authority
-                .check_principal_write_allowed(&access.principal, Some(&access.upload_owner))?;
-        } else {
+        let needs_write = actions
+            .iter()
+            .any(|action| matches!(*action, "put" | "mkdir" | "delete"));
+        let needs_read = actions
+            .iter()
+            .any(|action| !matches!(*action, "put" | "mkdir" | "delete"));
+        if needs_read {
             self.authority
                 .check_principal_read_allowed(&access.principal, Some(&access.upload_owner))?;
         }
+        if needs_write {
+            self.authority
+                .check_principal_write_allowed(&access.principal, Some(&access.upload_owner))?;
+        }
         let allowed = match space {
             Space::Files => {
-                let target = format!(
-                    "{path}{}",
-                    if action == "list" && !path.is_empty() {
-                        "/"
-                    } else {
-                        ""
-                    }
-                );
                 access.allows_share("share", share, "")
-                    && access.allows_share(action, share, &target)
+                    && actions.iter().all(|action| {
+                        let target = format!(
+                            "{path}{}",
+                            if *action == "list" && !path.is_empty() {
+                                "/"
+                            } else {
+                                ""
+                            }
+                        );
+                        access.allows_share(action, share, &target)
+                    })
             }
             Space::Objects => {
-                let action = match action {
-                    "get" => contracts::iam_actions::s3::GET_OBJECT,
-                    "put" | "mkdir" => contracts::iam_actions::s3::PUT_OBJECT,
-                    "delete" => contracts::iam_actions::s3::DELETE_OBJECT,
-                    _ => return Err(Error::InvalidArgument("unknown object action".into())),
-                };
-                access.allows(action, &format!("arn:aws:s3:::{share}/{path}"))
+                let arn = format!("arn:aws:s3:::{share}/{path}");
+                let mut all_allowed = true;
+                for action in actions {
+                    let iam_action = match *action {
+                        "get" => contracts::iam_actions::s3::GET_OBJECT,
+                        "put" | "mkdir" => contracts::iam_actions::s3::PUT_OBJECT,
+                        "delete" => contracts::iam_actions::s3::DELETE_OBJECT,
+                        _ => return Err(Error::InvalidArgument("unknown object action".into())),
+                    };
+                    if !access.allows(iam_action, &arn) {
+                        all_allowed = false;
+                        break;
+                    }
+                }
+                all_allowed
             }
         };
         if !allowed {
