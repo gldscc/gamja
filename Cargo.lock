@@ -1791,7 +1791,6 @@ dependencies = [
  "gateway-kit",
  "http",
  "http-body-util",
- "hyper",
  "model",
  "parking_lot 0.13.0",
  "pki",

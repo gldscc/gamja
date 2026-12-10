@@ -44,7 +44,7 @@ use std::{
 use transport::{
     AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient,
     bootstrap::write_pki_files_atomic,
-    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode},
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, HttpResponse, Method, TlsMode},
 };
 
 const ADMIN_PW: &str = "Gamja-MSA-E2E-Admin-Pass-2026!";
@@ -373,8 +373,38 @@ impl EdgePeerClient {
         target: Option<&str>,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
+        let r = sigv4_send(
+            &self.http,
+            "https",
+            addr,
+            svc,
+            ak,
+            sk,
+            method,
+            path,
+            target,
+            &[],
+            body,
+        )
+        .await;
+        (r.status.as_u16(), r.body.to_vec())
+    }
+
+    /// [`Self::sigv4`] for an S3 request that also signs and sends the `x-amz-*` `headers`
+    /// (e.g. `x-amz-server-side-encryption`); returns the whole response.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn s3_with_headers(
+        &self,
+        addr: SocketAddr,
+        ak: &str,
+        sk: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> HttpResponse {
         sigv4_send(
-            &self.http, "https", addr, svc, ak, sk, method, path, target, body,
+            &self.http, "https", addr, "s3", ak, sk, method, path, None, headers, body,
         )
         .await
     }
@@ -391,8 +421,9 @@ async fn sigv4_send(
     method: &str,
     path: &str,
     target: Option<&str>,
+    extra: &[(&str, &str)],
     body: &[u8],
-) -> (u16, Vec<u8>) {
+) -> HttpResponse {
     let secs = model::time::now_secs();
     let (sec, min, hr, z) = (
         (secs % 60) as u32,
@@ -427,6 +458,7 @@ async fn sigv4_send(
     if let Some(t) = target {
         hdrs.push((contracts::headers::amz::TARGET, t));
     }
+    hdrs.extend_from_slice(extra);
     hdrs.sort_by_key(|(k, _)| *k);
     let ch: String = hdrs
         .iter()
@@ -470,8 +502,10 @@ async fn sigv4_send(
     } else if svc != "s3" {
         req = req.header("content-type", "application/json").unwrap();
     }
-    let r = c.send(req.body(body.to_vec())).await.unwrap();
-    (r.status.as_u16(), r.body.to_vec())
+    for (k, v) in extra {
+        req = req.header(k, v).unwrap();
+    }
+    c.send(req.body(body.to_vec())).await.unwrap()
 }
 
 async fn s3(
@@ -1071,7 +1105,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         fs::create_dir_all(&logs).unwrap();
-        let a = reserve_loopback_addrs(16);
+        let a = reserve_loopback_addrs(18);
         let (ctrl, co, pki) = init_single_controller(dir.path(), a[0], a[1], "msa-e2e-1", 1, &logs);
         let issue = |role: &str, nid: &str| -> String {
             let line = format!("join-token issue {role} --node-id {nid} --max-uses 1 --controller {co} --pki-dir {}", pki.display());
@@ -1083,6 +1117,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
             issue("gateway-registry", "gw-reg-1"), issue("gateway-webdav", "gw-dav-1"), issue("console", "console-1"),
         );
         let t_con_user = issue("console", "console-user-1");
+        let t_id = issue("id-vault", "id-vault-1");
 
         let img = dir.path().join("agent1.img");
         run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
@@ -1101,7 +1136,6 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let (reg_o, reg_c) = (EdgePeerClient::origin(a[8]), dir.path().join("reg.toml"));
         let con_o = EdgePeerClient::origin(a[12]);
         let conp = spawn_console("gamja-console-admin", dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
-        let s3p = spawn_s3(dir.path(), "1", a[4], a[5], &cauth(&co, &t_s3, &dir.path().join("pki-s3")), &logs);
         let edge = EdgePeerClient::enroll(&ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap(), &co, "edge-1");
         let http = edge.http.clone();
         let (cc, ccs) = login_admin(&http, &con_o).await;
@@ -1120,10 +1154,43 @@ fn msa_auto_join_token_mtls_bootstrap() {
         fs::write(&dav_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{dav_o}\"\nallow_insecure_loopback=true\n[auth]\nbootstrap_admin_password_env=\"GAMJA_ADMIN_BOOTSTRAP_PASSWORD\"\n", a[10], a[11])).unwrap();
         let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\nGAMJA_ADMIN_BOOTSTRAP_PASSWORD={ADMIN_PW}\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
 
+        // #647: SSE-KMS over the production `gw-s3 -> gamja-id` cluster mTLS hop. `gamja-id`
+        // auto-unseals, the KMS principal owns `alias/gamja/s3` in its namespace, and `gw-s3`
+        // wraps/unwraps every object DEK through that key with its `GatewayS3` leaf.
+        let idvp = spawn_svc("gamja-id", "id", &["serve"], &format!(
+            "GAMJA_NODE_ID=id-vault-1\nGAMJA_ID_VAULT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_ID_VAULT_UNSEAL_KEY={}\n{}",
+            a[16], a[17], "5a".repeat(32), cauth(&co, &t_id, &dir.path().join("pki-id"))
+        ), a[17], &logs);
+        let (kms_ak, kms_sk) = create_sa(&http, &con_o, &cc, &ccs, "msa-kms", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kms:*","Resource":"*"}]}"#).await;
+        let kms = |target: &'static str, body: Value| { let (edge, kms_ak, kms_sk, id_addr) = (edge.clone(), kms_ak.clone(), kms_sk.clone(), a[16]); async move {
+            edge.sigv4(id_addr, "kms", &kms_ak, &kms_sk, "POST", "/", Some(target), &serde_json::to_vec(&body).unwrap()).await
+        } };
+        let dl = Instant::now() + Duration::from_secs(30);
+        let key_id = loop {
+            let (st, b) = kms("TrentService.CreateKey", json!({"KeySpec": "SYMMETRIC_DEFAULT"})).await;
+            if st == 200 { break serde_json::from_slice::<Value>(&b).unwrap()["KeyMetadata"]["KeyId"].as_str().unwrap().to_owned(); }
+            assert!(Instant::now() < dl, "gamja-id CreateKey: {st} {}", String::from_utf8_lossy(&b));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let (st, b) = kms("TrentService.CreateAlias", json!({"AliasName": "alias/gamja/s3", "TargetKeyId": key_id})).await;
+        assert_eq!(st, 200, "CreateAlias: {}", String::from_utf8_lossy(&b));
+        let s3_kms = format!(
+            "{}\nGAMJA_KMS_ENDPOINT=https://localhost:{}\nGAMJA_KMS_REGION=us-east-1\nGAMJA_KMS_DEFAULT_KEY_ID=alias/gamja/s3\nGAMJA_KMS_ACCESS_KEY_ID={kms_ak}\nGAMJA_KMS_SECRET_ACCESS_KEY={kms_sk}",
+            cauth(&co, &t_s3, &dir.path().join("pki-s3")), a[16].port()
+        );
+        let s3p = spawn_s3(dir.path(), "1", a[4], a[5], &s3_kms, &logs);
         let (s3_ak, s3_sk) = create_sa(&http, &con_o, &cc, &ccs, "msa-s3", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
         assert_eq!(s3(&edge, a[4], &s3_ak, &s3_sk, "PUT", "/photos", b"").await.0, 200);
         assert_eq!(s3(&edge, a[4], &s3_ak, &s3_sk, "PUT", "/photos/msa.txt", b"hello-s3").await.0, 200);
         assert_eq!(s3(&edge, a[4], &s3_ak, &s3_sk, "GET", "/photos/msa.txt", b"").await, (200, b"hello-s3".to_vec()));
+        let sse = [("x-amz-server-side-encryption", "aws:kms")];
+        let put = edge.s3_with_headers(a[4], &s3_ak, &s3_sk, "PUT", "/photos/kms.txt", &sse, b"hello-sse-kms").await;
+        assert_eq!(put.status, 200, "SSE-KMS PUT: {}", put.text().unwrap_or_default());
+        assert_eq!(put.headers.get("x-amz-server-side-encryption").and_then(|v| v.to_str().ok()), Some("aws:kms"));
+        let got = edge.s3_with_headers(a[4], &s3_ak, &s3_sk, "GET", "/photos/kms.txt", &[], b"").await;
+        assert_eq!((got.status.as_u16(), got.body.as_ref()), (200, &b"hello-sse-kms"[..]));
+        assert_eq!(got.headers.get("x-amz-server-side-encryption").and_then(|v| v.to_str().ok()), Some("aws:kms"));
+        assert!(got.headers.get("x-amz-server-side-encryption-aws-kms-key-id").and_then(|v| v.to_str().ok()).is_some_and(|k| k.contains(&key_id)), "SSE-KMS object must name the id-vault key {key_id}: {:?}", got.headers);
         let mut ns = Nfs::connect(a[6], b"msa-e2e-nfs");
         let (fh, st, _) = ns.open(b"o1", "nfs-msa.txt");
         ns.write(&fh, st, 0, b"hello-nfs-msa");
@@ -1167,7 +1234,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         }
         assert_eq!(get(&con_o, "/console/api/user/endpoints", &cc).await.unwrap().status, 404, "gamja-console-admin must 404 the User Portal");
 
-        for mut p in [usrp, conp, davp, regp, nfsp, s3p, agent, ctrl] { p.terminate_and_wait(); }
+        for mut p in [usrp, conp, davp, regp, nfsp, s3p, idvp, agent, ctrl] { p.terminate_and_wait(); }
     });
 }
 

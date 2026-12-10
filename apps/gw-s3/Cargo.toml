@@ -27,7 +27,6 @@ zeroize.workspace = true
 [dev-dependencies]
 gamja-edge = { path = "../edge", features = ["test-support"] }
 http-body-util.workspace = true
-hyper.workspace = true
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
