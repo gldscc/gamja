@@ -29,6 +29,7 @@ pub(super) const SESSION_ROUTES: &[RouteRule] = &[
     post("/auth/v1/static-keys", "iam:CreateAccessKey"),
     pfx(M::Get, "/auth/v1/static-keys/", "iam:ListAccessKeys"),
     pfx(M::Post, "/auth/v1/static-keys/", "iam:CreateAccessKey"),
+    pfx(M::Patch, "/auth/v1/static-keys/", "iam:CreateAccessKey"),
     pfx(M::Delete, "/auth/v1/static-keys/", "iam:DeleteAccessKey"),
     post("/auth/dav/credentials", "webdav:Read"),
     post("/auth/revoke", "iam:DeleteAccessKey"),

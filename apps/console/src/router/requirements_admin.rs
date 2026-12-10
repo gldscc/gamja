@@ -5,6 +5,7 @@ use super::requirements::{
     MethodMatch as M, PathMatch as P, PolicyCheck as C, ResourceBinding as B, RouteRule, exact_r,
     get, get_post, pfx, post, psfx, put, rule,
 };
+use crate::console_http::assets::CONSOLE_OPERATIONS_PATH;
 use auth::http::{SCIM_TOKENS_PATH, SCIM_TOKENS_REVOKE_PATH, SCIM_USERS_STATUS_PATH};
 use contracts::iam_actions::s3 as s3_actions;
 
@@ -13,6 +14,7 @@ pub(super) const ADMIN_ROUTES: &[RouteRule] = &[
     // Core cluster & 2-step guarded admin ops routes.
     get("/console/api/snapshot", "cluster:Snapshot"),
     get("/console/api/cluster/snapshot", "cluster:Snapshot"),
+    post(CONSOLE_OPERATIONS_PATH, "cluster:Snapshot"),
     post("/console/api/placement/preview", "cluster:Topology"),
     get("/console/api/admin/audit", "audit:List"),
     rule(

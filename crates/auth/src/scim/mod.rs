@@ -2,13 +2,16 @@
 
 mod cache;
 mod directory;
+#[cfg(any(feature = "scim-admin", test))]
 mod groups;
 mod http;
 mod idp_store;
 mod types;
+#[cfg(any(feature = "scim-admin", test))]
 mod users;
 
 pub(crate) use cache::ScimDirectoryCache;
+#[cfg(any(feature = "scim-admin", test))]
 pub(crate) use directory::matches_scim_user;
 pub(crate) use idp_store::IdpDirectoryStore;
 pub use types::{
@@ -16,18 +19,29 @@ pub use types::{
     ScimTokenIssued, ScimTokenSummary, ScimUserRecord, ScimUserSummary,
 };
 
+#[cfg(any(feature = "scim-admin", test))]
 use crate::Authority;
+#[cfg(any(feature = "scim-admin", test))]
 use ::http::Method;
+#[cfg(any(feature = "scim-admin", test))]
 use bytes::Bytes;
+#[cfg(any(feature = "scim-admin", test))]
 use http_body_util::Full;
+#[cfg(any(feature = "scim-admin", test))]
 use hyper::Response;
+#[cfg(any(feature = "scim-admin", test))]
 use model::{Error, Result};
 
+#[cfg(any(feature = "scim-admin", test))]
 pub(super) const SCIM_SCHEMA_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+#[cfg(any(feature = "scim-admin", test))]
 pub(super) const SCIM_SCHEMA_GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
+#[cfg(any(feature = "scim-admin", test))]
 pub(super) const SCIM_SCHEMA_LIST: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+#[cfg(any(feature = "scim-admin", test))]
 pub(super) const SCIM_SCHEMA_PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 
+#[cfg(any(feature = "scim-admin", test))]
 impl Authority {
     pub(crate) async fn handle_scim(
         &self,

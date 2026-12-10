@@ -1627,6 +1627,8 @@ const USER_BLOCKED: &[&str] = &[
     "/console/api/operations",
     "/auth/v1/authz/roles",
     "/auth/v1/authz/policies",
+    "/scim/v2/Users",
+    "/scim/v2/Groups",
     "/auth/scim/v2/Users",
     "/auth/admin/disable",
 ];

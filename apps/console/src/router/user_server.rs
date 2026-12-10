@@ -51,14 +51,20 @@ pub(in crate::router) struct UserRouterState {
 
 /// `true` for paths the user binary must never serve or delegate: every non-portal Console API
 /// (`/console/api/{snapshot,cluster,admin,ops,autopilot,events,hooks,tables,placement,operations}`
-/// and anything else outside `/console/api/user/`), role/policy administration under
-/// `/auth/v1/authz/*` (except the session-scoped `capabilities` probe), SCIM, and `/auth/admin/*`.
+/// and anything else outside `/console/api/user/`), SCIM 2.0 provisioning (`/scim`, `/scim/*`),
+/// role/policy administration under `/auth/v1/authz/*` (except the session-scoped `capabilities`
+/// probe), `/auth/scim/*`, and `/auth/admin/*`.
 pub(super) fn is_blocked_for_user(path: &str) -> bool {
     // Segment matching keeps admin route literals out of the compiled user binary (#717 audit).
     if let Some(rest) = path.strip_prefix("/console/api")
         && (rest.is_empty() || rest.starts_with('/'))
     {
         return !rest.starts_with("/user/");
+    }
+    if let Some(rest) = path.strip_prefix("/scim")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return true;
     }
     let Some(rest) = path.strip_prefix("/auth/") else {
         return false;
@@ -135,6 +141,10 @@ mod tests {
             "/auth/v1/authz",
             "/auth/v1/authz/roles",
             "/auth/v1/authz/capabilities/x",
+            "/scim",
+            "/scim/",
+            "/scim/v2/Users",
+            "/scim/v2/Groups",
             "/auth/scim",
             "/auth/scim/v2/Users",
             "/auth/admin",
@@ -154,6 +164,7 @@ mod tests {
             "/auth/v1/authz/capabilities",
             "/auth/v1/static-keys",
             "/auth/scimx",
+            "/scimx",
             "/auth/v1/authzx",
         ] {
             assert!(!is_blocked_for_user(path), "{path} must not be blocked");

@@ -260,10 +260,10 @@ type DelegatedGate = (Option<ConsoleHttpAuth>, Option<String>);
 
 /// Parse branch/as-of headers, then authenticate + authorize a delegated request against the
 /// static requirement table (public routes skip authentication).
-async fn gate_delegated_request(
+async fn gate_delegated_request<B>(
     authority: &Authority,
     cfg: &RouterConfig,
-    req: &Request<Incoming>,
+    req: &Request<B>,
 ) -> std::result::Result<DelegatedGate, Box<HttpReply>> {
     let fail = |err: Error| Box::new(into_http_reply(map_error_response(&err)));
     let branch = parse_branch_header(req.headers()).map_err(fail)?;

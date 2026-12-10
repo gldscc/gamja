@@ -124,6 +124,7 @@ impl CachedScimDirectory {
     }
 
     /// Constant-time membership check across all non-revoked SCIM bearer token hashes.
+    #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn verify_token_hash(&self, candidate_hash: &str) -> bool {
         let mut matched = false;
         for hash in &self.active_token_hashes {

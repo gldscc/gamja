@@ -389,7 +389,16 @@ fn is_admin_console_route(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{RouterConfig, gate_delegated_request};
     use super::is_blocked_for_admin;
+    use crate::console_http::assets::CONSOLE_OPERATIONS_PATH;
+    use auth::{Authority, Config};
+    use gateway_kit::security::{DEFAULT_SECURITY_MAX_STALENESS_MS, SecuritySyncTracker};
+    use http::{Method, Request};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::Arc,
+    };
 
     #[test]
     fn admin_surface_blocks_only_user_portal_api() {
@@ -407,8 +416,88 @@ mod tests {
             "/console/api/userx",
             "/auth/v1/authz/roles",
             "/auth/scim/v2/Users",
+            "/scim/v2/Users",
+            "/scim/v2/Groups",
         ] {
             assert!(!is_blocked_for_admin(path), "{path} must not be blocked");
         }
+    }
+
+    #[tokio::test]
+    async fn post_console_operations_enforces_auth_and_security_freshness_via_single_gate() {
+        let origin = "https://console.example.test";
+        let mut auth_cfg = Config::new(origin).unwrap();
+        auth_cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        let authority = Authority::new(crate::shared::tests::test_tables(), auth_cfg)
+            .await
+            .unwrap();
+        crate::shared::auth_gate::ensure_root_admin_role(&authority)
+            .await
+            .unwrap();
+        let sess = authority
+            .local_login(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "admin",
+                zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()),
+            )
+            .await
+            .unwrap();
+
+        let make_cfg = |tracker: SecuritySyncTracker| RouterConfig {
+            public_origin: origin.to_owned(),
+            trusted_proxy_ips: Vec::new(),
+            trusted_proxy_cidrs: Vec::new(),
+            security_sync: Arc::new(tracker),
+        };
+        let authed_req = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri(CONSOLE_OPERATIONS_PATH)
+                .header("origin", origin)
+                .header("cookie", format!("gamja_session={}", sess.cookie))
+                .header("x-csrf-token", &sess.csrf_token)
+                .body(())
+                .unwrap()
+        };
+
+        // 1. Unauthorized caller (fresh security sync, no credentials) -> 401.
+        let fresh =
+            SecuritySyncTracker::new(model::time::now_ms(), DEFAULT_SECURITY_MAX_STALENESS_MS);
+        let unauth_req = Request::builder()
+            .method(Method::POST)
+            .uri(CONSOLE_OPERATIONS_PATH)
+            .header("origin", origin)
+            .body(())
+            .unwrap();
+        let err = gate_delegated_request(&authority, &make_cfg(fresh), &unauth_req)
+            .await
+            .expect_err("unauthenticated POST /console/api/operations must fail closed");
+        assert_eq!(err.status(), 401);
+
+        // 2. Never-synced security tracker -> 401 even with a valid admin session.
+        let never_synced = SecuritySyncTracker::new(0, DEFAULT_SECURITY_MAX_STALENESS_MS);
+        let err = gate_delegated_request(&authority, &make_cfg(never_synced), &authed_req())
+            .await
+            .expect_err("never-synced POST /console/api/operations must fail closed");
+        assert_eq!(err.status(), 401);
+
+        // 3. Stale security sync tracker -> 401 even with a valid admin session.
+        let stale = SecuritySyncTracker::new(
+            model::time::now_ms() - DEFAULT_SECURITY_MAX_STALENESS_MS - 1_000,
+            DEFAULT_SECURITY_MAX_STALENESS_MS,
+        );
+        let err = gate_delegated_request(&authority, &make_cfg(stale), &authed_req())
+            .await
+            .expect_err("stale security sync on POST /console/api/operations must fail closed");
+        assert_eq!(err.status(), 401);
+
+        // 4. Fresh security sync + valid admin session passes the gate.
+        let fresh_ok =
+            SecuritySyncTracker::new(model::time::now_ms(), DEFAULT_SECURITY_MAX_STALENESS_MS);
+        let (auth, _) = gate_delegated_request(&authority, &make_cfg(fresh_ok), &authed_req())
+            .await
+            .expect("fresh admin session must pass gate");
+        assert!(auth.is_some());
     }
 }

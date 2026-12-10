@@ -7,8 +7,8 @@ publish.workspace = true
 
 [features]
 default = []
-# SCIM token/user-status administration routes (`/auth/scim/*`). Off by default so
-# binaries that must not serve SCIM administration link none of it.
+# SCIM 2.0 provisioning (`/scim/v2/*`) and SCIM token/user-status administration routes
+# (`/auth/scim/*`). Off by default so binaries that must not serve SCIM link none of it.
 scim-admin = []
 
 [dependencies]
@@ -46,6 +46,10 @@ tempfile.workspace = true
 
 [[test]]
 name = "saml_scim_range"
+required-features = ["scim-admin"]
+
+[[test]]
+name = "scim_revocation"
 required-features = ["scim-admin"]
 
 [lints]

@@ -40,6 +40,7 @@ xmltree.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+auth = { path = "../auth", features = ["scim-admin"] }
 contracts = { path = "../contracts", features = ["test-support"] }
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
 table = { path = "../table" }
