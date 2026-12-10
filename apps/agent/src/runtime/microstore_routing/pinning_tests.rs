@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::{
-    catalog::Catalog,
+    catalog::{Catalog, MicroStoreBranchRouter},
     runtime::{
         projection_rpc::AgentProjectionRpc,
         rdb::{RdbExtensionDeps, build_rdb_extension},
@@ -18,6 +18,7 @@ use crate::{
 };
 use contracts::{
     block::{Attachment, BlockAdmin, BlockImport, RelocationImport, SECTOR_BYTES, VolumeId},
+    branch::{BranchId, BranchScope, CreateBranchReq},
     containers::{Create, Directory, Kind, UploadActivity},
     projection_rpc::ProjectionRpcReq,
     rdb::{RdbPort, RdbSessionContext},
@@ -36,7 +37,7 @@ use contracts::{
 };
 use model::{DatasetId, Error, Result};
 use placement::MediaClass;
-use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, ReadSnapshotPort};
 use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
 use std::{
     collections::BTreeMap,
@@ -453,6 +454,109 @@ fn rdb_sql_write_add_disk_read_preserves_database_family_routes() -> Result<()> 
             .unwrap();
         assert_eq!(res2.rows.len(), 2);
     });
+    Ok(())
+}
+
+#[test]
+fn branch_scope_lookups_fail_closed_and_preserve_confirmed_miss_routes() -> Result<()> {
+    let fx = TestFixture::open(4)?;
+    let catalog = fx.open_catalog()?;
+    let tables = fx.table_router();
+    let branches = MicroStoreBranchRouter::new(
+        Arc::clone(&fx.router),
+        Arc::clone(&catalog),
+        Arc::clone(&tables),
+    );
+
+    let table = test_table_schema(842, "branch_route_table");
+    tables.create_table_with_id(&table)?;
+    let table_scope = BranchScope::Table(table.name.clone());
+    let table_shard = tables.shard_for_table(table.id)?;
+    assert_eq!(
+        branches.shard_for_scope(&table_scope)?.shard_id,
+        table_shard.shard_id
+    );
+
+    for (kind, name) in [
+        (Kind::Bucket, "branch-route-bucket"),
+        (Kind::Share, "branch-route-share"),
+    ] {
+        let container = catalog.create(Create {
+            kind,
+            name: name.into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        let scope = if kind == Kind::Bucket {
+            BranchScope::Bucket(name.into())
+        } else {
+            BranchScope::Namespace(name.into())
+        };
+        let branch = branches.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse(name)?,
+            parent_branch: None,
+            scope,
+            as_of: None,
+        })?;
+        let owning_shard = fx
+            .router
+            .shard_for_dataset_healthy(DatasetId(container.dataset))?;
+        assert_eq!(
+            owning_shard
+                .branch_store()
+                .get_branch(&branch.branch_id)?
+                .branch_id,
+            branch.branch_id
+        );
+    }
+
+    let missing_bucket = BranchScope::Bucket("missing-bucket".into());
+    let missing_namespace = BranchScope::Namespace("missing-share".into());
+    for (scope, key) in [
+        (&missing_bucket, b"bucket:missing-bucket".as_slice()),
+        (&missing_namespace, b"namespace:missing-share".as_slice()),
+        (
+            &BranchScope::Table("missing_table".into()),
+            b"table:missing_table".as_slice(),
+        ),
+        (&BranchScope::Table("123".into()), &123_u64.to_be_bytes()),
+    ] {
+        assert_eq!(
+            branches.shard_for_scope(scope)?.shard_id,
+            fx.router.shard_for_key_healthy(key)?.shard_id
+        );
+    }
+
+    // Saturate the separate catalog pool's read slots while branch shards stay available.
+    let catalog_views = (0..volume::Limits::default().max_read_views)
+        .map(|_| fx.owner.runtime().snapshot())
+        .collect::<Result<Vec<_>>>()?;
+    assert!(table_shard.fence("injected table lookup failure"));
+
+    let failed_id = BranchId::parse("failed-scope-lookup")?;
+    for (scope, expected) in [
+        (missing_bucket, model::ErrorKind::ResourceExhausted),
+        (missing_namespace, model::ErrorKind::ResourceExhausted),
+        (table_scope, model::ErrorKind::Conflict),
+    ] {
+        let result = branches.create_branch(&CreateBranchReq {
+            branch_id: failed_id.clone(),
+            parent_branch: None,
+            scope,
+            as_of: None,
+        });
+        assert_eq!(
+            result
+                .expect_err("lookup failure must abort branch creation")
+                .kind(),
+            expected
+        );
+        assert!(branches.get_branch(&failed_id)?.is_none());
+    }
+    drop(catalog_views);
     Ok(())
 }
 
