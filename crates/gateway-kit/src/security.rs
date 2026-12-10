@@ -476,22 +476,22 @@ mod tests {
     use model::Error;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     };
     use transport::{
         AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
         start_multiplex_tls,
     };
 
-    struct TestMtls {
-        ca: Vec<u8>,
-        srv_cert: Vec<u8>,
-        srv_key: Vec<u8>,
-        cli_cert: Vec<u8>,
-        cli_key: Vec<u8>,
+    pub(super) struct TestMtls {
+        pub(super) ca: Vec<u8>,
+        pub(super) srv_cert: Vec<u8>,
+        pub(super) srv_key: Vec<u8>,
+        pub(super) cli_cert: Vec<u8>,
+        pub(super) cli_key: Vec<u8>,
     }
 
-    fn test_mtls() -> Result<TestMtls> {
+    pub(super) fn test_mtls() -> Result<TestMtls> {
         let now = pki::now_secs();
         let (mat, ca) = pki::CaAuthority::generate("gateway-kit-sec-test", now)?;
         let dns = ["localhost".to_owned()];
@@ -525,18 +525,20 @@ mod tests {
     type QueryHook = Box<dyn FnMut(&MemTable, usize) + Send>;
 
     #[derive(Default)]
-    struct ToggleShieldTable {
+    pub(super) struct ToggleShieldTable {
         inner: MemTable,
         fail_queries: AtomicBool,
+        #[cfg_attr(not(feature = "authority"), allow(dead_code))]
+        pub(super) get_item_error_mode: AtomicU8,
         max_page_size: AtomicUsize,
         query_calls: AtomicUsize,
-        get_item_calls: AtomicUsize,
+        pub(super) get_item_calls: AtomicUsize,
         saw_non_consistent_read: AtomicBool,
         on_query_hook: Mutex<Option<QueryHook>>,
     }
 
     impl ToggleShieldTable {
-        fn set_quarantine_list(&self, list: Vec<QuarantinedPrincipal>) -> Result<()> {
+        pub(super) fn set_quarantine_list(&self, list: Vec<QuarantinedPrincipal>) -> Result<()> {
             let spec = shield_quarantine_spec();
             let tid = self
                 .inner
@@ -585,7 +587,18 @@ mod tests {
             if !req.consistent_read {
                 self.saw_non_consistent_read.store(true, Ordering::Release);
             }
-            self.inner.get_item(req)
+            match self.get_item_error_mode.load(Ordering::Acquire) {
+                0 => self.inner.get_item(req),
+                1 => Err(Error::backend_message(
+                    "transient authority backend failure",
+                )),
+                2 => Err(Error::Conflict(
+                    "follower cannot serve consistent read".into(),
+                )),
+                _ => Err(Error::ResourceExhausted(
+                    "authority backend unavailable".into(),
+                )),
+            }
         }
         fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
             self.inner.update_item(req)
@@ -664,7 +677,7 @@ mod tests {
         }
     }
 
-    fn mount_shield_table(shield_table: Arc<ToggleShieldTable>) -> TableServices {
+    pub(super) fn mount_shield_table(shield_table: Arc<ToggleShieldTable>) -> TableServices {
         let mut svc = TableServices::new(Arc::clone(&shield_table) as Arc<dyn TablePort>);
         svc.directory = Some(Arc::clone(&shield_table) as Arc<dyn PartitionDirectoryPort>);
         svc.platform_ensure = Some(shield_table as Arc<dyn PlatformTableEnsurePort>);
