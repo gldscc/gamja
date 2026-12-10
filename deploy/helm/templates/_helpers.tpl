@@ -101,12 +101,27 @@ app.kubernetes.io/component: {{ $comp }}
 {{- printf "%s-agent" (include "gamja.fullname" .) -}}
 {{- end -}}
 
+{{- /* io_uring data plane (gamja-agent and the storage format/inspection Jobs) only: the
+deploy/seccomp/gamja-io_uring.json Localhost profile (files/seccomp symlink). Never Unconfined. */}}
+{{- define "gamja.ioUringSeccompProfile" -}}
+seccompProfile:
+  type: Localhost
+  localhostProfile: gamja/gamja-io_uring.json
+{{- end -}}
+
+{{- define "gamja.ioUringSeccompJson" -}}
+{{- $profile := .Files.Get "files/seccomp/gamja-io_uring.json" -}}
+{{- if not $profile -}}
+{{- fail "files/seccomp/gamja-io_uring.json is missing; it must be the symlink to deploy/seccomp/gamja-io_uring.json" -}}
+{{- end -}}
+{{- $profile -}}
+{{- end -}}
+
 {{- define "gamja.agentPodSecurity" -}}
 runAsUser: {{ .Values.agent.securityContext.runAsUser }}
 runAsGroup: {{ .Values.agent.securityContext.runAsGroup }}
 runAsNonRoot: {{ ne (int .Values.agent.securityContext.runAsUser) 0 }}
-seccompProfile:
-  type: RuntimeDefault
+{{ include "gamja.ioUringSeccompProfile" . }}
 {{- if ne .Values.agent.securityContext.fsGroup nil }}
 fsGroup: {{ .Values.agent.securityContext.fsGroup }}
 {{- end }}
@@ -504,4 +519,12 @@ gateways (#646): gw-table, gw-sqs, gw-function, the gw-rdb Data API, or gamja-id
 - name: GAMJA_CERT_DNS
   value: {{ printf "%s,%s.%s.svc" $svc $svc $root.Release.Namespace | quote }}
 {{- end }}
+{{- end -}}
+
+{{- define "gamja.seccompInstallerScript" -}}
+{{- $script := .Files.Get "files/seccomp/install-io_uring-profile.sh" -}}
+{{- if not $script -}}
+{{- fail "files/seccomp/install-io_uring-profile.sh is missing; it must be the symlink to deploy/seccomp/install-io_uring-profile.sh" -}}
+{{- end -}}
+{{- $script -}}
 {{- end -}}

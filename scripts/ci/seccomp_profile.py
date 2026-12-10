@@ -4,7 +4,9 @@
 Docker >= 25's default seccomp profile denies io_uring, and the gamja storage engine
 (`volume::device::direct_io`) requires it with no buffered fallback. The Compose data-plane
 services (the `gamja` CLI storage init, gamja-controller, gamja-agent) run under this profile.
-Every other service keeps Docker's built-in default profile.
+Every other service keeps Docker's built-in default profile. The Helm charts read this same file
+through their `files/seccomp/gamja-io_uring.json` symlinks for their io_uring Pods' Localhost profile
+(asserted by deploy/helm/tests/check.py).
 
 The profile is derived mechanically from a pinned upstream file (tag + SHA-256). Exactly
 IO_URING_SYSCALLS are added to the unconditional allow rule, and nothing else changes. CI runs
