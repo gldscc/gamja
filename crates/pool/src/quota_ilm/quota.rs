@@ -12,8 +12,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use token_bucket::ScopeRateBuckets;
 pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
+use token_bucket::{ScopeRateBuckets, ScopeRateUpdate};
 
 /// Scope to which a [`QuotaRule`] applies.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -103,6 +103,39 @@ struct ScopeEntry {
     rate: Mutex<ScopeRateBuckets>,
 }
 
+/// A validated rule change whose potentially fallible bucket construction has completed.
+/// Preparing every change before applying any of them keeps snapshot refresh atomic.
+struct PreparedRule {
+    rule: QuotaRule,
+    rates: ScopeRateUpdate,
+}
+
+impl PreparedRule {
+    fn prepare(
+        rule: QuotaRule,
+        previous: Option<&ScopeEntry>,
+        now_ms: u64,
+    ) -> Result<Option<Self>> {
+        let previous = previous.map(|entry| &entry.rule);
+        if previous == Some(&rule) {
+            return Ok(None);
+        }
+        let rates = ScopeRateUpdate::prepare(previous, &rule, now_ms)?;
+        Ok(Some(Self { rule, rates }))
+    }
+
+    fn apply(self, map: &mut BTreeMap<QuotaScope, ScopeEntry>, scope: QuotaScope) {
+        let entry = map.entry(scope).or_insert_with(|| ScopeEntry {
+            rule: self.rule,
+            ledger: Arc::default(),
+            rate: Mutex::default(),
+        });
+        entry.rule = self.rule;
+        // The map write lock excludes all rate operations, so no scope lock is needed.
+        self.rates.apply(entry.rate.get_mut());
+    }
+}
+
 /// Thread-safe per-tenant/bucket/volume quota tracker and atomic rate-limiter.
 pub struct QuotaEnforcer {
     scopes: RwLock<BTreeMap<QuotaScope, ScopeEntry>>,
@@ -144,28 +177,19 @@ impl QuotaEnforcer {
         self.scopes.read().keys().cloned().collect()
     }
 
-    /// Install or update the [`QuotaRule`] for `scope`, preserving existing byte counters.
+    /// Install or update the [`QuotaRule`] for `scope`, preserving existing byte counters
+    /// and unchanged rate-limit buckets.
     ///
-    /// Rate-limit buckets start full at a 1-second burst (`burst = rate_per_sec`); single
-    /// supported charges larger than `burst` are admitted with refill debt once full so writes
-    /// make finite progress at the configured rate.
+    /// New and changed rate-limit buckets start full at a 1-second burst (`burst = rate_per_sec`);
+    /// single supported charges larger than `burst` are admitted with refill debt once full so
+    /// writes make finite progress at the configured rate.
     pub fn set_rule(&self, scope: QuotaScope, rule: QuotaRule, now_ms: u64) -> Result<()> {
         rule.validate()?;
-        let rate = ScopeRateBuckets::from_rule(&rule, now_ms)?;
-
         let mut map = self.scopes.write();
-        let ledger = map
-            .get(&scope)
-            .map_or_else(Arc::default, |entry| Arc::clone(&entry.ledger));
-        map.insert(
-            scope,
-            ScopeEntry {
-                rule,
-                ledger,
-                rate: Mutex::new(rate),
-            },
-        );
-        self.rule_count.store(map.len(), Ordering::Release);
+        if let Some(change) = PreparedRule::prepare(rule, map.get(&scope), now_ms)? {
+            change.apply(&mut map, scope);
+            self.rule_count.store(map.len(), Ordering::Release);
+        }
         Ok(())
     }
 
@@ -183,43 +207,29 @@ impl QuotaEnforcer {
     /// and unchanged rate-limit buckets for retained scopes. Fails closed without mutating
     /// existing rules if any incoming rule fails validation.
     pub fn sync_rules(&self, rules: &[(QuotaScope, QuotaRule)], now_ms: u64) -> Result<()> {
-        for (_, rule) in rules {
-            rule.validate()?;
-        }
-        let mut prepared = BTreeMap::new();
+        // Validate every input, including overwritten duplicates; the last valid rule for
+        // each scope wins. This index borrows the input instead of cloning scope keys.
+        let mut desired = BTreeMap::new();
         for (scope, rule) in rules {
-            prepared.insert(
-                scope.clone(),
-                (*rule, ScopeRateBuckets::from_rule(rule, now_ms)?),
-            );
+            rule.validate()?;
+            desired.insert(scope, rule);
         }
 
         let mut map = self.scopes.write();
-        let mut next = BTreeMap::new();
-        for (scope, (rule, fresh_rate)) in prepared {
-            let (ledger, rate) = match map.remove(&scope) {
-                Some(prev) => (
-                    prev.ledger,
-                    ScopeRateBuckets::preserve_unchanged(
-                        &prev.rule,
-                        prev.rate.into_inner(),
-                        &rule,
-                        fresh_rate,
-                    ),
-                ),
-                None => (Arc::default(), fresh_rate),
-            };
-            next.insert(
-                scope,
-                ScopeEntry {
-                    rule,
-                    ledger,
-                    rate: Mutex::new(rate),
-                },
-            );
+        let mut changes = Vec::new();
+        for (&scope, &rule) in &desired {
+            if let Some(change) = PreparedRule::prepare(*rule, map.get(scope), now_ms)? {
+                changes.push((scope, change));
+            }
         }
-        self.rule_count.store(next.len(), Ordering::Release);
-        *map = next;
+
+        // Only after preparation succeeds, remove absent scopes and apply changes in place.
+        // Retained unchanged entries are neither constructed nor moved into a new map.
+        map.retain(|scope, _| desired.contains_key(scope));
+        for (scope, change) in changes {
+            change.apply(&mut map, scope.clone());
+        }
+        self.rule_count.store(map.len(), Ordering::Release);
         Ok(())
     }
 
@@ -565,3 +575,7 @@ const fn apply_signed(current: u64, delta: i64) -> u64 {
 #[cfg(test)]
 #[path = "pacing_tests.rs"]
 mod pacing_tests;
+
+#[cfg(test)]
+#[path = "refresh_tests.rs"]
+mod refresh_tests;

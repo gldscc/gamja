@@ -20,44 +20,82 @@ use std::{collections::BTreeSet, time::Duration};
 /// Multi-bucket and multi-scope checks are all-or-nothing: if either IOPS or bandwidth on any
 /// matched scope is throttled, no debit is performed. The enforcer holds every matched scope
 /// lock in scope-key order across refill, check and commit.
+#[derive(Default)]
 pub(super) struct ScopeRateBuckets {
     iops: Option<AtomicTokenBucket>,
     bw: Option<AtomicTokenBucket>,
 }
 
-impl ScopeRateBuckets {
-    pub(super) fn from_rule(rule: &QuotaRule, now_ms: u64) -> Result<Self> {
-        let iops = rule
-            .max_iops
-            .map(|r| AtomicTokenBucket::new(r, now_ms))
+/// A prepared per-rate change. Unchanged buckets retain their balance, debt and refill time;
+/// replacements (including removal) are constructed only for changed limits.
+enum BucketUpdate {
+    Keep,
+    Replace(Option<AtomicTokenBucket>),
+}
+
+impl BucketUpdate {
+    fn prepare(previous: Option<u64>, next: Option<u64>, now_ms: u64) -> Result<Self> {
+        if previous == next {
+            return Ok(Self::Keep);
+        }
+        let replacement = next
+            .map(|rate| {
+                #[cfg(test)]
+                BUCKET_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
+                AtomicTokenBucket::new(rate, now_ms)
+            })
             .transpose()?;
-        let bw = rule
-            .max_bandwidth_bps
-            .map(|r| AtomicTokenBucket::new(r, now_ms))
-            .transpose()?;
-        Ok(Self { iops, bw })
+        Ok(Self::Replace(replacement))
     }
 
-    pub(super) fn preserve_unchanged(
-        prev_rule: &QuotaRule,
-        prev: Self,
-        next_rule: &QuotaRule,
-        fresh: Self,
-    ) -> Self {
-        Self {
-            iops: if prev_rule.max_iops == next_rule.max_iops {
-                prev.iops
-            } else {
-                fresh.iops
-            },
-            bw: if prev_rule.max_bandwidth_bps == next_rule.max_bandwidth_bps {
-                prev.bw
-            } else {
-                fresh.bw
-            },
+    fn apply(self, bucket: &mut Option<AtomicTokenBucket>) {
+        if let Self::Replace(replacement) = self {
+            *bucket = replacement;
         }
     }
+}
 
+/// Rate changes are prepared separately so an invalid snapshot cannot partly replace live
+/// buckets. Both single-rule and snapshot refresh use this same per-rate reconciliation.
+pub(super) struct ScopeRateUpdate {
+    iops: BucketUpdate,
+    bw: BucketUpdate,
+}
+
+impl ScopeRateUpdate {
+    pub(super) fn prepare(
+        previous: Option<&QuotaRule>,
+        rule: &QuotaRule,
+        now_ms: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            iops: BucketUpdate::prepare(previous.and_then(|r| r.max_iops), rule.max_iops, now_ms)?,
+            bw: BucketUpdate::prepare(
+                previous.and_then(|r| r.max_bandwidth_bps),
+                rule.max_bandwidth_bps,
+                now_ms,
+            )?,
+        })
+    }
+
+    pub(super) fn apply(self, buckets: &mut ScopeRateBuckets) {
+        self.iops.apply(&mut buckets.iops);
+        self.bw.apply(&mut buckets.bw);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Each test observes only constructors run on its own thread.
+    static BUCKET_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn bucket_constructions() -> usize {
+    BUCKET_CONSTRUCTIONS.with(std::cell::Cell::get)
+}
+
+impl ScopeRateBuckets {
     /// Check every bucket before spending anything. The guards keep the entire admission
     /// isolated from competing admissions and budget/refill observations.
     pub(super) fn consume_all_or_nothing(
