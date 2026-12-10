@@ -71,9 +71,9 @@ pub use placement_policy::placement_policy_from_record;
 pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
 #[cfg(feature = "tier2-slab")]
 pub use slab::{
-    BlockDiskEntry, BlockTransport, DiskFencedHook, ErasureProfile, LocalSlabShard, ReadCache,
-    SegmentHeader, ShardAppendItem, ShardTransport, SlabConfig, SlabFabric, SlabStats, StripeDir,
-    StripeHeader, StripeRecord,
+    BlockDiskEntry, BlockTransport, DiskFencedHook, ErasureProfile, LocalSlabShard, ProbedStripe,
+    ReadCache, ReconstructedStripe, SegmentHeader, ShardAppendItem, ShardProbeState,
+    ShardTransport, SlabConfig, SlabFabric, SlabStats, StripeDir, StripeHeader, StripeRecord,
 };
 pub use state::{
     META_KEY, OrphanReason, PENDING_SHARD_DELETE_PREFIX, PendingShardDelete, ReplMeta, ReplState,

@@ -8,9 +8,8 @@ use contracts::{
     replication::ReplicaId,
     slab::{ShardLoc, SlabId},
 };
-use model::{ChunkId, Result, crypto::ct_eq, exec::global_fanout_pool, io};
-use replication::{SlabFabric, StripeRecord};
-use std::sync::Arc;
+use model::{ChunkId, Result, crypto::ct_eq};
+use replication::{ShardProbeState, SlabFabric, StripeRecord};
 
 #[derive(Default)]
 pub(super) struct Tier2Progress {
@@ -92,16 +91,11 @@ impl BitRotScrubber {
     ) -> Result<Tier2Counts> {
         let slab_id = record.header.slab_id;
         let shards = record.validated_shards()?;
-        let checks = verify_slab_stripe_shards(
-            fabric,
-            slab_id,
-            record.header.shard_bytes as usize,
-            shards.clone(),
-        )?;
-        let shards_checked = checks.len() as u64;
+        let probed = fabric.probe_stripe_shards(record)?;
+        let shards_checked = probed.states().len() as u64;
         let corrupt: Vec<_> = shards
-            .zip(checks)
-            .filter_map(|(shard, health)| (health == ShardHealthCheck::Corrupt).then_some(shard))
+            .zip(probed.states().iter().copied())
+            .filter_map(|(shard, health)| (health == ShardProbeState::Corrupt).then_some(shard))
             .collect();
         let mut counts = Tier2Counts {
             shards_checked,
@@ -112,11 +106,7 @@ impl BitRotScrubber {
             return Ok(counts);
         }
 
-        let skip: Vec<usize> = corrupt
-            .iter()
-            .map(|(loc, _, _)| usize::from(loc.index))
-            .collect();
-        let reconstruction = fabric.reconstruct_stripe_shards(record, &skip);
+        let reconstruction = fabric.reconstruct_probed_stripe(record, probed);
         for (loc, offset, digest) in corrupt {
             let shard = Tier2ShardIdentity {
                 segment: format!("slab-{:016x}:{}", slab_id.0, record.header.stripe_index),
@@ -193,39 +183,4 @@ fn repair_shard(
 
 fn shard_matches(buf: &[u8], shard_len: usize, digest: ChunkId) -> bool {
     buf.len() == shard_len && ct_eq(&ChunkId::from_bytes(buf).0, &digest.0)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShardHealthCheck {
-    Healthy,
-    Corrupt,
-    Unavailable,
-}
-
-fn verify_slab_stripe_shards<'a>(
-    fabric: &SlabFabric,
-    slab_id: SlabId,
-    shard_len: usize,
-    shards: impl Iterator<Item = (&'a contracts::slab::ShardLoc, Option<u64>, ChunkId)>,
-) -> Result<Vec<ShardHealthCheck>> {
-    let tr = Arc::clone(fabric.transport());
-    let jobs = shards
-        .map(|(loc, offset, digest)| (loc.index, ReplicaId(loc.replica), offset, digest))
-        .collect();
-    let io_class = io::current();
-    global_fanout_pool().map(jobs, move |(shard_idx, rep, off, expected)| {
-        io::with_class(io_class, || {
-            let Some(offset) = off else {
-                return ShardHealthCheck::Unavailable;
-            };
-            if !tr.is_healthy(rep) {
-                return ShardHealthCheck::Unavailable;
-            }
-            match tr.read_range(rep, slab_id, shard_idx, offset, shard_len) {
-                Ok(buf) if shard_matches(&buf, shard_len, expected) => ShardHealthCheck::Healthy,
-                Ok(_) | Err(model::Error::Corruption(_)) => ShardHealthCheck::Corrupt,
-                Err(_) => ShardHealthCheck::Unavailable,
-            }
-        })
-    })
 }

@@ -1791,3 +1791,314 @@ fn wave17b_meta_wal_auto_checkpoint_above_50_pct_and_logged_slabs_compaction() -
     );
     Ok(())
 }
+
+#[test]
+fn reconstruct_probed_stripe_reuses_verified_inputs_and_rejects_mismatched_record() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTransport {
+        inner: Arc<BlockTransport>,
+        reads: AtomicUsize,
+    }
+
+    impl ShardTransport for CountingTransport {
+        fn append_stripe(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            segment_header: &[u8],
+            stripe_header: &[u8],
+            data: &[u8],
+        ) -> Result<u64> {
+            self.inner.append_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
+        }
+
+        fn read_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .read_range(replica, slab_id, shard_index, offset, len)
+        }
+
+        fn repair_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<()> {
+            self.inner
+                .repair_range(replica, slab_id, shard_index, offset, data)
+        }
+
+        fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+            self.inner.delete_shard(replica, slab_id, shard_index)
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let targets: Vec<ReplicaTarget> = (1..=3u8)
+        .map(|i| {
+            let mut target = make_target(i, 100 - i, false);
+            target.zone = Some("zone-a".into());
+            target
+        })
+        .collect();
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
+    let transport = Arc::new(CountingTransport {
+        inner: Arc::clone(&local),
+        reads: AtomicUsize::new(0),
+    });
+    let mut cfg = SlabConfig::new(targets);
+    cfg.fault_tolerance = 1;
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+    fabric.put(&pseudo_random(11, 60 * 1024))?;
+    fabric.put(&pseudo_random(29, 60 * 1024))?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 2);
+
+    let victim_off = stripes[0].shard_disk_offsets[1].unwrap();
+    let shard_len = stripes[0].header.shard_bytes as usize;
+    let rep1 = ReplicaId(stripes[0].location.shards[1].replica);
+    local.repair_range(rep1, slab_id, 1, victim_off, &vec![0x5A; shard_len])?;
+
+    transport.reads.store(0, Ordering::Relaxed);
+    let probed = fabric.probe_stripe_shards(&stripes[0])?;
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        probed.states(),
+        &[
+            ShardProbeState::Healthy,
+            ShardProbeState::Corrupt,
+            ShardProbeState::Healthy,
+        ]
+    );
+
+    // Mismatched stripe record must fail closed without touching transport.
+    transport.reads.store(0, Ordering::Relaxed);
+    let mismatch = fabric.reconstruct_probed_stripe(&stripes[1], probed);
+    assert!(matches!(mismatch, Err(Error::InvalidArgument(_))));
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 0);
+
+    // Same-identity record with different digest metadata must fail closed even on the
+    // all-healthy fast path (without touching transport or returning stale buffers).
+    let healthy_probe = fabric.probe_stripe_shards(&stripes[1])?;
+    assert_eq!(
+        healthy_probe.states(),
+        &[
+            ShardProbeState::Healthy,
+            ShardProbeState::Healthy,
+            ShardProbeState::Healthy,
+        ]
+    );
+    let mut forged_digest = (*stripes[1]).clone();
+    forged_digest.shard_digests[0].0[0] ^= 0xFF;
+    transport.reads.store(0, Ordering::Relaxed);
+    let digest_mismatch = fabric.reconstruct_probed_stripe(&forged_digest, healthy_probe);
+    assert!(matches!(digest_mismatch, Err(Error::InvalidArgument(_))));
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 0);
+
+    // Same-identity record with same total shard count but different erasure profile must fail closed.
+    let healthy_probe = fabric.probe_stripe_shards(&stripes[1])?;
+    let mut forged_profile = (*stripes[1]).clone();
+    forged_profile.header.profile = ErasureProfile::Rs {
+        data_shards: 1,
+        parity_shards: 2,
+    };
+    forged_profile.header.padded_stripe_bytes = forged_profile.header.shard_bytes;
+    forged_profile.header.payload_bytes = forged_profile
+        .header
+        .payload_bytes
+        .min(forged_profile.header.shard_bytes);
+    assert!(forged_profile.validated_shards().is_ok());
+    transport.reads.store(0, Ordering::Relaxed);
+    let profile_mismatch = fabric.reconstruct_probed_stripe(&forged_profile, healthy_probe);
+    assert!(matches!(profile_mismatch, Err(Error::InvalidArgument(_))));
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 0);
+
+    // Matching stripe reconstructs using verified probe buffers with zero extra reads.
+    let probed = fabric.probe_stripe_shards(&stripes[0])?;
+    transport.reads.store(0, Ordering::Relaxed);
+    let recon = fabric.reconstruct_probed_stripe(&stripes[0], probed)?;
+    assert_eq!(transport.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(recon.originally_valid, vec![true, false, true]);
+    assert_eq!(
+        model::ChunkId::from_bytes(&recon.shards[1]),
+        stripes[0].shard_digests[1]
+    );
+    Ok(())
+}
+
+#[test]
+fn reconstruct_probed_stripe_reads_hint_skipped_candidate_at_recovery_threshold() -> Result<()> {
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+
+    struct HintTransport {
+        inner: Arc<BlockTransport>,
+        unhealthy_hint: Mutex<Option<ReplicaId>>,
+        read_counts: Mutex<BTreeMap<u8, usize>>,
+    }
+
+    impl HintTransport {
+        fn read_count(&self, shard_index: u8) -> usize {
+            self.read_counts
+                .lock()
+                .get(&shard_index)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl ShardTransport for HintTransport {
+        fn append_stripe(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            segment_header: &[u8],
+            stripe_header: &[u8],
+            data: &[u8],
+        ) -> Result<u64> {
+            self.inner.append_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
+        }
+
+        fn read_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>> {
+            *self.read_counts.lock().entry(shard_index).or_insert(0) += 1;
+            self.inner
+                .read_range(replica, slab_id, shard_index, offset, len)
+        }
+
+        fn repair_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<()> {
+            self.inner
+                .repair_range(replica, slab_id, shard_index, offset, data)
+        }
+
+        fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+            self.inner.delete_shard(replica, slab_id, shard_index)
+        }
+
+        fn is_healthy(&self, replica: ReplicaId) -> bool {
+            *self.unhealthy_hint.lock() != Some(replica)
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let targets: Vec<ReplicaTarget> = (1..=3u8)
+        .map(|i| {
+            let mut target = make_target(i, 100 - i, false);
+            target.zone = Some("zone-a".into());
+            target
+        })
+        .collect();
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
+    let transport = Arc::new(HintTransport {
+        inner: Arc::clone(&local),
+        unhealthy_hint: Mutex::new(None),
+        read_counts: Mutex::new(BTreeMap::new()),
+    });
+    let mut cfg = SlabConfig::new(targets);
+    cfg.fault_tolerance = 1; // RS(2, 1): threshold = 2 shards
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+    fabric.put(&pseudo_random(41, 60 * 1024))?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 1);
+    let record = &stripes[0];
+
+    // Corrupt shard 1 and mark shard 2's replica with a stale/false health hint while keeping
+    // its underlying data readable. Only shard 0 is verified during probing (1 < threshold 2).
+    let victim_off = record.shard_disk_offsets[1].unwrap();
+    let shard_len = record.header.shard_bytes as usize;
+    let rep1 = ReplicaId(record.location.shards[1].replica);
+    let rep2 = ReplicaId(record.location.shards[2].replica);
+    local.repair_range(rep1, slab_id, 1, victim_off, &vec![0xA5; shard_len])?;
+    *transport.unhealthy_hint.lock() = Some(rep2);
+    transport.read_counts.lock().clear();
+
+    let probed = fabric.probe_stripe_shards(record)?;
+    assert_eq!(
+        probed.states(),
+        &[
+            ShardProbeState::Healthy,
+            ShardProbeState::Corrupt,
+            ShardProbeState::Unavailable,
+        ]
+    );
+    assert_eq!(transport.read_count(0), 1);
+    assert_eq!(transport.read_count(1), 1);
+    assert_eq!(transport.read_count(2), 0);
+
+    // Reconstruction needs one more candidate: it must perform a first verified read of the
+    // hint-skipped shard 2 without re-fetching shard 0 or shard 1.
+    let recon = fabric.reconstruct_probed_stripe(record, probed)?;
+    assert_eq!(transport.read_count(0), 1);
+    assert_eq!(transport.read_count(1), 1);
+    assert_eq!(transport.read_count(2), 1);
+    assert_eq!(recon.originally_valid, vec![true, false, true]);
+    assert_eq!(
+        model::ChunkId::from_bytes(&recon.shards[1]),
+        record.shard_digests[1]
+    );
+
+    // When verified shards already meet the threshold (after repairing shard 1), reconstruction
+    // must not touch the hint-skipped shard 2.
+    local.repair_range(rep1, slab_id, 1, victim_off, &recon.shards[1])?;
+    transport.read_counts.lock().clear();
+    let probed = fabric.probe_stripe_shards(record)?;
+    assert_eq!(
+        probed.states(),
+        &[
+            ShardProbeState::Healthy,
+            ShardProbeState::Healthy,
+            ShardProbeState::Unavailable,
+        ]
+    );
+    let recon = fabric.reconstruct_probed_stripe(record, probed)?;
+    assert_eq!(transport.read_count(0), 1);
+    assert_eq!(transport.read_count(1), 1);
+    assert_eq!(transport.read_count(2), 0);
+    assert_eq!(recon.originally_valid, vec![true, true, false]);
+    assert_eq!(
+        model::ChunkId::from_bytes(&recon.shards[2]),
+        record.shard_digests[2]
+    );
+    Ok(())
+}

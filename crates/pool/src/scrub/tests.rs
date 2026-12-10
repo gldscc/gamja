@@ -844,7 +844,7 @@ enum RepairFault {
 struct InstrumentedSlabTransport {
     inner: Arc<BlockTransport>,
     stats: Arc<ParallelProbeStats>,
-    unavailable_replica: Option<ReplicaId>,
+    unavailable_replica: Mutex<Option<ReplicaId>>,
     wait_replica: Option<ReplicaId>,
     signal_replica: Option<ReplicaId>,
     wait_for_peer: Option<Arc<OneShotSignal>>,
@@ -854,6 +854,9 @@ struct InstrumentedSlabTransport {
     panic_read: Mutex<Option<(SlabId, u8, u64)>>,
     repair_faults: Mutex<BTreeMap<u8, RepairFault>>,
     readback_fault: Mutex<Option<(SlabId, u8, u64, RepairFault)>>,
+    unhealthy_hint_replica: Mutex<Option<ReplicaId>>,
+    read_counts: Mutex<BTreeMap<u8, usize>>,
+    repair_counts: Mutex<BTreeMap<u8, usize>>,
 }
 
 impl InstrumentedSlabTransport {
@@ -868,7 +871,7 @@ impl InstrumentedSlabTransport {
         Self {
             inner,
             stats,
-            unavailable_replica,
+            unavailable_replica: Mutex::new(unavailable_replica),
             wait_replica,
             signal_replica,
             wait_for_peer: wait_replica.and(signal.clone()),
@@ -878,7 +881,31 @@ impl InstrumentedSlabTransport {
             panic_read: Mutex::new(None),
             repair_faults: Mutex::new(BTreeMap::new()),
             readback_fault: Mutex::new(None),
+            unhealthy_hint_replica: Mutex::new(None),
+            read_counts: Mutex::new(BTreeMap::new()),
+            repair_counts: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn reset_counts(&self) {
+        self.read_counts.lock().clear();
+        self.repair_counts.lock().clear();
+    }
+
+    fn read_count(&self, shard_index: u8) -> usize {
+        self.read_counts
+            .lock()
+            .get(&shard_index)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn repair_count(&self, shard_index: u8) -> usize {
+        self.repair_counts
+            .lock()
+            .get(&shard_index)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -910,6 +937,7 @@ impl ShardTransport for InstrumentedSlabTransport {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
+        *self.read_counts.lock().entry(shard_index).or_insert(0) += 1;
         let mut panic_read = self.panic_read.lock();
         if *panic_read == Some((slab_id, shard_index, offset)) {
             *panic_read = None;
@@ -953,7 +981,7 @@ impl ShardTransport for InstrumentedSlabTransport {
                 self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
             }
         }
-        if self.unavailable_replica == Some(replica) {
+        if *self.unavailable_replica.lock() == Some(replica) {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "simulated unavailable slab peer",
@@ -979,6 +1007,7 @@ impl ShardTransport for InstrumentedSlabTransport {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
+        *self.repair_counts.lock().entry(shard_index).or_insert(0) += 1;
         let fault = self.repair_faults.lock().get(&shard_index).copied();
         match fault {
             Some(RepairFault::RejectWrite) => {
@@ -997,6 +1026,10 @@ impl ShardTransport for InstrumentedSlabTransport {
 
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.inner.delete_shard(replica, slab_id, shard_index)
+    }
+
+    fn is_healthy(&self, replica: ReplicaId) -> bool {
+        *self.unhealthy_hint_replica.lock() != Some(replica)
     }
 }
 
@@ -1454,5 +1487,211 @@ fn tier2_scrub_reports_every_detected_shard_and_requires_verified_readback() -> 
             assert!(pass.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn tier2_scrub_repair_fetches_each_candidate_once_for_rs_and_lrc_and_verifies_readback()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("scrub-reuse.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+
+    let cases: &[(&str, usize, &[usize])] = &[("rs_4_2", 6, &[1, 4]), ("lrc_12_2_2", 16, &[0, 7])];
+
+    for &(profile, total_shards, victims) in cases {
+        let local = open_embedded_block_transport(dir.path(), profile, total_shards as u8)?;
+        let tx = Arc::new(InstrumentedSlabTransport::new(
+            Arc::clone(&local),
+            Arc::new(ParallelProbeStats::new(1)),
+            None,
+            None,
+            None,
+            None,
+        ));
+        let (_, fabric) = build_slab_fabric(
+            &dir.path().join(format!("fabric-{profile}")),
+            total_shards as u8,
+            profile,
+            Some(tx.clone()),
+        )?;
+        let payload = pattern_bytes(60 * 1024, total_shards as u64 + 7);
+        let ptr = fabric.put(&payload)?;
+        let slab_id = fabric.seal_active_slab()?;
+        let stripes = fabric.directory().slab_stripes(slab_id);
+        assert_eq!(stripes.len(), 1);
+
+        for &victim_idx in victims {
+            let victim = &stripes[0].location.shards[victim_idx];
+            let off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + 64;
+            flip_shard_bit(
+                local.as_ref(),
+                ReplicaId(victim.replica),
+                slab_id,
+                victim.index,
+                off,
+            )?;
+        }
+
+        tx.reset_counts();
+        let scrubber = BitRotScrubber::new(pool.raw_store())?;
+        let report = scrubber.scrub_tier2_stripes(&fabric, || true)?;
+        assert_eq!(report.shards_checked, total_shards as u64);
+        assert_eq!(report.corruptions_detected, victims.len() as u64);
+        assert_eq!(report.corruptions_repaired, victims.len() as u64);
+
+        for idx in 0..total_shards {
+            let shard_idx = idx as u8;
+            if victims.contains(&idx) {
+                assert_eq!(
+                    tx.repair_count(shard_idx),
+                    1,
+                    "{profile}: victim shard {idx} must be repaired once"
+                );
+                assert_eq!(
+                    tx.read_count(shard_idx),
+                    2,
+                    "{profile}: victim shard {idx} must be fetched once during probe and once for independent readback"
+                );
+            } else {
+                assert_eq!(
+                    tx.repair_count(shard_idx),
+                    0,
+                    "{profile}: healthy candidate shard {idx} must not be repaired"
+                );
+                assert_eq!(
+                    tx.read_count(shard_idx),
+                    1,
+                    "{profile}: healthy candidate shard {idx} must be fetched exactly once (reused for reconstruction)"
+                );
+            }
+        }
+        assert_eq!(
+            fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
+            payload.as_slice()
+        );
+
+        // Failure path: if the repair write is ignored on disk, independent readback must
+        // still catch the mismatch while healthy candidates are still fetched only once.
+        let victim_idx = victims[0];
+        let victim = &stripes[0].location.shards[victim_idx];
+        let off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + 32;
+        flip_shard_bit(
+            local.as_ref(),
+            ReplicaId(victim.replica),
+            slab_id,
+            victim.index,
+            off,
+        )?;
+        tx.repair_faults
+            .lock()
+            .insert(victim.index, RepairFault::IgnoreWrite);
+        tx.reset_counts();
+        let fail_report = scrubber.scrub_tier2_stripes(&fabric, || true)?;
+        assert_eq!(fail_report.corruptions_detected, 1);
+        assert_eq!(fail_report.corruptions_repaired, 0);
+        assert!(fail_report.findings.iter().any(|finding| {
+            matches!(
+                finding,
+                ScrubFinding::Tier2ShardRepairFailed {
+                    shard,
+                    repair_failure: Tier2RepairFailure::ReadbackMismatch,
+                } if shard.shard_index == victim.index
+            )
+        }));
+        for idx in 0..total_shards {
+            let expected_reads = if idx == victim_idx { 2 } else { 1 };
+            assert_eq!(
+                tx.read_count(idx as u8),
+                expected_reads,
+                "{profile}: unexpected fetch count for shard {idx} on readback mismatch path"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_scrub_repairs_at_threshold_using_readable_candidate_with_false_health_hint() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("scrub-stale-hint.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+
+    // RS(4, 2): 6 shards total, recovery threshold = 4.
+    let local = open_embedded_block_transport(dir.path(), "rs_4_2_hint", 6)?;
+    let tx = Arc::new(InstrumentedSlabTransport::new(
+        Arc::clone(&local),
+        Arc::new(ParallelProbeStats::new(1)),
+        None,
+        None,
+        None,
+        None,
+    ));
+    let (_, fabric) = build_slab_fabric(
+        &dir.path().join("fabric-hint-live"),
+        6,
+        "rs_4_2",
+        Some(tx.clone()),
+    )?;
+    let payload = pattern_bytes(60 * 1024, 91);
+    let ptr = fabric.put(&payload)?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 1);
+
+    // Corrupt shard 1, make shard 4 return a read error, and give shard 5 a stale/false
+    // unhealthy hint while keeping it readable. Probe verifies only shards 0, 2, 3 (3 < 4),
+    // so repair must read hint-skipped shard 5 once to reach the recovery threshold.
+    let victim_idx = 1usize;
+    let unavailable_idx = 4usize;
+    let hint_skipped_idx = 5usize;
+    let victim = &stripes[0].location.shards[victim_idx];
+    let victim_off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + 64;
+    flip_shard_bit(
+        local.as_ref(),
+        ReplicaId(victim.replica),
+        slab_id,
+        victim.index,
+        victim_off,
+    )?;
+    *tx.unavailable_replica.lock() = Some(ReplicaId(
+        stripes[0].location.shards[unavailable_idx].replica,
+    ));
+    *tx.unhealthy_hint_replica.lock() = Some(ReplicaId(
+        stripes[0].location.shards[hint_skipped_idx].replica,
+    ));
+    tx.reset_counts();
+
+    let scrubber = BitRotScrubber::new(pool.raw_store())?;
+    let report = scrubber.scrub_tier2_stripes(&fabric, || true)?;
+    assert_eq!(report.shards_checked, 6);
+    assert_eq!(report.corruptions_detected, 1);
+    assert_eq!(report.corruptions_repaired, 1);
+    assert_eq!(tx.repair_count(victim_idx as u8), 1);
+
+    // Verified shards (0, 2, 3), failed peer (4), and hint-skipped peer (5) are each read once;
+    // corrupt victim (1) is read twice (probe + independent readback).
+    for idx in 0..6usize {
+        let expected_reads = if idx == victim_idx { 2 } else { 1 };
+        assert_eq!(
+            tx.read_count(idx as u8),
+            expected_reads,
+            "unexpected read count for shard {idx}"
+        );
+    }
+
+    *tx.unavailable_replica.lock() = None;
+    *tx.unhealthy_hint_replica.lock() = None;
+    assert_eq!(
+        fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
+        payload.as_slice()
+    );
     Ok(())
 }
