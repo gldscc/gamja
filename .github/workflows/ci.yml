@@ -383,18 +383,31 @@ jobs:
       - name: Build MSA binaries and nextest archive
         run: |
           set -euo pipefail
-          cargo build --locked --workspace --bins
-          cargo nextest archive \
+          # Every phase builds with the same `--workspace` + test-target feature
+          # unification, so the graph compiles once: `--bins` alone (or `-p bench`)
+          # resolves different dev-dependency features and recompiled tokio plus
+          # every workspace crate in each later phase.
+          phase() {
+            local name="$1" start="$SECONDS"; shift
+            "$@"
+            local s; s="$(sccache --show-stats --stats-format json)"
+            python3 -c 'import json,sys; s=json.loads(sys.argv[3]).get("stats",{}); h=sum(s.get("cache_hits",{}).get("counts",{}).values()); m=sum(s.get("cache_misses",{}).get("counts",{}).values()); print(f"| {sys.argv[1]} | {sys.argv[2]} | {h} | {m} |")' \
+              "$name" "$((SECONDS - start))" "$s" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          }
+          printf '| build phase | seconds | cumulative sccache hits | cumulative sccache misses |\n|---|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+          phase "cargo build --bins --tests" cargo build --locked --workspace --bins --tests
+          phase "nextest archive (workspace)" cargo nextest archive \
             --config-file .config/nextest.toml \
             --locked \
             --workspace \
             --archive-file "$RUNNER_TEMP/gamja-nextest.tar.zst"
           ls -lh "$RUNNER_TEMP/gamja-nextest.tar.zst"
-          cargo nextest archive \
+          phase "nextest archive (metrics)" cargo nextest archive \
             --config-file .config/nextest.toml \
             --profile metrics \
             --locked \
-            -p bench \
+            --workspace \
+            -E 'package(bench)' \
             --archive-file "$RUNNER_TEMP/gamja-nextest-metrics.tar.zst"
           ls -lh "$RUNNER_TEMP/gamja-nextest-metrics.tar.zst"
 
