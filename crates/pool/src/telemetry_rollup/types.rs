@@ -2,7 +2,7 @@ use model::{
     Error, Result,
     binary::{
         BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, decode_sealed_frame,
-        encode_sealed_frame,
+        encode_sealed_frame, verify_blake3_frame,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,7 @@ impl RollupResolution {
         (timestamp_ms / self.bucket_ms()) * self.bucket_ms()
     }
 
-    const fn to_wire_tag(self) -> u8 {
+    pub(super) const fn to_wire_tag(self) -> u8 {
         match self {
             Self::OneMinute => 0,
             Self::FiveMinutes => 1,
@@ -73,7 +73,7 @@ impl RollupResolution {
         }
     }
 
-    fn from_wire_tag(tag: u8) -> Result<Self> {
+    pub(super) fn from_wire_tag(tag: u8) -> Result<Self> {
         match tag {
             0 => Ok(Self::OneMinute),
             1 => Ok(Self::FiveMinutes),
@@ -321,6 +321,25 @@ pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {
     )
 }
 
+/// Recognize a sealed obsolete v1 frame solely for retirement. Do not decode
+/// its payload or invent an observation timestamp. A damaged frame is not a
+/// valid obsolete record and must fail closed instead of being silently erased.
+pub(super) fn is_obsolete_bucket_frame(bytes: &[u8]) -> Result<bool> {
+    let version_offset = ROLLUP_BUCKET_MAGIC.len();
+    if !bytes.starts_with(ROLLUP_BUCKET_MAGIC)
+        || bytes.get(version_offset..version_offset + 2) != Some(&1_u16.to_le_bytes())
+    {
+        return Ok(false);
+    }
+    if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
+        return Err(Error::corruption(
+            "obsolete rollup bucket record exceeds bound",
+        ));
+    }
+    verify_blake3_frame(bytes, ROLLUP_BUCKET_MAGIC, 2)?;
+    Ok(true)
+}
+
 pub(super) fn decode_bucket(bytes: &[u8]) -> Result<RollupBucket> {
     if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
         return Err(Error::Corruption(
@@ -365,6 +384,16 @@ pub(super) fn is_expired(resolution: RollupResolution, bucket_start_ms: u64, now
     now_ms
         .checked_sub(resolution.ttl_ms())
         .is_some_and(|cutoff| bucket_start_ms <= cutoff)
+}
+
+/// Reconstruct a historical sealed frame for fixtures only. Production has no
+/// v1 encoder or decoder.
+#[cfg(test)]
+pub(super) fn version_one_frame_for_test(bytes: &[u8], magic: &[u8]) -> Result<Vec<u8>> {
+    let mut body = verify_blake3_frame(bytes, magic, 2)?.to_vec();
+    body[..2].copy_from_slice(&1_u16.to_le_bytes());
+    body.truncate(body.len() - size_of::<u64>());
+    Ok(model::binary::seal_blake3_frame(magic, &body))
 }
 
 #[cfg(test)]
@@ -489,18 +518,15 @@ mod tests {
         }
 
         // Reconstruct the sealed v1 formats, whose payloads ended at `last`.
-        let legacy_frame = |bytes: &[u8], magic: &[u8]| -> Result<Vec<u8>> {
-            let mut body = verify_blake3_frame(bytes, magic, 2)?.to_vec();
-            body[..2].copy_from_slice(&1_u16.to_le_bytes());
-            body.truncate(body.len() - size_of::<u64>());
-            Ok(seal_blake3_frame(magic, &body))
-        };
         assert!(matches!(
-            decode_bucket(&legacy_frame(&encoded, ROLLUP_BUCKET_MAGIC)?),
+            decode_bucket(&version_one_frame_for_test(&encoded, ROLLUP_BUCKET_MAGIC)?),
             Err(Error::Corruption(_))
         ));
         assert!(matches!(
-            decode_ring_envelope(&legacy_frame(&encoded_env, RING_ENVELOPE_MAGIC)?),
+            decode_ring_envelope(&version_one_frame_for_test(
+                &encoded_env,
+                RING_ENVELOPE_MAGIC
+            )?),
             Err(Error::Corruption(_))
         ));
         Ok(())

@@ -95,25 +95,40 @@ pub(super) fn flush_failure_action(err: &model::Error) -> FlushFailureAction {
 
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
+        self.flush_pending_and_retire().map(|(report, _)| report)
+    }
+
+    /// The readiness bit is true only when obsolete buckets have been durably
+    /// retired. Downsampling must not read the old keyspace before that point.
+    fn flush_pending_and_retire(&self) -> Result<(FlushReport, bool)> {
         let _flush_guard = self.flush_lock.lock();
         let mut report = FlushReport::default();
 
-        if self.store.is_fenced() || self.store.is_draining() {
+        let format_ready = if self.store.is_fenced() || self.store.is_draining() {
+            false
+        } else {
+            match self.ensure_current_bucket_format() {
+                Ok(ready) => ready,
+                Err(err) if is_transient(&err) => false,
+                Err(err) => return Err(err),
+            }
+        };
+        if !format_ready {
             let pending = self.take_pending_buckets()?;
             if !pending.is_empty() {
                 report.spilled_to_ring = self.spill_buckets_to_ring(&pending)?;
             }
-            return Ok(report);
+            return Ok((report, false));
         }
 
         let replay_blocked = self.replay_ring_buckets(&mut report)?;
         let pending = self.take_pending_buckets()?;
         if pending.is_empty() {
-            return Ok(report);
+            return Ok((report, true));
         }
         if replay_blocked {
             report.spilled_to_ring += self.spill_buckets_to_ring(&pending)?;
-            return Ok(report);
+            return Ok((report, true));
         }
 
         let batch_limit = self.checkpoint_batch_limit();
@@ -135,7 +150,7 @@ impl TelemetryRollupStore {
                 },
             }
         }
-        Ok(report)
+        Ok((report, true))
     }
 
     fn take_pending_buckets(&self) -> Result<Vec<RollupBucket>> {
@@ -286,13 +301,13 @@ impl TelemetryRollupStore {
 
     pub(super) fn downsample_and_prune_inner(&self, now_ms: u64) -> Result<DownsampleReport> {
         let mut report = DownsampleReport::default();
-        let flush = self.flush_pending_inner()?;
+        let (flush, format_ready) = self.flush_pending_and_retire()?;
         report.flushed_1m = flush.flushed_to_store;
         report.spilled_to_ring = flush.spilled_to_ring;
         report.dropped_indeterminate = flush.dropped_indeterminate;
         report.corrupt_ring_envelopes = flush.corrupt_ring_envelopes;
 
-        if self.store.is_fenced() || self.store.is_draining() {
+        if !format_ready || self.store.is_fenced() || self.store.is_draining() {
             return Ok(report);
         }
 
