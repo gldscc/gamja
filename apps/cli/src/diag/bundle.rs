@@ -102,36 +102,20 @@ fn collect_telemetry_ring_summary(
     state_dir: Option<&Path>,
     ring_path: Option<&Path>,
 ) -> serde_json::Value {
-    let resolved_dir = match (ring_path, state_dir) {
-        (Some(p), _) => {
-            if p.file_name().is_some_and(|n| n == "telemetry.ring") {
-                p.parent().map(Path::to_path_buf)
-            } else {
-                Some(p.to_path_buf())
-            }
+    let ring_file = match (ring_path, state_dir) {
+        (Some(p), _) if p.file_name().is_some_and(|n| n == "telemetry.ring") => p.to_path_buf(),
+        (Some(dir), _) | (None, Some(dir)) => dir.join("telemetry.ring"),
+        (None, None) => {
+            return serde_json::json!({
+                "status": "not_configured",
+                "default_capacity_bytes": TELEMETRY_RING_CAPACITY_BYTES,
+            });
         }
-        (None, Some(dir)) => Some(dir.to_path_buf()),
-        (None, None) => None,
     };
-    let Some(dir) = resolved_dir else {
-        return serde_json::json!({
-            "status": "not_configured",
-            "default_capacity_bytes": TELEMETRY_RING_CAPACITY_BYTES,
-        });
-    };
-    let ring_file = dir.join("telemetry.ring");
-    if !ring_file.is_file() {
-        return serde_json::json!({
-            "status": "not_present",
-            "path": ring_file,
-        });
-    }
-    match TelemetryRingBuffer::open(&dir) {
+    match TelemetryRingBuffer::inspect(&ring_file, 32) {
         Ok(ring) => {
-            let stats = ring.recovery_stats();
             let recent: Vec<serde_json::Value> = ring
-                .read_recent(32)
-                .unwrap_or_default()
+                .recent_records
                 .into_iter()
                 .map(|r| {
                     let text_payload = String::from_utf8_lossy(&r.payload);
@@ -144,14 +128,18 @@ fn collect_telemetry_ring_summary(
                 .collect();
             serde_json::json!({
                 "status": "ok",
-                "path": ring.path(),
-                "capacity_bytes": ring.capacity_bytes(),
-                "next_seq": ring.next_seq().unwrap_or(0),
-                "recovered_records": stats.recovered_records,
-                "corrupted_tails_skipped": stats.corrupted_tails_skipped,
+                "path": ring_file,
+                "capacity_bytes": ring.capacity_bytes,
+                "next_seq": ring.next_seq,
+                "recovered_records": ring.recovery_stats.recovered_records,
+                "corrupted_tails_skipped": ring.recovery_stats.corrupted_tails_skipped,
                 "recent_records": recent,
             })
         }
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({
+            "status": "not_present",
+            "path": ring_file,
+        }),
         Err(err) => serde_json::json!({
             "status": "error",
             "path": ring_file,
@@ -248,4 +236,66 @@ fn write_octal_field(dst: &mut [u8], value: u64, digits: usize) {
 /// Redact PEM private keys, bearer tokens, JWTs, URL userinfo, and secret KV pairs.
 pub fn redact_secrets_text(input: &str) -> String {
     contracts::redact::redact_secrets_text(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_ring_summary_reads_readonly_ring_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = TelemetryRingBuffer::open_with_capacity(dir.path(), 4096).unwrap();
+        for seq in 1..=40 {
+            ring.append(seq, b"sample").unwrap();
+        }
+        let before = model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap();
+        let original = fs::metadata(ring.path()).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(ring.path(), readonly).unwrap();
+
+        let by_dir = collect_telemetry_ring_summary(Some(dir.path()), None);
+        let by_path = collect_telemetry_ring_summary(None, Some(ring.path()));
+        fs::set_permissions(ring.path(), original).unwrap();
+
+        assert_eq!(by_dir, by_path);
+        assert_eq!(by_dir["status"], "ok");
+        assert_eq!(by_dir["capacity_bytes"], 4096);
+        assert_eq!(by_dir["next_seq"], 41);
+        let records = by_dir["recent_records"].as_array().unwrap();
+        assert_eq!(records.len(), 32);
+        assert_eq!(records.first().unwrap()["seq"], 9);
+        assert_eq!(records.last().unwrap()["seq"], 40);
+        assert_eq!(
+            model::fs::read_bounded(ring.path(), TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            before
+        );
+        assert_eq!(ring.append(41, b"still writable").unwrap(), 41);
+    }
+
+    #[test]
+    fn telemetry_ring_summary_reports_missing_and_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.ring");
+        let absent = collect_telemetry_ring_summary(Some(dir.path()), None);
+        assert_eq!(absent["status"], "not_present");
+        assert!(!path.exists());
+
+        model::fs::atomic_write(&path, b"invalid header", None).unwrap();
+        let summary = collect_telemetry_ring_summary(None, Some(&path));
+        assert_eq!(summary["status"], "error");
+        assert!(summary["error"].as_str().unwrap().contains("header"));
+        assert_eq!(
+            model::fs::read_bounded(&path, TELEMETRY_RING_CAPACITY_BYTES).unwrap(),
+            b"invalid header"
+        );
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let summary = collect_telemetry_ring_summary(None, Some(&path));
+        assert_eq!(summary["status"], "error");
+        assert!(summary["error"].as_str().unwrap().contains("regular file"));
+        assert!(path.is_dir());
+    }
 }
