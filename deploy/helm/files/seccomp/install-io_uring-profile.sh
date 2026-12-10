@@ -1,0 +1,1 @@
+../../../seccomp/install-io_uring-profile.sh

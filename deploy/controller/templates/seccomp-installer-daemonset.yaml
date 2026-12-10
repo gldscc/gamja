@@ -18,7 +18,7 @@ spec:
       labels:
         {{- include "controller.seccompInstallerLabels" . | nindent 8 }}
       annotations:
-        checksum/seccomp: {{ include "controller.ioUringSeccompJson" . | sha256sum }}
+        checksum/seccomp: {{ include (print $.Template.BasePath "/seccomp-profile-configmap.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -47,12 +47,8 @@ spec:
         - name: install
           image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: [/bin/sh, -ec]
-          args:
-            - |
-              cp /profile/gamja-io_uring.json /host-seccomp/.gamja-io_uring.json.tmp
-              mv -f /host-seccomp/.gamja-io_uring.json.tmp /host-seccomp/gamja-io_uring.json
-              exec sleep infinity
+          # deploy/seccomp/install-io_uring-profile.sh, shared by both charts.
+          command: [/bin/sh, /profile/install-io_uring-profile.sh]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

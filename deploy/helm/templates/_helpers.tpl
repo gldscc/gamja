@@ -520,3 +520,11 @@ gateways (#646): gw-table, gw-sqs, gw-function, the gw-rdb Data API, or gamja-id
   value: {{ printf "%s,%s.%s.svc" $svc $svc $root.Release.Namespace | quote }}
 {{- end }}
 {{- end -}}
+
+{{- define "gamja.seccompInstallerScript" -}}
+{{- $script := .Files.Get "files/seccomp/install-io_uring-profile.sh" -}}
+{{- if not $script -}}
+{{- fail "files/seccomp/install-io_uring-profile.sh is missing; it must be the symlink to deploy/seccomp/install-io_uring-profile.sh" -}}
+{{- end -}}
+{{- $script -}}
+{{- end -}}

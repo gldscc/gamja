@@ -8,4 +8,6 @@ metadata:
 data:
   # Byte-identical to deploy/seccomp/gamja-io_uring.json (checked by deploy/helm/tests/check.py).
   gamja-io_uring.json: {{ include "gamja.ioUringSeccompJson" . | toJson }}
+  # Byte-identical to deploy/seccomp/install-io_uring-profile.sh, shared by both charts.
+  install-io_uring-profile.sh: {{ include "gamja.seccompInstallerScript" . | toJson }}
 {{- end }}

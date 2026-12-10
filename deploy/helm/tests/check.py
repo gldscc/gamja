@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import tomllib
@@ -14,6 +15,7 @@ HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
 CSI_CHART = HELM_CHART / "charts" / "csi"
 SECCOMP_PROFILE = DEPLOY / "seccomp" / "gamja-io_uring.json"
+SECCOMP_INSTALLER = DEPLOY / "seccomp" / "install-io_uring-profile.sh"
 IO_URING_SECCOMP = {"type": "Localhost", "localhostProfile": "gamja/gamja-io_uring.json"}
 # Pods whose binary opens a `volume` device (io_uring), by chart and component label.
 IO_URING_COMPONENTS = {HELM_CHART: {"agent", "format", "inspection"}, CTRL_CHART: {"controller"}, CSI_CHART: set()}
@@ -77,8 +79,9 @@ def check_seccomp(docs, chart, values):
             assert "seccompProfile" not in container.get("securityContext", {}), (name, container["name"])
     if not io_uring:
         return
-    link = chart / "files" / "seccomp" / SECCOMP_PROFILE.name
-    assert link.is_symlink() and link.resolve() == SECCOMP_PROFILE, f"{link} must be a symlink to {SECCOMP_PROFILE}"
+    for source in (SECCOMP_PROFILE, SECCOMP_INSTALLER):
+        link = chart / "files" / "seccomp" / source.name
+        assert link.is_symlink() and link.resolve() == source, f"{link} must be a symlink to {source}"
     installer = [d for d in docs if d["metadata"].get("labels", {}).get("app.kubernetes.io/component") == "seccomp-installer"]
     provisioner = values.get("seccomp", {}).get("ioUring", {}).get("provisioner", "daemonset")
     if provisioner == "external":
@@ -86,10 +89,13 @@ def check_seccomp(docs, chart, values):
         return
     assert sorted(d["kind"] for d in installer) == ["ConfigMap", "DaemonSet"], installer
     profile = one(installer, "ConfigMap")["data"]
-    assert list(profile) == [SECCOMP_PROFILE.name]
-    assert profile[SECCOMP_PROFILE.name].encode() == SECCOMP_PROFILE.read_bytes(), (
-        f"{chart.name}: rendered seccomp profile diverges from {SECCOMP_PROFILE}")
+    assert sorted(profile) == sorted([SECCOMP_PROFILE.name, SECCOMP_INSTALLER.name])
+    for source in (SECCOMP_PROFILE, SECCOMP_INSTALLER):
+        assert profile[source.name].encode() == source.read_bytes(), f"{chart.name}: rendered {source.name} diverges from {source}"
+    assert_installer_script(profile[SECCOMP_INSTALLER.name])
     ds = one(installer, "DaemonSet")["spec"]["template"]["spec"]
+    assert ds["containers"][0]["command"] == ["/bin/sh", f"/profile/{SECCOMP_INSTALLER.name}"]
+    assert "args" not in ds["containers"][0], "the installer script lives only in deploy/seccomp"
     kubelet_root = values.get("seccomp", {}).get("ioUring", {}).get("kubeletRootDir", "/var/lib/kubelet")
     host = {"path": f"{kubelet_root.rstrip('/')}/seccomp/gamja", "type": "DirectoryOrCreate"}
     assert [v["hostPath"] for v in ds["volumes"] if "hostPath" in v] == [host], ds["volumes"]
@@ -319,6 +325,35 @@ def check_csi_chart(bin_dir: Path) -> int:
         assert by_identity[(doc["kind"], doc["metadata"]["name"])] == doc
     assert "controller needs a non-zero 32-hex clusterId" in render({"csi": {"enabled": True}}, ok=False)
     return 2
+
+
+def assert_installer_script(script: str):
+    """Both charts' installers share one hostPath: each run needs its own temp file and an atomic rename."""
+    lines = [line.strip() for line in script.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    assert "set -eu" in lines, "installer must fail closed"
+    assert not re.search(r"\.tmp\b", script), "installer must not use a fixed shared .tmp path"
+    assert 'tmp=$(mktemp /host-seccomp/.gamja-io_uring.json.XXXXXX)' in lines, "installer needs a unique temp file in the target dir"
+    assert """trap 'rm -f "$tmp"' EXIT""" in lines, "installer must remove its temp file on error or exit"
+    order = ['cp /profile/gamja-io_uring.json "$tmp"', 'chmod 0644 "$tmp"', 'mv -f "$tmp" /host-seccomp/gamja-io_uring.json']
+    assert all(step in lines for step in order), lines
+    assert [lines.index(step) for step in order] == sorted(lines.index(step) for step in order), lines
+
+
+def check_installer_script_rejects_fixed_tmp():
+    """Mutation check: the original fixed-path script must fail assert_installer_script."""
+    fixed = (
+        "set -eu\n"
+        "cp /profile/gamja-io_uring.json /host-seccomp/.gamja-io_uring.json.tmp\n"
+        "mv -f /host-seccomp/.gamja-io_uring.json.tmp /host-seccomp/gamja-io_uring.json\n"
+        "exec sleep infinity\n"
+    )
+    without_trap = SECCOMP_INSTALLER.read_text().replace("""trap 'rm -f "$tmp"' EXIT""", "")
+    for bad in (fixed, without_trap):
+        try:
+            assert_installer_script(bad)
+        except AssertionError:
+            continue
+        raise AssertionError(f"assert_installer_script accepted an unsafe installer:\n{bad}")
 
 
 def check_seccomp_provisioners():
@@ -790,6 +825,7 @@ def main():
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
 
     check_seccomp_provisioners()
+    check_installer_script_rejects_fixed_tmp()
     csi_rejections = check_csi_chart(bin_dir)
     total_rejections = ctrl_rejections + len(invalid) + 6 + csi_rejections
     print(

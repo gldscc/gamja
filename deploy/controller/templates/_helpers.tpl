@@ -149,3 +149,11 @@ app.kubernetes.io/part-of: gamja
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
 {{- end -}}
+
+{{- define "controller.seccompInstallerScript" -}}
+{{- $script := .Files.Get "files/seccomp/install-io_uring-profile.sh" -}}
+{{- if not $script -}}
+{{- fail "files/seccomp/install-io_uring-profile.sh is missing; it must be the symlink to deploy/seccomp/install-io_uring-profile.sh" -}}
+{{- end -}}
+{{- $script -}}
+{{- end -}}
