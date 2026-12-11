@@ -2816,3 +2816,40 @@ paths:
       responses:
         '200':
           description: Deletion confirmation
+  /console/api/user/events/stream:
+    get:
+      tags: [User Space]
+      summary: Stream namespace-scoped function, ESM, S3-event, and schedule CloudEvents over SSE
+      security:
+        - SessionCookie: []
+        - BearerSts: []
+      parameters:
+        - name: types
+          in: query
+          required: false
+          description: Optional comma-separated CloudEvents `type` glob patterns (e.g. `gamja.function.invocation.*`)
+          schema:
+            type: string
+        - name: function
+          in: query
+          required: false
+          description: Optional function name filter (requires `lambda:GetFunction`)
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Optional CloudEvents `id` to resume from per-node rings while still retained
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Server-Sent Events stream of CloudEvents 1.0 JSON envelopes with 1s heartbeats
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: Missing or invalid caller session
+        '403':
+          description: Missing `lambda:GetFunction` authorization on the requested function

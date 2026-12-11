@@ -3,9 +3,14 @@
 
 mod clients;
 pub mod handlers;
+pub mod live_events;
 pub mod rdb;
 
 pub use clients::{AutoRagClient, BranchClient, ProjectionClient};
+pub use live_events::{
+    AsyncLiveEventPublisher, LiveEventsClient, LiveEventsRpcExtension, LiveEventsRpcHandler,
+    PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH,
+};
 
 use crate::{
     client::Connection,

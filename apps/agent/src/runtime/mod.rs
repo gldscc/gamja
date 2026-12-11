@@ -3,6 +3,7 @@
 
 mod admin;
 pub mod housekeeping;
+mod live_events;
 mod maintenance;
 pub mod microstore_routing;
 mod node;
@@ -24,6 +25,7 @@ pub use slab_backend::LocalSlabBackend;
 
 pub use admin::AgentAdminService;
 pub use contracts::QuarantineSet;
+pub use live_events::AgentLiveEventsRpc;
 pub use maintenance::{ActiveMaintenanceTracker, MaintenanceGuard};
 pub use node::AgentNode;
 pub use projection_rpc::AgentProjectionRpc;

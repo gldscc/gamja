@@ -242,6 +242,8 @@ define_magics! {
     AutoRagRpcWire => b"GJRGW1",
     /// Shield `:7000` RPC wire header (`crates/contracts/src/shield/rpc.rs`).
     ShieldRpcWire => b"GJSHW1",
+    /// Live CloudEvents `:7000` RPC wire header (`crates/contracts/src/events/live_ring.rs`).
+    LiveEventsRpcWire => b"GJEVW1",
     /// Shield quarantine record sealed binary frame (`crates/contracts/src/shield/codec.rs`).
     ShieldQuarantineRecord => b"GJSHQ1",
 
@@ -395,7 +397,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 113);
+        assert_eq!(Magic::ALL.len(), 114);
     }
 
     #[test]

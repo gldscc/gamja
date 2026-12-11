@@ -260,9 +260,11 @@ async fn process_delivery<M, C>(
 
     let started_ms = now_ms();
     let started_at = Instant::now();
+    service.publish_async_started(&envelope);
     match service.execute_async_envelope(&envelope).await {
         Ok(exec) if exec.outcome.function_error.is_none() => {
             let duration_ms = started_at.elapsed().as_millis() as u64;
+            service.publish_async_succeeded(&envelope, duration_ms);
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,
                 function_name: &envelope.function_name,
@@ -458,6 +460,13 @@ async fn route_terminal_failure<M, C, F, Fut>(
             InvocationStatus::Failed
         }
     };
+    service.publish_async_terminal(
+        envelope,
+        routed,
+        terminal.duration_ms,
+        attempts,
+        &error_type,
+    );
     if let Some(instance_id) = function_instance_id {
         service.record_invocation(RecordInvocationInput {
             namespace: &envelope.namespace,
@@ -497,6 +506,7 @@ async fn handle_failure<M, C>(
         error_type_and_message(&failure.response_payload, failure.function_error);
     let instance_id = resolve_instance_id(service, envelope, failure.target.as_ref()).await;
     if envelope.attempt < effective.maximum_retry_attempts {
+        service.publish_async_retrying(envelope, failure.duration_ms, &error_type);
         if let Some(instance_id) = instance_id.as_deref() {
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,

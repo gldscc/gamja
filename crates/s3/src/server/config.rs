@@ -25,6 +25,7 @@ pub struct S3SecurityConfig {
     pub notification_store: Option<Arc<dyn crate::notification::NotificationConfigStore>>,
     pub notification_sink: Option<Arc<dyn crate::notification::SqsEventDispatcher>>,
     pub function_dispatcher: Option<Arc<dyn crate::notification::FunctionEventDispatcher>>,
+    pub trace_event_publisher: Option<Arc<dyn contracts::events::TraceEventPublisher>>,
     pub sse_kms: Option<Arc<dyn crate::SseKmsPort>>,
 }
 
@@ -37,6 +38,7 @@ impl S3SecurityConfig {
             notification_store: None,
             notification_sink: None,
             function_dispatcher: None,
+            trace_event_publisher: None,
             sse_kms: None,
         }
     }

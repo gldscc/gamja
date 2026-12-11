@@ -73,6 +73,7 @@ where
             runtime,
             async_queue,
             invocation_writer,
+            event_publisher: Arc::new(contracts::events::NoopTraceEventPublisher),
             metrics,
             policy,
             region: region.into(),

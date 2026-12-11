@@ -1,6 +1,8 @@
 //! Synchronous and asynchronous (`InvocationType=Event`) invocation.
 
-use super::{COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot, RecordInvocationInput};
+use super::{
+    COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot, InvocationEventInput, RecordInvocationInput,
+};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
@@ -17,6 +19,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use contracts::events::TraceEventType;
 use model::time::now_ms;
 use std::{
     fmt,
@@ -179,6 +182,16 @@ where
         let started_at = Instant::now();
         let req_id_for_record = input.request_id.clone();
         let req_payload_for_record = input.payload.clone();
+        self.publish_invocation_event(InvocationEventInput {
+            event_type: TraceEventType::FunctionInvocationStarted,
+            namespace: ns,
+            function_name: &target.name,
+            request_id: &req_id_for_record,
+            duration_ms: None,
+            attempt: Some(1),
+            error_type: None,
+            payload: &req_payload_for_record,
+        });
         let outcome = match self
             .runtime
             .invoke_with_slot(
@@ -207,13 +220,24 @@ where
         {
             Ok(outcome) => outcome,
             Err(err) => {
+                let duration_ms = started_at.elapsed().as_millis() as u64;
+                self.publish_invocation_event(InvocationEventInput {
+                    event_type: TraceEventType::FunctionInvocationFailed,
+                    namespace: ns,
+                    function_name: &target.name,
+                    request_id: &req_id_for_record,
+                    duration_ms: Some(duration_ms),
+                    attempt: Some(1),
+                    error_type: Some(err.code()),
+                    payload: &req_payload_for_record,
+                });
                 self.record_invocation(RecordInvocationInput {
                     namespace: ns,
                     function_name: &target.name,
                     function_instance_id: &instance_id,
                     request_id: &req_id_for_record,
                     started_ms,
-                    duration_ms: started_at.elapsed().as_millis() as u64,
+                    duration_ms,
                     status: InvocationStatus::Failed,
                     attempts: 1,
                     source: InvocationSource::Sync,
@@ -235,20 +259,36 @@ where
         } else {
             (outcome.payload, outcome.function_error)
         };
-        let (status, error_type) = match function_error {
-            None => (InvocationStatus::Succeeded, None),
+        let (status, error_type, trace_type) = match function_error {
+            None => (
+                InvocationStatus::Succeeded,
+                None,
+                TraceEventType::FunctionInvocationSucceeded,
+            ),
             Some(kind) => (
                 InvocationStatus::Failed,
                 Some(extract_error_type(&payload, kind.as_str())),
+                TraceEventType::FunctionInvocationFailed,
             ),
         };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        self.publish_invocation_event(InvocationEventInput {
+            event_type: trace_type,
+            namespace: ns,
+            function_name: &target.name,
+            request_id: &req_id_for_record,
+            duration_ms: Some(duration_ms),
+            attempt: Some(1),
+            error_type: error_type.as_deref(),
+            payload: &req_payload_for_record,
+        });
         self.record_invocation(RecordInvocationInput {
             namespace: ns,
             function_name: &target.name,
             function_instance_id: &instance_id,
             request_id: &req_id_for_record,
             started_ms,
-            duration_ms: started_at.elapsed().as_millis() as u64,
+            duration_ms,
             status,
             attempts: 1,
             source: InvocationSource::Sync,

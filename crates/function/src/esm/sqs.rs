@@ -242,6 +242,7 @@ where
         if messages.is_empty() {
             return PollOutcome::Idle;
         }
+        let trace = self.service.trace_esm_batch(mapping, messages.len() as u32);
 
         // `eventSourceARN` is AWS Lambda wire output; the stored mapping ARN stays canonical.
         let wire_source_arn = queue_aws_arn(&region, &queue_ns, &queue_name);
@@ -272,17 +273,20 @@ where
                 function_error: Some(_),
                 ..
             }) => {
+                trace.failed("UnhandledError");
                 return PollOutcome::Error {
                     processing_result: "PROBLEM: Function returned an unhandled error".to_owned(),
                 };
             }
             Ok(_) => Bytes::new(),
             Err(FunctionError::ResourceNotFound(_)) => {
+                trace.failed("ResourceNotFound");
                 return PollOutcome::Error {
                     processing_result: ESM_RESULT_FUNCTION_NOT_FOUND.to_owned(),
                 };
             }
             Err(err) => {
+                trace.failed(err.code());
                 return PollOutcome::Error {
                     processing_result: format!(
                         "PROBLEM: Function invocation failed: {}",
@@ -300,21 +304,26 @@ where
         ) {
             Ok(list) => list,
             Err(problem) => {
+                trace.failed("BatchFailureResponseError");
                 return PollOutcome::Error {
                     processing_result: problem,
                 };
             }
         };
 
-        if !to_delete.is_empty()
-            && let Err(problem) = self
+        if !to_delete.is_empty() {
+            if let Err(problem) = self
                 .delete_batch(&queue_url, &mapping.event_source_arn, &creds, &to_delete)
                 .await
-        {
-            return PollOutcome::Error {
-                processing_result: problem,
-            };
+            {
+                trace.failed("SqsDeleteBatchError");
+                return PollOutcome::Error {
+                    processing_result: problem,
+                };
+            }
+            trace.checkpoint_advanced(to_delete.len() as u32);
         }
+        trace.settled(to_delete.len() as u32);
 
         PollOutcome::Processed {
             processing_result: ESM_RESULT_OK.to_owned(),

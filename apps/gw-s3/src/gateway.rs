@@ -26,7 +26,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{BootstrapHandle, MetricsServerHandle};
+use transport::{AsyncLiveEventPublisher, BootstrapHandle, MetricsServerHandle};
 
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {
@@ -43,6 +43,7 @@ pub struct S3GatewayNode {
     #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
     outbox: Arc<S3OutboxEmitter>,
+    live_events_publisher: Arc<AsyncLiveEventPublisher>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
 }
@@ -206,6 +207,12 @@ impl S3GatewayNode {
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
+        let live_events_publisher = pool
+            .live_events_client()?
+            .into_async_publisher(tokio::runtime::Handle::current());
+        s3_cfg.security.trace_event_publisher =
+            Some(Arc::clone(&live_events_publisher)
+                as Arc<dyn contracts::events::TraceEventPublisher>);
         if let Some(ref endpoint) = config.function_endpoint {
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,
@@ -253,6 +260,7 @@ impl S3GatewayNode {
             #[cfg(test)]
             quarantine: pipeline.quarantine,
             outbox: pipeline.outbox,
+            live_events_publisher,
             metrics,
             bootstrap: Some(bootstrap_handle),
         })
@@ -312,6 +320,7 @@ impl S3GatewayNode {
         let gw = self.gateway.take();
         let auth = self.authority;
         let outbox = self.outbox;
+        let live_events_publisher = self.live_events_publisher;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -330,6 +339,7 @@ impl S3GatewayNode {
                     drop(gw);
                 }
                 capture_error(&mut err, auth.quiesce(remaining_drain(deadline)).await);
+                live_events_publisher.shutdown();
                 outbox.shutdown(remaining_drain(deadline)).await;
                 err.map_or(Ok(()), Err)
             },

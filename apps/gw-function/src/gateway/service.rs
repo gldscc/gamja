@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use contracts::ObjectService;
+use contracts::{
+    ObjectService,
+    events::{NoopTraceEventPublisher, TraceEventPublisher},
+};
 use function::{
     FunctionError, FunctionResult, FunctionService,
     ports::{AsyncInvocationQueue, InternalCallResponse},
@@ -19,6 +22,12 @@ use crate::FunctionGatewayConfig;
 pub type GatewayService =
     FunctionService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, V8FunctionRuntime>;
 
+/// Optional runtime extensions attached when constructing [`GatewayService`].
+pub struct GatewayServiceExtras {
+    pub cluster_tls: Option<ClusterTlsSlot>,
+    pub event_publisher: Arc<dyn TraceEventPublisher>,
+}
+
 pub fn build_service(
     config: &FunctionGatewayConfig,
     metadata: PlatformFunctionMetadataStore,
@@ -28,6 +37,33 @@ pub fn build_service(
     async_queue: Arc<dyn AsyncInvocationQueue>,
     cluster_tls: Option<ClusterTlsSlot>,
 ) -> Result<Arc<GatewayService>> {
+    build_service_with_events(
+        config,
+        metadata,
+        objects,
+        assumer,
+        worker,
+        async_queue,
+        GatewayServiceExtras {
+            cluster_tls,
+            event_publisher: Arc::new(NoopTraceEventPublisher),
+        },
+    )
+}
+
+pub fn build_service_with_events(
+    config: &FunctionGatewayConfig,
+    metadata: PlatformFunctionMetadataStore,
+    objects: Arc<dyn ObjectService>,
+    assumer: Arc<dyn RoleAssumer>,
+    worker: SandboxWorkerSpec,
+    async_queue: Arc<dyn AsyncInvocationQueue>,
+    extras: GatewayServiceExtras,
+) -> Result<Arc<GatewayService>> {
+    let GatewayServiceExtras {
+        cluster_tls,
+        event_publisher,
+    } = extras;
     let policy = config.runtime_policy();
     let bundles = ObjectCodeBundleStore::new(objects, DatasetId::SYSTEM, policy.code_cache_bytes);
     let endpoints = &config.internal_gateways;
@@ -87,7 +123,8 @@ pub fn build_service(
         runtime,
         async_queue,
     )?
-    .with_invocation_record_ttl_secs(config.runtime.invocation_record_ttl_secs);
+    .with_invocation_record_ttl_secs(config.runtime.invocation_record_ttl_secs)
+    .with_event_publisher(event_publisher);
     Ok(Arc::new(service))
 }
 

@@ -1,5 +1,5 @@
 use super::super::{
-    AgentProjectionRpc, AgentShieldRpc,
+    AgentLiveEventsRpc, AgentProjectionRpc, AgentShieldRpc,
     admin::AgentAdminService,
     housekeeping::{NodeHousekeeping, NodeHousekeepingParams},
     microstore_routing::{
@@ -35,8 +35,8 @@ use std::{
 };
 use transport::{
     AutoRagRpcExtension, BlockAdminPeer, BlockServices, BranchRpcExtension, CatalogServices,
-    FilesServices, MultiplexServices, ObjectServices, ProjectionRpcExtension, ShieldRpcExtension,
-    TableServices,
+    FilesServices, LiveEventsRpcExtension, MultiplexServices, ObjectServices,
+    ProjectionRpcExtension, ShieldRpcExtension, TableServices,
 };
 
 pub(super) struct DataServices {
@@ -57,6 +57,7 @@ pub(super) struct DataServices {
     pub(super) scrub_iops_limit: Arc<AtomicU32>,
     pub(super) telemetry_engine: Arc<AgentTelemetryEngine>,
     pub(super) rdb_engine: Arc<rdb::RdbEngine>,
+    pub(super) live_events_ring: Arc<contracts::events::LiveEventRing>,
 }
 
 pub(super) struct ReplicationAndShield {
@@ -151,6 +152,8 @@ pub(super) fn init_data_services(
             sqs: Arc::clone(sqs_extension.engine()) as Arc<dyn contracts::sqs::SqsPort>,
         });
     let projection_rpc = Arc::new(AgentProjectionRpc::new(Arc::clone(router), catalog.clone()));
+    let live_events_rpc = Arc::new(AgentLiveEventsRpc::new());
+    let live_events_ring = Arc::clone(live_events_rpc.ring());
 
     let services = MultiplexServices::default()
         .with_files(files_services)
@@ -159,7 +162,8 @@ pub(super) fn init_data_services(
         .with_extension(&storage.slab_plane.rpc_extension())?
         .with_extension(&sqs_extension)?
         .with_extension(&rdb_extension)?
-        .with_extension(&ProjectionRpcExtension::new(projection_rpc))?;
+        .with_extension(&ProjectionRpcExtension::new(projection_rpc))?
+        .with_extension(&LiveEventsRpcExtension::new(live_events_rpc))?;
     let has_tls = storage.tls_tuple().is_some();
     let (block_admin, block_router, services) =
         attach_block_services(config, storage.pool_id, router, has_tls, services)?;
@@ -191,6 +195,7 @@ pub(super) fn init_data_services(
             scrub_iops_limit: housekeeping.scrub_iops_limit,
             telemetry_engine: housekeeping.telemetry_engine,
             rdb_engine,
+            live_events_ring,
         },
         services,
     ))

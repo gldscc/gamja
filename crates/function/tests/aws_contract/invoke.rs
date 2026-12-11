@@ -524,3 +524,80 @@ async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter
         CALLS - 4
     )));
 }
+
+#[tokio::test]
+async fn invoke_publishes_started_and_succeeded_cloudevents_to_ring_without_payload() {
+    use contracts::events::{
+        LiveEventRing, LiveEventsPollRequest, TraceCloudEvent, TraceEventPublisher, TraceEventType,
+        payload_digest_sha256,
+    };
+    use function::FunctionService;
+    use std::sync::Arc;
+
+    struct RingPublisher(Arc<LiveEventRing>);
+    impl TraceEventPublisher for RingPublisher {
+        fn publish(&self, event: TraceCloudEvent) {
+            self.0.push(event);
+        }
+    }
+
+    let ring = Arc::new(LiveEventRing::new(16));
+    let metadata = MemMetadata::default();
+    let bundles = MemBundles::default();
+    let runtime = FakeRuntime::default();
+    let async_queue = Arc::new(FakeAsyncQueue::default());
+    let service = Arc::new(
+        FunctionService::new(
+            REGION,
+            RuntimePolicyConfig::default(),
+            metadata.clone(),
+            bundles.clone(),
+            runtime.clone(),
+            async_queue.clone(),
+        )
+        .unwrap()
+        .with_event_publisher(Arc::new(RingPublisher(Arc::clone(&ring)))),
+    );
+    let h = Harness {
+        metadata,
+        bundles,
+        runtime,
+        async_queue,
+        service,
+    };
+    h.create("fn").await;
+
+    let body = json!({"secret": "super-sensitive-payload"});
+    let resp = h.send(request(Method::POST, INVOKE, body.clone())).await;
+    assert_eq!(resp.status, 200);
+
+    let poll = ring.poll(&LiveEventsPollRequest {
+        account: NS.to_owned(),
+        namespace: NS.to_owned(),
+        types_glob: Some("gamja.function.invocation.*".to_owned()),
+        function_name: Some("fn".to_owned()),
+        after_seq: 0,
+        last_event_id: None,
+        limit: 10,
+        tail_only: false,
+    });
+    assert_eq!(poll.events.len(), 2);
+    assert_eq!(
+        poll.events[0].event.event_type,
+        TraceEventType::FunctionInvocationStarted
+    );
+    assert_eq!(
+        poll.events[1].event.event_type,
+        TraceEventType::FunctionInvocationSucceeded
+    );
+    let expected_digest = payload_digest_sha256(body.to_string().as_bytes());
+    for entry in &poll.events {
+        entry.event.validate().expect("valid cloudevent");
+        assert_eq!(
+            entry.event.data.payload_digest.as_deref(),
+            Some(expected_digest.as_str())
+        );
+        let serialized = serde_json::to_string(&entry.event).unwrap();
+        assert!(!serialized.contains("super-sensitive-payload"));
+    }
+}

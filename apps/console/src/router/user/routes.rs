@@ -12,6 +12,7 @@ pub(super) enum UserExactRoute {
     RegistryCreateRepo,
     StsCredentials,
     Endpoints,
+    EventsStream,
 }
 
 pub(super) struct ExactRouteSpec {
@@ -55,6 +56,11 @@ pub(super) const EXACT_ROUTES: &[ExactRouteSpec] = &[
         method: UserRouteMethod::Get,
         path: "/console/api/user/endpoints",
         route: UserExactRoute::Endpoints,
+    },
+    ExactRouteSpec {
+        method: UserRouteMethod::Get,
+        path: "/console/api/user/events/stream",
+        route: UserExactRoute::EventsStream,
     },
 ];
 

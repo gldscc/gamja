@@ -91,6 +91,32 @@ impl AgentPool {
         Ok(crate::ShieldClient::from_pool(self.clone()))
     }
 
+    pub fn live_events_client(&self) -> Result<crate::LiveEventsClient> {
+        let _ = self.primary_endpoint()?;
+        Ok(crate::LiveEventsClient::from_pool(self.clone()))
+    }
+
+    /// Return keep-alive peer connections for every ready endpoint in the pool, keyed by `node_id`.
+    pub(crate) fn all_ready_node_connections(
+        &self,
+    ) -> Result<Vec<(String, crate::client::Connection)>> {
+        let endpoints = self.endpoints();
+        let mut ready: Vec<_> = endpoints.iter().filter(|ep| ep.ready).collect();
+        if ready.is_empty() {
+            ready = endpoints.iter().collect();
+        }
+        let mut out = Vec::with_capacity(ready.len());
+        let mut seen = Vec::with_capacity(ready.len());
+        for ep in ready {
+            if seen.contains(&ep.address) {
+                continue;
+            }
+            seen.push(ep.address);
+            out.push((ep.node_id.clone(), self.peer_connection(ep.address)?));
+        }
+        Ok(out)
+    }
+
     pub fn table_client(&self) -> Result<TableClient> {
         Ok(TableClient::from_connection(self.primary_connection()?))
     }
