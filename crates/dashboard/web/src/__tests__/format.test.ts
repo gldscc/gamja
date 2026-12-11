@@ -26,6 +26,8 @@ import {
 } from '@/components/user/tables/tableUtils';
 
 describe('lib/format.ts SSOT formatters', () => {
+  const maxDateMs = 8_640_000_000_000_000;
+
   describe('formatUnixUtc & utcTimestamp', () => {
     it('formats unix timestamps in seconds without UTC suffix', () => {
       expect(formatUnixUtc(1_700_000_000)).toBe('2023-11-14 22:13:20');
@@ -44,7 +46,45 @@ describe('lib/format.ts SSOT formatters', () => {
     it('formats millisecond timestamps with UTC suffix', () => {
       expect(utcTimestamp(1_700_000_000_000)).toBe('2023-11-14 22:13:20 UTC');
       expect(utcTimestamp(0)).toBe(MISSING_VALUE);
+      expect(utcTimestamp(-1)).toBe(MISSING_VALUE);
+      expect(utcTimestamp(Number.NaN)).toBe(MISSING_VALUE);
+      expect(utcTimestamp(Number.POSITIVE_INFINITY)).toBe(MISSING_VALUE);
       expect(utcTimestamp(null)).toBe(MISSING_VALUE);
+      expect(utcTimestamp(undefined)).toBe(MISSING_VALUE);
+    });
+
+    it('formats the last representable timestamps without truncating the expanded ISO year', () => {
+      expect(utcTimestamp(maxDateMs - 1)).toBe('+275760-09-12 23:59:59 UTC');
+      expect(utcTimestamp(maxDateMs)).toBe('+275760-09-13 00:00:00 UTC');
+      expect(formatUnixUtc(maxDateMs / 1000 - 1)).toBe('+275760-09-12 23:59:59');
+      expect(formatUnixUtc(maxDateMs / 1000)).toBe('+275760-09-13 00:00:00');
+    });
+
+    it('returns MISSING_VALUE for finite overflow, including after seconds conversion', () => {
+      expect(utcTimestamp(maxDateMs + 1)).toBe(MISSING_VALUE);
+      expect(utcTimestamp(Number.MAX_VALUE)).toBe(MISSING_VALUE);
+      expect(formatUnixUtc(maxDateMs / 1000 + 1)).toBe(MISSING_VALUE);
+      expect(formatUnixUtc(Number.MAX_VALUE)).toBe(MISSING_VALUE);
+    });
+  });
+
+  describe('timeLabel', () => {
+    it('returns MISSING_VALUE for invalid dates at either end of the range', () => {
+      for (const ms of [
+        -maxDateMs - 1,
+        maxDateMs + 1,
+        Number.NaN,
+        Number.NEGATIVE_INFINITY,
+        Number.POSITIVE_INFINITY,
+      ]) {
+        expect(timeLabel(ms)).toBe(MISSING_VALUE);
+      }
+    });
+
+    it('preserves local time labels for valid dates, including the epoch and both endpoints', () => {
+      for (const ms of [-maxDateMs, 0, maxDateMs]) {
+        expect(timeLabel(ms)).toMatch(/^\d{2}:\d{2}$/);
+      }
     });
   });
 
