@@ -85,8 +85,12 @@ impl StackBranchService {
         Self {
             branch_router: deps.branch_router,
             catalog: deps.catalog,
+            registry: StackRegistry::new(
+                deps.table_port,
+                deps.ensure_port,
+                deps.table_router.clone(),
+            ),
             table_router: deps.table_router,
-            registry: StackRegistry::new(deps.table_port, deps.ensure_port),
             authorizer: Arc::new(DenyAllStackAuthorizer),
             clock: Arc::new(SystemClock),
             #[cfg(test)]
@@ -123,20 +127,27 @@ impl StackBranchService {
         const BATCH_LIMIT: usize = 64;
         let cutoff = self.now_ms().saturating_sub(STACK_SAGA_LEASE_MS);
         let mut report = ReconcileReport::default();
+        let Some(table_id) = self.registry.existing_table_id()? else {
+            return Ok(report);
+        };
 
-        for row in
-            self.registry
-                .query_expired_in_state(StackState::Creating, cutoff, BATCH_LIMIT)?
-        {
+        for row in self.registry.query_expired_in_state(
+            table_id,
+            StackState::Creating,
+            cutoff,
+            BATCH_LIMIT,
+        )? {
             match self.resume_creating_row(row) {
                 Ok(_) => report.resumed_creating += 1,
                 Err(_) => report.errors += 1,
             }
         }
-        for row in
-            self.registry
-                .query_expired_in_state(StackState::Deleting, cutoff, BATCH_LIMIT)?
-        {
+        for row in self.registry.query_expired_in_state(
+            table_id,
+            StackState::Deleting,
+            cutoff,
+            BATCH_LIMIT,
+        )? {
             match self.resume_deleting_row(row) {
                 Ok(()) => report.resumed_deleting += 1,
                 Err(_) => report.errors += 1,

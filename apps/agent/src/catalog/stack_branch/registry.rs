@@ -9,8 +9,8 @@ use contracts::{
     },
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq,
-        Item, KeyCondition, KeyScalar, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues,
-        TableId, TableKey, TablePort,
+        Item, KeyCondition, KeyScalar, PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq,
+        QueryReq, ReturnValues, TableId, TableKey, TableName, TablePort,
         platform_specs::{
             BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX, BRANCH_STACKS_TABLE,
             branch_platform_table_specs, branch_stack_attrs as attrs, branch_stack_pk,
@@ -34,14 +34,20 @@ pub(super) struct StackRow {
 pub(super) struct StackRegistry {
     table: Arc<dyn TablePort>,
     ensure: Arc<dyn PlatformTableEnsurePort>,
+    directory: Arc<dyn PartitionDirectoryPort>,
     table_id: OnceLock<TableId>,
 }
 
 impl StackRegistry {
-    pub(super) fn new(table: Arc<dyn TablePort>, ensure: Arc<dyn PlatformTableEnsurePort>) -> Self {
+    pub(super) fn new(
+        table: Arc<dyn TablePort>,
+        ensure: Arc<dyn PlatformTableEnsurePort>,
+        directory: Arc<dyn PartitionDirectoryPort>,
+    ) -> Self {
         Self {
             table,
             ensure,
+            directory,
             table_id: OnceLock::new(),
         }
     }
@@ -229,14 +235,28 @@ impl StackRegistry {
         Ok(Page { items, next_cursor })
     }
 
+    /// Discovery for recovery is read-only: an empty deployment has no saga to resume.
+    /// The periodic worker must not originate platform DDL on every replica during failover.
+    pub(super) fn existing_table_id(&self) -> StackBranchResult<Option<TableId>> {
+        if let Some(&id) = self.table_id.get() {
+            return Ok(Some(id));
+        }
+        let name = TableName::parse(BRANCH_STACKS_TABLE).map_err(map_table_err)?;
+        match self.directory.get_table_schema_by_name(&name) {
+            Ok(schema) => Ok(Some(schema.id)),
+            Err(Error::NotFound) => Ok(None),
+            Err(err) => Err(map_table_err(err)),
+        }
+    }
+
     /// Queries stuck rows in `state` with `updated_at_ms <= cutoff_ms` via synchronous GSI `by_state`.
     pub(super) fn query_expired_in_state(
         &self,
+        table_id: TableId,
         state: StackState,
         cutoff_ms: u64,
         limit: usize,
     ) -> StackBranchResult<Vec<StackRow>> {
-        let table_id = self.table_id()?;
         let mut names = BTreeMap::new();
         names.insert("#st".to_owned(), attrs::STATE.to_owned());
         let mut values = BTreeMap::new();

@@ -396,6 +396,29 @@ fn alice_ctx() -> StackAuthContext {
 }
 
 #[test]
+fn reconcile_unprovisioned_registry_is_read_only() {
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let name =
+        contracts::table::TableName::parse(contracts::table::platform_specs::BRANCH_STACKS_TABLE)
+            .unwrap();
+    assert!(matches!(
+        fx.table_router.get_table_schema_by_name(&name),
+        Err(Error::NotFound)
+    ));
+    let before = fx.kv_key_set_across_all_shards();
+
+    assert_eq!(
+        fx.stack.reconcile_once().unwrap(),
+        ReconcileReport::default()
+    );
+    assert!(matches!(
+        fx.table_router.get_table_schema_by_name(&name),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(fx.kv_key_set_across_all_shards(), before);
+}
+
+#[test]
 fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
     let fx = K4Fixture::open_new(1_700_000_000_000);
     let bucket_ds = fx.create_bucket("photos");
@@ -850,6 +873,8 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         .unwrap_err();
     drop(crashing_svc2);
 
+    // The worker must recover the existing registry without an in-memory table id.
+    fx.reopen_clean();
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
     let report = fx.stack.reconcile_once().unwrap();
     assert_eq!(
