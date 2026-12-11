@@ -134,6 +134,7 @@ impl MockDockerState {
 }
 
 struct FakeComposeRunner {
+    compose_config: Option<DockerComposeRunner>,
     state: Mutex<MockDockerState>,
     locks: TempDir,
     up_during_down: Mutex<Option<UpArgs>>,
@@ -142,6 +143,7 @@ struct FakeComposeRunner {
 impl FakeComposeRunner {
     fn new() -> Self {
         Self {
+            compose_config: None,
             state: Mutex::new(MockDockerState {
                 docker_ok: true,
                 ..MockDockerState::default()
@@ -153,6 +155,7 @@ impl FakeComposeRunner {
 
     fn failing_docker(msg: &str) -> Self {
         Self {
+            compose_config: None,
             state: Mutex::new(MockDockerState {
                 docker_ok: false,
                 docker_err: Some(msg.to_owned()),
@@ -236,6 +239,9 @@ impl ComposeRunner for FakeComposeRunner {
         ctx: &ComposeContext,
         workloads: &[ServiceSpec],
     ) -> Result<BTreeMap<String, String>> {
+        if let Some(docker) = self.compose_config.as_ref() {
+            return docker.resolve_node_ids(ctx, workloads);
+        }
         let env = EnvFile::load(&ctx.env_file)?.unwrap_or_default();
         resolve_service_node_ids(&ctx.compose_dir, ctx.profile, workloads, &env)
     }
@@ -423,9 +429,7 @@ impl ComposeRunner for FakeComposeRunner {
         st.up_calls
             .push(services.iter().map(|s| (*s).to_owned()).collect());
         let workloads = enabled_workloads(ctx.profile, &ctx.with);
-        let env_file = EnvFile::load(&ctx.env_file)?.unwrap_or_default();
-        let node_ids =
-            resolve_service_node_ids(&ctx.compose_dir, ctx.profile, &workloads, &env_file)?;
+        let node_ids = self.resolve_node_ids(ctx, &workloads)?;
         let fail_enroll = st.fail_enroll_for.clone();
         let fail_persist = st.fail_persist_pki_for.clone();
         let project = ctx.project.clone();
@@ -2699,101 +2703,6 @@ fn compose_adapter_resolves_inherited_interpolation_and_colon_assignments() {
 
     // Extend through full `execute_up` enrollment and a later restart after the original
     // interpolation inputs change.
-    struct RealResolveHybridRunner {
-        real: DockerComposeRunner,
-        fake: FakeComposeRunner,
-    }
-    impl ComposeRunner for RealResolveHybridRunner {
-        fn check_docker(&self) -> Result<()> {
-            self.fake.check_docker()
-        }
-        fn lock_project(&self, project: &str) -> Result<fs::File> {
-            self.fake.lock_project(project)
-        }
-        fn resolve_node_ids(
-            &self,
-            ctx: &ComposeContext,
-            workloads: &[ServiceSpec],
-        ) -> Result<BTreeMap<String, String>> {
-            self.real.resolve_node_ids(ctx, workloads)
-        }
-        fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
-            self.fake.list_project_volumes(project)
-        }
-        fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
-            self.fake.list_project_containers(project)
-        }
-        fn inspect_volume_init(
-            &self,
-            ctx: &ComposeContext,
-            docker_volume: &str,
-            kind: InitTargetKind,
-        ) -> Result<VolumeInitState> {
-            self.fake.inspect_volume_init(ctx, docker_volume, kind)
-        }
-        fn remove_empty_storage_stub(
-            &self,
-            ctx: &ComposeContext,
-            docker_volume: &str,
-        ) -> Result<()> {
-            self.fake.remove_empty_storage_stub(ctx, docker_volume)
-        }
-        fn read_controller_ca_pem(
-            &self,
-            ctx: &ComposeContext,
-            controller_service: &str,
-            pki_dir: &str,
-        ) -> Result<Vec<u8>> {
-            self.fake
-                .read_controller_ca_pem(ctx, controller_service, pki_dir)
-        }
-        fn verify_workload_pki(
-            &self,
-            ctx: &ComposeContext,
-            docker_volume: &str,
-            expected_ca_pin: &[u8; 32],
-            expected_role: PeerRole,
-            expected_node_id: &str,
-        ) -> Result<PkiVerification> {
-            self.fake.verify_workload_pki(
-                ctx,
-                docker_volume,
-                expected_ca_pin,
-                expected_role,
-                expected_node_id,
-            )
-        }
-        fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
-            self.fake.compose_ps(ctx)
-        }
-        fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
-            self.fake.compose_run_init(ctx, init_service)
-        }
-        fn compose_up_wait(
-            &self,
-            ctx: &ComposeContext,
-            services: &[&str],
-            timeout_secs: u64,
-        ) -> Result<()> {
-            self.fake.compose_up_wait(ctx, services, timeout_secs)
-        }
-        fn exec_join_token_issue(
-            &self,
-            ctx: &ComposeContext,
-            params: &JoinTokenIssueParams<'_>,
-        ) -> Result<Zeroizing<String>> {
-            self.fake.exec_join_token_issue(ctx, params)
-        }
-        fn compose_down(
-            &self,
-            ctx: &ComposeContext,
-            all_profiles: &[&str],
-            volumes: bool,
-        ) -> Result<()> {
-            self.fake.compose_down(ctx, all_profiles, volumes)
-        }
-    }
-
     let state_dir = tmp.path().join("enrolled-state");
     fs::create_dir_all(&state_dir).unwrap();
     model::fs::atomic_write(
@@ -2802,12 +2711,12 @@ fn compose_adapter_resolves_inherited_interpolation_and_colon_assignments() {
         None,
     )
     .unwrap();
-    let hybrid = RealResolveHybridRunner {
-        real: DockerComposeRunner::default(),
-        fake: FakeComposeRunner::new(),
+    let runner = FakeComposeRunner {
+        compose_config: Some(docker_runner),
+        ..FakeComposeRunner::new()
     };
     let args = default_up_args(&state_dir, &repo_docker_dir());
-    let first = execute_up(&hybrid, &args).unwrap();
+    let first = execute_up(&runner, &args).unwrap();
     assert!(first.tokens_issued_count > 0);
     let saved = StackState::load(&state_dir).unwrap().unwrap();
     assert_eq!(
@@ -2824,7 +2733,7 @@ fn compose_adapter_resolves_inherited_interpolation_and_colon_assignments() {
     )
     .unwrap();
     {
-        let mut st = hybrid.fake.state.lock();
+        let mut st = runner.state.lock();
         if let Some(proj) = st.projects.get_mut(&first.project)
             && let Some(agent) = proj.containers.get_mut("gamja-agent")
         {
@@ -2832,8 +2741,8 @@ fn compose_adapter_resolves_inherited_interpolation_and_colon_assignments() {
             agent.status.health = "none".to_owned();
         }
     }
-    hybrid.fake.clear_call_logs();
-    let second = execute_up(&hybrid, &args).unwrap();
+    runner.clear_call_logs();
+    let second = execute_up(&runner, &args).unwrap();
     assert_eq!(
         second.tokens_issued_count, 0,
         "stopped workload must reuse its enrolled PKI under the preserved identity"

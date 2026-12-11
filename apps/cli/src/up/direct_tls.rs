@@ -269,32 +269,20 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
     seed.save(&ca_seed_path)?;
     fs::create_dir_all(&managed_root)?;
 
+    let publication = DirectLeafPublication {
+        tls_root: &managed_root,
+        staging_dir: &staging_dir,
+        ca: &ca_auth,
+        ca_pem: &seed.cert_pem,
+        now,
+    };
     for (idx, (service, node_id)) in to_issue.into_iter().enumerate() {
         let serial = start_serial + idx as u64;
         if let Some(svc) = service {
-            write_direct_service_leaf(
-                &managed_root,
-                &staging_dir,
-                &ca_auth,
-                &seed.cert_pem,
-                serial,
-                svc,
-                node_id,
-                now,
-                before_leaf_rename,
-            )?;
+            write_direct_service_leaf(&publication, serial, svc, node_id, before_leaf_rename)?;
             after_service_leaf(svc.service)?;
         } else {
-            write_direct_agent_root_leaf(
-                &managed_root,
-                &staging_dir,
-                &ca_auth,
-                &seed.cert_pem,
-                serial,
-                node_id,
-                now,
-                before_leaf_rename,
-            )?;
+            write_direct_agent_root_leaf(&publication, serial, node_id, before_leaf_rename)?;
         }
     }
     finish_leaf_publication(state_dir, stack)?;
@@ -448,15 +436,18 @@ fn validate_direct_leaf_dir(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct DirectLeafPublication<'a> {
+    tls_root: &'a Path,
+    staging_dir: &'a Path,
+    ca: &'a CaAuthority,
+    ca_pem: &'a str,
+    now: u64,
+}
+
 fn write_direct_agent_root_leaf(
-    tls_root: &Path,
-    staging_dir: &Path,
-    ca_auth: &CaAuthority,
-    ca_pem: &str,
+    publication: &DirectLeafPublication<'_>,
     serial: u64,
     agent_node_id: &str,
-    now: u64,
     before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let agent_ips = vec![
@@ -471,49 +462,38 @@ fn write_direct_agent_root_leaf(
         agent_dns.push("gamja-agent-1".to_owned());
     }
     write_direct_leaf(
-        tls_root,
-        staging_dir,
-        ca_auth,
-        ca_pem,
+        publication,
+        publication.tls_root,
         &DirectLeafParams {
             serial,
             role: PeerRole::Agent,
             node_id: agent_node_id,
             dns_names: &agent_dns,
             ip_addrs: &agent_ips,
-            now,
         },
         before_rename,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_direct_service_leaf(
-    tls_root: &Path,
-    staging_dir: &Path,
-    ca_auth: &CaAuthority,
-    ca_pem: &str,
+    publication: &DirectLeafPublication<'_>,
     serial: u64,
     svc: &ServiceSpec,
     node_id: &str,
-    now: u64,
     before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
-    let svc_dir = tls_root.join(svc.service);
+    let svc_dir = publication.tls_root.join(svc.service);
     fs::create_dir_all(&svc_dir)?;
     let dns = vec![svc.service.to_owned(), "localhost".to_owned()];
     write_direct_leaf(
+        publication,
         &svc_dir,
-        staging_dir,
-        ca_auth,
-        ca_pem,
         &DirectLeafParams {
             serial,
             role: svc.role,
             node_id,
             dns_names: &dns,
             ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            now,
         },
         before_rename,
     )
@@ -525,19 +505,16 @@ struct DirectLeafParams<'a> {
     node_id: &'a str,
     dns_names: &'a [String],
     ip_addrs: &'a [IpAddr],
-    now: u64,
 }
 
 fn write_direct_leaf(
+    publication: &DirectLeafPublication<'_>,
     dir: &Path,
-    staging_dir: &Path,
-    ca: &CaAuthority,
-    ca_pem: &str,
     params: &DirectLeafParams<'_>,
     before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let leaf = ca.sign_leaf(&LeafCertSpec {
+    let leaf = publication.ca.sign_leaf(&LeafCertSpec {
         serial: params.serial,
         role: params.role,
         node_id: params.node_id,
@@ -545,24 +522,24 @@ fn write_direct_leaf(
         ip_addrs: params.ip_addrs,
         pubkey_sec1: &kp.pubkey_sec1,
         ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: params.now,
+        now_unix_secs: publication.now,
     })?;
     publish_staged_tls_file(
-        staging_dir,
+        publication.staging_dir,
         &dir.join("ca.crt"),
         "ca.crt",
-        ca_pem.as_bytes(),
+        publication.ca_pem.as_bytes(),
         before_rename,
     )?;
     publish_staged_tls_file(
-        staging_dir,
+        publication.staging_dir,
         &dir.join("tls.crt"),
         "tls.crt",
         leaf.cert_pem.as_bytes(),
         before_rename,
     )?;
     publish_staged_tls_file(
-        staging_dir,
+        publication.staging_dir,
         &dir.join("tls.key"),
         "tls.key",
         kp.key_pem.as_bytes(),
