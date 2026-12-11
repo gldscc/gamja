@@ -301,23 +301,24 @@ impl Authority {
         let mut out = Vec::new();
         let mut cursor = None;
         let mut scanned = 0usize;
-        loop {
-            let page = self.list(STATIC_KEY_PREFIX, cursor, 128).await?;
-            for key in page.keys {
+        while scanned < max_items {
+            let page_limit = (max_items - scanned).min(128);
+            let (records, next_cursor) = self
+                .list_records::<StaticKeyRecord>(STATIC_KEY_PREFIX, cursor, page_limit)
+                .await?;
+            for record in records {
                 if scanned >= max_items {
                     break;
                 }
                 scanned += 1;
-                if let Some((record, _)) = self.json::<StaticKeyRecord>(key).await?
-                    && (access.is_admin || record.is_owned_by(&caller))
-                {
+                if access.is_admin || record.is_owned_by(&caller) {
                     out.push(record.to_summary());
                 }
             }
-            if page.next_cursor.is_none() || scanned >= max_items {
+            if next_cursor.is_none() {
                 break;
             }
-            cursor = page.next_cursor;
+            cursor = next_cursor;
         }
         out.sort_by(|a, b| {
             a.created_at

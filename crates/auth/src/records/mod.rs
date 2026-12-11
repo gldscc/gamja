@@ -476,6 +476,20 @@ impl Authority {
         .await
         .map_err(|_| Error::ResourceExhausted("authority list worker failed".into()))?
     }
+
+    pub(crate) async fn list_records<T: DeserializeOwned + Send + 'static>(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<(Vec<T>, Option<String>)> {
+        let store = self.records.clone();
+        let prefix = prefix.to_owned();
+        self.run_state_blocking("authority list worker failed", move || {
+            store.list_records(&prefix, after.as_deref(), limit, decode::<T>)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
