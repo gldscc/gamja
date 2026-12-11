@@ -1,7 +1,8 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
-import { ArrowLeft, Trash2 } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { EmptyState, ErrorState, SkeletonLines, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -12,17 +13,17 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import type { Resource } from '@/hooks/useResource';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { Locale, RegistryImage, RegistryManifestDetail } from '@/lib/types';
+import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
 import { DeleteReferenceDialog } from './DeleteReferenceDialog';
 
 interface ManifestDetailViewProps {
   locale: Locale;
   selectedRepo: string;
   selectedRef: string;
-  manifest: RegistryManifestDetail;
-  canDelete: boolean;
+  manifestResource: Resource<RegistryQueryResponse | null>;
   deleteTarget: RegistryImage | null;
   onSelectRepo: (repo: string | null) => void;
   onBackToRepo: () => void;
@@ -34,8 +35,7 @@ export function ManifestDetailView({
   locale,
   selectedRepo,
   selectedRef,
-  manifest: m,
-  canDelete,
+  manifestResource,
   deleteTarget,
   onSelectRepo,
   onBackToRepo,
@@ -49,23 +49,36 @@ export function ManifestDetailView({
     setLayerPage(1);
   }, [selectedRepo, selectedRef]);
 
-  const pagedLayers = paginateSlice(m.layers, layerPage, layerPageSize);
+  const data = manifestResource.data;
+  const m = data?.manifest ?? null;
+  const canDelete = Boolean(data?.can_delete);
+  const subject = t('registry.image_manifest', undefined, locale);
+  const retry = () => void manifestResource.reload();
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
-            {t('user.registry', undefined, locale)}
-          </Button>
-          <span className="text-muted">/</span>
-          <Button variant="secondary" size="sm" onClick={onBackToRepo}>
-            {selectedRepo}
-          </Button>
-          <span className="text-muted">/</span>
-          <span className="font-code font-semibold text-ink">{selectedRef}</span>
-        </div>
-        {canDelete && (
+  const header = (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-1.5 text-xs">
+        <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
+          {t('user.registry', undefined, locale)}
+        </Button>
+        <span className="text-muted">/</span>
+        <Button variant="secondary" size="sm" onClick={onBackToRepo}>
+          {selectedRepo}
+        </Button>
+        <span className="text-muted">/</span>
+        <span className="font-code font-semibold text-ink">{selectedRef}</span>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={retry}
+          disabled={manifestResource.refreshing}
+          icon={RefreshCw}
+        >
+          {t('nav.refresh', undefined, locale)}
+        </Button>
+        {m && canDelete && (
           <Button
             variant="danger"
             size="sm"
@@ -76,10 +89,64 @@ export function ManifestDetailView({
           </Button>
         )}
       </div>
+    </div>
+  );
+
+  if (!m) {
+    if (manifestResource.status === 'error' && manifestResource.error) {
+      return (
+        <div className="space-y-4">
+          {header}
+          <ErrorState
+            error={manifestResource.error}
+            subject={subject}
+            onRetry={retry}
+            retrying={manifestResource.refreshing}
+          />
+        </div>
+      );
+    }
+    if (manifestResource.status === 'loading' || data === undefined || data === null) {
+      return (
+        <div className="space-y-4">
+          {header}
+          <SkeletonLines lines={5} />
+        </div>
+      );
+    }
+    return (
+      <div className="space-y-4">
+        {header}
+        <EmptyState
+          title={
+            data.configured === false
+              ? t('empty.registry_unconfigured', undefined, locale)
+              : t('empty.images', undefined, locale)
+          }
+        />
+      </div>
+    );
+  }
+
+  const pagedLayers = paginateSlice(m.layers, layerPage, layerPageSize);
+
+  return (
+    <div className="space-y-4">
+      {header}
+
+      {manifestResource.status === 'error' && manifestResource.error && (
+        <StaleNotice
+          error={manifestResource.error}
+          subject={subject}
+          updatedAt={manifestResource.updatedAt}
+          onRetry={retry}
+          retrying={manifestResource.refreshing}
+        />
+      )}
 
       <Card>
         <CardHeader>
-          <CardTitle>{t('registry.image_manifest', undefined, locale)}</CardTitle>
+          <CardTitle>{subject}</CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
           <div>

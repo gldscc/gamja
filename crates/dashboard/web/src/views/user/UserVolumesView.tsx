@@ -1,9 +1,5 @@
 import * as React from 'react';
-import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { useToast } from '@/components/shared/notifications';
-import { EmptyState, ResourceView } from '@/components/shared/state';
-import { Button } from '@/components/ui/button';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';
 import { loadUserVolumesInventory } from '@/hooks/useUserInventory';
 import {
@@ -33,48 +29,38 @@ export function UserVolumesView({
   onVolumesLoaded,
 }: UserVolumesViewProps) {
   const { toast } = useToast();
-  const inventory = useResource(loadUserVolumesInventory, []);
-  const { data: volumes, reload: loadVolumes, refreshing: loading } = inventory;
-  const [snapshots, setSnapshots] = React.useState<VolumeSnapshot[]>([]);
-  const [snapLoading, setSnapLoading] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const snapshotsReq = useLatestRequest();
+  const onVolumesLoadedRef = React.useRef(onVolumesLoaded);
+  onVolumesLoadedRef.current = onVolumesLoaded;
 
-  React.useEffect(() => {
-    if (volumes) onVolumesLoaded?.(volumes);
-  }, [volumes, onVolumesLoaded]);
+  const volumesResource = useResource<UserVolume[]>(() => loadUserVolumesInventory(), []);
 
-  const loadSnapshots = React.useCallback(
-    async (volumeId: string) => {
-      setSnapLoading(true);
-      await snapshotsReq.run(
-        () => getUserVolumeSnapshots(volumeId),
-        (res) => setSnapshots(res.snapshots ?? []),
-        (err) => {
-          if (!(err instanceof ApiError && err.status === 404)) {
-            toast(t('volumes.snapshots_load_failed', undefined, locale), 'error');
-          }
-          setSnapshots([]);
-        },
-        () => setSnapLoading(false),
-      );
+  const snapshotsResource = useResource<VolumeSnapshot[] | null>(
+    async () => {
+      if (!selectedVolumeId) return null;
+      try {
+        const res = await getUserVolumeSnapshots(selectedVolumeId);
+        return res.snapshots ?? [];
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          return [];
+        }
+        throw err;
+      }
     },
-    [snapshotsReq, toast, locale],
+    [],
+    { key: selectedVolumeId ?? '' },
   );
 
   React.useEffect(() => {
-    if (selectedVolumeId) {
-      void loadSnapshots(selectedVolumeId);
-    } else {
-      snapshotsReq.invalidate();
-      setSnapLoading(false);
-      setSnapshots([]);
+    if (volumesResource.data !== undefined) {
+      onVolumesLoadedRef.current?.(volumesResource.data);
     }
-  }, [selectedVolumeId, loadSnapshots, snapshotsReq]);
+  }, [volumesResource.data]);
 
   const activeVolume = React.useMemo(
-    () => volumes?.find((v) => v.id === selectedVolumeId) ?? null,
-    [volumes, selectedVolumeId],
+    () => (volumesResource.data ?? []).find((v) => v.id === selectedVolumeId) ?? null,
+    [volumesResource.data, selectedVolumeId],
   );
 
   async function handleCreateSnapshot(name: string): Promise<boolean> {
@@ -83,7 +69,7 @@ export function UserVolumesView({
     try {
       await createUserVolumeSnapshot(selectedVolumeId, name, csrfToken);
       toast(t('volumes.snapshot_created', { name }, locale), 'success');
-      await loadSnapshots(selectedVolumeId);
+      await snapshotsResource.scope.invalidate();
       return true;
     } catch (err) {
       toast(
@@ -104,8 +90,8 @@ export function UserVolumesView({
     try {
       await restoreUserVolumeSnapshot(selectedVolumeId, target.snap_id, csrfToken);
       toast(t('volumes.restored', { id: target.snap_id }, locale), 'success');
-      await loadSnapshots(selectedVolumeId);
-      await loadVolumes();
+      await snapshotsResource.scope.invalidate();
+      await volumesResource.reload();
       return true;
     } catch (err) {
       toast(
@@ -120,64 +106,35 @@ export function UserVolumesView({
     }
   }
 
-  const subject = t('user.volumes', undefined, locale);
+  if (selectedVolumeId) {
+    const vol: UserVolume = activeVolume ?? {
+      id: selectedVolumeId,
+      capacity_bytes: 0,
+      tier: 'nvme',
+      mount_state: 'unknown',
+      storage_class: 'gamja-block',
+      pvc_name: selectedVolumeId,
+      namespace: 'default',
+    };
+    return (
+      <VolumeDetailView
+        volume={vol}
+        volumesResource={volumesResource}
+        locale={locale}
+        snapshots={snapshotsResource}
+        busy={busy}
+        onBack={() => onSelectVolumeId(null)}
+        onCreateSnapshot={handleCreateSnapshot}
+        onRestoreSnapshot={handleRestoreSnapshot}
+      />
+    );
+  }
+
   return (
-    <div className="space-y-4">
-      {selectedVolumeId && !activeVolume && (
-        <div className="flex items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={() => onSelectVolumeId(null)} icon={ArrowLeft}>
-            {subject}
-          </Button>
-          <span className="text-muted">/</span>
-          <span className="font-code font-semibold text-ink">{selectedVolumeId}</span>
-        </div>
-      )}
-      <ResourceView resource={inventory} subject={subject}>
-        {(list) => {
-          if (!selectedVolumeId) {
-            return (
-              <VolumeListView
-                volumes={list}
-                locale={locale}
-                loading={loading}
-                onSelectVolumeId={onSelectVolumeId}
-                onRefresh={() => void loadVolumes()}
-              />
-            );
-          }
-          if (!activeVolume) {
-            return (
-              <EmptyState
-                title={t('volumes.selected_not_found', 'Selected volume was not found.', locale)}
-                action={
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void loadVolumes()}
-                    disabled={loading}
-                    icon={RefreshCw}
-                  >
-                    {t('nav.refresh', undefined, locale)}
-                  </Button>
-                }
-              />
-            );
-          }
-          return (
-            <VolumeDetailView
-              volume={activeVolume}
-              locale={locale}
-              snapshots={snapshots}
-              snapLoading={snapLoading}
-              busy={busy}
-              onBack={() => onSelectVolumeId(null)}
-              onRefreshSnapshots={() => void loadSnapshots(selectedVolumeId)}
-              onCreateSnapshot={handleCreateSnapshot}
-              onRestoreSnapshot={handleRestoreSnapshot}
-            />
-          );
-        }}
-      </ResourceView>
-    </div>
+    <VolumeListView
+      volumes={volumesResource}
+      locale={locale}
+      onSelectVolumeId={onSelectVolumeId}
+    />
   );
 }

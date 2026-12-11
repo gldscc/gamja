@@ -1,6 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import { getUserEndpoints, getUserUsage } from '@/lib/api';
 import type {
   Locale,
@@ -13,7 +12,6 @@ import { IdentityAndRbacCards } from './credentials/IdentityAndRbacCards';
 import { ServiceEndpointsCard } from './credentials/ServiceEndpointsCard';
 import { StsCredentialsCard } from './credentials/StsCredentialsCard';
 import { UsageBreakdownSection } from './credentials/UsageBreakdownSection';
-import { t } from '@/lib/i18n';
 
 export interface CredentialsViewProps {
   session: Session;
@@ -21,34 +19,13 @@ export interface CredentialsViewProps {
 }
 
 export function CredentialsView({ session, locale }: CredentialsViewProps) {
-  const { toast } = useToast();
-  const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
-  const [endpoints, setEndpoints] = React.useState<UserEndpointsResponse | null>(null);
-  const [loading, setLoading] = React.useState(true);
-  const loadReq = useLatestRequest();
+  const usage = useResource<UserUsageResponse>(() => getUserUsage(), []);
+  const endpoints = useResource<UserEndpointsResponse>(() => getUserEndpoints(), []);
 
-  const loadData = React.useCallback(async () => {
-    setLoading(true);
-    await loadReq.run(
-      () => Promise.allSettled([getUserUsage(), getUserEndpoints()]),
-      ([usageRes, epRes]) => {
-        if (usageRes.status === 'fulfilled') {
-          setUsage(usageRes.value);
-        } else {
-          toast(t('credentials.usage_unavailable', undefined, locale), 'warning');
-        }
-        if (epRes.status === 'fulfilled') {
-          setEndpoints(epRes.value);
-        }
-      },
-      undefined,
-      () => setLoading(false),
-    );
-  }, [loadReq, toast, locale]);
-
-  React.useEffect(() => {
-    void loadData();
-  }, [loadData]);
+  const reloadAll = React.useCallback(() => {
+    void usage.reload();
+    void endpoints.reload();
+  }, [usage.reload, endpoints.reload]);
 
   return (
     <div className="space-y-4">
@@ -56,14 +33,13 @@ export function CredentialsView({ session, locale }: CredentialsViewProps) {
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <StsCredentialsCard csrfToken={session.csrf_token} locale={locale} />
-        <ServiceEndpointsCard endpoints={endpoints} />
+        <ServiceEndpointsCard endpoints={endpoints} locale={locale} />
       </div>
 
       <UsageBreakdownSection
         usage={usage}
-        loading={loading}
         locale={locale}
-        onRefresh={() => void loadData()}
+        onRefresh={reloadAll}
       />
 
       <EffectiveRbacRulesCard rules={session.viewer_range?.rules ?? []} />

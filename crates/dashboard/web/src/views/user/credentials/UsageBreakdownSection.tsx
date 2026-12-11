@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { RefreshCw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -12,30 +12,31 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import type { Resource } from '@/hooks/useResource';
 import { formatUsageBytes, formatUsageCount, number, percent } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, UserUsageResponse } from '@/lib/types';
 
 export interface UsageBreakdownSectionProps {
-  usage: UserUsageResponse | null;
-  loading: boolean;
+  usage: Resource<UserUsageResponse>;
   locale: Locale;
   onRefresh: () => void;
 }
 
 export function UsageBreakdownSection({
   usage,
-  loading,
   locale,
   onRefresh,
 }: UsageBreakdownSectionProps) {
   const [usagePage, setUsagePage] = React.useState(1);
   const [usagePageSize, setUsagePageSize] = React.useState(5);
 
-  const spaces = usage?.spaces ?? [];
-  const summary = usage?.summary ?? null;
+  const hasData = usage.data !== undefined;
+  const spaces = usage.data?.spaces ?? [];
+  const summary = usage.data?.summary ?? null;
   const totalBytes = summary?.total_logical_bytes ?? null;
   const pagedSpaces = paginateSlice(spaces, usagePage, usagePageSize);
+  const subject = t('credentials.usage_breakdown', undefined, locale);
 
   const summaryCards = [
     {
@@ -58,6 +59,16 @@ export function UsageBreakdownSection({
 
   return (
     <>
+      {hasData && usage.error && (
+        <StaleNotice
+          error={usage.error}
+          subject={subject}
+          updatedAt={usage.updatedAt}
+          onRetry={() => void usage.reload()}
+          retrying={usage.refreshing}
+        />
+      )}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
         {summaryCards.map((item) => (
           <Card key={item.label}>
@@ -73,8 +84,8 @@ export function UsageBreakdownSection({
 
       <Card className="overflow-hidden">
         <CardHeader>
-          <CardTitle>{t('credentials.usage_breakdown', undefined, locale)}</CardTitle>
-          <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading} icon={RefreshCw}>
+          <CardTitle>{subject}</CardTitle>
+          <Button variant="secondary" size="sm" onClick={onRefresh} disabled={usage.refreshing} icon={RefreshCw}>
             {t('nav.refresh', undefined, locale)}
           </Button>
         </CardHeader>
@@ -90,13 +101,13 @@ export function UsageBreakdownSection({
           </TableHeader>
           <TableBody>
             {pagedSpaces.rows.length === 0 ? (
-              <TableEmptyRow
+              <TableStateRow
                 colSpan={5}
-                message={
-                  loading
-                    ? t('credentials.loading_usage', undefined, locale)
-                    : t('credentials.no_spaces', undefined, locale)
-                }
+                subject={subject}
+                loading={hasData ? false : usage.refreshing}
+                error={hasData ? null : usage.error}
+                emptyMessage={t('credentials.no_spaces', undefined, locale)}
+                onRetry={() => void usage.reload()}
               />
             ) : (
               pagedSpaces.rows.map((sp) => {

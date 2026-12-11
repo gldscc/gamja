@@ -51,14 +51,13 @@ export function RegistryView({
     );
   }
 
-  if (state.selectedRef && state.manifestData?.manifest) {
+  if (state.selectedRef) {
     return (
       <ManifestDetailView
         locale={locale}
         selectedRepo={selectedRepo}
         selectedRef={state.selectedRef}
-        manifest={state.manifestData.manifest}
-        canDelete={Boolean(state.manifestData.can_delete)}
+        manifestResource={state.manifestResource}
         deleteTarget={state.deleteTarget}
         onSelectRepo={onSelectRepo}
         onBackToRepo={() => state.setSelectedRef(null)}
@@ -75,8 +74,7 @@ export function RegistryView({
       selectedRepo={selectedRepo}
       mode={state.mode}
       repoData={state.repoData}
-      repoImagesData={state.repoImagesData}
-      loadingImages={state.loadingImages}
+      imagesResource={state.imagesResource}
       deleteTarget={state.deleteTarget}
       mountOpen={state.mountOpen}
       mountTargetRepo={state.mountTargetRepo}
@@ -84,7 +82,6 @@ export function RegistryView({
       onSelectRepo={onSelectRepo}
       onModeChange={state.setMode}
       onSelectRef={state.setSelectedRef}
-      onRefresh={() => state.loadRepoImages(selectedRepo, state.mode)}
       onOpenMount={(repo, sampleTag) => state.openMountFor(repo, sampleTag)}
       onMountOpenChange={state.setMountOpen}
       onSetDeleteTarget={state.setDeleteTarget}

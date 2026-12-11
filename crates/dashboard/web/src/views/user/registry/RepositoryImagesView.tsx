@@ -4,6 +4,7 @@ import { ArrowLeft, ChevronRight, Copy, Layers, RefreshCw, Trash2 } from 'lucide
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { useToast } from '@/components/shared/notifications';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -17,6 +18,7 @@ import {
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import type { Resource } from '@/hooks/useResource';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
@@ -28,8 +30,7 @@ interface RepositoryImagesViewProps {
   selectedRepo: string;
   mode: 'tags' | 'manifests';
   repoData: RegistryQueryResponse | null;
-  repoImagesData: RegistryQueryResponse | null;
-  loadingImages: boolean;
+  imagesResource: Resource<RegistryQueryResponse | null>;
   deleteTarget: RegistryImage | null;
   mountOpen: boolean;
   mountTargetRepo: string | null;
@@ -37,7 +38,6 @@ interface RepositoryImagesViewProps {
   onSelectRepo: (repo: string | null) => void;
   onModeChange: (mode: 'tags' | 'manifests') => void;
   onSelectRef: (ref: string) => void;
-  onRefresh: () => Promise<void>;
   onOpenMount: (repo: string, sampleTag: string) => void;
   onMountOpenChange: (open: boolean) => void;
   onSetDeleteTarget: (target: RegistryImage | null) => void;
@@ -50,8 +50,7 @@ export function RepositoryImagesView({
   selectedRepo,
   mode,
   repoData,
-  repoImagesData,
-  loadingImages,
+  imagesResource,
   deleteTarget,
   mountOpen,
   mountTargetRepo,
@@ -59,7 +58,6 @@ export function RepositoryImagesView({
   onSelectRepo,
   onModeChange,
   onSelectRef,
-  onRefresh,
   onOpenMount,
   onMountOpenChange,
   onSetDeleteTarget,
@@ -69,6 +67,9 @@ export function RepositoryImagesView({
   const { copy } = useCopyToClipboard();
   const [imagePage, setImagePage] = React.useState(1);
   const [imagePageSize, setImagePageSize] = React.useState(10);
+
+  const repoImagesData = imagesResource.data ?? null;
+  const hasImages = repoImagesData !== null;
 
   React.useEffect(() => {
     setImagePage(1);
@@ -86,6 +87,10 @@ export function RepositoryImagesView({
   const dockerLoginCmd = `echo "$OIDC_TOKEN" | docker login '${registryHost}' -u oauth2 --password-stdin`;
   const dockerPullCmd = `docker pull '${registryHost}/${selectedRepo}:${sampleTag}'`;
   const dockerPushCmd = `docker push '${registryHost}/${selectedRepo}:${sampleTag}'`;
+  const imagesSubject =
+    mode === 'manifests'
+      ? t('registry.tab_manifests', undefined, locale)
+      : t('registry.tab_tags', undefined, locale);
 
   return (
     <div className="space-y-4">
@@ -110,14 +115,24 @@ export function RepositoryImagesView({
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => void onRefresh()}
-            disabled={loadingImages}
+            onClick={() => void imagesResource.reload()}
+            disabled={imagesResource.refreshing}
             icon={RefreshCw}
           >
             {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </div>
+
+      {hasImages && imagesResource.error && (
+        <StaleNotice
+          error={imagesResource.error}
+          subject={imagesSubject}
+          updatedAt={imagesResource.updatedAt}
+          onRetry={() => void imagesResource.reload()}
+          retrying={imagesResource.refreshing}
+        />
+      )}
 
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
@@ -140,8 +155,17 @@ export function RepositoryImagesView({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {pagedImages.rows.length === 0 ? (
-              <TableEmptyRow colSpan={5} message={t('empty.images', undefined, locale)} loading={loadingImages} />
+            {repoImagesData && repoImagesData.configured === false ? (
+              <TableEmptyRow colSpan={5} message={t('empty.registry_unconfigured', undefined, locale)} />
+            ) : pagedImages.rows.length === 0 ? (
+              <TableStateRow
+                colSpan={5}
+                subject={imagesSubject}
+                loading={hasImages ? false : imagesResource.refreshing}
+                error={hasImages ? null : imagesResource.error}
+                emptyMessage={t('empty.images', undefined, locale)}
+                onRetry={() => void imagesResource.reload()}
+              />
             ) : (
               pagedImages.rows.map((img) => (
                 <TableRow key={`${img.reference}-${img.digest}`}>

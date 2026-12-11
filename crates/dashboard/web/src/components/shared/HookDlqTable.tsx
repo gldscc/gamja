@@ -40,6 +40,7 @@ export interface HookDlqTableProps {
   onReplayAll: () => void;
   labels: HookDlqTableLabels;
   defaultPageSize?: number;
+  headerActions?: React.ReactNode;
 }
 
 export function HookDlqTable({
@@ -50,6 +51,7 @@ export function HookDlqTable({
   onReplayAll,
   labels,
   defaultPageSize = 5,
+  headerActions,
 }: HookDlqTableProps) {
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(defaultPageSize);
@@ -65,15 +67,18 @@ export function HookDlqTable({
     <Card className="overflow-hidden">
       <CardHeader className="flex-wrap">
         <CardTitle>{labels.title}</CardTitle>
-        <Button
-          variant="primary"
-          size="sm"
-          disabled={entries.length === 0 || replayingAll}
-          onClick={onReplayAll}
-          icon={RotateCcw}
-        >
-          {replayingAll ? labels.replayingAll : labels.replayAll}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={entries.length === 0 || replayingAll}
+            onClick={onReplayAll}
+            icon={RotateCcw}
+          >
+            {replayingAll ? labels.replayingAll : labels.replayAll}
+          </Button>
+          {headerActions}
+        </div>
       </CardHeader>
 
       <Table>
