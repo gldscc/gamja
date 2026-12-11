@@ -68,9 +68,20 @@ function isFiniteNonNegative(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+function hasIopsMeasurement(sample: TelemetrySample): boolean {
+  return isFiniteNonNegative(sample.read_iops) || isFiniteNonNegative(sample.write_iops);
+}
+
+function latestIopsSample(samples: TelemetrySample[] = []): TelemetrySample | undefined {
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (hasIopsMeasurement(samples[i])) return samples[i];
+  }
+  return undefined;
+}
+
 function mapSamplesToPoints(samples: TelemetrySample[]): ReadWriteChartPoint[] {
   return samples
-    .filter((s) => isFiniteNonNegative(s.read_iops) || isFiniteNonNegative(s.write_iops))
+    .filter(hasIopsMeasurement)
     .map((s) => ({
       ts_ms: s.at_ms,
       read_bps: null,
@@ -94,6 +105,20 @@ function firstFiniteNonNegative(...candidates: Array<number | null | undefined>)
     if (isFiniteNonNegative(v)) return v === 0 ? 0 : v;
   }
   return null;
+}
+
+/** Prefer a complete directional total over an incomplete wire rollup. */
+function totalRate(
+  read: number | null,
+  write: number | null,
+  rollup: number | undefined,
+): number | null {
+  const combined = read !== null || write !== null ? (read ?? 0) + (write ?? 0) : null;
+  return firstFiniteNonNegative(
+    read !== null && write !== null ? combined : null,
+    firstPositive(rollup),
+    combined,
+  );
 }
 
 function sumOrNull<T>(
@@ -190,56 +215,60 @@ function computeThroughputAndLatency(
 ) {
   const bandP99 = ext?.p99_ms ?? snapshot.p99_ms;
   const bandP50 = ext?.p50_ms ?? snapshot.p50_ms;
-  const bandRwSeries = ext?.read_write_series ?? snapshot.read_write_series;
+  const bandRwSeries = [ext?.read_write_series, snapshot.read_write_series].find(
+    (series) =>
+      series &&
+      (series['15m'].length > 0 || series['1h'].length > 0 || series['6h'].length > 0),
+  );
 
-  const rwSeries: ReadWriteChartSeries =
-    bandRwSeries &&
-    (bandRwSeries['15m'].length > 0 ||
-      bandRwSeries['1h'].length > 0 ||
-      bandRwSeries['6h'].length > 0)
-      ? bandRwSeries
-      : {
-          '15m': mapSamplesToPoints(nodeSnap?.history ?? []),
-          '1h': mapSamplesToPoints(nodeSnap?.history_hour ?? []),
-          '6h': mapSamplesToPoints(nodeSnap?.history_six_hours ?? []),
-        };
-  const latestRwPoint = rwSeries['15m'].at(-1) ?? rwSeries['1h'].at(-1) ?? rwSeries['6h'].at(-1);
+  const rwSeries: ReadWriteChartSeries = bandRwSeries ?? {
+    '15m': mapSamplesToPoints(nodeSnap?.history ?? []),
+    '1h': mapSamplesToPoints(nodeSnap?.history_hour ?? []),
+    '6h': mapSamplesToPoints(nodeSnap?.history_six_hours ?? []),
+  };
+  const latestRwPoint =
+    bandRwSeries?.['15m'].at(-1) ?? bandRwSeries?.['1h'].at(-1) ?? bandRwSeries?.['6h'].at(-1);
+  // Keep the original nullable measurements for KPI selection: chart points fill missing IOPS
+  // directions with zero for plotting, but that does not make them measured idle rates.
+  const latestHistorySample =
+    latestRwPoint === undefined
+      ? (latestIopsSample(nodeSnap?.history) ??
+        latestIopsSample(nodeSnap?.history_hour) ??
+        latestIopsSample(nodeSnap?.history_six_hours))
+      : undefined;
 
-  const telNodes = ext?.nodes && ext.nodes.length > 0 ? ext.nodes : null;
-
+  // Rollup rate fields are non-nullable on the wire. Both the provider-derived
+  // summary and the controller can populate zeros without measuring those rates.
+  // Neither node presence nor unrelated samples establish rate availability.
+  // Only non-default rollup rates are candidates; nullable snapshot performance
+  // and reported time-series points can also supply measured zero rates.
   const readIops = firstFiniteNonNegative(
-    sumOrNull(ext?.nodes, (n) => n.iops_read),
+    firstPositive(sumOrNull(ext?.nodes, (n) => n.iops_read)),
     nodeSnap?.performance.read_iops,
     latestRwPoint?.read_iops,
+    latestHistorySample?.read_iops,
   );
   const writeIops = firstFiniteNonNegative(
-    sumOrNull(ext?.nodes, (n) => n.iops_write),
+    firstPositive(sumOrNull(ext?.nodes, (n) => n.iops_write)),
     nodeSnap?.performance.write_iops,
     latestRwPoint?.write_iops,
+    latestHistorySample?.write_iops,
   );
-  const combinedIops =
-    readIops !== null || writeIops !== null ? (readIops ?? 0) + (writeIops ?? 0) : null;
-  const totalIops = firstFiniteNonNegative(
-    telNodes ? ext?.total_iops : firstPositive(ext?.total_iops),
-    combinedIops,
-  );
+  // Totals must include the selected directional fallbacks, not the incomplete
+  // wire rollup (e.g. controller write IOPS with a default-zero read rate).
+  const totalIops = totalRate(readIops, writeIops, ext?.total_iops);
 
   const readBps = firstFiniteNonNegative(
-    sumOrNull(ext?.nodes, (n) => n.throughput_read_bps),
+    firstPositive(sumOrNull(ext?.nodes, (n) => n.throughput_read_bps)),
     nodeSnap?.performance.read_bytes_per_second,
     latestRwPoint?.read_bps,
   );
   const writeBps = firstFiniteNonNegative(
-    sumOrNull(ext?.nodes, (n) => n.throughput_write_bps),
+    firstPositive(sumOrNull(ext?.nodes, (n) => n.throughput_write_bps)),
     nodeSnap?.performance.write_bytes_per_second,
     latestRwPoint?.write_bps,
   );
-  const combinedBps =
-    readBps !== null || writeBps !== null ? (readBps ?? 0) + (writeBps ?? 0) : null;
-  const totalBps = firstFiniteNonNegative(
-    telNodes ? ext?.total_bandwidth_bps : firstPositive(ext?.total_bandwidth_bps),
-    combinedBps,
-  );
+  const totalBps = totalRate(readBps, writeBps, ext?.total_bandwidth_bps);
 
   const agentP99s = snapshot.agents.map((a) => a.p99_ms).filter(isPositive);
   const agentP50s = snapshot.agents.map((a) => a.p50_ms).filter(isPositive);
