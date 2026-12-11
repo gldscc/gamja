@@ -227,6 +227,12 @@ pub fn encode_xml_response(
             }
             out.write_all(b"</ListMessageMoveTasksResult>")?;
         }
+        SqsRpcResponse::PeekMessages(_) | SqsRpcResponse::DeleteMessageByCursor(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Internal SQS response has no AWS Query XML representation",
+            ));
+        }
         SqsRpcResponse::Ack | SqsRpcResponse::GetQueueAuthzInfo(_) | SqsRpcResponse::SqsErr(_) => {}
     }
     out.write_all(b"<ResponseMetadata>")?;
