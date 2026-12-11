@@ -203,10 +203,16 @@ where
 {
     let runtime = runtime_spec.build()?;
     let result = runtime.block_on(async move {
-        let mut node = start().await?;
+        let signal = wait_shutdown_signal();
+        tokio::pin!(signal);
+        let mut node = tokio::select! {
+            biased;
+            res = &mut signal => return res,
+            res = start() => res?,
+        };
         let signal_result = tokio::select! {
             biased;
-            res = wait_shutdown_signal() => res,
+            res = &mut signal => res,
             res = wait_exit(&mut node) => res,
         };
         let drain_result = shutdown(node).await;

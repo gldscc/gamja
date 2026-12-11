@@ -14,7 +14,6 @@ use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
     ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
     drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
-    start_gateway_metrics_with_extra,
 };
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
@@ -91,12 +90,13 @@ impl KvGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
 
         let clock = Arc::new(SystemClock);
         let table_port = Arc::clone(platform_tables.tables());
@@ -181,15 +181,10 @@ impl KvGatewayNode {
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.drain_timeout_seconds);
         let header_timeout = Duration::from_secs(config.handshake_timeout_seconds);
-        // Bind all listeners and probes before publishing readiness. No
-        // detached listener task is left running if the metrics bind fails.
-        let ready = Arc::new(AtomicBool::new(false));
-        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
-            Arc::clone(&ready),
-            pool.clone(),
-            Some(gateway_metrics(Arc::clone(&pubsub), Arc::clone(&plane))),
-        )?;
+        let (ready, metrics, metrics_addr) = probes.into_handles(Some(gateway_metrics(
+            Arc::clone(&pubsub),
+            Arc::clone(&plane),
+        )));
         let listener_stop = stop.clone();
         let listener_ready = ready.clone();
         let listener_plane = Arc::clone(&plane);
@@ -231,6 +226,7 @@ impl KvGatewayNode {
             return Err(failure
                 .unwrap_or_else(|| Error::backend_message("KVStore listener startup failed")));
         }
+
         let sync_task = Some(gateway_kit::security::spawn_authority_security_sync(
             COMPONENT,
             stop.subscribe(),

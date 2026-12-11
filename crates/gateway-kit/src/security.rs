@@ -584,6 +584,8 @@ mod tests {
         max_page_size: AtomicUsize,
         query_calls: AtomicUsize,
         pub(super) get_item_calls: AtomicUsize,
+        #[cfg(feature = "authority")]
+        pub(super) missing_item_read: tokio::sync::Notify,
         saw_non_consistent_read: AtomicBool,
         on_query_hook: Mutex<Option<QueryHook>>,
     }
@@ -639,13 +641,22 @@ mod tests {
                 self.saw_non_consistent_read.store(true, Ordering::Release);
             }
             match self.get_item_error_mode.load(Ordering::Acquire) {
-                0 => self.inner.get_item(req),
+                0 => {
+                    let response = self.inner.get_item(req)?;
+                    #[cfg(feature = "authority")]
+                    if response.item.is_none() {
+                        self.missing_item_read.notify_one();
+                    }
+                    Ok(response)
+                }
                 1 => Err(Error::backend_message(
                     "transient authority backend failure",
                 )),
                 2 => Err(Error::Conflict(
                     "follower cannot serve consistent read".into(),
                 )),
+                #[cfg(feature = "authority")]
+                4 => Err(Error::Unauthorized),
                 _ => Err(Error::ResourceExhausted(
                     "authority backend unavailable".into(),
                 )),

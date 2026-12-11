@@ -134,19 +134,26 @@ pub(crate) async fn initialize(
     .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?
 }
 
+#[derive(Debug)]
+pub(crate) enum LoadReadonlyError {
+    NotInitialized,
+    Other(Error),
+}
+
+impl From<Error> for LoadReadonlyError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
 /// Stateless-verifier boot: load the master secret and durable quota policy without ever writing
-/// `_gamja.auth.sessions`. Fails closed (retryable) until the credential authority
-/// (id-vault/console) has initialized the auth state.
+/// `_gamja.auth.sessions`. Wait for the credential authority to initialize the auth state.
 pub(crate) async fn load_readonly(
     store: AuthTable,
     limits: AuthSessionLimits,
-) -> Result<([u8; 32], u64, AuthSessionLimits)> {
+) -> std::result::Result<([u8; 32], u64, AuthSessionLimits), LoadReadonlyError> {
     tokio::task::spawn_blocking(move || {
-        let master = read_master(&store)?.ok_or_else(|| {
-            Error::ResourceExhausted(
-                "auth state not initialized yet; waiting for the credential authority".into(),
-            )
-        })?;
+        let master = read_master(&store)?.ok_or(LoadReadonlyError::NotInitialized)?;
         let (policy_gen, effective_limits) = load_readonly_policy(&store, limits)?;
         Ok((master, policy_gen, effective_limits))
     })

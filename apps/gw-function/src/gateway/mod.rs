@@ -22,13 +22,16 @@ use function::{
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics_with_extra,
+    open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -88,12 +91,13 @@ impl FunctionGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
 
         let tables = pool.platform_tables();
         let metadata =
@@ -158,14 +162,7 @@ impl FunctionGatewayNode {
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) = start_metrics_listener(
-            config.base.metrics_bind,
-            Arc::clone(&ready),
-            Some(pool),
-            Arc::clone(service.metrics()),
-            Arc::clone(app.plane()),
-        )?;
+        let extra_metrics = gateway_metrics(Arc::clone(service.metrics()), Arc::clone(app.plane()));
         let async_workers = Some(AsyncWorkerPool::spawn(
             Arc::clone(&service),
             AsyncWorkerConfig::from_gateway(
@@ -208,6 +205,8 @@ impl FunctionGatewayNode {
             res
         });
 
+        let (ready, metrics, metrics_addr) = probes.into_handles(Some(extra_metrics));
+        ready.store(true, Ordering::Release);
         Ok(Self {
             app,
             http_addr,
@@ -290,24 +289,16 @@ impl FunctionGatewayNode {
     }
 }
 
-/// Start the production `:9090` probes/metrics listener exporting Function + plane isolation metrics.
-fn start_metrics_listener(
-    metrics_bind: Option<SocketAddr>,
-    ready: Arc<AtomicBool>,
-    pool: Option<transport::AgentPool>,
+/// OpenMetrics output for Function and plane isolation.
+fn gateway_metrics(
     service_metrics: Arc<function::metrics::FunctionMetrics>,
     plane: Arc<gateway_kit::PlaneIsolation>,
-) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
-    start_gateway_metrics_with_extra(
-        metrics_bind,
-        ready,
-        pool,
-        Some(Arc::new(move || {
-            format!(
-                "{}{}",
-                service_metrics.render_prometheus(),
-                plane.render_openmetrics()
-            )
-        })),
-    )
+) -> gateway_kit::ExtraMetricsProvider {
+    Arc::new(move || {
+        format!(
+            "{}{}",
+            service_metrics.render_prometheus(),
+            plane.render_openmetrics()
+        )
+    })
 }

@@ -8,28 +8,43 @@ use super::{
     DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
     open_gateway_authority, sync_security_state_tracked,
 };
-use auth::Authority;
+use crate::lifecycle::GatewayProbes;
+use auth::{Authority, ReadonlyAuthorityOpen};
 use contracts::security_shield::QuarantinedPrincipal;
-use model::Result;
-use std::sync::Arc;
+use model::{ExponentialBackoff, JitterSchedule, Result};
+use std::{future::Future, net::SocketAddr, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
 use transport::AgentPool;
 
-/// Open the canonical read-only stateless-gateway [`Authority`] handle alongside its
-/// [`SecuritySyncTracker`] (`#798`, `#968`).
+type OpenedAuthority = (Arc<Authority>, Arc<SecuritySyncTracker>);
+
+/// Bind probes and return the shared startup future for a stateless gateway.
 ///
-/// Every stateless protocol gateway (`gw-s3`, `gw-table`, `gw-sqs`, `gw-registry`, `gw-webdav`,
-/// `gw-rdb`, `gw-function`, `gw-kvstore`) boots through this single entry point so none can
-/// accidentally invoke writable [`Authority::new`].
-pub async fn open_readonly_gateway_authority(
+/// The caller must await authority startup before opening its protocol listeners and publish
+/// readiness once those listeners and the remaining dependencies have started.
+pub fn open_readonly_gateway_authority(
     pool: &AgentPool,
+    metrics_bind: Option<SocketAddr>,
     security_max_staleness_secs: u64,
     auth_cfg: auth::Config,
-) -> Result<(Arc<Authority>, Arc<SecuritySyncTracker>)> {
-    open_gateway_authority(pool, security_max_staleness_secs, |tables| async move {
-        Authority::open_readonly(tables, auth_cfg).await
-    })
-    .await
+) -> Result<(
+    GatewayProbes,
+    impl Future<Output = Result<OpenedAuthority>> + Send,
+)> {
+    let probes = GatewayProbes::bind(metrics_bind, pool.clone())?;
+    let start = open_gateway_authority(pool, security_max_staleness_secs, |tables| async move {
+        let mut config = Box::new(auth_cfg);
+        let mut backoff = ExponentialBackoff::from_millis(50, 1_000);
+        loop {
+            match Authority::open_readonly_classified(tables.clone(), config).await? {
+                ReadonlyAuthorityOpen::Ready(authority) => return Ok(authority),
+                ReadonlyAuthorityOpen::NotInitialized(retry_config) => config = retry_config,
+            }
+            let delay = JitterSchedule::new_default(backoff.next_delay()).next_bounded_interval();
+            tokio::time::sleep(delay).await;
+        }
+    });
+    Ok((probes, start))
 }
 
 /// Run one tracked quarantine + revocation-epoch + authz-epoch sync pass against `authority`.
@@ -375,11 +390,25 @@ mod tests {
         Ok(())
     }
 
+    async fn startup_probe(addr: SocketAddr, path: &str) -> Result<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = tokio::net::TcpStream::connect(addr).await?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        client.read_to_string(&mut response).await?;
+        Ok(response)
+    }
+
     #[tokio::test]
     async fn stateless_gateway_boot_authorization_and_realtime_revocation_across_all_roles()
     -> Result<()> {
         use auth::{revocation::VerificationFreshness, static_key::CreateStaticKeyRequest};
-        use contracts::table::platform_specs::{idp_directory_spec, idp_oidc_spec};
+        use contracts::table::platform_specs::{
+            auth_sessions_spec, idp_directory_spec, idp_oidc_spec,
+        };
         use model::Error;
         use pki::PeerRole;
         use std::net::{IpAddr, Ipv4Addr};
@@ -409,7 +438,6 @@ mod tests {
         // 1. Cold boot before Console initializes `_gamja.auth.sessions`:
         //    - Writable `Authority::new` under `GatewayFunction` fails closed with `Unauthorized`
         //      (must never write `_gamja.auth.sessions`).
-        //    - Canonical `open_readonly_gateway_authority` fails with retryable `ResourceExhausted`.
         let fn_pool_cold = pool_for_role(20, PeerRole::GatewayFunction, "gw-function-cold")?;
         let new_cold_err = Authority::new(fn_pool_cold.platform_tables(), make_cfg()?)
             .await
@@ -419,21 +447,96 @@ mod tests {
             matches!(new_cold_err, Error::Unauthorized),
             "expected Unauthorized for GatewayFunction Authority::new on cold boot, got: {new_cold_err:?}"
         );
-        let ro_cold_err = open_readonly_gateway_authority(&fn_pool_cold, 120, make_cfg()?)
-            .await
-            .err()
-            .expect("open_readonly_gateway_authority must fail closed before credential authority seeds");
+        let console_pool = pool_for_role(21, PeerRole::Console, "console-seed")?;
+        console_pool
+            .platform_tables()
+            .ensure_table(&auth_sessions_spec())?;
+
+        let probe_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let (probes, cold_start) =
+            open_readonly_gateway_authority(&fn_pool_cold, probe_bind, 120, make_cfg()?)?;
+        let (ready, metrics, metrics_addr) = probes.into_handles(Some(Arc::new(|| {
+            "gamja_test_startup_metric 1\n".to_owned()
+        })));
+        let addr = metrics_addr.ok_or_else(|| Error::backend_message("expected bound probes"))?;
         assert!(
-            matches!(ro_cold_err, Error::ResourceExhausted(_)),
-            "expected retryable ResourceExhausted before seed, got: {ro_cold_err:?}"
+            startup_probe(addr, "/livez")
+                .await?
+                .starts_with("HTTP/1.1 200")
         );
+
+        // Drive startup until the agent observes a missing record and checks can run
+        // concurrently with the pending open. Completion before seeding is a failure.
+        tokio::pin!(cold_start);
+        let check_cold = async {
+            shield_table.missing_item_read.notified().await;
+            assert!(
+                startup_probe(addr, "/readyz")
+                    .await?
+                    .starts_with("HTTP/1.1 503")
+            );
+            assert!(
+                startup_probe(addr, "/livez")
+                    .await?
+                    .starts_with("HTTP/1.1 200")
+            );
+            assert!(
+                startup_probe(addr, "/2015-03-31/functions")
+                    .await?
+                    .starts_with("HTTP/1.1 404")
+            );
+            Ok::<_, Error>(())
+        };
+        tokio::select! {
+            _ = &mut cold_start => panic!("cold authority startup finished before seeding"),
+            result = tokio::time::timeout(Duration::from_secs(5), check_cold) => {
+                result.map_err(Error::backend)??;
+            }
+        }
 
         // 2. Credential authority (`Console`) seeds `_gamja.auth.sessions`, `_gamja.idp.directory`,
         //    `_gamja.idp.oidc`, a static key, and bumps the cluster revocation epoch.
-        let console_pool = pool_for_role(21, PeerRole::Console, "console-seed")?;
         let mut seed_cfg = make_cfg()?;
         seed_cfg.providers.bootstrap_admin_password = Some("boot-secret-123".to_owned().into());
         let seeder = Authority::new(console_pool.platform_tables(), seed_cfg).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut cold_start)
+            .await
+            .map_err(Error::backend)??;
+        assert!(
+            startup_probe(addr, "/readyz")
+                .await?
+                .starts_with("HTTP/1.1 503")
+        );
+        ready.store(true, Ordering::Release);
+        assert!(
+            startup_probe(addr, "/readyz")
+                .await?
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            startup_probe(addr, "/metrics")
+                .await?
+                .contains("gamja_test_startup_metric 1")
+        );
+        drop(metrics);
+
+        // Denied reads and unrelated ResourceExhausted errors must finish without retry.
+        for mode in [4, 3] {
+            shield_table
+                .get_item_error_mode
+                .store(mode, Ordering::Release);
+            let (_probes, start) =
+                open_readonly_gateway_authority(&fn_pool_cold, None, 120, make_cfg()?)?;
+            let result = tokio::time::timeout(Duration::from_secs(5), start)
+                .await
+                .map_err(Error::backend)?;
+            assert!(matches!(
+                (mode, result),
+                (4, Err(Error::Unauthorized)) | (3, Err(Error::ResourceExhausted(_)))
+            ));
+        }
+        shield_table.get_item_error_mode.store(0, Ordering::Release);
+
         let dir_spec = idp_directory_spec();
         let oidc_spec = idp_oidc_spec();
         console_pool.platform_tables().ensure_table(&dir_spec)?;
@@ -481,8 +584,8 @@ mod tests {
         let mut booted = Vec::with_capacity(gateway_roles.len());
         for (idx, (role, node)) in gateway_roles.into_iter().enumerate() {
             let pool = pool_for_role(30 + idx as u64, role, node)?;
-            let (authority, tracker) =
-                open_readonly_gateway_authority(&pool, 120, make_cfg()?).await?;
+            let (_probes, start) = open_readonly_gateway_authority(&pool, None, 120, make_cfg()?)?;
+            let (authority, tracker) = start.await?;
             assert_eq!(
                 authority.local_revocation_epoch(),
                 initial_epoch,

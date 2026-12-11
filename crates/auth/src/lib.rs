@@ -27,7 +27,7 @@ pub(crate) mod test_support;
 pub mod user;
 pub mod webdav;
 
-pub use authority::{Authority, Status};
+pub use authority::{Authority, ReadonlyAuthorityOpen, Status};
 pub use authz::{Authorizer, AuthzConfig, AuthzStore};
 pub use config::{
     AuthBackendPorts, AuthIdentityProviders, AuthNetworkConfig, AuthSessionLimits, Config,

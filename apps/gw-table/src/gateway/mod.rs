@@ -20,15 +20,17 @@ use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
 use gateway_kit::{
-    ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
-    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
-    start_gateway_metrics_with_extra,
+    GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async, drain_async_gateway,
+    open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -71,12 +73,13 @@ impl TableGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
 
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(
             pool.clone(),
@@ -140,13 +143,10 @@ impl TableGatewayNode {
             res
         });
 
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) = start_metrics_listener(
-            config.base.metrics_bind,
-            Arc::clone(&ready),
-            Some(pool),
-            Arc::clone(&plane),
-        )?;
+        let metrics_plane = Arc::clone(&plane);
+        let (ready, metrics, metrics_addr) =
+            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
+        ready.store(true, Ordering::Release);
 
         Ok(Self {
             http_addr,
@@ -224,15 +224,4 @@ impl TableGatewayNode {
         )
         .await
     }
-}
-
-/// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
-fn start_metrics_listener(
-    metrics_bind: Option<SocketAddr>,
-    ready: Arc<AtomicBool>,
-    pool: Option<transport::AgentPool>,
-    plane: Arc<PlaneIsolation>,
-) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
-    let extra_metrics: ExtraMetricsProvider = Arc::new(move || plane.render_openmetrics());
-    start_gateway_metrics_with_extra(metrics_bind, ready, pool, Some(extra_metrics))
 }

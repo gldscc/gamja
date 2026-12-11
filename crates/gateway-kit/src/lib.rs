@@ -95,6 +95,8 @@ pub use defaults::{
 };
 #[cfg(feature = "http-server")]
 pub use http::{request_id, with_request_id_span};
+#[cfg(feature = "authority")]
+pub use lifecycle::GatewayProbes;
 #[cfg(feature = "http-mtls")]
 pub use lifecycle::bootstrap_gateway_mtls_async;
 pub use lifecycle::{
