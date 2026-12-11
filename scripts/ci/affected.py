@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 from deploy import MANIFEST, REQUIRED_BINARIES
 
@@ -25,7 +27,6 @@ WORKSPACE_HACK_PACKAGE = "workspace-hack"
 # the CI scope alike), because each one can change how every crate compiles or lints.
 WORKSPACE_TRIGGER_FILES = frozenset({
     "Cargo.toml",
-    "Cargo.lock",
     ".config/nextest.toml",
     "rust-toolchain",
     "rust-toolchain.toml",
@@ -40,17 +41,16 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     "scripts/ci/workspace_hack_host.py",
     "scripts/ci/timings.json",
     "scripts/ci/run.sh",
-    "scripts/ci/seccomp_profile.py",
-    "scripts/ci/smoke_edge.sh",
 })
-# Every file in the synthetic crate can affect the shared compile graph, not only its
-# generated manifest. Treat it as a workspace input before filtering out its test units.
-WORKSPACE_TRIGGER_PREFIXES = ("crates/workspace-hack/",)
+WORKSPACE_TRIGGER_PREFIXES = (
+    ".cargo/config",
+    "rust-toolchain",
+    # Every file in the synthetic crate can affect the shared compile graph.
+    "crates/workspace-hack/",
+)
 # The feature-isolated console audit (#717) runs when `gamja-console` is in the affected closure
 # or the audit script itself changed (#976).
 CONSOLE_PACKAGE = "gamja-console"
-# Compose, Helm, and deploy unit render/check-config inputs.
-CI_WORKSPACE_TRIGGER_PREFIXES = ("deploy/",)
 CONSOLE_AUDIT_SCRIPT = "scripts/ci/console_binary_audit.sh"
 # Test-only process edges, in the direction consumer -> executable names.
 # The guard in test_affected.py proves this table against the actual test sources.
@@ -62,37 +62,62 @@ SPAWN_BINARIES = {
     ),
 }
 BINARY_PACKAGES = {c["binary"]: c["package"] for c in MANIFEST["components"]}
-FIXED_UNIT_INPUTS = {
-    "deploy": frozenset({"scripts/ci/deploy.py", "scripts/ci/deploy_edge.py"}),
+FIXED_CONSUMERS = frozenset({"deploy", "metrics"})
+
+
+@dataclass(frozen=True)
+class InputOwner:
+    packages: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+    # These CI tests read rendered artifacts, not Rust source: no clippy or reverse closure.
+    runtime_tests: tuple[str, ...] = ()
+
+
+# One owner table for files (exact) and directories (trailing slash). An empty
+# owner is intentional; an unrecognized path still fails closed in CI.
+NON_RUST_PACKAGE_INPUTS = {
+    "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
+    "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
+    "deploy/": InputOwner(units=("deploy", "smoke")),
     # deploy.py also owns the manifest and CLI selection parser used by metrics.
-    "metrics": frozenset({"scripts/ci/metrics.py", "scripts/ci/test_metrics.py", "scripts/ci/deploy.py"}),
+    "scripts/ci/deploy.py": InputOwner(units=("deploy", "metrics", "smoke")),
+    "scripts/ci/deploy_edge.py": InputOwner(units=("deploy",)),
+    "scripts/ci/metrics.py": InputOwner(units=("metrics",)),
+    "scripts/ci/test_metrics.py": InputOwner(units=("metrics",)),
+    "scripts/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
+    "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke",)),
+    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console",)),
+    "apps/website/": InputOwner(),
+    "drivers/": InputOwner(packages=("gamja-csi",)),
+    "examples/": InputOwner(),
+    **dict.fromkeys((
+        "README.md", "AGENTS.md", "SECURITY.md", "LICENSE", "LICENSE.md", "CONTRIBUTING.md",
+        "CHANGELOG.md", "scripts/ci/README.md", ".github/pull_request_template.md",
+    ), InputOwner()),
 }
-# Non-Rust inputs with a known owner. All other unowned CI paths select full scope.
-NON_RUST_PACKAGE_INPUTS = {"docs/openapi/gamja-console.yaml": CONSOLE_PACKAGE}
-# Non-Rust prefix inputs owned by a non-Rust gate rather than their enclosing Cargo package.
-# Each entry maps a prefix to (gate_name, runtime_test_packages) where runtime_test_packages
-# run against the built artifacts without triggering Cargo reverse closure, clippy, or spawn edges.
-NON_RUST_GATE_PREFIX_INPUTS = {"crates/dashboard/web/": ("web", ("dashboard",))}
-DOC_FILES = frozenset({
-    "README.md", "AGENTS.md", "SECURITY.md", "LICENSE", "LICENSE.md", "CONTRIBUTING.md",
-    "CHANGELOG.md", "scripts/ci/README.md", ".github/pull_request_template.md",
-})
 SMOKE_PREFIXES = (
-    "deploy/", "apps/edge/", "crates/gateway-kit/", "crates/pki/",
+    "apps/edge/", "crates/gateway-kit/", "crates/pki/",
     "apps/gw-table/", "apps/gw-sqs/", "apps/gw-function/", "apps/gw-rdb/", "apps/gw-kvstore/",
     "apps/id-vault/", "crates/id-vault/", "apps/cli/",
 )
 
 
-def is_non_rust_input(path: str) -> bool:
-    return (
-        path in NON_RUST_PACKAGE_INPUTS
-        or any(path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS)
-        or any(path in paths for paths in FIXED_UNIT_INPUTS.values())
-        or path == CONSOLE_AUDIT_SCRIPT
-        or path in DOC_FILES
-        or (path.startswith(("docs/", "apps/website/")) and path.endswith((".md", ".mdx")))
+def input_owner(path: str) -> InputOwner | None:
+    if path in NON_RUST_PACKAGE_INPUTS:
+        return NON_RUST_PACKAGE_INPUTS[path]
+    prefix = max(
+        (p for p in NON_RUST_PACKAGE_INPUTS if p.endswith("/") and path.startswith(p)),
+        key=len, default=None,
     )
+    if prefix is not None:
+        return NON_RUST_PACKAGE_INPUTS[prefix]
+    if path.startswith("docs/") and path.endswith((".md", ".mdx")):
+        return InputOwner()
+    return None
+
+
+def is_workspace_trigger(path: str) -> bool:
+    return path in WORKSPACE_TRIGGER_FILES or path.startswith(WORKSPACE_TRIGGER_PREFIXES)
 
 
 def spawn_build_packages(consumers: set[str]) -> set[str]:
@@ -154,15 +179,139 @@ def collect_changed_files(base_ref: str | None, *, committed_only: bool = False)
     return sorted(changed)
 
 
-def load_workspace_metadata() -> dict:
-    for flags in (["--locked", "--offline"], ["--locked"], []):
-        res = run_capture(
-            ["cargo", "metadata", "--no-deps", "--format-version=1", *flags],
-            check=False,
-        )
+def load_workspace_metadata(*, resolved: bool = False) -> dict:
+    args = ["cargo", "metadata", "--format-version=1"]
+    args += ["--all-features"] if resolved else ["--no-deps"]
+    attempts = [["--locked", "--offline"], ["--locked"]]
+    if not resolved:
+        attempts.append([])
+    for flags in attempts:
+        res = run_capture([*args, *flags], check=False)
         if res.returncode == 0:
             return json.loads(res.stdout)
-    raise SystemExit("affected.py: failed to execute `cargo metadata --no-deps --format-version=1`")
+    raise SystemExit(f"affected.py: failed to execute `{' '.join(args)}`")
+
+
+PackageIdentity = tuple[str, str, str | None]
+
+
+@dataclass(frozen=True)
+class LockChanges:
+    entries: frozenset[PackageIdentity]
+    local_names: frozenset[str]
+
+
+def package_identity(package: dict) -> PackageIdentity:
+    name, version, source = package["name"], package["version"], package.get("source")
+    if not isinstance(name, str) or not isinstance(version, str) or (
+        source is not None and not isinstance(source, str)
+    ):
+        raise ValueError("invalid package identity")
+    return name, version, source
+
+
+def parse_lockfile(content: str) -> tuple[int, dict[PackageIdentity, dict]]:
+    lock = tomllib.loads(content)
+    version = lock["version"]
+    if type(version) is not int or not isinstance(lock["package"], list):
+        raise ValueError("invalid lockfile format")
+    packages = {}
+    for package in lock["package"]:
+        identity = package_identity(package)
+        if identity in packages:
+            raise ValueError("duplicate lockfile package")
+        packages[identity] = package
+    return version, packages
+
+
+def diff_lockfiles(base: str, head: str) -> LockChanges | None:
+    """Compare full records by exact identity (including checksum/dependency edits).
+
+    The workspace has no out-of-workspace path dependencies. Equality of the
+    source-less package name sets, also checked against Cargo's actual workspace
+    members, proves membership stability; otherwise scope must be full.
+    """
+    try:
+        base_version, before = parse_lockfile(base)
+        head_version, after = parse_lockfile(head)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    base_local = frozenset(name for name, _, source in before if source is None)
+    head_local = frozenset(name for name, _, source in after if source is None)
+    if base_version != head_version or base_local != head_local:
+        return None
+    changed = frozenset(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+    return LockChanges(changed, head_local)
+
+
+def read_lock_changes(base_ref: str | None, *, committed_only: bool) -> LockChanges | None:
+    if base_ref is None:
+        return None
+    try:
+        # The base must be the same merge-base used by the three-dot file diff.
+        merge_base = run_capture(["git", "merge-base", base_ref, "HEAD"]).stdout.strip()
+        base = run_capture(["git", "show", f"{merge_base}:Cargo.lock"]).stdout
+        head = (run_capture(["git", "show", "HEAD:Cargo.lock"]).stdout if committed_only
+                else (ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+    except (SystemExit, OSError, UnicodeError):
+        return None
+    return diff_lockfiles(base, head)
+
+
+def workspace_packages(metadata: dict) -> list[dict]:
+    members = set(metadata["workspace_members"])
+    return [pkg for pkg in metadata["packages"] if pkg["id"] in members]
+
+
+def workspace_names(metadata: dict) -> set[str]:
+    return {pkg["name"] for pkg in workspace_packages(metadata)}
+
+
+def lock_affected_packages(metadata: dict, changes: LockChanges | None) -> set[str] | None:
+    """Walk the resolved graph backwards from changed package identities.
+
+    Cargo's node dependencies include normal, dev and build edges, including
+    renamed dependencies. Removed identities need no head node: a surviving
+    dependent's changed lock record (or replacement identity) is itself a seed.
+    """
+    resolve = metadata.get("resolve")
+    if changes is None or resolve is None or changes.local_names != workspace_names(metadata):
+        return None
+    packages = {pkg["id"]: pkg for pkg in metadata["packages"]}
+    parents: dict[str, set[str]] = {pkg_id: set() for pkg_id in packages}
+    nodes = {node["id"]: node for node in resolve["nodes"]}
+    if not set(metadata["workspace_members"]) <= nodes.keys():
+        return None
+    for pkg_id, node in nodes.items():
+        if pkg_id not in packages:
+            return None
+        for dep_id in node["dependencies"]:
+            if dep_id not in nodes or dep_id not in packages:
+                return None
+            parents[dep_id].add(pkg_id)
+    reached = {pkg_id for pkg_id, pkg in packages.items() if package_identity(pkg) in changes.entries}
+    queue = deque(reached)
+    while queue:
+        for parent in parents[queue.popleft()] - reached:
+            reached.add(parent)
+            queue.append(parent)
+    return {packages[pkg_id]["name"] for pkg_id in reached.intersection(metadata["workspace_members"])}
+
+
+def load_scope_inputs(
+    changed_files: list[str], base_ref: str | None, *, committed_only: bool, changed_only: bool = False,
+) -> tuple[dict, LockChanges | None]:
+    metadata = load_workspace_metadata()
+    if changed_only or "Cargo.lock" not in changed_files or any(map(is_workspace_trigger, changed_files)):
+        return metadata, None
+    changes = read_lock_changes(base_ref, committed_only=committed_only)
+    if changes is not None and changes.local_names == workspace_names(metadata):
+        try:
+            # Never use an unlocked graph to reason about committed lock identities.
+            return load_workspace_metadata(resolved=True), changes
+        except SystemExit as exc:
+            print(f"{exc}; selecting full scope", file=sys.stderr)
+    return metadata, None
 
 
 def compute_affected(
@@ -171,10 +320,10 @@ def compute_affected(
     *,
     changed_only: bool,
     ci: bool = False,
+    lock_changes: LockChanges | None = None,
 ) -> tuple[bool, list[str], list[str], list[str]]:
     ws_root = Path(metadata["workspace_root"]).resolve()
-    members = set(metadata["workspace_members"])
-    packages = [pkg for pkg in metadata["packages"] if pkg["id"] in members]
+    packages = workspace_packages(metadata)
 
     pkg_by_name: dict[str, dict] = {}
     dir_to_pkg: list[tuple[str, str]] = []
@@ -188,21 +337,26 @@ def compute_affected(
     dir_to_pkg.sort(key=lambda item: len(item[0]), reverse=True)
 
     all_names = sorted(pkg_by_name)
-    workspace_fallback = (
-        not changed_only
-        and any(path in WORKSPACE_TRIGGER_FILES
-                or path.startswith(WORKSPACE_TRIGGER_PREFIXES)
-                or (ci and path.startswith(CI_WORKSPACE_TRIGGER_PREFIXES))
-                for path in changed_files)
-    )
+    workspace_fallback = not changed_only and any(map(is_workspace_trigger, changed_files))
 
     direct: set[str] = set()
     for rel_path in changed_files:
-        mapped = NON_RUST_PACKAGE_INPUTS.get(rel_path)
-        if mapped in pkg_by_name:
-            direct.add(mapped)
+        if rel_path == "Cargo.lock":
+            if not changed_only and not workspace_fallback:
+                lock_packages = lock_affected_packages(metadata, lock_changes)
+                if lock_packages is None:
+                    workspace_fallback = True
+                else:
+                    direct.update(lock_packages)
             continue
-        if ci and any(rel_path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS):
+        owner = input_owner(rel_path)
+        if owner is not None:
+            mapped = set(owner.packages)
+            if not ci:
+                mapped.update(owner.runtime_tests)
+            if ci and not (mapped | set(owner.runtime_tests)) <= pkg_by_name.keys():
+                workspace_fallback = True
+            direct.update(mapped.intersection(pkg_by_name))
             continue
         for rel_dir, name in dir_to_pkg:
             if rel_dir == ".":
@@ -212,7 +366,7 @@ def compute_affected(
                 direct.add(name)
                 break
         else:
-            if ci and not is_non_rust_input(rel_path):
+            if ci:
                 workspace_fallback = True
 
     if workspace_fallback:
@@ -243,21 +397,20 @@ def compute_affected(
     return False, sorted(direct), sorted(affected), all_names
 
 
-def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) -> dict[str, object]:
+def ci_scope(
+    changed_files: list[str], metadata: dict, *, full: bool = False, lock_changes: LockChanges | None = None,
+) -> dict[str, object]:
     """One committed-diff scope for all CI jobs, including reverse spawn consumers."""
-    fallback, _direct, affected, all_names = compute_affected(
-        changed_files, metadata, changed_only=False, ci=True,
+    fallback, direct, affected, all_names = compute_affected(
+        changed_files, metadata, changed_only=False, ci=True, lock_changes=lock_changes,
     )
     full = full or fallback
     all_set = set(all_names)
     testable_all = all_set - {WORKSPACE_HACK_PACKAGE}
-    rust_packages = set(testable_all if full else (set(affected) - {WORKSPACE_HACK_PACKAGE}))
-    gate_hits = [
-        spec for prefix, spec in NON_RUST_GATE_PREFIX_INPUTS.items()
-        if any(p.startswith(prefix) for p in changed_files)
-    ]
-    gates = {gate for gate, _ in gate_hits}
-    runtime_test_packages = {pkg for _, pkgs in gate_hits for pkg in pkgs if pkg in testable_all}
+    rust_packages = testable_all if full else set(affected) - {WORKSPACE_HACK_PACKAGE}
+    owners = [owner for path in changed_files if (owner := input_owner(path)) is not None]
+    units = {unit for owner in owners for unit in owner.units}
+    runtime_test_packages = {pkg for owner in owners for pkg in owner.runtime_tests if pkg in testable_all}
     packages = rust_packages | runtime_test_packages
     test_packages = packages | (spawn_test_packages(rust_packages) & all_set)
     binaries = [
@@ -265,10 +418,7 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
         if full or BINARY_PACKAGES[binary] in rust_packages
     ]
     hotpath = full or "bench" in rust_packages
-    fixed = {
-        unit for unit, paths in FIXED_UNIT_INPUTS.items()
-        if full or binaries or paths.intersection(changed_files)
-    }
+    fixed = set(FIXED_CONSUMERS) if (full or binaries) else (units & FIXED_CONSUMERS)
     if hotpath:
         fixed.add("metrics")
     build = test_packages | spawn_build_packages(test_packages) | {BINARY_PACKAGES[b] for b in binaries}
@@ -277,9 +427,20 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
     clippy_packages = set(rust_packages)
     if clippy_packages and not full and WORKSPACE_HACK_PACKAGE in all_set:
         clippy_packages.add(WORKSPACE_HACK_PACKAGE)
-    console = full or CONSOLE_PACKAGE in rust_packages or CONSOLE_AUDIT_SCRIPT in changed_files
-    smoke = full or any(p.startswith(SMOKE_PREFIXES) or p == "scripts/ci/smoke_edge.sh" for p in changed_files)
-    lint = full or bool(rust_packages) or console or smoke
+    console = full or CONSOLE_PACKAGE in rust_packages or "console" in units
+    smoke = full or "smoke" in units or any(p.startswith(SMOKE_PREFIXES) for p in changed_files)
+    if not smoke and "Cargo.lock" in changed_files:
+        # A resolved dependency change can also affect a Compose smoke consumer,
+        # despite the absence of a changed source file inside its package.
+        ws_root = Path(metadata["workspace_root"]).resolve()
+        smoke = any(
+            pkg["name"] in direct
+            and Path(pkg["manifest_path"]).resolve().relative_to(ws_root).as_posix().startswith(SMOKE_PREFIXES)
+            for pkg in workspace_packages(metadata)
+        )
+    # The lint job runs the supply-chain checks even if no changed lock identity
+    # is reachable (e.g. a lockfile comment-only edit).
+    lint = full or bool(rust_packages) or console or smoke or "Cargo.lock" in changed_files
     return {
         "full": full,
         "packages": sorted(packages),
@@ -292,7 +453,7 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
         "metrics_hotpath": hotpath,
         "lint": lint,
         "console": console,
-        "web": full or "dashboard" in rust_packages or "web" in gates,
+        "web": full or "dashboard" in rust_packages or "web" in units,
         "smoke": smoke,
     }
 
@@ -302,7 +463,7 @@ def format_ci_scope(scope: dict[str, object]) -> list[str]:
     packages = scope["packages"]
     clippy_packages = scope["clippy_packages"]
     clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
-    active = bool(packages or scope["fixed_units"] or scope["console"] or scope["smoke"] or scope["web"])
+    active = bool(scope["lint"] or scope["build_packages"] or scope["fixed_units"] or scope["web"])
     return [
         f"scope={json.dumps(scope, separators=(',', ':'))}",
         f"clippy_scope={clippy}",
@@ -365,7 +526,8 @@ def main() -> int:
             except SystemExit as exc:
                 print(f"affected.py ci-scope: {exc}; selecting full scope", file=sys.stderr)
                 full = True
-        scope = ci_scope(changed, load_workspace_metadata(), full=full)
+        metadata, changes = load_scope_inputs(changed, args.base, committed_only=True)
+        scope = ci_scope(changed, metadata, full=full, lock_changes=changes)
         for line in format_ci_scope(scope):
             print(line)
             print(f"affected.py ci-scope: {line}", file=sys.stderr)
@@ -373,11 +535,14 @@ def main() -> int:
 
     base_ref = detect_base_ref(args.base)
     changed_files = collect_changed_files(base_ref)
-    metadata = load_workspace_metadata()
+    metadata, changes = load_scope_inputs(
+        changed_files, base_ref, committed_only=False, changed_only=args.changed_only,
+    )
     workspace_fallback, direct, affected, all_names = compute_affected(
         changed_files,
         metadata,
         changed_only=args.changed_only,
+        lock_changes=changes,
     )
 
     if args.mode == "list":

@@ -66,7 +66,7 @@ The `<component|crate>` argument in `build`, `test`, and `check` accepts both th
 
 ## Component-Based Development Loop (`scripts/ci/affected.py`)
 
-`scripts/ci/affected.py` (pure Python 3 standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`, plus `ci-scope`, which prints the shared CI scope as `$GITHUB_OUTPUT` lines from the committed diff only. CI computes this once in the format job, before lint and build; no downstream job computes its own diff.
+`scripts/ci/affected.py` (pure Python 3.11+ standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`, plus `ci-scope`, which prints the shared CI scope as `$GITHUB_OUTPUT` lines from the committed diff only. CI computes this once in the format job, before lint and build; no downstream job computes its own diff. A lockfile change additionally uses the resolved Cargo graph (see below).
 
 ```sh
 # Inspect affected crates
@@ -81,10 +81,26 @@ mise run test changed
 mise run check changed
 ```
 
-- When a workspace-wide input changes (root `Cargo.toml`, `Cargo.lock`, `.config/nextest.toml`, `rust-toolchain*`, `.cargo/config*`, `clippy.toml`, `.github/workflows/ci.yml`, or the CI scope/planner inputs), it safely falls back to `--workspace` unless `--changed-only` is passed.
-- CI treats declared documentation-only paths as empty scope. `crates/dashboard/web/**` is a non-Rust input owned by the `web` gate (`NON_RUST_GATE_PREFIX_INPUTS` in `affected.py`): a web-only diff runs the `web` job (including the `console_binary_audit.sh --dist` cross-leak scan) and `dashboard` runtime tests only (`build_packages = [dashboard]`), skipping reverse closure, clippy, `lint`, and the console binary audit. Mixed diffs that also touch `dashboard` Rust/UI files keep the full reverse closure. Unknown paths (including deleted crate paths) and deployment/Helm/Compose inputs select full scope, so they cannot silently omit a relevant check.
+- When a workspace-wide input changes (root `Cargo.toml`, `.config/nextest.toml`, `rust-toolchain*`, `.cargo/config*`, `clippy.toml`, `.github/workflows/ci.yml`, `crates/workspace-hack/**`, or the CI scope/planner inputs), it safely falls back to `--workspace` unless `--changed-only` is passed. Unknown CI paths (including deleted crate paths) still select full scope.
+- For `Cargo.lock`, `tomllib` parses the merge-base and head lockfiles and diffs package records by exact `(name, version, source)`, including changed records under the same identity. The local loop uses the working lockfile as head; CI uses the committed head. With a stable lock format and workspace membership, `cargo metadata --format-version=1 --all-features --locked --offline` (then `--locked` if the cache is cold) supplies the resolved normal, dev and build dependency graph. Reverse reachability from changed identities feeds the usual workspace and spawn closure. Unreadable/invalid lockfiles, changed format/membership, root manifest changes, or unavailable resolved metadata fail closed to full scope. A lock-only diff always runs `cargo audit` and `cargo deny`, even if no test package is affected.
+- The non-Rust owner table (`NON_RUST_PACKAGE_INPUTS` in `affected.py`) maps exact files or directory prefixes to their CI consumers; an empty owner is explicitly inactive. Declared documentation-only paths remain empty scope. The current consumers are:
+
+  | Input | CI owner |
+  | --- | --- |
+  | `crates/dashboard/web/**` | `web` gate (including the `console_binary_audit.sh --dist` cross-leak scan) and `dashboard` runtime tests only, without reverse closure or clippy. Mixed diffs touching dashboard Rust/UI files keep the normal reverse closure; local crates still select `dashboard`. |
+  | `docs/openapi/gamja-console.yaml` | `gamja-console` package |
+  | `deploy/**`, `scripts/ci/seccomp_profile.py` | `deploy` fixed unit and Compose smoke, with no crate tests, clippy, or metrics unit. |
+  | `scripts/ci/deploy.py` | `deploy` and `metrics` fixed units (it owns the manifest and CLI selection parser) plus Compose smoke. |
+  | `scripts/ci/deploy_edge.py` | `deploy` fixed unit. |
+  | `scripts/ci/metrics.py`, `scripts/ci/test_metrics.py` | `metrics` fixed unit. |
+  | `scripts/ci/smoke_edge.sh` | Compose smoke only |
+  | `scripts/ci/console_binary_audit.sh` | Console binary audit |
+  | `drivers/**` | `gamja-csi`: `apps/csi/src/kernel_map.rs::kernel_decoder_matches_published_placement_and_relocated_lane` compiles `drivers/block/map.c` and `drivers/block/tests/map_check.c` with the driver headers. The CSI image also compiles the attach helper from `drivers/block/connect.c`, `map.c` and their headers (`deploy/docker/csi/Dockerfile`). The normal CSI reverse/spawn closure applies. |
+  | `examples/**` | None: standalone RAG Python and TypeScript examples; no CI job invokes them. |
+  | `apps/website/**` | None: there is no website build/test job. |
 - The Cargo reverse closure includes normal, dev, and build dependencies, not process-spawn edges. `packages` and `clippy_packages` do not acquire the CLI through a spawn edge. `SPAWN_BINARIES` in `affected.py` declares the CLI suite's exact sibling executables; `test_packages` adds the spawning consumer when a declared binary's Cargo package is affected. The same table supplies the required executable owners to `build_packages` and the CLI archive includes. The guard in `test_affected.py` scans literal calls and the forwarding helpers, rejecting undeclared or unresolved spawn names.
-- `deploy_binaries` and `metrics_binaries` contain only deployment-manifest binaries whose owners are in the Cargo closure (both console executables map to one package). Select deploy and metrics for these binaries or for their own Python inputs; bench in the Cargo closure also selects metrics and sets `metrics_hotpath`. A leaf `apps/gw-sqs` change builds only `gamja-gw-sqs` in the test graph, with no CLI E2E or hotpath benchmark. A `crates/sqs` engine change reaches agent and bench through Cargo, selecting the CLI tests and hotpath. Main pushes always select all workspace packages, all manifest binaries, both fixed units, and full clippy.
+- `workspace-hack` joins nonempty CI Cargo build and clippy scopes to unify dependency features. The test graph excludes it.
+- `deploy_binaries` and `metrics_binaries` contain only deployment-manifest binaries whose owners are in the Cargo closure (both console executables map to one package). Select deploy and metrics for these binaries or for their own Python inputs; bench in the Cargo closure also selects metrics and sets `metrics_hotpath`. A leaf `apps/gw-sqs` change tests only `gamja-gw-sqs`, with no CLI E2E or hotpath benchmark. A `crates/sqs` engine change reaches agent and bench through Cargo, selecting the CLI tests and hotpath. Main pushes always select all testable packages, all manifest binaries, both fixed units, and full clippy.
 - To focus on a specific binary or crate, run `mise run test <component|crate>` (for example, `mise run test agent` or `mise run test volume`).
 
 ## 3-Gate Workspace and CI Verification (`.config/nextest.toml`)
