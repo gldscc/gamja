@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use super::{
     super::bm25::{BOUND_EPSILON, PostingBlock, PostingList, bm25_idf, bm25_tf},
     BlockMaxWandIndex, CursorState, ScoredDoc, SearchStats, SparseScoreMode, WandSearchScratch,
-    merge_bm25_terms, merge_dot_terms,
+    coalesce_sparse_terms_into, merge_bm25_terms,
 };
 use crate::Result;
 
@@ -236,7 +236,7 @@ impl BlockMaxWandIndex {
         scratch: &mut WandSearchScratch,
     ) -> Result<Vec<(u64, f32)>> {
         scratch.last_stats = SearchStats::default();
-        merge_dot_terms(query_sv, &mut scratch.merged_dot)?;
+        coalesce_sparse_terms_into(query_sv.iter().copied(), &mut scratch.merged_dot)?;
         if top_k == 0 || self.doc_lens.is_empty() || scratch.merged_dot.is_empty() {
             return Ok(Vec::new());
         }

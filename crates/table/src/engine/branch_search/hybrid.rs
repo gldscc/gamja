@@ -5,7 +5,6 @@ use crate::{
     engine::{
         branch_view::TableBranchViewExt,
         hybrid::codec::{extract_payload_attrs, to_bm25_params, validate_payload_predicate},
-        sparse::ops::merge_query_weights,
     },
     keys,
 };
@@ -18,7 +17,9 @@ use model::{Error, Result};
 use std::collections::HashMap;
 use vector::{
     DistanceMetricExt, LinearNorm,
-    sparse::{HybridFuseHit, bm25_idf, bm25_tf},
+    sparse::{
+        HybridFuseHit, bm25_idf, bm25_tf, coalesce_sparse_terms, coalesce_sparse_terms_in_place,
+    },
 };
 use volume::Snapshot;
 
@@ -217,16 +218,16 @@ fn score_branch_sparse(
     sparse_vector: Option<&[(u32, f32)]>,
     leg_k: usize,
 ) -> Result<Vec<(u64, f32)>> {
-    let mut raw_q = Vec::new();
+    let mut q_terms = Vec::new();
     if let Some(text) = text_query {
         for (tid, qtf) in vector::tokenize_unicode_cjk(text) {
-            raw_q.push((tid, qtf as f32));
+            q_terms.push((tid, qtf as f32));
         }
     }
     if let Some(sv) = sparse_vector {
-        raw_q.extend_from_slice(sv);
+        q_terms.extend_from_slice(sv);
     }
-    let q_terms = merge_query_weights(raw_q)?;
+    coalesce_sparse_terms_in_place(&mut q_terms)?;
     if q_terms.is_empty() {
         return Ok(Vec::new());
     }
@@ -293,7 +294,7 @@ fn extract_item_sparse(
             Ok(Some((total_tokens.max(1), terms)))
         }
         (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
-            let terms = merge_query_weights(sv.iter().copied())?;
+            let terms = coalesce_sparse_terms(sv.iter().copied())?;
             let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
             Ok(Some((term_len, terms)))
         }

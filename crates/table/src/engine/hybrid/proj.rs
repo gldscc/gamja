@@ -15,7 +15,7 @@ use crate::{
             delta::{MultiVecDelta, MultiVecDeltaOp, PayloadDelta, PayloadDeltaOp},
         },
         sparse::{
-            ops::{merge_query_weights, posting_list_remove, posting_list_upsert},
+            ops::{posting_list_remove, posting_list_upsert},
             tiering::{load_cold_sparse_bucket_direct, remove_cold_bucket_tx},
         },
         write_tx::TableWriteTx,
@@ -27,7 +27,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use vector::sparse::PostingList;
+use vector::sparse::{PostingList, coalesce_sparse_terms};
 
 /// Atomically updates `doc_map`, `SparseIndex`, `PayloadIndex`, and `MultiVectorIndex`
 /// within the same `TableWriteTx` as the primary row mutation.
@@ -116,7 +116,7 @@ fn extract_sparse_terms(
             Ok(Some((total_tokens.max(1), terms)))
         }
         (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
-            let terms = merge_query_weights(sv.iter().copied())?;
+            let terms = coalesce_sparse_terms(sv.iter().copied())?;
             let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
             Ok(Some((term_len, terms)))
         }

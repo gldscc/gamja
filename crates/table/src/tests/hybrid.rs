@@ -918,3 +918,152 @@ fn incremental_savepoint_rollback_and_external_version_mismatch_safety() -> Resu
     assert_eq!(e.hybrid_rebuild_counts(), (2, 2));
     Ok(())
 }
+
+#[test]
+fn sparse_duplicate_term_projection_and_query_parity_with_vector() -> Result<()> {
+    let (_dir, store) = temp_store("sparse-coalesce-parity.img", 32 << 20)?;
+    let tid = TableId(783);
+    let e = TableEngine::new_for_test(store);
+    e.create_table(&hybrid_schema(tid, "sparse_coalesce_parity"))?;
+
+    // Duplicate/shuffled/zero-weight multisets coalesced through the single vector authority
+    // must match canonical stored table SparseVector attributes bit-for-bit.
+    let tid_rust = vector::sparse::term_id("rust");
+    let tid_engine = vector::sparse::term_id("engine");
+    let sv_order_a = vec![
+        (30, 0.0),
+        (tid_rust, 1.0f32),
+        (tid_rust, 5e-8),
+        (tid_engine, 0.4),
+        (tid_rust, 5e-8),
+        (tid_engine, 0.6),
+        (99, -0.0),
+    ];
+    let sv_order_b = vec![
+        (tid_engine, 0.6),
+        (tid_rust, 5e-8),
+        (tid_rust, 1.0f32),
+        (tid_engine, 0.4),
+        (tid_rust, 5e-8),
+        (30, -0.0),
+    ];
+    let sv_doc3 = vec![(tid_rust, 0.5), (tid_engine, 0.25), (tid_engine, 0.25)];
+
+    let canon_a = vector::sparse::coalesce_sparse_terms(sv_order_a.iter().copied())?;
+    let canon_b = vector::sparse::coalesce_sparse_terms(sv_order_b.iter().copied())?;
+    let canon_3 = vector::sparse::coalesce_sparse_terms(sv_doc3.iter().copied())?;
+    assert_eq!(canon_a, canon_b);
+
+    put(
+        &e,
+        tid,
+        make_hybrid_item(
+            "doc",
+            1,
+            [1.0, 0.0, 0.0, 0.0],
+            "doc one",
+            canon_a,
+            "a",
+            10,
+            true,
+            &["t"],
+        ),
+    )?;
+    put(
+        &e,
+        tid,
+        make_hybrid_item(
+            "doc",
+            2,
+            [1.0, 0.0, 0.0, 0.0],
+            "doc two",
+            canon_b,
+            "a",
+            20,
+            true,
+            &["t"],
+        ),
+    )?;
+    put(
+        &e,
+        tid,
+        make_hybrid_item(
+            "doc",
+            3,
+            [1.0, 0.0, 0.0, 0.0],
+            "doc three",
+            canon_3,
+            "a",
+            30,
+            true,
+            &["t"],
+        ),
+    )?;
+
+    // Build parallel BlockMaxWandIndex directly from uncoalesced duplicate/shuffled/zero-weight
+    // doc terms to verify projection + WAND upsert parity.
+    let mut wand = vector::BlockMaxWandIndex::with_default_bm25();
+    wand.upsert_doc(1, &sv_order_a, 2)?;
+    wand.upsert_doc(2, &sv_order_b, 2)?;
+    wand.upsert_doc(3, &sv_doc3, 2)?;
+
+    // Combining text_query ("rust rust engine") with an overlapping sparse_vector produces
+    // duplicate unsorted term_ids inside run_sparse_leg; coalesced scores must match both
+    // a single pre-coalesced sparse_vector query and crates/vector WAND bit-for-bit.
+    let mut overlap_sv = vec![(tid_rust, 0.5f32), (tid_engine, 0.25f32)];
+    overlap_sv.sort_by_key(|&(t, _)| t);
+
+    let mut req_combined = hybrid_req(tid, 5);
+    req_combined.sparse_index = Some("splade_idx".into());
+    req_combined.text_query = Some("rust rust engine".into());
+    req_combined.sparse_vector = Some(overlap_sv.clone());
+
+    let raw_combined = vec![
+        (tid_rust, 2.0f32),
+        (tid_engine, 1.0f32),
+        (tid_rust, 0.5f32),
+        (tid_engine, 0.25f32),
+    ];
+    let coalesced_q = vector::sparse::coalesce_sparse_terms(raw_combined.iter().copied())?;
+    let mut req_canon = hybrid_req(tid, 5);
+    req_canon.sparse_index = Some("splade_idx".into());
+    req_canon.sparse_vector = Some(coalesced_q);
+
+    let table_combined = e.hybrid_query(&req_combined)?;
+    let table_canon = e.hybrid_query(&req_canon)?;
+    let vec_hits = wand.search_sparse_dot(&raw_combined, 5, |_| true)?;
+
+    assert_eq!(table_combined.items.len(), 3);
+    assert_eq!(table_canon.items.len(), 3);
+    // Doc 1 and Doc 2 had identical multisets in different orders -> exact bit-equal scores.
+    assert_eq!(
+        table_combined.items[0].score.to_bits(),
+        table_combined.items[1].score.to_bits()
+    );
+    // Combined duplicate-term table query matches both canonical table query and vector WAND.
+    for ((it_comb, it_canon), &(_, vec_score)) in table_combined
+        .items
+        .iter()
+        .zip(table_canon.items.iter())
+        .zip(vec_hits.iter())
+    {
+        assert_eq!(it_comb.score.to_bits(), it_canon.score.to_bits());
+        assert_eq!(it_comb.score.to_bits(), vec_score.to_bits());
+    }
+
+    // Invalid query weights fail closed in table sparse leg.
+    for bad_q in [
+        vec![(tid_rust, -1.0)],
+        vec![(tid_rust, f32::NAN)],
+        vec![(tid_rust, f32::INFINITY)],
+    ] {
+        let mut bad_req = hybrid_req(tid, 5);
+        bad_req.sparse_index = Some("splade_idx".into());
+        bad_req.sparse_vector = Some(bad_q);
+        assert!(matches!(
+            e.hybrid_query(&bad_req),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    Ok(())
+}

@@ -2,10 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
-use super::BlockMaxWandIndex;
-use crate::{Error, Result};
+use super::{BlockMaxWandIndex, coalesce_sparse_terms};
+use crate::Result;
 
 impl BlockMaxWandIndex {
     /// Upserts a document with `(term_id, weight)` pairs and `doc_len`.
@@ -16,18 +14,8 @@ impl BlockMaxWandIndex {
         sparse_terms: &[(u32, f32)],
         doc_len: u32,
     ) -> Result<()> {
-        let mut merged: BTreeMap<u32, f32> = BTreeMap::new();
-        for &(tid, w) in sparse_terms {
-            if !w.is_finite() || w < 0.0 {
-                return Err(Error::InvalidArgument(
-                    "sparse posting weight must be finite and non-negative".into(),
-                ));
-            }
-            if w > 0.0 {
-                *merged.entry(tid).or_insert(0.0) += w;
-            }
-        }
-        self.upsert_merged(doc_id, doc_len, merged);
+        let merged = coalesce_sparse_terms(sparse_terms.iter().copied())?;
+        self.upsert_merged(doc_id, doc_len, &merged);
         Ok(())
     }
 
@@ -39,17 +27,12 @@ impl BlockMaxWandIndex {
         term_freqs: &[(u32, u32)],
         doc_len: u32,
     ) -> Result<()> {
-        let mut merged: BTreeMap<u32, f32> = BTreeMap::new();
-        for &(tid, tf) in term_freqs {
-            if tf > 0 {
-                *merged.entry(tid).or_insert(0.0) += tf as f32;
-            }
-        }
-        self.upsert_merged(doc_id, doc_len, merged);
+        let merged = coalesce_sparse_terms(term_freqs.iter().map(|&(tid, tf)| (tid, tf as f32)))?;
+        self.upsert_merged(doc_id, doc_len, &merged);
         Ok(())
     }
 
-    fn upsert_merged(&mut self, doc_id: u64, doc_len: u32, merged: BTreeMap<u32, f32>) {
+    fn upsert_merged(&mut self, doc_id: u64, doc_len: u32, merged: &[(u32, f32)]) {
         if self.doc_lens.contains_key(&doc_id) {
             self.remove_doc(doc_id);
         }
@@ -61,7 +44,7 @@ impl BlockMaxWandIndex {
 
         if !merged.is_empty() {
             let mut tids = Vec::with_capacity(merged.len());
-            for (tid, weight) in merged {
+            for &(tid, weight) in merged {
                 tids.push(tid);
                 let list = self.lists.entry(tid).or_default();
                 list.insert_or_update(doc_id, weight, &self.doc_lens, avg_dl, self.params);

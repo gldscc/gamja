@@ -5,14 +5,14 @@ use crate::{
             HybridSearchScratch,
             fusion::{FilterConstraint, FilterStage},
         },
-        sparse::ops::{SparseScoreMode, merge_query_weights, wand_search_lists_with_scratch},
+        sparse::ops::{SparseScoreMode, wand_search_lists_with_scratch},
     },
     keys,
 };
 use contracts::table::{MultiVectorIndexSpec, SparseIndexSpec};
 use model::Result;
 use std::{collections::HashSet, sync::Arc};
-use vector::sparse::PostingList;
+use vector::sparse::{PostingList, coalesce_sparse_terms_in_place};
 
 pub(super) struct SparseLegInput<'a> {
     pub(super) spec: &'a SparseIndexSpec,
@@ -42,8 +42,8 @@ pub(super) fn run_sparse_leg(
     if let Some(sv) = input.sparse_vector {
         scratch.raw_q.extend_from_slice(sv);
     }
-    let query_terms = merge_query_weights(scratch.raw_q.drain(..))?;
-    if query_terms.is_empty() {
+    coalesce_sparse_terms_in_place(&mut scratch.raw_q)?;
+    if scratch.raw_q.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -55,8 +55,8 @@ pub(super) fn run_sparse_leg(
     }
 
     let sidx_id = keys::deterministic_index_id(&input.spec.name);
-    let mut loaded: Vec<(f32, Arc<PostingList>)> = Vec::with_capacity(query_terms.len());
-    for (tid, qw) in query_terms {
+    let mut loaded: Vec<(f32, Arc<PostingList>)> = Vec::with_capacity(scratch.raw_q.len());
+    for &(tid, qw) in &scratch.raw_q {
         if let Some(list) =
             cached.get_or_load_posting_list(ctx.engine, ctx.snap, ctx.table_id, sidx_id, tid)?
         {
