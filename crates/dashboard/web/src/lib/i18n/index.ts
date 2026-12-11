@@ -50,15 +50,16 @@ export function t(
 ): string {
   const dict: Record<string, string> = DICT[locale];
   const enDict: Record<string, string> = DICT.en;
-  let value =
-    dict[key] ??
-    enDict[key] ??
-    (typeof paramsOrFallback === 'string' ? paramsOrFallback : key);
+  const value =
+    dict[key] ?? enDict[key] ?? (typeof paramsOrFallback === 'string' ? paramsOrFallback : key);
 
   if (paramsOrFallback && typeof paramsOrFallback === 'object') {
-    for (const [k, v] of Object.entries(paramsOrFallback)) {
-      value = value.replaceAll(`{${k}}`, String(v));
-    }
+    // Match only the original template; callback results are inserted as literal text.
+    return value.replace(/\{([^{}]+)\}/g, (placeholder, name: string) =>
+      Object.prototype.propertyIsEnumerable.call(paramsOrFallback, name)
+        ? String(paramsOrFallback[name])
+        : placeholder,
+    );
   }
   return value;
 }

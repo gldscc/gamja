@@ -18,6 +18,7 @@ import {
   timeLabel,
   utcTimestamp,
 } from '@/lib/format';
+import { DICT, t } from '@/lib/i18n';
 import { formatTableKey as reExportedVectorFormatTableKey } from '@/components/shared/vectorQuery';
 import {
   USER_TABLE_KEY_FORMAT,
@@ -195,5 +196,50 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(statusTone('running')).toBe('neutral');
       expect(statusTone('custom_phase')).toBe('neutral');
     });
+  });
+});
+
+describe('lib/i18n translation interpolation', () => {
+  it('preserves literal replacement patterns, braces, and Unicode in object destinations', () => {
+    const dest = "bucket/$$/$&/$`/$'/$1/$<name>/{dest}/{other}/한글";
+
+    expect(t('buckets.copied', { dest }, 'en')).toBe(`Copied to ${dest}.`);
+    expect(t('buckets.copied', { dest }, 'ko')).toBe(`${dest}(으)로 복사했습니다.`);
+  });
+
+  it('interpolates independent placeholders only from the original template in either parameter order', () => {
+    const from = 'old/{to}';
+    const to = 'new/{from}';
+
+    for (const params of [
+      { from, to },
+      { to, from },
+    ]) {
+      expect(t('files.renamed', params, 'en')).toBe(`Renamed ${from} to ${to}.`);
+      expect(t('files.renamed', params, 'ko')).toBe(`${from}의 이름을 ${to}(으)로 바꿨습니다.`);
+    }
+  });
+
+  it('handles repeated, missing, empty, numeric, unused, and inherited parameters', () => {
+    const template = '{name} / {name} / {count} / {empty} / {missing} / {toString}';
+    const params = { name: '$& {count}', count: 0, empty: '', unused: 'ignored' };
+
+    expect(t(template, params, 'en')).toBe(
+      '$& {count} / $& {count} / 0 /  / {missing} / {toString}',
+    );
+    expect(t(template, undefined, 'en')).toBe(template);
+    expect(t('missing.translation.key', template, 'ko')).toBe(template);
+  });
+
+  it('maintains dictionary key and placeholder parity between locales', () => {
+    const signatures = (dict: Record<string, string>) =>
+      Object.fromEntries(
+        Object.entries(dict).map(([key, value]) => [
+          key,
+          [...new Set(value.match(/\{[^{}]+\}/g) ?? [])].sort(),
+        ]),
+      );
+
+    expect(signatures(DICT.ko)).toEqual(signatures(DICT.en));
   });
 });
