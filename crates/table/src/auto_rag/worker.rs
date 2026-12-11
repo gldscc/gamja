@@ -9,10 +9,11 @@ use crate::{
             IndexObjectRequest, NoopEmbedder, PolicyRevisionSuperseded,
         },
         store::{
-            bucket_creation_key, dlq_identity, dlq_key, dlq_prefix, encode_job_inline,
-            encode_policy_inline, encode_stats_inline, encode_tagged_dlq, job_key, list_dlq_page,
-            list_policy_dlq_page, load_idx_snap, load_policy_snap, load_stats_snap,
-            next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
+            bucket_creation_key, disabled_reservation_key, dlq_identity, dlq_key, dlq_prefix,
+            encode_job_inline, encode_policy_inline, encode_stats_inline, encode_tagged_dlq,
+            job_key, list_dlq_page, list_policy_dlq_page, load_idx_snap, load_policy_snap,
+            load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key,
+            validate_dlq_entry_key,
         },
     },
     engine::{TableEngine, codec::TaggedPayload, store_io::scan_snapshot_prefix},
@@ -126,7 +127,7 @@ impl AutoRagWorker {
 
     /// Persist or update a validated [`AutoRagPolicy`] under `\x82rag_policy/`.
     pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
-        self.write_policy(policy, None)
+        self.write_policy(policy, None, false)
     }
 
     /// Checkpoint bucket policy and generation routing in the same metadata transaction.
@@ -143,13 +144,14 @@ impl AutoRagWorker {
                 "bucket job does not match policy".into(),
             ));
         }
-        self.write_policy(policy, Some(job))
+        self.write_policy(policy, Some(job), false)
     }
 
-    fn write_policy(
+    pub(super) fn write_policy(
         &self,
         policy: &AutoRagPolicy,
         job: Option<&BucketAutoIndexJobRecord>,
+        reserve_target: bool,
     ) -> Result<()> {
         let encoded_job = job
             .map(|job| {
@@ -172,10 +174,17 @@ impl AutoRagWorker {
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
             tx.put_auto_rag_kv(&pkey, encoded_policy)?;
+            if reserve_target {
+                tx.put_auto_rag_kv(&disabled_reservation_key(&policy.policy_id), Vec::new())?;
+            }
             if let Some((key, encoded, creation_key)) = encoded_job {
                 tx.put_auto_rag_kv(&key, encoded)?;
                 if tx.contains_key(&creation_key)? {
                     tx.delete_auto_rag_kv(&creation_key)?;
+                }
+                let reservation_key = disabled_reservation_key(&policy.policy_id);
+                if tx.contains_key(&reservation_key)? {
+                    tx.delete_auto_rag_kv(&reservation_key)?;
                 }
             }
             if !tx.contains_key(&skey)? {

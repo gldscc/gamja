@@ -1473,6 +1473,30 @@ fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
 }
 
 #[test]
+fn disabled_legacy_policy_adopts_existing_table_on_enable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("disabled-legacy.img"), 64 << 20)?;
+    let engine = fx.tr.engine();
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    let bucket = "disabled-legacy";
+    let mut policy = legacy_dense_policy(bucket, dense_cfg("model-4", 4))?;
+    policy.enabled = false;
+    let table_id = TableId(712);
+    engine.create_table(&default_rag_table_schema(table_id, &policy)?)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+
+    let status = rag.put_bucket_auto_index(&put_req(bucket, true))?;
+    assert!(status.enabled);
+    assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
+    assert_eq!(status.provider_id.as_deref(), Some("prov-a"));
+    let job = rag.zero_egress_worker().get_bucket_job(bucket)?.unwrap();
+    assert_eq!(job.active_table_id, table_id);
+    assert!(!job.owned);
+    Ok(())
+}
+
+#[test]
 fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("disable-before-create.img"), 64 << 20)?;
@@ -1491,6 +1515,8 @@ fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
     assert!(!disabled_bm25.enabled);
     let bm25_policy = rag.get_policy(&disabled_bm25.policy_id)?.unwrap();
     assert!(!bm25_policy.enabled);
+    let worker = rag.zero_egress_worker();
+    assert!(worker.has_disabled_bucket_reservation(&bm25_policy.policy_id)?);
     let bm25_tid = TableId(710);
     engine.create_table(&default_rag_table_schema(bm25_tid, &bm25_policy)?)?;
     let err = rag
@@ -1534,6 +1560,18 @@ fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
         query_doc_chunks(engine, dense_tid, "dense-bkt", "doc.txt")?,
         0
     );
+
+    rag.delete_bucket_auto_index("bm25-bkt")?;
+    assert!(!worker.has_disabled_bucket_reservation(&bm25_policy.policy_id)?);
+    assert!(engine.get_table_schema(bm25_tid).is_ok());
+
+    let reserved = rag.put_bucket_auto_index(&put_req("unused-bkt", false))?;
+    assert!(worker.has_disabled_bucket_reservation(&reserved.policy_id)?);
+    assert!(
+        rag.put_bucket_auto_index(&put_req("unused-bkt", true))?
+            .enabled
+    );
+    assert!(!worker.has_disabled_bucket_reservation(&reserved.policy_id)?);
     Ok(())
 }
 
@@ -1626,34 +1664,166 @@ fn removed_auto_index_binding_does_not_block_another_bucket() -> Result<()> {
     Ok(())
 }
 
+struct K4BucketFixture {
+    router: Arc<MicroStoreRouter>,
+    slab: Arc<dyn SlabPort>,
+    workers: crate::lifecycle::ApprovalWorkers,
+}
+
+impl K4BucketFixture {
+    fn open(dir: &std::path::Path) -> Result<Self> {
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            dir.join("slabs.img"),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
+        let disks = (0..4)
+            .map(|idx| DiskSpec {
+                disk_id: format!("disk-{idx}"),
+                control_path: dir.join(format!("disk-{idx}")),
+                devices: Vec::new(),
+                media_class: MediaClass::Nvme,
+                shards_override: Some(1),
+            })
+            .collect();
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            disks,
+            16 << 20,
+            Some(fabric),
+        )?);
+        let guard = router.shards();
+        let specs: Vec<_> = guard.iter().map(|s| (s.owner.as_ref(), 1usize)).collect();
+        let workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(guard);
+        Ok(Self {
+            router,
+            slab,
+            workers,
+        })
+    }
+}
+
+#[test]
+fn branches_serve_while_staging_shard_is_fenced_before_swap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let K4BucketFixture {
+        router,
+        slab,
+        mut workers,
+    } = K4BucketFixture::open(dir.path())?;
+    let catalog = Catalog::open(
+        Arc::clone(&router.primary_shard().owner),
+        Arc::clone(&router),
+        &toml::from_str("devices = []").unwrap(),
+        None,
+        Arc::new(NoUploads),
+    )?;
+    let table_router = Arc::new(
+        MicroStoreTableRouter::new(
+            Arc::clone(&router),
+            TableRuntimeConfig {
+                auto_rag_providers: bucket_providers(),
+                ..TableRuntimeConfig::default()
+            },
+            Arc::clone(&slab),
+            None,
+        )
+        .with_table_id_authority(Arc::new(EmbeddedTableIdCatalog)),
+    );
+    let rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
+    let branch_rpc = AgentBranchRpc::new(
+        Arc::clone(&router),
+        catalog,
+        slab,
+        Arc::clone(&table_router),
+        Arc::clone(&rpc),
+        None,
+    );
+    let authority = rpc.authority_engine()?;
+    let rag = authority.auto_rag();
+    let reader = Arc::new(InMemBucketReader::new());
+    reader.put(
+        "k4docs",
+        "doc.txt",
+        "e1",
+        b"active generation document".to_vec(),
+    );
+    rag.attach_object_reader(reader);
+    rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
+
+    let mut req = put_req("k4docs", true);
+    req.provider_id = Some("p0".into());
+    let status = rag.put_bucket_auto_index(&req)?;
+    rag.drain_bucket_jobs(16)?;
+    let name = TableName::parse(&status.target_table)?;
+    let active = table_router.get_table_schema_by_name(&name)?.id;
+    let runtime = table_router.engine_for_table(active)?;
+    let job = rag.zero_egress_worker().get_bucket_job("k4docs")?.unwrap();
+
+    let mut branches = Vec::new();
+    // Point both timestamps at a snapshot with the active table and its vector data.
+    // Only the newer timestamp selects a generation from the Auto-RAG job.
+    for (branch_name, fork_at, has_binding) in [
+        ("ordinary-snapshot", job.activated_at - 1, false),
+        ("existing-generation", job.activated_at + 1, true),
+    ] {
+        runtime.engine().record_branch_timestamp(fork_at)?;
+        let branch = fork_branch(&branch_rpc, name.as_str(), branch_name, fork_at)?;
+        assert_eq!(
+            rag.branch_generation(Some(name.as_str()), None, fork_at)?
+                .is_some(),
+            has_binding,
+        );
+        let vectors = query_branch_vectors(&branch_rpc, &branch, active, 4)?;
+        assert!(!vectors.hits.is_empty());
+        branches.push((branch, vectors));
+    }
+
+    req.provider_id = Some("p1".into());
+    rag.put_bucket_auto_index(&req)?;
+    let job = rag.zero_egress_worker().get_bucket_job("k4docs")?.unwrap();
+    let pending = job.pending_generation.unwrap().table_id;
+    let pending_generation = table_router.get_table_generation(pending, false)?.unwrap();
+    assert_eq!(pending_generation.activated_at_ms, None);
+    let staging_shard = router.shard_for_key_healthy(&pending.0.to_be_bytes())?;
+    assert_ne!(staging_shard.shard_id, router.primary_shard().shard_id);
+    assert_ne!(
+        staging_shard.shard_id,
+        router
+            .shard_for_key_healthy(&active.0.to_be_bytes())?
+            .shard_id
+    );
+    assert!(staging_shard.fence("staging shard unavailable before swap"));
+    assert!(table_router.get_table_generation(pending, false).is_err());
+
+    for (branch, vectors) in branches {
+        let described = branch_rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
+            ctx: branch_ctx(&branch),
+            table_name: name.to_string(),
+        })?;
+        assert!(
+            matches!(described, BranchTableRpcResp::TableSchema(schema) if schema.id == active)
+        );
+        assert_eq!(
+            query_branch_vectors(&branch_rpc, &branch, active, 4)?,
+            vectors
+        );
+    }
+    let _ = workers.shutdown();
+    Ok(())
+}
+
 #[test]
 fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
-        dir.path().join("slabs.img"),
-        volume::block_container::MIN_CONTAINER_CAPACITY,
-        None,
-    )?);
-    let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
-    let disks = (0..4)
-        .map(|idx| DiskSpec {
-            disk_id: format!("disk-{idx}"),
-            control_path: dir.path().join(format!("disk-{idx}")),
-            devices: Vec::new(),
-            media_class: MediaClass::Nvme,
-            shards_override: Some(1),
-        })
-        .collect();
-    let router = Arc::new(MicroStoreRouter::open_with_fabric(
-        MicroStoreConfig::default(),
-        disks,
-        16 << 20,
-        Some(fabric),
-    )?);
-    let guard = router.shards();
-    let specs: Vec<_> = guard.iter().map(|s| (s.owner.as_ref(), 1usize)).collect();
-    let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
-    drop(guard);
+    let K4BucketFixture {
+        router,
+        slab,
+        mut workers,
+    } = K4BucketFixture::open(dir.path())?;
 
     {
         let enrolled = Arc::new(

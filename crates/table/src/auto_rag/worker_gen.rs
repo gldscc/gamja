@@ -5,11 +5,12 @@
 use super::{
     indexer::{AutoRagIndexer, IndexObjectRequest, PolicyRevisionSuperseded},
     store::{
-        bucket_creation_key, decode_doc_meta_inline, dlq_policy_prefix, doc_generation_prefix,
-        doc_key, doc_policy_prefix, encode_doc_meta_inline, encode_job_inline, encode_stats_inline,
-        encode_tagged_index, idx_generation_prefix, idx_key_for_generation, idx_policy_prefix,
-        is_idx_key_for_generation, job_key, load_idx_snap_for_generation, load_job_snap,
-        load_stats_snap, policy_key, read_tagged_index_snap, stats_key,
+        bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
+        doc_generation_prefix, doc_key, doc_policy_prefix, encode_doc_meta_inline,
+        encode_job_inline, encode_stats_inline, encode_tagged_index, idx_generation_prefix,
+        idx_key_for_generation, idx_policy_prefix, is_idx_key_for_generation, job_key,
+        load_idx_snap_for_generation, load_job_snap, load_stats_snap, policy_key,
+        read_tagged_index_snap, stats_key,
     },
     worker::{
         AutoRagProcessOutcome, AutoRagWorker, ExecutedOutcome, WORKER_RMW_LOCKS, policy_rmw_shard,
@@ -27,6 +28,29 @@ use contracts::{
 use model::{Error, Result, io, time::now_ms};
 
 impl AutoRagWorker {
+    /// Persist a new disabled bucket policy and reserve its unused table name atomically.
+    pub fn put_disabled_bucket_reservation(&self, policy: &AutoRagPolicy) -> Result<()> {
+        if policy.enabled
+            || policy.policy_id
+                != contracts::auto_rag::bucket_auto_index_policy_id(&policy.source_bucket)?
+        {
+            return Err(Error::InvalidArgument(
+                "invalid disabled bucket reservation".into(),
+            ));
+        }
+        self.write_policy(policy, None, true)
+    }
+
+    /// Check whether this policy was created by disabling auto-index on an unused name.
+    pub fn has_disabled_bucket_reservation(&self, policy_id: &str) -> Result<bool> {
+        Ok(self
+            .engine
+            .store()
+            .snapshot()?
+            .get_with(&disabled_reservation_key(policy_id), |_| Ok(()))?
+            .is_some())
+    }
+
     /// Look up the persisted [`DocChunkIndexRecord`] for `(policy_id, generation, bucket, object_key)`.
     pub fn get_index_record_for_generation(
         &self,
@@ -448,6 +472,10 @@ impl AutoRagWorker {
         self.engine.commit_auto_rag_tx(|tx| {
             tx.delete_auto_rag_kv(&policy_key(policy_id))?;
             tx.delete_auto_rag_kv(&stats_key(policy_id))?;
+            let reservation_key = disabled_reservation_key(policy_id);
+            if tx.contains_key(&reservation_key)? {
+                tx.delete_auto_rag_kv(&reservation_key)?;
+            }
             Ok(())
         })?;
         Ok(())

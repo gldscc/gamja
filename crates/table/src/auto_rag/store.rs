@@ -12,6 +12,7 @@ use contracts::{
         AUTO_RAG_JOB_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX, AutoRagDlqEntry,
         AutoRagDlqPage, AutoRagDocMeta, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
         BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+        bucket::AUTO_RAG_DISABLED_RESERVATION_PREFIX,
         codec::{
             AutoRagDlqRecord, decode_bucket_job, decode_chunk_index, decode_dlq_record,
             decode_doc_meta, decode_policy, decode_stats, encode_bucket_job,
@@ -127,6 +128,14 @@ pub(crate) fn doc_key(policy_id: &str, generation: u64, object_key: &str) -> Vec
     let mut out = doc_generation_prefix(policy_id, generation);
     out.extend_from_slice(object_key.as_bytes());
     out
+}
+
+pub(crate) fn disabled_reservation_key(policy_id: &str) -> Vec<u8> {
+    build_prefixed_key(
+        AUTO_RAG_DISABLED_RESERVATION_PREFIX,
+        policy_id.as_bytes(),
+        b"",
+    )
 }
 
 pub(crate) fn bucket_creation_key(bucket: &str) -> Vec<u8> {

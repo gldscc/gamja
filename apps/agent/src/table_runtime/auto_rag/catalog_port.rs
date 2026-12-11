@@ -16,6 +16,11 @@ pub trait AutoRagCatalogPort: Send + Sync {
 
     fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>>;
 
+    /// Read optional staging metadata for serving a branch while its shard is healthy.
+    fn get_available_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
+        self.get_table_generation(id)
+    }
+
     fn create_bound_table(
         &self,
         spec: &TableSpec,

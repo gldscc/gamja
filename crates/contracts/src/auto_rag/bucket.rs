@@ -19,6 +19,9 @@ pub const AUTO_RAG_JOB_PREFIX: &[u8] = b"\x82rag_job/";
 /// Creation intent retained until the bound table and bucket job have both committed.
 pub const AUTO_RAG_CREATION_PREFIX: &[u8] = b"\x82rag_create/";
 
+/// Marks a policy created by disabling auto-index before its target table exists.
+pub const AUTO_RAG_DISABLED_RESERVATION_PREFIX: &[u8] = b"\x82rag_disabled_reservation/";
+
 /// Reserved `volume::Store` keyspace prefix for key-ordered document ETag metadata
 /// (`\x82rag_doc/<policy_id>/g<gen>/<object_key>`), enabling bounded-memory reconciliation.
 pub const AUTO_RAG_DOC_PREFIX: &[u8] = b"\x82rag_doc/";

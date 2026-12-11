@@ -117,6 +117,16 @@ impl AutoRagRuntime {
         table_id: Option<TableId>,
         fork_as_of: u64,
     ) -> Result<Option<BranchGeneration>> {
+        self.resolve_branch_generation(table_name, table_id, fork_as_of, false)
+    }
+
+    fn resolve_branch_generation(
+        &self,
+        table_name: Option<&str>,
+        table_id: Option<TableId>,
+        fork_as_of: u64,
+        serving: bool,
+    ) -> Result<Option<BranchGeneration>> {
         if self.enrolled {
             return Ok(None);
         }
@@ -137,11 +147,18 @@ impl AutoRagRuntime {
                 continue;
             }
             let committed_pending = match &job.pending_generation {
-                Some(pending) => self
-                    .catalog_port()
-                    .get_table_generation(pending.table_id)?
-                    .and_then(|meta| meta.activated_at_ms)
-                    .map(|activated_at| (pending, activated_at)),
+                Some(pending) => {
+                    let catalog = self.catalog_port();
+                    // A fenced staging shard must not block a branch that can use the
+                    // recorded generation history or its ordinary branch snapshot.
+                    let meta = if serving && !pending_matches {
+                        catalog.get_available_table_generation(pending.table_id)?
+                    } else {
+                        catalog.get_table_generation(pending.table_id)?
+                    };
+                    meta.and_then(|meta| meta.activated_at_ms)
+                        .map(|activated_at| (pending, activated_at))
+                }
                 None => None,
             };
             let historical = job
@@ -201,7 +218,8 @@ impl AutoRagRuntime {
         table_id: Option<TableId>,
         fork_as_of: u64,
     ) -> Result<Option<BranchGeneration>> {
-        let Some(binding) = self.branch_generation_binding(table_name, table_id, fork_as_of)?
+        let Some(binding) =
+            self.resolve_branch_generation(table_name, table_id, fork_as_of, true)?
         else {
             return Ok(None);
         };

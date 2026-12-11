@@ -118,8 +118,10 @@ impl AutoRagRuntime {
                 None if creation.is_none() => {
                     let prev = existing_policy
                         .as_ref()
-                        .filter(|policy| policy.enabled)
                         .ok_or_else(|| unowned_table(&target_table))?;
+                    if worker.has_disabled_bucket_reservation(&policy_id)? {
+                        return Err(unowned_table(&target_table));
+                    }
                     let schema = existing_table
                         .as_ref()
                         .ok_or_else(|| unowned_table(&target_table))?;
@@ -162,6 +164,8 @@ impl AutoRagRuntime {
                 if let Some(job) = existing_job.as_mut() {
                     job.updated_at_ms = now;
                     worker.put_bucket_policy_and_job(&next_policy, job)?;
+                } else if existing_policy.is_none() && creation.is_none() {
+                    worker.put_disabled_bucket_reservation(&next_policy)?;
                 } else {
                     worker.upsert_policy(&next_policy)?;
                 }

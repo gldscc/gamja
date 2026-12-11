@@ -90,8 +90,7 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         schema: &TableSchema,
     ) -> Result<BucketAutoIndexJobRecord> {
-        if !policy.enabled
-            || schema.name != policy.target_table
+        if schema.name != policy.target_table
             || schema.is_platform_managed()
             || validate_rag_target(schema, policy).is_err()
         {

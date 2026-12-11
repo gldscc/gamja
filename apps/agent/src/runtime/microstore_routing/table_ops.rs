@@ -116,9 +116,25 @@ impl MicroStoreTableRouter {
         Ok(schema)
     }
 
-    /// Returns persisted [`TableGeneration`] metadata for `table_id`, if present.
-    pub fn get_table_generation(&self, table_id: TableId) -> Result<Option<TableGeneration>> {
-        self.engine_for_table(table_id)?
+    /// Read persisted generation metadata, optionally skipping a fenced staging shard.
+    pub(crate) fn get_table_generation(
+        &self,
+        table_id: TableId,
+        skip_fenced: bool,
+    ) -> Result<Option<TableGeneration>> {
+        let shard = match self.shard_for_table(table_id) {
+            Err(Error::Conflict(_))
+                if skip_fenced
+                    && self
+                        .router
+                        .shard_for_key(&table_id.0.to_be_bytes())
+                        .is_fenced() =>
+            {
+                return Ok(None);
+            }
+            route => route?,
+        };
+        self.resolve_shard_engine(&shard)?
             .engine()
             .get_table_generation(table_id)
     }
