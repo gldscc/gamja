@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import {
@@ -36,18 +37,18 @@ export function CreateFolderDialog({
   const { toast } = useToast();
   const [folderName, setFolderName] = React.useState('');
   const [busy, setBusy] = React.useState(false);
+  const folder = validateBrowserFolderName(folderName);
 
   async function handleCreateFolder(event: React.FormEvent) {
     event.preventDefault();
-    if (!folderName.trim() || busy) return;
-    const clean = folderName.trim().replace(/^\/+|\/+$/g, '');
-    if (!clean || clean.includes('/')) {
+    if (folder.kind === 'empty' || busy) return;
+    if (folder.kind === 'invalid') {
       toast(t('buckets.folder_invalid', undefined, locale), 'error');
       return;
     }
     setBusy(true);
     try {
-      await mkdir(selectedBucket, `${prefix}${clean}`, csrfToken, 'objects');
+      await mkdir(selectedBucket, `${prefix}${folder.name}`, csrfToken, 'objects');
       onOpenChange(false);
       setFolderName('');
       toast(t('buckets.folder_created', undefined, locale), 'success');
@@ -80,7 +81,7 @@ export function CreateFolderDialog({
             <Button variant="secondary" onClick={() => onOpenChange(false)}>
               {t('op.cancel', undefined, locale)}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy || !folderName.trim()}>
+            <Button type="submit" variant="primary" disabled={busy || folder.kind === 'empty'}>
               {t('user.create', undefined, locale)}
             </Button>
           </DialogFooter>

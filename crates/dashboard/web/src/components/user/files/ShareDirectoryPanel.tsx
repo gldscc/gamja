@@ -1,10 +1,20 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
-import { ArrowLeft, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Trash2, Upload } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronRight,
+  Download,
+  FileText,
+  Folder,
+  FolderOpen,
+  Pencil,
+  Trash2,
+} from 'lucide-react';
+import { BrowserToolbar } from '@/components/shared/BrowserToolbar';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
   Table,
@@ -64,7 +74,6 @@ export function ShareDirectoryPanel({
   onDeleteEntry,
 }: ShareDirectoryPanelProps) {
   const [entryPageSize, setEntryPageSize] = React.useState(10);
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const entries = fileList?.entries ?? [];
   const pagedEntries = paginateSlice(entries, entryPage, entryPageSize);
@@ -72,99 +81,45 @@ export function ShareDirectoryPanel({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={onBackToShares} icon={ArrowLeft}>
-            {t('user.shares', undefined, locale)}
-          </Button>
-          <span className="text-muted">/</span>
-          <button
-            type="button"
-            onClick={() => onNavigatePath('')}
-            className="rounded px-1.5 py-0.5 font-semibold text-ink hover:bg-soft"
-          >
-            {share.name}
-          </button>
-          {pathParts.map((part, idx) => {
-            const subPath = pathParts.slice(0, idx + 1).join('/');
-            return (
-              <React.Fragment key={subPath}>
-                <span className="text-muted">/</span>
-                <button
-                  type="button"
-                  onClick={() => onNavigatePath(subPath)}
-                  className="rounded px-1.5 py-0.5 font-code text-ink hover:bg-soft"
-                >
-                  {part}
-                </button>
-              </React.Fragment>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {fileList?.can_mkdir && (
-            <Button variant="secondary" size="sm" onClick={onOpenMkdir} icon={FolderPlus}>
-              {t('user.new_folder', undefined, locale)}
-            </Button>
-          )}
-          {fileList?.can_upload && (
-            <>
-              <input
-                ref={fileInputRef}
-                type="file"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (file) void onUploadFile(file);
-                }}
-              />
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={uploadProgress !== null}
-                icon={Upload}
+      <BrowserToolbar
+        canMkdir={Boolean(fileList?.can_mkdir)}
+        canUpload={Boolean(fileList?.can_upload)}
+        loading={loadingEntries}
+        uploadProgress={uploadProgress}
+        uploadStatusText={uploadStatusText}
+        locale={locale}
+        onOpenMkdir={onOpenMkdir}
+        onUploadFile={onUploadFile}
+        onCancelUpload={onCancelUpload}
+        onRefresh={onRefresh}
+      >
+        <Button variant="secondary" size="sm" onClick={onBackToShares} icon={ArrowLeft}>
+          {t('user.shares', undefined, locale)}
+        </Button>
+        <span className="text-muted">/</span>
+        <button
+          type="button"
+          onClick={() => onNavigatePath('')}
+          className="rounded px-1.5 py-0.5 font-semibold text-ink hover:bg-soft"
+        >
+          {share.name}
+        </button>
+        {pathParts.map((part, idx) => {
+          const subPath = pathParts.slice(0, idx + 1).join('/');
+          return (
+            <React.Fragment key={subPath}>
+              <span className="text-muted">/</span>
+              <button
+                type="button"
+                onClick={() => onNavigatePath(subPath)}
+                className="rounded px-1.5 py-0.5 font-code text-ink hover:bg-soft"
               >
-                {t('user.upload', undefined, locale)}
-              </Button>
-            </>
-          )}
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => void onRefresh()}
-            disabled={loadingEntries}
-            icon={RefreshCw}
-          >
-            {t('nav.refresh', undefined, locale)}
-          </Button>
-        </div>
-      </div>
-
-      {uploadProgress !== null && (
-        <Card>
-          <CardContent className="space-y-2 p-4">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-ink">{uploadStatusText}</span>
-              <div className="flex items-center gap-2">
-                <span className="tabular-nums text-muted">
-                  {uploadProgress}%
-                </span>
-                <Button variant="ghost" size="sm" onClick={onCancelUpload}>
-                  {t('op.cancel', undefined, locale)}
-                </Button>
-              </div>
-            </div>
-            <progress
-              value={uploadProgress}
-              max={100}
-              className="h-1.5 w-full overflow-hidden rounded-full bg-line [&::-moz-progress-bar]:bg-ink [&::-webkit-progress-bar]:bg-line [&::-webkit-progress-value]:bg-ink"
-            />
-          </CardContent>
-        </Card>
-      )}
+                {part}
+              </button>
+            </React.Fragment>
+          );
+        })}
+      </BrowserToolbar>
 
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
@@ -201,7 +156,11 @@ export function ShareDirectoryPanel({
           </TableHeader>
           <TableBody>
             {pagedEntries.rows.length === 0 ? (
-              <TableEmptyRow colSpan={5} message={t('empty.directory', undefined, locale)} loading={loadingEntries} />
+              <TableEmptyRow
+                colSpan={5}
+                message={t('empty.directory', undefined, locale)}
+                loading={loadingEntries}
+              />
             ) : (
               pagedEntries.rows.map((entry) => {
                 const fullPath = dirPath ? `${dirPath}/${entry.name}` : entry.name;
