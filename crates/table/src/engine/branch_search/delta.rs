@@ -167,6 +167,7 @@ impl BranchDeltaCache {
 }
 
 /// Live branch row visible in Set 2 (overlay) or Set 3 (as-of-base main drift).
+#[derive(Clone)]
 pub(crate) struct LiveBranchRow {
     pub(crate) key: TableKey,
     pub(crate) item: Item,

@@ -317,8 +317,8 @@ fn shallow_advance_shell(
 }
 
 fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan) {
-    let shadowed = Arc::get_mut(&mut delta.shadowed).expect("unique shadowed Arc");
-    let live_rows = Arc::get_mut(&mut delta.live_rows).expect("unique live_rows Arc");
+    let shadowed = Arc::make_mut(&mut delta.shadowed);
+    let live_rows = Arc::make_mut(&mut delta.live_rows);
     let dense_matrices = delta.dense_matrices.get_mut();
     let shadowed_doc_ids = delta.shadowed_doc_ids.get_mut();
     let payload_attrs = delta.payload_attrs.get_mut();
