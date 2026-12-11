@@ -15,23 +15,54 @@ use contracts::{
     test_support::MemTable,
 };
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Instant,
+};
 use tokio::sync::mpsc;
 
+// Longer than the async assertions' timeout so ordinary async failures unwind
+// first, but independent of Tokio in case a table read blocks its only worker.
+const READ_GATE_DEADLINE: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
-struct GateState {
-    armed: bool,
-    released: bool,
-    in_flight: usize,
-    entered_tx: Option<mpsc::UnboundedSender<()>>,
+enum GateState {
+    #[default]
+    Open,
+    Armed {
+        deadline: Instant,
+        entered_tx: mpsc::UnboundedSender<()>,
+    },
+    Expired,
 }
 
 struct ReadGate {
     state: Mutex<GateState>,
     release_cv: Condvar,
-    drained_cv: Condvar,
     fail_reads: AtomicBool,
     get_calls: AtomicUsize,
+}
+
+struct ArmedReadGate<'a> {
+    gate: &'a ReadGate,
+}
+
+impl ArmedReadGate<'_> {
+    fn release(self) {
+        let mut st = self.gate.state.lock();
+        self.gate.release_locked(&mut st);
+        assert!(
+            matches!(*st, GateState::Open),
+            "read gate deadline elapsed before explicit release"
+        );
+    }
+}
+
+impl Drop for ArmedReadGate<'_> {
+    fn drop(&mut self) {
+        // Release parked blocking workers even if an async assertion panics.
+        self.gate.release_locked(&mut self.gate.state.lock());
+    }
 }
 
 impl ReadGate {
@@ -39,53 +70,84 @@ impl ReadGate {
         Arc::new(Self {
             state: Mutex::new(GateState::default()),
             release_cv: Condvar::new(),
-            drained_cv: Condvar::new(),
             fail_reads: AtomicBool::new(false),
             get_calls: AtomicUsize::new(0),
         })
     }
 
-    fn arm(&self) -> mpsc::UnboundedReceiver<()> {
+    fn arm(&self, timeout: Duration) -> (ArmedReadGate<'_>, mpsc::UnboundedReceiver<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut st = self.state.lock();
-        st.armed = true;
-        st.released = false;
-        st.entered_tx = Some(tx);
-        rx
+        *self.state.lock() = GateState::Armed {
+            deadline: Instant::now() + timeout,
+            entered_tx: tx,
+        };
+        (ArmedReadGate { gate: self }, rx)
     }
 
-    fn release(&self) {
-        let mut st = self.state.lock();
-        st.armed = false;
-        st.released = true;
-        st.entered_tx = None;
-        self.release_cv.notify_all();
-    }
-
-    fn wait_drained(&self) {
-        let mut st = self.state.lock();
-        while st.in_flight > 0 {
-            self.drained_cv.wait(&mut st);
+    fn release_locked(&self, st: &mut GateState) {
+        if let GateState::Armed { deadline, .. } = st {
+            *st = if Instant::now() >= *deadline {
+                GateState::Expired
+            } else {
+                GateState::Open
+            };
+            self.release_cv.notify_all();
         }
     }
 
     fn enter_and_block(&self) {
         let mut st = self.state.lock();
-        if !st.armed || st.released {
-            return;
+        if let GateState::Armed { entered_tx, .. } = &*st {
+            let _ = entered_tx.send(());
         }
-        st.in_flight += 1;
-        if let Some(tx) = &st.entered_tx {
-            let _ = tx.send(());
-        }
-        while !st.released {
-            self.release_cv.wait(&mut st);
-        }
-        st.in_flight -= 1;
-        if st.in_flight == 0 {
-            self.drained_cv.notify_all();
+        while let GateState::Armed { deadline, .. } = *st {
+            // A monotonic deadline also covers synchronous reads that prevent
+            // Tokio from polling its own timeout. Spurious wakes cannot extend it.
+            if Instant::now() >= deadline {
+                self.release_locked(&mut st);
+                break;
+            }
+            self.release_cv.wait_until(&mut st, deadline);
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "read gate deadline elapsed before explicit release")]
+fn read_gate_deadline_unblocks_sync_read_and_fails_release() {
+    let gate = ReadGate::new();
+    let (armed, _) = gate.arm(Duration::from_millis(10));
+    let reader_gate = Arc::clone(&gate);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        reader_gate.enter_and_block();
+        let _ = done_tx.send(());
+    });
+    // The test itself has a bounded wait, even if the gate deadline regresses.
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("deadline must unblock a synchronous read");
+    reader.join().unwrap();
+    assert!(matches!(*gate.state.lock(), GateState::Expired));
+    armed.release();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_armed_read_gate_unblocks_waiter() {
+    let gate = ReadGate::new();
+    let (armed, mut entered_rx) = gate.arm(READ_GATE_DEADLINE);
+    let reader_gate = Arc::clone(&gate);
+    let reader = tokio::task::spawn_blocking(move || reader_gate.enter_and_block());
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("timeout waiting for blocked reader")
+        .expect("reader entered gate");
+    drop(armed);
+    tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("dropping the guard must promptly release the reader")
+        .unwrap();
+    assert!(matches!(*gate.state.lock(), GateState::Open));
 }
 
 struct GatedMemTable {
@@ -193,7 +255,7 @@ async fn concurrent_role_session_resolutions_do_not_block_async_worker_threads()
         .expect("warm setup should succeed");
 
     let initial_slots = resolver.authority().state_slots.available_permits();
-    let mut entered_rx = gate.arm();
+    let (armed, mut entered_rx) = gate.arm(READ_GATE_DEADLINE);
 
     let r1 = Arc::clone(&resolver);
     let h1 = headers.clone();
@@ -225,7 +287,7 @@ async fn concurrent_role_session_resolutions_do_not_block_async_worker_threads()
     .await
     .expect("async worker must stay responsive while role-session table reads are blocked");
 
-    gate.release();
+    armed.release();
 
     let auth_res = auth_task
         .await
@@ -258,7 +320,7 @@ async fn blocking_permit_held_until_completion_on_cancel_and_exhaustion_fails_cl
 
     // 1. Abort an in-flight resolve_role_session while its blocking table read is parked:
     //    the state_slots permit must stay owned by the blocking closure until actual completion.
-    let mut entered_rx = gate.arm();
+    let (armed, mut entered_rx) = gate.arm(READ_GATE_DEADLINE);
     let r1 = Arc::clone(&resolver);
     let jwt1 = jwt.clone();
     let handle = tokio::spawn(async move { r1.resolve_role_session(role_arn, &jwt1).await });
@@ -275,8 +337,7 @@ async fn blocking_permit_held_until_completion_on_cancel_and_exhaustion_fails_cl
         "permit must remain held by blocking closure after caller cancellation"
     );
 
-    gate.release();
-    gate.wait_drained();
+    armed.release();
     tokio::time::timeout(Duration::from_secs(5), async {
         while resolver.authority().state_slots.available_permits() != initial_slots {
             tokio::task::yield_now().await;
