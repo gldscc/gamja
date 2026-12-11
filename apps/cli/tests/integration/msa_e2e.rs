@@ -1155,14 +1155,15 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let regp = spawn_svc("gamja-gw-registry", "reg", &["serve", reg_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-reg-1\n{}", cauth(&co, &t_reg, &dir.path().join("pki-reg"))), a[9], &logs);
 
         let (dav_o, dav_c) = (EdgePeerClient::origin(a[10]), dir.path().join("dav.toml"));
-        fs::write(&dav_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{dav_o}\"\nallow_insecure_loopback=true\n[auth]\nbootstrap_admin_password_env=\"GAMJA_ADMIN_BOOTSTRAP_PASSWORD\"\n", a[10], a[11])).unwrap();
-        let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\nGAMJA_ADMIN_BOOTSTRAP_PASSWORD={ADMIN_PW}\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
+        fs::write(&dav_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{dav_o}\"\nallow_insecure_loopback=true\n", a[10], a[11])).unwrap();
+        let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
 
         // #647: SSE-KMS over the production `gw-s3 -> gamja-id` cluster mTLS hop. `gamja-id`
         // auto-unseals, the KMS principal owns `alias/gamja/s3` in its namespace, and `gw-s3`
         // wraps/unwraps every object DEK through that key with its `GatewayS3` leaf.
+        let id_o = EdgePeerClient::origin(a[16]);
         let idvp = spawn_svc("gamja-id", "id", &["serve"], &format!(
-            "GAMJA_NODE_ID=id-vault-1\nGAMJA_ID_VAULT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_ID_VAULT_UNSEAL_KEY={}\n{}",
+            "GAMJA_NODE_ID=id-vault-1\nGAMJA_ID_VAULT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_PUBLIC_ORIGIN={id_o}\nGAMJA_ID_VAULT_UNSEAL_KEY={}\n{}",
             a[16], a[17], "5a".repeat(32), cauth(&co, &t_id, &dir.path().join("pki-id"))
         ), a[17], &logs);
         let (kms_ak, kms_sk) = create_sa(&http, &con_o, &cc, &ccs, "msa-kms", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kms:*","Resource":"*"}]}"#).await;
@@ -1211,8 +1212,11 @@ fn msa_auto_join_token_mtls_bootstrap() {
         assert_eq!(http.send(HttpRequest::put(format!("{reg_o}/v2/team/app/manifests/v1")).header("authorization", &rauth).unwrap().header("content-type", "application/vnd.oci.image.manifest.v1+json").unwrap().body(mf.clone())).await.unwrap().status, 201);
         assert_eq!(http.send(HttpRequest::get(format!("{reg_o}/v2/team/app/manifests/v1")).header("authorization", &rauth).unwrap()).await.unwrap().body.as_ref(), mf.as_slice());
 
-        let (dc, dcs) = login_admin(&http, &dav_o).await;
-        let cred: Value = http.send(HttpRequest::post(format!("{dav_o}/auth/dav/credentials")).header("origin", &dav_o).unwrap().header("cookie", &dc).unwrap().header("x-csrf-token", &dcs).unwrap()).await.unwrap().json().unwrap();
+        // The edge peer reaches the auth front door on gamja-id and the DAV protocol on gw-webdav.
+        let (dc, dcs) = login_admin(&http, &id_o).await;
+        let issued = http.send(HttpRequest::post(format!("{id_o}/auth/dav/credentials")).header("origin", &id_o).unwrap().header("cookie", &dc).unwrap().header("x-csrf-token", &dcs).unwrap()).await.unwrap();
+        assert_eq!(issued.status, 200, "DAV credentials: {}", issued.text().unwrap_or_default());
+        let cred: Value = issued.json().unwrap();
         let db = format!("Basic {}", STANDARD.encode(format!("{}:{}", cred["username"].as_str().unwrap(), cred["password"].as_str().unwrap())));
         let pf = http.send(HttpRequest::new(Method::from_bytes(b"PROPFIND").unwrap(), format!("{dav_o}/dav/dataset-20/")).header("authorization", &db).unwrap().header("depth", "1").unwrap()).await.unwrap();
         assert!(pf.status == 207 && pf.text().unwrap().contains("nfs-msa.txt"));

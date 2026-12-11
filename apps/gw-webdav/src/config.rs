@@ -153,8 +153,15 @@ impl WebdavGatewayConfig {
             path,
             &BaseSpec::WEBDAV,
             |text| {
-                toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::WEBDAV.invalid_toml_err.into()))
+                toml::from_str(text).map_err(|err| {
+                    // Unknown-field diagnostics identify the rejected key without printing its
+                    // value. Other TOML errors can include sensitive config values.
+                    if err.message().starts_with("unknown field ") {
+                        Error::invalid_input(BaseSpec::WEBDAV.invalid_toml_err, err.message())
+                    } else {
+                        Error::InvalidArgument(BaseSpec::WEBDAV.invalid_toml_err.into())
+                    }
+                })
             },
             |base, cfg| {
                 cfg.authz.resolve_paths(base);
@@ -222,6 +229,26 @@ impl WebdavGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_config_rejects_bootstrap_admin_with_field_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw-webdav.toml");
+        model::fs::atomic_write(
+            &path,
+            b"[auth]\nbootstrap_admin_password_env = \"REJECTED_VALUE\"\n",
+            None,
+        )
+        .unwrap();
+        let err = WebdavGatewayConfig::read(&path).expect_err("verifier-only config");
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("bootstrap_admin_password_env"),
+            "{message}"
+        );
+        assert!(!message.contains("REJECTED_VALUE"), "{message}");
+    }
 
     #[test]
     fn io_worker_threads_is_backward_compatible_and_validated() {
