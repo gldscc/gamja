@@ -7,7 +7,7 @@ import type {
 
 export type DetailTarget =
   | { kind: 'node'; agent: AgentCardView }
-  | { kind: 'micro_store'; device: DeviceInfo; nodeId?: string }
+  | { kind: 'micro_store'; device: DeviceInfo; nodeId: string }
   | { kind: 'table'; table: TableOverviewView };
 
 export type DetailNodeAction = 'node_drain' | 'gc_trigger' | 'scrub' | 'node_cordon' | 'node_uncordon';
@@ -51,7 +51,7 @@ export function buildPilotContext(target: DetailTarget): AutopilotContext {
     return {
       kind: 'micro_store',
       id,
-      summary: `Micro-Store ${id} (${device.state}, ${device.kind})${nodeId ? ` on ${nodeId}` : ''}`,
+      summary: `Micro-Store ${id} (${device.state}, ${device.kind}) on ${nodeId}`,
       metrics: {
         uuid: device.uuid,
         capacity_bytes: device.capacity_bytes,
