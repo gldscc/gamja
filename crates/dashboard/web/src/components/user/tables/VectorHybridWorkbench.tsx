@@ -44,10 +44,7 @@ export function VectorHybridWorkbench({
                 aria-label={t('tables.explain_aria')}
               />
             </div>
-            <Select
-              value={state.vecMode}
-              onValueChange={(v) => state.setVecMode(v as VectorMode)}
-            >
+            <Select value={state.vecMode} onValueChange={(v) => state.setVecMode(v as VectorMode)}>
               <SelectTrigger size="sm" className="w-[190px]" aria-label={t('tables.vec_mode_aria')}>
                 <SelectValue />
               </SelectTrigger>
@@ -101,7 +98,11 @@ export function VectorHybridWorkbench({
         </CardContent>
       </Card>
 
-      <VectorSdkSnippets activeTable={activeTable} tableEndpoint={tableEndpoint} />
+      <VectorSdkSnippets
+        activeTable={activeTable}
+        tableEndpoint={tableEndpoint}
+        denseIndex={state.denseIndex}
+      />
     </div>
   );
 }
