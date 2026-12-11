@@ -20,7 +20,7 @@ pub use writer::{
 
 use super::types::AuthzRequest;
 use contracts::{
-    authz::{DenyKind, DenyReason, Principal},
+    authz::{DenyKind, DenyReason, EvalTrace, Principal},
     events::{CloudEvent, EventSeverity},
 };
 use model::{
@@ -146,19 +146,28 @@ impl DenialEmitter {
 
     /// Single authorization-deny telemetry hook invoked by `Authorizer::authorize_with_freshness`.
     ///
-    /// Emits the redacted CloudEvent (if configured) and submits the full [`AccessDenialRecord`]
-    /// to the bounded non-blocking [`DenialRecordSink`] (if configured). Never blocks or fails.
+    /// Emits the redacted CloudEvent (if configured) and, when a [`DenialRecordSink`] is attached,
+    /// defers trace construction and [`AccessDenialRecord`] assembly until after sink admission so
+    /// rejected denials perform no trace or record allocation and admitted traces move directly
+    /// into the sink without cloning. Never blocks or fails.
     pub fn record_denial(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
-        reason: &DenyReason,
+        deny_reason: DenyKind,
         at_ms: u64,
+        mut build_trace: impl FnMut() -> EvalTrace,
     ) {
-        self.emit(principal, req.action, req.resource, reason);
+        self.emit(
+            principal,
+            req.action,
+            req.resource,
+            &DenyReason::new(deny_reason),
+        );
         if let Some(ref record_sink) = self.record_sink {
             record_sink.record(principal.arn(), &mut || {
-                AccessDenialRecord::from_deny(principal, req, reason, at_ms)
+                let trace = build_trace();
+                AccessDenialRecord::from_deny(principal, req, deny_reason, trace, at_ms)
             });
         }
     }

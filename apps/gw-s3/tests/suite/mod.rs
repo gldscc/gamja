@@ -1,3 +1,4 @@
+mod denial_latency;
 mod edge;
 mod forwarded;
 mod shield_and_outbox;

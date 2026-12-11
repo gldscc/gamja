@@ -4,7 +4,7 @@ use super::codec::{decode_trace, encode_trace};
 use crate::authz::types::AuthzRequest;
 use contracts::{
     RequestId,
-    authz::{Decision, DenyKind, DenyReason, EvalStage, EvalTrace, Principal, canonical_service},
+    authz::{DenyKind, EvalTrace, Principal, canonical_service},
     table::{
         AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PlatformTableClient, PutItemReq,
         QueryReq, ReturnValues, TableKey,
@@ -67,11 +67,13 @@ impl AccessDenialRecord {
         (at_ms / 1_000).saturating_add(ACCESS_DENIAL_TTL_SECS)
     }
 
-    /// Construct a denial record from an evaluated authorization denial.
+    /// Construct a denial record from an evaluated authorization denial, taking ownership of the
+    /// [`EvalTrace`] without cloning.
     pub fn from_deny(
         principal: &Principal,
         req: &AuthzRequest<'_>,
-        reason: &DenyReason,
+        deny_reason: DenyKind,
+        trace: EvalTrace,
         at_ms: u64,
     ) -> Self {
         let request_id = req
@@ -88,12 +90,6 @@ impl AccessDenialRecord {
             .map(|(svc, _)| canonical_service(svc).to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_owned());
-        let trace = reason.trace().cloned().unwrap_or_else(|| EvalTrace {
-            decision: Decision::Deny(DenyReason::new(reason.kind)),
-            deciding_stage: EvalStage::FinalDecision,
-            sources: Vec::new(),
-            truncated: false,
-        });
         let truncated = trace.truncated;
         Self {
             account: principal.namespace().to_owned(),
@@ -104,7 +100,7 @@ impl AccessDenialRecord {
             action: req.action.to_owned(),
             resource: req.resource.to_owned(),
             service,
-            deny_reason: reason.kind,
+            deny_reason,
             trace,
             truncated,
             source_ip: req.source_ip.map(|ip| ip.to_string()),

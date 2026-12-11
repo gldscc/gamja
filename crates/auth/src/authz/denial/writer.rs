@@ -277,8 +277,10 @@ impl DenialWriter {
 
     /// Non-blocking enqueue respecting per-principal rate limit and bounded queue capacity.
     pub fn try_enqueue(&self, record: AccessDenialRecord) -> EnqueueOutcome {
-        let principal_arn = record.principal_arn.clone();
-        self.try_enqueue_with(&principal_arn, || record)
+        if !self.admit_rate(&record.principal_arn) {
+            return EnqueueOutcome::RateLimited;
+        }
+        self.reserve_and_send(|| record)
     }
 
     fn try_enqueue_with(
@@ -286,12 +288,24 @@ impl DenialWriter {
         principal_arn: &str,
         build: impl FnOnce() -> AccessDenialRecord,
     ) -> EnqueueOutcome {
-        if !self.limiter.allow(principal_arn, self.clock.now_secs()) {
+        if !self.admit_rate(principal_arn) {
+            return EnqueueOutcome::RateLimited;
+        }
+        self.reserve_and_send(build)
+    }
+
+    fn admit_rate(&self, principal_arn: &str) -> bool {
+        if self.limiter.allow(principal_arn, self.clock.now_secs()) {
+            true
+        } else {
             self.metrics
                 .rate_limited_total
                 .fetch_add(1, Ordering::Relaxed);
-            return EnqueueOutcome::RateLimited;
+            false
         }
+    }
+
+    fn reserve_and_send(&self, build: impl FnOnce() -> AccessDenialRecord) -> EnqueueOutcome {
         let guard = self.tx.try_read();
         let Some(tx) = guard.as_deref().and_then(Option::as_ref) else {
             self.metrics.dropped_total.fetch_add(1, Ordering::Relaxed);

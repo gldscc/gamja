@@ -163,29 +163,58 @@ impl Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<Decision> {
         let snapshot = self.eval_snapshot(freshness)?;
-        let (mut reason, trace) = match self.prepare_stage4(principal, req, freshness, snapshot)? {
+        match self.prepare_stage4(principal, req, freshness, snapshot)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
-                let mut tracer = Recorder::new();
-                tracer.record_stage(stage, StageOutcome::Denied, detail);
-                let trace = tracer.into_eval_trace(Decision::Deny(DenyReason::new(reason.kind)));
-                (reason, trace)
+                let kind = reason.kind;
+                let build_trace = || {
+                    let mut tracer = Recorder::new();
+                    tracer.record_stage(stage, StageOutcome::Denied, detail);
+                    tracer.into_eval_trace(Decision::Deny(DenyReason::new(kind)))
+                };
+                Ok(self.finalize_deny(principal, req, reason, snapshot.now_ms, build_trace))
             }
             PreparedEval::Policy(effective, lazy, now_secs) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 match evaluate(&effective, &ctx, &mut NoTrace) {
-                    Decision::Allow => return Ok(Decision::Allow),
+                    Decision::Allow => Ok(Decision::Allow),
                     Decision::Deny(reason) => {
-                        let mut tracer = Recorder::new();
-                        let traced = evaluate(&effective, &ctx, &mut tracer);
-                        (reason, tracer.into_eval_trace(traced))
+                        let build_trace = || {
+                            let mut tracer = Recorder::new();
+                            let traced = evaluate(&effective, &ctx, &mut tracer);
+                            tracer.into_eval_trace(traced)
+                        };
+                        Ok(
+                            self.finalize_deny(
+                                principal,
+                                req,
+                                reason,
+                                snapshot.now_ms,
+                                build_trace,
+                            ),
+                        )
                     }
                 }
             }
-        };
-        reason = reason.with_trace(trace);
-        self.denials
-            .record_denial(principal, req, &reason, snapshot.now_ms);
-        Ok(Decision::Deny(reason))
+        }
+    }
+
+    fn finalize_deny(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        reason: DenyReason,
+        at_ms: u64,
+        mut build_trace: impl FnMut() -> EvalTrace,
+    ) -> Decision {
+        if self.denials.record_sink().is_some() {
+            self.denials
+                .record_denial(principal, req, reason.kind, at_ms, build_trace);
+            Decision::Deny(reason)
+        } else {
+            self.denials
+                .emit(principal, req.action, req.resource, &reason);
+            Decision::Deny(reason.with_trace(build_trace()))
+        }
     }
 
     /// Execute the 4-stage pipeline with bounded [`Recorder`] trace (`<= 2_000` statement entries).
