@@ -16,9 +16,11 @@ use crate::{
     },
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PutItemReq,
-    QueryReq, ReturnValues, TableId, TableKey, TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, KeyCondition, MAX_PLATFORM_ITEM_BYTES, PutItemReq, QueryReq,
+    ReturnValues, TableId, TransactWriteAction, TransactWriteReq,
 };
+#[cfg(any(feature = "scim-admin", test))]
+use contracts::table::{KeyScalar, TableKey};
 use model::{ChunkId, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
