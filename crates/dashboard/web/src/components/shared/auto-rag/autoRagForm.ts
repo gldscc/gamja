@@ -46,7 +46,8 @@ export function buildAutoRagPolicyPayload(form: AutoRagFormState): CreateAutoRag
   return {
     policy_id: form.policyId.trim(),
     source_bucket: form.sourceBucket.trim(),
-    prefix_filter: form.prefixFilter.trim(),
+    // Object prefixes are literal, including leading and trailing spaces.
+    prefix_filter: form.prefixFilter,
     target_table: form.targetTable.trim(),
     chunk_tokens: Math.max(16, Number(form.chunkTokens) || 512),
     chunk_overlap: Math.max(0, Number(form.chunkOverlap) || 0),

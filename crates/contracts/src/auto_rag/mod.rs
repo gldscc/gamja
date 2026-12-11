@@ -72,6 +72,79 @@ mod tests {
     use crate::secret::SecretString;
 
     #[test]
+    fn literal_prefix_filters_preserve_spaces_and_reject_controls()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let request = |prefix: &str| {
+            serde_json::from_str::<CreateAutoRagPolicyReq>(
+                &serde_json::json!({
+                    "policy_id": "docs-bm25",
+                    "source_bucket": "knowledge-base",
+                    "target_table": "rag_chunks",
+                    "prefix_filter": prefix,
+                })
+                .to_string(),
+            )
+        };
+
+        for (prefix, matching_key, non_matching_key) in [
+            (" docs/", " docs/file", Some("docs/file")),
+            ("docs/ ", "docs/ file", Some("docs/file")),
+            (
+                "docs and notes/",
+                "docs and notes/readme",
+                Some("docs/readme"),
+            ),
+            ("  ", "  file", Some(" file")),
+            (
+                "\u{a0}docs/\u{3000}",
+                "\u{a0}docs/\u{3000}file",
+                Some("docs/file"),
+            ),
+            ("", "anything", None),
+        ] {
+            let req = request(prefix)?;
+            assert_eq!(req.prefix_filter, prefix);
+            assert_eq!(serde_json::to_value(&req)?["prefix_filter"], prefix);
+            let policy = req.into_policy(0)?;
+            assert_eq!(policy.prefix_filter, prefix);
+            assert!(policy.matches_object("knowledge-base", matching_key));
+            assert!(!policy.matches_object("another-bucket", matching_key));
+            if let Some(key) = non_matching_key {
+                assert!(!policy.matches_object("knowledge-base", key));
+            }
+        }
+
+        for invalid in [
+            "\tdocs/",
+            "docs/\t",
+            "docs/\nnotes",
+            "docs/\r",
+            "docs/\0",
+            "docs/\u{7f}",
+            "docs/\u{85}",
+        ] {
+            let req = request(invalid)?;
+            assert_eq!(req.prefix_filter, invalid);
+            assert!(matches!(
+                req.validate(),
+                Err(model::Error::InvalidArgument(_))
+            ));
+        }
+
+        // The contract's limit counts UTF-8 bytes, not characters.
+        let mut max_prefix = "é".repeat(crate::validation::MAX_OBJECT_KEY_BYTES / 'é'.len_utf8());
+        assert_eq!(max_prefix.len(), crate::validation::MAX_OBJECT_KEY_BYTES);
+        let policy = request(&max_prefix)?.into_policy(0)?;
+        assert!(policy.matches_object("knowledge-base", &max_prefix));
+        max_prefix.push(' ');
+        assert!(matches!(
+            request(&max_prefix)?.validate(),
+            Err(model::Error::InvalidArgument(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn embed_endpoint_ssrf_redaction_and_policy_validation() -> Result<()> {
         let valid = EmbedEndpointConfig {
             endpoint_url: "https://api.example.com/v1/embeddings".into(),

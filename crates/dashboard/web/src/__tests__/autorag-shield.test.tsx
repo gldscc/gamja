@@ -153,6 +153,82 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     ]);
   });
 
+  it.each([' docs/', 'docs/ ', 'docs and notes/', '  ', '\u00a0docs/\u3000', ''])(
+    'serializes literal prefix %j while continuing to trim identifiers',
+    (prefixFilter) => {
+      const payload = buildAutoRagPolicyPayload({
+        ...createInitialAutoRagForm('knowledge-base', []),
+        policyId: ' docs-bm25 ',
+        sourceBucket: ' knowledge-base ',
+        targetTable: ' rag_chunks ',
+        prefixFilter,
+      });
+      expect(payload.prefix_filter).toBe(prefixFilter);
+      expect(JSON.parse(JSON.stringify(payload))).toMatchObject({
+        policy_id: 'docs-bm25',
+        source_bucket: 'knowledge-base',
+        target_table: 'rag_chunks',
+        prefix_filter: prefixFilter,
+      });
+    },
+  );
+
+  it('rejects control characters in the prefix without rewriting them, then saves corrected text', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.upsertAdminAutoRag).mockResolvedValueOnce(
+      makeAutoRagItem('rag-knowledge-base', 'knowledge-base', false),
+    );
+    wrap(<AutoRagPanel scope="admin" csrfToken="csrf-admin" defaultBucket="knowledge-base" />);
+
+    await user.click(await screen.findByRole('button', { name: 'New Auto-RAG Policy' }));
+    const dialog = await screen.findByRole('dialog');
+    const prefix = within(dialog).getByRole('textbox', { name: 'Prefix Filter' });
+    const save = within(dialog).getByRole('button', { name: 'Save Policy' });
+
+    await user.click(prefix);
+    await user.paste('docs/\nnotes');
+    expect(prefix).toHaveValue('docs/\nnotes');
+    expect(prefix).toHaveAttribute('aria-invalid', 'true');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/control characters/);
+    expect(save).toBeDisabled();
+    await user.click(save);
+    expect(api.upsertAdminAutoRag).not.toHaveBeenCalled();
+
+    for (const invalid of [
+      '\tdocs/',
+      'docs/\t',
+      'docs/\u0000notes',
+      'docs/\u007f',
+      'docs/\u0085',
+    ]) {
+      fireEvent.change(prefix, { target: { value: invalid } });
+      expect(prefix).toHaveValue(invalid);
+      expect(prefix).toHaveAttribute('aria-invalid', 'true');
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(/control characters/);
+      expect(save).toBeDisabled();
+    }
+
+    // A direct form submit must not bypass the prefix validation either.
+    const form = prefix.closest('form');
+    expect(form).not.toBeNull();
+    if (!form) throw new Error('Missing policy form');
+    fireEvent.submit(form);
+    expect(api.upsertAdminAutoRag).not.toHaveBeenCalled();
+
+    fireEvent.change(prefix, { target: { value: ' docs/ ' } });
+    expect(prefix).toHaveAttribute('aria-invalid', 'false');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(save).toBeEnabled();
+    await user.click(save);
+    await waitFor(() =>
+      expect(api.upsertAdminAutoRag).toHaveBeenCalledWith(
+        expect.objectContaining({ prefix_filter: ' docs/ ' }),
+        'csrf-admin',
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
   it('creates Hybrid policy with dense embed fields and maps 403/500 save errors without closing sheet', async () => {
     const user = userEvent.setup();
     vi.mocked(api.upsertAdminAutoRag)
@@ -187,7 +263,9 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
     // 403 keeps sheet open
     await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
-    expect(await screen.findByText('Access denied for bucket or target table.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Access denied for bucket or target table.'),
+    ).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
     // 500 keeps sheet open
@@ -238,7 +316,9 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
     // Delete 403 error toast
     await user.click(screen.getByRole('button', { name: 'Delete pol-1' }));
-    expect(await screen.findByText('Access denied for Auto-RAG policy delete.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Access denied for Auto-RAG policy delete.'),
+    ).toBeInTheDocument();
 
     // Move to page 2 -> see pol-6
     await user.click(screen.getByRole('button', { name: 'Next page' }));
@@ -268,7 +348,11 @@ describe('ShieldSection & shieldTypes helpers', () => {
   });
 
   it('parseExemptList deduplicates comma/newline entries, normalizeShieldPolicy fills arrays, and buildShieldGuardedPreview builds previews', () => {
-    expect(parseExemptList(' svc:a, svc:b\nsvc:a ,  , svc:c\n')).toEqual(['svc:a', 'svc:b', 'svc:c']);
+    expect(parseExemptList(' svc:a, svc:b\nsvc:a ,  , svc:c\n')).toEqual([
+      'svc:a',
+      'svc:b',
+      'svc:c',
+    ]);
 
     const normalized = normalizeShieldPolicy({
       ...DEFAULT_SHIELD_POLICY,
