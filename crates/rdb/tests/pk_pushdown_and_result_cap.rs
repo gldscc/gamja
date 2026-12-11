@@ -1118,6 +1118,194 @@ async fn byte_cap_allows_computed_metadata_to_shrink() {
 }
 
 #[tokio::test]
+async fn speculative_lookahead_keeps_fitting_prefix_at_working_memory_ceiling() {
+    let measure = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        measure
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .unwrap();
+    }
+    let shrink_sql = "SELECT CASE WHEN id = 1 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let full = measure
+        .engine
+        .execute_statement(&s, shrink_sql, &[])
+        .await
+        .unwrap();
+    let full_bytes = rdb_query_result_frame_bytes(&full);
+    let cap = Some(RdbResultCap {
+        max_rows: None,
+        max_bytes: Some(full_bytes),
+    });
+
+    // Reversed shallow/deep array with tight max_query_bytes = 256:
+    // row 1 (empty array) costs 88 estimated bytes and fits both budgets;
+    // row 2 (5-level array) raises the estimate to 296 > 256 and exceeds full_bytes.
+    // Speculative lookahead must stop and return the fitting first row with truncated = true.
+    let fix = FourShardFixture::new(
+        RdbConfig {
+            max_query_bytes: 256,
+            ..RdbConfig::default()
+        },
+        32 << 20,
+    );
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    let reversed_sql = "SELECT CASE WHEN id = 2 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let first = fix
+        .engine
+        .execute_statement(&s, &format!("{reversed_sql} LIMIT 1"), &[])
+        .await
+        .unwrap();
+    let result = fix
+        .engine
+        .execute_statement_capped(&s, reversed_sql, &[], cap)
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert_eq!(result.rows, first.rows);
+    assert_eq!(result.columns, first.columns);
+    assert!(rdb_query_result_frame_bytes(&result) <= full_bytes);
+}
+
+#[tokio::test]
+async fn byte_cap_and_working_memory_ceiling_interaction() {
+    let measure = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        measure
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .unwrap();
+    }
+    let shrink_sql = "SELECT CASE WHEN id = 1 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let full = measure
+        .engine
+        .execute_statement(&s, shrink_sql, &[])
+        .await
+        .unwrap();
+    let full_bytes = rdb_query_result_frame_bytes(&full);
+    let tight_cap = Some(RdbResultCap {
+        max_rows: None,
+        max_bytes: Some(full_bytes),
+    });
+
+    // 1. Multi-row tentative suffix: row 2 fits in max_query_bytes (296 <= 350) and is held
+    // speculatively, then row 3 pushes memory to 504 > 350 while still exceeding full_bytes.
+    // Stopping must restore the 1-row fitting prefix and its original column metadata.
+    let fix_multi = FourShardFixture::new(
+        RdbConfig {
+            max_query_bytes: 350,
+            ..RdbConfig::default()
+        },
+        32 << 20,
+    );
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+    ] {
+        fix_multi
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .unwrap();
+    }
+    let multi_sql = "SELECT CASE WHEN id >= 2 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let first = fix_multi
+        .engine
+        .execute_statement(&s, &format!("{multi_sql} LIMIT 1"), &[])
+        .await
+        .unwrap();
+    let multi_res = fix_multi
+        .engine
+        .execute_statement_capped(&s, multi_sql, &[], tight_cap)
+        .await
+        .unwrap();
+    assert!(multi_res.truncated);
+    assert_eq!(multi_res.rows, first.rows);
+    assert_eq!(multi_res.columns, first.columns);
+    assert!(rdb_query_result_frame_bytes(&multi_res) <= full_bytes);
+
+    // 2. When a row actually fits the byte cap (not a tentative suffix) yet crosses
+    // max_query_bytes, the query still fails closed with OutOfMemory.
+    let fix_tight = FourShardFixture::new(
+        RdbConfig {
+            max_query_bytes: 256,
+            ..RdbConfig::default()
+        },
+        32 << 20,
+    );
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        fix_tight
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .unwrap();
+    }
+    let reversed_sql = "SELECT CASE WHEN id = 2 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let generous_cap = Some(RdbResultCap {
+        max_rows: None,
+        max_bytes: Some(1024),
+    });
+    let err = fix_tight
+        .engine
+        .execute_statement_capped(&s, reversed_sql, &[], generous_cap)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+
+    // 3. When the second row shrinks metadata so both rows fit full_bytes, the fitting
+    // 2-row result exceeds max_query_bytes = 256 (OOM) but succeeds at max_query_bytes = 300.
+    let err = fix_tight
+        .engine
+        .execute_statement_capped(&s, shrink_sql, &[], tight_cap)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+
+    let fix_enough = FourShardFixture::new(
+        RdbConfig {
+            max_query_bytes: 300,
+            ..RdbConfig::default()
+        },
+        32 << 20,
+    );
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        fix_enough
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .unwrap();
+    }
+    let ok = fix_enough
+        .engine
+        .execute_statement_capped(&s, shrink_sql, &[], tight_cap)
+        .await
+        .unwrap();
+    assert_eq!(ok, full);
+    assert!(!ok.truncated);
+}
+
+#[tokio::test]
 async fn byte_capped_null_prefix_keeps_declared_bytea_type() {
     let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
     let s = sess();

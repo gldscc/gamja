@@ -76,7 +76,7 @@ impl<'a> CappedProjection<'a> {
         }
     }
 
-    pub(super) fn push_candidate(&mut self, values: Vec<RdbValue>) -> bool {
+    pub(super) fn push_candidate(&mut self, values: Vec<RdbValue>, within_query_mem: bool) -> bool {
         let rows_bytes = self
             .rows_bytes
             .saturating_add(usize::from(!self.rows.is_empty()))
@@ -99,6 +99,13 @@ impl<'a> CappedProjection<'a> {
         let envelope_bytes = columns.as_ref().map_or(self.envelope_bytes, |columns| {
             rdb_query_result_envelope_bytes(columns, &select, self.tx_id)
         });
+        let frame_bytes =
+            rdb_query_result_prefix_frame_bytes(envelope_bytes, rows_bytes, row_count, &select);
+        // Do not hold a tentative suffix past the working-memory ceiling; stop and let
+        // `finish` restore the last fitting prefix with `truncated: true`.
+        if !within_query_mem && frame_bytes.saturating_sub(1) > self.max_bytes {
+            return false;
+        }
         if self.frame_bytes.saturating_sub(1) <= self.max_bytes {
             self.fitting_rows = self.rows.len();
             self.fitting_columns = None;
@@ -109,8 +116,7 @@ impl<'a> CappedProjection<'a> {
         }
         self.envelope_bytes = envelope_bytes;
         self.rows_bytes = rows_bytes;
-        self.frame_bytes =
-            rdb_query_result_prefix_frame_bytes(envelope_bytes, rows_bytes, row_count, &select);
+        self.frame_bytes = frame_bytes;
         self.rows.push(RdbRow { values });
         true
     }

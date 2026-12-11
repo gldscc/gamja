@@ -209,7 +209,8 @@ impl<'a> RowAccumulator<'a> {
             };
             let values = projected.projection.eval_row(&row, &mut ctx)?;
             let bytes = estimate_row_bytes(None, &values);
-            if !projected.push_candidate(values) {
+            let within_query_mem = self.used_bytes.saturating_add(bytes) <= self.max_bytes;
+            if !projected.push_candidate(values, within_query_mem) {
                 self.truncated = true;
                 return Ok(ControlFlow::Break(()));
             }
