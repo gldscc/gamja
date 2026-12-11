@@ -3,7 +3,7 @@
 pub use super::decimal::decimal_add;
 use super::{
     ast::{AttrPath, PathSegment, UpdatePlan, UpdateValueExpr},
-    eval::{apply_projection_refs, resolve_path},
+    eval::{apply_projection, apply_projection_refs, resolve_path},
 };
 use contracts::table::{
     AttributeValue, Item, KeySchema, MAX_ITEM_BYTES, ReturnValues, TableKey, cmp_number_str,
@@ -51,68 +51,47 @@ pub fn apply_update_with_limit(
         None => seed_item_from_key(key, key_schema),
     };
 
-    // Evaluate SET RHS expressions against the pre-mutation view so clauses are order-independent.
-    let mut evaluated_sets = Vec::with_capacity(plan.sets.len());
-    for action in &plan.sets {
-        let new_val = eval_update_value(&action.value, &working, values)?;
-        evaluated_sets.push((&action.path, new_val));
-    }
+    let mutations = plan_mutations(plan, &working, values)?;
+    let mut updated = UpdatedPaths::new(return_values);
+    mutations.apply_map(&mut working, &mut updated)?;
+    validate_item_with_limit(&working, max_item_bytes)?;
 
-    let mut evaluated_adds = Vec::with_capacity(plan.adds.len());
+    let returned = compute_update_return(return_values, current, &working, plan, &updated)?;
+    Ok((working, returned))
+}
+
+fn plan_mutations<'a>(
+    plan: &'a UpdatePlan,
+    preimage: &Item,
+    values: &BTreeMap<String, AttributeValue>,
+) -> Result<MutationTree<'a>> {
+    let mut mutations = MutationTree::default();
+    // All RHS expressions and ADD/DELETE operations read the same preimage.
+    for action in &plan.sets {
+        let value = eval_update_value(&action.value, preimage, values)?;
+        mutations.insert_path(&action.path.0, Mutation::Set(value))?;
+    }
     for action in &plan.adds {
         let delta = values.get(&action.value).ok_or(Error::InvalidArgument(
             "missing :value in ADD action".into(),
         ))?;
-        let next_val = compute_add_value(resolve_path(&working, &action.path), delta)?;
-        evaluated_adds.push((&action.path, next_val));
+        let value = compute_add_value(resolve_path(preimage, &action.path), delta)?;
+        mutations.insert_path(&action.path.0, Mutation::Set(value))?;
     }
-
-    let mut evaluated_deletes = Vec::with_capacity(plan.deletes.len());
     for action in &plan.deletes {
         let subset = values.get(&action.value).ok_or(Error::InvalidArgument(
             "missing :value in DELETE action".into(),
         ))?;
-        let next_val = compute_delete_value(resolve_path(&working, &action.path), subset)?;
-        evaluated_deletes.push((&action.path, next_val));
-    }
-
-    for (path, val) in evaluated_sets {
-        set_at_path(&mut working, path, val)?;
-    }
-    for (path, val) in evaluated_adds {
-        set_at_path(&mut working, path, val)?;
-    }
-    for (path, maybe_val) in evaluated_deletes {
-        match maybe_val {
-            Some(Some(val)) => set_at_path(&mut working, path, val)?,
-            Some(None) => {
-                remove_at_path(&mut working, path)?;
-            }
+        match compute_delete_value(resolve_path(preimage, &action.path), subset)? {
+            Some(Some(value)) => mutations.insert_path(&action.path.0, Mutation::Set(value))?,
+            Some(None) => mutations.insert_path(&action.path.0, Mutation::Remove)?,
             None => {}
         }
     }
-
-    // Apply list removals in descending index order so earlier indices do not shift later ones.
-    let mut removes: Vec<&AttrPath> = plan.removes.iter().collect();
-    removes.sort_by(|a, b| {
-        let ia = match a.0.last() {
-            Some(PathSegment::Index(i)) => *i,
-            _ => 0,
-        };
-        let ib = match b.0.last() {
-            Some(PathSegment::Index(i)) => *i,
-            _ => 0,
-        };
-        ib.cmp(&ia)
-    });
-    for path in removes {
-        remove_at_path(&mut working, path)?;
+    for path in &plan.removes {
+        mutations.insert_path(&path.0, Mutation::Remove)?;
     }
-
-    validate_item_with_limit(&working, max_item_bytes)?;
-
-    let returned = compute_update_return(return_values, current, &working, plan)?;
-    Ok((working, returned))
+    Ok(mutations)
 }
 
 /// Computes `ReturnValues` for `PutItem` or `DeleteItem`.
@@ -136,33 +115,21 @@ fn compute_update_return(
     old_item: Option<&Item>,
     new_item: &Item,
     plan: &UpdatePlan,
+    updated: &UpdatedPaths,
 ) -> Result<Option<Item>> {
-    match return_values {
-        ReturnValues::None => Ok(None),
-        ReturnValues::AllOld => Ok(old_item.cloned()),
-        ReturnValues::AllNew => Ok(Some(new_item.clone())),
+    let projected = match return_values {
+        ReturnValues::None => return Ok(None),
+        ReturnValues::AllOld => return Ok(old_item.cloned()),
+        ReturnValues::AllNew => return Ok(Some(new_item.clone())),
         ReturnValues::UpdatedOld => {
             let Some(old) = old_item else {
                 return Ok(None);
             };
-            let paths = updated_paths(plan);
-            let projected = apply_projection_refs(old, &paths)?;
-            Ok(if projected.is_empty() {
-                None
-            } else {
-                Some(projected)
-            })
+            apply_projection_refs(old, &updated_paths(plan))?
         }
-        ReturnValues::UpdatedNew => {
-            let paths = updated_paths(plan);
-            let projected = apply_projection_refs(new_item, &paths)?;
-            Ok(if projected.is_empty() {
-                None
-            } else {
-                Some(projected)
-            })
-        }
-    }
+        ReturnValues::UpdatedNew => apply_projection(new_item, &updated.resolved)?,
+    };
+    Ok((!projected.is_empty()).then_some(projected))
 }
 
 fn updated_paths(plan: &UpdatePlan) -> Vec<&AttrPath> {
@@ -405,114 +372,208 @@ fn compute_delete_value(
     }
 }
 
-fn set_at_path(item: &mut Item, path: &AttrPath, val: AttributeValue) -> Result<()> {
-    let Some((first, rest)) = path.0.split_first() else {
-        return Err(Error::InvalidArgument("empty update path".into()));
-    };
-    let PathSegment::Attr(name) = first else {
-        return Err(Error::InvalidArgument(
-            "update path must start with attribute".into(),
-        ));
-    };
-    if rest.is_empty() {
-        if let Some(slot) = item.get_mut(name) {
-            *slot = val;
-        } else {
-            item.insert(name.clone(), val);
-        }
-        return Ok(());
-    }
-    let child = item.get_mut(name).ok_or(Error::InvalidArgument(
-        "document path provided in update expression is invalid for update".into(),
-    ))?;
-    set_nested(child, rest, val)
+/// Mutations keyed by their original document paths. Compiled update paths are disjoint.
+#[derive(Default)]
+struct MutationTree<'a> {
+    attrs: BTreeMap<&'a str, Mutation<'a>>,
+    indices: BTreeMap<usize, Mutation<'a>>,
 }
 
-fn set_nested(
-    cur: &mut AttributeValue,
-    segments: &[PathSegment],
-    val: AttributeValue,
-) -> Result<()> {
-    let Some((first, rest)) = segments.split_first() else {
-        return Ok(());
-    };
-    match (cur, first) {
-        (AttributeValue::M(map), PathSegment::Attr(name)) => {
-            if rest.is_empty() {
-                if let Some(slot) = map.get_mut(name) {
-                    *slot = val;
-                } else {
-                    map.insert(name.clone(), val);
+enum Mutation<'a> {
+    Set(AttributeValue),
+    Remove,
+    Nested(MutationTree<'a>),
+}
+
+impl<'a> MutationTree<'a> {
+    fn insert_path(&mut self, segments: &'a [PathSegment], mutation: Mutation<'a>) -> Result<()> {
+        let removing = matches!(mutation, Mutation::Remove);
+        match segments.first() {
+            Some(PathSegment::Attr(_)) => self.insert(segments, mutation),
+            Some(PathSegment::Index(_)) if removing => {
+                return Err(Error::InvalidArgument(
+                    "remove path must start with attribute".into(),
+                ));
+            }
+            Some(PathSegment::Index(_)) => {
+                return Err(Error::InvalidArgument(
+                    "update path must start with attribute".into(),
+                ));
+            }
+            None if !removing => return Err(Error::InvalidArgument("empty update path".into())),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, segments: &'a [PathSegment], mutation: Mutation<'a>) {
+        let Some((first, rest)) = segments.split_first() else {
+            return;
+        };
+        let slot = match first {
+            PathSegment::Attr(name) => self.attrs.entry(name).or_insert_with(Mutation::nested),
+            PathSegment::Index(index) => {
+                self.indices.entry(*index).or_insert_with(Mutation::nested)
+            }
+        };
+        if rest.is_empty() {
+            *slot = mutation;
+        } else if let Mutation::Nested(children) = slot {
+            children.insert(rest, mutation);
+        }
+    }
+
+    fn mutations(&self) -> impl Iterator<Item = &Mutation<'a>> {
+        self.attrs.values().chain(self.indices.values())
+    }
+
+    fn apply_nested(
+        self,
+        value: Option<&mut AttributeValue>,
+        updated: &mut UpdatedPaths,
+    ) -> Result<()> {
+        match value {
+            Some(AttributeValue::M(map)) => self.apply_map(map, updated),
+            Some(AttributeValue::L(list)) => self.apply_list(list, updated),
+            _ => require_removals(self.mutations()),
+        }
+    }
+
+    fn apply_map(self, map: &mut Item, updated: &mut UpdatedPaths) -> Result<()> {
+        require_removals(self.indices.values())?;
+        for (name, mutation) in self.attrs {
+            match mutation {
+                Mutation::Set(value) => {
+                    if let Some(slot) = map.get_mut(name) {
+                        *slot = value;
+                    } else {
+                        map.insert(name.to_owned(), value);
+                    }
+                    updated.record(|| PathSegment::Attr(name.to_owned()));
                 }
-                Ok(())
-            } else {
-                let next = map.get_mut(name).ok_or(Error::InvalidArgument(
-                    "document path provided in update expression is invalid for update".into(),
-                ))?;
-                set_nested(next, rest, val)
+                Mutation::Remove => {
+                    map.remove(name);
+                }
+                Mutation::Nested(children) => {
+                    updated.at(
+                        || PathSegment::Attr(name.to_owned()),
+                        |updated| children.apply_nested(map.get_mut(name), updated),
+                    )?;
+                }
             }
         }
-        (AttributeValue::L(list), PathSegment::Index(idx)) => {
-            if rest.is_empty() {
-                if *idx < list.len() {
-                    list[*idx] = val;
-                } else {
-                    list.push(val);
+        Ok(())
+    }
+
+    fn apply_list(self, list: &mut Vec<AttributeValue>, updated: &mut UpdatedPaths) -> Result<()> {
+        require_removals(self.attrs.values())?;
+        let original_len = list.len();
+        let mut removed = Vec::new();
+        for (index, mutation) in self.indices {
+            let existing = index < original_len;
+            // Appends are ordered by requested index. Removals shift the final paths,
+            // but compaction waits until all original elements have been visited.
+            let final_index = if existing { index } else { list.len() } - removed.len();
+            match mutation {
+                Mutation::Set(value) => {
+                    if existing {
+                        list[index] = value;
+                    } else {
+                        list.push(value);
+                    }
+                    updated.record(|| PathSegment::Index(final_index));
                 }
-                Ok(())
-            } else {
-                let next = list.get_mut(*idx).ok_or(Error::InvalidArgument(
-                    "list index out of bounds in update path".into(),
-                ))?;
-                set_nested(next, rest, val)
+                Mutation::Remove => {
+                    if existing {
+                        removed.push(index);
+                    }
+                }
+                Mutation::Nested(children) => {
+                    if !existing && children.mutations().any(Mutation::writes_value) {
+                        return Err(Error::InvalidArgument(
+                            "list index out of bounds in update path".into(),
+                        ));
+                    }
+                    if existing {
+                        updated.at(
+                            || PathSegment::Index(final_index),
+                            |updated| children.apply_nested(list.get_mut(index), updated),
+                        )?;
+                    }
+                }
             }
         }
-        _ => Err(Error::InvalidArgument(
+        if !removed.is_empty() {
+            let mut removed = removed.into_iter().peekable();
+            let mut index = 0;
+            list.retain(|_| {
+                let keep = removed.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Mutation<'_> {
+    fn nested() -> Self {
+        Self::Nested(MutationTree::default())
+    }
+
+    fn writes_value(&self) -> bool {
+        match self {
+            Self::Set(_) => true,
+            Self::Remove => false,
+            Self::Nested(children) => children.mutations().any(Self::writes_value),
+        }
+    }
+}
+
+fn require_removals<'a>(mut mutations: impl Iterator<Item = &'a Mutation<'a>>) -> Result<()> {
+    if mutations.any(Mutation::writes_value) {
+        return Err(Error::InvalidArgument(
             "document path provided in update expression is invalid for update".into(),
-        )),
-    }
-}
-
-fn remove_at_path(item: &mut Item, path: &AttrPath) -> Result<()> {
-    let Some((first, rest)) = path.0.split_first() else {
-        return Ok(());
-    };
-    let PathSegment::Attr(name) = first else {
-        return Err(Error::InvalidArgument(
-            "remove path must start with attribute".into(),
         ));
-    };
-    if rest.is_empty() {
-        item.remove(name);
-        return Ok(());
-    }
-    if let Some(child) = item.get_mut(name) {
-        remove_nested(child, rest);
     }
     Ok(())
 }
 
-fn remove_nested(cur: &mut AttributeValue, segments: &[PathSegment]) {
-    let Some((first, rest)) = segments.split_first() else {
-        return;
-    };
-    match (cur, first) {
-        (AttributeValue::M(map), PathSegment::Attr(name)) => {
-            if rest.is_empty() {
-                map.remove(name);
-            } else if let Some(next) = map.get_mut(name) {
-                remove_nested(next, rest);
-            }
+struct UpdatedPaths {
+    enabled: bool,
+    current: Vec<PathSegment>,
+    resolved: Vec<AttrPath>,
+}
+
+impl UpdatedPaths {
+    fn new(return_values: ReturnValues) -> Self {
+        Self {
+            enabled: return_values == ReturnValues::UpdatedNew,
+            current: Vec::new(),
+            resolved: Vec::new(),
         }
-        (AttributeValue::L(list), PathSegment::Index(idx)) => {
-            if rest.is_empty() {
-                if *idx < list.len() {
-                    list.remove(*idx);
-                }
-            } else if let Some(next) = list.get_mut(*idx) {
-                remove_nested(next, rest);
-            }
+    }
+
+    fn at(
+        &mut self,
+        segment: impl FnOnce() -> PathSegment,
+        apply: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if !self.enabled {
+            return apply(self);
         }
-        _ => {}
+        self.current.push(segment());
+        let result = apply(self);
+        self.current.pop();
+        result
+    }
+
+    fn record(&mut self, segment: impl FnOnce() -> PathSegment) {
+        if self.enabled {
+            let mut path = Vec::with_capacity(self.current.len() + 1);
+            path.extend_from_slice(&self.current);
+            path.push(segment());
+            self.resolved.push(AttrPath(path));
+        }
     }
 }
