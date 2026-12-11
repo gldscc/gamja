@@ -694,6 +694,12 @@ export const ko = {
   'branches.col_sizes': '크기',
   'branches.merge_desc': '오버레이 델타를 대상 브랜치에 원자적으로 병합합니다.',
   'branches.merge_target': '병합 대상 브랜치',
+  'branches.merge_not_committed':
+    '{source}에서 {target}(으)로의 병합이 커밋되지 않았습니다. 다른 대상이나 전략을 선택하고 다시 시도하세요.',
+  'branches.merge_conflicts': '병합 충돌 ({count}개)',
+  'branches.col_source_size': '원본 크기',
+  'branches.col_target_size': '대상 크기',
+  'branches.col_reason': '이유',
   'branches.delete_branch_label': '브랜치 {id} 삭제',
   'branches.pagination': '브랜치 페이지 이동',
   'branches.scope_filter': '브랜치 범위 필터',
