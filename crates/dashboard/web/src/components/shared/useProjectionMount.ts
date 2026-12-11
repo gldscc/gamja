@@ -26,8 +26,10 @@ function projectionTarget(source: ProjectionSource): string {
   return source.kind === 's3_bucket' ? source.bucket : source.repository;
 }
 
-function affectedProjectionKeys(source: ProjectionSource): string[] {
-  return [projectionKey(source.kind, ''), projectionKey(source.kind, projectionTarget(source))];
+function affectsProjectionKey(source: ProjectionSource) {
+  const all = projectionKey(source.kind, '');
+  const target = projectionKey(source.kind, projectionTarget(source));
+  return (key: string | undefined) => key === all || key === target;
 }
 
 function sanitizeId(raw: string): string {
@@ -140,7 +142,7 @@ export function useProjectionMount({
         'success',
       );
       if (projections.scope.isCurrent()) onMountOpenChange(false);
-      await projections.scope.invalidate(affectedProjectionKeys(source));
+      await projections.scope.invalidate(affectsProjectionKey(source));
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
         toast(t('projections.toast_source_denied'), 'error');
@@ -161,7 +163,7 @@ export function useProjectionMount({
     try {
       await deleteUserProjection(id, csrfToken);
       toast(t('projections.toast_unmounted', { id }), 'success');
-      await projections.scope.invalidate(affectedProjectionKeys(projection.source));
+      await projections.scope.invalidate(affectsProjectionKey(projection.source));
     } catch (err) {
       toast(
         err instanceof ApiError && err.status === 403

@@ -10,9 +10,9 @@ export interface ResourceScope {
   /**
    * A successful server mutation can invalidate its affected identity even after
    * A -> B -> A. Reload the active generation, never the retired callback's load.
-   * Without explicit keys, invalidate the identity captured by this scope.
+   * Without a matcher, invalidate the identity captured by this scope.
    */
-  invalidate: (affectedKeys?: readonly (string | undefined)[]) => Promise<void>;
+  invalidate: (affectsKey?: (key: string | undefined) => boolean) => Promise<void>;
 }
 
 export interface Resource<T> {
@@ -84,9 +84,9 @@ export function useResource<T>(
   const resourceScope = React.useMemo<ResourceScope>(
     () => ({
       isCurrent: () => committed.current?.scope === scope,
-      invalidate: async (affectedKeys = [scope.key]) => {
+      invalidate: async (affectsKey = (key) => key === scope.key) => {
         const active = committed.current;
-        if (active && affectedKeys.includes(active.scope.key)) await active.reload();
+        if (active && affectsKey(active.scope.key)) await active.reload();
       },
     }),
     [scope],

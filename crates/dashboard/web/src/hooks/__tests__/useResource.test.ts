@@ -193,6 +193,31 @@ describe('useResource', () => {
     expect(load).toHaveBeenCalledTimes(4);
   });
 
+  it('matches the committed identity when an affected key is not known at submission', async () => {
+    const load = vi.fn(async (key: string) => key);
+    const { result, rerender, unmount } = renderHook(
+      ({ key }) => useResource(() => load(key), [], { key }),
+      { initialProps: { key: 'user:A' } },
+    );
+    await waitFor(() => expect(result.current.data).toBe('user:A'));
+    const submission = result.current.scope;
+    const affectsKey = (key: string | undefined) => key?.startsWith('user:') ?? false;
+
+    rerender({ key: 'user:B' });
+    await waitFor(() => expect(result.current.data).toBe('user:B'));
+    await act(() => submission.invalidate(affectsKey));
+    expect(load.mock.calls).toEqual([['user:A'], ['user:B'], ['user:B']]);
+
+    rerender({ key: 'admin:B' });
+    await waitFor(() => expect(result.current.data).toBe('admin:B'));
+    await act(() => submission.invalidate(affectsKey));
+    expect(load).toHaveBeenCalledTimes(4);
+
+    unmount();
+    await submission.invalidate(affectsKey);
+    expect(load).toHaveBeenCalledTimes(4);
+  });
+
   it('does not update state after unmount', async () => {
     const pending = deferred<string>();
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);

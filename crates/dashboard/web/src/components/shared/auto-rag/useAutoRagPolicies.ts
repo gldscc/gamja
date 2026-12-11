@@ -15,18 +15,24 @@ import {
 import { t } from '@/lib/i18n';
 import type { CreateAutoRagPolicyRequest } from '@/lib/types';
 
-function policyKey(scope: 'user' | 'admin', bucket: string | null): string {
-  return JSON.stringify([scope, bucket]);
+function policyScopeKey(scope: 'user' | 'admin'): string {
+  return `${scope}:`;
 }
 
-function affectedPolicyKeys(
-  scope: 'user' | 'admin',
-  bucket: string,
-  previousBucket?: string,
-): string[] {
-  const keys = [policyKey(scope, null), policyKey(scope, bucket)];
-  if (previousBucket && previousBucket !== bucket) keys.push(policyKey(scope, previousBucket));
-  return keys;
+function policyKey(scope: 'user' | 'admin', bucket: string | null): string {
+  return policyScopeKey(scope) + JSON.stringify(bucket);
+}
+
+function affectsPolicyKey(scope: 'user' | 'admin', buckets?: readonly string[]) {
+  if (!buckets) {
+    const prefix = policyScopeKey(scope);
+    return (key: string | undefined) => key?.startsWith(prefix) ?? false;
+  }
+  const keys = new Set([
+    policyKey(scope, null),
+    ...buckets.map((bucket) => policyKey(scope, bucket)),
+  ]);
+  return (key: string | undefined) => key !== undefined && keys.has(key);
 }
 
 export function useAutoRagPolicies({
@@ -54,7 +60,16 @@ export function useAutoRagPolicies({
   const savePolicy = React.useCallback(
     async (payload: CreateAutoRagPolicyRequest): Promise<boolean> => {
       if (busy) return false;
-      const previous = rows?.find((row) => row.policy.policy_id === payload.policy_id);
+      // Upsert identifies policies by ID, not bucket. A missing row in a filtered,
+      // pending or stale snapshot cannot establish that the previous bucket is
+      // unaffected. In that case every bucket in this API scope may be affected.
+      const snapshotReady = policies.status === 'ready' && !policies.refreshing;
+      const previous = snapshotReady
+        ? rows?.find((row) => row.policy.policy_id === payload.policy_id)
+        : undefined;
+      const affectedBuckets = previous
+        ? [payload.source_bucket, previous.policy.source_bucket]
+        : undefined;
       setBusy(true);
       try {
         if (scope === 'admin') {
@@ -63,9 +78,7 @@ export function useAutoRagPolicies({
           await upsertUserAutoRag(payload, csrfToken);
         }
         toast(t('autorag.toast_saved', { id: payload.policy_id }), 'success');
-        await resourceScope.invalidate(
-          affectedPolicyKeys(scope, payload.source_bucket, previous?.policy.source_bucket),
-        );
+        await resourceScope.invalidate(affectsPolicyKey(scope, affectedBuckets));
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 403) {
@@ -83,7 +96,7 @@ export function useAutoRagPolicies({
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, resourceScope, rows],
+    [busy, scope, csrfToken, toast, resourceScope, rows, policies.status, policies.refreshing],
   );
 
   const deletePolicy = React.useCallback(
@@ -98,7 +111,7 @@ export function useAutoRagPolicies({
           await deleteUserAutoRag(id, csrfToken);
         }
         toast(t('autorag.toast_deleted', { id }), 'success');
-        await resourceScope.invalidate(affectedPolicyKeys(scope, policy.source_bucket));
+        await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
         toast(
           err instanceof ApiError && err.status === 403
@@ -124,7 +137,7 @@ export function useAutoRagPolicies({
             ? await replayAdminAutoRagDlq(id, csrfToken)
             : await replayUserAutoRagDlq(id, csrfToken);
         toast(t('autorag.toast_replayed', { n: res.recovered, id }), 'success');
-        await resourceScope.invalidate(affectedPolicyKeys(scope, policy.source_bucket));
+        await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
         toast(
           err instanceof ApiError
