@@ -14,7 +14,7 @@ use crate::{
 };
 use branch::{
     BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
-    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, MAX_BRANCH_DEPTH,
+    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, MAX_BRANCH_DEPTH, PruneOwner,
     codec::{State, decode_ref, encode_ref},
     keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
@@ -395,24 +395,34 @@ impl BranchStore {
         Ok(())
     }
 
-    /// Atomically prune `\x82branch_hist/` and `\x82branch_hgen/` entries with
-    /// `write_gen <= max_gen_inclusive` (or all retained history when `None`).
+    /// Atomically prune Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries with
+    /// `write_gen <= max_gen_inclusive` (or all retained Pool history when `None`).
+    ///
+    /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
+    /// history untouched for their respective owners.
     pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         let _catalog_guard = lock_catalog();
         branch::prune_history_through_with(
             &self.store,
+            PruneOwner::Pool,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH,
             |keys_to_del| self.commit_delete_keys(keys_to_del),
         )
     }
 
-    /// Atomically prune unpinned `\x82branch_hist/` and `\x82branch_hgen/` entries.
+    /// Atomically prune unpinned Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries.
+    ///
+    /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
+    /// history untouched for their respective owners.
     pub fn prune_unpinned_history(&self) -> Result<usize> {
         let _catalog_guard = lock_catalog();
-        branch::prune_unpinned_history_with(&self.store, DEFAULT_PRUNE_BATCH, |keys_to_del| {
-            self.commit_delete_keys(keys_to_del)
-        })
+        branch::prune_unpinned_history_with(
+            &self.store,
+            PruneOwner::Pool,
+            DEFAULT_PRUNE_BATCH,
+            |keys_to_del| self.commit_delete_keys(keys_to_del),
+        )
     }
 
     fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {

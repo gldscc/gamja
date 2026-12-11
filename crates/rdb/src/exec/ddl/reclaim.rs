@@ -301,7 +301,9 @@ fn delete_main_prefix_and_toast(
     hist_prefix.extend_from_slice(bkeys::HIST);
     hist_prefix.extend_from_slice(prefix);
     let hist_page_limit = (store.limits().max_write_operations / 2).clamp(1, RECLAIM_BATCH_LIMIT);
+    let hist_lock = branch::history_maintenance_lock(store);
     loop {
+        let hist_guard = hist_lock.lock();
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         if !snap.may_contain_prefix(&hist_prefix) {
             break;
@@ -338,6 +340,7 @@ fn delete_main_prefix_and_toast(
             .collect();
         commit_rdb_kv_ops_durable(store, durability, 0, &ops)
             .map_err(RdbError::from_model_error)?;
+        drop(hist_guard);
         if !freed_toast.is_empty() {
             let _ = slab.release_batch(&freed_toast);
         }

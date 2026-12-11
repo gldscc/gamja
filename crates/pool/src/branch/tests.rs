@@ -2408,3 +2408,55 @@ fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Resu
     assert_eq!(drift.keys[0].change, branch::keys::HistoryChangeKind::Put);
     Ok(())
 }
+
+#[test]
+fn branch_store_prune_scopes_to_pool_and_preserves_rdb_and_table_history() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("branch-owner-scope.img"), 64 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let b1 = BranchId::parse("feature/shared-shard")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b1.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+    branches.put_main(b"ns1/pool-a", b"v1")?;
+    branches.put_main(b"ns1/pool-b", b"v2")?;
+
+    // Seed RDB-owned and Table-owned history pairs on the same shared shard store.
+    let rdb_key = b"\x83rdb/r\x00\x00\x00\x01\x00\x00\x00\x01pk1";
+    let tbl_key = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k1";
+    let (rdb_hk, rdb_hgk) = branch::keys::branch_hist_pair_keys(rdb_key, 100)?;
+    let (tbl_hk, tbl_hgk) = branch::keys::branch_hist_pair_keys(tbl_key, 101)?;
+    let rdb_preimage = branch::keys::encode_live_value(b"rdb-row-with-toast-ptr")?;
+    let tbl_preimage = branch::keys::encode_live_value(b"tbl-row-preimage")?;
+    store.commit_kv_ops(
+        &[
+            volume::KvOp::Put(&rdb_hk, &rdb_preimage),
+            volume::KvOp::Put(&rdb_hgk, &branch::keys::HistoryChangeKind::Put.encode()),
+            volume::KvOp::Put(&tbl_hk, &tbl_preimage),
+            volume::KvOp::Put(&tbl_hgk, &branch::keys::HistoryChangeKind::Put.encode()),
+        ],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+
+    // Drop the branch pin and run Pool GC (`prune_unpinned_history` and `prune_history_through`).
+    branches.delete_branch(&DeleteBranchReq { branch_id: b1 })?;
+    let pruned_unpinned = branches.prune_unpinned_history()?;
+    assert_eq!(pruned_unpinned, 2, "only Pool-owned history may be pruned");
+    assert_eq!(branches.prune_history_through(None)?, 0);
+
+    // RDB and Table pre-images + index keys remain intact for their respective owners.
+    let snap = store.snapshot()?;
+    assert_eq!(
+        snap.get(&rdb_hk)?.as_deref(),
+        Some(rdb_preimage.as_slice()),
+        "Pool GC must never delete RDB pre-images carrying TOAST pointers"
+    );
+    assert!(snap.get(&rdb_hgk)?.is_some());
+    assert_eq!(snap.get(&tbl_hk)?.as_deref(), Some(tbl_preimage.as_slice()));
+    assert!(snap.get(&tbl_hgk)?.is_some());
+    Ok(())
+}

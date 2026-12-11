@@ -345,15 +345,7 @@ fn delete_overlay_prefix_with_toast(
 
 /// Find the lowest active `\x82branch_pin/` generation in `snap`, or `None` if zero pins exist.
 pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
-    if !snap.may_contain_prefix(bkeys::PIN) {
-        return Ok(None);
-    }
-    let page = snap.scan_prefix(bkeys::PIN, None, 1)?;
-    let Some((first_key, _)) = page.entries.first() else {
-        return Ok(None);
-    };
-    let (min_gen, _) = bkeys::decode_branch_pin_key(first_key)?;
-    Ok(Some(min_gen))
+    branch::min_active_pin_generation(snap)
 }
 
 /// Replay and delete all durable slab release intents persisted in an RDB shard `Store`.
@@ -398,6 +390,9 @@ pub fn drain_rdb_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<u
 
 /// Prune unreferenced `\x82branch_hist/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
 /// (or all RDB history entries when zero branch pins remain) and release their retained TOAST extents.
+///
+/// Serialized per-store with `branch::history_maintenance_lock` so concurrent history-index
+/// backfill cannot re-index a pre-image deleted by RDB GC.
 pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
     let _ = drain_rdb_release_intents(store, slab)?;
     let mut rdb_hist_prefix = Vec::with_capacity(bkeys::HIST.len() + RDB_NS_PREFIX.len());
@@ -406,13 +401,16 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
 
     let page_limit =
         (store.limits().max_write_operations.saturating_sub(2) / 2).clamp(1, DELETE_BATCH_LIMIT);
+    let hist_lock = branch::history_maintenance_lock(store);
     let mut total_pruned = 0usize;
     let mut cursor: Option<Vec<u8>> = None;
     loop {
+        let hist_guard = hist_lock.lock();
         let snap = store.snapshot()?;
         let min_pin = min_active_pin_generation(&snap)?;
         if !snap.may_contain_prefix(&rdb_hist_prefix) {
             drop(snap);
+            drop(hist_guard);
             if min_pin.is_none() {
                 prune_branch_ts_if_no_history(store)?;
             }
@@ -422,6 +420,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
         if page.entries.is_empty() {
             drop(page);
             drop(snap);
+            drop(hist_guard);
             if min_pin.is_none() {
                 prune_branch_ts_if_no_history(store)?;
             }
@@ -452,6 +451,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
         drop(page);
         drop(snap);
 
+        let mut has_intent = false;
         if !del_keys.is_empty() {
             let intent = if !freed_toast.is_empty() {
                 contracts::slab::release_intent::build_release_intent_entry(
@@ -462,8 +462,9 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
             } else {
                 None
             };
+            has_intent = intent.is_some();
             let mut ops: Vec<KvOp<'_>> =
-                Vec::with_capacity(del_keys.len() + usize::from(intent.is_some()));
+                Vec::with_capacity(del_keys.len() + usize::from(has_intent));
             for k in &del_keys {
                 ops.push(KvOp::Delete(k.as_slice()));
             }
@@ -471,10 +472,11 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
                 ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
             }
             store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
-            if intent.is_some() {
-                let _ = drain_rdb_release_intents(store, slab)?;
-            }
             total_pruned += pruned_in_page;
+        }
+        drop(hist_guard);
+        if has_intent {
+            let _ = drain_rdb_release_intents(store, slab)?;
         }
         cursor = next_cursor;
         if page_len < page_limit {
@@ -488,18 +490,18 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
 }
 
 fn prune_branch_ts_if_no_history(store: &Store) -> Result<()> {
-    let snap = store.snapshot()?;
-    if min_active_pin_generation(&snap)?.is_some() {
-        return Ok(());
-    }
-    if snap.may_contain_prefix(bkeys::HIST)
-        && !snap.scan_prefix(bkeys::HIST, None, 1)?.entries.is_empty()
-    {
-        return Ok(());
-    }
-    drop(snap);
+    let hist_lock = branch::history_maintenance_lock(store);
     loop {
+        let _hist_guard = hist_lock.lock();
         let snap = store.snapshot()?;
+        if min_active_pin_generation(&snap)?.is_some() {
+            return Ok(());
+        }
+        if snap.may_contain_prefix(bkeys::HIST)
+            && !snap.scan_prefix(bkeys::HIST, None, 1)?.entries.is_empty()
+        {
+            return Ok(());
+        }
         if !snap.may_contain_prefix(bkeys::TS) {
             break;
         }

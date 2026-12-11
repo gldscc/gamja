@@ -417,7 +417,8 @@ fn ac2_property_changed_since_matches_full_hist_scan_across_random_histories() {
             // Periodically run partial GC on older generations to test post-GC consistency.
             if step % 9 == 0 {
                 let cutoff = (rng.gen_range(step) as u64).max(1);
-                prune_history_through(&store, Some(cutoff)).expect("prune_history_through");
+                prune_history_through(&store, PruneOwner::Pool, Some(cutoff))
+                    .expect("prune_history_through");
                 expected_changes.retain(|(g, _), _| *g > cutoff);
                 assert_hist_and_hist_gen_exact_bijection(&store);
             }
@@ -528,7 +529,7 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
 
     // Inject a commit failure on the 2nd GC batch to prove partial GC keeps exact 1:1 parity.
     let mut batch_no = 0usize;
-    let partial_err = prune_unpinned_history_with(&store, 5, |del_keys| {
+    let partial_err = prune_unpinned_history_with(&store, PruneOwner::Pool, 5, |del_keys| {
         batch_no += 1;
         if batch_no == 2 {
             return Err(Error::OutcomeUnknown("injected GC crash".into()));
@@ -545,7 +546,7 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
     assert_eq!(scan_all_prefix(&store, keys::HIST_GEN).len(), 15);
 
     // Finish unpinned GC through min active pin (gen 12).
-    let pruned_rest = prune_unpinned_history(&store).unwrap();
+    let pruned_rest = prune_unpinned_history(&store, PruneOwner::Pool).unwrap();
     assert_eq!(pruned_rest, 7);
     assert_hist_and_hist_gen_exact_bijection(&store);
     assert_eq!(scan_all_prefix(&store, keys::HIST).len(), 8);
@@ -561,7 +562,7 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
     store
         .commit_kv_ops(&[KvOp::Delete(&pin_key)], DEFAULT_KV_COMMIT_TIMEOUT)
         .unwrap();
-    let pruned_all = prune_unpinned_history(&store).unwrap();
+    let pruned_all = prune_unpinned_history(&store, PruneOwner::Pool).unwrap();
     assert_eq!(pruned_all, 8);
     assert_eq!(scan_all_prefix(&store, keys::HIST).len(), 0);
     assert_eq!(scan_all_prefix(&store, keys::HIST_GEN).len(), 0);
@@ -623,7 +624,7 @@ fn ac5_resumable_backfill_matches_fresh_writer_and_fails_closed_until_ready() {
     let err = changed_since(&snap, None, 0, None, 10).unwrap_err();
     assert!(is_branch_history_index_pending(&err));
     assert!(err.is_backpressure());
-    let prune_err = plan_prune_history_batch(&snap, None, 10).unwrap_err();
+    let prune_err = plan_prune_history_batch(&snap, PruneOwner::Pool, None, 10).unwrap_err();
     assert!(is_branch_history_index_pending(&prune_err));
     drop(snap);
 
@@ -705,4 +706,173 @@ fn ac5_resumable_backfill_matches_fresh_writer_and_fails_closed_until_ready() {
         collect_all_changes(&legacy_store, None, 0, 5),
         collect_all_changes(&fresh_store, None, 0, 5)
     );
+}
+
+#[test]
+fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() {
+    let (_dir_fresh, fresh_store) = temp_store("nul-fresh.img", 16 << 20);
+    let (_dir_legacy_1, legacy_store_1) = temp_store("nul-legacy-b1.img", 16 << 20);
+    let (_dir_legacy_2, legacy_store_2) = temp_store("nul-legacy-b2.img", 16 << 20);
+
+    let short_k = b"k".as_slice();
+    // Longer keys containing `\0` that sort strictly between `hist(b"k", 1)` and `hist(b"k", 5)`:
+    // `hist(b"k", 1)` = `...k\0 00..01`, `hist(b"k", 5)` = `...k\0 00..05`.
+    let nul_same_gen = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x01".as_slice();
+    let nul_mid_a = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x02".as_slice();
+    let nul_mid_b = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x02extra".as_slice();
+    let nul_high = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x04".as_slice();
+    let nul_max_prefix = b"k\x00\xff\xff\xff\xff\xff\xff\xff\xff".as_slice();
+
+    // Confirm physical B-tree ordering interleaves these raw keys between two versions of `short_k`.
+    let hk_short_1 = keys::branch_hist_key(short_k, 1).unwrap();
+    let hk_short_5 = keys::branch_hist_key(short_k, 5).unwrap();
+    let hk_interleaved = keys::branch_hist_key(nul_mid_a, 3).unwrap();
+    assert!(hk_short_1 < hk_interleaved && hk_interleaved < hk_short_5);
+
+    let short_m = b"m".as_slice();
+    let m_interleaved = b"m\x00\x00\x00\x00\x00\x00\x00\x00\x0b".as_slice();
+
+    type ScriptOp<'a> = (u64, &'a [u8], Option<&'a [u8]>);
+    let script: &[ScriptOp<'_>] = &[
+        (1, short_k, Some(b"short-v1")),      // Put (later deleted at gen 5!)
+        (2, nul_mid_b, Some(b"mid-b-v1")),    // Put (later deleted at gen 6)
+        (3, nul_mid_a, Some(b"mid-a-v1")),    // Put
+        (4, nul_mid_a, Some(b"mid-a-v2")),    // Put overwrite
+        (5, short_k, None),                   // Delete (live `short_k` is now absent!)
+        (6, nul_mid_b, None),                 // Delete
+        (7, nul_same_gen, Some(b"same-gen")), // Put
+        (8, nul_high, Some(b"high-v1")),      // Put
+        (9, nul_max_prefix, Some(b"max-pfx")), // Put
+        (10, short_m, Some(b"m-v1")),         // Put
+        (11, m_interleaved, Some(b"m-mid")),  // Put sorting between gen 10 and gen 12
+        (12, short_m, None),                  // Delete
+        (13, short_m, Some(b"m-v2")),         // Re-insert
+    ];
+    for &(g, key, val) in script {
+        apply_main_mutation(&fresh_store, key, val, g, true);
+        apply_main_mutation(&legacy_store_1, key, val, g, false);
+        apply_main_mutation(&legacy_store_2, key, val, g, false);
+    }
+
+    // Backfill with batch_limit=1 (every entry crosses a batch boundary) and batch_limit=2.
+    backfill_history_index(&legacy_store_1, 1).unwrap();
+    backfill_history_index(&legacy_store_2, 2).unwrap();
+
+    let fresh_changes = collect_all_changes(&fresh_store, None, 0, 64);
+    assert_eq!(fresh_changes[0].key, short_k);
+    assert_eq!(fresh_changes[0].generation, 1);
+    assert_eq!(fresh_changes[0].change, keys::HistoryChangeKind::Put);
+    assert_eq!(fresh_changes[4].key, short_k);
+    assert_eq!(fresh_changes[4].generation, 5);
+    assert_eq!(fresh_changes[4].change, keys::HistoryChangeKind::Delete);
+
+    for legacy_store in [&legacy_store_1, &legacy_store_2] {
+        assert_eq!(
+            collect_all_changes(legacy_store, None, 0, 64),
+            fresh_changes,
+            "legacy backfill change kinds must match fresh writer even with interleaved NUL keys"
+        );
+        assert_eq!(
+            scan_all_prefix(legacy_store, keys::HIST_GEN),
+            scan_all_prefix(&fresh_store, keys::HIST_GEN)
+        );
+    }
+}
+
+#[test]
+fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
+    let (_dir, store) = temp_store("owner-scope.img", 16 << 20);
+
+    // Populate > 70 RDB entries at early generations, interleaved with Table and Pool entries,
+    // to prove Pool and Table GC paginate past foreign-owner keys without touching them.
+    for g in 1..=75u64 {
+        let mut rdb_raw = b"\x83rdb/r".to_vec();
+        rdb_raw.extend_from_slice(&g.to_be_bytes());
+        apply_main_mutation(&store, &rdb_raw, Some(b"rdb-val"), g, true);
+    }
+    for g in 76..=85u64 {
+        let mut tbl_key = contracts::storage::TABLE_KEY_PREFIX.to_vec();
+        tbl_key.extend_from_slice(&g.to_be_bytes());
+        apply_main_mutation(&store, &tbl_key, Some(b"tbl-val"), g, true);
+    }
+    for g in 86..=95u64 {
+        let pool_key = format!("ns1/k-{g:04}").into_bytes();
+        apply_main_mutation(&store, &pool_key, Some(b"pool-val"), g, true);
+    }
+
+    // Pool GC with small batch size must prune ONLY the 10 Pool entries.
+    let pruned_pool = prune_unpinned_history_with(&store, PruneOwner::Pool, 3, |del_keys| {
+        let ops: Vec<KvOp<'_>> = del_keys
+            .iter()
+            .map(|k| KvOp::Delete(k.as_slice()))
+            .collect();
+        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+    })
+    .unwrap();
+    assert_eq!(pruned_pool, 10);
+    assert_hist_and_hist_gen_exact_bijection(&store);
+    assert_eq!(scan_all_prefix(&store, keys::HIST).len(), 85);
+
+    // Table GC must prune ONLY the 10 Table entries, leaving all 75 RDB entries intact.
+    let pruned_tbl = prune_unpinned_history_with(&store, PruneOwner::Table, 4, |del_keys| {
+        let ops: Vec<KvOp<'_>> = del_keys
+            .iter()
+            .map(|k| KvOp::Delete(k.as_slice()))
+            .collect();
+        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+    })
+    .unwrap();
+    assert_eq!(pruned_tbl, 10);
+    assert_hist_and_hist_gen_exact_bijection(&store);
+    let remaining_hist = scan_all_prefix(&store, keys::HIST);
+    assert_eq!(remaining_hist.len(), 75);
+    for hk in remaining_hist.keys() {
+        let (uk, _) = keys::decode_branch_hist_key(hk).unwrap();
+        assert!(is_rdb_owned_history_key(uk));
+    }
+}
+
+#[test]
+fn min_retained_history_generation_honors_pins_and_out_of_order_timestamps() {
+    let (_dir, store) = temp_store("retention-watermark.img", 16 << 20);
+    assert_eq!(
+        min_retained_history_generation(&store.snapshot().unwrap()).unwrap(),
+        None
+    );
+
+    // Out-of-order timestamps: earlier wall-clock ts has gen 20, later wall-clock ts has gen 5.
+    let ts_early = keys::branch_ts_key(1_000, 20);
+    let ts_late = keys::branch_ts_key(5_000, 5);
+    store
+        .commit_kv_ops(
+            &[
+                KvOp::Put(&ts_early, &20u64.to_be_bytes()),
+                KvOp::Put(&ts_late, &5u64.to_be_bytes()),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    let snap = store.snapshot().unwrap();
+    assert_eq!(min_active_pin_generation(&snap).unwrap(), None);
+    assert_eq!(min_retained_timestamp_generation(&snap).unwrap(), Some(5));
+    assert_eq!(min_retained_history_generation(&snap).unwrap(), Some(5));
+    drop(snap);
+
+    // Adding a lower active pin tightens the retention watermark further to gen 3.
+    let bid = BranchId::parse("pin-3").unwrap();
+    let pin_key = keys::branch_pin_key(3, &bid);
+    let state = codec::State {
+        base_main_write_gen: 3,
+        base_target_overlay_gen: 0,
+        last_overlay_gen: 0,
+    };
+    store
+        .commit_kv_ops(
+            &[KvOp::Put(&pin_key, &state.encode())],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    let snap = store.snapshot().unwrap();
+    assert_eq!(min_active_pin_generation(&snap).unwrap(), Some(3));
+    assert_eq!(min_retained_history_generation(&snap).unwrap(), Some(3));
 }

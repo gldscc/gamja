@@ -5,9 +5,168 @@
 //! - Atomic `_hist` + `hist_gen/` GC pruning in lockstep
 
 use crate::keys::{self, HistoryChangeKind, OverlayEntry};
-use model::{Error, Result};
-use std::borrow::Cow;
+use model::{CachePadded, Error, Result};
+use parking_lot::{Mutex, MutexGuard, RwLock};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store, tree::MAX_SCAN};
+
+const HIST_LOCK_SHARDS: usize = 16;
+const HIST_LOCK_SHARD_MASK: usize = HIST_LOCK_SHARDS - 1;
+
+struct HistoryLockEntry {
+    mutex: Mutex<()>,
+    contended_waiters: AtomicU64,
+}
+
+impl HistoryLockEntry {
+    fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            contended_waiters: AtomicU64::new(0),
+        }
+    }
+}
+
+type HistoryLockShard = CachePadded<RwLock<BTreeMap<[u8; 16], Weak<HistoryLockEntry>>>>;
+
+struct HistoryLockRegistry {
+    shards: [HistoryLockShard; HIST_LOCK_SHARDS],
+}
+
+impl HistoryLockRegistry {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
+        }
+    }
+}
+
+static HISTORY_LOCK_REGISTRY: OnceLock<HistoryLockRegistry> = OnceLock::new();
+
+#[inline]
+fn history_lock_registry() -> &'static HistoryLockRegistry {
+    HISTORY_LOCK_REGISTRY.get_or_init(HistoryLockRegistry::new)
+}
+
+#[inline]
+fn history_lock_shard_index(store_id: [u8; 16]) -> usize {
+    (usize::from(store_id[0]) ^ usize::from(store_id[15])) & HIST_LOCK_SHARD_MASK
+}
+
+/// Per-store exclusive serialization handle coordinating `\x82branch_hist/` -> `\x82branch_hgen/`
+/// backfill and all history GC owners (`pool`, `table`, `rdb`) sharing a `volume::Store`.
+///
+/// Canonical lock order: caller catalog lock (if any) -> [`HistoryMaintenanceLock`] ->
+/// `KvDurabilityPort` / `volume::Store`.
+#[derive(Clone)]
+pub struct HistoryMaintenanceLock {
+    store_id: [u8; 16],
+    entry: Arc<HistoryLockEntry>,
+}
+
+impl HistoryMaintenanceLock {
+    /// Acquire exclusive maintenance access for this backing `volume::Store`.
+    pub fn lock(&self) -> HistoryMaintenanceGuard<'_> {
+        let guard = match self.entry.mutex.try_lock() {
+            Some(g) => g,
+            None => {
+                self.entry.contended_waiters.fetch_add(1, Ordering::Release);
+                self.entry.mutex.lock()
+            }
+        };
+        HistoryMaintenanceGuard {
+            store_id: self.store_id,
+            _guard: guard,
+        }
+    }
+
+    /// Monotonic count of maintenance operations that observed contention on this store.
+    pub fn contended_waiters(&self) -> u64 {
+        self.entry.contended_waiters.load(Ordering::Acquire)
+    }
+}
+
+/// Active guard proving exclusive history maintenance ownership on a `volume::Store`.
+pub struct HistoryMaintenanceGuard<'a> {
+    store_id: [u8; 16],
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl HistoryMaintenanceGuard<'_> {
+    /// Return the 16-byte `volume::Store` identifier guarded by this lock.
+    pub fn store_id(&self) -> [u8; 16] {
+        self.store_id
+    }
+}
+
+/// Obtain (or initialize) the shared per-store [`HistoryMaintenanceLock`] for `store`.
+///
+/// Expired `Weak` entries are pruned lazily on insert so closed stores do not leak memory.
+pub fn history_maintenance_lock(store: &Store) -> HistoryMaintenanceLock {
+    let store_id = store.id();
+    let shard = &history_lock_registry().shards[history_lock_shard_index(store_id)];
+    if let Some(existing) = shard.read().get(&store_id).and_then(Weak::upgrade) {
+        return HistoryMaintenanceLock {
+            store_id,
+            entry: existing,
+        };
+    }
+    let mut guard = shard.write();
+    if let Some(existing) = guard.get(&store_id).and_then(Weak::upgrade) {
+        return HistoryMaintenanceLock {
+            store_id,
+            entry: existing,
+        };
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let entry = Arc::new(HistoryLockEntry::new());
+    guard.insert(store_id, Arc::downgrade(&entry));
+    HistoryMaintenanceLock { store_id, entry }
+}
+
+/// Returns `true` when `user_key` belongs to the RDB SQL namespace (`\x83rdb/`, `\x82rdb/`, or
+/// `\x83rdb_`). RDB pre-images carry retained TOAST `ExtentPtr`s and must be pruned exclusively by
+/// `crates/rdb` alongside its durable release intents.
+#[inline]
+pub fn is_rdb_owned_history_key(user_key: &[u8]) -> bool {
+    user_key.starts_with(contracts::storage::RDB_DATA_PREFIX)
+        || user_key.starts_with(contracts::storage::RDB_KEY_PREFIX)
+        || user_key.starts_with(contracts::storage::RDB_INTERNAL_PREFIX)
+}
+
+/// Non-RDB history owner eligible for index-driven atomic `_hist` + `hist_gen/` pruning.
+///
+/// RDB history is intentionally unrepresentable here: `crates/rdb` prunes `\x82branch_hist/\x83rdb/`
+/// directly so each deleted pre-image's TOAST `ExtentPtr`s are recorded in a durable release intent
+/// inside the same atomic batch as its `\x82branch_hgen/` deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PruneOwner {
+    /// Table engine history (`\x82tbl/*`).
+    Table,
+    /// Pool / block / object / generic branch history (excludes RDB and Table namespaces).
+    Pool,
+}
+
+impl PruneOwner {
+    /// Returns `true` when `user_key` belongs to this prune owner.
+    #[inline]
+    pub fn owns_key(self, user_key: &[u8]) -> bool {
+        match self {
+            Self::Table => user_key.starts_with(contracts::storage::TABLE_KEY_PREFIX),
+            Self::Pool => {
+                !is_rdb_owned_history_key(user_key)
+                    && !user_key.starts_with(contracts::storage::TABLE_KEY_PREFIX)
+            }
+        }
+    }
+}
 
 /// Canonical retryable error detail for [`BranchHistoryIndexPending`].
 pub const BRANCH_HISTORY_INDEX_PENDING_MSG: &str = "BranchHistoryIndexPending: branch history generation index backfill is pending; retry after backfill completes";
@@ -110,6 +269,7 @@ pub struct BackfillReport {
 pub struct PrunePlan {
     pub delete_keys: Vec<Vec<u8>>,
     pub pruned_entries: usize,
+    pub next_cursor: Option<Vec<u8>>,
     pub has_more: bool,
 }
 
@@ -287,6 +447,47 @@ pub fn changed_since_counted(
     ))
 }
 
+fn decode_change_from_next_preimage(raw: &[u8]) -> Result<HistoryChangeKind> {
+    match keys::decode_overlay_value(raw)? {
+        OverlayEntry::Live(_) => Ok(HistoryChangeKind::Put),
+        OverlayEntry::Tombstone => Ok(HistoryChangeKind::Delete),
+    }
+}
+
+fn find_next_version_change_kind(
+    snap: &Snapshot,
+    user_key: &[u8],
+    hist_pfx: &[u8],
+    first_interleaved_hk: &[u8],
+) -> Result<Option<HistoryChangeKind>> {
+    let mut current_hk = first_interleaved_hk.to_vec();
+    loop {
+        // `current_hk` starts with `hist_pfx = \x82branch_hist/<user_key>\0` and decodes to a
+        // longer key (`decoded_uk != user_key`), so `rem = &current_hk[hist_pfx.len()..]` has at
+        // least 9 bytes (`<8-byte prefix><extra>\0<8-byte gen>`). Any later exact version
+        // `hist_pfx || next_gen.to_be_bytes()` strictly greater than `current_hk` must satisfy
+        // `next_gen > u64::from_be_bytes(rem[..8])`.
+        let rem = &current_hk[hist_pfx.len()..];
+        let prefix_gen = model::binary::read_u64_be(&rem[..8])?;
+        let Some(min_next_gen) = prefix_gen.checked_add(1) else {
+            return Ok(None);
+        };
+        let candidate = keys::branch_hist_key(user_key, min_next_gen)?;
+        if let Some(kind) = snap.get_with(&candidate, decode_change_from_next_preimage)? {
+            return Ok(Some(kind));
+        }
+        let page = snap.scan_prefix(hist_pfx, Some(&candidate), 1)?;
+        let Some((next_hk, next_hv)) = page.entries.first() else {
+            return Ok(None);
+        };
+        let (next_uk, _) = keys::decode_branch_hist_key(next_hk)?;
+        if next_uk == user_key {
+            return decode_change_from_next_preimage(next_hv).map(Some);
+        }
+        current_hk = next_hk.clone();
+    }
+}
+
 fn infer_change_kind(
     snap: &Snapshot,
     user_key: &[u8],
@@ -295,10 +496,16 @@ fn infer_change_kind(
     if let Some((next_hk, next_hv)) = next_entry {
         let (next_uk, _) = keys::decode_branch_hist_key(next_hk)?;
         if next_uk == user_key {
-            return match keys::decode_overlay_value(next_hv)? {
-                OverlayEntry::Live(_) => Ok(HistoryChangeKind::Put),
-                OverlayEntry::Tombstone => Ok(HistoryChangeKind::Delete),
-            };
+            return decode_change_from_next_preimage(next_hv);
+        }
+        // Longer user keys containing `\0` (starting with `<user_key>\0`) can sort between two
+        // versions of `user_key` under the legacy `\x82branch_hist/<user_key>\0<gen>` encoding.
+        // Only keys inside `branch_hist_prefix(user_key)` can interleave before a later version.
+        let hist_pfx = keys::branch_hist_prefix(user_key)?;
+        if next_hk.starts_with(&hist_pfx)
+            && let Some(kind) = find_next_version_change_kind(snap, user_key, &hist_pfx, next_hk)?
+        {
+            return Ok(kind);
         }
     }
     if snap.get_with(user_key, |_| Ok(()))?.is_some() {
@@ -408,12 +615,17 @@ fn clamp_backfill_batch_for_store(store: &Store, requested: usize) -> usize {
 }
 
 /// Execute a single resumable backfill batch against `store`, committing via `commit`.
+///
+/// Serialized with all history GC owners on `store` via [`history_maintenance_lock`] so concurrent
+/// GC cannot delete a planned pre-image before backfill commits its index entry or ready marker.
 pub fn backfill_history_index_step_with(
     store: &Store,
     batch_limit: usize,
     mut commit: impl FnMut(&[BackfillOp]) -> Result<()>,
 ) -> Result<BackfillStepReport> {
     let effective = clamp_backfill_batch_for_store(store, batch_limit);
+    let hist_lock = history_maintenance_lock(store);
+    let _hist_guard = hist_lock.lock();
     let snap = store.snapshot()?;
     let Some(plan) = plan_backfill_step(&snap, effective)? else {
         return Ok(BackfillStepReport {
@@ -496,14 +708,65 @@ pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
     Ok(Some(gen_num))
 }
 
+/// Return the lowest generation referenced by any retained timestamp (`\x82branch_ts/`).
+pub fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>> {
+    if !snap.may_contain_prefix(keys::TS) {
+        return Ok(None);
+    }
+    let mut min_gen: Option<u64> = None;
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = snap.scan_prefix(keys::TS, cursor.as_deref(), MAX_SCAN)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        for (key, _) in &page.entries {
+            let (_, gen_num) = keys::decode_branch_ts_key(key)?;
+            min_gen = Some(min_gen.map_or(gen_num, |cur| cur.min(gen_num)));
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.entries.last().map(|(k, _)| k.clone());
+    }
+    Ok(min_gen)
+}
+
+/// Return the lowest generation that must be retained to satisfy both active branch pins
+/// (`\x82branch_pin/`) and retained timestamps (`\x82branch_ts/`), or `None` when neither exists.
+pub fn min_retained_history_generation(snap: &Snapshot) -> Result<Option<u64>> {
+    let min_pin = min_active_pin_generation(snap)?;
+    let min_ts = min_retained_timestamp_generation(snap)?;
+    Ok(match (min_pin, min_ts) {
+        (Some(p), Some(t)) => Some(p.min(t)),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    })
+}
+
 /// Plan one bounded atomic GC deletion batch removing both `\x82branch_hist/` and `\x82branch_hgen/`
-/// entries with `write_gen <= max_gen_inclusive` (or all retained history when `None`).
+/// entries owned by `owner` with `write_gen <= max_gen_inclusive` (or all retained entries for
+/// `owner` when `None`).
 ///
-/// Scans `\x82branch_hgen/` directly in `O(pruned)` time and fails closed with
-/// [`BranchHistoryIndexPending`] until [`keys::HIST_GEN_MARKER`] is set.
+/// Scans `\x82branch_hgen/` directly and fails closed with [`BranchHistoryIndexPending`] until
+/// [`keys::HIST_GEN_MARKER`] is set.
 pub fn plan_prune_history_batch(
     snap: &Snapshot,
+    owner: PruneOwner,
     max_gen_inclusive: Option<u64>,
+    batch_limit: usize,
+) -> Result<PrunePlan> {
+    plan_prune_history_batch_from(snap, owner, max_gen_inclusive, None, batch_limit)
+}
+
+/// Resumable cursor-based variant of [`plan_prune_history_batch`] that skips entries belonging to
+/// other history owners without re-scanning them across batches.
+pub fn plan_prune_history_batch_from(
+    snap: &Snapshot,
+    owner: PruneOwner,
+    max_gen_inclusive: Option<u64>,
+    cursor: Option<&[u8]>,
     batch_limit: usize,
 ) -> Result<PrunePlan> {
     if !is_history_index_ready(snap)? {
@@ -512,28 +775,71 @@ pub fn plan_prune_history_batch(
     if !snap.may_contain_prefix(keys::HIST_GEN) {
         return Ok(PrunePlan::default());
     }
+    if let Some(raw_cursor) = cursor {
+        keys::decode_branch_hist_gen_key(raw_cursor).map_err(|_| {
+            Error::InvalidArgument("invalid prune history pagination cursor".into())
+        })?;
+    }
     let limit = batch_limit.clamp(1, MAX_SCAN / 2);
     let end_exclusive = max_gen_inclusive.and_then(keys::branch_hist_gen_seek_after);
-    let page = snap.scan_prefix_until(
-        keys::HIST_GEN,
-        None,
-        end_exclusive.as_ref().map(|b| b.as_slice()),
-        limit,
-    )?;
-    if page.entries.is_empty() {
-        return Ok(PrunePlan::default());
+    let mut scan_after = cursor.map(ToOwned::to_owned);
+    let mut delete_keys = Vec::with_capacity(limit.min(256) * 2);
+    let mut pruned_entries = 0usize;
+    let mut next_cursor: Option<Vec<u8>> = None;
+    let mut has_more = false;
+
+    loop {
+        let remaining = limit - pruned_entries;
+        let fetch_limit = remaining.clamp(64, MAX_SCAN);
+        let page = snap.scan_prefix_until(
+            keys::HIST_GEN,
+            scan_after.as_deref(),
+            end_exclusive.as_ref().map(|b| b.as_slice()),
+            fetch_limit,
+        )?;
+        if page.entries.is_empty() {
+            next_cursor = None;
+            has_more = false;
+            break;
+        }
+        let page_has_more = page.next_cursor.is_some();
+        let mut filled = false;
+        for (idx, (hgk, _)) in page.entries.iter().enumerate() {
+            let (write_gen, user_key) = keys::decode_branch_hist_gen_key(hgk)?;
+            if !owner.owns_key(user_key) {
+                continue;
+            }
+            let hk = keys::branch_hist_key(user_key, write_gen)?;
+            delete_keys.push(hk);
+            delete_keys.push(hgk.clone());
+            pruned_entries += 1;
+            if pruned_entries == limit {
+                let more_in_page = idx + 1 < page.entries.len();
+                if more_in_page || page_has_more {
+                    next_cursor = Some(hgk.clone());
+                    has_more = true;
+                } else {
+                    next_cursor = None;
+                    has_more = false;
+                }
+                filled = true;
+                break;
+            }
+        }
+        if filled || !page_has_more {
+            break;
+        }
+        let Some((last_key, _)) = page.entries.last() else {
+            break;
+        };
+        scan_after = Some(last_key.clone());
     }
-    let mut delete_keys = Vec::with_capacity(page.entries.len() * 2);
-    for (hgk, _) in &page.entries {
-        let (write_gen, user_key) = keys::decode_branch_hist_gen_key(hgk)?;
-        let hk = keys::branch_hist_key(user_key, write_gen)?;
-        delete_keys.push(hk);
-        delete_keys.push(hgk.clone());
-    }
+
     Ok(PrunePlan {
         delete_keys,
-        pruned_entries: page.entries.len(),
-        has_more: page.next_cursor.is_some(),
+        pruned_entries,
+        next_cursor,
+        has_more,
     })
 }
 
@@ -544,48 +850,76 @@ fn clamp_prune_batch_for_store(store: &Store, requested: usize) -> usize {
 
 fn prune_history_loop(
     store: &Store,
+    owner: PruneOwner,
     batch_limit: usize,
     mut resolve_max_gen: impl FnMut(&Snapshot) -> Result<Option<u64>>,
     mut commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
     let effective = clamp_prune_batch_for_store(store, batch_limit);
+    let hist_lock = history_maintenance_lock(store);
     let mut total = 0usize;
+    let mut cursor: Option<Vec<u8>> = None;
     loop {
+        let hist_guard = hist_lock.lock();
         let snap = store.snapshot()?;
         let max_gen = resolve_max_gen(&snap)?;
-        let plan = plan_prune_history_batch(&snap, max_gen, effective)?;
+        let plan =
+            plan_prune_history_batch_from(&snap, owner, max_gen, cursor.as_deref(), effective)?;
         drop(snap);
-        if plan.pruned_entries == 0 {
-            break;
+        if plan.pruned_entries > 0 {
+            commit(&plan.delete_keys)?;
+            total = total.saturating_add(plan.pruned_entries);
         }
-        commit(&plan.delete_keys)?;
-        total = total.saturating_add(plan.pruned_entries);
+        drop(hist_guard);
         if !plan.has_more {
             break;
         }
+        cursor = plan.next_cursor;
     }
     Ok(total)
 }
 
-/// Prune all history entries with `write_gen <= max_gen_inclusive` (or all entries when `None`),
-/// deleting each `_hist` and matching `hist_gen/` key in the exact same atomic batch via `commit`.
+/// Prune `owner`-owned history entries with `write_gen <= max_gen_inclusive` (or all entries for
+/// `owner` when `None`), deleting each `_hist` and matching `hist_gen/` key in the exact same
+/// atomic batch via `commit`.
 pub fn prune_history_through_with(
     store: &Store,
+    owner: PruneOwner,
     max_gen_inclusive: Option<u64>,
     batch_limit: usize,
     commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
-    prune_history_loop(store, batch_limit, |_| Ok(max_gen_inclusive), commit)
+    prune_history_loop(store, owner, batch_limit, |_| Ok(max_gen_inclusive), commit)
 }
 
-/// Prune unpinned history entries (`write_gen <= min_active_pin_generation`, or all when no active
-/// branch pins remain), removing `_hist` and `hist_gen/` atomically together via `commit`.
+/// Prune unpinned `owner`-owned history entries (`write_gen <= min_active_pin_generation`, or all
+/// entries for `owner` when no active branch pins remain), removing `_hist` and `hist_gen/`
+/// atomically together via `commit`.
 pub fn prune_unpinned_history_with(
     store: &Store,
+    owner: PruneOwner,
     batch_limit: usize,
     commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
-    prune_history_loop(store, batch_limit, min_active_pin_generation, commit)
+    prune_history_loop(store, owner, batch_limit, min_active_pin_generation, commit)
+}
+
+/// Prune `owner`-owned history entries not retained by either active branch pins
+/// (`\x82branch_pin/`) or retained timestamps (`\x82branch_ts/`), removing `_hist` and `hist_gen/`
+/// atomically together via `commit`.
+pub fn prune_unretained_history_with(
+    store: &Store,
+    owner: PruneOwner,
+    batch_limit: usize,
+    commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
+) -> Result<usize> {
+    prune_history_loop(
+        store,
+        owner,
+        batch_limit,
+        min_retained_history_generation,
+        commit,
+    )
 }
 
 fn commit_delete_keys_local(store: &Store, keys: &[Vec<u8>]) -> Result<()> {
@@ -593,16 +927,33 @@ fn commit_delete_keys_local(store: &Store, keys: &[Vec<u8>]) -> Result<()> {
     store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
 }
 
-/// Prune all history entries with `write_gen <= max_gen_inclusive` directly on a local `Store`.
-pub fn prune_history_through(store: &Store, max_gen_inclusive: Option<u64>) -> Result<usize> {
-    prune_history_through_with(store, max_gen_inclusive, DEFAULT_PRUNE_BATCH, |keys| {
+/// Prune all `owner`-owned history entries with `write_gen <= max_gen_inclusive` directly on a
+/// local `Store`.
+pub fn prune_history_through(
+    store: &Store,
+    owner: PruneOwner,
+    max_gen_inclusive: Option<u64>,
+) -> Result<usize> {
+    prune_history_through_with(
+        store,
+        owner,
+        max_gen_inclusive,
+        DEFAULT_PRUNE_BATCH,
+        |keys| commit_delete_keys_local(store, keys),
+    )
+}
+
+/// Prune all unpinned `owner`-owned history entries directly on a local `Store`.
+pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize> {
+    prune_unpinned_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
         commit_delete_keys_local(store, keys)
     })
 }
 
-/// Prune all unpinned history entries directly on a local `Store`.
-pub fn prune_unpinned_history(store: &Store) -> Result<usize> {
-    prune_unpinned_history_with(store, DEFAULT_PRUNE_BATCH, |keys| {
+/// Prune all `owner`-owned history entries not retained by active pins or timestamps directly on a
+/// local `Store`.
+pub fn prune_unretained_history(store: &Store, owner: PruneOwner) -> Result<usize> {
+    prune_unretained_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
         commit_delete_keys_local(store, keys)
     })
 }

@@ -16,7 +16,7 @@ use crate::{
 };
 use branch::{
     BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
-    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, View, is_main_latest_selector,
+    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
     keys::{
         HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, PIN, TS,
         branch_hist_pair_keys, branch_ts_key, encode_live_value,
@@ -140,22 +140,28 @@ impl TableEngine {
         Ok(())
     }
 
-    /// Atomically prune `\x82branch_hist/` and `\x82branch_hgen/` entries with
-    /// `write_gen <= max_gen_inclusive` (or all retained entries when `None`).
+    /// Atomically prune Table-owned (`\x82tbl/*`) `\x82branch_hist/` and `\x82branch_hgen/` entries
+    /// with `write_gen <= max_gen_inclusive` (or all retained Table history when `None`).
     pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         branch::prune_history_through_with(
             &self.store,
+            PruneOwner::Table,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH,
             |keys| self.commit_branch_delete_keys(keys),
         )
     }
 
-    /// Atomically prune unpinned `\x82branch_hist/` and `\x82branch_hgen/` entries.
+    /// Atomically prune unretained Table-owned (`\x82tbl/*`) `\x82branch_hist/` and
+    /// `\x82branch_hgen/` entries, preserving history required by both active branch pins
+    /// (`\x82branch_pin/`) and retained timestamps (`\x82branch_ts/`).
     pub fn prune_unpinned_branch_history(&self) -> Result<usize> {
-        branch::prune_unpinned_history_with(&self.store, DEFAULT_PRUNE_BATCH, |keys| {
-            self.commit_branch_delete_keys(keys)
-        })
+        branch::prune_unretained_history_with(
+            &self.store,
+            PruneOwner::Table,
+            DEFAULT_PRUNE_BATCH,
+            |keys| self.commit_branch_delete_keys(keys),
+        )
     }
 
     fn commit_branch_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {

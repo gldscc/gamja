@@ -955,3 +955,304 @@ async fn interrupted_rdb_branch_cleanup_recovers_durable_release_intents() {
         );
     }
 }
+
+fn find_store_with_rdb_history(f: &MultiShardFixture) -> Arc<Store> {
+    let mut rdb_hist_pfx = Vec::from(bkeys::HIST);
+    rdb_hist_pfx.extend_from_slice(contracts::storage::RDB_DATA_PREFIX);
+    f.router
+        .all_stores()
+        .into_iter()
+        .find(|s| {
+            let snap = s.snapshot().unwrap();
+            snap.may_contain_prefix(&rdb_hist_pfx)
+                && !snap
+                    .scan_prefix(&rdb_hist_pfx, None, 1)
+                    .unwrap()
+                    .entries
+                    .is_empty()
+        })
+        .expect("expected one shard store containing RDB branch history")
+}
+
+fn delete_all_prefix(store: &Store, prefix: &[u8]) {
+    loop {
+        let snap = store.snapshot().unwrap();
+        if !snap.may_contain_prefix(prefix) {
+            return;
+        }
+        let page = snap.scan_prefix(prefix, None, 128).unwrap();
+        if page.entries.is_empty() {
+            return;
+        }
+        let keys: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
+        drop(page);
+        drop(snap);
+        let ops: Vec<volume::KvOp<'_>> = keys
+            .iter()
+            .map(|k| volume::KvOp::Delete(k.as_slice()))
+            .collect();
+        store
+            .commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_index_or_toast() {
+    let f = MultiShardFixture::new();
+    let main_sess = MultiShardFixture::session("postgres");
+
+    f.engine
+        .execute_statement(
+            &main_sess,
+            "CREATE TABLE race_docs (id INT PRIMARY KEY, body TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let v1 = toast_payload("race-v1", 8192);
+    let v2 = toast_payload("race-v2", 8192);
+    f.engine
+        .execute_statement(
+            &main_sess,
+            &format!("INSERT INTO race_docs VALUES (1, '{v1}')"),
+            &[],
+        )
+        .await
+        .unwrap();
+    f.engine
+        .execute_statement(&main_sess, "CREATE DATABASE br_race TEMPLATE postgres", &[])
+        .await
+        .unwrap();
+    // Updating `main` while `br_race` is active captures `v1` (with its TOAST pointer) in `_hist`.
+    f.engine
+        .execute_statement(
+            &main_sess,
+            &format!("UPDATE race_docs SET body = '{v2}' WHERE id = 1"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.slab.live_refs(), 2);
+
+    let shard = find_store_with_rdb_history(&f);
+    // Remove branch pin + clear `HIST_GEN` + delete `HIST_GEN_MARKER` to simulate a legacy
+    // unbackfilled shared shard where RDB history GC is eligible to delete the RDB pre-image.
+    delete_all_prefix(&shard, bkeys::PIN);
+    delete_all_prefix(&shard, bkeys::HIST_GEN);
+    shard
+        .commit_kv_ops(
+            &[volume::KvOp::Delete(bkeys::HIST_GEN_MARKER)],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+
+    // Direction A: Backfill plans first and pauses inside commit while RDB history GC arrives on
+    // another thread. Serialization via `history_maintenance_lock` must prevent RDB GC from
+    // deleting between planning and commit (which would otherwise resurrect an orphaned `hist_gen/`).
+    let (commit_entered_tx, commit_entered_rx) = std::sync::mpsc::channel();
+    let shard_gc = Arc::clone(&shard);
+    let slab_gc = Arc::clone(&f.slab);
+    let gc_handle = std::thread::spawn(move || {
+        commit_entered_rx.recv().unwrap();
+        rdb::storage::branch_io::prune_unpinned_rdb_history(&shard_gc, slab_gc.as_ref()).unwrap()
+    });
+
+    let hist_lock = branch::history_maintenance_lock(&shard);
+    let before_waiters = hist_lock.contended_waiters();
+    let step = branch::backfill_history_index_step_with(&shard, 32, |ops| {
+        commit_entered_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hist_lock.contended_waiters() == before_waiters {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected RDB history GC to contend on branch::history_maintenance_lock"
+            );
+            std::thread::yield_now();
+        }
+        let kv_ops: Vec<volume::KvOp<'_>> = ops
+            .iter()
+            .map(|op| match op {
+                branch::BackfillOp::Put(k, v) => volume::KvOp::Put(k.as_slice(), v.as_slice()),
+                branch::BackfillOp::Delete(k) => volume::KvOp::Delete(k.as_slice()),
+            })
+            .collect();
+        shard.commit_kv_ops(&kv_ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+    })
+    .unwrap();
+    assert!(step.finished);
+
+    let pruned = gc_handle.join().expect("RDB GC thread must not panic");
+    assert!(pruned >= 1);
+
+    let snap = shard.snapshot().unwrap();
+    assert!(branch::is_history_index_ready(&snap).unwrap());
+    assert!(
+        branch::changed_since(&snap, None, 0, None, 64)
+            .unwrap()
+            .keys
+            .is_empty(),
+        "zero orphaned hist_gen entries may remain after racing backfill and RDB GC"
+    );
+    drop(snap);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
+    assert_eq!(
+        f.slab.live_refs(),
+        1,
+        "only live main row v2 TOAST ref must remain"
+    );
+
+    let _ = f.slab.compact().unwrap();
+    let got = f
+        .engine
+        .execute_statement(&main_sess, "SELECT body FROM race_docs WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(got.rows[0].values[0], RdbValue::Text(v2));
+}
+
+#[tokio::test]
+async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_intent() {
+    let f = MultiShardFixture::new();
+    let main_sess = MultiShardFixture::session("postgres");
+
+    f.engine
+        .execute_statement(
+            &main_sess,
+            "CREATE TABLE shared_gc (id INT PRIMARY KEY, body TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let v1 = toast_payload("shared-v1", 8192);
+    let v2 = toast_payload("shared-v2", 8192);
+    f.engine
+        .execute_statement(
+            &main_sess,
+            &format!("INSERT INTO shared_gc VALUES (1, '{v1}')"),
+            &[],
+        )
+        .await
+        .unwrap();
+    f.engine
+        .execute_statement(
+            &main_sess,
+            "CREATE DATABASE br_shared TEMPLATE postgres",
+            &[],
+        )
+        .await
+        .unwrap();
+    f.engine
+        .execute_statement(
+            &main_sess,
+            &format!("UPDATE shared_gc SET body = '{v2}' WHERE id = 1"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.slab.live_refs(), 2);
+
+    let shard = find_store_with_rdb_history(&f);
+    // Add Pool-owned history entries on the exact same shared shard store, then drop branch pin.
+    let (pool_hk1, pool_hgk1) = bkeys::branch_hist_pair_keys(b"ns1/pool-1", 10).unwrap();
+    let (pool_hk2, pool_hgk2) = bkeys::branch_hist_pair_keys(b"ns1/pool-2", 11).unwrap();
+    let pool_val = bkeys::encode_live_value(b"pool-v0").unwrap();
+    shard
+        .commit_kv_ops(
+            &[
+                volume::KvOp::Put(&pool_hk1, &pool_val),
+                volume::KvOp::Put(&pool_hgk1, &bkeys::HistoryChangeKind::Put.encode()),
+                volume::KvOp::Put(&pool_hk2, &pool_val),
+                volume::KvOp::Put(&pool_hgk2, &bkeys::HistoryChangeKind::Put.encode()),
+                volume::KvOp::Put(bkeys::HIST_GEN_MARKER, &bkeys::HIST_GEN_MARKER_VALUE),
+            ],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    delete_all_prefix(&shard, bkeys::PIN);
+
+    // Order A: Pool GC runs BEFORE RDB GC on the shared shard.
+    // Pool GC must delete ONLY Pool entries and leave the RDB pre-image + index intact so RDB GC
+    // can still read the TOAST pointer and build its durable release intent.
+    let pool_pruned = branch::prune_unpinned_history(&shard, branch::PruneOwner::Pool).unwrap();
+    assert_eq!(pool_pruned, 2);
+    assert_eq!(
+        f.slab.live_refs(),
+        2,
+        "Pool GC must not drop RDB pre-images or touch RDB TOAST refs"
+    );
+    assert!(
+        f.count_keys_with_prefix(bkeys::HIST) >= 1,
+        "RDB pre-image must survive Pool GC"
+    );
+    assert!(
+        f.count_keys_with_prefix(bkeys::HIST_GEN) >= 1,
+        "RDB hist_gen entry must survive Pool GC"
+    );
+
+    // Now RDB GC runs: reads the surviving RDB pre-image, commits `[Delete(hk), Delete(hgk), Put(intent)]`,
+    // and drains the release intent so the historical TOAST refcount drops cleanly to 0.
+    let rdb_pruned =
+        rdb::storage::branch_io::prune_unpinned_rdb_history(&shard, f.slab.as_ref()).unwrap();
+    assert!(rdb_pruned >= 1);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
+    assert_eq!(
+        f.slab.live_refs(),
+        1,
+        "RDB GC must release the historical TOAST extent after Pool GC ran first"
+    );
+
+    // Order B: RDB GC runs BEFORE Pool GC on the same shared shard.
+    let v3 = toast_payload("shared-v3", 8192);
+    f.engine
+        .execute_statement(
+            &main_sess,
+            "CREATE DATABASE br_shared2 TEMPLATE postgres",
+            &[],
+        )
+        .await
+        .unwrap();
+    f.engine
+        .execute_statement(
+            &main_sess,
+            &format!("UPDATE shared_gc SET body = '{v3}' WHERE id = 1"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.slab.live_refs(), 2);
+    shard
+        .commit_kv_ops(
+            &[
+                volume::KvOp::Put(&pool_hk1, &pool_val),
+                volume::KvOp::Put(&pool_hgk1, &bkeys::HistoryChangeKind::Put.encode()),
+            ],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    delete_all_prefix(&shard, bkeys::PIN);
+
+    let rdb_pruned_2 =
+        rdb::storage::branch_io::prune_unpinned_rdb_history(&shard, f.slab.as_ref()).unwrap();
+    assert!(rdb_pruned_2 >= 1);
+    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 1);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 1);
+
+    let pool_pruned_2 = branch::prune_unpinned_history(&shard, branch::PruneOwner::Pool).unwrap();
+    assert_eq!(pool_pruned_2, 1);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
+
+    let _ = f.slab.compact().unwrap();
+    let got = f
+        .engine
+        .execute_statement(&main_sess, "SELECT body FROM shared_gc WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(got.rows[0].values[0], RdbValue::Text(v3));
+}
