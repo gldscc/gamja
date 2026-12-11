@@ -19,6 +19,7 @@ pub enum WriteOpKind {
     AbortTransact,
     TtlReap,
     VectorCompact,
+    VectorDirectoryMigration,
     CdcAck,
     GsiApply,
     SplitImport,

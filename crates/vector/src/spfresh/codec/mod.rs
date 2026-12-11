@@ -7,6 +7,10 @@
 mod header;
 mod lists;
 
+/// Durable owner stamp for the v2 SPFresh directory format.
+pub const DIRECTORY_FORMAT_STAMP: [u8; 4] = header::DIR_FORMAT_VERSION.to_le_bytes();
+pub mod migration;
+
 pub(crate) use lists::{decode_posting_list, encode_posting_list};
 
 use crate::{Error, Result};

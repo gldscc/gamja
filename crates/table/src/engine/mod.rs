@@ -26,6 +26,7 @@ mod split_codec;
 pub(crate) mod split_reconcile;
 pub mod store_io;
 pub mod tx_2pc;
+mod vector_migration;
 pub mod vector_search;
 pub mod vector_tiering;
 pub mod write_tx;
