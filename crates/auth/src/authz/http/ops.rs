@@ -422,21 +422,15 @@ impl Authority {
         Ok(results.into_iter().map(|r| r.decision.is_allow()).collect())
     }
 
-    pub(crate) async fn run_authz_blocking<T: Send + 'static>(
+    /// Execute blocking authorization/store work on Tokio's blocking pool bounded by
+    /// `Authority`'s `state_slots`, transferring the owned permit into the blocking closure
+    /// so it remains held until completion.
+    pub async fn run_authz_blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self
-            .state_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            work()
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
+        self.run_state_blocking("authority state worker failed", work)
+            .await
     }
 }
 

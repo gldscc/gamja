@@ -172,14 +172,21 @@ impl Authorizer for IdentityAuthorizer {
             return Ok(None);
         };
         let resource = registry_arn(&self.region, session.principal.namespace(), repository);
-        let mut req = auth::authz::AuthzRequest::new(oci_actions(action).0, &resource);
-        req.source_ip = transport.source_ip;
-        req.secure_transport = transport.secure_transport;
+        let action_name = oci_actions(action).0;
+        let principal = session.principal.clone();
+        let authorizer = self.roles.authority().authorizer().clone();
+        let source_ip = transport.source_ip;
+        let secure_transport = transport.secure_transport;
         let decision = self
             .roles
             .authority()
-            .authorizer()
-            .authorize(&session.principal, &req)?;
+            .run_authz_blocking(move || {
+                let mut req = auth::authz::AuthzRequest::new(action_name, &resource);
+                req.source_ip = source_ip;
+                req.secure_transport = secure_transport;
+                authorizer.authorize(&principal, &req)
+            })
+            .await?;
         if decision.is_allow() {
             return Ok(Some(session.principal_id.clone()));
         }
