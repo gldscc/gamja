@@ -106,20 +106,27 @@ pub async fn dispatch_raw(
         return json_resp(StatusCode::OK, &json!({ "status": "live" }));
     }
     if method == Method::GET && path == "/readyz" {
-        let ready = svc.ready_flag.load(Ordering::Acquire) && !svc.keys.is_sealed();
-        let code = if ready {
+        let state = svc.readiness();
+        let code = if state.ready {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         };
         return json_resp(
             code,
-            &json!({ "ready": ready, "sealed": svc.keys.is_sealed() }),
+            &json!({ "ready": state.ready, "sealed": state.sealed }),
         );
     }
 
     if let Some(resp) = handle_sys_route(svc, method, path, query, headers, &body, remote).await {
         return resp;
+    }
+
+    // `gamja-id` is the single auth HTTP front door: sessions, local/OIDC/SAML login,
+    // `/auth/dav/credentials`, and static keys run on the shared credential `Authority`. These do
+    // not depend on the vault seal, so they are served before the seal gate.
+    if is_auth_front_door_path(path) {
+        return auth_front_door(svc, method, path_and_query, headers, body, remote).await;
     }
 
     // Refuse crypto / token / secret operations until booted & unsealed.
@@ -136,6 +143,34 @@ pub async fn dispatch_raw(
     }
 
     aws_compat::handle_aws_and_vault_route(svc, method, path, query, headers, &body, remote).await
+}
+
+/// Public auth front-door paths `gamja-id` owns (`/auth` and descendants). `gamja-edge` routes
+/// them here from the WebDAV host so clients keep their URLs.
+pub fn is_auth_front_door_path(path: &str) -> bool {
+    path == "/auth" || path.starts_with("/auth/")
+}
+
+async fn auth_front_door(
+    svc: &IdVaultService,
+    method: &Method,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    remote: FrontDoorTransport,
+) -> Response<Full<Bytes>> {
+    let mut request = match Request::builder()
+        .method(method.clone())
+        .uri(path_and_query)
+        .body(Full::new(body))
+    {
+        Ok(request) => request,
+        Err(_) => return json_error_response(&Error::InvalidArgument("invalid auth URI".into())),
+    };
+    *request.headers_mut() = headers.clone();
+    svc.authority
+        .handle_buffered_http_request(request, remote)
+        .await
 }
 
 async fn handle_sys_route(

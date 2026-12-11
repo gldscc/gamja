@@ -23,10 +23,9 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
-import { formatTableKey } from '@/lib/format';
 import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
 import { TableItemDialogs } from './TableItemDialogs';
-import { USER_TABLE_KEY_FORMAT, exampleTableKeys, extractItemKey } from './tableUtils';
+import { exampleTableKeys, extractItemKey, formatTableItemKey } from './tableUtils';
 
 export interface TableItemsPanelProps {
   activeTable: TableOverviewView;
@@ -167,18 +166,18 @@ export function TableItemsPanel({
               />
             ) : (
               pagedItems.rows.map((item, idx) => {
-                const keyObj = extractItemKey(item, activeTable);
+                const keyLabel = formatTableItemKey(item, activeTable);
                 return (
                   <TableRow key={`${pagedItems.window.start + idx}`}>
-                    <TableCell className="font-code text-xs font-medium">
-                      {formatTableKey(keyObj, USER_TABLE_KEY_FORMAT)}
+                    <TableCell className="whitespace-pre-wrap font-code text-xs font-medium">
+                      {keyLabel}
                     </TableCell>
                     <TableCell className="max-w-lg truncate font-code text-xs text-muted">
                       {JSON.stringify(item)}
                     </TableCell>
                     <TableCell className="text-right">
                       <RowActions
-                        rowLabel={formatTableKey(keyObj, USER_TABLE_KEY_FORMAT)}
+                        rowLabel={keyLabel}
                         inline={[
                           {
                             label: t('op.edit', undefined, locale),
@@ -186,7 +185,7 @@ export function TableItemsPanel({
                             icon: FileJson,
                             onClick: () => {
                               setItemEditorMode('update');
-                              setEditingKey(keyObj);
+                              setEditingKey(extractItemKey(item, activeTable));
                               setItemJson(JSON.stringify(item, null, 2));
                               setItemEditorOpen(true);
                             },

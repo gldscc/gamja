@@ -21,10 +21,9 @@ import {
 } from '@/components/ui/dialog';
 import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { ApiError, deleteUserTableItem, putUserTableItem, updateUserTableItem } from '@/lib/api';
-import { formatTableKey } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
-import { USER_TABLE_KEY_FORMAT, extractItemKey } from './tableUtils';
+import { extractItemKey, formatTableItemKey } from './tableUtils';
 
 export interface TableItemDialogsProps {
   activeTable: TableOverviewView;
@@ -172,13 +171,11 @@ export function TableItemDialogs({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('tables.delete_item_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription>
+            <AlertDialogDescription className="whitespace-pre-wrap">
               {t(
                 'tables.delete_item_confirm',
                 {
-                  key: deleteTarget
-                    ? formatTableKey(extractItemKey(deleteTarget, activeTable), USER_TABLE_KEY_FORMAT)
-                    : '',
+                  key: deleteTarget ? formatTableItemKey(deleteTarget, activeTable) : '',
                 },
                 locale,
               )}

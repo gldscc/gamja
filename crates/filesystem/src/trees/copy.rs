@@ -326,6 +326,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
             let _ns = self.locks.lock_namespace_exclusive()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Conflict);
+            }
+            let (published_bytes, retired_bytes) = if self.adapters.track_dataset_bytes {
+                let view = self.database.begin_read().map_err(backend)?;
+                (
+                    staged_tree_bytes_at(&view, root)?,
+                    self.replacement_tree_bytes_at(&view, to, target)?,
+                )
+            } else {
+                (0, 0)
+            };
             let tx = self.begin_write()?;
             if epoch_in(&tx)? != edit.epoch || cancel.load(Ordering::Acquire) {
                 return Err(Error::Conflict);
@@ -369,6 +381,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             parent.attrs.nlink = parent.attrs.nlink.checked_add(1).ok_or(Error::Resource)?;
             parent.touch(true)?;
             save_node(&tx, &parent)?;
+            self.stage_dataset_bytes_delta(
+                &tx,
+                contracts::ops::signed_usage_delta(published_bytes, retired_bytes),
+            )?;
             tx.commit().map_err(uncertain)?;
             Ok(node.attrs)
         })

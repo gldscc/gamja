@@ -24,6 +24,10 @@ pub(super) fn route_data_by_host(
         return Some(RouteTarget::Proxy(UpstreamService::GwRegistry));
     }
     if host_matches(Some(h), cfg.webdav_host.as_deref()) {
+        // gw-webdav serves only `/dav`; gamja-id owns the auth front door at the same public URLs.
+        if is_user_auth_front_door_path(req.path) {
+            return Some(RouteTarget::Proxy(UpstreamService::IdVault));
+        }
         return Some(RouteTarget::Proxy(UpstreamService::GwWebdav));
     }
     if host_matches(Some(h), cfg.table_host.as_deref()) {
@@ -198,6 +202,12 @@ pub(super) fn is_user_console_path(path: &str) -> bool {
     if path.starts_with("/console/") {
         return true;
     }
+    is_user_auth_front_door_path(path)
+}
+
+/// User-facing `auth::Authority` HTTP routes: sessions/SSO, DAV credentials, static keys,
+/// revocation, and the session capability probe.
+pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
     is_shared_auth_session_path(path)
         || path.starts_with("/auth/v1/static-keys")
         || path == "/auth/dav/credentials"

@@ -2,10 +2,16 @@
 //! Controller quota snapshot synchronization for [`AgentQuotaRuntime`].
 
 use super::{AgentQuotaRuntime, parse_quota_scope};
-use contracts::ops::TenantQuota;
-use model::Result;
+use contracts::{
+    containers::{Directory, Kind},
+    ops::TenantQuota,
+};
+use model::{DatasetId, Result};
 use pool::{QuotaRule, QuotaScope};
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering},
+};
 use transport::ControllerClient;
 
 impl AgentQuotaRuntime {
@@ -23,6 +29,26 @@ impl AgentQuotaRuntime {
             mapped.push((scope, rule));
         }
 
+        let buckets = self.catalog.containers(Kind::Bucket)?;
+        let shares = self.catalog.containers(Kind::Share)?;
+        let _usage = self.lock_fresh_usage_for_sync()?;
+        {
+            let _cache = self.cache_write.lock();
+            let mut bucket_names = (**self.bucket_cache.load()).clone();
+            let mut share_names = (**self.share_cache.load()).clone();
+            bucket_names.extend(
+                buckets
+                    .into_iter()
+                    .map(|entry| (DatasetId(entry.dataset), entry.name)),
+            );
+            share_names.extend(
+                shares
+                    .into_iter()
+                    .map(|entry| (DatasetId(entry.dataset), entry.name)),
+            );
+            self.bucket_cache.store(Arc::new(bucket_names));
+            self.share_cache.store(Arc::new(share_names));
+        }
         let existing: BTreeSet<QuotaScope> = self.enforcer.active_scopes().into_iter().collect();
         let ts = self.now_ms();
         self.enforcer.sync_rules(&mapped, ts)?;

@@ -3,7 +3,7 @@
 use crate::{Error, Result};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 use volume::{
-    CommitGuard, CommitGuards, KvCommitFailure, KvOp, Snapshot, Store, Value,
+    CommitGuard, CommitGuards, KvCommitFailure, KvGuard, KvOp, Snapshot, Store, Value,
     budget::{MemoryLease, WriteCost},
     transaction::{OverlayWriteGuard, staging_entry_bytes},
     tree,
@@ -58,6 +58,7 @@ impl<'db> OverlayWriter<'db> {
         let snapshot_generation = snapshot.generation();
         let staged = StagedMutations {
             entries: BTreeMap::new(),
+            guards: Vec::new(),
             lease: snapshot.reserve_memory(0)?,
         };
         Ok(Self {
@@ -168,6 +169,30 @@ impl<'db> OverlayWriter<'db> {
         Ok((sum, keys))
     }
 
+    pub fn assert_absent(&mut self, key: &[u8]) -> Result<()> {
+        if self.staged.entries.contains_key(key) {
+            return Ok(());
+        }
+        self.run(key.len(), |writer| {
+            validate_kv_bounds(key, None)?;
+            writer.staged.stage_guard(key, None)
+        })
+    }
+
+    pub fn assert_eq(&mut self, key: &[u8], expected: &[u8]) -> Result<()> {
+        if self.staged.entries.contains_key(key) {
+            return Ok(());
+        }
+        let bytes = key
+            .len()
+            .checked_add(expected.len())
+            .ok_or_else(|| Error::InvalidArgument("raw guard length overflow".into()))?;
+        self.run(bytes, |writer| {
+            validate_kv_bounds(key, Some(expected))?;
+            writer.staged.stage_guard(key, Some(expected))
+        })
+    }
+
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let bytes = key
             .len()
@@ -206,8 +231,9 @@ impl<'db> OverlayWriter<'db> {
         })
     }
 
-    /// Commit staged KV mutations atomically via `OverlayWriteGuard::commit_kv_ops`.
-    /// Returns `Ok(true)` if at least one mutation was committed.
+    /// Returns `Ok(true)` if all preconditions held and the batch committed, or
+    /// `Ok(false)` when a staged precondition failed (leaving the store
+    /// unmodified and rolling back commit guards).
     pub fn commit(self) -> Result<bool> {
         let Self {
             snapshot,
@@ -217,26 +243,28 @@ impl<'db> OverlayWriter<'db> {
             mut commit_guards,
             ..
         } = self;
-        // Release the read view pin and memory lease before acquiring WAL commit resources.
+        // Release the read view before acquiring WAL commit resources, but keep
+        // the staging lease until the borrowed operations and guards are gone.
         drop(snapshot);
         if failed {
             drop(staged);
             drop(overlay_guard);
             return Err(Error::Conflict("native facade transaction failed".into()));
         }
-        if staged.entries.is_empty() {
+        if staged.entries.is_empty() && staged.guards.is_empty() {
             drop(staged);
             drop(overlay_guard);
             commit_guards.disarm_all();
-            return Ok(false);
+            return Ok(true);
         }
         let result = staged.commit_kv_ops(overlay_guard);
         drop(staged);
         match result {
-            Ok(()) => {
+            Ok(true) => {
                 commit_guards.disarm_all();
                 Ok(true)
             }
+            Ok(false) => Ok(false),
             Err(KvCommitFailure::MayBeDurable(error)) => {
                 commit_guards.disarm_all();
                 Err(error)
@@ -287,6 +315,7 @@ impl<'db> OverlayWriter<'db> {
 /// Field order releases the lease only after the map and its buffers drop.
 struct StagedMutations {
     entries: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    guards: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     lease: MemoryLease,
 }
 
@@ -309,11 +338,20 @@ impl StagedMutations {
         }
     }
 
-    /// Borrow the staged map across the consumed session's commit return boundary.
+    fn stage_guard(&mut self, key: &[u8], expected: Option<&[u8]>) -> Result<()> {
+        let charge = staging_entry_bytes(key.len(), expected.map(<[u8]>::len))?;
+        self.lease.replace_allocations(charge, 0, || {
+            self.guards
+                .push((key.to_vec(), expected.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+    }
+
+    /// Borrow the staged map and guards across the consumed session's commit return boundary.
     fn commit_kv_ops(
         &self,
         overlay_guard: OverlayWriteGuard<'_>,
-    ) -> std::result::Result<(), KvCommitFailure> {
+    ) -> std::result::Result<bool, KvCommitFailure> {
         let ops: Vec<KvOp<'_>> = self
             .entries
             .iter()
@@ -322,7 +360,15 @@ impl StagedMutations {
                 None => KvOp::Delete(key.as_slice()),
             })
             .collect();
-        overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT)
+        let guards: Vec<KvGuard<'_>> = self
+            .guards
+            .iter()
+            .map(|(key, expected)| match expected {
+                Some(value) => KvGuard::Equal(key.as_slice(), value.as_slice()),
+                None => KvGuard::Absent(key.as_slice()),
+            })
+            .collect();
+        overlay_guard.commit_kv_ops_checked(&guards, &ops, COMMIT_TIMEOUT)
     }
 }
 

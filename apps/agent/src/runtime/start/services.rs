@@ -85,13 +85,7 @@ pub(super) fn init_data_services(
         uploads.clone(),
     )?;
 
-    let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone()));
-    let quota_weak = Arc::downgrade(&quota);
-    catalog.set_on_dataset_retired(Arc::new(move |dataset| {
-        if let Some(quota) = quota_weak.upgrade() {
-            quota.evict_dataset(dataset);
-        }
-    }));
+    let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone())?);
 
     let branched_user = build_user_object_router(
         &storage.microstore_router,
@@ -439,6 +433,7 @@ pub(super) fn init_replication_and_shield(
         .transpose()?;
     if let Some(repl) = &replication {
         repl.set_maintenance_tracker(storage.maintenance.clone());
+        repl.set_quota_runtime(data.quota.clone());
         *storage.repl_slot.lock() = Some(repl.clone());
         services = services.with_quorum(repl.quorum_service());
     }

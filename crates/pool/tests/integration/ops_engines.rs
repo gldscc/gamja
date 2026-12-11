@@ -62,28 +62,34 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
     .map(|resolution| {
         encode_rollup_key(resolution, resolution.align_ts(120_000), "pool_ops_bytes")
     });
+    let mut expected_ops_keys: Vec<Vec<u8>> = expected_buckets.into_iter().collect();
+    // Completed v2 rollup retirement marker (durable even on a fresh Store; an
+    // empty ring has no replay checkpoint), the per-dataset counter baseline-ready
+    // marker written at Pool open, and the replicated per-dataset byte counter
+    // written by the user object put above.
+    expected_ops_keys.push(b"\x82ops/rollup_retirement_v2".to_vec());
+    expected_ops_keys.push(contracts::ops::QUOTA_BASELINE_READY_KEY.to_vec());
+    expected_ops_keys.push(contracts::ops::quota_dataset_bytes_key(DatasetId(1)).to_vec());
+    // The parents own a baseline atomically initialized with each parent.
+    for resolution in [RollupResolution::FiveMinutes, RollupResolution::OneHour] {
+        let parent = encode_rollup_key(resolution, resolution.align_ts(120_000), "pool_ops_bytes");
+        let mut base = OPS_KEY_PREFIX.to_vec();
+        base.extend_from_slice(b"pruned/");
+        base.extend_from_slice(parent.strip_prefix(OPS_KEY_PREFIX).unwrap());
+        expected_ops_keys.push(base);
+    }
+    expected_ops_keys.sort();
+
     let snap = store.snapshot().unwrap();
     let mut rows = snap.export(Some(OPS_KEY_PREFIX)).unwrap();
-    let mut ops_keys = 0usize;
-    let mut bucket_keys = 0usize;
+    let mut ops_keys = Vec::new();
     while let Some(row) = rows.next_row().unwrap() {
         if !row.key().starts_with(OPS_KEY_PREFIX) {
             break;
         }
-        ops_keys += 1;
-        if expected_buckets
-            .iter()
-            .any(|key| key.as_slice() == row.key())
-        {
-            bucket_keys += 1;
-        }
+        ops_keys.push(row.key().to_vec());
     }
-    assert_eq!(bucket_keys, expected_buckets.len());
-    // The completed v2 retirement marker is durable even on a fresh Store
-    // and lives outside the resolution prefixes. An empty ring has no replay
-    // checkpoint. The 5m and 1h parents each own a baseline which is
-    // initialized atomically with the parent and removed at its TTL.
-    assert_eq!(ops_keys, expected_buckets.len() + 3);
+    assert_eq!(ops_keys, expected_ops_keys);
     drop(rows);
     assert_eq!(
         pool::BitRotScrubber::new(store)

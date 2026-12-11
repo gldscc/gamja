@@ -216,6 +216,7 @@ fn probe_parent_reachable(rpc_addr: &str) -> bool {
 
 pub(super) fn maintenance_loop(
     catalog: Arc<Catalog>,
+    quota: Arc<crate::runtime::AgentQuotaRuntime>,
     root_files: Option<Arc<pool::Files>>,
     signal: ShutdownSignal,
 ) {
@@ -226,7 +227,10 @@ pub(super) fn maintenance_loop(
     let mut next_wait = schedule.initial_phase();
     while signal.wait_interval(next_wait) {
         next_wait = schedule.next_interval();
-        let _ = catalog.retire_step();
+        if let Ok((true, Some(ds))) = catalog.retire_step_with_finalized() {
+            quota.evict_dataset(ds);
+        }
+        quota.resync_stale_dataset_caches();
         if let Ok(shares) = catalog.containers(ContainerKind::Share) {
             share_cursors.retain(|slot, _| shares.iter().any(|c| c.slot == *slot));
             let managed: Vec<_> = shares.into_iter().filter(|c| c.slot != 0).collect();

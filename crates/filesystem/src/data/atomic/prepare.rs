@@ -214,15 +214,27 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         targets.iter().map(|target| (target.inode, target.offset)),
                         &prepared.hashes[..count],
                     )?;
+                    let mut total_growth = 0u64;
                     for t in first_targets() {
                         // Rebase on authoritative attributes and change only the explicit full blocks.
                         let mut node = node_in(&transaction, t.inode)?;
+                        let old_size = node.attrs.size;
                         for write in targets.iter().filter(|write| write.inode == t.inode) {
                             node.attrs.size =
                                 node.attrs.size.max(write.offset + BLOCK_BYTES as u64);
                             node.touch(true)?;
                         }
+                        if crate::trees::visible_file_in(&transaction, &node)? {
+                            total_growth = total_growth
+                                .saturating_add(node.attrs.size.saturating_sub(old_size));
+                        }
                         save_node(&transaction, &node)?;
+                    }
+                    if total_growth > 0 {
+                        self.stage_dataset_bytes_delta(
+                            &transaction,
+                            contracts::ops::signed_usage_delta(total_growth, 0),
+                        )?;
                     }
                     transaction.commit().map_err(uncertain)?;
                     Ok(prepared.counts)

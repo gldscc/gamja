@@ -1,5 +1,6 @@
 {{- if and .Values.daemon.enabled .Values.ingress.enabled }}
 {{- include "gamja.validateAdminConsoleHost" . }}
+{{- include "gamja.validateWebdavAuthFrontDoor" . }}
 {{- $fullname := include "gamja.fullname" . }}
 {{- $edgeData := printf "%s-edge-data" $fullname }}
 {{- $edgeControl := printf "%s-edge-control" $fullname }}

@@ -9,16 +9,24 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import type { ResourceScope } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
-import type { Locale } from '@/lib/types';
+import type { AutoRagPolicy, Locale } from '@/lib/types';
 import { AutoRagPolicySheet } from './auto-rag/AutoRagPolicySheet';
 import { AutoRagPolicyTable } from './auto-rag/AutoRagPolicyTable';
 import {
   buildAutoRagPolicyPayload,
+  createAutoRagFormFromPolicy,
   createInitialAutoRagForm,
+  evaluateAutoRagSubmitGuard,
   filterAutoRagPolicies,
+  findAutoRagPolicyById,
+  getAutoRagCatalogStatus,
+  suggestUniqueAutoRagPolicyId,
   type AutoRagFormState,
   type AutoRagModeFilter,
+  type AutoRagSheetMode,
+  type AutoRagUpdateTargetStatus,
 } from './auto-rag/autoRagForm';
 import { useAutoRagPolicies } from './auto-rag/useAutoRagPolicies';
 
@@ -50,31 +58,151 @@ export function AutoRagPanel({
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   const [sheetOpen, setSheetOpen] = React.useState(false);
+  const [sheetMode, setSheetMode] = React.useState<AutoRagSheetMode>('create');
+  const [editingTarget, setEditingTarget] = React.useState<{
+    policyId: string;
+    scope: ResourceScope;
+  } | null>(null);
+  const [unverifiedAck, setUnverifiedAck] = React.useState<{
+    policyId: string;
+    scope: ResourceScope;
+    updatedAt: number | null;
+  } | null>(null);
   const [form, setForm] = React.useState<AutoRagFormState>(() =>
     createInitialAutoRagForm(defaultBucket, availableBuckets),
   );
 
+  const catalogStatus = getAutoRagCatalogStatus(policies);
+
   const patchForm = React.useCallback((patch: Partial<AutoRagFormState>) => {
+    if (patch.policyId !== undefined) {
+      setUnverifiedAck(null);
+    }
     setForm((prev) => ({ ...prev, ...patch }));
   }, []);
 
   const openNewSheet = React.useCallback(() => {
+    setSheetMode('create');
+    setEditingTarget(null);
+    setUnverifiedAck(null);
     setForm(createInitialAutoRagForm(defaultBucket, availableBuckets));
     setSheetOpen(true);
   }, [defaultBucket, availableBuckets]);
+
+  const openEditSheet = React.useCallback(
+    (policy: AutoRagPolicy) => {
+      setSheetMode('update');
+      setEditingTarget({ policyId: policy.policy_id, scope: policies.scope });
+      setUnverifiedAck(null);
+      setForm(createAutoRagFormFromPolicy(policy));
+      setSheetOpen(true);
+    },
+    [policies.scope],
+  );
+
+  const handleSheetOpenChange = React.useCallback((open: boolean) => {
+    setSheetOpen(open);
+    if (!open) {
+      setEditingTarget(null);
+      setUnverifiedAck(null);
+    }
+  }, []);
+
+  const collidingPolicy = React.useMemo(
+    () => (sheetMode === 'create' ? findAutoRagPolicyById(policies.data, form.policyId) : null),
+    [sheetMode, policies.data, form.policyId],
+  );
+
+  const editScopeMatches =
+    sheetMode === 'update' && editingTarget !== null && editingTarget.scope === policies.scope;
+
+  const existingPolicy = React.useMemo(() => {
+    if (!editScopeMatches || !editingTarget) return null;
+    return findAutoRagPolicyById(policies.data, editingTarget.policyId);
+  }, [editScopeMatches, editingTarget, policies.data]);
+
+  const updateTargetStatus: AutoRagUpdateTargetStatus =
+    sheetMode !== 'update'
+      ? 'present'
+      : !editScopeMatches
+        ? 'scope_changed'
+        : existingPolicy !== null
+          ? 'present'
+          : 'removed';
+
+  const handleSwitchToCreate = React.useCallback(() => {
+    setSheetMode('create');
+    setEditingTarget(null);
+    setUnverifiedAck(null);
+    if (updateTargetStatus === 'scope_changed') {
+      setForm(createInitialAutoRagForm(defaultBucket, availableBuckets));
+    }
+  }, [updateTargetStatus, defaultBucket, availableBuckets]);
+
+  const suggestedPolicyId = React.useMemo(
+    () => suggestUniqueAutoRagPolicyId(form.policyId, policies.data),
+    [form.policyId, policies.data],
+  );
+
+  const trimmedPolicyId = form.policyId.trim();
+  const allowUnverifiedSave =
+    sheetMode === 'create' &&
+    collidingPolicy === null &&
+    catalogStatus !== 'ready' &&
+    trimmedPolicyId.length > 0 &&
+    unverifiedAck !== null &&
+    unverifiedAck.scope === policies.scope &&
+    unverifiedAck.policyId === trimmedPolicyId &&
+    unverifiedAck.updatedAt === policies.updatedAt;
+
+  const handleAllowUnverifiedSaveChange = React.useCallback(
+    (allow: boolean) => {
+      setUnverifiedAck(
+        allow && trimmedPolicyId
+          ? {
+              policyId: trimmedPolicyId,
+              scope: policies.scope,
+              updatedAt: policies.updatedAt,
+            }
+          : null,
+      );
+    },
+    [trimmedPolicyId, policies.scope, policies.updatedAt],
+  );
+
+  const handleUseSuggestedId = React.useCallback(() => {
+    setUnverifiedAck(null);
+    setForm((prev) => ({ ...prev, policyId: suggestedPolicyId }));
+  }, [suggestedPolicyId]);
 
   const filtered = React.useMemo(
     () => filterAutoRagPolicies(policies.data ?? [], defaultBucket, modeFilter),
     [policies.data, defaultBucket, modeFilter],
   );
 
+  const submitGuard = evaluateAutoRagSubmitGuard({
+    mode: sheetMode,
+    form,
+    existingPolicy,
+    collidingPolicy,
+    catalogStatus,
+    allowUnverifiedSave,
+    busy,
+  });
+
   async function handleSave(event: React.FormEvent) {
     event.preventDefault();
-    if (!form.policyId.trim() || !form.sourceBucket.trim() || !form.targetTable.trim() || busy) {
+    if (!submitGuard.canSubmit) {
       return;
     }
-    const ok = await savePolicy(buildAutoRagPolicyPayload(form));
-    if (ok && policies.scope.isCurrent()) setSheetOpen(false);
+    const ok = await savePolicy(
+      buildAutoRagPolicyPayload(form, sheetMode === 'update' ? existingPolicy : null),
+    );
+    if (ok && policies.scope.isCurrent()) {
+      setEditingTarget(null);
+      setUnverifiedAck(null);
+      setSheetOpen(false);
+    }
   }
 
   return (
@@ -103,6 +231,7 @@ export function AutoRagPanel({
               <SelectContent>
                 <SelectItem value="all">{t('autorag.all_modes', undefined, locale)}</SelectItem>
                 <SelectItem value="bm25">{t('autorag.mode_bm25', undefined, locale)}</SelectItem>
+                <SelectItem value="dense">{t('autorag.mode_dense', undefined, locale)}</SelectItem>
                 <SelectItem value="hybrid">
                   {t('autorag.mode_hybrid', undefined, locale)}
                 </SelectItem>
@@ -123,6 +252,7 @@ export function AutoRagPanel({
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
+          onEdit={openEditSheet}
           onReplay={(id) => void replayDlq(id)}
           onDelete={(id) => void deletePolicy(id)}
         />
@@ -130,9 +260,21 @@ export function AutoRagPanel({
 
       <AutoRagPolicySheet
         open={sheetOpen}
-        onOpenChange={setSheetOpen}
+        onOpenChange={handleSheetOpenChange}
+        mode={sheetMode}
         form={form}
         onPatch={patchForm}
+        existingPolicy={existingPolicy}
+        updateTargetStatus={updateTargetStatus}
+        onSwitchToCreate={handleSwitchToCreate}
+        collidingPolicy={collidingPolicy}
+        suggestedPolicyId={suggestedPolicyId}
+        catalogStatus={catalogStatus}
+        onRetryCatalog={() => void policies.reload()}
+        onUseSuggestedId={handleUseSuggestedId}
+        onLoadExistingPolicy={openEditSheet}
+        allowUnverifiedSave={allowUnverifiedSave}
+        onAllowUnverifiedSaveChange={handleAllowUnverifiedSaveChange}
         locale={locale}
         busy={busy}
         onSubmit={(event) => void handleSave(event)}

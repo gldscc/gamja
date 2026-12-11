@@ -52,6 +52,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 if let Some(condition) = condition {
                     crate::object::check_condition(condition, Some(&node))?;
                 }
+                let was_visible = crate::trees::visible_file_in(&tx, &node)?;
                 if node.attrs.kind == FileKind::Directory {
                     if !is_empty(&tx, inode)? {
                         return Err(Error::NotEmpty);
@@ -74,12 +75,43 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 parent_node.touch(true)?;
                 save_node(&tx, &node)?;
                 save_node(&tx, &parent_node)?;
-                tx.commit().map_err(uncertain)?;
+                if was_visible && !crate::trees::visible_file_in(&tx, &node)? && node.attrs.size > 0
+                {
+                    self.stage_dataset_bytes_delta(
+                        &tx,
+                        contracts::ops::signed_usage_delta(0, node.attrs.size),
+                    )?;
+                }
+                if !tx.commit_checked().map_err(uncertain)? {
+                    attempt += 1;
+                    if attempt >= 16 {
+                        return Err(Error::Conflict);
+                    }
+                    continue;
+                }
                 return self.reclaim_unlinked(inode);
             }
         })
     }
     pub fn link(&self, inode: u64, parent: u64, name: &str) -> Result<()> {
+        self.link_inner(inode, parent, name, None)
+    }
+    pub fn link_with_precondition(
+        &self,
+        inode: u64,
+        parent: u64,
+        name: &str,
+        precondition: crate::LinkBytePrecondition,
+    ) -> Result<()> {
+        self.link_inner(inode, parent, name, Some(precondition))
+    }
+    fn link_inner(
+        &self,
+        inode: u64,
+        parent: u64,
+        name: &str,
+        precondition: Option<crate::LinkBytePrecondition>,
+    ) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
             let _lock = self
                 .locks
@@ -96,12 +128,33 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if entry(&tx, parent, name)?.is_some() {
                 return Err(Error::Exists);
             }
+            let prev_generation = node.attrs.generation;
+            let prev_change = node.attrs.change;
+            let was_visible = crate::trees::visible_file_in(&tx, &node)?;
             add_entry(&tx, parent, name, inode)?;
             node.attrs.nlink = node.attrs.nlink.checked_add(1).ok_or(Error::Resource)?;
             node.touch(false)?;
             parent_node.touch(true)?;
             save_node(&tx, &node)?;
             save_node(&tx, &parent_node)?;
+            let add_bytes = if !was_visible && crate::trees::visible_file_in(&tx, &node)? {
+                node.attrs.size
+            } else {
+                0
+            };
+            if let Some(expected) = precondition
+                && (prev_generation != expected.generation
+                    || prev_change != expected.change
+                    || add_bytes != expected.add_bytes)
+            {
+                return Err(Error::Conflict);
+            }
+            if add_bytes > 0 {
+                self.stage_dataset_bytes_delta(
+                    &tx,
+                    contracts::ops::signed_usage_delta(add_bytes, 0),
+                )?;
+            }
             tx.commit().map_err(uncertain)
         })
     }

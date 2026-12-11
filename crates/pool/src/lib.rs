@@ -61,3 +61,6 @@ pub use telemetry_ring::{
     RollupBucket, RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer,
     TelemetryRollupStore, TelemetrySample,
 };
+
+#[doc(hidden)]
+pub use kv::{clear_guarded_counter_failures, inject_next_guarded_counter_failure};

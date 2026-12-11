@@ -212,7 +212,7 @@ data:
   gw-webdav.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.metricsPort) | quote }}
-    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    public_origin = {{ include "gamja.webdavPublicOrigin" . | quote }}
     share_public_host = {{ printf "%s-gw-nfs" $fullname | quote }}
     share_public_port = {{ int .Values.nfs.port }}
     read_only = {{ .Values.webdav.readOnly }}
@@ -363,11 +363,20 @@ data:
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.idVault.metricsPort) | quote }}
     issuer = {{ default (printf "http://%s-id-vault:%d" $fullname (int .Values.idVault.port)) .Values.idVault.issuer | quote }}
     region = {{ .Values.idVault.region | quote }}
+    public_origin = {{ include "gamja.webdavPublicOrigin" . | quote }}
     shamir_threshold = {{ int .Values.idVault.shamirThreshold }}
     shamir_shares = {{ int .Values.idVault.shamirShares }}
     max_connections = {{ int .Values.idVault.maxConnections }}
     max_blocking_workers = {{ int .Values.idVault.maxBlockingWorkers }}
     drain_timeout_seconds = {{ int64 .Values.idVault.drainTimeoutSeconds }}
+
+    {{- if .Values.auth.oidc.enabled }}
+    [auth.oidc]
+    issuer = {{ .Values.auth.oidc.issuer | quote }}
+    client_id = {{ .Values.auth.oidc.clientId | quote }}
+    allowed_algorithms = {{ .Values.auth.oidc.allowedAlgorithms | toJson }}
+    approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
+    {{- end }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-id-vault" $fullname)) | nindent 4 }}
   {{- end }}

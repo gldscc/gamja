@@ -3,14 +3,14 @@ use super::*;
 use contracts::files::{FileAttributes, FileKind, FileTime};
 use std::ops::Range;
 
-fn eligible_inode(tx: &kv::ReadTransaction, attrs: &FileAttributes) -> Result<bool> {
-    if attrs.kind != FileKind::File || attrs.nlink == 0 {
+fn eligible_inode(tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
+    if !crate::trees::visible_file_at(tx, node)? {
         return Ok(false);
     }
     Ok(tx
         .open_table(TRUNCATES)
         .map_err(backend)?
-        .get(attrs.inode)
+        .get(node.attrs.inode)
         .map_err(backend)?
         .is_none())
 }
@@ -28,6 +28,21 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         timestamp: FileTime,
         check: impl FnOnce(&FileAttributes) -> Result<()>,
     ) -> Result<Option<ApprovedWrite>> {
+        Ok(self
+            .describe_approved_write_with_size(snapshot, pending, inode, range, timestamp, check)?
+            .map(|(edit, _)| edit))
+    }
+
+    /// Like [`Self::describe_approved_write`], also returning the projected pre-write file size.
+    pub fn describe_approved_write_with_size(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        range: Range<u64>,
+        timestamp: FileTime,
+        check: impl FnOnce(&FileAttributes) -> Result<()>,
+    ) -> Result<Option<(ApprovedWrite, u64)>> {
         let bytes = range
             .end
             .checked_sub(range.start)
@@ -47,7 +62,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 Error::Invalid
             });
         }
-        if !eligible_inode(&tx, &node.attrs)? {
+        if !eligible_inode(&tx, &node)? {
             return Ok(None);
         }
         let edit = ApprovedWrite {
@@ -59,6 +74,21 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             timestamp,
         };
         edit.validate(&node)?;
-        Ok(Some(edit))
+        Ok(Some((edit, node.attrs.size)))
+    }
+
+    /// Return the committed size of `inode` at `snapshot` if it is a live regular file
+    /// (reachable from the live namespace), or `None` otherwise.
+    pub fn live_file_size_at(&self, snapshot: &kv::Snapshot, inode: u64) -> Result<Option<u64>> {
+        let tx = self
+            .database
+            .begin_read_at(snapshot.try_clone().map_err(backend)?)
+            .map_err(backend)?;
+        let node = match self.projected_node_at(&tx, inode, None) {
+            Ok((node, _)) => node,
+            Err(Error::NotFound) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(crate::trees::visible_file_at(&tx, &node)?.then_some(node.attrs.size))
     }
 }

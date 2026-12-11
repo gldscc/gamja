@@ -129,8 +129,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .insert(key.as_slice(), encode_receipt(&receipt).as_slice())
                 .map_err(backend)?;
         }
+        let old_size = node.attrs.size;
         write.apply(&mut node, end);
         put_node(tx, &node)?;
+        if node.attrs.size != old_size && crate::trees::visible_file_in(tx, &node)? {
+            self.stage_dataset_bytes_delta(
+                tx,
+                contracts::ops::signed_usage_delta(node.attrs.size, old_size),
+            )?;
+        }
         advance_live_epoch(tx, 1)
     }
 }

@@ -1,6 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -209,7 +210,7 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
     const tableInput = within(dialog).getByPlaceholderText('rag_chunks');
     await user.clear(tableInput);
     await user.type(tableInput, 'team_a_docs');
-    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
 
     await waitFor(() =>
       expect(api.upsertUserAutoRag).toHaveBeenCalledWith(
@@ -256,5 +257,82 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
       expect(screen.queryByText('docs-bm25')).not.toBeInTheDocument();
       expect(screen.getByText('kb-hybrid')).toBeInTheDocument();
     });
+  });
+
+  it('filters each supported mode independently of whether the policy is enabled', async () => {
+    const user = userEvent.setup();
+    const modes = [
+      { id: 'bm25', label: 'Zero-Egress BM25', sparse_bm25: true, dense_embed: null },
+      {
+        id: 'dense',
+        label: 'Vector Only (Dense)',
+        sparse_bm25: false,
+        dense_embed: HYBRID_DLQ_STATUS.policy.dense_embed,
+      },
+      {
+        id: 'hybrid',
+        label: 'Hybrid (BM25 + Vector)',
+        sparse_bm25: true,
+        dense_embed: HYBRID_DLQ_STATUS.policy.dense_embed,
+      },
+    ];
+    const policies = modes.flatMap(({ id, sparse_bm25, dense_embed }) =>
+      [true, false].map((enabled) => {
+        const policyId = `${id}-${enabled ? 'on' : 'off'}`;
+        return {
+          ...BM25_STATUS,
+          policy: {
+            ...BM25_STATUS.policy,
+            policy_id: policyId,
+            sparse_bm25,
+            dense_embed,
+            enabled,
+          },
+          stats: { ...BM25_STATUS.stats, policy_id: policyId },
+        };
+      }),
+    );
+    vi.mocked(api.listUserAutoRag).mockResolvedValue([
+      ...policies,
+      {
+        ...BM25_STATUS,
+        policy: {
+          ...BM25_STATUS.policy,
+          policy_id: 'other-bucket-dense',
+          source_bucket: 'other-bucket',
+          sparse_bm25: false,
+          dense_embed: HYBRID_DLQ_STATUS.policy.dense_embed,
+          enabled: false,
+        },
+        stats: { ...BM25_STATUS.stats, policy_id: 'other-bucket-dense' },
+      },
+    ]);
+
+    wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="ml-data" />);
+
+    await screen.findByText('bm25-on');
+    await user.click(screen.getByRole('combobox', { name: 'Rows' }));
+    await user.click(await screen.findByRole('option', { name: '10' }));
+    const table = within(screen.getByRole('table'));
+    expect(table.getAllByRole('row')).toHaveLength(7);
+    expect(table.getByRole('columnheader', { name: 'Status' })).toBeInTheDocument();
+
+    for (const { id, label } of modes) {
+      await user.click(screen.getByRole('combobox', { name: 'Auto-RAG mode filter' }));
+      await user.click(await screen.findByRole('option', { name: label }));
+
+      expect(table.getAllByRole('row')).toHaveLength(3);
+      for (const [suffix, status] of [['on', 'Enabled'], ['off', 'Disabled']]) {
+        const row = within(table.getByRole('row', { name: new RegExp(`^${id}-${suffix} `) }));
+        expect(row.getByRole('cell', { name: label })).toBeInTheDocument();
+        expect(row.getByRole('cell', { name: status })).toBeInTheDocument();
+      }
+      expect(table.queryByText('other-bucket-dense')).not.toBeInTheDocument();
+    }
+
+    await user.click(screen.getByRole('combobox', { name: 'Auto-RAG mode filter' }));
+    await user.click(await screen.findByRole('option', { name: 'All Modes' }));
+    expect(table.getAllByRole('row')).toHaveLength(7);
+    expect(table.queryByText('other-bucket-dense')).not.toBeInTheDocument();
   });
 });

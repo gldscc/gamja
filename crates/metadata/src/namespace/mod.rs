@@ -199,31 +199,53 @@ impl NamespacePort for MetadataStore {
         condition: ObjectCondition,
     ) -> Result<()> {
         let encoded = object_key(dataset, key)?;
-        let tx = self.database.begin_write_for(dataset.0)?;
-        {
-            let mut objects = tx.open_table(OBJECTS)?;
-            let current = objects
-                .get(encoded.as_slice())?
-                .map(|v| decode_object(v.value(), dataset, key))
-                .transpose()?;
-            match condition {
-                ObjectCondition::Any => {}
-                ObjectCondition::Missing => {
-                    if current.is_some() {
-                        return Err(Error::conflict("object exists"));
+        for _ in 0..crate::database::COUNTER_CAS_RETRIES {
+            let tx = self.database.begin_write_for(dataset.0)?;
+            let removed_bytes = {
+                let mut objects = tx.open_table(OBJECTS)?;
+                let current = objects
+                    .get(encoded.as_slice())?
+                    .map(|v| decode_object(v.value(), dataset, key))
+                    .transpose()?;
+                match condition {
+                    ObjectCondition::Any => {}
+                    ObjectCondition::Missing => {
+                        if current.is_some() {
+                            return Err(Error::conflict("object exists"));
+                        }
+                    }
+                    ObjectCondition::Version(expected) => {
+                        let object =
+                            current.ok_or_else(|| Error::conflict("object no longer exists"))?;
+                        if ObjectInfo::from_blob(object.clone(), Vec::new())?.version != expected {
+                            return Err(Error::conflict("object version changed"));
+                        }
+                        objects.remove(encoded.as_slice())?;
+                        drop(objects);
+                        let delta =
+                            contracts::ops::signed_usage_delta(0, object.receipt.logical_bytes);
+                        self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+                        if tx.commit_checked()? {
+                            return Ok(());
+                        }
+                        continue;
                     }
                 }
-                ObjectCondition::Version(expected) => {
-                    let object =
-                        current.ok_or_else(|| Error::conflict("object no longer exists"))?;
-                    if ObjectInfo::from_blob(object, Vec::new())?.version != expected {
-                        return Err(Error::conflict("object version changed"));
-                    }
-                }
+                let removed = current.as_ref().map_or(0, |o| o.receipt.logical_bytes);
+                objects.remove(encoded.as_slice())?;
+                removed
+            };
+            if removed_bytes > 0 {
+                let delta = contracts::ops::signed_usage_delta(0, removed_bytes);
+                self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
             }
-            objects.remove(encoded.as_slice())?;
+            if tx.commit_checked()? {
+                return Ok(());
+            }
         }
-        tx.commit()
+        Err(Error::conflict(
+            "dataset quota counter contention exhausted retries",
+        ))
     }
 
     fn list_objects(
@@ -239,37 +261,53 @@ impl NamespacePort for MetadataStore {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         let source_key = object_key(dataset, source)?;
         let destination_key = object_key(dataset, destination)?;
-        let tx = self.database.begin_write_for(dataset.0)?;
-        {
-            let mut table = tx.open_table(OBJECTS)?;
-            let mut record = {
-                let value = table.get(source_key.as_slice())?.ok_or(Error::NotFound)?;
-                let record = OperationRecord::decode(value.value())?;
-                decode_object(value.value(), dataset, source)?;
-                record
+        for _ in 0..crate::database::COUNTER_CAS_RETRIES {
+            let tx = self.database.begin_write_for(dataset.0)?;
+            let replaced_bytes = {
+                let mut table = tx.open_table(OBJECTS)?;
+                let mut record = {
+                    let value = table.get(source_key.as_slice())?.ok_or(Error::NotFound)?;
+                    let record = OperationRecord::decode(value.value())?;
+                    decode_object(value.value(), dataset, source)?;
+                    record
+                };
+                if source == destination {
+                    return Ok(());
+                }
+                let existing_dest = table
+                    .get(destination_key.as_slice())?
+                    .map(|v| decode_object(v.value(), dataset, destination))
+                    .transpose()?;
+                let replaced = existing_dest
+                    .as_ref()
+                    .map_or(0, |v| v.receipt.logical_bytes);
+                let generation = existing_dest
+                    .map_or(0, |v| v.generation)
+                    .checked_add(1)
+                    .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
+                record.request.key = destination.to_owned();
+                record.request.expected_generation = generation - 1;
+                if let Outcome::Committed {
+                    generation: old, ..
+                } = &mut record.outcome
+                {
+                    *old = generation;
+                }
+                let bytes = record.encode()?;
+                table.insert(destination_key.as_slice(), bytes.as_slice())?;
+                table.remove(source_key.as_slice())?;
+                replaced
             };
-            if source == destination {
+            if replaced_bytes > 0 {
+                let delta = contracts::ops::signed_usage_delta(0, replaced_bytes);
+                self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+            }
+            if tx.commit_checked()? {
                 return Ok(());
             }
-            let generation = table
-                .get(destination_key.as_slice())?
-                .map(|v| decode_object(v.value(), dataset, destination))
-                .transpose()?
-                .map_or(0, |v| v.generation)
-                .checked_add(1)
-                .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
-            record.request.key = destination.to_owned();
-            record.request.expected_generation = generation - 1;
-            if let Outcome::Committed {
-                generation: old, ..
-            } = &mut record.outcome
-            {
-                *old = generation;
-            }
-            let bytes = record.encode()?;
-            table.insert(destination_key.as_slice(), bytes.as_slice())?;
-            table.remove(source_key.as_slice())?;
         }
-        tx.commit()
+        Err(Error::conflict(
+            "dataset quota counter contention exhausted retries",
+        ))
     }
 }

@@ -154,6 +154,7 @@ impl Pool {
                     )
                 }?;
                 let filesystem = filesystem
+                    .with_dataset_byte_accounting(true)
                     .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(
                         &self.blob,
                     ))))?

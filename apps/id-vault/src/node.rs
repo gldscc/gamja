@@ -30,7 +30,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -53,14 +53,6 @@ pub enum NodePhase {
 }
 
 impl NodePhase {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Sealed,
-            2 => Self::Ready,
-            _ => Self::Bootstrapping,
-        }
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bootstrapping => "Bootstrapping",
@@ -71,7 +63,6 @@ impl NodePhase {
 }
 
 struct RuntimeSlot {
-    phase: AtomicU8,
     service: RwLock<Option<Arc<IdVaultService>>>,
     bootstrap: Mutex<Option<BootstrapHandle>>,
 }
@@ -79,24 +70,23 @@ struct RuntimeSlot {
 impl RuntimeSlot {
     fn new() -> Self {
         Self {
-            phase: AtomicU8::new(NodePhase::Bootstrapping as u8),
             service: RwLock::new(None),
             bootstrap: Mutex::new(None),
         }
     }
 
-    fn current_phase(&self) -> NodePhase {
-        let p = NodePhase::from_u8(self.phase.load(Ordering::Acquire));
-        if p != NodePhase::Bootstrapping
-            && let Some(svc) = self.service.read().as_ref()
-        {
-            return if svc.keys.is_sealed() {
-                NodePhase::Sealed
-            } else {
-                NodePhase::Ready
-            };
-        }
-        p
+    fn probe_state(&self, accepting: &AtomicBool) -> (NodePhase, bool) {
+        let service = self.service.read();
+        let Some(svc) = service.as_ref() else {
+            return (NodePhase::Bootstrapping, false);
+        };
+        let state = svc.readiness();
+        let phase = if state.sealed {
+            NodePhase::Sealed
+        } else {
+            NodePhase::Ready
+        };
+        (phase, accepting.load(Ordering::Acquire) && state.ready)
     }
 }
 
@@ -135,8 +125,7 @@ impl IdVaultNode {
             Some(start_metrics_server(
                 mbind,
                 Arc::new(move || {
-                    let phase = m_slot.current_phase();
-                    let is_ready = r_gate.load(Ordering::Acquire) && phase == NodePhase::Ready;
+                    let (_, is_ready) = m_slot.probe_state(&r_gate);
                     MetricsSnapshot {
                         ready: is_ready,
                         fenced: false,
@@ -182,10 +171,20 @@ impl IdVaultNode {
         });
 
         let boot_cfg = config.build_bootstrap_config()?;
+        let app_cfg = Arc::new(config.clone());
         let c_slot = Arc::clone(&slot);
         let mut c_stop = stop_rx;
         let converge_task = Some(tokio::spawn(async move {
-            converge_cluster_loop(c_slot, boot_cfg, tls_tx, unseal, svc_cfg, &mut c_stop).await;
+            converge_cluster_loop(
+                c_slot,
+                boot_cfg,
+                tls_tx,
+                unseal,
+                svc_cfg,
+                app_cfg,
+                &mut c_stop,
+            )
+            .await;
         }));
 
         Ok(Self {
@@ -211,7 +210,7 @@ impl IdVaultNode {
     }
 
     pub fn phase(&self) -> NodePhase {
-        self.slot.current_phase()
+        self.slot.probe_state(&self.ready).0
     }
 
     pub(crate) fn exit_future(
@@ -257,6 +256,7 @@ async fn activate_cluster_vault(
     pool: &transport::AgentPool,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
+    app_cfg: &IdVaultAppConfig,
 ) -> Result<(
     Arc<auth::Authority>,
     Arc<gateway_kit::security::SecuritySyncTracker>,
@@ -271,13 +271,8 @@ async fn activate_cluster_vault(
     .await
     .map_err(|_| model::Error::ResourceExhausted("id-vault table ensure task failed".into()))??;
 
-    let origin = if svc_cfg.issuer.starts_with("https://") {
-        svc_cfg.issuer.as_str()
-    } else {
-        "https://gamja-id.internal"
-    };
-    let mut auth_cfg = auth::Config::new(origin)?;
-    auth_cfg.network.allow_insecure_loopback = svc_cfg.allow_loopback_webhooks;
+    // gamja-id owns the public `/auth/*` front door: its origin is the public origin.
+    let auth_cfg = app_cfg.build_auth_config()?;
     let max_staleness = auth_cfg.authz.security_max_staleness_secs;
     let (authority, tracker) = open_gateway_authority(pool, max_staleness, |tables| async move {
         auth::Authority::new(tables, auth_cfg).await
@@ -288,16 +283,10 @@ async fn activate_cluster_vault(
     let vstore = VaultStore::new(tp, ids);
     let svc = IdVaultService::new(vstore, Arc::clone(&authority), unseal, svc_cfg, None);
     let svc_boot = Arc::clone(&svc);
-    let st = tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
+    tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
         .await
         .map_err(|_| model::Error::ResourceExhausted("id-vault unseal task failed".into()))??;
-    let next_phase = if st.sealed {
-        NodePhase::Sealed
-    } else {
-        NodePhase::Ready
-    };
     *slot.service.write() = Some(svc);
-    slot.phase.store(next_phase as u8, Ordering::Release);
     Ok((authority, tracker))
 }
 
@@ -307,6 +296,7 @@ async fn converge_cluster_loop(
     tls_tx: oneshot::Sender<Option<ClusterTlsSlot>>,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
+    app_cfg: Arc<IdVaultAppConfig>,
     stop: &mut watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_millis(50);
@@ -355,8 +345,14 @@ async fn converge_cluster_loop(
                 .and_then(|r| r);
         match waited {
             Ok(_) => {
-                match activate_cluster_vault(&slot, &pool, Arc::clone(&unseal), svc_cfg.clone())
-                    .await
+                match activate_cluster_vault(
+                    &slot,
+                    &pool,
+                    Arc::clone(&unseal),
+                    svc_cfg.clone(),
+                    &app_cfg,
+                )
+                .await
                 {
                     Ok(activated) => break activated,
                     Err(err) => log_converge_retry("vault activation", &err, backoff),
@@ -459,7 +455,7 @@ where
     B::Data: Buf,
 {
     let path = req.uri().path();
-    let phase = slot.current_phase();
+    let (phase, is_ready) = slot.probe_state(&ready_gate);
     if req.method() == http::Method::GET && path == "/livez" {
         return json_status(
             StatusCode::OK,
@@ -467,7 +463,6 @@ where
         );
     }
     if req.method() == http::Method::GET && path == "/readyz" {
-        let is_ready = ready_gate.load(Ordering::Acquire) && phase == NodePhase::Ready;
         let code = if is_ready {
             StatusCode::OK
         } else {

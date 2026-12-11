@@ -170,7 +170,10 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         memory_bytes: Some(32 << 20),
         ..MemoryLimits::default()
     };
-    (cfg.datasets.buckets_enabled, cfg.gc.scrub_interval_secs) = (true, 1);
+    cfg.datasets.buckets_enabled = true;
+    // Exercise the manual pass in isolation: the periodic scrubber can enter
+    // maintenance on its jittered schedule during the subsequent status RPC.
+    cfg.gc.scrub_interval_secs = 0;
     (cfg.storage.media_class, cfg.storage.nvme_shards_per_disk) = (MediaClass::Nvme, 3);
     cfg.storage.microstore_disks = vec![
         MicroStoreDiskSettings {
@@ -241,13 +244,17 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         );
     }
     let srep = node.trigger_scrub()?;
+    let maintenance = admin.status()?.in_flight_maintenance;
     assert!(
-        admin.status()?.in_flight_maintenance.is_empty()
-            && srep.corruptions_detected == 0
-            && srep
-                .events
-                .iter()
-                .any(|e| e.event_type == "scrub.pass_completed")
+        maintenance.is_empty(),
+        "in-flight maintenance: {maintenance:?}"
+    );
+    assert_eq!(srep.corruptions_detected, 0, "{srep:?}");
+    assert!(
+        srep.events
+            .iter()
+            .any(|e| e.event_type == "scrub.pass_completed"),
+        "{srep:?}"
     );
     node.shutdown()
 }

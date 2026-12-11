@@ -203,8 +203,8 @@ pub(super) fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<Writ
         bytes: 3 * BLOCK_BYTES * edges + 4096 * edges,
     };
     Ok(WriteCost {
-        operations: operations + 8,
-        bytes: bytes + 512,
+        operations: operations + 9,
+        bytes: bytes + 576,
     } + block_cost
         + edge_cost)
 }

@@ -109,7 +109,7 @@ impl Fixture {
         let quota = Arc::new(AgentQuotaRuntime::new(
             Arc::clone(&self.router),
             Arc::clone(&self.catalog),
-        ));
+        )?);
         let shared_root = self.owner.filesystem(SHARED_ROOT, true)?;
         let user = crate::runtime::start::build_user_object_router(
             &self.router,

@@ -3,7 +3,8 @@
 use gateway_kit::{
     BaseSpec, BaseView, BaseViewMut, EnvReader, GatewayConfig, RuntimeLimits,
     default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
-    default_workers, load_env, loopback_addr, read_config, resolve_relative_path,
+    default_public_origin, default_workers, load_env, loopback_addr, read_config,
+    resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env, fs::read_text};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,13 @@ pub struct IdVaultAppConfig {
     pub issuer: String,
     #[serde(default = "default_region")]
     pub region: String,
+    /// Public origin of the `/auth/*` front door (`GAMJA_PUBLIC_ORIGIN`); CSRF/Origin checks on
+    /// login, DAV-credential, and static-key routes compare against it.
+    #[serde(default = "default_public_origin")]
+    pub public_origin: String,
+    /// Verifier-only `[auth]` settings (OIDC verifier); bootstrap seeding stays with console.
+    #[serde(default)]
+    pub auth: auth::VerifierAuthFileSettings,
     #[serde(default)]
     pub auto_unseal_key: Option<String>,
     #[serde(default)]
@@ -76,6 +84,8 @@ impl Default for IdVaultAppConfig {
             metrics_bind: default_metrics_bind(),
             issuer: default_issuer(),
             region: default_region(),
+            public_origin: default_public_origin(),
+            auth: auth::VerifierAuthFileSettings::default(),
             auto_unseal_key: None,
             auto_unseal_key_file: None,
             shamir_threshold: 1,
@@ -161,6 +171,7 @@ impl IdVaultAppConfig {
         self.base_mut().apply_env(&env, &BaseSpec::ID_VAULT)?;
         env.set_str("GAMJA_ID_VAULT_ISSUER", &mut self.issuer);
         env.set_str("GAMJA_ID_VAULT_REGION", &mut self.region);
+        env.set_str(gamja_env::PUBLIC_ORIGIN, &mut self.public_origin);
         env.set_opt_str("GAMJA_ID_VAULT_UNSEAL_KEY", &mut self.auto_unseal_key);
         env.set_opt_path(
             "GAMJA_ID_VAULT_UNSEAL_KEY_FILE",
@@ -201,7 +212,18 @@ impl IdVaultAppConfig {
         Ok(None)
     }
 
+    /// Builds the `auth::Config` of the `/auth/*` front door from `public_origin` and `[auth]`.
+    pub fn build_auth_config(&self) -> Result<auth::Config> {
+        let network = auth::AuthNetworkConfig::from_parts(
+            &self.public_origin,
+            self.allow_loopback_webhooks,
+            None,
+        )?;
+        self.auth.to_auth_config(network)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.build_auth_config()?;
         if self.shamir_threshold == 0 || self.shamir_threshold > self.shamir_shares {
             return Err(Error::InvalidArgument(
                 "shamir_threshold must be 1..=shamir_shares".into(),
@@ -229,5 +251,31 @@ impl GatewayConfig for IdVaultAppConfig {
 
     fn validate(&self) -> Result<()> {
         self.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_front_door_uses_public_origin_and_verifier_only_auth_block() {
+        let cfg = IdVaultAppConfig::from_env_with(|k| {
+            (k == gamja_env::PUBLIC_ORIGIN).then(|| "https://gamja.example.com".to_owned())
+        })
+        .expect("env config");
+        let auth = cfg.build_auth_config().expect("auth config");
+        assert_eq!(
+            auth.network.public_origin.origin().ascii_serialization(),
+            "https://gamja.example.com"
+        );
+        // Bootstrap seeding stays with console: the `[auth]` block is verifier-only.
+        let seeded = "[auth]\nbootstrap_admin_password_env = \"GAMJA_ADMIN_PW\"\n";
+        assert!(toml::from_str::<IdVaultAppConfig>(seeded).is_err());
+        let insecure = IdVaultAppConfig {
+            public_origin: "http://gamja.example.com".to_owned(),
+            ..IdVaultAppConfig::default()
+        };
+        assert!(insecure.validate().is_err());
     }
 }

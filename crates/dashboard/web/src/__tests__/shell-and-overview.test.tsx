@@ -376,22 +376,66 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(buildHeatmapSlots([cells[0]], [])[0]).toEqual(telemetryOnly);
   });
 
-  it('falls back to latest read_write_series point for Throughput when node throughput is 0', () => {
-    const zeroNodeTelemetry = {
+  it('renders measured idle rates but does not let provider rollup placeholders hide positive series rates', () => {
+    const placeholderTelemetry = {
       ...FULL_TELEMETRY,
+      total_iops: 0,
       total_bandwidth_bps: 0,
       nodes: FULL_TELEMETRY.nodes.map((n) => ({
         ...n,
+        cpu_usage_pct: 0,
+        iops_read: 0,
+        iops_write: 0,
         throughput_read_bps: 0,
         throughput_write_bps: 0,
+        p99_latency_us: 0,
+        samples: [],
       })),
     };
+    const idleTelemetry = {
+      ...placeholderTelemetry,
+      read_write_series: {
+        '15m': [
+          {
+            ts_ms: 1_700_000_060_000,
+            read_bps: 300_000_000,
+            write_bps: 150_000_000,
+            read_iops: 12000,
+            write_iops: 6500,
+          },
+          { ts_ms: 1_700_000_120_000, read_bps: 0, write_bps: 0, read_iops: 0, write_iops: 0 },
+        ],
+        '1h': [],
+        '6h': [],
+      },
+    };
 
-    render(
+    const { rerender } = render(
       <TooltipProvider>
         <OverviewView
           snapshot={FULL_CLUSTER_SNAPSHOT}
-          telemetry={zeroNodeTelemetry}
+          telemetry={idleTelemetry}
+          csrfToken="csrf"
+          onOpenDetail={vi.fn()}
+          onTriggerAdminOp={vi.fn()}
+          onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByText('0 B/s')).toBeInTheDocument();
+    expect(screen.getByText('0 B/s read · 0 B/s write')).toBeInTheDocument();
+    expect(screen.getByText('0 read · 0 write')).toBeInTheDocument();
+    expect(screen.queryByText('450 MB/s')).toBeNull();
+
+    // Provider fallback keeps its nonempty nodes and default-only rollup, attaching the live bands.
+    rerender(
+      <TooltipProvider>
+        <OverviewView
+          snapshot={FULL_CLUSTER_SNAPSHOT}
+          telemetry={placeholderTelemetry}
           csrfToken="csrf"
           onOpenDetail={vi.fn()}
           onTriggerAdminOp={vi.fn()}
@@ -404,7 +448,9 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
 
     expect(screen.getByText('450 MB/s')).toBeInTheDocument();
     expect(screen.getByText('300 MB/s read · 150 MB/s write')).toBeInTheDocument();
+    expect(screen.getByText('12k read · 6.5k write')).toBeInTheDocument();
     expect(screen.queryByText('0 B/s read · 0 B/s write')).toBeNull();
+    expect(screen.queryByText('0 read · 0 write')).toBeNull();
   });
 });
 

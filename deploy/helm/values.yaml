@@ -601,8 +601,9 @@ rdb:
 
 # Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics).
 # Multi-replica deployments (`replicaCount > 1`) MUST configure envelope auto-unseal via `unsealKeySecret`;
-# manual Shamir unseal keeps shares/root KEK in pod-local RAM (requires `replicaCount: 1` or pod-targeted unseal,
-# while `/readyz` fails closed with HTTP 503 on sealed pods so Services never route traffic to sealed replicas).
+# manual Shamir unseal keeps shares/root KEK in pod-local RAM (requires `replicaCount: 1`).
+# `/readyz` admits a manually sealed single-replica service once auth is initialized.
+# Auto-unseal pods must be unsealed to be ready, so the shared Service excludes resealed replicas.
 idVault:
   enabled: false
   replicaCount: 1
@@ -616,6 +617,7 @@ idVault:
   maxBlockingWorkers: 16
   drainTimeoutSeconds: 30
   externalEgressCIDRs: [] # Optional IP CIDRs for external HTTPS/SMTP egress (443/587/465: SmtpTls, HttpWebhook, external OIDC JWKS).
+  oidcEgressCIDRs: [] # Approved OIDC discovery, token and JWKS endpoint IP CIDRs (TCP 443 only); required with a dedicated WebDAV host, OIDC and NetworkPolicy.
   unsealKeySecret:
     name: ""
     key: ""
@@ -706,7 +708,7 @@ ingress:
   adminConsoleHost: "" # Required with console.enabled: Admin Console host (edge-control).
   s3Host: s3.gamja.example.invalid
   registryHost: registry.example.invalid
-  webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
+  webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty. A dedicated host needs idVault.enabled and becomes the public origin of both gamja-id auth and gw-webdav.
   tableHost: "" # Optional separate host for Table & Vector API.
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
   functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).

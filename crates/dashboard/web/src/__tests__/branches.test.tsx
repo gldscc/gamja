@@ -1201,14 +1201,20 @@ describe('Browser request scopes reject invalid and superseded time-travel selec
     fireEvent.change(asOf, { target: { value: '1700000000500' } });
     await user.click(screen.getByRole('button', { name: 'Run Search' }));
     expect(api.userHybridSearchTable).toHaveBeenCalledWith(
-      'docs_rag', expect.any(Object), 'csrf-user', { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+      'docs_rag',
+      expect.any(Object),
+      'csrf-user',
+      { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500, signal: expect.any(AbortSignal) },
     );
 
     await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
     await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
     await user.click(screen.getByRole('button', { name: 'Run Search' }));
     expect(api.userMultiVecSearchTable).toHaveBeenCalledWith(
-      'docs_rag', expect.any(Object), 'csrf-user', { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+      'docs_rag',
+      expect.any(Object),
+      'csrf-user',
+      { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500, signal: expect.any(AbortSignal) },
     );
 
     fireEvent.change(asOf, { target: { value: 'invalid' } });

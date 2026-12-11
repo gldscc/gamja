@@ -12,8 +12,15 @@ import {
 import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import {
   buildAutoRagPolicyPayload,
+  computeAutoRagPolicyChanges,
+  createAutoRagFormFromPolicy,
   createInitialAutoRagForm,
+  evaluateAutoRagSubmitGuard,
   filterAutoRagPolicies,
+  findAutoRagPolicyById,
+  getAutoRagCatalogStatus,
+  getAutoRagPolicyMode,
+  suggestUniqueAutoRagPolicyId,
 } from '@/components/shared/auto-rag/autoRagForm';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -188,7 +195,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await user.click(await screen.findByRole('button', { name: 'New Auto-RAG Policy' }));
     const dialog = await screen.findByRole('dialog');
     const prefix = within(dialog).getByRole('textbox', { name: 'Prefix Filter' });
-    const save = within(dialog).getByRole('button', { name: 'Save Policy' });
+    const save = within(dialog).getByRole('button', { name: 'Create Policy' });
 
     await user.click(prefix);
     await user.paste('docs/\nnotes');
@@ -267,18 +274,18 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await user.click(within(dialog).getByRole('switch', { name: 'Allow local loopback' }));
 
     // 403 keeps sheet open
-    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
     expect(
       await screen.findByText('Access denied for bucket or target table.'),
     ).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
     // 500 keeps sheet open
-    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
     expect(await screen.findByText('Auto-RAG policy save failed (500)')).toBeInTheDocument();
 
     // Retry succeeds and closes sheet
-    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
     await waitFor(() =>
       expect(api.upsertAdminAutoRag).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -507,7 +514,16 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       const bucket = within(dialog).getByPlaceholderText('knowledge-base');
       await user.clear(bucket);
       await user.type(bucket, 'b2');
-      await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+      // Catalog is still loading; submission stays blocked until the operator opts in.
+      expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+      await user.click(
+        within(dialog).getByRole('switch', {
+          name: t('autorag.allow_unverified_save', undefined, 'en'),
+        }),
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: 'Save Without Collision Check' }),
+      );
       expect(save).toHaveBeenCalledWith(
         expect.objectContaining({ policy_id: 'rag-b1', source_bucket: 'b2' }),
         'csrf',
@@ -552,12 +568,21 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
             }),
         );
       const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
-      if (knownPrevious) await screen.findByText('rag-b1');
-      else await screen.findByText(t('autorag.empty', undefined, 'en'));
-      await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
-      await user.click(
-        within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save Policy' }),
-      );
+      if (knownPrevious) {
+        await screen.findByText('rag-b1');
+        await user.click(screen.getByRole('button', { name: 'Edit rag-b1' }));
+        const dialog = await screen.findByRole('dialog');
+        const chunkTokens = within(dialog).getByRole('spinbutton', { name: 'Chunk Tokens' });
+        await user.clear(chunkTokens);
+        await user.type(chunkTokens, '256');
+        await user.click(within(dialog).getByRole('button', { name: 'Update Policy' }));
+      } else {
+        await screen.findByText(t('autorag.empty', undefined, 'en'));
+        await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+        await user.click(
+          within(await screen.findByRole('dialog')).getByRole('button', { name: 'Create Policy' }),
+        );
+      }
       expect(api.upsertUserAutoRag).toHaveBeenCalledTimes(1);
 
       rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b2" />);
@@ -573,6 +598,651 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       );
     },
   );
+
+  it('blocks silent overwrite when New form defaults or edits collide with an existing policy, and supports choosing a new ID', async () => {
+    const user = userEvent.setup();
+    const existing: AutoRagStatusReply = {
+      ...makeAutoRagItem('rag-ml-data', 'ml-data', true),
+      policy: {
+        ...makeAutoRagItem('rag-ml-data', 'ml-data', true).policy,
+        prefix_filter: 'custom/',
+        target_table: 'ml_custom_vec',
+        chunk_tokens: 256,
+        chunk_overlap: 32,
+        dense_embed: {
+          endpoint_url: 'https://embed.example.com/v1/embeddings',
+          model: 'text-embedding-3-large',
+          api_key: '****9876',
+          dimensions: 3072,
+          allow_local_loopback: true,
+        },
+      },
+    };
+    vi.mocked(api.listUserAutoRag).mockResolvedValue([existing]);
+    vi.mocked(api.upsertUserAutoRag).mockResolvedValueOnce(
+      makeAutoRagItem('rag-ml-data-2', 'ml-data', false),
+    );
+
+    wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="ml-data" />);
+    await screen.findByText('rag-ml-data');
+
+    // Open New form: default generated ID collides with existing rag-ml-data.
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+    const dialog = await screen.findByRole('dialog');
+    const idInput = within(dialog).getByRole('textbox', { name: 'Policy ID' });
+    const createBtn = within(dialog).getByRole('button', { name: 'Create Policy' });
+
+    expect(idInput).toHaveValue('rag-ml-data');
+    expect(idInput).toHaveAttribute('aria-invalid', 'true');
+    expect(createBtn).toBeDisabled();
+    const collisionAlert = within(dialog).getByRole('alert');
+    expect(collisionAlert).toHaveTextContent('Policy ID "rag-ml-data" already exists');
+    expect(collisionAlert).toHaveTextContent('ml_custom_vec');
+    expect(collisionAlert).toHaveTextContent('Hybrid (BM25 + Vector)');
+    expect(collisionAlert).toHaveTextContent('256 tokens / 32 overlap');
+
+    // Direct form submission must also be blocked (never silently upserts).
+    const form = idInput.closest('form');
+    expect(form).not.toBeNull();
+    if (!form) throw new Error('Missing policy form');
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // Leading/trailing whitespace around an existing ID must still be detected as a collision.
+    await user.clear(idInput);
+    await user.type(idInput, ' rag-ml-data ');
+    expect(idInput).toHaveAttribute('aria-invalid', 'true');
+    expect(createBtn).toBeDisabled();
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // Choosing the suggested unique ID clears the collision and creates the new ID.
+    await user.click(within(dialog).getByRole('button', { name: 'Use rag-ml-data-2' }));
+    expect(idInput).toHaveValue('rag-ml-data-2');
+    expect(idInput).toHaveAttribute('aria-invalid', 'false');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(createBtn).toBeEnabled();
+
+    await user.click(createBtn);
+    await waitFor(() =>
+      expect(api.upsertUserAutoRag).toHaveBeenCalledWith(
+        expect.objectContaining({
+          policy_id: 'rag-ml-data-2',
+          source_bucket: 'ml-data',
+          dense_embed: null,
+        }),
+        'csrf-user',
+      ),
+    );
+  });
+
+  it('loads existing policy from collision or table Edit, displays prior and changed settings, and submits intentional update', async () => {
+    const user = userEvent.setup();
+    const existing: AutoRagStatusReply = {
+      ...makeAutoRagItem('rag-ml-data', 'ml-data', true),
+      policy: {
+        ...makeAutoRagItem('rag-ml-data', 'ml-data', true).policy,
+        prefix_filter: 'kb/',
+        target_table: 'ml_custom_vec',
+        sparse_index_name: 'custom_sparse_idx',
+        vector_index_name: 'custom_vec_idx',
+        chunk_tokens: 256,
+        chunk_overlap: 32,
+        max_object_bytes: 33_554_432,
+        dense_embed: {
+          endpoint_url: 'https://embed.example.com/v1/embeddings',
+          model: 'text-embedding-3-large',
+          api_key: '****9876',
+          dimensions: 3072,
+          allow_local_loopback: true,
+        },
+      },
+    };
+    vi.mocked(api.listAdminAutoRag).mockResolvedValue([existing]);
+    vi.mocked(api.upsertAdminAutoRag).mockResolvedValue(existing);
+
+    wrap(<AutoRagPanel scope="admin" csrfToken="csrf-admin" defaultBucket="ml-data" />);
+    await screen.findByText('rag-ml-data');
+
+    // Path 1: from New collision alert -> deliberately load existing policy to update.
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Load existing policy' }));
+
+    expect(within(dialog).getByRole('heading', { name: 'Update Auto-RAG Policy' })).toBeInTheDocument();
+    const idInput = within(dialog).getByRole('textbox', { name: 'Policy ID' });
+    expect(idInput).toHaveAttribute('readonly');
+    expect(idInput).toHaveValue('rag-ml-data');
+    expect(within(dialog).getByRole('textbox', { name: 'Target Table' })).toHaveValue(
+      'ml_custom_vec',
+    );
+    expect(within(dialog).getByRole('spinbutton', { name: 'Chunk Tokens' })).toHaveValue(256);
+
+    const review = within(dialog).getByRole('region', { name: 'Policy update review' });
+    expect(review).toHaveTextContent('Current settings');
+    expect(review).toHaveTextContent('ml_custom_vec');
+    expect(review).toHaveTextContent('Hybrid (BM25 + Vector)');
+    expect(review).toHaveTextContent('256 tokens / 32 overlap');
+    expect(review).toHaveTextContent('****9876');
+    expect(review).toHaveTextContent('No settings changed yet.');
+
+    const updateBtn = within(dialog).getByRole('button', { name: 'Update Policy' });
+    expect(updateBtn).toBeDisabled();
+
+    // Change chunk tokens and switch mode from Hybrid to BM25: diff clearly displays before -> after.
+    const chunkTokens = within(dialog).getByRole('spinbutton', { name: 'Chunk Tokens' });
+    await user.clear(chunkTokens);
+    await user.type(chunkTokens, '512');
+    await user.click(within(dialog).getByRole('combobox', { name: 'Indexing Mode' }));
+    await user.click(await screen.findByRole('option', { name: 'Zero-Egress BM25' }));
+
+    expect(review).toHaveTextContent('Indexing Mode:Hybrid (BM25 + Vector)Zero-Egress BM25');
+    expect(review).toHaveTextContent('Chunk Tokens:256512');
+    expect(review).toHaveTextContent(
+      'Embedding Endpoint URL:https://embed.example.com/v1/embeddings(removed)',
+    );
+    expect(review).toHaveTextContent('API Key (optional):****9876(removed)');
+    expect(updateBtn).toBeEnabled();
+
+    await user.click(updateBtn);
+    await waitFor(() =>
+      expect(api.upsertAdminAutoRag).toHaveBeenCalledWith(
+        expect.objectContaining({
+          policy_id: 'rag-ml-data',
+          target_table: 'ml_custom_vec',
+          sparse_index_name: 'custom_sparse_idx',
+          max_object_bytes: 33_554_432,
+          chunk_tokens: 512,
+          chunk_overlap: 32,
+          dense_embed: null,
+        }),
+        'csrf-admin',
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // Path 2: direct table Edit preserves secret on same endpoint, warns on URL change.
+    await user.click(screen.getByRole('button', { name: 'Edit rag-ml-data' }));
+    const editDialog = await screen.findByRole('dialog');
+    expect(
+      within(editDialog).getByText('Leave blank to keep the stored API key (****9876).'),
+    ).toBeInTheDocument();
+    const embedUrl = within(editDialog).getByRole('textbox', { name: 'Embedding Endpoint URL' });
+    await user.clear(embedUrl);
+    await user.type(embedUrl, 'https://embed-v2.example.com/v1/embeddings');
+    expect(
+      within(editDialog).getByText(
+        'Endpoint URL changed. Enter an API key or the stored key (****9876) will be cleared.',
+      ),
+    ).toBeInTheDocument();
+    const editReview = within(editDialog).getByRole('region', { name: 'Policy update review' });
+    expect(editReview).toHaveTextContent('API Key (optional):****9876(cleared on endpoint change)');
+  });
+
+  it('does not silently claim no collision when catalog is loading, unavailable, or stale', async () => {
+    const user = userEvent.setup();
+    let rejectInitial!: (error: Error) => void;
+    let resolveRetry!: (rows: AutoRagStatusReply[]) => void;
+    const list = vi
+      .mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectInitial = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRetry = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new api.ApiError(503));
+    vi.mocked(api.upsertUserAutoRag).mockResolvedValue(makeAutoRagItem('rag-b1-new', 'b1', false));
+
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" />);
+
+    // 1. Loading catalog: blocks silent submit, warns explicitly, never claims no collision.
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+    const dialog = await screen.findByRole('dialog');
+    const createBtn = within(dialog).getByRole('button', { name: 'Create Policy' });
+    expect(within(dialog).getByRole('status')).toHaveTextContent('Policy list is still loading');
+    expect(createBtn).toBeDisabled();
+    const form = within(dialog).getByRole('textbox', { name: 'Policy ID' }).closest('form');
+    if (!form) throw new Error('Missing policy form');
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // 2. Catalog load fails (unavailable): alerts, offers Retry, still blocks by default.
+    await act(async () => rejectInitial(new api.ApiError(503)));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Policy list is unavailable');
+    expect(createBtn).toBeDisabled();
+
+    // Toggling unverified opt-in enables explicit unverified submit, but resets if Policy ID changes.
+    const optIn = within(dialog).getByRole('switch', {
+      name: t('autorag.allow_unverified_save', undefined, 'en'),
+    });
+    await user.click(optIn);
+    expect(optIn).toBeChecked();
+    expect(
+      within(dialog).getByRole('button', { name: 'Save Without Collision Check' }),
+    ).toBeEnabled();
+
+    const idInput = within(dialog).getByRole('textbox', { name: 'Policy ID' });
+    await user.type(idInput, '-x');
+    expect(optIn).not.toBeChecked();
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+
+    // Reset back to rag-b1 and opt in, then Retry loads rag-b1 -> collision must override opt-in!
+    await user.clear(idInput);
+    await user.type(idInput, 'rag-b1');
+    await user.click(optIn);
+    expect(optIn).toBeChecked();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Retry' }));
+    await act(async () => resolveRetry([makeAutoRagItem('rag-b1', 'b1', false)]));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Policy ID "rag-b1" already exists');
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // 3. Stale catalog (refresh fails with prior snapshot): known ID stays blocked, unknown ID warns stale.
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" refreshSignal={1} />);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+    // Known ID rag-b1 still blocked as a collision even while stale.
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Policy ID "rag-b1" already exists');
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+
+    // Switching to an unknown ID in stale state shows stale warning and blocks until opted in.
+    await user.clear(idInput);
+    await user.type(idInput, 'rag-b1-new');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Policy list may be stale');
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+    await user.click(
+      within(dialog).getByRole('switch', {
+        name: t('autorag.allow_unverified_save', undefined, 'en'),
+      }),
+    );
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save Without Collision Check' }),
+    );
+    await waitFor(() =>
+      expect(api.upsertUserAutoRag).toHaveBeenCalledWith(
+        expect.objectContaining({ policy_id: 'rag-b1-new' }),
+        'csrf-user',
+      ),
+    );
+  });
+
+  it('autoRagForm collision, catalog status, diff, and submit guard helpers cover boundary cases', () => {
+    const existing = makeAutoRagItem('rag-docs', 'docs', true).policy;
+    existing.dense_embed = {
+      endpoint_url: 'https://embed.example.com/v1/embeddings',
+      model: 'text-embedding-3-small',
+      api_key: '****1234',
+      dimensions: 1536,
+      allow_local_loopback: false,
+    };
+    const items = [
+      { ...makeAutoRagItem('rag-docs', 'docs', true), policy: existing },
+      makeAutoRagItem('rag-docs-2', 'docs', false),
+    ];
+
+    expect(findAutoRagPolicyById(items, '  rag-docs  ')?.policy_id).toBe('rag-docs');
+    expect(findAutoRagPolicyById(items, '   ')).toBeNull();
+    expect(suggestUniqueAutoRagPolicyId('rag-docs', items)).toBe('rag-docs-3');
+    expect(suggestUniqueAutoRagPolicyId('fresh-id', items)).toBe('fresh-id');
+
+    expect(getAutoRagCatalogStatus({ status: 'loading', data: undefined, refreshing: true })).toBe(
+      'loading',
+    );
+    expect(getAutoRagCatalogStatus({ status: 'error', data: undefined, refreshing: false })).toBe(
+      'unavailable',
+    );
+    expect(getAutoRagCatalogStatus({ status: 'error', data: undefined, refreshing: true })).toBe(
+      'loading',
+    );
+    expect(getAutoRagCatalogStatus({ status: 'error', data: items, refreshing: false })).toBe(
+      'stale',
+    );
+    expect(getAutoRagCatalogStatus({ status: 'ready', data: items, refreshing: true })).toBe(
+      'refreshing',
+    );
+    expect(getAutoRagCatalogStatus({ status: 'ready', data: items, refreshing: false })).toBe(
+      'ready',
+    );
+
+    const loadedForm = createAutoRagFormFromPolicy(existing);
+    expect(computeAutoRagPolicyChanges(existing, loadedForm)).toEqual([]);
+    expect(
+      evaluateAutoRagSubmitGuard({
+        mode: 'update',
+        form: loadedForm,
+        existingPolicy: existing,
+        collidingPolicy: null,
+        catalogStatus: 'ready',
+        allowUnverifiedSave: false,
+        busy: false,
+      }),
+    ).toEqual({ canSubmit: false, buttonDisabled: true, reason: 'no_changes' });
+
+    const secretUpdatedChanges = computeAutoRagPolicyChanges(existing, {
+      ...loadedForm,
+      embedKey: 'sk-new-secret',
+    });
+    expect(secretUpdatedChanges).toEqual([
+      {
+        field: 'embed_key',
+        before: { kind: 'secret_masked', value: '****1234' },
+        after: { kind: 'secret_updated' },
+      },
+    ]);
+
+    expect(
+      evaluateAutoRagSubmitGuard({
+        mode: 'create',
+        form: createInitialAutoRagForm('docs', []),
+        existingPolicy: null,
+        collidingPolicy: existing,
+        catalogStatus: 'stale',
+        allowUnverifiedSave: true,
+        busy: false,
+      }),
+    ).toEqual({ canSubmit: false, buttonDisabled: true, reason: 'id_collision' });
+
+    expect(
+      evaluateAutoRagSubmitGuard({
+        mode: 'update',
+        form: loadedForm,
+        existingPolicy: null,
+        collidingPolicy: null,
+        catalogStatus: 'ready',
+        allowUnverifiedSave: false,
+        busy: false,
+      }),
+    ).toEqual({ canSubmit: false, buttonDisabled: true, reason: 'target_unavailable' });
+  });
+
+  it('preserves dense-only policy mode (sparse_bm25: false) when editing unrelated fields and reviews explicit mode conversion', async () => {
+    const user = userEvent.setup();
+    const denseOnly: AutoRagStatusReply = {
+      ...makeAutoRagItem('rag-dense', 'ml-data', true),
+      policy: {
+        ...makeAutoRagItem('rag-dense', 'ml-data', true).policy,
+        sparse_bm25: false,
+        sparse_index_name: 'custom_dense_sparse_idx',
+        vector_index_name: 'dense_only_vec',
+        chunk_tokens: 256,
+        chunk_overlap: 32,
+      },
+    };
+    const bm25Item = makeAutoRagItem('rag-bm25', 'ml-data', false);
+    const hybridItem = makeAutoRagItem('rag-hybrid', 'ml-data', true);
+
+    expect(getAutoRagPolicyMode(denseOnly.policy)).toBe('dense');
+    expect(
+      filterAutoRagPolicies([bm25Item, denseOnly, hybridItem], 'ml-data', 'dense').map(
+        (p) => p.policy.policy_id,
+      ),
+    ).toEqual(['rag-dense']);
+    expect(
+      filterAutoRagPolicies([bm25Item, denseOnly, hybridItem], 'ml-data', 'hybrid').map(
+        (p) => p.policy.policy_id,
+      ),
+    ).toEqual(['rag-hybrid']);
+
+    vi.mocked(api.listAdminAutoRag).mockResolvedValue([denseOnly]);
+    vi.mocked(api.upsertAdminAutoRag).mockResolvedValue(denseOnly);
+
+    wrap(<AutoRagPanel scope="admin" csrfToken="csrf-admin" defaultBucket="ml-data" />);
+    await screen.findByText('rag-dense');
+    expect(screen.getByText('Vector Only (Dense)')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Edit rag-dense' }));
+    const dialog = await screen.findByRole('dialog');
+    const review = within(dialog).getByRole('region', { name: 'Policy update review' });
+    expect(review).toHaveTextContent('Vector Only (Dense)');
+    expect(review).toHaveTextContent('No settings changed yet.');
+    const updateBtn = within(dialog).getByRole('button', { name: 'Update Policy' });
+    expect(updateBtn).toBeDisabled();
+
+    // Editing an unrelated field (Chunk Tokens + Enabled) must preserve sparse_bm25: false without reporting a mode change.
+    const chunkTokens = within(dialog).getByRole('spinbutton', { name: 'Chunk Tokens' });
+    await user.clear(chunkTokens);
+    await user.type(chunkTokens, '512');
+    await user.click(within(dialog).getByRole('switch', { name: 'Enabled' }));
+
+    expect(review).toHaveTextContent('Chunk Tokens:256512');
+    expect(review).toHaveTextContent('Enabled:EnabledDisabled');
+    expect(review).not.toHaveTextContent('Indexing Mode:');
+    expect(updateBtn).toBeEnabled();
+
+    await user.click(updateBtn);
+    await waitFor(() =>
+      expect(api.upsertAdminAutoRag).toHaveBeenCalledWith(
+        expect.objectContaining({
+          policy_id: 'rag-dense',
+          sparse_bm25: false,
+          sparse_index_name: 'custom_dense_sparse_idx',
+          vector_index_name: 'dense_only_vec',
+          chunk_tokens: 512,
+          enabled: false,
+          dense_embed: expect.objectContaining({
+            endpoint_url: 'https://embed.example.com/v1/embeddings',
+            model: 'text-embedding-3-small',
+          }),
+        }),
+        'csrf-admin',
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // Explicitly converting Vector Only (Dense) -> Hybrid (BM25 + Vector) is surfaced in the review and sets sparse_bm25: true.
+    await user.click(screen.getByRole('button', { name: 'Edit rag-dense' }));
+    const convertDialog = await screen.findByRole('dialog');
+    await user.click(within(convertDialog).getByRole('combobox', { name: 'Indexing Mode' }));
+    await user.click(await screen.findByRole('option', { name: 'Hybrid (BM25 + Vector)' }));
+    const convertReview = within(convertDialog).getByRole('region', {
+      name: 'Policy update review',
+    });
+    expect(convertReview).toHaveTextContent(
+      'Indexing Mode:Vector Only (Dense)Hybrid (BM25 + Vector)',
+    );
+    await user.click(within(convertDialog).getByRole('button', { name: 'Update Policy' }));
+    await waitFor(() =>
+      expect(api.upsertAdminAutoRag).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          policy_id: 'rag-dense',
+          sparse_bm25: true,
+          sparse_index_name: 'custom_dense_sparse_idx',
+        }),
+        'csrf-admin',
+      ),
+    );
+  });
+
+  it('blocks Update when a fresh catalog refresh removes the policy being edited, requiring a deliberate switch to Create', async () => {
+    const user = userEvent.setup();
+    const existing = makeAutoRagItem('rag-b1', 'b1', false);
+    const list = vi
+      .mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockResolvedValueOnce([existing])
+      .mockResolvedValueOnce([]);
+    vi.mocked(api.upsertUserAutoRag).mockResolvedValue(existing);
+
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" />);
+    await screen.findByText('rag-b1');
+
+    await user.click(screen.getByRole('button', { name: 'Edit rag-b1' }));
+    const dialog = await screen.findByRole('dialog');
+    const chunkTokens = within(dialog).getByRole('spinbutton', { name: 'Chunk Tokens' });
+    await user.clear(chunkTokens);
+    await user.type(chunkTokens, '256');
+    expect(within(dialog).getByRole('region', { name: 'Policy update review' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Update Policy' })).toBeEnabled();
+
+    // Fresh catalog refresh no longer contains rag-b1.
+    rerender(
+      <AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" refreshSignal={1} />,
+    );
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+
+    expect(
+      within(dialog).queryByRole('region', { name: 'Policy update review' }),
+    ).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Policy "rag-b1" was removed');
+    expect(within(dialog).getByRole('button', { name: 'Update Policy' })).toBeDisabled();
+
+    const form = chunkTokens.closest('form');
+    if (!form) throw new Error('Missing policy form');
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // Operator can deliberately switch to Create mode to recreate it explicitly.
+    await user.click(within(dialog).getByRole('button', { name: 'Switch to New Policy' }));
+    expect(within(dialog).getByRole('heading', { name: 'New Auto-RAG Policy' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeEnabled();
+  });
+
+  it('blocks Update when the resource scope transitions while an edit sheet is open', async () => {
+    const user = userEvent.setup();
+    const b1Policy = makeAutoRagItem('rag-shared', 'b1', false);
+    const b2Policy = makeAutoRagItem('rag-shared', 'b2', true);
+    let resolveB2!: (rows: AutoRagStatusReply[]) => void;
+    vi.mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockResolvedValueOnce([b1Policy])
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveB2 = resolve;
+          }),
+      );
+    vi.mocked(api.upsertUserAutoRag).mockResolvedValue(b1Policy);
+
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" />);
+    await screen.findByText('rag-shared');
+
+    await user.click(screen.getByRole('button', { name: 'Edit rag-shared' }));
+    const dialog = await screen.findByRole('dialog');
+    const chunkTokens = within(dialog).getByRole('spinbutton', { name: 'Chunk Tokens' });
+    await user.clear(chunkTokens);
+    await user.type(chunkTokens, '256');
+    expect(within(dialog).getByRole('button', { name: 'Update Policy' })).toBeEnabled();
+
+    // Transition to a different bucket scope while the edit sheet is open.
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b2" />);
+
+    expect(
+      within(dialog).queryByRole('region', { name: 'Policy update review' }),
+    ).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Scope changed while editing "rag-shared"',
+    );
+    expect(within(dialog).getByRole('button', { name: 'Update Policy' })).toBeDisabled();
+
+    const form = chunkTokens.closest('form');
+    if (!form) throw new Error('Missing policy form');
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // Even after the new scope loads a row with the same ID, the obsolete edit session stays blocked.
+    await act(async () => resolveB2([b2Policy]));
+    expect(
+      within(dialog).queryByRole('region', { name: 'Policy update review' }),
+    ).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Update Policy' })).toBeDisabled();
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+  });
+
+  it('starts a fresh Create session in the active scope when switching from a scope-changed edit whose old ID is absent in the ready new catalog', async () => {
+    const user = userEvent.setup();
+    const b1Policy = makeAutoRagItem('rag-old-b1', 'b1', true);
+    const list = vi
+      .mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockResolvedValueOnce([b1Policy])
+      .mockResolvedValueOnce([]);
+    vi.mocked(api.upsertUserAutoRag).mockResolvedValue(makeAutoRagItem('rag-b2', 'b2', false));
+
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" />);
+    await screen.findByText('rag-old-b1');
+
+    await user.click(screen.getByRole('button', { name: 'Edit rag-old-b1' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('textbox', { name: 'Policy ID' })).toHaveValue('rag-old-b1');
+
+    // Switch to a different bucket whose ready catalog does not contain rag-old-b1.
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b2" />);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Scope changed while editing "rag-old-b1"',
+    );
+    expect(within(dialog).getByRole('button', { name: 'Update Policy' })).toBeDisabled();
+
+    // Switching to New Policy must reset to a fresh Create form for b2 instead of reusing rag-old-b1 / b1.
+    await user.click(within(dialog).getByRole('button', { name: 'Switch to New Policy' }));
+    expect(within(dialog).getByRole('heading', { name: 'New Auto-RAG Policy' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('textbox', { name: 'Policy ID' })).toHaveValue('rag-b2');
+    expect(within(dialog).getByPlaceholderText('knowledge-base')).toHaveValue('b2');
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeEnabled();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
+    await waitFor(() =>
+      expect(api.upsertUserAutoRag).toHaveBeenCalledWith(
+        expect.objectContaining({
+          policy_id: 'rag-b2',
+          source_bucket: 'b2',
+          target_table: 'b2_rag',
+          dense_embed: null,
+        }),
+        'csrf-user',
+      ),
+    );
+  });
+
+  it('invalidates unverified-create acknowledgment across loading-to-loading scope transitions', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockImplementation(() => new Promise<AutoRagStatusReply[]>(() => {}));
+    vi.mocked(api.upsertUserAutoRag).mockResolvedValue(makeAutoRagItem('rag-b1', 'b1', false));
+
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" />);
+
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+    const dialog = await screen.findByRole('dialog');
+    const optIn = within(dialog).getByRole('switch', {
+      name: t('autorag.allow_unverified_save', undefined, 'en'),
+    });
+
+    await user.click(optIn);
+    expect(optIn).toBeChecked();
+    expect(
+      within(dialog).getByRole('button', { name: 'Save Without Collision Check' }),
+    ).toBeEnabled();
+
+    // Transition to a new loading scope (updatedAt remains null in both scopes).
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b2" />);
+
+    expect(optIn).not.toBeChecked();
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+    const form = within(dialog).getByRole('textbox', { name: 'Policy ID' }).closest('form');
+    if (!form) throw new Error('Missing policy form');
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+
+    // Returning to the original bucket starts a fresh scope generation; old ack must not reactivate.
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf-user" defaultBucket="b1" />);
+    expect(optIn).not.toBeChecked();
+    expect(within(dialog).getByRole('button', { name: 'Create Policy' })).toBeDisabled();
+    fireEvent.submit(form);
+    expect(api.upsertUserAutoRag).not.toHaveBeenCalled();
+  });
 });
 
 describe('ShieldSection & shieldTypes helpers', () => {

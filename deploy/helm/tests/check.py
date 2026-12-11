@@ -190,6 +190,79 @@ def check_console_origins(docs, data_origin: str, admin_origin: str):
         assert env.get("GAMJA_PUBLIC_ORIGIN") == want, (comp, env.get("GAMJA_PUBLIC_ORIGIN"))
 
 
+def check_id_vault_service_readiness(docs, replicas, unseal_secret=None):
+    # Both deployment modes use the daemon's single provider-derived readiness policy.
+    deployment = one(docs, "Deployment", suffix="-id-vault")["spec"]
+    assert deployment["replicas"] == replicas
+    container = deployment["template"]["spec"]["containers"][0]
+    env = {e["name"]: e for e in container["env"]}
+    if unseal_secret is None:
+        assert "GAMJA_ID_VAULT_UNSEAL_KEY" not in env
+    else:
+        assert env["GAMJA_ID_VAULT_UNSEAL_KEY"]["valueFrom"]["secretKeyRef"] == unseal_secret
+    for probe in ("startupProbe", "readinessProbe"):
+        assert container[probe]["httpGet"] == {"path": "/readyz", "port": "metrics"}
+    assert container["livenessProbe"]["httpGet"] == {"path": "/livez", "port": "metrics"}
+    service = one(docs, "Service", suffix="-id-vault")["spec"]
+    assert service["type"] == "ClusterIP" and not service.get("publishNotReadyAddresses", False)
+    assert service["selector"] == deployment["selector"]["matchLabels"]
+    assert service["selector"].items() <= deployment["template"]["metadata"]["labels"].items()
+
+
+def check_webdav_auth_front_door(bin_dir: Path, ingress_base):
+    # #962: the dedicated host keeps the public URLs but splits auth and DAV upstreams.
+    dav_host = {
+        **ingress_base,
+        "webdav": {"enabled": True},
+        "ingress": {**ingress_base["ingress"], "webdavHost": "dav.gamja.example.invalid"},
+    }
+    assert "ingress.webdavHost requires idVault.enabled" in render(dav_host, ok=False)
+    manual = {
+        **dav_host,
+        "idVault": {"enabled": True},
+        "auth": {"oidc": {"enabled": False}},
+        "networkPolicy": {"enabled": True},
+    }
+    docs = render(manual)
+    check_id_vault_service_readiness(docs, replicas=1)
+    configs = config_map(docs)
+    for cfg in ("gw-webdav.toml", "id-vault.toml"):
+        assert tomllib.loads(configs[cfg])["public_origin"] == "https://dav.gamja.example.invalid"
+    check_console_origins(docs, "https://gamja.example.invalid", "https://admin.gamja.example.invalid")
+    edge = tomllib.loads(one(docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    assert edge["router"]["webdav_host"] == "dav.gamja.example.invalid"
+    assert edge["upstreams"]["id_vault"]["addr"] == "test-gamja-id-vault:8084"
+    assert edge["upstreams"]["gw_webdav"]["addr"] == "test-gamja-gw-webdav:8081"
+    # A dedicated host must not opt a scaled auto-unseal deployment into manual readiness.
+    secret = {"name": "gamja-id-unseal", "key": "unseal-key"}
+    scaled = render({**manual, "idVault": {
+        "enabled": True, "replicaCount": 2, "unsealKeySecret": secret,
+    }})
+    check_id_vault_service_readiness(scaled, replicas=2, unseal_secret=secret)
+    scaled_edge = tomllib.loads(one(scaled, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    assert scaled_edge == edge
+    # No new egress by default; explicitly approve the external provider's addresses, never a
+    # catch-all CIDR, and leave every other NetworkPolicy (including Console) unchanged.
+    oidc = {**manual, "auth": {"oidc": {"enabled": True, "issuer": "https://idp.example.invalid"}}}
+    assert "requires idVault.oidcEgressCIDRs" in render(oidc, ok=False)
+    cidrs = ["198.51.100.10/32", "2001:db8::10/128"]
+    external = render({**oidc, "idVault": {"enabled": True, "oidcEgressCIDRs": cidrs}})
+    before = one(docs, "NetworkPolicy", suffix="-id-vault")["spec"]
+    after = one(external, "NetworkPolicy", suffix="-id-vault")["spec"]
+    assert after == {
+        **before,
+        "egress": [*before["egress"], {
+            "to": [{"ipBlock": {"cidr": cidr}} for cidr in cidrs],
+            "ports": [{"port": 443, "protocol": "TCP"}],
+        }],
+    }
+    other_policies = lambda ds: [d for d in all_of(ds, "NetworkPolicy") if not d["metadata"]["name"].endswith("-id-vault")]
+    assert other_policies(docs) == other_policies(external)
+    assert tomllib.loads(config_map(external)["id-vault.toml"])["auth"]["oidc"]["issuer"] == "https://idp.example.invalid"
+    render({**oidc, "idVault": {"enabled": True, "oidcEgressCIDRs": ["0.0.0.0/0"]}}, ok=False)
+    validate_all_msa_configs(bin_dir, external)
+
+
 def check_controller_chart(bin_dir: Path) -> int:
     client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/part-of": "gamja"}}
     base_values = {"networkPolicy": {"ingressClients": [client]}}
@@ -963,6 +1036,11 @@ def main():
     assert len(ing["tls"]) == 1 and ing["tls"][0]["secretName"] == "gamja-tls" and "admin.gamja.example.com" in ing["tls"][0]["hosts"]
     check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
     check_console_split(production)
+    # #962: gamja-id serves the user auth front door, so it checks CSRF/Origin against the public origin.
+    check_id_vault_service_readiness(
+        production, replicas=2, unseal_secret={"name": "gamja-id-unseal", "key": "unseal-key"},
+    )
+    assert tomllib.loads(config_map(production)["id-vault.toml"])["public_origin"] == "https://gamja.example.com"
     check_console_origins(production, "https://gamja.example.com", "https://admin.gamja.example.com")
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
     id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
@@ -1133,6 +1211,7 @@ def main():
     for proto in ("s3", "registry"):
         for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:
             invalid.append({proto: {field: val}})
+    check_webdav_auth_front_door(bin_dir, ingress_base)
     for bad in invalid:
         render(bad, ok=False)
     check_pgwire_tls_credentials()
@@ -1167,7 +1246,7 @@ def main():
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
     csi_rejections = check_csi_chart(bin_dir)
-    total_rejections = ctrl_rejections + len(invalid) + 8 + csi_rejections
+    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections
     print(
         f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."

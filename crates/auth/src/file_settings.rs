@@ -130,45 +130,22 @@ impl OriginAuthFileSettings {
     }
 }
 
-/// `[auth]` settings block for `gw-registry` (verifier OIDC).
+/// `[auth]` settings block for token-verifying gateways and the `id-vault` auth front door
+/// (`gw-registry`, `gw-webdav`, `gamja-id`): verifier OIDC only, never bootstrap seeding.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RegistryAuthFileSettings {
+pub struct VerifierAuthFileSettings {
     #[serde(default)]
     pub oidc: Option<OidcVerifierSettings>,
 }
 
-impl RegistryAuthFileSettings {
+impl VerifierAuthFileSettings {
     /// Validate and build a [`Config`] using top-level gateway origin/proxy settings.
     pub fn to_auth_config(&self, network: AuthNetworkConfig) -> Result<Config> {
         build_auth_config_inner(
             network,
             AuthConfigParts {
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_verifier),
-                ..Default::default()
-            },
-        )
-    }
-}
-
-/// `[auth]` settings block for `gw-webdav` (verifier OIDC + bootstrap admin env).
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebdavAuthFileSettings {
-    #[serde(default)]
-    pub oidc: Option<OidcVerifierSettings>,
-    #[serde(default)]
-    pub bootstrap_admin_password_env: Option<String>,
-}
-
-impl WebdavAuthFileSettings {
-    /// Validate and build a [`Config`] using top-level gateway origin/proxy settings.
-    pub fn to_auth_config(&self, network: AuthNetworkConfig) -> Result<Config> {
-        build_auth_config_inner(
-            network,
-            AuthConfigParts {
-                oidc: self.oidc.as_ref().map(OidcBuildInput::from_verifier),
-                bootstrap_admin_password_env: self.bootstrap_admin_password_env.as_deref(),
                 ..Default::default()
             },
         )
@@ -440,9 +417,16 @@ mod tests {
     #[test]
     fn serde_defaults_and_to_auth_config_validation() -> Result<()> {
         assert!(serde_json::from_str::<OriginAuthFileSettings>(r#"{"unknown": true}"#).is_err());
-        assert!(serde_json::from_str::<RegistryAuthFileSettings>(r#"{"saml": {}}"#).is_err());
+        assert!(serde_json::from_str::<VerifierAuthFileSettings>(r#"{"saml": {}}"#).is_err());
         assert!(
-            serde_json::from_str::<WebdavAuthFileSettings>(r#"{"mapping_files": []}"#).is_err()
+            serde_json::from_str::<VerifierAuthFileSettings>(r#"{"mapping_files": []}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<VerifierAuthFileSettings>(
+                r#"{"bootstrap_admin_password_env": "GAMJA_ADMIN"}"#
+            )
+            .is_err(),
+            "verifier gateways never seed the bootstrap admin"
         );
         assert!(serde_json::from_str::<AuthFileSettings>(r#"{"unknown": 1}"#).is_err());
         assert!(
@@ -467,7 +451,7 @@ mod tests {
             "https://gamja.local/"
         );
 
-        let reg = RegistryAuthFileSettings {
+        let reg = VerifierAuthFileSettings {
             oidc: Some(OidcVerifierSettings {
                 issuer: "https://idp.example.com".into(),
                 client_id: "gamja-reg".into(),

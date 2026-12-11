@@ -518,7 +518,7 @@ fn interrupted_migration_persists_identities_before_pins_and_survives_reordered_
                 None,
                 &budget,
                 &mut next,
-                false,
+                super::provision::OpenDiskMode::default(),
             )?);
         }
         write_inline_object(&shards[1], ds1, "k1", b"legacy-on-disk-1")?;
@@ -640,7 +640,7 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
             None,
             &budget,
             &mut next,
-            false,
+            super::provision::OpenDiskMode::default(),
         )?
         .pop()
         .unwrap();
@@ -651,7 +651,7 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
             None,
             &budget,
             &mut next,
-            false,
+            super::provision::OpenDiskMode::default(),
         )?
         .pop()
         .unwrap();

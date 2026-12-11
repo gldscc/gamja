@@ -1,4 +1,4 @@
-import { Database, RotateCcw, Trash2 } from 'lucide-react';
+import { Database, Pencil, RotateCcw, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
@@ -14,7 +14,8 @@ import {
 import { number } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
-import type { AutoRagStatusReply, Locale } from '@/lib/types';
+import type { AutoRagPolicy, AutoRagStatusReply, Locale } from '@/lib/types';
+import { getAutoRagPolicyMode } from './autoRagForm';
 
 export interface AutoRagPolicyTableProps {
   resource: Resource<AutoRagStatusReply[]>;
@@ -25,6 +26,7 @@ export interface AutoRagPolicyTableProps {
   pageSize: number;
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: number) => void;
+  onEdit: (policy: AutoRagPolicy) => void;
   onReplay: (policyId: string) => void;
   onDelete: (policyId: string) => void;
 }
@@ -38,6 +40,7 @@ export function AutoRagPolicyTable({
   pageSize,
   onPageChange,
   onPageSizeChange,
+  onEdit,
   onReplay,
   onDelete,
 }: AutoRagPolicyTableProps) {
@@ -64,6 +67,7 @@ export function AutoRagPolicyTable({
             <TableHead>{t('autorag.bucket', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.table', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.mode', undefined, locale)}</TableHead>
+            <TableHead>{t('common.status', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.indexed', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.cache_hits', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.dlq', undefined, locale)}</TableHead>
@@ -73,7 +77,7 @@ export function AutoRagPolicyTable({
         <TableBody>
           {paged.rows.length === 0 ? (
             <TableStateRow
-              colSpan={8}
+              colSpan={9}
               subject={subject}
               loading={data === undefined && refreshing}
               error={data === undefined ? error : null}
@@ -83,7 +87,8 @@ export function AutoRagPolicyTable({
           ) : (
             paged.rows.map((item) => {
               const { policy, stats, dlq_entries } = item;
-              const isHybrid = Boolean(policy.dense_embed);
+              const mode = getAutoRagPolicyMode(policy);
+              const status = policy.enabled ? 'enabled' : 'disabled';
               const dlqTotal = Math.max(stats.dlq_count, dlq_entries.length);
               return (
                 <TableRow key={policy.policy_id}>
@@ -106,14 +111,13 @@ export function AutoRagPolicyTable({
                       <span>{policy.target_table}</span>
                     </div>
                   </TableCell>
+                  <TableCell className="text-xs">
+                    {t(`autorag.mode_${mode}`, undefined, locale)}
+                  </TableCell>
                   <TableCell>
                     <StatusLabel
-                      state={isHybrid ? 'active' : 'enabled'}
-                      label={
-                        isHybrid
-                          ? t('autorag.mode_hybrid', undefined, locale)
-                          : t('autorag.mode_bm25', undefined, locale)
-                      }
+                      state={status}
+                      label={t(`autorag.value_${status}`, undefined, locale)}
                     />
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
@@ -147,17 +151,29 @@ export function AutoRagPolicyTable({
                     </div>
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-muted hover:text-danger-strong"
-                      onClick={() => onDelete(policy.policy_id)}
-                      disabled={busy}
-                      aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
-                      icon={Trash2}
-                    >
-                      {t('autorag.delete', undefined, locale)}
-                    </Button>
+                    <div className="inline-flex items-center justify-end gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onEdit(policy)}
+                        disabled={busy}
+                        aria-label={`${t('autorag.edit', undefined, locale)} ${policy.policy_id}`}
+                        icon={Pencil}
+                      >
+                        {t('autorag.edit', undefined, locale)}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-muted hover:text-danger-strong"
+                        onClick={() => onDelete(policy.policy_id)}
+                        disabled={busy}
+                        aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
+                        icon={Trash2}
+                      >
+                        {t('autorag.delete', undefined, locale)}
+                      </Button>
+                    </div>
                   </TableCell>
                 </TableRow>
               );

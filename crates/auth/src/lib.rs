@@ -39,7 +39,7 @@ pub use external::{
 };
 pub use file_settings::{
     AuthFileSettings, OidcFileSettings, OidcVerifierSettings, OriginAuthFileSettings,
-    RegistryAuthFileSettings, SamlFileSettings, ScimFileSettings, WebdavAuthFileSettings,
+    SamlFileSettings, ScimFileSettings, VerifierAuthFileSettings,
 };
 pub use oidc::OidcConfig;
 pub use revocation::AUTH_REVOCATION_EPOCH_KEY;

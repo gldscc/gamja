@@ -6,10 +6,9 @@ use crate::catalog::Catalog;
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{EntryCondition, FilesIoPort, FilesMetaPort},
+    files::{EntryCondition, FilesIoPort},
     ops::{QuotaRule, TenantQuota},
     puts::{PreparingPut, PutFuture, PutPreparation, PutWork, PutWorker, VerifiedPut},
-    test_support::MemFiles,
     upload::UploadControl,
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result, time::Clock};
@@ -133,7 +132,7 @@ fn fixture(bucket_name: &str, quotas: &[TenantQuota]) -> Result<PacingFixture> {
         router,
         catalog,
         Arc::clone(&clock) as Arc<dyn PacingClock>,
-    ));
+    )?);
     quota.sync_from_quotas(quotas)?;
     Ok(PacingFixture {
         clock,
@@ -448,9 +447,13 @@ fn file_stream_paces_to_eof_and_hard_quota_refusal_does_not_wait() -> Result<()>
     let rate = 1_000;
     let fix = fixture("file-paced", &[bw_quota("*", 100, rate)])?;
     let scope = QuotaScope::tenant("*");
-    let mem = Arc::new(MemFiles::new(1));
-    let root = mem.export_info()?.root;
-    let port = fix.quota.wrap_files(fix.dataset, mem);
+    let files = fix
+        .quota
+        .router
+        .shard_for_dataset_healthy(fix.dataset)?
+        .filesystem(fix.dataset, true)?;
+    let root = files.root();
+    let port = fix.quota.wrap_files(fix.dataset, files);
     let payload = vec![0xAF; (rate * 3) as usize];
     let start = fix.clock.now_ms();
     let attrs = port.replace_file(

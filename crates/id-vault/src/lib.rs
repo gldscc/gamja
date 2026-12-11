@@ -74,6 +74,37 @@ impl Default for IdVaultConfig {
     }
 }
 
+/// Manual Shamir recovery requires a reachable initialized service while sealed.
+/// Auto-unseal replicas instead need their crypto capability before joining the shared Service.
+#[derive(Clone, Copy)]
+enum ReadinessPolicy {
+    ManualUnseal,
+    AutoUnseal,
+}
+
+impl ReadinessPolicy {
+    fn for_provider(provider: &dyn UnsealProvider) -> Self {
+        if provider.mode_auto_unseal() {
+            Self::AutoUnseal
+        } else {
+            Self::ManualUnseal
+        }
+    }
+
+    fn is_ready(self, sealed: bool) -> bool {
+        match self {
+            Self::ManualUnseal => true,
+            Self::AutoUnseal => !sealed,
+        }
+    }
+}
+
+/// A single seal-state observation for both readiness and probe diagnostics.
+pub struct ServiceReadiness {
+    pub ready: bool,
+    pub sealed: bool,
+}
+
 /// Complete `id-vault` service wired uniformly over `VaultStore` (`Arc<dyn TablePort>`).
 #[derive(Clone)]
 pub struct IdVaultService {
@@ -95,6 +126,7 @@ pub struct IdVaultService {
     pub body_read_timeout: Duration,
     pub admin_token: Option<Zeroizing<String>>,
     pub ready_flag: Arc<AtomicBool>,
+    readiness_policy: ReadinessPolicy,
 }
 
 impl IdVaultService {
@@ -106,6 +138,7 @@ impl IdVaultService {
         override_mail_sender: Option<Arc<dyn idp::MailSender>>,
     ) -> Arc<Self> {
         authority.register_local_issuer(&cfg.issuer);
+        let readiness_policy = ReadinessPolicy::for_provider(unseal.as_ref());
         let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
         let audit = Arc::new(AuditLog::new(store.clone()));
         let dir = DirectoryService::new(store.clone(), Arc::clone(&keys));
@@ -178,7 +211,19 @@ impl IdVaultService {
             body_read_timeout,
             admin_token: cfg.admin_token,
             ready_flag: Arc::new(AtomicBool::new(true)),
+            readiness_policy,
         })
+    }
+
+    /// Shared readiness authority for the in-process dispatcher and daemon probes.
+    /// This is admission to the Service, not authorization to use sealed crypto routes.
+    pub fn readiness(&self) -> ServiceReadiness {
+        let sealed = self.keys.is_sealed();
+        ServiceReadiness {
+            ready: self.ready_flag.load(Ordering::Acquire)
+                && self.readiness_policy.is_ready(sealed),
+            sealed,
+        }
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -232,6 +277,8 @@ impl IdVaultService {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_auth_front_door;
 #[cfg(test)]
 mod tests_cluster;
 #[cfg(test)]

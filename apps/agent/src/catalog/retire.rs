@@ -3,8 +3,12 @@
 
 use super::{
     Catalog,
-    active::{RetireKind, RetirePhase, RetiredRecord, decode, encode, retire_key},
+    active::{RetirePhase, RetiredRecord, decode, encode},
     kv_store::{KvCondition, KvMutation, put_kv},
+};
+use contracts::{
+    containers::{RETIRE_RECORD_PREFIX, RetireKind},
+    ops::quota_dataset_bytes_key,
 };
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
@@ -17,6 +21,18 @@ impl Catalog {
     /// records never enter `active`, so this replica's cache observes its own commit.
     fn commit_retire(&self, changes: Vec<KvMutation>) -> Result<()> {
         let committed = self.records.commit(|_| Ok(changes))?;
+        self.observe_commit(&committed);
+        Ok(())
+    }
+
+    fn commit_retire_with_raw_deletes(
+        &self,
+        changes: Vec<KvMutation>,
+        raw_deletes: &[&[u8]],
+    ) -> Result<()> {
+        let committed = self
+            .records
+            .commit_with_raw_deletes(|_| Ok(changes), raw_deletes)?;
         self.observe_commit(&committed);
         Ok(())
     }
@@ -38,13 +54,12 @@ impl Catalog {
     pub fn retire_registry_dataset(&self, dataset: DatasetId) -> Result<()> {
         let _mutation = self.mutation.lock();
         let _closed = self.gates[dataset.0 as usize % 64].close()?;
-        let key = retire_key(RetireKind::Registry, dataset.0);
+        let key = RetireKind::Registry.record_key(dataset.0);
         let record = RetiredRecord {
             kind: RetireKind::Registry,
             dataset: dataset.0,
             container_key: None,
             phase: RetirePhase::DrainPayload,
-            after: None,
         };
         self.commit_retire(vec![put_kv(key, encode(&record)?)])?;
         if let Ok(owner) = self.owning_owner(dataset) {
@@ -60,13 +75,39 @@ impl Catalog {
     }
 
     /// Execute one bounded retirement step; returns `true` if a pending retirement record was advanced.
-    pub fn retire_step_once(&self) -> Result<bool> {
-        let (keys, _) = self.records.list("retire/", None, 1)?;
+    /// Fail the next Finalize batch commit for `dataset` (deterministic retirement fault tests).
+    #[cfg(test)]
+    pub(crate) fn fail_next_finalize_commit(&self, dataset: DatasetId) {
+        tests::arm_finalize_failure(dataset);
+    }
+
+    /// Whether the next retirement step is `RetirePhase::Finalize` (deterministic fault tests).
+    #[cfg(test)]
+    pub(crate) fn next_retire_step_is_finalize(&self) -> Result<bool> {
+        let (keys, _) = self.records.list(RETIRE_RECORD_PREFIX, None, 1)?;
         let Some(key) = keys.first() else {
             return Ok(false);
         };
         let Some(bytes) = self.records.load(key)? else {
             return Ok(false);
+        };
+        let retired: RetiredRecord = decode(&bytes)?;
+        Ok(retired.phase == RetirePhase::Finalize)
+    }
+
+    pub fn retire_step_once(&self) -> Result<bool> {
+        Ok(self.retire_step_with_finalized()?.0)
+    }
+
+    /// Execute one bounded retirement step; returns `(advanced, finalized_dataset)` where
+    /// `finalized_dataset` is `Some(ds)` when `ds` completed `RetirePhase::ReleaseRoute`.
+    pub fn retire_step_with_finalized(&self) -> Result<(bool, Option<DatasetId>)> {
+        let (keys, _) = self.records.list(RETIRE_RECORD_PREFIX, None, 1)?;
+        let Some(key) = keys.first() else {
+            return Ok((false, None));
+        };
+        let Some(bytes) = self.records.load(key)? else {
+            return Ok((false, None));
         };
         let mut retired: RetiredRecord = decode(&bytes)?;
         let ds = DatasetId(retired.dataset);
@@ -78,7 +119,7 @@ impl Catalog {
                 let outbox_purged = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
                 if outbox_purged > 0 {
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 if retired.kind == RetireKind::Share {
                     if pool.contains_filesystem(ds)? {
@@ -90,21 +131,15 @@ impl Catalog {
                                 .filesystem(ds, false)?
                         };
                         fs.reconcile()?;
-                        fs.resume_reclamation();
-                        let next_orphan = fs.reap_orphans(retired.after, RETIRE_PAYLOAD_BATCH)?;
-                        if next_orphan.is_some() {
-                            retired.after = next_orphan;
-                            self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                            return Ok(true);
-                        }
+                        // The fenced dataset is no longer a live namespace. Its bounded
+                        // payload drain can leave dangling directory entries across a crash;
+                        // never run the live tree/orphan reaper over that partial namespace.
                         let drained = fs.drain_for_retirement_batch(RETIRE_PAYLOAD_BATCH)?;
                         if drained > 0 {
-                            retired.after = None;
                             self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                            return Ok(true);
+                            return Ok((true, None));
                         }
                     }
-                    retired.after = None;
                     retired.phase = RetirePhase::PurgeMetadata;
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                 } else {
@@ -120,7 +155,7 @@ impl Catalog {
                 let outbox_deleted = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
                 if outbox_deleted > 0 {
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 let blob_deleted = pool.purge_dataset_blobs_batch(ds, RETIRE_KV_BATCH)?;
                 let meta_deleted = pool.purge_dataset_metadata_batch(ds, RETIRE_KV_BATCH)?;
@@ -145,47 +180,89 @@ impl Catalog {
             RetirePhase::Finalize => {
                 self.remove_file_entry(ds.0);
                 pool.evict_dataset_caches(ds);
-                if let Some(hook) = self.on_dataset_retired.load().as_deref() {
-                    hook(ds);
-                }
                 let residuals = pool.dataset_residual_counts(ds)?;
-                if !residuals.is_zero() {
+                if !residuals.storage_is_zero() {
                     retired.phase = RetirePhase::DrainPayload;
-                    retired.after = None;
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok(true);
+                    return Ok((true, None));
                 }
-                let mut changes = vec![KvMutation {
-                    key: key.clone(),
-                    condition: KvCondition::Any,
-                    value: None,
-                }];
-                if let Some(container_k) = retired.container_key {
+                // The route pin stays until the counter is gone, so a failed or interrupted
+                // batch below retries against the same owner regardless of current placement.
+                let quota_key = quota_dataset_bytes_key(ds);
+                let colocated_on_catalog_shard = Arc::ptr_eq(&owner, &self.pool);
+                if !colocated_on_catalog_shard {
+                    if residuals.quota_counter_present {
+                        owner.runtime().delete_dataset_quota_counter(ds)?;
+                    }
+                    if !pool.dataset_residual_counts(ds)?.is_zero() {
+                        retired.phase = RetirePhase::DrainPayload;
+                        self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                        return Ok((true, None));
+                    }
+                }
+                let container_key = retired.container_key.take();
+                retired.phase = RetirePhase::ReleaseRoute;
+                let mut changes = vec![put_kv(key.clone(), encode(&retired)?)];
+                if let Some(container_k) = container_key {
                     changes.push(KvMutation {
                         key: container_k,
                         condition: KvCondition::Any,
                         value: None,
                     });
                 }
+                #[cfg(test)]
+                tests::take_finalize_failure(ds)?;
+                if colocated_on_catalog_shard {
+                    self.commit_retire_with_raw_deletes(changes, &[&quota_key])?;
+                } else {
+                    self.commit_retire(changes)?;
+                }
+            }
+            RetirePhase::ReleaseRoute => {
                 self.microstore_router.unpin_dataset(ds)?;
-                self.commit_retire(changes)?;
+                self.commit_retire(vec![KvMutation {
+                    key: key.clone(),
+                    condition: KvCondition::Any,
+                    value: None,
+                }])?;
+                return Ok((true, Some(ds)));
             }
         }
-        Ok(true)
+        Ok((true, None))
     }
 
     /// Drain all pending `retire/*` entries up to `max_steps` bounded transitions.
     pub fn retire_all_until_done(&self, max_steps: usize) -> Result<usize> {
+        Ok(self.retire_all_with_finalized(max_steps)?.0)
+    }
+
+    /// Drain all pending `retire/*` entries up to `max_steps` bounded transitions, returning
+    /// `(steps, finalized_datasets)`.
+    pub fn retire_all_with_finalized(&self, max_steps: usize) -> Result<(usize, Vec<DatasetId>)> {
         let mut steps = 0usize;
-        while steps < max_steps && self.retire_step_once()? {
+        let mut finalized = Vec::new();
+        while steps < max_steps {
+            let (advanced, maybe_ds) = self.retire_step_with_finalized()?;
+            if !advanced {
+                break;
+            }
+            if let Some(ds) = maybe_ds {
+                finalized.push(ds);
+            }
             steps += 1;
         }
-        if steps == max_steps && !self.records.list("retire/", None, 1)?.0.is_empty() {
+        if steps == max_steps
+            && !self
+                .records
+                .list(RETIRE_RECORD_PREFIX, None, 1)?
+                .0
+                .is_empty()
+        {
             return Err(Error::ResourceExhausted(
                 "dataset retirement exceeded step budget".into(),
             ));
         }
-        Ok(steps)
+        Ok((steps, finalized))
     }
 }
 
@@ -196,6 +273,26 @@ mod tests {
         containers::{Create, Directory, Kind, UploadActivity},
         files::FileKind,
     };
+
+    static FINALIZE_FAILURES: parking_lot::Mutex<Vec<DatasetId>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn arm_finalize_failure(dataset: DatasetId) {
+        FINALIZE_FAILURES.lock().push(dataset);
+    }
+
+    pub(super) fn take_finalize_failure(dataset: DatasetId) -> Result<()> {
+        let mut armed = FINALIZE_FAILURES.lock();
+        match armed.iter().position(|armed| *armed == dataset) {
+            Some(index) => {
+                armed.remove(index);
+                Err(Error::Io(std::io::Error::other(
+                    "injected retirement finalize commit failure",
+                )))
+            }
+            None => Ok(()),
+        }
+    }
 
     struct NoUploads;
     impl UploadActivity for NoUploads {
@@ -335,7 +432,13 @@ mod tests {
             0,
             "zero leaked slab refcounts after retiring Bucket, Registry, and Share"
         );
-        assert!(catalog.records.list("retire/", None, 10)?.0.is_empty());
+        assert!(
+            catalog
+                .records
+                .list(RETIRE_RECORD_PREFIX, None, 10)?
+                .0
+                .is_empty()
+        );
         assert!(catalog.records.load("bucket/alpha-bucket")?.is_none());
         assert!(catalog.records.load("share/gamma-share")?.is_none());
 
@@ -492,7 +595,13 @@ mod tests {
                 "retiring dataset {ds:?} leaked residuals: {counts:?}"
             );
         }
-        assert!(catalog.records.list("retire/", None, 10)?.0.is_empty());
+        assert!(
+            catalog
+                .records
+                .list(RETIRE_RECORD_PREFIX, None, 10)?
+                .0
+                .is_empty()
+        );
         Ok(())
     }
 

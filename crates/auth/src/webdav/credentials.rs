@@ -56,12 +56,10 @@ impl Authority {
     }
     pub(crate) async fn dav_credential_access(&self, password: &str) -> Result<Access> {
         let key = self.dav_credential_key(password)?;
-        let (record, raw) = self
-            .json::<Issued>(key.clone())
-            .await?
-            .ok_or(Error::Unauthorized)?;
+        // Verification is read-only: expired records are reclaimed by the credential authority
+        // (`create_counted` capacity pruning and the expiry maintenance sweep), never here.
+        let (record, _) = self.json::<Issued>(key).await?.ok_or(Error::Unauthorized)?;
         if record.expires <= crate::now()? {
-            let _ = self.delete_counted(Kind::DavCredential, &key, &raw).await;
             return Err(Error::Unauthorized);
         }
         self.principal_access(&record.principal).await

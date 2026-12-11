@@ -89,10 +89,100 @@ export function formatUnixUtc(seconds: number | null | undefined): string {
   return formatIsoUtcDateTime(seconds, 1000, '');
 }
 
+export interface TableKeySchema {
+  partition_key: { name: string };
+  sort_key?: { name: string } | null;
+}
+
+/**
+ * Already-normalized primary key pair `(pk, sk?)`, such as a vector search hit key
+ * decoded from `contracts::table::TableKey` or extracted from a document via its schema.
+ */
+export interface NormalizedTableKey {
+  pk: unknown;
+  sk?: unknown;
+}
+
 export interface FormatTableKeyOptions {
   separator?: string;
   emptyFallback?: string;
   fallbackToJson?: boolean;
+}
+
+const NORMALIZED_PK_KEYS = new Set(['pk', 'partition_key']);
+const NORMALIZED_SK_KEYS = new Set(['sk', 'sort_key']);
+
+function formatKeyFallback(
+  key: Record<string, unknown>,
+  options?: FormatTableKeyOptions,
+): string {
+  if (options?.emptyFallback !== undefined) return options.emptyFallback;
+  if (options?.fallbackToJson) return JSON.stringify(key);
+  return MISSING_VALUE;
+}
+
+function formatKeyPart(value: unknown, separator: string): string {
+  if (value == null) return MISSING_VALUE;
+  const text = formatKeyScalar(value);
+  // Reserve the missing marker and quote any text that could be mistaken for
+  // a delimiter or a quoted component (including overlapping delimiters).
+  if (
+    text === '' ||
+    text === MISSING_VALUE ||
+    /["\\\s]/u.test(text) ||
+    [...separator].some((char) => text.includes(char))
+  ) {
+    return JSON.stringify(text);
+  }
+  return text;
+}
+
+function formatKeyParts(
+  pk: unknown,
+  sk: unknown,
+  hasDeclaredSortKey: boolean,
+  fallbackSource: Record<string, unknown>,
+  options?: FormatTableKeyOptions,
+): string {
+  const separator = options?.separator ?? ' · ';
+  const hasPk = pk != null;
+  const hasSk = sk != null;
+  if (!hasPk && !hasSk) return formatKeyFallback(fallbackSource, options);
+
+  if (hasDeclaredSortKey || hasSk) {
+    return `${formatKeyPart(pk, separator)}${separator}${formatKeyPart(sk, separator)}`;
+  }
+
+  return formatKeyPart(pk, '');
+}
+
+function toNormalizedTableKey(key: Record<string, unknown>): NormalizedTableKey | null {
+  let hasPk = false;
+  let pk: unknown;
+  let hasSk = false;
+  let sk: unknown;
+
+  for (const attr of Object.keys(key)) {
+    const value = key[attr];
+    if (NORMALIZED_PK_KEYS.has(attr)) {
+      if (value != null) {
+        if (hasPk) return null;
+        hasPk = true;
+        pk = value;
+      }
+    } else if (NORMALIZED_SK_KEYS.has(attr)) {
+      if (value != null) {
+        if (hasSk) return null;
+        hasSk = true;
+        sk = value;
+      }
+    } else {
+      return null;
+    }
+  }
+
+  if (!hasPk) return null;
+  return hasSk ? { pk, sk } : { pk };
 }
 
 export function formatKeyScalar(scalar: unknown): string {
@@ -106,19 +196,60 @@ export function formatKeyScalar(scalar: unknown): string {
   return JSON.stringify(obj);
 }
 
+export function extractNormalizedTableKey(
+  itemOrKey: Record<string, unknown> | null | undefined,
+  schema: TableKeySchema,
+): NormalizedTableKey | null {
+  if (!itemOrKey) return null;
+  const pkName = schema.partition_key.name;
+  const skName = schema.sort_key?.name || undefined;
+  const hasPk = Object.hasOwn(itemOrKey, pkName) && itemOrKey[pkName] != null;
+  const hasSk = Boolean(skName) && Object.hasOwn(itemOrKey, skName!) && itemOrKey[skName!] != null;
+  if (!hasPk && !hasSk) return null;
+  return skName
+    ? { pk: hasPk ? itemOrKey[pkName] : undefined, sk: hasSk ? itemOrKey[skName] : undefined }
+    : { pk: itemOrKey[pkName] };
+}
+
+export function formatNormalizedTableKey(
+  key: NormalizedTableKey | null | undefined,
+  options?: FormatTableKeyOptions,
+): string {
+  if (!key) return MISSING_VALUE;
+  return formatKeyParts(
+    key.pk,
+    key.sk,
+    false,
+    key as unknown as Record<string, unknown>,
+    options,
+  );
+}
+
+export function formatSchemaTableKey(
+  itemOrKey: Record<string, unknown> | null | undefined,
+  schema: TableKeySchema,
+  options?: FormatTableKeyOptions,
+): string {
+  if (!itemOrKey) return MISSING_VALUE;
+  const extracted = extractNormalizedTableKey(itemOrKey, schema);
+  if (!extracted) return formatKeyFallback(itemOrKey, options);
+  return formatKeyParts(
+    extracted.pk,
+    extracted.sk,
+    Boolean(schema.sort_key?.name),
+    itemOrKey,
+    options,
+  );
+}
+
 export function formatTableKey(
   key: Record<string, unknown> | null | undefined,
   options?: FormatTableKeyOptions,
 ): string {
   if (!key) return MISSING_VALUE;
-  const separator = options?.separator ?? ' · ';
-  const pk = formatKeyScalar(key.pk ?? key.partition_key);
-  const sk = key.sk ?? key.sort_key;
-  if (sk != null) return `${pk}${separator}${formatKeyScalar(sk)}`;
-  if (pk) return pk;
-  if (options?.emptyFallback !== undefined) return options.emptyFallback;
-  if (options?.fallbackToJson) return JSON.stringify(key);
-  return MISSING_VALUE;
+  const normalized = toNormalizedTableKey(key);
+  if (normalized) return formatKeyParts(normalized.pk, normalized.sk, false, key, options);
+  return formatKeyFallback(key, options);
 }
 
 export function duration(value: number): string {
