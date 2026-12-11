@@ -180,17 +180,28 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     expect(api.replayUserWebhookDlq).toHaveBeenCalledTimes(6);
   });
 
-  it('suppresses load error toast on 404 and displays error toast on 500', async () => {
+  it('treats 404 as authoritative empty and renders persistent inline error with retry on 500', async () => {
+    const user = userEvent.setup();
     vi.mocked(api.getUserWebhooks).mockRejectedValueOnce(new api.ApiError(404));
     const { unmount } = wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
 
     expect(await screen.findByText('No resource webhooks configured.')).toBeInTheDocument();
-    expect(screen.queryByText('Failed to load webhooks.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     unmount();
 
-    vi.mocked(api.getUserWebhooks).mockRejectedValueOnce(new api.ApiError(500));
+    vi.mocked(api.getUserWebhooks)
+      .mockRejectedValueOnce(new api.ApiError(500))
+      .mockResolvedValueOnce({ hooks: [makeHook('hook-recovered', 'Recovered Hook')] });
     wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
-    expect(await screen.findByText('Failed to load webhooks.')).toBeInTheDocument();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load Webhooks & CDC');
+    expect(alert).toHaveTextContent('(HTTP 500)');
+    expect(screen.queryByText('No resource webhooks configured.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Failed to load webhooks.')).not.toBeInTheDocument();
+
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Recovered Hook')).toBeInTheDocument();
   });
 });
 
@@ -299,8 +310,11 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
     await user.click(within(usageNav).getByRole('button', { name: 'Next page' }));
     expect(screen.getByText('space-6')).toBeInTheDocument();
 
-    // Clicking Refresh when usage endpoint fails emits warning toast without crashing
+    // Clicking Refresh when usage endpoint fails marks last-good data stale inline without a toast
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    expect(await screen.findByText('Usage summary unavailable.')).toBeInTheDocument();
+    const stale = await screen.findByRole('status');
+    expect(stale).toHaveTextContent('Quota & Storage Usage Breakdown could not be refreshed.');
+    expect(screen.getByText('space-6')).toBeInTheDocument();
+    expect(screen.queryByText('Usage summary unavailable.')).not.toBeInTheDocument();
   });
 });

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
   deleteUserWebhook,
@@ -24,39 +24,43 @@ export interface CreateUserWebhookInput {
   enabled: boolean;
 }
 
+async function loadOptionalWebhooks(): Promise<HookConfig[]> {
+  try {
+    const res = await getUserWebhooks();
+    return res.hooks ?? [];
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+async function loadOptionalWebhookDlq(): Promise<HookDlqEntry[]> {
+  try {
+    const res = await getUserWebhookDlq();
+    return res.entries ?? [];
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return [];
+    }
+    throw err;
+  }
+}
+
 export function useUserWebhooks(csrfToken: string) {
   const { toast } = useToast();
-  const [hooks, setHooks] = React.useState<HookConfig[]>([]);
-  const [dlq, setDlq] = React.useState<HookDlqEntry[]>([]);
-  const [loading, setLoading] = React.useState(true);
   const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
   const [busyDlqId, setBusyDlqId] = React.useState<string | null>(null);
   const [replayingAll, setReplayingAll] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
-  const loadReq = useLatestRequest();
+
+  const hooksResource = useResource<HookConfig[]>(loadOptionalWebhooks, []);
+  const dlqResource = useResource<HookDlqEntry[]>(loadOptionalWebhookDlq, []);
 
   const loadAll = React.useCallback(async () => {
-    setLoading(true);
-    await loadReq.run(
-      () => Promise.allSettled([getUserWebhooks(), getUserWebhookDlq()]),
-      ([hooksRes, dlqRes]) => {
-        if (hooksRes.status === 'fulfilled') {
-          setHooks(hooksRes.value.hooks ?? []);
-        } else if (!(hooksRes.reason instanceof ApiError && hooksRes.reason.status === 404)) {
-          toast(t('webhooks.load_failed'), 'error');
-        }
-        if (dlqRes.status === 'fulfilled') {
-          setDlq(dlqRes.value.entries ?? []);
-        }
-      },
-      undefined,
-      () => setLoading(false),
-    );
-  }, [loadReq, toast]);
-
-  React.useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    await Promise.all([hooksResource.reload(), dlqResource.reload()]);
+  }, [hooksResource.reload, dlqResource.reload]);
 
   const saveHook = React.useCallback(
     async (input: CreateUserWebhookInput): Promise<boolean> => {
@@ -118,7 +122,9 @@ export function useUserWebhooks(csrfToken: string) {
           },
           csrfToken,
         );
-        setHooks((prev) => prev.map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)));
+        hooksResource.mutate((prev) =>
+          (prev ?? []).map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)),
+        );
         toast(
           t(nextEnabled ? 'webhooks.toggled_on' : 'webhooks.toggled_off', { name: hook.name }),
           'success',
@@ -134,7 +140,7 @@ export function useUserWebhooks(csrfToken: string) {
         setBusyHookId(null);
       }
     },
-    [csrfToken, toast],
+    [csrfToken, hooksResource.mutate, toast],
   );
 
   const testHook = React.useCallback(
@@ -206,11 +212,12 @@ export function useUserWebhooks(csrfToken: string) {
   );
 
   const replayAll = React.useCallback(async () => {
-    if (dlq.length === 0 || replayingAll) return;
+    const entries = dlqResource.data ?? [];
+    if (entries.length === 0 || replayingAll) return;
     setReplayingAll(true);
     let okCount = 0;
     let errCount = 0;
-    for (const entry of dlq) {
+    for (const entry of entries) {
       try {
         await replayUserWebhookDlq(entry.entry_id, csrfToken);
         okCount += 1;
@@ -224,12 +231,11 @@ export function useUserWebhooks(csrfToken: string) {
     );
     await loadAll();
     setReplayingAll(false);
-  }, [csrfToken, dlq, loadAll, replayingAll, toast]);
+  }, [csrfToken, dlqResource.data, loadAll, replayingAll, toast]);
 
   return {
-    hooks,
-    dlq,
-    loading,
+    hooksResource,
+    dlqResource,
     busyHookId,
     busyDlqId,
     replayingAll,

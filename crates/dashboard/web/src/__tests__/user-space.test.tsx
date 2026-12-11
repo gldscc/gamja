@@ -554,7 +554,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
         />,
       );
 
-      expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+      expect(screen.getAllByRole('status', { name: 'Loading' }).length).toBeGreaterThan(0);
       expect(screen.queryByText('Kubernetes StorageClass YAML')).not.toBeInTheDocument();
       expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Copy' })).not.toBeInTheDocument();

@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { PageTabs } from '@/components/layout/PageTabs';
+import { ResourceView } from '@/components/shared/state';
 import { TabsContent } from '@/components/ui/tabs';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
@@ -18,9 +19,8 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
   const [sheetOpen, setSheetOpen] = React.useState(false);
 
   const {
-    hooks,
-    dlq,
-    loading,
+    hooksResource,
+    dlqResource,
     busyHookId,
     busyDlqId,
     replayingAll,
@@ -47,8 +47,7 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
 
       <TabsContent value="hooks" className="space-y-4">
         <TableCard
-          hooks={hooks}
-          loading={loading}
+          hooks={hooksResource}
           busyHookId={busyHookId}
           locale={locale}
           onAddClick={() => setSheetOpen(true)}
@@ -60,13 +59,23 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
       </TabsContent>
 
       <TabsContent value="dlq" className="space-y-4">
-        <DlqCard
-          dlq={dlq}
-          busyDlqId={busyDlqId}
-          replayingAll={replayingAll}
-          onReplayOne={(id) => void replayOne(id)}
-          onReplayAll={() => void replayAll()}
-        />
+        <ResourceView
+          resource={dlqResource}
+          subject={t('webhooks.dlq_title', undefined, locale)}
+        >
+          {(entries) => (
+            <DlqCard
+              dlq={entries}
+              busyDlqId={busyDlqId}
+              replayingAll={replayingAll}
+              refreshing={dlqResource.refreshing}
+              locale={locale}
+              onRefresh={() => void dlqResource.reload()}
+              onReplayOne={(id) => void replayOne(id)}
+              onReplayAll={() => void replayAll()}
+            />
+          )}
+        </ResourceView>
       </TabsContent>
 
       <CreateSheet

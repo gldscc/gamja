@@ -1,8 +1,8 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
-  ApiError,
   createUserRepository,
   getRegistry,
   getUserUsage,
@@ -41,11 +41,11 @@ export function useRegistryState({
   const [busy, setBusy] = React.useState(false);
 
   const [mode, setMode] = React.useState<'tags' | 'manifests'>('tags');
-  const [repoImagesData, setRepoImagesData] = React.useState<RegistryQueryResponse | null>(null);
-  const [loadingImages, setLoadingImages] = React.useState(false);
-
-  const [selectedRef, setSelectedRef] = React.useState<string | null>(null);
-  const [manifestData, setManifestData] = React.useState<RegistryQueryResponse | null>(null);
+  const [selectedManifestScope, setSelectedManifestScope] = React.useState<{
+    repo: string;
+    mode: 'tags' | 'manifests';
+    ref: string;
+  } | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<RegistryImage | null>(null);
 
   const [mountOpen, setMountOpen] = React.useState(false);
@@ -53,8 +53,28 @@ export function useRegistryState({
   const [mountTargetRef, setMountTargetRef] = React.useState<string>('latest');
 
   const reposReq = useLatestRequest();
-  const imagesReq = useLatestRequest();
-  const manifestReq = useLatestRequest();
+
+  const activeSelection =
+    selectedManifestScope &&
+    selectedManifestScope.repo === selectedRepo &&
+    selectedManifestScope.mode === mode
+      ? selectedManifestScope
+      : null;
+  // Retire the previous selection before rendering a new repository or mode.
+  // Merely masking it would revive the old manifest on A -> B -> A.
+  if (selectedManifestScope !== activeSelection) setSelectedManifestScope(activeSelection);
+  const selectedRef = activeSelection?.ref ?? null;
+
+  const setSelectedRef = React.useCallback(
+    (ref: string | null) => {
+      if (!ref || !selectedRepo) {
+        setSelectedManifestScope(null);
+      } else {
+        setSelectedManifestScope({ repo: selectedRepo, mode, ref });
+      }
+    },
+    [selectedRepo, mode],
+  );
 
   const loadRepos = React.useCallback(
     async (prefix = '') => {
@@ -81,70 +101,36 @@ export function useRegistryState({
     [csrfToken, onReposLoaded, reposReq],
   );
 
-  const loadRepoImages = React.useCallback(
-    async (repo: string, viewMode: 'tags' | 'manifests') => {
-      setLoadingImages(true);
-      await imagesReq.run(
-        () =>
-          getRegistry(
-            { repository: repo, manifests: viewMode === 'manifests' },
-            { csrf: csrfToken },
-          ),
-        (res) => setRepoImagesData(res),
-        (err) => {
-          if (err instanceof ApiError && err.status === 404) {
-            toast(t('registry.repo_not_found', { name: repo }), 'error');
-          } else {
-            toast(t('registry.images_load_failed'), 'error');
-          }
-          setRepoImagesData(null);
-        },
-        () => setLoadingImages(false),
+  const repositoryScopePrefix = selectedRepo ? `${selectedRepo}\0` : '';
+  const imagesKey = selectedRepo ? `${repositoryScopePrefix}${mode}` : '';
+  const imagesResource = useResource<RegistryQueryResponse | null>(
+    async () => {
+      if (!selectedRepo) return null;
+      return getRegistry(
+        { repository: selectedRepo, manifests: mode === 'manifests' },
+        { csrf: csrfToken },
       );
     },
-    [csrfToken, imagesReq, toast],
+    [csrfToken],
+    { key: imagesKey },
   );
 
-  const loadManifestDetail = React.useCallback(
-    async (repo: string, reference: string) => {
-      setLoadingImages(true);
-      await manifestReq.run(
-        () => getRegistry({ repository: repo, reference }, { csrf: csrfToken }),
-        (res) => setManifestData(res),
-        () => {
-          toast(t('registry.manifest_load_failed'), 'error');
-          setManifestData(null);
-        },
-        () => setLoadingImages(false),
+  const manifestKey = selectedRepo && selectedRef ? `${repositoryScopePrefix}${selectedRef}` : '';
+  const manifestResource = useResource<RegistryQueryResponse | null>(
+    async () => {
+      if (!selectedRepo || !selectedRef) return null;
+      return getRegistry(
+        { repository: selectedRepo, reference: selectedRef },
+        { csrf: csrfToken },
       );
     },
-    [csrfToken, manifestReq, toast],
+    [csrfToken],
+    { key: manifestKey },
   );
 
   React.useEffect(() => {
     void loadRepos('');
   }, [loadRepos]);
-
-  React.useEffect(() => {
-    manifestReq.invalidate();
-    setSelectedRef(null);
-    setManifestData(null);
-    if (selectedRepo) {
-      void loadRepoImages(selectedRepo, mode);
-    } else {
-      imagesReq.invalidate();
-      setLoadingImages(false);
-      setRepoImagesData(null);
-    }
-  }, [selectedRepo, mode, loadRepoImages, imagesReq, manifestReq]);
-
-  React.useEffect(() => {
-    if (selectedRepo && selectedRef) {
-      void loadManifestDetail(selectedRepo, selectedRef);
-    } else {
-      manifestReq.invalidate();
-    }
-  }, [selectedRepo, selectedRef, loadManifestDetail, manifestReq]);
 
   async function handleCreateRepo(event: React.FormEvent) {
     event.preventDefault();
@@ -178,11 +164,13 @@ export function useRegistryState({
         csrfToken,
       );
       toast(t('registry.ref_deleted', { ref: deleteTarget.reference }), 'success');
-      setDeleteTarget(null);
-      if (selectedRef) {
-        setSelectedRef(null);
-      }
-      await loadRepoImages(selectedRepo, mode);
+      setDeleteTarget((current) => (current === deleteTarget ? null : current));
+      // Retire the deleted reference even if it was reopened while the command was pending.
+      setSelectedManifestScope((current) =>
+        current?.repo === selectedRepo && current.ref === deleteTarget.reference ? null : current,
+      );
+      // A deletion affects this repository in either list mode, even after navigation.
+      await imagesResource.scope.invalidate((key) => key?.startsWith(repositoryScopePrefix) ?? false);
     } catch {
       toast(t('registry.ref_delete_failed'), 'error');
     } finally {
@@ -212,11 +200,10 @@ export function useRegistryState({
     busy,
     mode,
     setMode,
-    repoImagesData,
-    loadingImages,
+    imagesResource,
     selectedRef,
     setSelectedRef,
-    manifestData,
+    manifestResource,
     deleteTarget,
     setDeleteTarget,
     mountOpen,
@@ -224,7 +211,6 @@ export function useRegistryState({
     mountTargetRepo,
     mountTargetRef,
     loadRepos,
-    loadRepoImages,
     handleCreateRepo,
     handleDeleteImage,
     openMountFor,
