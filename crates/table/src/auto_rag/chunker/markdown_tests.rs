@@ -327,7 +327,7 @@ fn json_array_preserves_strings_primitives_and_nested_containers() {
     ];
     assert_eq!(slices, expected);
 
-    let chunks = chunk_text(doc, ContentFormat::Json, 6, 0);
+    let chunks = chunk_text(doc, ContentFormat::Json, 12, 0);
     assert!(chunks.len() >= 2);
     for item in &expected {
         assert!(
@@ -412,7 +412,7 @@ fn ndjson_preserves_mixed_objects_arrays_strings_and_primitives() {
     ];
     assert_eq!(slices, expected);
 
-    let chunks = chunk_text(doc, ContentFormat::Json, 8, 0);
+    let chunks = chunk_text(doc, ContentFormat::Json, 12, 0);
     assert!(chunks.len() >= 2);
     for item in &expected {
         assert!(

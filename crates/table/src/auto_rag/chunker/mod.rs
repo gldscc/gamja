@@ -7,9 +7,8 @@ mod split;
 use contracts::auto_rag::AutoRagPolicy;
 use markdown::segment_text;
 use model::{Error, Result};
-use split::{flush_unit_window, retain_overlap_units, split_to_token_units};
+use split::{TokenUnit, flush_unit_window, retain_overlap_units, token_units};
 use std::io::{self, Read};
-use vector::sparse::is_cjk;
 
 /// Detected document format guiding logical boundary splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,34 +99,7 @@ pub struct TextChunk {
 
 /// Estimate approximate token count for English, CJK/Korean, code, and emoji text.
 pub fn approx_token_count(text: &str) -> usize {
-    let mut tokens = 0usize;
-    let mut word_chars = 0usize;
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            if word_chars > 0 {
-                tokens = tokens.saturating_add(word_chars.div_ceil(4));
-                word_chars = 0;
-            }
-            tokens = tokens.saturating_add(1);
-        } else if ch.is_whitespace() {
-            if word_chars > 0 {
-                tokens = tokens.saturating_add(word_chars.div_ceil(4));
-                word_chars = 0;
-            }
-        } else if ch.is_alphanumeric() || ch == '_' {
-            word_chars = word_chars.saturating_add(1);
-        } else {
-            if word_chars > 0 {
-                tokens = tokens.saturating_add(word_chars.div_ceil(4));
-                word_chars = 0;
-            }
-            tokens = tokens.saturating_add(1);
-        }
-    }
-    if word_chars > 0 {
-        tokens = tokens.saturating_add(word_chars.div_ceil(4));
-    }
-    tokens
+    token_units(text, 0).map(|unit| unit.tokens).sum()
 }
 
 /// Check if raw bytes look like binary (NUL bytes or invalid UTF-8) rather than indexable text.
@@ -200,6 +172,16 @@ pub fn chunk_bytes(
     ))
 }
 
+fn collect_gap_units(text: &str, cur_units: &[TokenUnit], next_start: usize) -> Vec<TokenUnit> {
+    let Some(last) = cur_units.last() else {
+        return Vec::new();
+    };
+    if next_start <= last.end {
+        return Vec::new();
+    }
+    token_units(&text[last.end..next_start], last.end).collect()
+}
+
 /// Split UTF-8 `text` into format-aware overlapping chunks strictly on UTF-8 char boundaries.
 pub fn chunk_text(
     text: &str,
@@ -213,41 +195,61 @@ pub fn chunk_text(
     let overlap = chunk_overlap.min(chunk_tokens.saturating_sub(1));
     let spans = segment_text(text, format);
     let mut raw_windows: Vec<(usize, usize, String)> = Vec::new();
-    let mut cur_units: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur_units: Vec<TokenUnit> = Vec::new();
     let mut cur_tokens = 0usize;
 
     for (seg_start, seg_end) in spans {
         let seg = &text[seg_start..seg_end];
-        if seg.trim().is_empty() {
+        let seg_units: Vec<TokenUnit> = token_units(seg, seg_start).collect();
+        if seg_units.is_empty() {
             continue;
         }
-        let seg_toks = approx_token_count(seg).max(1);
+        let seg_toks: usize = seg_units.iter().map(|u| u.tokens).sum();
+
         if seg_toks > chunk_tokens {
             if !cur_units.is_empty() {
                 flush_unit_window(text, &cur_units, &mut raw_windows);
-                cur_units = retain_overlap_units(&cur_units, overlap);
-                cur_tokens = cur_units.iter().map(|u| u.2).sum();
-            }
-            let sub_units = split_to_token_units(text, seg_start, seg_end);
-            for unit in sub_units {
-                if cur_tokens + unit.2 > chunk_tokens && !cur_units.is_empty() {
-                    flush_unit_window(text, &cur_units, &mut raw_windows);
-                    cur_units = retain_overlap_units(&cur_units, overlap);
-                    cur_tokens = cur_units.iter().map(|u| u.2).sum();
+                let first_unit = seg_units[0];
+                let gap_units = collect_gap_units(text, &cur_units, first_unit.start);
+                let gap_toks: usize = gap_units.iter().map(|u| u.tokens).sum();
+                let max_retained =
+                    chunk_tokens.saturating_sub(first_unit.tokens.saturating_add(gap_toks));
+                cur_units = retain_overlap_units(&cur_units, overlap, max_retained);
+                cur_tokens = cur_units.iter().map(|u| u.tokens).sum();
+                if !cur_units.is_empty() && !gap_units.is_empty() {
+                    cur_tokens = cur_tokens.saturating_add(gap_toks);
+                    cur_units.extend(gap_units);
                 }
-                cur_tokens = cur_tokens.saturating_add(unit.2);
+            }
+            for unit in seg_units {
+                if cur_tokens.saturating_add(unit.tokens) > chunk_tokens && !cur_units.is_empty() {
+                    flush_unit_window(text, &cur_units, &mut raw_windows);
+                    let max_retained = chunk_tokens.saturating_sub(unit.tokens);
+                    cur_units = retain_overlap_units(&cur_units, overlap, max_retained);
+                    cur_tokens = cur_units.iter().map(|u| u.tokens).sum();
+                }
+                cur_tokens = cur_tokens.saturating_add(unit.tokens);
                 cur_units.push(unit);
             }
             continue;
         }
 
-        if cur_tokens + seg_toks > chunk_tokens && !cur_units.is_empty() {
+        let gap_units = collect_gap_units(text, &cur_units, seg_units[0].start);
+        let gap_toks: usize = gap_units.iter().map(|u| u.tokens).sum();
+        if cur_tokens.saturating_add(gap_toks).saturating_add(seg_toks) > chunk_tokens
+            && !cur_units.is_empty()
+        {
             flush_unit_window(text, &cur_units, &mut raw_windows);
-            cur_units = retain_overlap_units(&cur_units, overlap);
-            cur_tokens = cur_units.iter().map(|u| u.2).sum();
+            let max_retained = chunk_tokens.saturating_sub(seg_toks.saturating_add(gap_toks));
+            cur_units = retain_overlap_units(&cur_units, overlap, max_retained);
+            cur_tokens = cur_units.iter().map(|u| u.tokens).sum();
+        }
+        if !cur_units.is_empty() && !gap_units.is_empty() {
+            cur_tokens = cur_tokens.saturating_add(gap_toks);
+            cur_units.extend(gap_units);
         }
         cur_tokens = cur_tokens.saturating_add(seg_toks);
-        cur_units.push((seg_start, seg_end, seg_toks));
+        cur_units.extend(seg_units);
     }
 
     if !cur_units.is_empty() {
@@ -425,5 +427,131 @@ mod tests {
             ContentFormat::detect(Some("한글"), "a.txt"),
             ContentFormat::PlainText
         );
+    }
+
+    fn assert_chunk_budget_invariants(
+        source: &str,
+        format: ContentFormat,
+        chunk_tokens: usize,
+        chunk_overlap: usize,
+    ) -> Vec<super::TextChunk> {
+        let chunks = chunk_text(source, format, chunk_tokens, chunk_overlap);
+        let max_overlap = chunk_overlap.min(chunk_tokens.saturating_sub(1));
+        assert!(!chunks.is_empty(), "expected non-empty chunks");
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index, i);
+            assert!(source.is_char_boundary(chunk.byte_start));
+            assert!(source.is_char_boundary(chunk.byte_end));
+            assert_eq!(&source[chunk.byte_start..chunk.byte_end], chunk.text);
+            let toks = super::approx_token_count(&chunk.text);
+            assert!(
+                (1..=chunk_tokens).contains(&toks),
+                "chunk {i} ({:?}) has {toks} tokens > budget {chunk_tokens}",
+                chunk.text
+            );
+            if i > 0 {
+                let prev = &chunks[i - 1];
+                assert!(
+                    prev.byte_end < chunk.byte_end,
+                    "chunk {i} failed forward progress: prev={prev:?}, curr={chunk:?}"
+                );
+                assert!(prev.byte_start <= chunk.byte_start);
+                if chunk.byte_start < prev.byte_end {
+                    let overlap_toks =
+                        super::approx_token_count(&source[chunk.byte_start..prev.byte_end]);
+                    assert!(
+                        overlap_toks <= max_overlap,
+                        "overlap between chunks {} and {} is {overlap_toks} > cap {max_overlap}",
+                        i - 1,
+                        i
+                    );
+                }
+            }
+        }
+        chunks
+    }
+
+    #[test]
+    fn token_units_and_approx_token_count_share_single_authority() {
+        let samples = [
+            "a bb ccc dddd eeeee ffffffff_gggg",
+            "fn main() -> Result<(), Error> { x += 1; /* !@#$%^&*() */ }",
+            "감자(Gamja) 스토리지 🚀 東京タワー12345!!!",
+            "   \t\n  ",
+        ];
+        for sample in samples {
+            let units: Vec<_> = super::token_units(sample, 0).collect();
+            assert_eq!(super::approx_token_count(sample), units.len());
+            for unit in units {
+                assert_eq!(unit.tokens, 1);
+                assert!(sample.is_char_boundary(unit.start));
+                assert!(sample.is_char_boundary(unit.end));
+                assert_eq!(super::approx_token_count(&sample[unit.start..unit.end]), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_text_respects_token_and_overlap_budgets_across_scripts() {
+        let cases = [
+            (
+                ContentFormat::PlainText,
+                "alpha beta gamma delta epsilon zeta eta theta.\n\n\
+                 iota kappa lambda mu nu xi omicron pi rho sigma.\n\n\
+                 tau upsilon phi chi psi omega supercalifragilisticexpialidocious.",
+            ),
+            (
+                ContentFormat::Code,
+                "fn parse(a: &str, b: &[u8]) -> Result<Vec<(usize, usize)>, Err> {\n\
+                 let x = \"a!b@c#d$e%f^g&h*i(j)k-l+m=n[o]{p};:,'\\\",.<>/?\";\n\
+                 Ok(vec![(0, 1), (2, 3), (4, 5), (6, 7)])\n\
+                 }\n\n\
+                 fn next_step(v: usize) -> usize { v.saturating_add(1) ^ 0xff }",
+            ),
+            (
+                ContentFormat::Markdown,
+                "# 감자 스토리지 아키텍처 🚀\n\n\
+                 감자(Gamja)는 Rust 기반 분산 스토리지 엔진입니다. 서울역과 부산역 데이터를 안전하게 저장합니다.\n\n\
+                 ## 東京とソウル\n\n\
+                 日本語と한국어とEnglish!!!???:::;;;混在テストです。",
+            ),
+            (
+                ContentFormat::Json,
+                r#"["alpha","beta","gamma",{"k":"v!@#$%^&*()","cjk":"가나다라마바사"},1234567890]"#,
+            ),
+        ];
+
+        for (format, text) in cases {
+            for (chunk_tokens, chunk_overlap) in [(1, 0), (2, 1), (5, 2), (8, 3), (12, 4), (16, 16)]
+            {
+                let chunks =
+                    assert_chunk_budget_invariants(text, format, chunk_tokens, chunk_overlap);
+                if super::approx_token_count(text) > chunk_tokens {
+                    assert!(chunks.len() >= 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_retention_budgets_against_next_segment_and_cap() {
+        // Three adjacent paragraphs: 12 tokens, 10 tokens, and 12 tokens under budget=12, overlap=4.
+        let p1 = "aa bb cc dd ee ff gg hh ii jj kk ll";
+        let p2 = "mm nn oo pp qq rr ss tt uu vv";
+        let p3 = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w0 x1 x2";
+        assert_eq!(super::approx_token_count(p1), 12);
+        assert_eq!(super::approx_token_count(p2), 10);
+        assert_eq!(super::approx_token_count(p3), 12);
+
+        let doc = format!("{p1}\n\n{p2}\n\n{p3}");
+        let chunks = assert_chunk_budget_invariants(&doc, ContentFormat::PlainText, 12, 4);
+        assert_eq!(chunks.len(), 3);
+        // Chunk 1 can retain at most 12 - 10 = 2 tokens of p1, even though overlap cap is 4.
+        assert_eq!(
+            super::approx_token_count(&doc[chunks[1].byte_start..chunks[0].byte_end]),
+            2
+        );
+        // Chunk 2 takes a full 12-token paragraph, so retained overlap must drop to 0.
+        assert!(chunks[2].byte_start >= chunks[1].byte_end);
     }
 }
