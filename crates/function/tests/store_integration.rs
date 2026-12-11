@@ -78,6 +78,7 @@ fn record(namespace: &str, name: &str) -> FunctionRecord {
         last_modified_ms: 0,
         last_version: 0,
         published_revision_id: None,
+        instance_id: format!("inst-{namespace}-{name}"),
     }
 }
 
@@ -511,6 +512,44 @@ async fn dispatch_request<C: CodeBundleStore>(
 struct NoopAsyncQueue;
 
 #[async_trait::async_trait]
+impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
+    async fn enqueue_dead_letter(
+        &self,
+        _: &str,
+        _: function::record::AsyncInvocationEnvelope,
+    ) -> FunctionResult<()> {
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
+    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
+        Ok(function::dlq::ListDeadLettersResponse {
+            dead_letters: Vec::new(),
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<usize>,
+        _page: Option<&str>,
+    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
+        Ok(function::dlq::RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(0),
+            next_page: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
 impl function::ports::AsyncInvocationQueue for NoopAsyncQueue {
     async fn enqueue(&self, _: function::record::AsyncInvocationEnvelope) -> FunctionResult<()> {
         Ok(())
@@ -866,5 +905,908 @@ async fn concurrent_first_add_permission_preserves_all_statements_in_metadata_st
         ["stmt-1", "stmt-2", "stmt-3", "stmt-4"]
             .into_iter()
             .collect()
+    );
+}
+
+#[tokio::test]
+async fn invocation_records_persist_and_expire_by_ttl() {
+    use contracts::table::platform_specs::function_invocations_spec;
+    use function::{
+        invocations::{InvocationRecordStore, payload_digest},
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use table::workers::TtlReaper;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sharded = sharded::ShardedTables::open(dir.path());
+    let tables = PlatformTableClient::new(sharded.clone(), sharded.clone());
+    let table_id = tables.ensure_table(&function_invocations_spec()).unwrap();
+    let store = PlatformFunctionMetadataStore::new(tables).unwrap();
+    let ttl_fn = record(NS, "ttl-fn");
+    let ttl_instance_id = ttl_fn.instance_id.clone();
+    store.create_function(ttl_fn).await.unwrap();
+
+    let digest = payload_digest(br#"{"secret":"do-not-store"}"#);
+    assert_eq!(digest.len(), 64);
+    assert!(!digest.contains("secret"));
+
+    let expired = InvocationRecord {
+        namespace: NS.into(),
+        function_name: "ttl-fn".into(),
+        function_instance_id: ttl_instance_id.clone(),
+        request_id: "req-expired".into(),
+        started_ms: 1_700_000_000_001,
+        status: InvocationStatus::DeadLettered,
+        attempts: 3,
+        duration_ms: 42,
+        source: InvocationSource::Async,
+        error_type: Some("Error".into()),
+        payload_digest: digest.clone(),
+        ttl: 1_000,
+    };
+    let live = InvocationRecord {
+        namespace: NS.into(),
+        function_name: "ttl-fn".into(),
+        function_instance_id: ttl_instance_id,
+        request_id: "req-live".into(),
+        started_ms: 1_700_000_000_002,
+        status: InvocationStatus::Succeeded,
+        attempts: 1,
+        duration_ms: 15,
+        source: InvocationSource::Sync,
+        error_type: None,
+        payload_digest: digest.clone(),
+        ttl: 10_000,
+    };
+    store.put_invocation_record(expired.clone()).await.unwrap();
+    store.put_invocation_record(live.clone()).await.unwrap();
+
+    let all = store
+        .list_invocation_records(NS, "ttl-fn", 10)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], expired);
+    assert_eq!(all[1], live);
+
+    // Reaping at now_secs=5_000 removes only the expired record (ttl=1_000).
+    let reaper = TtlReaper::new(sharded.engine(table_id));
+    let reaped_first = reaper.reap_expired_once(table_id, 5_000, 100).unwrap();
+    assert_eq!(reaped_first, 1);
+    let remaining = store
+        .list_invocation_records(NS, "ttl-fn", 10)
+        .await
+        .unwrap();
+    assert_eq!(remaining, vec![live]);
+
+    // Reaping at now_secs=20_000 removes the remaining record (ttl=10_000).
+    let reaped_second = reaper.reap_expired_once(table_id, 20_000, 100).unwrap();
+    assert_eq!(reaped_second, 1);
+    let after = store
+        .list_invocation_records(NS, "ttl-fn", 10)
+        .await
+        .unwrap();
+    assert!(after.is_empty());
+}
+
+#[tokio::test]
+async fn delete_removes_invocations_and_blocks_resurrection() {
+    use function::{
+        invocations::{InvocationRecordStore, payload_digest},
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        service::RecordInvocationInput,
+    };
+    use std::time::Duration;
+
+    let (table, store) = metadata();
+    let objects = Arc::new(MemObjects::new());
+    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
+    let service = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            bundles,
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+
+    request(
+        &service,
+        Method::POST,
+        FUNCTIONS,
+        json!({
+            "FunctionName": "no-resurrect",
+            "Runtime": "nodejs22.x",
+            "Role": ROLE,
+            "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
+        }),
+        201,
+    )
+    .await;
+
+    let created_instance_id = store
+        .get_function(NS, "no-resurrect")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance_id;
+
+    // Seed both a directly persisted invocation row and a live service invocation.
+    store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "no-resurrect".into(),
+            function_instance_id: created_instance_id.clone(),
+            request_id: "req-seeded".into(),
+            started_ms: 1_700_000_000_001,
+            status: InvocationStatus::Succeeded,
+            attempts: 1,
+            duration_ms: 5,
+            source: InvocationSource::Sync,
+            error_type: None,
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap();
+    request(
+        &service,
+        Method::POST,
+        "/2015-03-31/functions/no-resurrect/invocations",
+        json!({"ok": true}),
+        200,
+    )
+    .await;
+    // Queue another record immediately before delete to exercise the writer fence.
+    service.record_invocation(RecordInvocationInput {
+        namespace: NS,
+        function_name: "no-resurrect",
+        function_instance_id: &created_instance_id,
+        request_id: "req-queued-before-delete",
+        started_ms: 1_700_000_000_002,
+        duration_ms: 1,
+        status: InvocationStatus::Succeeded,
+        attempts: 1,
+        source: InvocationSource::Sync,
+        error_type: None,
+        payload: b"{}",
+    });
+
+    request(
+        &service,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/no-resurrect"),
+        Value::Null,
+        204,
+    )
+    .await;
+
+    // Late writer enqueue after delete must not resurrect any invocation row.
+    service.record_invocation(RecordInvocationInput {
+        namespace: NS,
+        function_name: "no-resurrect",
+        function_instance_id: &created_instance_id,
+        request_id: "req-late-after-delete",
+        started_ms: 1_700_000_000_003,
+        duration_ms: 1,
+        status: InvocationStatus::Succeeded,
+        attempts: 1,
+        source: InvocationSource::Sync,
+        error_type: None,
+        payload: b"{}",
+    });
+    service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+
+    // Direct store write for a deleted function fails closed with ResourceNotFound.
+    let late_store_err = store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "no-resurrect".into(),
+            function_instance_id: created_instance_id,
+            request_id: "req-direct-after-delete".into(),
+            started_ms: 1_700_000_000_004,
+            status: InvocationStatus::Failed,
+            attempts: 1,
+            duration_ms: 2,
+            source: InvocationSource::Async,
+            error_type: Some("Error".into()),
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(late_store_err, FunctionError::ResourceNotFound(_)));
+
+    let client = PlatformTableClient::from_unified(table.clone());
+    for spec in function_platform_table_specs() {
+        let id = client.ensure_table(&spec).unwrap();
+        assert_eq!(
+            table.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual in {}",
+            spec.name
+        );
+    }
+    assert_eq!(objects.len(), 0);
+}
+
+#[tokio::test]
+async fn delete_function_with_over_100_invocations_succeeds_and_purges_all_residual() {
+    use function::{
+        invocations::{InvocationRecordStore, payload_digest},
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use std::time::Duration;
+
+    let (table, store) = metadata();
+    let objects = Arc::new(MemObjects::new());
+    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
+    let service = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            bundles,
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+
+    request(
+        &service,
+        Method::POST,
+        FUNCTIONS,
+        json!({
+            "FunctionName": "busy-fn",
+            "Runtime": "nodejs22.x",
+            "Role": ROLE,
+            "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
+        }),
+        201,
+    )
+    .await;
+
+    let instance_id = store
+        .get_function(NS, "busy-fn")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance_id;
+
+    // Seed 1,050 invocations (> MAX_TRANSACT_WRITE_ITEMS = 100 AND > 1,000 single-pass purge cap)
+    // to verify DeleteFunction succeeds and multi-pass CleanupIntent reconciliation drains to 0.
+    let digest = payload_digest(b"{}");
+    for i in 0..1_050u64 {
+        store
+            .put_invocation_record(InvocationRecord {
+                namespace: NS.into(),
+                function_name: "busy-fn".into(),
+                function_instance_id: instance_id.clone(),
+                request_id: format!("req-{i:04}"),
+                started_ms: 1_700_000_000_000 + i,
+                status: InvocationStatus::Succeeded,
+                attempts: 1,
+                duration_ms: 1,
+                source: InvocationSource::Sync,
+                error_type: None,
+                payload_digest: digest.clone(),
+                ttl: 2_000_000_000,
+            })
+            .await
+            .unwrap();
+    }
+
+    // DeleteFunction must succeed with 204 (not fail with ResourceConflict on >98 invocations).
+    request(
+        &service,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/busy-fn"),
+        Value::Null,
+        204,
+    )
+    .await;
+    service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+
+    // Reconcile the remaining 50 rows from the durable CleanupIntent.
+    service.reconcile_pending_cleanups().await.unwrap();
+
+    let client = PlatformTableClient::from_unified(table.clone());
+    for spec in function_platform_table_specs() {
+        let id = client.ensure_table(&spec).unwrap();
+        assert_eq!(
+            table.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual in {}",
+            spec.name
+        );
+    }
+    assert_eq!(objects.len(), 0);
+}
+
+#[tokio::test]
+async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
+    use function::{
+        invocations::{InvocationRecordStore, payload_digest},
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use std::time::Duration;
+
+    let (table, store) = metadata();
+    let objects = Arc::new(MemObjects::new());
+    let replica_a = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024),
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+    let replica_b = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024),
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+
+    let create_body = json!({
+        "FunctionName": "recreated-fn",
+        "Runtime": "nodejs22.x",
+        "Role": ROLE,
+        "Handler": "index.handler",
+        "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
+    });
+
+    // Replica A creates generation 1.
+    request(
+        &replica_a,
+        Method::POST,
+        FUNCTIONS,
+        create_body.clone(),
+        201,
+    )
+    .await;
+    let gen1_id = store
+        .get_function(NS, "recreated-fn")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance_id;
+
+    store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "recreated-fn".into(),
+            function_instance_id: gen1_id.clone(),
+            request_id: "req-gen1-live".into(),
+            started_ms: 1_700_000_000_001,
+            status: InvocationStatus::Succeeded,
+            attempts: 1,
+            duration_ms: 5,
+            source: InvocationSource::Sync,
+            error_type: None,
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap();
+
+    // Replica B deletes generation 1 and immediately recreates the same name (generation 2).
+    request(
+        &replica_b,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/recreated-fn"),
+        Value::Null,
+        204,
+    )
+    .await;
+    request(&replica_b, Method::POST, FUNCTIONS, create_body, 201).await;
+    let gen2_id = store
+        .get_function(NS, "recreated-fn")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance_id;
+    assert_ne!(
+        gen1_id, gen2_id,
+        "recreated function must get a fresh instance_id"
+    );
+
+    // Stale write from Replica A carrying gen1_id MUST fail closed with ResourceNotFound!
+    let stale_err = store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "recreated-fn".into(),
+            function_instance_id: gen1_id.clone(),
+            request_id: "req-gen1-stale".into(),
+            started_ms: 1_700_000_000_002,
+            status: InvocationStatus::Failed,
+            attempts: 1,
+            duration_ms: 5,
+            source: InvocationSource::Async,
+            error_type: Some("Error".into()),
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_err, FunctionError::ResourceNotFound(_)));
+
+    // Recreated generation 2 sees zero stale invocation records from generation 1.
+    let gen2_before = store
+        .list_invocation_records(NS, "recreated-fn", 50)
+        .await
+        .unwrap();
+    assert!(gen2_before.is_empty());
+
+    // Generation 2 writes succeed and are visible.
+    store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "recreated-fn".into(),
+            function_instance_id: gen2_id.clone(),
+            request_id: "req-gen2-live".into(),
+            started_ms: 1_700_000_000_003,
+            status: InvocationStatus::Succeeded,
+            attempts: 1,
+            duration_ms: 3,
+            source: InvocationSource::Sync,
+            error_type: None,
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap();
+    let gen2_after = store
+        .list_invocation_records(NS, "recreated-fn", 50)
+        .await
+        .unwrap();
+    assert_eq!(gen2_after.len(), 1);
+    assert_eq!(gen2_after[0].request_id, "req-gen2-live");
+
+    // Deleting generation 2 leaves zero residual across all tables.
+    request(
+        &replica_b,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/recreated-fn"),
+        Value::Null,
+        204,
+    )
+    .await;
+    replica_a
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+    replica_b
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+    let client = PlatformTableClient::from_unified(table.clone());
+    for spec in function_platform_table_specs() {
+        let id = client.ensure_table(&spec).unwrap();
+        assert_eq!(
+            table.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual in {}",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_and_shutdown_timeout()
+{
+    use function::{
+        invocations::{BoundedInvocationWriter, InvocationRecordStore, payload_digest},
+        metrics::FunctionMetrics,
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    for (shutdown, held_for) in [
+        (false, Duration::from_millis(5_200)),
+        (true, Duration::from_millis(1_200)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let tables = sharded::ShardedTables::open(&path);
+                let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                    tables.clone(),
+                    tables.clone(),
+                ))
+                .unwrap();
+                let function = record(NS, "fn");
+                store.create_function(function.clone()).await.unwrap();
+                let (entered, release) = tables.block_next_transaction();
+                drop(tables);
+                let writer = BoundedInvocationWriter::new(
+                    Arc::new(store),
+                    16,
+                    3600,
+                    Arc::new(FunctionMetrics::new()),
+                );
+                assert!(writer.try_record(InvocationRecord {
+                    namespace: NS.into(),
+                    function_name: "fn".into(),
+                    function_instance_id: function.instance_id,
+                    request_id: "req-held".into(),
+                    started_ms: model::time::now_ms(),
+                    status: InvocationStatus::Succeeded,
+                    attempts: 1,
+                    duration_ms: 1,
+                    source: InvocationSource::Sync,
+                    error_type: None,
+                    payload_digest: payload_digest(b"{}"),
+                    ttl: model::time::now_secs() + 3600,
+                }));
+                // Wait until the real backing transaction enters the controlled blocking gate.
+                entered.await.unwrap();
+                release_tx.send(release).unwrap();
+                if shutdown {
+                    writer.shutdown(Duration::from_millis(10)).await;
+                }
+                drop(writer);
+                // No yield after synchronous Drop: every cloned backing handle must be gone.
+                let reopened = sharded::ShardedTables::open(&path);
+                let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                    reopened.clone(),
+                    reopened,
+                ))
+                .unwrap();
+                let records = store.list_invocation_records(NS, "fn", 10).await.unwrap();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].request_id, "req-held");
+                done_tx.send(()).unwrap();
+            });
+        });
+        let release = release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Keep the actual transaction blocked past the former five-second Drop timeout or
+        // shutdown's one-second grace; it must not return (or reopen) while the write owns storage.
+        let early = done_rx.recv_timeout(held_for);
+        release.send(()).unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        done_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_queued_write() {
+    use async_trait::async_trait;
+    use function::{
+        FunctionResult,
+        invocations::{
+            BoundedInvocationWriter, InvocationRecordStore, PendingInvocationWrite, payload_digest,
+        },
+        metrics::FunctionMetrics,
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use parking_lot::Mutex;
+    use std::{sync::mpsc, time::Duration};
+
+    struct NotifyOnBeginStore {
+        inner: Arc<PlatformFunctionMetadataStore>,
+        began: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait]
+    impl InvocationRecordStore for NotifyOnBeginStore {
+        async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
+            self.inner.put_invocation_record(record).await
+        }
+
+        async fn list_invocation_records(
+            &self,
+            namespace: &str,
+            function_name: &str,
+            limit: usize,
+        ) -> FunctionResult<Vec<InvocationRecord>> {
+            self.inner
+                .list_invocation_records(namespace, function_name, limit)
+                .await
+        }
+
+        fn begin_put_invocation_record(
+            self: Arc<Self>,
+            record: InvocationRecord,
+        ) -> PendingInvocationWrite {
+            let inner = Arc::clone(&self.inner);
+            let began = self.began.lock().take();
+            drop(self);
+            let pending = inner.begin_put_invocation_record(record);
+            if let Some(tx) = began {
+                let _ = tx.send(());
+            }
+            pending
+        }
+
+        async fn wait_in_flight(&self) {
+            self.inner.wait_in_flight().await;
+        }
+
+        fn wait_in_flight_blocking(&self) {
+            self.inner.wait_in_flight_blocking();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tables = sharded::ShardedTables::open(&path);
+            let store = Arc::new(
+                PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                    tables.clone(),
+                    tables.clone(),
+                ))
+                .unwrap(),
+            );
+            let function = record(NS, "queued-fn");
+            store.create_function(function.clone()).await.unwrap();
+            drop(tables);
+
+            // Occupy the sole blocking pool thread before queuing any persistence write.
+            let (occupied_tx, occupied_rx) = tokio::sync::oneshot::channel();
+            let (writer_tx, writer_rx) = mpsc::channel::<BoundedInvocationWriter>();
+            let reopen_path = path.clone();
+            let sole_blocking_thread = tokio::task::spawn_blocking(move || {
+                occupied_tx.send(()).unwrap();
+                let writer = writer_rx.recv().unwrap();
+                // Dropping the writer on the sole blocking thread while its persistence write is
+                // queued behind this thread must cancel the queued write and release every store
+                // handle without deadlocking.
+                drop(writer);
+                let reopened = sharded::ShardedTables::open(&reopen_path);
+                drop(reopened);
+            });
+            occupied_rx.await.unwrap();
+
+            let (began_tx, began_rx) = tokio::sync::oneshot::channel();
+            let wrapped: Arc<dyn InvocationRecordStore> = Arc::new(NotifyOnBeginStore {
+                inner: store,
+                began: Mutex::new(Some(began_tx)),
+            });
+            let writer =
+                BoundedInvocationWriter::new(wrapped, 16, 3600, Arc::new(FunctionMetrics::new()));
+            assert!(writer.try_record(InvocationRecord {
+                namespace: NS.into(),
+                function_name: "queued-fn".into(),
+                function_instance_id: function.instance_id,
+                request_id: "req-queued".into(),
+                started_ms: model::time::now_ms(),
+                status: InvocationStatus::Succeeded,
+                attempts: 1,
+                duration_ms: 1,
+                source: InvocationSource::Sync,
+                error_type: None,
+                payload_digest: payload_digest(b"{}"),
+                ttl: model::time::now_secs() + 3600,
+            }));
+            // Wait until the consumer has enqueued the blocking write (now queued behind the sole
+            // blocking thread).
+            began_rx.await.unwrap();
+
+            writer_tx.send(writer).unwrap();
+            sole_blocking_thread.await.unwrap();
+
+            // Verify the cancelled queued write never ran after the blocking thread became free.
+            let reopened = sharded::ShardedTables::open(&path);
+            let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                reopened.clone(),
+                reopened,
+            ))
+            .unwrap();
+            let records = store
+                .list_invocation_records(NS, "queued-fn", 10)
+                .await
+                .unwrap();
+            assert!(records.is_empty());
+            done_tx.send(()).unwrap();
+        });
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Drop on saturated single-thread blocking pool must not deadlock");
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
+    use contracts::table::{
+        AttributeValue, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey,
+        platform_specs::FUNCTION_ROW_PAYLOAD_ATTR,
+    };
+    use function::invocations::InvocationRecordStore;
+    let dir = tempfile::tempdir().unwrap();
+    let fn_key = TableKey {
+        pk: KeyScalar::String(NS.into()),
+        sk: Some(KeyScalar::String("old".into())),
+    };
+    let ver_key = TableKey {
+        pk: KeyScalar::String(format!("{NS}/old")),
+        sk: Some(KeyScalar::String(format!("{:020}", 1))),
+    };
+    let families = [
+        (TableId(1), fn_key.clone(), "instance_id"),
+        (TableId(2), ver_key.clone(), "function_instance_id"),
+    ];
+    let read_req = |id, key: TableKey| GetItemReq {
+        table_id: id,
+        key,
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+    };
+    let old_latest;
+    let old_version;
+    {
+        let tables = sharded::ShardedTables::open(dir.path());
+        let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        store.create_function(record(NS, "old")).await.unwrap();
+        old_version = store
+            .publish_version(NS, "old", publish(1), "initial")
+            .await
+            .unwrap();
+        old_latest = store.get_function(NS, "old").await.unwrap().unwrap();
+        // Persist the exact old JSON shape and remove the new condition attribute.
+        for (id, key, field) in &families {
+            let mut item = tables
+                .get_item(&read_req(*id, key.clone()))
+                .unwrap()
+                .item
+                .unwrap();
+            let AttributeValue::S(raw) = item.get_mut(FUNCTION_ROW_PAYLOAD_ATTR).unwrap() else {
+                panic!("payload")
+            };
+            let mut value: Value = serde_json::from_str(raw).unwrap();
+            value.as_object_mut().unwrap().remove(*field).unwrap();
+            *raw = serde_json::to_string(&value).unwrap();
+            item.remove("instance_id");
+            tables
+                .put_item(&PutItemReq {
+                    table_id: *id,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .unwrap();
+        }
+    }
+    let generation;
+    {
+        let tables = sharded::ShardedTables::open(dir.path());
+        let first = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        let second = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        // Invocation/version resolution and a list on another replica race the migration.
+        let (version, latest) = tokio::join!(
+            first.get_version(NS, "old", 1),
+            second.list_functions(NS, None, 10)
+        );
+        let version = version.unwrap().unwrap();
+        let latest = latest.unwrap().items.pop().unwrap();
+        generation = latest.instance_id.clone();
+        assert_ne!(generation, old_latest.instance_id);
+        assert_eq!(version.function_instance_id, generation);
+        assert_eq!(
+            latest,
+            FunctionRecord {
+                instance_id: generation.clone(),
+                ..old_latest
+            }
+        );
+        assert_eq!(
+            version,
+            function::record::FunctionVersionRecord {
+                function_instance_id: generation.clone(),
+                ..old_version
+            }
+        );
+        let raw = tables
+            .get_item(&read_req(TableId(1), fn_key))
+            .unwrap()
+            .item
+            .unwrap();
+        assert_eq!(
+            raw.get("instance_id"),
+            Some(&AttributeValue::S(generation.clone()))
+        );
+        let raw = tables
+            .get_item(&read_req(TableId(2), ver_key))
+            .unwrap()
+            .item
+            .unwrap();
+        let AttributeValue::S(payload) = raw.get(FUNCTION_ROW_PAYLOAD_ATTR).unwrap() else {
+            panic!("payload")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(payload).unwrap()["function_instance_id"],
+            generation
+        );
+    }
+    let tables = sharded::ShardedTables::open(dir.path());
+    let store =
+        PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
+            .unwrap();
+    assert_eq!(
+        store
+            .get_function(NS, "old")
+            .await
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        generation
+    );
+    assert_eq!(
+        store
+            .list_versions(NS, "old", None, 10)
+            .await
+            .unwrap()
+            .items[0]
+            .function_instance_id,
+        generation
+    );
+    let invocation = function::record::InvocationRecord {
+        namespace: NS.into(),
+        function_name: "old".into(),
+        function_instance_id: generation,
+        request_id: "after-upgrade".into(),
+        started_ms: model::time::now_ms(),
+        status: function::record::InvocationStatus::Succeeded,
+        attempts: 1,
+        duration_ms: 1,
+        source: function::record::InvocationSource::Sync,
+        error_type: None,
+        payload_digest: "digest".into(),
+        ttl: model::time::now_secs() + 3600,
+    };
+    store
+        .put_invocation_record(invocation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_invocation_records(NS, "old", 10).await.unwrap(),
+        vec![invocation]
     );
 }

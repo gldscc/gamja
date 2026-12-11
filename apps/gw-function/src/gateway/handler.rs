@@ -71,6 +71,7 @@ impl FunctionGatewayApp {
     }
 
     pub(super) async fn drain(&self, remaining: Duration) -> Result<()> {
+        let deadline = Instant::now() + remaining;
         let permits = timeout(
             remaining,
             self.active.acquire_many(self.max_active_requests),
@@ -80,6 +81,9 @@ impl FunctionGatewayApp {
         .map_err(Error::backend)?;
         self.active.close();
         drop(permits);
+        self.service
+            .shutdown_invocation_writer(deadline.saturating_duration_since(Instant::now()))
+            .await;
         Ok(())
     }
 

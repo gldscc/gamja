@@ -55,14 +55,20 @@ impl SlabPort for InlineOnly {
 
 /// Routes requests to four independent volume images, with Lambda tables on
 /// distinct shards. The table engines perform all actual writes and locking.
-struct ShardedTables {
+pub(super) struct ShardedTables {
     shards: [TableEngine; SHARD_COUNT],
     /// Rows returned by queries on the alias table, to prove indexed reads stay bounded.
     alias_rows_read: AtomicUsize,
+    next_transaction_gate: parking_lot::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 impl ShardedTables {
-    fn open(dir: &Path) -> Arc<Self> {
+    pub(super) fn open(dir: &Path) -> Arc<Self> {
         let shards = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -78,6 +84,7 @@ impl ShardedTables {
         let tables = Arc::new(Self {
             shards,
             alias_rows_read: AtomicUsize::new(0),
+            next_transaction_gate: parking_lot::Mutex::new(None),
         });
 
         for (index, spec) in function_platform_table_specs().iter().enumerate() {
@@ -92,7 +99,19 @@ impl ShardedTables {
         tables
     }
 
-    fn engine(&self, table: TableId) -> &TableEngine {
+    pub(super) fn block_next_transaction(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, wait_entered) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        *self.next_transaction_gate.lock() = Some((entered, wait_release));
+        (wait_entered, release)
+    }
+
+    pub(super) fn engine(&self, table: TableId) -> &TableEngine {
         &self.shards[(table.get() as usize - 1) % SHARD_COUNT]
     }
 }
@@ -166,6 +185,11 @@ impl TablePort for ShardedTables {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let gate = self.next_transaction_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let first = req.items[0].table_id();
         if req.items.iter().all(|action| action.table_id() == first) {
@@ -561,4 +585,113 @@ async fn target_filtered_aliases_read_only_the_target_range_on_four_shards() {
     reads();
     store.delete_function(NS, "big", Some(1)).await.unwrap();
     assert_eq!(reads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invocation_writer_releases_four_shard_locks_on_shutdown_and_drop() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(MemObjects::new());
+    let tables = ShardedTables::open(dir.path());
+    let (api, store) = service(tables.clone(), objects.clone());
+
+    let create = |name: &str| {
+        json!({
+            "FunctionName": name,
+            "Runtime": "nodejs22.x",
+            "Role": ROLE,
+            "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
+        })
+    };
+    request(&api, Method::POST, FUNCTIONS, create("restart-fn"), 201).await;
+    for i in 0..3 {
+        let req = LambdaHttpRequest {
+            request_id: format!("req-{i}"),
+            method: Method::POST,
+            path: "/2015-03-31/functions/restart-fn/invocations".into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: Bytes::from(json!({"n": i}).to_string()),
+        };
+        let resp = dispatch(&api, &req, NS, None, |_| async { Ok(()) }).await;
+        assert_eq!(resp.status.as_u16(), 200);
+    }
+
+    // Graceful shutdown flushes bounded invocation records and releases the store handle.
+    api.shutdown_invocation_writer(Duration::from_secs(5)).await;
+    assert_eq!(
+        api.list_invocation_records(NS, "restart-fn", 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    drop((api, store, tables));
+
+    // Reopen immediately on the same 4-shard devices without sleeps or retries.
+    let tables = ShardedTables::open(dir.path());
+    let (api, store) = service(tables.clone(), objects.clone());
+    assert_eq!(
+        api.list_invocation_records(NS, "restart-fn", 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Deleting the function removes its invocation rows in the same multi-shard transaction.
+    request(
+        &api,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/restart-fn"),
+        Value::Null,
+        204,
+    )
+    .await;
+    let specs = function_platform_table_specs();
+    for (index, spec) in specs.iter().enumerate() {
+        let id = TableId(index as u64 + 1);
+        assert_eq!(
+            tables.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual on 4 shards in {}",
+            spec.name
+        );
+    }
+
+    // Invoking and dropping the service directly (without explicit shutdown) must still release
+    // all 4-shard device locks synchronously before drop returns.
+    request(&api, Method::POST, FUNCTIONS, create("drop-fn"), 201).await;
+    request(
+        &api,
+        Method::POST,
+        "/2015-03-31/functions/drop-fn/invocations",
+        json!({"drop": true}),
+        200,
+    )
+    .await;
+    drop((api, store, tables));
+
+    let tables = ShardedTables::open(dir.path());
+    let (api, _store) = service(tables.clone(), objects.clone());
+    request(
+        &api,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/drop-fn"),
+        Value::Null,
+        204,
+    )
+    .await;
+    for (index, spec) in specs.iter().enumerate() {
+        let id = TableId(index as u64 + 1);
+        assert_eq!(
+            tables.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual after restart delete in {}",
+            spec.name
+        );
+    }
+    assert!(objects.is_empty());
 }

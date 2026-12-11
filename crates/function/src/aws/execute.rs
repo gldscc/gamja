@@ -248,6 +248,12 @@ where
                 Ok(Response::empty(NO_CONTENT))
             }
         },
+        LambdaRoute::ListDeadLetters(request) => {
+            Response::json(OK, &service.list_dead_letters(ns, request).await?)
+        }
+        LambdaRoute::RedriveDeadLetters(request) => {
+            Response::json(OK, &service.redrive_dead_letters(ns, request).await?)
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     controller::PeerRole,
-    sqs::{SqsError, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse},
+    sqs::{SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse},
 };
 use gateway_kit::http::{
     BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length,
@@ -356,6 +356,14 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
         SqsRpcRequest::ListMessageMoveTasks(r) => {
             SqsRpcResponse::ListMessageMoveTasks(backend.list_message_move_tasks(&r).await?)
         }
+        SqsRpcRequest::PeekMessages(_)
+        | SqsRpcRequest::ClaimMessageByCursor(_)
+        | SqsRpcRequest::SendRedrivenMessage(_) => {
+            return Err(SqsError::new(
+                SqsErrorCode::UnsupportedOperation,
+                "Internal SQS operations are not exposed by the AWS HTTP gateway",
+            ));
+        }
         SqsRpcRequest::GetQueueAuthzInfo { queue_url } => {
             SqsRpcResponse::GetQueueAuthzInfo(backend.get_queue_authz_info(&queue_url).await?)
         }
@@ -384,4 +392,47 @@ pub async fn serve_http(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::StubSqsBackend;
+    use contracts::sqs::{
+        ClaimMessageByCursorReq, ClaimMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
+    };
+
+    #[tokio::test]
+    async fn internal_sqs_requests_are_unsupported() {
+        let backend = StubSqsBackend::default();
+        for request in [
+            SqsRpcRequest::PeekMessages(PeekMessagesReq::default()),
+            SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq::default()),
+        ] {
+            let error = execute_sqs(&backend, request).await.unwrap_err();
+            assert_eq!(error.code, SqsErrorCode::UnsupportedOperation);
+        }
+    }
+
+    #[test]
+    fn internal_sqs_responses_are_not_encoded() {
+        let budget = BodyByteBudget::new(4096);
+        for response in [
+            SqsRpcResponse::PeekMessages(PeekMessagesResp::default()),
+            SqsRpcResponse::ClaimMessageByCursor(ClaimMessageByCursorResp::default()),
+        ] {
+            for format in [SqsWireFormat::Json10, SqsWireFormat::QueryXml] {
+                let error = encode_response(
+                    response.clone(),
+                    format,
+                    "Internal",
+                    "request-id",
+                    &budget,
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(error.code, SqsErrorCode::InternalError);
+            }
+        }
+    }
 }

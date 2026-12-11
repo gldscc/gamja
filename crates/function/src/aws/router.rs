@@ -1,6 +1,7 @@
 //! Side-effect-free Lambda REST route and IAM classification.
 
 use super::{
+    dlq_router::parse_gamja_target_route,
     error::{FunctionError, FunctionResult},
     esm_router::{EVENT_SOURCE_MAPPINGS_PREFIX, EsmRoute, parse_esm_route},
     policy_router::{PolicyRoute, parse_policy_route},
@@ -139,32 +140,8 @@ pub enum LambdaRoute {
     },
     EventSourceMapping(EsmRoute),
     Policy(PolicyRoute),
-}
-
-impl LambdaRoute {
-    /// Whether the route commits metadata or bundle changes.
-    pub(super) const fn is_mutation(&self) -> bool {
-        match self {
-            Self::EventSourceMapping(esm) => esm.is_mutation(),
-            Self::Policy(policy) => policy.is_mutation(),
-            other => matches!(
-                other,
-                Self::CreateFunction { .. }
-                    | Self::UpdateFunctionCode { .. }
-                    | Self::UpdateFunctionConfiguration { .. }
-                    | Self::DeleteFunction(_)
-                    | Self::PublishVersion { .. }
-                    | Self::CreateAlias { .. }
-                    | Self::UpdateAlias { .. }
-                    | Self::DeleteAlias { .. }
-                    | Self::TagResource { .. }
-                    | Self::UntagResource { .. }
-                    | Self::PutFunctionEventInvokeConfig { .. }
-                    | Self::UpdateFunctionEventInvokeConfig { .. }
-                    | Self::DeleteFunctionEventInvokeConfig(_)
-            ),
-        }
-    }
+    ListDeadLetters(crate::dlq::ListDeadLettersRequest),
+    RedriveDeadLetters(crate::dlq::RedriveDeadLettersRequest),
 }
 
 /// Request parsed by [`classify_request`], bound to the namespace it was classified for.
@@ -213,17 +190,20 @@ pub fn classify_request(
         region,
         namespace,
     };
-    let (authorization, route) = if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
-        parser.function_route(&segments)?
-    } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
-        parser.event_invoke_config_route(&segments)?
-    } else if let Some(segments) = decode_segments(path, EVENT_SOURCE_MAPPINGS_PREFIX)? {
-        parse_esm_route(req, &query, region, namespace, &segments)?
-    } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
-        parser.tag_route(&segments)?
-    } else {
-        return Err(unknown_operation());
-    };
+    let (authorization, route) =
+        if let Some(parsed) = parse_gamja_target_route(req, region, namespace)? {
+            parsed
+        } else if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
+            parser.function_route(&segments)?
+        } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
+            parser.event_invoke_config_route(&segments)?
+        } else if let Some(segments) = decode_segments(path, EVENT_SOURCE_MAPPINGS_PREFIX)? {
+            parse_esm_route(req, &query, region, namespace, &segments)?
+        } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
+            parser.tag_route(&segments)?
+        } else {
+            return Err(unknown_operation());
+        };
     Ok(ClassifiedLambdaRequest {
         request_id: req.request_id.clone(),
         namespace: namespace.to_owned(),

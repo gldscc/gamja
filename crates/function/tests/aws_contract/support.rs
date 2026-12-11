@@ -41,6 +41,7 @@ pub struct Tables {
     pub event_invoke_configs: BTreeMap<(FunctionKey, String), EventInvokeConfigRecord>,
     pub event_source_mappings: BTreeMap<(String, String), (EventSourceMappingRecord, EsmLease)>,
     pub policies: BTreeMap<(FunctionKey, String), FunctionPolicyRecord>,
+    pub invocations: Vec<function::record::InvocationRecord>,
     /// Number of upcoming function commits that lose a race to a concurrent configuration change.
     pub lose_races: usize,
     /// Commit the next code update, then report an ambiguous failure.
@@ -107,6 +108,50 @@ fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
         key(&alias.namespace, &alias.function_name),
         alias.name.clone(),
     )
+}
+
+#[async_trait]
+impl function::invocations::InvocationRecordStore for MemMetadata {
+    async fn put_invocation_record(
+        &self,
+        record: function::record::InvocationRecord,
+    ) -> FunctionResult<()> {
+        let mut t = self.0.lock();
+        let Some(func) = t
+            .functions
+            .get(&key(&record.namespace, &record.function_name))
+        else {
+            return Err(missing("function"));
+        };
+        if func.instance_id != record.function_instance_id {
+            return Err(missing("function"));
+        }
+        t.invocations.push(record);
+        Ok(())
+    }
+
+    async fn list_invocation_records(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        limit: usize,
+    ) -> FunctionResult<Vec<function::record::InvocationRecord>> {
+        let t = self.0.lock();
+        let Some(func) = t.functions.get(&key(namespace, function_name)) else {
+            return Ok(Vec::new());
+        };
+        let instance_id = func.instance_id.as_str();
+        Ok(t.invocations
+            .iter()
+            .filter(|r| {
+                r.namespace == namespace
+                    && r.function_name == function_name
+                    && r.function_instance_id == instance_id
+            })
+            .take(limit)
+            .cloned()
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -425,6 +470,8 @@ impl FunctionMetadataStore for MemMetadata {
                     function_name: name.into(),
                     deleted_blob_keys: vec![replaced],
                     versions: Vec::new(),
+                    deleted_instance_id: None,
+                    deleted_invocation_partition: None,
                 },
             );
             if std::mem::take(&mut t.ambiguous_code_commit) {
@@ -600,10 +647,18 @@ impl FunctionMetadataStore for MemMetadata {
             }
             deleted_blob_keys.extend(t.versions.remove(&row).map(|v| v.code.blob_key));
         } else {
-            let record = t.functions.remove(&function);
-            deleted_blob_keys.push(record.ok_or_else(|| missing("function"))?.code.blob_key);
+            let record = t
+                .functions
+                .remove(&function)
+                .ok_or_else(|| missing("function"))?;
+            deleted_blob_keys.push(record.code.blob_key);
             t.aliases.retain(|(f, _), _| *f != function);
             t.policies.retain(|(f, _), _| *f != function);
+            t.invocations.retain(|r| {
+                !(r.namespace == ns
+                    && r.function_name == name
+                    && r.function_instance_id == record.instance_id)
+            });
             t.versions.retain(|(f, _), v| {
                 if *f == function {
                     deleted_blob_keys.push(v.code.blob_key.clone());
@@ -618,6 +673,8 @@ impl FunctionMetadataStore for MemMetadata {
             function_name: name.into(),
             deleted_blob_keys,
             versions: version.into_iter().collect(),
+            deleted_instance_id: None,
+            deleted_invocation_partition: None,
         };
         t.cleanups.insert(id, intent.clone());
         Ok(intent)
@@ -839,6 +896,98 @@ impl FunctionRuntime for FakeRuntime {
 #[derive(Clone, Default)]
 pub struct FakeAsyncQueue {
     pub enqueued: Arc<Mutex<Vec<AsyncInvocationEnvelope>>>,
+    pub dead_letters: Arc<Mutex<Vec<(String, AsyncInvocationEnvelope)>>>,
+    pub fail_dlq_write: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl function::dlq::DeadLetterQueue for FakeAsyncQueue {
+    async fn enqueue_dead_letter(
+        &self,
+        namespace: &str,
+        envelope: AsyncInvocationEnvelope,
+    ) -> FunctionResult<()> {
+        if self
+            .fail_dlq_write
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(FunctionError::Service("injected DLQ write failure".into()));
+        }
+        self.dead_letters
+            .lock()
+            .push((namespace.to_owned(), envelope));
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        namespace: &str,
+        function: Option<&str>,
+        _page: Option<&str>,
+        page_size: usize,
+    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
+        let items = self
+            .dead_letters
+            .lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, (ns, env))| {
+                ns == namespace && function.is_none_or(|f| env.function_name == f)
+            })
+            .take(page_size)
+            .map(|(idx, (_, env))| function::dlq::DeadLetterSummary {
+                message_id: format!("dlq-{idx}"),
+                request_id: env.request_id.clone(),
+                function_name: env.function_name.clone(),
+                qualifier: env.qualifier.clone(),
+                enqueued_at_ms: env.enqueued_at_ms,
+                failure: env.failure.clone(),
+            })
+            .collect();
+        Ok(function::dlq::ListDeadLettersResponse {
+            dead_letters: items,
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        namespace: &str,
+        function: Option<&str>,
+        max_messages: Option<usize>,
+        _page: Option<&str>,
+    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
+        let mut dlq = self.dead_letters.lock();
+        let mut enqueued = self.enqueued.lock();
+        let mut remaining = Vec::new();
+        let mut moved = 0u64;
+        for (ns, mut env) in dlq.drain(..) {
+            let matches = ns == namespace && function.is_none_or(|f| env.function_name == f);
+            let under_cap = max_messages.is_none_or(|m| (moved as usize) < m);
+            if matches && under_cap {
+                env.failure = None;
+                env.attempt = 0;
+                enqueued.push(env);
+                moved += 1;
+            } else {
+                remaining.push((ns, env));
+            }
+        }
+        *dlq = remaining;
+        if function.is_none() && max_messages.is_none() {
+            Ok(function::dlq::RedriveDeadLettersResponse {
+                task_handle: Some("fake-move-task".into()),
+                redriven_count: None,
+                next_page: None,
+            })
+        } else {
+            Ok(function::dlq::RedriveDeadLettersResponse {
+                task_handle: None,
+                redriven_count: Some(moved),
+                next_page: None,
+            })
+        }
+    }
 }
 
 #[async_trait]

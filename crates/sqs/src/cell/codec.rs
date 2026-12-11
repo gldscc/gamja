@@ -2,7 +2,7 @@
 
 use contracts::{
     slab::ExtentPtr,
-    sqs::{SendMessageBatchEntry, SendMessageReq, SqsMessageAttributeValue},
+    sqs::{SendMessageBatchEntry, SendMessageReq, SendMessageResp, SqsMessageAttributeValue},
 };
 use model::{
     Error, Result,
@@ -21,6 +21,23 @@ pub enum PayloadStorage {
     Slab(ExtentPtr),
 }
 
+/// Durable ownership classification for an inflight move reservation on a message record.
+///
+/// Persisted together with `receipt_gen` so a promoted source leader recovers active move claims
+/// (with exact fencing generation, visibility expiry timer, and move-claim wait accounting)
+/// instead of misclassifying them as delayed messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoveClaim {
+    #[default]
+    None,
+    /// In-process `StartMessageMoveTask` claim (timerless while task runs; recovers as timed claim
+    /// if the owning leader restarts).
+    Internal,
+    /// External cross-owner `ClaimMessageByCursor` claim (timed recovery lease; spill-preserving
+    /// release).
+    ExternalExact,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessageRecord {
     pub seq: u64,
@@ -30,6 +47,12 @@ pub struct StoredMessageRecord {
     pub visible_at_ms: u64,
     pub receive_count: u32,
     pub first_receive_ts_ms: Option<u64>,
+    pub last_receive_ts_ms: Option<u64>,
+    // Existing v1 frames predate persisted receipt fencing and move claims.
+    #[serde(default = "initial_receipt_gen")]
+    pub receipt_gen: u64,
+    #[serde(default)]
+    pub move_claim: MoveClaim,
     pub group_id: Option<String>,
     pub dedup_id: Option<String>,
     pub sequence_number: Option<String>,
@@ -41,6 +64,35 @@ pub struct StoredMessageRecord {
     pub payload: PayloadStorage,
 }
 
+pub(super) const fn initial_receipt_gen() -> u64 {
+    1
+}
+
+impl StoredMessageRecord {
+    /// Returns `true` when this record currently holds an active inflight delivery or move claim.
+    pub fn is_active_inflight(&self, now_ms: u64) -> bool {
+        self.visible_at_ms > now_ms
+            && (self.receive_count > 0 || self.move_claim != MoveClaim::None)
+    }
+
+    /// Returns `true` when this record is delayed (never received and no active move claim).
+    pub fn is_delayed(&self, now_ms: u64) -> bool {
+        self.visible_at_ms > now_ms && self.receive_count == 0 && self.move_claim == MoveClaim::None
+    }
+
+    /// Recovered fencing generation when loading a non-inflight (`visible_at_ms <= now`) record:
+    /// advances past any prior delivery or expired move claim so stale receipts stay fenced across
+    /// leader changes and refills.
+    pub fn recovered_ready_gen(&self) -> u64 {
+        let base = self.receipt_gen.max(1);
+        if self.receive_count > 0 || self.move_claim != MoveClaim::None {
+            base.saturating_add(1)
+        } else {
+            base
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredDedupRecord {
     pub expires_at_ms: u64,
@@ -49,6 +101,18 @@ pub struct StoredDedupRecord {
     pub md5_of_body: String,
     pub md5_of_attributes: Option<String>,
     pub md5_of_system_attributes: Option<String>,
+}
+
+impl From<StoredDedupRecord> for SendMessageResp {
+    fn from(record: StoredDedupRecord) -> Self {
+        Self {
+            message_id: record.message_id,
+            md5_of_message_body: record.md5_of_body,
+            md5_of_message_attributes: record.md5_of_attributes,
+            md5_of_message_system_attributes: record.md5_of_system_attributes,
+            sequence_number: record.sequence_number,
+        }
+    }
 }
 
 /// Durable per-`MessageGroupId` FIFO ordering head: the highest committed message `seq` of the
@@ -122,6 +186,9 @@ pub struct StoredMessageRecordRef<'a> {
     pub visible_at_ms: u64,
     pub receive_count: u32,
     pub first_receive_ts_ms: Option<u64>,
+    pub last_receive_ts_ms: Option<u64>,
+    pub receipt_gen: u64,
+    pub move_claim: MoveClaim,
     pub group_id: Option<&'a str>,
     pub dedup_id: Option<&'a str>,
     pub sequence_number: Option<&'a str>,
@@ -143,6 +210,9 @@ impl<'a> From<&'a StoredMessageRecord> for StoredMessageRecordRef<'a> {
             visible_at_ms: r.visible_at_ms,
             receive_count: r.receive_count,
             first_receive_ts_ms: r.first_receive_ts_ms,
+            last_receive_ts_ms: r.last_receive_ts_ms,
+            receipt_gen: r.receipt_gen,
+            move_claim: r.move_claim,
             group_id: r.group_id.as_deref(),
             dedup_id: r.dedup_id.as_deref(),
             sequence_number: r.sequence_number.as_deref(),
@@ -237,6 +307,9 @@ mod tests {
             visible_at_ms: 1_700_000_000_000,
             receive_count: 1,
             first_receive_ts_ms: Some(1_700_000_001_000),
+            last_receive_ts_ms: Some(1_700_000_002_000),
+            receipt_gen: 3,
+            move_claim: MoveClaim::ExternalExact,
             group_id: Some("g1".into()),
             dedup_id: Some("d1".into()),
             sequence_number: Some("00000000000000000001".into()),

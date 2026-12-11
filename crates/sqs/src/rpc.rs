@@ -78,6 +78,11 @@ const SQS_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
     (paths::PATH_SQS_PURGE_QUEUE, QosTier::P1, Class::Other),
     (paths::PATH_SQS_SEND_MESSAGE, QosTier::P0, Class::Other),
     (
+        paths::PATH_SQS_SEND_REDRIVEN_MESSAGE,
+        QosTier::P0,
+        Class::Other,
+    ),
+    (
         paths::PATH_SQS_SEND_MESSAGE_BATCH,
         QosTier::P0,
         Class::Other,
@@ -112,6 +117,12 @@ const SQS_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
     (paths::PATH_SQS_START_MOVE_TASK, QosTier::P1, Class::Other),
     (paths::PATH_SQS_CANCEL_MOVE_TASK, QosTier::P1, Class::Other),
     (paths::PATH_SQS_LIST_MOVE_TASKS, QosTier::P1, Class::Control),
+    (paths::PATH_SQS_PEEK_MESSAGES, QosTier::P1, Class::Other),
+    (
+        paths::PATH_SQS_CLAIM_MESSAGE_BY_CURSOR,
+        QosTier::P1,
+        Class::Other,
+    ),
     (paths::PATH_SQS_AUTHZ_INFO, QosTier::P0, Class::Control),
 ];
 
@@ -175,6 +186,11 @@ async fn dispatch_request(
         SqsRpcRequest::SendMessage(r) => {
             map_res(engine.send_message(&r).await, SqsRpcResponse::SendMessage)
         }
+        SqsRpcRequest::SendRedrivenMessage(r) => {
+            map_res(engine.send_redriven_message(&r).await, |()| {
+                SqsRpcResponse::Ack
+            })
+        }
         SqsRpcRequest::SendMessageBatch(r) => map_res(
             engine.send_message_batch(&r).await,
             SqsRpcResponse::SendMessageBatch,
@@ -229,6 +245,13 @@ async fn dispatch_request(
             engine.list_message_move_tasks(&r).await,
             SqsRpcResponse::ListMessageMoveTasks,
         ),
+        SqsRpcRequest::PeekMessages(r) => {
+            map_res(engine.peek_messages(&r).await, SqsRpcResponse::PeekMessages)
+        }
+        SqsRpcRequest::ClaimMessageByCursor(r) => map_res(
+            engine.claim_message_by_cursor(&r).await,
+            SqsRpcResponse::ClaimMessageByCursor,
+        ),
         SqsRpcRequest::GetQueueAuthzInfo { queue_url } => map_res(
             engine.get_queue_authz_info(&queue_url).await,
             SqsRpcResponse::GetQueueAuthzInfo,
@@ -246,13 +269,14 @@ mod tests {
         slab::{CompactReport, ExtentPtr, SlabPort},
         sqs::{
             AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityBatchReq,
-            ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageBatchReq, DeleteMessageReq,
-            DeleteQueueReq, FUNCTION_ASYNC_QUEUE_NAME, GetQueueAttributesReq, GetQueueUrlReq,
-            ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq,
-            ListQueuesReq, PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq,
-            SYSTEM_QUEUE_NAMESPACE, SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq,
-            StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq, decode_rpc_response,
-            encode_rpc_request, queue_aws_arn, queue_gamja_arn,
+            ChangeMessageVisibilityReq, ClaimMessageByCursorReq, CreateQueueReq,
+            DeleteMessageBatchReq, DeleteMessageReq, DeleteQueueReq, FUNCTION_ASYNC_QUEUE_NAME,
+            GetQueueAttributesReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
+            ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq, PeekMessagesReq,
+            PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq, SYSTEM_QUEUE_NAMESPACE,
+            SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, StartMessageMoveTaskReq,
+            TagQueueReq, UntagQueueReq, decode_rpc_response, encode_rpc_request,
+            function_account_dlq_queue_name, queue_aws_arn, queue_gamja_arn,
         },
     };
     use model::{Error, cdc::Sketch};
@@ -420,14 +444,92 @@ mod tests {
             .unwrap(),
             SqsRpcResponse::Ack
         ));
-
-        // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
-        let tenant_arn = queue_gamja_arn("us-east-1", "root", "tenant-dlq");
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                    namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                    queue_name: "_gamja.function.dlq.acme".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::CreateQueue(_)
+        ));
+        let dlq_arn = queue_gamja_arn(
+            "us-east-1",
+            SYSTEM_QUEUE_NAMESPACE,
+            "_gamja.function.dlq.acme",
+        );
         let sys_arn = queue_gamja_arn(
             "us-east-1",
             SYSTEM_QUEUE_NAMESPACE,
             FUNCTION_ASYNC_QUEUE_NAME,
         );
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                    queue_url: sys_url.clone(),
+                    attributes: BTreeMap::from([(
+                        "RedrivePolicy".into(),
+                        format!(r#"{{"deadLetterTargetArn":"{dlq_arn}","maxReceiveCount":100}}"#),
+                    )]),
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::Ack
+        ));
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::PeekMessages(PeekMessagesReq {
+                    queue_url: sys_url.clone(),
+                    max_number_of_messages: Some(10),
+                    cursor: None,
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::PeekMessages(_)
+        ));
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                    queue_url: sys_url.clone(),
+                    cursor: "00000000000000000001".into(),
+                    message_id: "nonexistent".into(),
+                    visibility_timeout: Some(30),
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::ClaimMessageByCursor(_)
+        ));
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                    source_arn: dlq_arn.clone(),
+                    destination_arn: Some(sys_arn.clone()),
+                    max_number_of_messages_per_second: None,
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::StartMessageMoveTask(_)
+        ));
+
+        // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
+        let tenant_arn = queue_gamja_arn("us-east-1", "root", "tenant-dlq");
         let mut bad_redrive = BTreeMap::new();
         bad_redrive.insert(
             "RedrivePolicy".into(),
@@ -460,18 +562,33 @@ mod tests {
                 queue_url: format!("/{SYSTEM_QUEUE_NAMESPACE}/orders"),
                 ..Default::default()
             }),
-            // Cross-scope RedrivePolicy on CreateQueue.
+            // Cross-scope RedrivePolicy on CreateQueue / SetQueueAttributes and tenant Peek/DeleteByCursor.
             SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
                 queue_name: "_gamja.function.dlq".into(),
-                attributes: bad_redrive,
+                attributes: bad_redrive.clone(),
                 ..Default::default()
             }),
-            // Non-required operations rejected even on (_gamja, _gamja.function.async).
             SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
                 queue_url: sys_url.clone(),
+                attributes: bad_redrive,
+            }),
+            SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                queue_url: "/root/orders".into(),
                 attributes: BTreeMap::new(),
             }),
+            SqsRpcRequest::PeekMessages(PeekMessagesReq {
+                queue_url: "/root/orders".into(),
+                max_number_of_messages: Some(10),
+                cursor: None,
+            }),
+            SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                queue_url: "/root/orders".into(),
+                cursor: "00000000000000000001".into(),
+                message_id: "x".into(),
+                visibility_timeout: Some(30),
+            }),
+            // Non-required operations rejected even on (_gamja, _gamja.function.async).
             SqsRpcRequest::GetQueueAttributes(GetQueueAttributesReq {
                 queue_url: sys_url.clone(),
                 attribute_names: vec![],
@@ -524,6 +641,11 @@ mod tests {
             SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
                 source_arn: sys_arn.clone(),
                 ..Default::default()
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: dlq_arn,
+                destination_arn: Some(tenant_arn),
+                max_number_of_messages_per_second: None,
             }),
             SqsRpcRequest::ListMessageMoveTasks(ListMessageMoveTasksReq {
                 source_arn: sys_arn,
@@ -677,6 +799,11 @@ mod tests {
                 ..Default::default()
             }),
             SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: sys_arn.clone(),
+                destination_arn: Some(tenant_arn.clone()),
+                max_number_of_messages_per_second: None,
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
                 source_arn: tenant_arn,
                 destination_arn: Some(sys_arn.clone()),
                 ..Default::default()
@@ -698,6 +825,17 @@ mod tests {
                 queue_url: "".into(),
                 message_body: "bad".into(),
                 ..Default::default()
+            }),
+            SqsRpcRequest::PeekMessages(PeekMessagesReq {
+                queue_url: tenant_url.clone(),
+                max_number_of_messages: Some(10),
+                cursor: None,
+            }),
+            SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                queue_url: tenant_url.clone(),
+                cursor: "00000000000000000001".into(),
+                message_id: "x".into(),
+                visibility_timeout: Some(30),
             }),
         ];
 
@@ -910,5 +1048,287 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dlq_recv.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn peek_and_cursor_move_share_exclusive_move_task_claims() {
+        let (_dir, engine, handler) = open_test_engine();
+        let src = call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: function_account_dlq_queue_name("acct-peek"),
+                attributes: BTreeMap::new(),
+                tags: BTreeMap::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let SqsRpcResponse::CreateQueue(src) = src else {
+            panic!("expected CreateQueue");
+        };
+        let dst = call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
+                attributes: BTreeMap::new(),
+                tags: BTreeMap::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let SqsRpcResponse::CreateQueue(dst) = dst else {
+            panic!("expected CreateQueue");
+        };
+
+        // Finding 1: GatewayFunction can upgrade pre-existing _gamja.function.async via SetQueueAttributes.
+        let mut upgrade_attrs = BTreeMap::new();
+        upgrade_attrs.insert("MessageRetentionPeriod".into(), "86400".into());
+        upgrade_attrs.insert(
+            "RedrivePolicy".into(),
+            serde_json::json!({
+                "deadLetterTargetArn": src.queue_arn,
+                "maxReceiveCount": 100
+            })
+            .to_string(),
+        );
+        call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                queue_url: dst.queue_url.clone(),
+                attributes: upgrade_attrs,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Tenant gateways cannot call PeekMessages or ClaimMessageByCursor even on tenant queues.
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewaySqs,
+                &SqsRpcRequest::PeekMessages(PeekMessagesReq {
+                    queue_url: src.queue_url.clone(),
+                    max_number_of_messages: Some(5),
+                    cursor: None,
+                }),
+            )
+            .await,
+            Err(model::Error::Unauthorized)
+        ));
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewaySqs,
+                &SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                    queue_url: src.queue_url.clone(),
+                    cursor: "00000000000000000001".into(),
+                    message_id: "m1".into(),
+                    visibility_timeout: Some(30),
+                }),
+            )
+            .await,
+            Err(model::Error::Unauthorized)
+        ));
+
+        // Enqueue 7 messages across cells.
+        for i in 0..7 {
+            engine
+                .send_message(&SendMessageReq {
+                    queue_url: src.queue_url.clone(),
+                    message_body: format!("dlq-msg-{i}"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        // Paginate via PeekMessages (page size 3 -> 3 + 3 + 1 = 7) without mutating visibility or receive count.
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let resp = call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::PeekMessages(PeekMessagesReq {
+                    queue_url: src.queue_url.clone(),
+                    max_number_of_messages: Some(3),
+                    cursor: cursor.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            let SqsRpcResponse::PeekMessages(page) = resp else {
+                panic!("expected PeekMessages");
+            };
+            for item in page.messages {
+                assert_eq!(
+                    item.message
+                        .attributes
+                        .get("ApproximateReceiveCount")
+                        .map(String::as_str),
+                    Some("0"),
+                    "peek must not increment ApproximateReceiveCount"
+                );
+                seen.push(item);
+            }
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(seen.len(), 7);
+
+        // A mismatched message ID cannot claim a source record.
+        let target = &seen[3];
+        let mismatch = call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                queue_url: src.queue_url.clone(),
+                cursor: target.cursor.clone(),
+                message_id: "wrong-id".into(),
+                visibility_timeout: Some(30),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            mismatch,
+            SqsRpcResponse::ClaimMessageByCursor(r) if r.message.is_none()
+        ));
+
+        // An exact cursor claim succeeds once; a repeat while claimed returns None.
+        let claimed_once = call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                queue_url: src.queue_url.clone(),
+                cursor: target.cursor.clone(),
+                message_id: target.message.message_id.clone(),
+                visibility_timeout: Some(30),
+            }),
+        )
+        .await
+        .unwrap();
+        let SqsRpcResponse::ClaimMessageByCursor(claimed_once) = claimed_once else {
+            panic!("expected ClaimMessageByCursor");
+        };
+        let claimed_msg = claimed_once.message.expect("claimed message");
+        assert_eq!(claimed_msg.message_id, target.message.message_id);
+        let claimed_again = call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq {
+                queue_url: src.queue_url.clone(),
+                cursor: target.cursor.clone(),
+                message_id: target.message.message_id.clone(),
+                visibility_timeout: Some(30),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            claimed_again,
+            SqsRpcResponse::ClaimMessageByCursor(r) if r.message.is_none()
+        ));
+
+        // Send to destination via SendMessage, then ack source via DeleteMessage.
+        call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::SendMessage(SendMessageReq {
+                queue_url: dst.queue_url.clone(),
+                message_body: claimed_msg.body.clone(),
+                message_attributes: claimed_msg.message_attributes.clone(),
+                delay_seconds: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::DeleteMessage(DeleteMessageReq {
+                queue_url: src.queue_url.clone(),
+                receipt_handle: claimed_msg.receipt_handle.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Remaining 6 messages are all still visible (not inflight) and immediately movable via StartMessageMoveTask.
+        let attrs = engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: src.queue_url.clone(),
+                attribute_names: vec![
+                    "ApproximateNumberOfMessages".into(),
+                    "ApproximateNumberOfMessagesNotVisible".into(),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            attrs
+                .attributes
+                .get("ApproximateNumberOfMessages")
+                .map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            attrs
+                .attributes
+                .get("ApproximateNumberOfMessagesNotVisible")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let moved = call_rpc(
+            &handler,
+            PeerRole::GatewayFunction,
+            &SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: src.queue_arn.clone(),
+                destination_arn: Some(dst.queue_arn.clone()),
+                max_number_of_messages_per_second: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(moved, SqsRpcResponse::StartMessageMoveTask(_)));
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let tasks = engine
+                .list_message_move_tasks(&ListMessageMoveTasksReq {
+                    source_arn: src.queue_arn.clone(),
+                    max_results: Some(5),
+                })
+                .await
+                .unwrap();
+            if let Some(task) = tasks.results.first()
+                && task.status == "COMPLETED"
+            {
+                assert_eq!(task.approximate_number_of_messages_moved, 6);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for move task to complete"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let destination = engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: dst.queue_url,
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(destination.attributes["ApproximateNumberOfMessages"], "7");
     }
 }

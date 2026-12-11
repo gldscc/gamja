@@ -78,6 +78,40 @@ impl CodeBundleStore for NoopBundles {
 struct NoopAsyncQueue;
 
 #[async_trait]
+impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
+    async fn enqueue_dead_letter(&self, _: &str, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
+    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
+        Ok(function::dlq::ListDeadLettersResponse {
+            dead_letters: Vec::new(),
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<usize>,
+        _page: Option<&str>,
+    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
+        Ok(function::dlq::RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(0),
+            next_page: None,
+        })
+    }
+}
+
+#[async_trait]
 impl AsyncInvocationQueue for NoopAsyncQueue {
     async fn enqueue(&self, _envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
         Ok(())
@@ -314,6 +348,7 @@ async fn seed_function(store: &PlatformFunctionMetadataStore, name: &str) {
             last_modified_ms: model::time::now_ms(),
             last_version: 0,
             published_revision_id: None,
+            instance_id: format!("inst-{name}"),
         })
         .await
         .unwrap();

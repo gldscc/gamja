@@ -8,6 +8,10 @@ pub const ESM_BY_POLL_STATE_INDEX: &str = "by_poll_state";
 
 /// Canonical `_gamja.function.aliases` table name (single spelling SSOT).
 pub const FUNCTION_ALIASES_TABLE: &str = "_gamja.function.aliases";
+/// Canonical `_gamja.function.invocations` TTL table name (single spelling SSOT).
+pub const FUNCTION_INVOCATIONS_TABLE: &str = "_gamja.function.invocations";
+/// Native TTL attribute on `_gamja.function.invocations` (Unix epoch seconds).
+pub const FUNCTION_INVOCATIONS_TTL_ATTR: &str = "ttl";
 /// Attribute holding the JSON-encoded record on every `_gamja.function.*` row.
 pub const FUNCTION_ROW_PAYLOAD_ATTR: &str = "record";
 /// JSON field of the alias record payload naming its target version (`$LATEST` or `N`).
@@ -142,6 +146,17 @@ pub fn function_policies_spec() -> EnsurePlatformTableSpec {
     )
 }
 
+pub fn function_invocations_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Function,
+        FUNCTION_INVOCATIONS_TABLE,
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        Some(FUNCTION_INVOCATIONS_TTL_ATTR),
+    )
+}
+
 /// Complete ordered set of `_gamja.function.*` platform table specifications.
 pub fn function_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
     vec![
@@ -152,5 +167,6 @@ pub fn function_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
         function_event_source_mappings_spec(),
         function_event_source_mapping_claims_spec(),
         function_policies_spec(),
+        function_invocations_spec(),
     ]
 }
