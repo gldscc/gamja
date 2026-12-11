@@ -105,9 +105,18 @@ export function ManifestDetailView({
       );
     }
 
+    const partial = m.manifest_truncated || m.descriptors_truncated === true;
     const pagedLayers = paginateSlice(m.layers, layerPage, layerPageSize);
     return (
       <>
+        {partial && (
+          <div
+            role="status"
+            className="rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong"
+          >
+            {t('registry.manifest_partial', undefined, locale)}
+          </div>
+        )}
         <Card>
           <CardHeader>
             <CardTitle>{subject}</CardTitle>
@@ -136,7 +145,13 @@ export function ManifestDetailView({
 
         <Card className="overflow-hidden">
           <CardHeader>
-            <CardTitle>{t('registry.layers_count', { count: m.layers.length }, locale)}</CardTitle>
+            <CardTitle>
+              {t(
+                partial ? 'registry.layers_returned_count' : 'registry.layers_count',
+                { count: m.layers.length },
+                locale,
+              )}
+            </CardTitle>
           </CardHeader>
           <Table>
             <TableHeader>
@@ -148,7 +163,10 @@ export function ManifestDetailView({
             </TableHeader>
             <TableBody>
               {pagedLayers.rows.length === 0 ? (
-                <TableEmptyRow colSpan={3} message={t('empty.layers', undefined, locale)} />
+                <TableEmptyRow
+                  colSpan={3}
+                  message={t(partial ? 'empty.layers_returned' : 'empty.layers', undefined, locale)}
+                />
               ) : (
                 pagedLayers.rows.map((layer) => (
                   <TableRow key={layer.digest}>
