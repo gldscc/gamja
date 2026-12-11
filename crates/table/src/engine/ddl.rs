@@ -7,7 +7,7 @@ use crate::{
         schema_cache::{global_table_id_key, global_table_name_key},
         store_io, write_tx,
     },
-    keys,
+    keys::{self, ColdManifestKind},
 };
 use contracts::table::{
     LocalTableIds, TableConflict, TableId, TableIdCatalog, TableSchema, decode_table_schema,
@@ -233,8 +233,8 @@ impl TableEngine {
                     for ptr in crate::engine::codec::decode_slab_row_ptrs(&raw)? {
                         wtx.schedule_slab_release(ptr);
                     }
-                    if k.windows(b"/meta/spfresh_cold/".len())
-                        .any(|w| w == b"/meta/spfresh_cold/")
+                    let cold_kind = ColdManifestKind::from_key(k);
+                    if matches!(cold_kind, Some(ColdManifestKind::Dense))
                         && let Ok(bytes) = crate::engine::codec::decode_raw_or_slab_tx(&wtx, &raw)
                         && let Ok(cm) =
                             crate::engine::vector_tiering::ColdVectorManifest::decode(&bytes)
@@ -245,9 +245,7 @@ impl TableEngine {
                                 wtx.schedule_slab_release(raw_ptr);
                             }
                         }
-                    } else if k
-                        .windows(b"/meta/sparse_cold/".len())
-                        .any(|w| w == b"/meta/sparse_cold/")
+                    } else if matches!(cold_kind, Some(ColdManifestKind::Sparse))
                         && let Ok(bytes) = crate::engine::codec::decode_raw_or_slab_tx(&wtx, &raw)
                         && let Ok(sm) =
                             crate::engine::hybrid::codec::ColdSparseManifest::decode(&bytes)

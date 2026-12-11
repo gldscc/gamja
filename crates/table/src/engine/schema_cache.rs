@@ -281,9 +281,15 @@ impl SchemaCatalog {
     }
 }
 
+const TABLE_DIRECTORY_TAG: &[u8] = b"tables/";
+
+pub(super) fn table_directory_prefix() -> Result<Vec<u8>> {
+    keys::global_meta_key(TABLE_DIRECTORY_TAG)
+}
+
 pub(super) fn global_table_id_key(table_id: TableId) -> Result<Vec<u8>> {
     let mut suffix = Vec::with_capacity(15);
-    suffix.extend_from_slice(b"tables/");
+    suffix.extend_from_slice(TABLE_DIRECTORY_TAG);
     suffix.extend_from_slice(&table_id.get().to_be_bytes());
     keys::global_meta_key(&suffix)
 }
@@ -392,7 +398,7 @@ impl TableEngine {
     /// Lists all persisted table schemas in ascending `TableId` order.
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
         let snap = self.store.snapshot()?;
-        let prefix = keys::global_meta_key(b"tables/")?;
+        let prefix = table_directory_prefix()?;
         let mut out = Vec::new();
         store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
             out.push(decode_table_schema(v)?);

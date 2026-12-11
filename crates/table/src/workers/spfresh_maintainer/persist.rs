@@ -6,9 +6,8 @@ use crate::{
     engine::{
         TableEngine, WriteContext,
         codec::{
-            SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key,
-            encode_raw_or_slab_owned_tx, encode_spfresh_table_key, pk_hash_u64,
-            release_slab_blob_tx, stored_raw_or_slab_bytes,
+            SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key, encode_spfresh_table_key,
+            pk_hash_u64, release_slab_blob_tx, stored_raw_or_slab_bytes,
         },
         store_io,
         vector_tiering::ColdVectorManifest,
@@ -54,10 +53,6 @@ impl RetainedLogicalInventory {
             .hot_extent_bytes
             .saturating_sub(removed)
             .saturating_add(added);
-    }
-
-    pub(super) fn apply_cold_removed(&mut self, removed: u64) {
-        self.cold_extent_bytes = self.cold_extent_bytes.saturating_sub(removed);
     }
 
     pub(super) fn apply_directory_delta(&mut self, removed: u64, added: u64) {
@@ -133,7 +128,6 @@ pub(super) struct PersistState {
     pub(super) inventory: RetainedLogicalInventory,
     pub(super) extent_bytes_added: u64,
     pub(super) extent_bytes_removed: u64,
-    pub(super) cold_bytes_removed: u64,
     pub(super) final_total_bytes: u64,
 }
 
@@ -154,7 +148,6 @@ impl PersistState {
             inventory: initial_inventory,
             extent_bytes_added: 0,
             extent_bytes_removed: 0,
-            cold_bytes_removed: 0,
             final_total_bytes: initial_inventory.total_bytes(),
         }
     }
@@ -171,11 +164,6 @@ impl PersistState {
         self.inventory.apply_hot_delta(removed, added);
         self.extent_bytes_removed = self.extent_bytes_removed.saturating_add(removed);
         self.extent_bytes_added = self.extent_bytes_added.saturating_add(added);
-    }
-
-    fn record_cold_extent_removed(&mut self, removed: u64) {
-        self.inventory.apply_cold_removed(removed);
-        self.cold_bytes_removed = self.cold_bytes_removed.saturating_add(removed);
     }
 
     fn record_directory_delta(&mut self, removed: u64, added: u64) {
@@ -424,12 +412,10 @@ fn stage_directory(
 
     if let Some(cold_m) = state.updated_cold_manifest.take() {
         persist_cold_manifest(tx, target, &cold_m)?;
-        let mut removed_cold_bytes = 0u64;
         for ptr in state.removed_cold_ptrs.drain(..) {
-            removed_cold_bytes = removed_cold_bytes.saturating_add(u64::from(ptr.raw_len));
             tx.schedule_slab_release(ptr);
         }
-        state.record_cold_extent_removed(removed_cold_bytes);
+        state.inventory.cold_extent_bytes = cold_m.total_logical_bytes();
     }
 
     let (old_dir_b, new_dir_b) = store_io::write_centroid_directory_tx(
@@ -472,10 +458,7 @@ fn persist_cold_manifest(
             tx.delete(&cold_key)?;
         }
     } else {
-        let encoded_cold = cold_m.encode()?;
-        let old_raw = tx.get(&cold_key)?;
-        let stored = encode_raw_or_slab_owned_tx(tx, encoded_cold, old_raw.as_deref())?;
-        tx.put_owned(cold_key, stored)?;
+        tx.put_cold_manifest(cold_key, cold_m.encode()?, cold_m.total_logical_bytes())?;
     }
     Ok(())
 }

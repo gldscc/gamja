@@ -20,7 +20,7 @@ pub(crate) struct AtomicTableOps {
 }
 
 impl TableEngine {
-    /// Returns lock-free atomic vector performance counters for this engine.
+    /// Returns the vector performance metrics for this engine.
     pub fn atomic_vector_perf_metrics(&self) -> &Arc<AtomicVectorPerfMetrics> {
         self.cold_runtime.perf()
     }

@@ -1,5 +1,5 @@
 //! Cold Tier 2 `SlabPort` range-read tiering, bounded S3-FIFO posting cache,
-//! and lock-free atomic vector performance metrics.
+//! and vector performance metrics.
 
 mod cache;
 pub(crate) mod codec;
@@ -14,11 +14,7 @@ pub(crate) use cache::{
 pub use codec::{ColdListExtent, ColdVectorManifest};
 
 use crate::{
-    engine::{
-        TableEngine, WriteContext, WriteOpKind,
-        codec::{decode_raw_or_slab, encode_raw_or_slab_owned_tx},
-        store_io,
-    },
+    engine::{TableEngine, WriteContext, WriteOpKind, codec::decode_raw_or_slab, store_io},
     keys,
 };
 use contracts::{
@@ -30,6 +26,7 @@ use model::{
     cdc::{GearTable, Sketch},
     io,
 };
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
@@ -58,9 +55,10 @@ macro_rules! define_vector_perf_metrics {
         mapped_counters: [ $( $atomic_vis:vis $atomic_name:ident => $snap_name:ident ),* $(,)? ],
         atomic_only: [ $( $only_vis:vis $only_name:ident : $only_ty:ty ),* $(,)? ],
     ) => {
-        /// Lock-free atomic vector storage and Cold Tier 2 performance counters exposed on [`TableEngine`].
+        /// Vector storage and Cold Tier 2 performance metrics exposed on [`TableEngine`].
         #[derive(Debug, Default)]
         pub struct AtomicVectorPerfMetrics {
+            cold_index_bytes: Mutex<BTreeMap<Vec<u8>, u64>>,
             $( $gauge_vis $gauge: AtomicU64, )*
             $( $counter_vis $counter: ShardedCounter, )*
             $( $atomic_vis $atomic_name: ShardedCounter, )*
@@ -70,6 +68,7 @@ macro_rules! define_vector_perf_metrics {
         /// Point-in-time snapshot of [`AtomicVectorPerfMetrics`].
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct VectorPerfMetricsSnapshot {
+            pub cold_lrc_segment_bytes: u64,
             $( pub $gauge: u64, )*
             $( pub $counter: u64, )*
             $( pub $snap_name: u64, )*
@@ -78,6 +77,8 @@ macro_rules! define_vector_perf_metrics {
         impl AtomicVectorPerfMetrics {
             pub fn snapshot(&self) -> VectorPerfMetricsSnapshot {
                 VectorPerfMetricsSnapshot {
+                    cold_lrc_segment_bytes: self.cold_index_bytes.lock().values()
+                        .copied().fold(0, u64::saturating_add),
                     $( $gauge: self.$gauge.load(Ordering::Relaxed), )*
                     $( $counter: self.$counter.get(), )*
                     $( $snap_name: self.$atomic_name.get(), )*
@@ -90,7 +91,6 @@ macro_rules! define_vector_perf_metrics {
 define_vector_perf_metrics! {
     atomic_gauges: [
         pub hot_extent_bytes,
-        pub cold_lrc_segment_bytes,
     ],
     sharded_counters: [
         pub cold_lrc_range_bytes_total,
@@ -162,12 +162,18 @@ impl AtomicVectorPerfMetrics {
             });
     }
 
-    pub(crate) fn adjust_cold_lrc_segment_bytes(&self, added: u64, removed: u64) {
-        let _ =
-            self.cold_lrc_segment_bytes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(removed).saturating_add(added))
-                });
+    pub(super) fn record_cold_index_bytes(&self, changes: Vec<(Vec<u8>, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut indexes = self.cold_index_bytes.lock();
+        for (key, bytes) in changes {
+            if bytes == 0 {
+                indexes.remove(&key);
+            } else {
+                indexes.insert(key, bytes);
+            }
+        }
     }
 
     #[inline]
@@ -358,22 +364,17 @@ impl TableEngine {
         }
         drop(snap);
 
-        let replaced_bytes: u64 = replaced_ptrs.iter().map(|p| u64::from(p.raw_len)).sum();
-
         let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let cold_key = ColdVectorManifest::meta_key(table_id, vidx_id)?;
-        let encoded_manifest = ColdVectorManifest {
+        let manifest = ColdVectorManifest {
             manifest_epoch: next_epoch,
             lists,
-        }
-        .encode()?;
+        };
         let sealed_lists = to_seal.len();
         let mut deleted_hot_bytes = 0u64;
 
         self.execute_write_tx(table_id, &ctx, |tx| {
-            let old_raw = tx.get(&cold_key)?;
-            let stored = encode_raw_or_slab_owned_tx(tx, encoded_manifest, old_raw.as_deref())?;
-            tx.put_owned(cold_key, stored)?;
+            tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
             for &lid in &to_seal {
                 deleted_hot_bytes = deleted_hot_bytes
                     .saturating_add(store_io::delete_posting_list(tx, table_id, vidx_id, lid)?);
@@ -388,7 +389,6 @@ impl TableEngine {
         let post_gen = self.store.generation()?;
         self.invalidate_spfresh_index(table_id, vidx_id);
         let perf = self.cold_runtime.perf();
-        perf.adjust_cold_lrc_segment_bytes(sealed_bytes, replaced_bytes);
         if deleted_hot_bytes > 0 {
             perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
         }

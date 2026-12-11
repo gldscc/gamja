@@ -200,11 +200,6 @@ impl<'a> SpfreshMaintainer<'a> {
         self.engine
             .vector_perf
             .adjust_hot_extent_bytes(state.extent_bytes_added, state.extent_bytes_removed);
-        if state.cold_bytes_removed > 0 {
-            self.engine
-                .vector_perf
-                .adjust_cold_lrc_segment_bytes(0, state.cold_bytes_removed);
-        }
         if outcome.splits > 0 {
             self.engine
                 .vector_perf

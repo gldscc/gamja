@@ -9,19 +9,22 @@ use crate::{
     engine::{
         KvDurabilityPort, TableEngine, WriteContext, WriteOpKind,
         codec::{VecIndexManifest, stored_raw_or_slab_bytes},
+        sparse::tiering::load_cold_sparse_manifest_snap,
         store_io::{self, scan_snapshot_prefix},
         vector_tiering::load_cold_manifest_snap,
     },
     keys,
-    test_support::{del, full_schema, make_item, open_store, tkey, unit_vec},
+    test_support::{del, full_schema, hybrid_schema, make_item, open_store, put, tkey, unit_vec},
 };
 use contracts::{
     slab::SlabPort,
     table::{
-        BatchWriteOp, BatchWriteReq, BatchWriteTableOps, QuantizationKind, TableId, TablePort,
+        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, QuantizationKind, TableId,
+        TablePort,
     },
 };
 use model::Result;
+use replication::slab::SlabFabric;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -337,7 +340,7 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
             .saturating_sub(state.extent_bytes_removed)
             .saturating_add(state.extent_bytes_added)
     );
-    assert_eq!(state.cold_bytes_removed, 0);
+    assert_eq!(state.inventory.cold_extent_bytes, 0);
 
     let snap_after = store.snapshot()?;
     let retained_after = measure_retained_logical_bytes(&snap_after, slab.as_ref(), tid, vidx_id)?;
@@ -482,7 +485,7 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
             .hot_extent_bytes
             .saturating_sub(state.extent_bytes_removed)
     );
-    assert_eq!(state.cold_bytes_removed, 0);
+    assert_eq!(state.inventory.cold_extent_bytes, 0);
     let snap_final = store.snapshot()?;
     let retained_final = measure_retained_logical_bytes(&snap_final, slab.as_ref(), tid, vidx_id)?;
     assert_eq!(retained_final.list_keys, 1);
@@ -1081,7 +1084,6 @@ fn stage_tx_batch_atomically_deducts_pruned_cold_extents_and_reconciles_inflated
     }
 
     assert!(tx_count >= 3, "expected >= 3 txs, got {tx_count}");
-    assert_eq!(state.cold_bytes_removed, expected_cold_removed);
     assert_eq!(
         state.inventory.cold_extent_bytes,
         initial_inventory
@@ -1099,5 +1101,150 @@ fn stage_tx_batch_atomically_deducts_pruned_cold_extents_and_reconciles_inflated
     assert_eq!(retained_final.list_keys, 1);
     assert_eq!(retained_final.cold_lists, 1);
     assert_eq!(state.final_total_bytes, retained_final.total_bytes());
+    Ok(())
+}
+
+#[test]
+fn cold_bytes_reopen_and_dense_prune_preserve_other_index() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cold-bytes-dense-reopen.img");
+    let store = open_store(&path);
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let table_a = TableId(707);
+    let table_b = TableId(708);
+    let index_name = "vec-idx";
+    let index_id = keys::deterministic_index_id(index_name);
+    let dim = 8;
+    let large_count = 32;
+    for (table, name, count) in [
+        (table_a, "cold-bytes-a", large_count),
+        (table_b, "cold-bytes-b", 4),
+    ] {
+        engine.create_table(&full_schema(table, name, QuantizationKind::Float32, dim, 4))?;
+        for i in 0..count {
+            let vector = unit_vec(table.get() + i as u64, usize::from(dim));
+            put(
+                &engine,
+                table,
+                make_item("pk", i, i, "c", "t", None, Some(vector)),
+            )?;
+        }
+        SpfreshMaintainer::new(&engine).maintain_once(table, index_name)?;
+    }
+    let a = engine.seal_cold_vector_lists(table_a, index_name, None)?;
+    assert!(a.segment_bytes > 0);
+    drop(engine);
+    drop(store);
+
+    let store = open_store(&path);
+    let slab = Arc::new(SlabFabric::open_embedded_container(
+        store.block_container(),
+        None,
+    )?);
+    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        a.segment_bytes
+    );
+    let a_cold = load_cold_manifest_snap(&store.snapshot()?, slab.as_ref(), table_a, index_id)?
+        .expect("reopened index A must still have cold extents");
+    let b = engine.seal_cold_vector_lists(table_b, index_name, None)?;
+    assert!(b.segment_bytes > 0 && b.segment_bytes < a.segment_bytes);
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        a.segment_bytes + b.segment_bytes
+    );
+
+    for i in 0..large_count {
+        del(&engine, table_a, tkey("pk", Some(i)))?;
+    }
+    SpfreshMaintainer::new(&engine).maintain_once(table_a, index_name)?;
+    let snap = store.snapshot()?;
+    assert!(load_cold_manifest_snap(&snap, slab.as_ref(), table_a, index_id)?.is_none());
+    let b_cold = load_cold_manifest_snap(&snap, slab.as_ref(), table_b, index_id)?
+        .expect("index B must retain its cold extents");
+    assert_eq!(b_cold.total_logical_bytes(), b.segment_bytes);
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        b.segment_bytes
+    );
+    for extent in a_cold.lists.into_values() {
+        for ptr in std::iter::once(extent.posting_ptr).chain(extent.raw_ptrs) {
+            assert!(slab.cas_index().lookup_live_ptr(ptr.content_id).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_bytes_reopen_and_sparse_prune_and_table_delete() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cold-bytes-sparse-delete.img");
+    let store = open_store(&path);
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let table = TableId(709);
+    let index_name = "splade_idx";
+    let index_id = keys::deterministic_index_id(index_name);
+    engine.create_table(&hybrid_schema(table, "cold-bytes-sparse"))?;
+    for (sk, term) in [(1, 1), (2, 2)] {
+        put(
+            &engine,
+            table,
+            [
+                ("pk".into(), AttributeValue::S("pk".into())),
+                ("sk".into(), AttributeValue::N(sk.to_string())),
+                ("sv".into(), AttributeValue::SparseVector(vec![(term, 1.0)])),
+            ]
+            .into_iter()
+            .collect(),
+        )?;
+    }
+    let seal = engine.seal_cold_sparse_lists(table, index_name, None)?;
+    assert_eq!(seal.sealed_lists, 2);
+    assert!(seal.segment_bytes > 0);
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        seal.segment_bytes
+    );
+    drop(engine);
+    drop(store);
+
+    let store = open_store(&path);
+    let slab = Arc::new(SlabFabric::open_embedded_container(
+        store.block_container(),
+        None,
+    )?);
+    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        seal.segment_bytes
+    );
+    let cold = load_cold_sparse_manifest_snap(&store.snapshot()?, slab.as_ref(), table, index_id)?
+        .expect("reopened sparse index must have a cold manifest");
+    let first = cold.buckets[&keys::sparse_bucket_id(1)];
+    let second = cold.buckets[&keys::sparse_bucket_id(2)];
+
+    del(&engine, table, tkey("pk", Some(1)))?;
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        u64::from(second.raw_len)
+    );
+    assert!(slab.cas_index().lookup_live_ptr(first.content_id).is_none());
+
+    engine.delete_table(table)?;
+    assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+    assert!(
+        slab.cas_index()
+            .lookup_live_ptr(second.content_id)
+            .is_none()
+    );
+    let table_prefix = keys::table_prefix(table)?;
+    assert!(
+        store
+            .snapshot()?
+            .scan_prefix(&table_prefix, None, 1)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }

@@ -30,21 +30,24 @@ use volume::{Address, Snapshot, tree::MAX_VALUE_BYTES};
 
 #[derive(Clone, Debug)]
 pub(super) enum StagedValue {
-    Put(Vec<u8>),
+    Put {
+        bytes: Vec<u8>,
+        cold_manifest_bytes: Option<u64>,
+    },
     Delete,
 }
 
 impl StagedValue {
     fn as_slice(&self) -> Option<&[u8]> {
         match self {
-            Self::Put(v) => Some(v.as_slice()),
+            Self::Put { bytes, .. } => Some(bytes.as_slice()),
             Self::Delete => None,
         }
     }
 
     fn tx_ops(&self) -> usize {
         match self {
-            Self::Put(_) | Self::Delete => 1,
+            Self::Put { .. } | Self::Delete => 1,
         }
     }
 }
@@ -231,7 +234,13 @@ impl TableWriteTx {
                 "table value exceeds volume max value bytes".into(),
             ));
         }
-        self.stage_entry(key, StagedValue::Put(value.into()));
+        self.stage_entry(
+            key,
+            StagedValue::Put {
+                bytes: value.into(),
+                cold_manifest_bytes: None,
+            },
+        );
         Ok(())
     }
 
@@ -261,13 +270,40 @@ impl TableWriteTx {
 
     /// Stages an owned `(key, value)` put without copying either buffer.
     pub(crate) fn put_owned(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.stage_owned_put(key, value, None)
+    }
+
+    pub(crate) fn put_cold_manifest(
+        &mut self,
+        key: Vec<u8>,
+        encoded: Vec<u8>,
+        logical_bytes: u64,
+    ) -> Result<()> {
+        let old_raw = self.get(&key)?;
+        let stored =
+            crate::engine::codec::encode_raw_or_slab_owned_tx(self, encoded, old_raw.as_deref())?;
+        self.stage_owned_put(key, stored, Some(logical_bytes))
+    }
+
+    fn stage_owned_put(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        cold_manifest_bytes: Option<u64>,
+    ) -> Result<()> {
         validate_table_key(&key)?;
         if value.len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
                 "table value exceeds volume max value bytes".into(),
             ));
         }
-        self.stage_entry_owned(key, StagedValue::Put(value));
+        self.stage_entry_owned(
+            key,
+            StagedValue::Put {
+                bytes: value,
+                cold_manifest_bytes,
+            },
+        );
         Ok(())
     }
 
@@ -362,7 +398,7 @@ impl TableWriteTx {
         self.staged
             .iter()
             .filter(|(k, _)| k.starts_with(TABLE_KEY_PREFIX))
-            .map(|(k, v)| (k.as_slice(), matches!(v, StagedValue::Put(_))))
+            .map(|(k, v)| (k.as_slice(), matches!(v, StagedValue::Put { .. })))
     }
 }
 
