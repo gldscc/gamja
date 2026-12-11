@@ -3,8 +3,8 @@
 use crate::{
     Authority,
     authz::{
-        AccessDenialPage, AccessDenialRecord, ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT,
-        denial::store::denial_owner_id, types::AuthzRequest,
+        AccessDenialPage, ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT, denial::denial_owner_id,
+        types::AuthzRequest,
     },
     http::wire,
 };
@@ -12,12 +12,12 @@ use bytes::Bytes;
 use contracts::{
     authz::{Arn, Decision, Principal},
     iam_actions::iam,
+    table::denial::{AccessDenialRecord, MAX_REQUEST_ID_LEN, validate_request_id},
 };
 use http::Response;
 use http_body_util::Full;
 use model::{Error, Result};
 
-const MAX_REQUEST_ID_LEN: usize = 128;
 const DENIAL_CURSOR_PAYLOAD: usize = 2 + MAX_REQUEST_ID_LEN;
 const DENIAL_CURSOR_DOMAIN: &str = "denial-cursor-v1";
 
@@ -53,7 +53,7 @@ impl Authority {
         request_id: &str,
         cookie: &str,
     ) -> Result<Response<Full<Bytes>>> {
-        validate_request_id_param(request_id)?;
+        validate_request_id(request_id)?;
         let caller = self
             .authorize_authz_route_authenticated(cookie, None)
             .await?;
@@ -75,7 +75,7 @@ impl Authority {
         caller_principal: Option<&Principal>,
         request_id: &str,
     ) -> Result<Option<AccessDenialRecord>> {
-        validate_request_id_param(request_id)?;
+        validate_request_id(request_id)?;
         let caller_account = caller_principal
             .map_or("root", Principal::namespace)
             .to_owned();
@@ -180,26 +180,14 @@ impl Authority {
                 } else {
                     None
                 };
-                let mut page = store.list_denials(&caller_account, &query, required_owner)?;
-                for record in &mut page.items {
-                    let trace = std::mem::replace(
-                        &mut record.trace,
-                        contracts::authz::EvalTrace {
-                            decision: contracts::authz::Decision::Deny(
-                                contracts::authz::DenyReason::new(record.deny_reason),
-                            ),
-                            deciding_stage: contracts::authz::EvalStage::FinalDecision,
-                            sources: Vec::new(),
-                            truncated: record.truncated,
-                        },
-                    );
+                store.list_denials(&caller_account, &query, required_owner, |mut record| {
                     record.trace = authorizer.filter_trace_for_viewer(
                         viewer.as_ref(),
                         &record.account,
-                        trace,
+                        record.trace,
                     )?;
-                }
-                Ok(page)
+                    Ok(record)
+                })
             })
             .await?;
         page.next_page = page
@@ -253,17 +241,4 @@ fn parse_list_denials_query(raw: &str) -> Result<ParsedListDenialsQuery> {
         }
     }
     Ok(ParsedListDenialsQuery { account, query })
-}
-
-fn validate_request_id_param(request_id: &str) -> Result<()> {
-    if request_id.is_empty()
-        || request_id.len() > MAX_REQUEST_ID_LEN
-        || request_id.contains('/')
-        || request_id.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidArgument(
-            "invalid denial request_id path parameter".into(),
-        ));
-    }
-    Ok(())
 }

@@ -18,7 +18,7 @@ mod sqs;
 
 /// Canonical `_gamja.auth.*` / `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
 pub const AUTH_DENIALS_TABLE: &str = "_gamja.auth.denials";
-pub const AUTH_DENIALS_TTL_ATTR: &str = "ttl";
+pub use super::denial::ATTR_TTL as AUTH_DENIALS_TTL_ATTR;
 pub const IDP_DIRECTORY_TABLE: &str = "_gamja.idp.directory";
 pub const IDP_OIDC_TABLE: &str = "_gamja.idp.oidc";
 pub const IDP_TOKENS_TABLE: &str = "_gamja.idp.tokens";
@@ -125,7 +125,7 @@ pub fn auth_sessions_spec() -> EnsurePlatformTableSpec {
 /// Denial ingestion may insert a request once. Every gateway shares this wire condition.
 pub fn auth_denials_insert_condition() -> super::ConditionExpr {
     super::ConditionExpr {
-        expression: "attribute_not_exists(request_id)".to_owned(),
+        expression: format!("attribute_not_exists({})", super::denial::ATTR_REQUEST_ID),
         expr_attr_names: Default::default(),
         expr_attr_values: Default::default(),
     }
@@ -137,8 +137,8 @@ pub fn auth_denials_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Auth,
         AUTH_DENIALS_TABLE,
-        ("account", AttributeType::String),
-        Some(("request_id", AttributeType::String)),
+        (super::denial::ATTR_ACCOUNT, AttributeType::String),
+        Some((super::denial::ATTR_REQUEST_ID, AttributeType::String)),
         Vec::new(),
         Some(AUTH_DENIALS_TTL_ATTR),
     )
@@ -604,51 +604,4 @@ pub fn console_owners_spec() -> EnsurePlatformTableSpec {
         Vec::new(),
         None,
     )
-}
-
-#[cfg(test)]
-mod auth_denial_contract_tests {
-    use super::*;
-    use crate::{
-        authz::{Arn, match_arn, parse_arn},
-        iam_actions::{ACTION_CATALOG, iam},
-    };
-
-    #[test]
-    fn auth_denials_platform_spec_and_iam_contracts() {
-        let spec = auth_denials_spec();
-        assert_eq!(spec.name, AUTH_DENIALS_TABLE);
-        assert_eq!(spec.name, "_gamja.auth.denials");
-        assert_eq!(spec.service, PlatformService::Auth);
-        assert_eq!(spec.key_schema.partition_key.name, "account");
-        assert_eq!(spec.key_schema.partition_key.kind, AttributeType::String);
-        let sk = spec
-            .key_schema
-            .sort_key
-            .as_ref()
-            .expect("sort key required");
-        assert_eq!(sk.name, "request_id");
-        assert_eq!(sk.kind, AttributeType::String);
-        let ttl = spec.ttl.as_ref().expect("ttl required");
-        assert_eq!(ttl.attr_name, AUTH_DENIALS_TTL_ATTR);
-        assert!(ttl.enabled);
-
-        for action in [iam::LIST_ACCESS_DENIALS, iam::GET_ACCESS_DENIAL] {
-            let entry = ACTION_CATALOG
-                .iter()
-                .find(|a| a.name == action)
-                .unwrap_or_else(|| panic!("missing action {action} in ACTION_CATALOG"));
-            assert_eq!(entry.resource_type, "denial");
-            assert!(entry.read_only);
-        }
-
-        let wildcard = Arn::iam_denial("acme", "*").to_gamja_arn();
-        let specific = Arn::iam_denial("acme", "01J00000000000000000000001").to_gamja_arn();
-        let other_acct = Arn::iam_denial("beta", "01J00000000000000000000001").to_gamja_arn();
-        assert_eq!(wildcard, "arn:gamja:iam::acme:denial/*");
-        assert!(parse_arn(&wildcard).is_ok());
-        assert!(parse_arn(&specific).is_ok());
-        assert!(match_arn(&wildcard, &specific, true));
-        assert!(!match_arn(&wildcard, &other_acct, true));
-    }
 }

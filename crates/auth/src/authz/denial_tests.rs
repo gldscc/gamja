@@ -2,15 +2,10 @@
 //! per-principal rate limiting, TTL expiration, and `/auth/v1/denials` authorization & filtering.
 
 use super::{
-    ACCESS_DENIAL_TTL_SECS, AccessDenialRecord, AccessDenialStore, ActorAuthority, Authorizer,
-    AuthzStore, DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC, DENIAL_QUEUE_CAPACITY, DenialEmitter,
-    DenialRecordSink, DenialStoragePort, DenialWriter, EnqueueOutcome, ListDenialsQuery,
-    MAX_DENIAL_TRACE_BYTES, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput,
-    denial::{
-        codec::{compress_trace_raw, decode_trace, encode_trace},
-        store::denial_owner_id,
-    },
-    types::AuthzRequest,
+    AccessDenialStore, ActorAuthority, Authorizer, AuthzStore, DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC,
+    DENIAL_QUEUE_CAPACITY, DenialEmitter, DenialRecordSink, DenialStoragePort, DenialWriter,
+    EnqueueOutcome, ListDenialsQuery, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput,
+    denial::denial_owner_id, types::AuthzRequest,
 };
 use crate::{
     AuthNetworkConfig, Authority, Config,
@@ -30,6 +25,10 @@ use contracts::{
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
         TableKey,
+        denial::{
+            ACCESS_DENIAL_TTL_SECS, AccessDenialRecord, MAX_DENIAL_PAGE_BYTES,
+            trace::{MAX_DENIAL_TRACE_BYTES, compress_trace_raw, decode_trace, encode_trace},
+        },
         platform_specs::{AUTH_DENIALS_TTL_ATTR, auth_denials_spec},
     },
     test_support::MemTable,
@@ -623,7 +622,7 @@ fn ttl_is_set_to_7_days_and_records_expire_after_ttl() -> Result<()> {
     );
     assert_eq!(
         store
-            .list_denials("acme", &ListDenialsQuery::default(), None)?
+            .list_denials("acme", &ListDenialsQuery::default(), None, Ok)?
             .items
             .len(),
         1
@@ -638,10 +637,55 @@ fn ttl_is_set_to_7_days_and_records_expire_after_ttl() -> Result<()> {
     );
     assert!(
         store
-            .list_denials("acme", &ListDenialsQuery::default(), None)?
+            .list_denials("acme", &ListDenialsQuery::default(), None, Ok)?
             .items
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_denial_listing_respects_response_budget_and_preserves_cursor_order() -> Result<()>
+{
+    let tables = mem_tables();
+    let origin = "http://127.0.0.1:9443";
+    let auth = Authority::new(
+        tables,
+        Config::from_network(AuthNetworkConfig::from_parts(origin, true, None)?),
+    )
+    .await?;
+    let mut record = sample_denial("root", "anonymous", model::time::now_ms());
+    record.trace.sources[0].statements[0].sid = Some("repeated".repeat(160_000));
+    let trace_size = serde_json::to_vec(&record.trace)
+        .map_err(Error::backend)?
+        .len();
+    let row_count = 6;
+    assert!(trace_size * row_count > MAX_DENIAL_PAGE_BYTES);
+    let expected = (0..row_count)
+        .rev()
+        .map(|index| format!("denial-{index}"))
+        .collect::<Vec<_>>();
+    for id in &expected {
+        record.request_id.clone_from(id);
+        auth.denial_store().put_denial(&record)?;
+    }
+
+    let mut query = ListDenialsQuery::default();
+    let mut seen = Vec::new();
+    for _ in 0..row_count {
+        let page = auth.list_access_denials(None, query.clone()).await?;
+        let body = serde_json::to_vec(&page).map_err(Error::backend)?;
+        assert!(body.len() <= MAX_DENIAL_PAGE_BYTES);
+        assert!(!page.items.is_empty());
+        seen.extend(page.items.into_iter().map(|record| record.request_id));
+        query.page = page.next_page;
+        if query.page.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, expected);
+    assert!(query.page.is_none());
+    auth.quiesce(Duration::from_secs(2)).await?;
     Ok(())
 }
 
@@ -989,11 +1033,13 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
             .await,
         Err(Error::Unauthorized)
     ));
+    // The denied IAM lookup can asynchronously create an audit row owned by the collision caller.
     let listing = auth
         .list_access_denials(
             Some(&collision),
             ListDenialsQuery {
                 principal_arn: Some(alice_principal.arn().to_owned()),
+                action: Some(s3::GET_OBJECT.to_owned()),
                 ..Default::default()
             },
         )

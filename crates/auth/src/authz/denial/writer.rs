@@ -1,9 +1,7 @@
 //! Bounded non-blocking async access-denial writer with per-principal rate limiting and metrics.
 
-use super::{
-    DenialRecordSink,
-    store::{AccessDenialRecord, DenialStoragePort},
-};
+use super::{DenialRecordSink, store::DenialStoragePort};
+use contracts::table::denial::AccessDenialRecord;
 use model::{
     CachePadded,
     cache::ClockCache,

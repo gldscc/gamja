@@ -212,10 +212,10 @@ pub(super) fn is_user_console_path(path: &str) -> bool {
 }
 
 /// User-facing `auth::Authority` HTTP routes: sessions/SSO, DAV credentials, static keys,
-/// revocation, and the session capability probe.
+/// revocation, and the session capability probe. Denial queries use the dedicated Console
+/// hostname because that path can also name an S3 object on shared data hosts.
 pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
     is_shared_auth_session_path(path)
-        || path_is_or_under(path, "/auth/v1/denials")
         || path.starts_with("/auth/v1/static-keys")
         || path == "/auth/dav/credentials"
         || path == "/auth/revoke"

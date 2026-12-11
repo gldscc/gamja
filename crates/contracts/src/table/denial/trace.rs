@@ -1,7 +1,7 @@
 //! Gzip compression and 64 KiB cap enforcement for stored [`EvalTrace`] payloads.
 
-use contracts::authz::{Effect, EvalTrace, PolicySourceTrace, StageOutcome};
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use crate::authz::{Effect, EvalTrace, PolicySourceTrace, StageOutcome};
+use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use model::{Error, Result};
 use std::io::{Read, Write};
 
@@ -145,22 +145,24 @@ pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<Enco
 }
 
 /// Decompress a gzip-encoded [`EvalTrace`] with strict bounded-memory enforcement.
-pub fn decode_trace(compressed: &[u8]) -> Result<EvalTrace> {
+pub fn decode_trace(mut compressed: &[u8]) -> Result<EvalTrace> {
     if compressed.len() > MAX_DENIAL_TRACE_BYTES {
         return Err(Error::Corruption(
             "stored denial trace exceeds 64 KiB compressed cap".into(),
         ));
     }
-    let decoder = GzDecoder::new(compressed);
-    let mut limited = decoder.take((MAX_DECOMPRESSED_TRACE_BYTES as u64) + 1);
     let mut json = Vec::new();
-    limited
+    GzDecoder::new(&mut compressed)
+        .take((MAX_DECOMPRESSED_TRACE_BYTES as u64) + 1)
         .read_to_end(&mut json)
         .map_err(|e| Error::Corruption(format!("invalid compressed denial trace: {e}").into()))?;
     if json.len() > MAX_DECOMPRESSED_TRACE_BYTES {
         return Err(Error::Corruption(
             "decompressed denial trace exceeds 2 MiB bound".into(),
         ));
+    }
+    if !compressed.is_empty() {
+        return Err(Error::Corruption("trailing bytes in denial trace".into()));
     }
     serde_json::from_slice(&json)
         .map_err(|e| Error::Corruption(format!("invalid denial trace JSON: {e}").into()))

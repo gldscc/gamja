@@ -11,7 +11,7 @@ use contracts::{
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     time::Instant,
 };
 
@@ -22,6 +22,81 @@ const FLOOD_MIN_DENIALS: usize = 100_000;
 const INITIAL_FLOOD_PRINCIPALS: usize = 200;
 const INITIAL_FLOOD_ROUNDS: usize = 100;
 const SUSTAIN_FLOOD_PRINCIPALS: usize = 600;
+
+const PROBES_RUNNING: u8 = 0;
+const PROBES_SUCCEEDED: u8 = 1;
+const PROBES_FAILED: u8 = 2;
+
+struct ProbeCompletion<'a> {
+    state: &'a AtomicU8,
+    outcome: u8,
+}
+
+impl Drop for ProbeCompletion<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.outcome, Ordering::Release);
+    }
+}
+
+fn flood_should_stop(probe_state: &AtomicU8, total: usize) -> bool {
+    match probe_state.load(Ordering::Acquire) {
+        PROBES_FAILED => true,
+        PROBES_SUCCEEDED => total >= FLOOD_MIN_DENIALS,
+        _ => false,
+    }
+}
+
+async fn run_flood_probes<T: Send + 'static>(
+    mut completion: ProbeCompletion<'_>,
+    flood: tokio::task::JoinHandle<Result<()>>,
+    probes: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    // A probe assertion panic becomes a JoinError, so the flood still gets joined.
+    let probes = tokio::spawn(probes)
+        .await
+        .map_err(Error::backend)
+        .and_then(|result| result);
+    if probes.is_ok() {
+        completion.outcome = PROBES_SUCCEEDED;
+    }
+    drop(completion);
+    let flood_result = flood.await.map_err(Error::backend);
+    let result = probes?;
+    flood_result??;
+    Ok(result)
+}
+
+#[tokio::test]
+async fn failed_or_panicking_probes_stop_and_join_the_flood() {
+    for panic_probe in [false, true] {
+        let state = Arc::new(AtomicU8::new(PROBES_RUNNING));
+        let completion = ProbeCompletion {
+            state: &state,
+            outcome: PROBES_FAILED,
+        };
+        let flood_state = Arc::clone(&state);
+        let (exited, mut flood_exited) = tokio::sync::oneshot::channel();
+        let flood = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !flood_should_stop(&flood_state, 0) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            exited.send(()).map_err(|_| Error::NotFound)?;
+            Ok(())
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_flood_probes(completion, flood, async move {
+                assert!(!panic_probe, "synthetic probe panic");
+                Err::<(), _>(Error::NotFound)
+            }),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(_))));
+        assert_eq!(state.load(Ordering::Acquire), PROBES_FAILED);
+        assert_eq!(flood_exited.try_recv(), Ok(()));
+    }
+}
 
 fn representative_deny_policy_json() -> String {
     let mut statements = (0..48)
@@ -276,13 +351,17 @@ async fn gateway_deny_p99_during_100k_flood_within_5_percent() -> Result<()> {
         "initial flood wave must saturate the denial queue before probes start"
     );
 
-    let probes_done = Arc::new(AtomicBool::new(false));
+    let probe_state = Arc::new(AtomicU8::new(PROBES_RUNNING));
+    let completion = ProbeCompletion {
+        state: &probe_state,
+        outcome: PROBES_FAILED,
+    };
     let flood_done_count = Arc::new(AtomicUsize::new(
         INITIAL_FLOOD_PRINCIPALS * INITIAL_FLOOD_ROUNDS,
     ));
     let flood_authorizer = Arc::clone(&authorizer);
     let flood_principals_bg = Arc::clone(&flood_principals);
-    let probes_done_bg = Arc::clone(&probes_done);
+    let probe_state_bg = Arc::clone(&probe_state);
     let flood_done_count_bg = Arc::clone(&flood_done_count);
 
     let flood_handle = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -294,7 +373,7 @@ async fn gateway_deny_p99_during_100k_flood_within_5_percent() -> Result<()> {
             let decision = flood_authorizer.authorize(principal, &req)?;
             assert!(!decision.is_allow());
             let total = flood_done_count_bg.fetch_add(1, Ordering::Relaxed) + 1;
-            if total >= FLOOD_MIN_DENIALS && probes_done_bg.load(Ordering::Acquire) {
+            if flood_should_stop(&probe_state_bg, total) {
                 break;
             }
             if total.is_multiple_of(256) {
@@ -304,11 +383,16 @@ async fn gateway_deny_p99_during_100k_flood_within_5_percent() -> Result<()> {
         Ok(())
     });
 
-    let drops_before_probes = writer.metrics().dropped_total();
-    let mut flood_samples = run_probe_sequence(&h.client, addr, &probe_keys, PROBE_ROUNDS).await?;
-    let probe_window_drops = writer.metrics().dropped_total() - drops_before_probes;
-    probes_done.store(true, Ordering::Release);
-    flood_handle.await.map_err(Error::backend)??;
+    let probe_writer = Arc::clone(writer);
+    let client = h.client.clone();
+    let (mut flood_samples, probe_window_drops) =
+        run_flood_probes(completion, flood_handle, async move {
+            let drops_before_probes = probe_writer.metrics().dropped_total();
+            let samples = run_probe_sequence(&client, addr, &probe_keys, PROBE_ROUNDS).await?;
+            let probe_window_drops = probe_writer.metrics().dropped_total() - drops_before_probes;
+            Ok((samples, probe_window_drops))
+        })
+        .await?;
 
     let after_flood = writer.metrics().snapshot();
     let flood_total = flood_done_count.load(Ordering::Acquire);

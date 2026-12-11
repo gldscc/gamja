@@ -1,15 +1,13 @@
 //! `_gamja.auth.denials` platform-table persistence store keyed by `(account, request_id)`.
 
-use super::codec::{decode_trace, encode_trace};
-use crate::authz::types::AuthzRequest;
-use contracts::{
-    RequestId,
-    authz::{DenyKind, EvalTrace, Principal, canonical_service},
-    table::{
-        AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PlatformTableClient, PutItemReq,
-        QueryReq, ReturnValues, TableKey,
-        platform_specs::{AUTH_DENIALS_TTL_ATTR, auth_denials_spec},
+use contracts::table::{
+    AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PlatformTableClient, PutItemReq,
+    QueryReq, ReturnValues, TableKey,
+    denial::{
+        ATTR_ACCOUNT, ATTR_ACTION, ATTR_AT_MS, ATTR_PRINCIPAL_ARN, ATTR_TTL, AccessDenialRecord,
+        MAX_DENIAL_PAGE_BYTES, decode_item, item_owner_id, req_str, req_u64, validate_request_id,
     },
+    platform_specs::{auth_denials_insert_condition, auth_denials_spec},
 };
 use model::{
     Error, Result,
@@ -18,116 +16,14 @@ use model::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Retention period for stored access denials (`7 days` = `604_800` seconds).
-pub const ACCESS_DENIAL_TTL_SECS: u64 = 7 * 86_400;
 /// Default page size returned by `ListAccessDenials`.
 pub const DEFAULT_DENIAL_PAGE_LIMIT: usize = 50;
 /// Maximum page size accepted by `ListAccessDenials`.
 pub const MAX_DENIAL_PAGE_LIMIT: usize = 200;
 /// Bounded maximum number of underlying partition pages scanned per `ListAccessDenials` call.
 const MAX_QUERY_SCAN_PAGES: usize = 16;
-
-const ATTR_ACCOUNT: &str = "account";
-const ATTR_REQUEST_ID: &str = "request_id";
-const ATTR_AT_MS: &str = "at_ms";
-const ATTR_PRINCIPAL_ARN: &str = "principal_arn";
-const ATTR_OWNER_ID: &str = "owner_id";
-const ATTR_ACTION: &str = "action";
-const ATTR_RESOURCE: &str = "resource";
-const ATTR_SERVICE: &str = "service";
-const ATTR_DENY_REASON: &str = "deny_reason";
-const ATTR_TRACE: &str = "trace";
-const ATTR_TRUNCATED: &str = "truncated";
-const ATTR_SOURCE_IP: &str = "source_ip";
-const ATTR_TTL: &str = AUTH_DENIALS_TTL_ATTR;
-
-/// Persistent access-denial record stored in `_gamja.auth.denials`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccessDenialRecord {
-    pub account: String,
-    pub request_id: String,
-    pub at_ms: u64,
-    pub principal_arn: String,
-    #[serde(skip)]
-    pub(crate) owner_id: Option<String>,
-    pub action: String,
-    pub resource: String,
-    pub service: String,
-    pub deny_reason: DenyKind,
-    pub trace: EvalTrace,
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_ip: Option<String>,
-    pub ttl: u64,
-}
-
-impl AccessDenialRecord {
-    /// Compute the 7-day Unix epoch-second TTL for a denial recorded at `at_ms`.
-    pub const fn ttl_for_at_ms(at_ms: u64) -> u64 {
-        (at_ms / 1_000).saturating_add(ACCESS_DENIAL_TTL_SECS)
-    }
-
-    /// Construct a denial record from an evaluated authorization denial, taking ownership of the
-    /// [`EvalTrace`] without cloning.
-    pub fn from_deny(
-        principal: &Principal,
-        req: &AuthzRequest<'_>,
-        deny_reason: DenyKind,
-        trace: EvalTrace,
-        at_ms: u64,
-    ) -> Self {
-        let request_id = req
-            .request_id
-            .or_else(|| {
-                model::log::current_request_id().and_then(|id| RequestId::parse_strict(&id).ok())
-            })
-            .or_else(|| RequestId::try_new().ok())
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| format!("req-{at_ms}"));
-        let service = req
-            .action
-            .split_once(':')
-            .map(|(svc, _)| canonical_service(svc).to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_owned());
-        let truncated = trace.truncated;
-        Self {
-            account: principal.namespace().to_owned(),
-            request_id,
-            at_ms,
-            principal_arn: principal.arn().to_owned(),
-            owner_id: denial_owner_id(principal),
-            action: req.action.to_owned(),
-            resource: req.resource.to_owned(),
-            service,
-            deny_reason,
-            trace,
-            truncated,
-            source_ip: req.source_ip.map(|ip| ip.to_string()),
-            ttl: Self::ttl_for_at_ms(at_ms),
-        }
-    }
-}
-
-/// Use authenticated issuer and subject across session and credential types. Keys without
-/// a federated identity only match the exact credential, and anonymous denials have no owner.
-pub(crate) fn denial_owner_id(principal: &Principal) -> Option<String> {
-    if !principal.is_authenticated() {
-        return None;
-    }
-    let identity = match (principal.issuer(), principal.sub()) {
-        (Some(issuer), Some(sub)) => ("subject", issuer, sub),
-        _ => ("access_key", "", principal.access_key_id()?),
-    };
-    // Length framing keeps distinct issuer/subject tuples distinct even with delimiters in claims.
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"gamja-denial-owner-v1\0");
-    digest.update(identity.0.as_bytes());
-    digest.update(&(identity.1.len() as u64).to_be_bytes());
-    digest.update(identity.1.as_bytes());
-    digest.update(identity.2.as_bytes());
-    Some(model::hex::encode(digest.finish().as_ref()))
-}
+// Reserve space for the JSON envelope and the fixed-size sealed continuation token.
+const MAX_PAGE_ITEMS_BYTES: usize = MAX_DENIAL_PAGE_BYTES - 256;
 
 /// Filter and pagination parameters for `ListAccessDenials`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,65 +71,10 @@ impl AccessDenialStore {
     /// Persist a single access-denial record into `_gamja.auth.denials`.
     pub fn put_denial(&self, record: &AccessDenialRecord) -> Result<()> {
         let table_id = self.tables.ensure_table(&auth_denials_spec())?;
-        let encoded = encode_trace(&record.trace)?;
-        let mut attrs = BTreeMap::new();
-        attrs.insert(
-            ATTR_ACCOUNT.to_owned(),
-            AttributeValue::S(record.account.clone()),
-        );
-        attrs.insert(
-            ATTR_REQUEST_ID.to_owned(),
-            AttributeValue::S(record.request_id.clone()),
-        );
-        attrs.insert(
-            ATTR_AT_MS.to_owned(),
-            AttributeValue::N(record.at_ms.to_string()),
-        );
-        attrs.insert(
-            ATTR_PRINCIPAL_ARN.to_owned(),
-            AttributeValue::S(record.principal_arn.clone()),
-        );
-        if let Some(owner_id) = &record.owner_id {
-            attrs.insert(
-                ATTR_OWNER_ID.to_owned(),
-                AttributeValue::S(owner_id.clone()),
-            );
-        }
-        attrs.insert(
-            ATTR_ACTION.to_owned(),
-            AttributeValue::S(record.action.clone()),
-        );
-        attrs.insert(
-            ATTR_RESOURCE.to_owned(),
-            AttributeValue::S(record.resource.clone()),
-        );
-        attrs.insert(
-            ATTR_SERVICE.to_owned(),
-            AttributeValue::S(record.service.clone()),
-        );
-        attrs.insert(
-            ATTR_DENY_REASON.to_owned(),
-            AttributeValue::S(deny_kind_as_str(record.deny_reason).to_owned()),
-        );
-        attrs.insert(ATTR_TRACE.to_owned(), AttributeValue::B(encoded.bytes));
-        attrs.insert(
-            ATTR_TRUNCATED.to_owned(),
-            AttributeValue::Bool(encoded.truncated || record.truncated),
-        );
-        if let Some(ref source_ip) = record.source_ip {
-            attrs.insert(
-                ATTR_SOURCE_IP.to_owned(),
-                AttributeValue::S(source_ip.clone()),
-            );
-        }
-        attrs.insert(
-            ATTR_TTL.to_owned(),
-            AttributeValue::N(record.ttl.to_string()),
-        );
         self.tables.tables().put_item(&PutItemReq {
             table_id,
-            item: attrs,
-            condition: Some(contracts::table::platform_specs::auth_denials_insert_condition()),
+            item: record.encode_item()?,
+            condition: Some(auth_denials_insert_condition()),
             return_values: ReturnValues::None,
         })?;
         Ok(())
@@ -265,7 +106,7 @@ impl AccessDenialStore {
         if req_u64(&item, ATTR_TTL)? <= self.clock.now_secs() {
             return Ok(None);
         }
-        authorize(owner_id(&item))?;
+        authorize(item_owner_id(&item))?;
         decode_item(&item).map(Some)
     }
 
@@ -275,11 +116,10 @@ impl AccessDenialStore {
         account: &str,
         query: &ListDenialsQuery,
         required_owner: Option<&str>,
+        filter_record: impl Fn(AccessDenialRecord) -> Result<AccessDenialRecord>,
     ) -> Result<AccessDenialPage> {
-        if let Some(ref cursor) = query.page
-            && (cursor.is_empty() || cursor.len() > 128 || cursor.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument("invalid denials page cursor".into()));
+        if let Some(ref cursor) = query.page {
+            validate_request_id(cursor)?;
         }
         let limit = query
             .limit
@@ -297,7 +137,8 @@ impl AccessDenialStore {
             sk: Some(KeyScalar::String(cursor.clone())),
         });
 
-        let mut items = Vec::with_capacity(limit);
+        let mut items: Vec<AccessDenialRecord> = Vec::with_capacity(limit);
+        let mut items_bytes = 0;
         let mut next_page = None;
         for _ in 0..MAX_QUERY_SCAN_PAGES {
             let resp = self.tables.tables().query(&QueryReq {
@@ -322,13 +163,26 @@ impl AccessDenialStore {
             let batch_len = resp.items.len();
             let mut stopped_early = false;
             for (idx, item) in resp.items.into_iter().enumerate() {
-                if required_owner.is_some_and(|id| owner_id(&item) != Some(id))
+                if required_owner.is_some_and(|id| item_owner_id(&item) != Some(id))
                     || req_u64(&item, ATTR_TTL)? <= now_secs
                     || !matches_query(&item, query)?
                 {
                     continue;
                 }
-                let record = decode_item(&item)?;
+                let record = filter_record(decode_item(&item)?)?;
+                let row_bytes = serde_json::to_vec(&record).map_err(Error::backend)?.len() + 1;
+                if items_bytes + row_bytes > MAX_PAGE_ITEMS_BYTES {
+                    let last = items.last().ok_or_else(|| {
+                        Error::ResourceExhausted(
+                            "denial record exceeds list response budget".into(),
+                        )
+                    })?;
+                    return Ok(AccessDenialPage {
+                        next_page: Some(last.request_id.clone()),
+                        items,
+                    });
+                }
+                items_bytes += row_bytes;
                 let cursor_id = record.request_id.clone();
                 items.push(record);
                 if items.len() >= limit {
@@ -368,13 +222,6 @@ impl DenialStoragePort for AccessDenialStore {
     }
 }
 
-fn owner_id(item: &Item) -> Option<&str> {
-    match item.get(ATTR_OWNER_ID) {
-        Some(AttributeValue::S(id)) => Some(id),
-        _ => None,
-    }
-}
-
 fn matches_query(item: &Item, query: &ListDenialsQuery) -> Result<bool> {
     if let Some(ref principal_arn) = query.principal_arn
         && req_str(item, ATTR_PRINCIPAL_ARN)? != principal_arn.as_str()
@@ -392,109 +239,4 @@ fn matches_query(item: &Item, query: &ListDenialsQuery) -> Result<bool> {
         return Ok(false);
     }
     Ok(true)
-}
-
-fn decode_item(item: &Item) -> Result<AccessDenialRecord> {
-    let account = req_str(item, ATTR_ACCOUNT)?.to_owned();
-    let request_id = req_str(item, ATTR_REQUEST_ID)?.to_owned();
-    let at_ms = req_u64(item, ATTR_AT_MS)?;
-    let principal_arn = req_str(item, ATTR_PRINCIPAL_ARN)?.to_owned();
-    let action = req_str(item, ATTR_ACTION)?.to_owned();
-    let resource = req_str(item, ATTR_RESOURCE)?.to_owned();
-    let service = req_str(item, ATTR_SERVICE)?.to_owned();
-    let deny_reason = parse_deny_kind(req_str(item, ATTR_DENY_REASON)?)?;
-    let trace_bytes = match item.get(ATTR_TRACE) {
-        Some(AttributeValue::B(bytes)) => bytes.as_slice(),
-        _ => {
-            return Err(Error::Corruption(
-                "missing or invalid denial trace bytes".into(),
-            ));
-        }
-    };
-    let mut trace = decode_trace(trace_bytes)?;
-    let truncated_attr = match item.get(ATTR_TRUNCATED) {
-        Some(AttributeValue::Bool(b)) => *b,
-        None => trace.truncated,
-        _ => {
-            return Err(Error::Corruption(
-                "invalid denial truncated attribute".into(),
-            ));
-        }
-    };
-    let truncated = truncated_attr || trace.truncated;
-    trace.truncated = truncated;
-    let source_ip = match item.get(ATTR_SOURCE_IP) {
-        Some(AttributeValue::S(ip)) => Some(ip.clone()),
-        None => None,
-        _ => {
-            return Err(Error::Corruption(
-                "invalid denial source_ip attribute".into(),
-            ));
-        }
-    };
-    let ttl = req_u64(item, ATTR_TTL)?;
-    Ok(AccessDenialRecord {
-        account,
-        request_id,
-        at_ms,
-        principal_arn,
-        owner_id: owner_id(item).map(str::to_owned),
-        action,
-        resource,
-        service,
-        deny_reason,
-        trace,
-        truncated,
-        source_ip,
-        ttl,
-    })
-}
-
-fn req_str<'a>(item: &'a Item, attr: &str) -> Result<&'a str> {
-    match item.get(attr) {
-        Some(AttributeValue::S(s)) => Ok(s),
-        _ => Err(Error::Corruption(
-            format!("missing or invalid string attribute '{attr}' in denial item").into(),
-        )),
-    }
-}
-
-fn req_u64(item: &Item, attr: &str) -> Result<u64> {
-    match item.get(attr) {
-        Some(AttributeValue::N(n)) => n.parse::<u64>().map_err(|_| {
-            Error::Corruption(format!("invalid numeric attribute '{attr}' in denial item").into())
-        }),
-        _ => Err(Error::Corruption(
-            format!("missing or invalid numeric attribute '{attr}' in denial item").into(),
-        )),
-    }
-}
-
-pub(crate) const fn deny_kind_as_str(kind: DenyKind) -> &'static str {
-    match kind {
-        DenyKind::Credential => "credential",
-        DenyKind::Quarantine => "quarantine",
-        DenyKind::Staleness => "staleness",
-        DenyKind::ExplicitDeny => "explicit_deny",
-        DenyKind::ImplicitDeny => "implicit_deny",
-        DenyKind::AuthoringBoundary => "authoring_boundary",
-        DenyKind::PermissionBoundary => "permission_boundary",
-        DenyKind::SessionPolicy => "session_policy",
-    }
-}
-
-fn parse_deny_kind(raw: &str) -> Result<DenyKind> {
-    match raw {
-        "credential" => Ok(DenyKind::Credential),
-        "quarantine" => Ok(DenyKind::Quarantine),
-        "staleness" => Ok(DenyKind::Staleness),
-        "explicit_deny" => Ok(DenyKind::ExplicitDeny),
-        "implicit_deny" => Ok(DenyKind::ImplicitDeny),
-        "authoring_boundary" => Ok(DenyKind::AuthoringBoundary),
-        "permission_boundary" => Ok(DenyKind::PermissionBoundary),
-        "session_policy" => Ok(DenyKind::SessionPolicy),
-        _ => Err(Error::Corruption(
-            format!("unknown denial reason '{raw}'").into(),
-        )),
-    }
 }

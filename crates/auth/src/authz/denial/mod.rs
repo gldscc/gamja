@@ -1,17 +1,12 @@
 //! Rate-limited `io.gamja.authz.denied` `CloudEvent` emission and bounded persistent
 //! `_gamja.auth.denials` access-denial store/writer.
 
-pub mod codec;
 pub mod store;
 pub mod writer;
 
-pub use codec::{
-    EncodedTrace, MAX_DENIAL_TRACE_BYTES, compress_trace_raw, decode_trace, encode_trace,
-    encode_trace_with_cap,
-};
 pub use store::{
-    ACCESS_DENIAL_TTL_SECS, AccessDenialPage, AccessDenialRecord, AccessDenialStore,
-    DEFAULT_DENIAL_PAGE_LIMIT, DenialStoragePort, ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT,
+    AccessDenialPage, AccessDenialStore, DEFAULT_DENIAL_PAGE_LIMIT, DenialStoragePort,
+    ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT,
 };
 pub use writer::{
     DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC, DENIAL_QUEUE_CAPACITY, DenialWriter, DenialWriterMetrics,
@@ -20,8 +15,10 @@ pub use writer::{
 
 use super::types::AuthzRequest;
 use contracts::{
-    authz::{DenyKind, DenyReason, EvalTrace, Principal},
+    RequestId,
+    authz::{DenyKind, DenyReason, EvalTrace, Principal, canonical_service},
     events::{CloudEvent, EventSeverity},
+    table::denial::AccessDenialRecord,
 };
 use model::{
     cache::ShardedTtlClockCache,
@@ -167,7 +164,7 @@ impl DenialEmitter {
         if let Some(ref record_sink) = self.record_sink {
             record_sink.record(principal.arn(), &mut || {
                 let trace = build_trace();
-                AccessDenialRecord::from_deny(principal, req, deny_reason, trace, at_ms)
+                record_from_deny(principal, req, deny_reason, trace, at_ms)
             });
         }
     }
@@ -226,4 +223,65 @@ impl crate::Authority {
     pub fn render_denial_metrics(&self) -> String {
         self.denials.writer.metrics().render_prometheus()
     }
+}
+
+/// Construct a denial record from an evaluated authorization denial, taking ownership of the
+/// [`EvalTrace`] without cloning.
+fn record_from_deny(
+    principal: &Principal,
+    req: &AuthzRequest<'_>,
+    deny_reason: DenyKind,
+    trace: EvalTrace,
+    at_ms: u64,
+) -> AccessDenialRecord {
+    let request_id = req
+        .request_id
+        .or_else(|| {
+            model::log::current_request_id().and_then(|id| RequestId::parse_strict(&id).ok())
+        })
+        .or_else(|| RequestId::try_new().ok())
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| format!("req-{at_ms}"));
+    let service = req
+        .action
+        .split_once(':')
+        .map(|(svc, _)| canonical_service(svc).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let truncated = trace.truncated;
+    AccessDenialRecord {
+        account: principal.namespace().to_owned(),
+        request_id,
+        at_ms,
+        principal_arn: principal.arn().to_owned(),
+        owner_id: denial_owner_id(principal),
+        action: req.action.to_owned(),
+        resource: req.resource.to_owned(),
+        service,
+        deny_reason,
+        trace,
+        truncated,
+        source_ip: req.source_ip.map(|ip| ip.to_string()),
+        ttl: AccessDenialRecord::ttl_for_at_ms(at_ms),
+    }
+}
+
+/// Use authenticated issuer and subject across session and credential types. Keys without
+/// a federated identity only match the exact credential, and anonymous denials have no owner.
+pub(crate) fn denial_owner_id(principal: &Principal) -> Option<String> {
+    if !principal.is_authenticated() {
+        return None;
+    }
+    let identity = match (principal.issuer(), principal.sub()) {
+        (Some(issuer), Some(sub)) => ("subject", issuer, sub),
+        _ => ("access_key", "", principal.access_key_id()?),
+    };
+    // Length framing keeps distinct issuer/subject tuples distinct even with delimiters in claims.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"gamja-denial-owner-v1\0");
+    digest.update(identity.0.as_bytes());
+    digest.update(&(identity.1.len() as u64).to_be_bytes());
+    digest.update(identity.1.as_bytes());
+    digest.update(identity.2.as_bytes());
+    Some(model::hex::encode(digest.finish().as_ref()))
 }

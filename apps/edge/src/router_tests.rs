@@ -197,16 +197,26 @@ fn data_role_routes_all_data_services_and_denies_control() {
         ..RouterConfig::default()
     };
 
+    assert_eq!(
+        route(
+            EdgeRole::Data,
+            &cfg,
+            &RequestMeta {
+                host: Some("shared.gamja.local"),
+                path: "/auth/v1/denials/report",
+                method: "GET",
+                ..RequestMeta::default()
+            }
+        ),
+        RouteTarget::Proxy(UpstreamService::GwS3)
+    );
+
     for path in ["/auth/v1/denials", "/auth/v1/denials/01JEXAMPLE"] {
         let query = RequestMeta {
             path,
             method: "GET",
             ..RequestMeta::default()
         };
-        assert_eq!(
-            route(EdgeRole::Data, &cfg, &query),
-            RouteTarget::Proxy(UpstreamService::ConsoleUser)
-        );
         assert_eq!(
             route(
                 EdgeRole::Data,

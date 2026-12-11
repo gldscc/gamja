@@ -32,11 +32,10 @@ pub use bootstrap::{
 pub use cache::{CachedEffectiveSet, EffectiveCacheKey, EffectiveSetCache};
 pub use contracts::authz::parse_json_or_yaml;
 pub use denial::{
-    ACCESS_DENIAL_TTL_SECS, AccessDenialPage, AccessDenialRecord, AccessDenialStore,
-    DEFAULT_DENIAL_PAGE_LIMIT, DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC, DENIAL_QUEUE_CAPACITY,
-    DenialEmitter, DenialEventSink, DenialRecordSink, DenialStoragePort, DenialWriter,
-    DenialWriterMetrics, DenialWriterMetricsSnapshot, EncodedTrace, EnqueueOutcome,
-    ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT, MAX_DENIAL_TRACE_BYTES,
+    AccessDenialPage, AccessDenialStore, DEFAULT_DENIAL_PAGE_LIMIT,
+    DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC, DENIAL_QUEUE_CAPACITY, DenialEmitter, DenialEventSink,
+    DenialRecordSink, DenialStoragePort, DenialWriter, DenialWriterMetrics,
+    DenialWriterMetricsSnapshot, EnqueueOutcome, ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT,
 };
 pub use http::ops::resolve_explain_principal;
 pub(crate) use http::ops::{build_session_principal, principal_claims};
