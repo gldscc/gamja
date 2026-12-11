@@ -40,15 +40,14 @@ use aws_smithy_runtime_api::{
     },
     http::Response as SmithyResponse,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     table::{
         AttributeValue, CdcEventKind, CompactVectorsReq, CompactVectorsResp, Item, KeyScalar,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
-        PlatformTableClient, PollCdcReq, PollCdcResp, StreamConsumerPort, StreamGeneration,
-        StreamSpecification, StreamViewType, TableId, TableKey, TableName, TableSchema,
-        TableStreamRecord, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        MAX_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, PlatformTableClient, PollCdcReq, PollCdcResp, StreamConsumerPort,
+        StreamGeneration, StreamSpecification, StreamViewType, TableId, TableKey, TableName,
+        TableSchema, TableStreamRecord, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
     test_support::MemTable,
 };
@@ -977,9 +976,9 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
     .unwrap();
     let recs = page["Records"].as_array().unwrap();
     assert_eq!(recs.len(), 16);
-    assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_GET_RECORDS_BYTES);
+    assert!(logical_page_bytes(&page) <= MAX_GET_RECORDS_BYTES);
 
-    // Mode B (NEW_AND_OLD_IMAGES): drains all 16 records across <= 1 MiB HTTP pages via live Table RPC.
+    // Mode B (NEW_AND_OLD_IMAGES): drains all 16 records within the logical page budget.
     {
         let mut s = port.schema.lock();
         s.stream_specification = Some(StreamSpecification {
@@ -1016,10 +1015,10 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
             &sctx,
         )
         .unwrap();
-        let wire_len = serde_json::to_vec(&resp).unwrap().len();
+        let logical_bytes = logical_page_bytes(&resp);
         assert!(
-            wire_len <= MAX_GET_RECORDS_BYTES,
-            "page {pages} exceeded 1 MiB wire budget: {wire_len}"
+            logical_bytes <= MAX_GET_RECORDS_BYTES,
+            "page {pages} exceeded 1 MiB logical budget: {logical_bytes}"
         );
         let batch = resp["Records"].as_array().unwrap();
         assert!(!batch.is_empty());
@@ -1036,7 +1035,7 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
     }
     assert!(
         pages >= 16,
-        "each ~700 KiB MODIFY takes its own <= 1 MiB page"
+        "each ~700 KiB MODIFY fills more than half the logical page budget"
     );
     let expected: Vec<String> = (1..=16u64).map(|s| format!("{s:021}")).collect();
     assert_eq!(collected, expected);
@@ -1076,74 +1075,177 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 4: 1 MiB wire budget (envelope + Base64) and lossless oversized records
+// Finding 4: 1 MiB logical page budget
 // ---------------------------------------------------------------------------
 
+fn logical_page_bytes(page: &Value) -> usize {
+    page["Records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["dynamodb"]["SizeBytes"].as_u64().unwrap() as usize)
+        .sum()
+}
+
 #[test]
-fn get_records_enforces_exact_wire_budget_including_envelope_base64_and_oversized_single_record() {
+fn get_records_returns_max_size_binary_and_nul_heavy_images_on_normal_pages() {
     let key = [0x66u8; 32];
     let sctx = StreamDispatchContext {
         caller_namespace: "root",
         token_key: &key,
         now_ms: 1_712_750_500_000,
     };
+    let pk = "blob-2";
+    let payload_bytes = MAX_ITEM_BYTES - "pk".len() - pk.len() - "data".len();
 
-    // Part A: single valid MODIFY whose Base64-encoded binary OldImage+NewImage exceeds 1 MiB.
+    for (old, new) in [
+        (
+            AttributeValue::B(vec![0xAB; payload_bytes]),
+            AttributeValue::B(vec![0xCD; payload_bytes]),
+        ),
+        (
+            AttributeValue::S("\0".repeat(payload_bytes)),
+            AttributeValue::S("\0".repeat(payload_bytes - 1) + "x"),
+        ),
+    ] {
+        let cluster = MockStreamCluster::new();
+        let schema = stream_schema(
+            61,
+            "blobs",
+            StreamViewType::NewAndOldImages,
+            1_712_750_400_000,
+        );
+        let label = schema.stream_specification.as_ref().unwrap().label();
+        cluster.insert_table(schema, vec![1]);
+        let image = |payload| {
+            Item::from([
+                ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
+                ("data".to_owned(), payload),
+            ])
+        };
+        let old_image = image(old);
+        let new_image = image(new);
+        cluster.push_record(make_record(
+            61,
+            1,
+            1,
+            CdcEventKind::Insert,
+            "small-1",
+            None,
+            Some("ok"),
+        ));
+        let mut change = make_record(61, 1, 2, CdcEventKind::Modify, pk, None, None);
+        change.old_image = Some(old_image.clone());
+        change.new_image = Some(new_image.clone());
+        cluster.push_record(change);
+        cluster.push_record(make_record(
+            61,
+            1,
+            3,
+            CdcEventKind::Insert,
+            "small-3",
+            None,
+            Some("ok"),
+        ));
+
+        let it = handle_get_shard_iterator(
+            &json!({
+                "StreamArn": format!("arn:aws:dynamodb:us-east-1:000000000000:table/blobs/stream/{label}"),
+                "ShardId": format!("shardId-00000000000000000001-{label}"),
+                "ShardIteratorType": "TRIM_HORIZON",
+            }),
+            cluster.as_ref(),
+            cluster.as_ref(),
+            &sctx,
+        )
+        .unwrap();
+        let first = handle_get_records(
+            &json!({ "ShardIterator": it["ShardIterator"], "Limit": 2 }),
+            cluster.as_ref(),
+            cluster.as_ref(),
+            &sctx,
+        )
+        .unwrap();
+        let records = first["Records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0]["dynamodb"]["SequenceNumber"],
+            "000000000000000000001"
+        );
+        assert_eq!(records[1]["eventName"], "MODIFY");
+        let change = &records[1]["dynamodb"];
+        assert_eq!(change["SequenceNumber"], "000000000000000000002");
+        assert_eq!(
+            change["SizeBytes"],
+            2 * MAX_ITEM_BYTES + "pk".len() + pk.len()
+        );
+        assert_eq!(
+            crate::dynamo::decode_item(&change["OldImage"]).unwrap(),
+            old_image
+        );
+        assert_eq!(
+            crate::dynamo::decode_item(&change["NewImage"]).unwrap(),
+            new_image
+        );
+        assert!(logical_page_bytes(&first) <= MAX_GET_RECORDS_BYTES);
+        assert!(serde_json::to_vec(&first).unwrap().len() > MAX_GET_RECORDS_BYTES);
+
+        let next = handle_get_records(
+            &json!({ "ShardIterator": first["NextShardIterator"] }),
+            cluster.as_ref(),
+            cluster.as_ref(),
+            &sctx,
+        )
+        .unwrap();
+        assert_eq!(next["Records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            next["Records"][0]["dynamodb"]["SequenceNumber"],
+            "000000000000000000003"
+        );
+    }
+}
+
+#[test]
+fn get_records_fills_the_logical_budget_and_resumes_at_the_first_overflowing_record() {
+    let key = [0x67u8; 32];
+    let sctx = StreamDispatchContext {
+        caller_namespace: "root",
+        token_key: &key,
+        now_ms: 1_712_750_500_000,
+    };
     let cluster = MockStreamCluster::new();
-    let schema = stream_schema(
-        61,
-        "blobs",
-        StreamViewType::NewAndOldImages,
-        1_712_750_400_000,
-    );
+    let schema = stream_schema(62, "edge", StreamViewType::NewImage, 1_712_750_400_000);
     let label = schema.stream_specification.as_ref().unwrap().label();
     cluster.insert_table(schema, vec![1]);
 
-    cluster.push_record(make_record(
-        61,
-        1,
-        1,
-        CdcEventKind::Insert,
-        "small-1",
-        None,
-        Some("ok"),
-    ));
-    let mut big_old = Item::new();
-    big_old.insert("pk".to_owned(), AttributeValue::S("blob-2".to_owned()));
-    big_old.insert("bin".to_owned(), AttributeValue::B(vec![0xAB; 395 * 1024]));
-    let mut big_new = Item::new();
-    big_new.insert("pk".to_owned(), AttributeValue::S("blob-2".to_owned()));
-    big_new.insert("bin".to_owned(), AttributeValue::B(vec![0xCD; 395 * 1024]));
-    cluster.push_record(TableStreamRecord {
-        table_id: TableId(61),
-        partition_id: PartitionId(1),
-        sequence: 2,
-        timestamp_ms: 1_712_750_402_000,
-        kind: CdcEventKind::Modify,
-        key: TableKey {
-            pk: KeyScalar::String("blob-2".to_owned()),
-            sk: None,
-        },
-        old_image: Some(big_old),
-        new_image: Some(big_new),
-    });
-    cluster.push_record(make_record(
-        61,
-        1,
-        3,
-        CdcEventKind::Insert,
-        "small-3",
-        None,
-        Some("ok"),
-    ));
-
-    let arn = format!("arn:aws:dynamodb:us-east-1:000000000000:table/blobs/stream/{label}");
-    let shard = format!("shardId-00000000000000000001-{label}");
+    let per_record = MAX_GET_RECORDS_BYTES / 3;
+    let record_sizes = [
+        per_record,
+        per_record,
+        MAX_GET_RECORDS_BYTES - 2 * per_record,
+        32,
+    ];
+    for (index, size) in record_sizes.into_iter().enumerate() {
+        let seq = index as u64 + 1;
+        let pk = format!("k{seq}");
+        let mut record = make_record(62, 1, seq, CdcEventKind::Insert, &pk, None, None);
+        // Keys and NewImage each contain the key. The image also has the list name and
+        // the four logical bytes charged for the list itself by the shared validator.
+        let fixed_bytes = 2 * ("pk".len() + pk.len()) + "list".len() + 4;
+        record.new_image = Some(Item::from([
+            ("pk".to_owned(), AttributeValue::S(pk)),
+            (
+                "list".to_owned(),
+                AttributeValue::L(vec![AttributeValue::S("z".repeat(size - fixed_bytes))]),
+            ),
+        ]));
+        cluster.push_record(record);
+    }
 
     let it = handle_get_shard_iterator(
         &json!({
-            "StreamArn": arn,
-            "ShardId": shard,
+            "StreamArn": format!("arn:aws:dynamodb:us-east-1:000000000000:table/edge/stream/{label}"),
+            "ShardId": format!("shardId-00000000000000000001-{label}"),
             "ShardIteratorType": "TRIM_HORIZON",
         }),
         cluster.as_ref(),
@@ -1151,124 +1253,37 @@ fn get_records_enforces_exact_wire_budget_including_envelope_base64_and_oversize
         &sctx,
     )
     .unwrap();
-    // Page 1 returns seq 1 and stops before oversized seq 2.
-    let p1 = handle_get_records(
-        &json!({ "ShardIterator": it["ShardIterator"], "Limit": 100 }),
+    let first = handle_get_records(
+        &json!({ "ShardIterator": it["ShardIterator"] }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
     .unwrap();
-    assert!(serde_json::to_vec(&p1).unwrap().len() <= MAX_GET_RECORDS_BYTES);
-    assert_eq!(p1["Records"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        p1["Records"][0]["dynamodb"]["SequenceNumber"],
-        "000000000000000000001"
-    );
-
-    // The oversized MODIFY is delivered intact on a page of its own.
-    let p2 = handle_get_records(
-        &json!({ "ShardIterator": p1["NextShardIterator"], "Limit": 100 }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    assert!(serde_json::to_vec(&p2).unwrap().len() > MAX_GET_RECORDS_BYTES);
-    assert_eq!(p2["Records"].as_array().unwrap().len(), 1);
-    let change = &p2["Records"][0]["dynamodb"];
-    assert_eq!(change["SequenceNumber"], "000000000000000000002");
-    for (image, byte) in [("OldImage", 0xAB), ("NewImage", 0xCD)] {
+    let records = first["Records"].as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(logical_page_bytes(&first), MAX_GET_RECORDS_BYTES);
+    for (index, record) in records.iter().enumerate() {
         assert_eq!(
-            STANDARD
-                .decode(change[image]["bin"]["B"].as_str().unwrap())
-                .unwrap(),
-            vec![byte; 395 * 1024],
+            record["dynamodb"]["SequenceNumber"],
+            format!("{:021}", index + 1)
         );
+        assert_eq!(record["dynamodb"]["SizeBytes"], record_sizes[index]);
     }
 
-    let p3 = handle_get_records(
-        &json!({ "ShardIterator": p2["NextShardIterator"] }),
+    let next = handle_get_records(
+        &json!({ "ShardIterator": first["NextShardIterator"] }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
     .unwrap();
-    assert_eq!(p3["Records"].as_array().unwrap().len(), 1);
+    assert_eq!(next["Records"].as_array().unwrap().len(), 1);
     assert_eq!(
-        p3["Records"][0]["dynamodb"]["SequenceNumber"],
-        "000000000000000000003"
+        next["Records"][0]["dynamodb"]["SequenceNumber"],
+        "000000000000000000004"
     );
-
-    // Part B: two records that fit under 1 MiB raw, but envelope + NextShardIterator pushes over 1 MiB.
-    let cluster2 = MockStreamCluster::new();
-    let schema2 = stream_schema(62, "edge", StreamViewType::NewImage, 1_712_750_400_000);
-    let label2 = schema2.stream_specification.as_ref().unwrap().label();
-    cluster2.insert_table(schema2, vec![1]);
-
-    // Measure exact overhead of one projected record with empty payload.
-    let probe_rec = make_record(62, 1, 1, CdcEventKind::Insert, "k1", None, Some(""));
-    let (probe_json, probe_bytes) = super::projection::project_stream_record(
-        &probe_rec,
-        &stream_schema(62, "edge", StreamViewType::NewImage, 1_712_750_400_000),
-        StreamViewType::NewImage,
-        "us-east-1",
-    )
-    .unwrap();
-    assert_eq!(serde_json::to_vec(&probe_json).unwrap().len(), probe_bytes);
-    // Size each of the 3 records (~349 KiB <= 400 KiB item limit) so 3 * rec_bytes + 2 == MAX_GET_RECORDS_BYTES - 40
-    // (fits raw records array, but overflows once {"NextShardIterator":"...","Records":[...]} is included).
-    let target_per_rec = (MAX_GET_RECORDS_BYTES - 40 - 2) / 3;
-    let pad = "z".repeat(target_per_rec - probe_bytes);
-    for seq in 1..=3 {
-        cluster2.push_record(make_record(
-            62,
-            1,
-            seq,
-            CdcEventKind::Insert,
-            &format!("k{seq}"),
-            None,
-            Some(&pad),
-        ));
-    }
-
-    let arn2 = format!("arn:aws:dynamodb:us-east-1:000000000000:table/edge/stream/{label2}");
-    let shard2 = format!("shardId-00000000000000000001-{label2}");
-    let it2 = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": arn2,
-            "ShardId": shard2,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        cluster2.as_ref(),
-        cluster2.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-
-    let e1 = handle_get_records(
-        &json!({ "ShardIterator": it2["ShardIterator"], "Limit": 100 }),
-        cluster2.as_ref(),
-        cluster2.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    assert_eq!(
-        e1["Records"].as_array().unwrap().len(),
-        2,
-        "envelope + NextShardIterator must force 3rd record onto page 2"
-    );
-    assert!(serde_json::to_vec(&e1).unwrap().len() <= MAX_GET_RECORDS_BYTES);
-
-    let e2 = handle_get_records(
-        &json!({ "ShardIterator": e1["NextShardIterator"], "Limit": 100 }),
-        cluster2.as_ref(),
-        cluster2.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    assert_eq!(e2["Records"].as_array().unwrap().len(), 1);
-    assert!(serde_json::to_vec(&e2).unwrap().len() <= MAX_GET_RECORDS_BYTES);
+    assert_eq!(logical_page_bytes(&next), record_sizes[3]);
 }
 
 // ---------------------------------------------------------------------------

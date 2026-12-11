@@ -10,10 +10,17 @@ use crate::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
     mapper::TableControlPlane,
 };
-use contracts::table::{PartitionId, PollCdcReq, StreamConsumerPort};
+use contracts::table::{
+    MAX_ITEM_BYTES, MAX_PARTITION_KEY_BYTES, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SORT_KEY_BYTES,
+    PartitionId, PollCdcReq, StreamConsumerPort,
+};
 use serde_json::{Map, Value, json};
 
 const MAX_GET_RECORDS_LIMIT: usize = 1000;
+const MAX_STREAM_KEY_BYTES: usize =
+    MAX_PARTITION_KEY_BYTES + MAX_SORT_KEY_BYTES + 2 * MAX_SCHEMA_ATTR_NAME_BYTES;
+const _: () = assert!(2 * MAX_ITEM_BYTES + MAX_STREAM_KEY_BYTES < MAX_GET_RECORDS_BYTES);
+
 /// Maximum CDC records requested per backend `poll_cdc` RPC.
 ///
 /// Even for maximal 400 KiB `MODIFY` records (~820 KiB on wire), 8 records remain strictly
@@ -164,8 +171,10 @@ pub fn handle_get_shard_iterator(
 
 /// Handle `DynamoDBStreams_20120810.GetRecords`.
 ///
-/// Targets a 1 MiB serialized JSON page, including the iterator and Base64 expansion.
-/// A valid record larger than that budget is returned intact on a page by itself.
+/// Caps each page at 1 MiB of logical bytes across projected keys and images.
+/// The JSON response has no wire-byte cap. Escaping can expand strings and names up to
+/// sixfold (for example, NUL becomes `\u0000`), and Base64 takes four bytes per three
+/// binary bytes, rounded up to a full four-byte group. JSON framing adds further bytes.
 pub fn handle_get_records(
     body: &Value,
     control: &dyn TableControlPlane,
@@ -225,11 +234,8 @@ pub fn handle_get_records(
         return Ok(json!({ "Records": [] }));
     }
 
-    let (env_with_iter_bytes, env_without_iter_bytes) =
-        measure_response_envelopes(streams_ctx.token_key, &token, streams_ctx.now_ms)?;
-
     let mut records_json = Vec::new();
-    let mut records_payload_bytes = 0usize;
+    let mut page_bytes = 0;
     let mut cursor_seq = token.next_seq;
     let emit_next_iter = 'poll: loop {
         let effective_hwm = effective_generation_hwm(&generation, polled.high_watermark);
@@ -249,29 +255,14 @@ pub fn handle_get_records(
             if records_json.len() == limit {
                 break 'poll true;
             }
-            let (projected, wire_bytes) =
+            let (projected, record_bytes) =
                 project_stream_record(record, &schema, generation.view_type, region)?;
-            let next_after = record.sequence.saturating_add(1);
-            let will_emit_iter =
-                generation.enabled || generation.closure_seq.is_some_and(|c| next_after <= c);
-            let envelope_bytes = if will_emit_iter {
-                env_with_iter_bytes
-            } else {
-                env_without_iter_bytes
-            };
-            let comma_bytes = usize::from(!records_json.is_empty());
-            let candidate_total = envelope_bytes
-                .saturating_add(records_payload_bytes)
-                .saturating_add(comma_bytes)
-                .saturating_add(wire_bytes);
-            if candidate_total > MAX_GET_RECORDS_BYTES && !records_json.is_empty() {
+            if page_bytes + record_bytes > MAX_GET_RECORDS_BYTES {
                 break 'poll true;
             }
-            records_payload_bytes = records_payload_bytes
-                .saturating_add(comma_bytes)
-                .saturating_add(wire_bytes);
+            page_bytes += record_bytes;
             records_json.push(projected);
-            cursor_seq = next_after;
+            cursor_seq = record.sequence.saturating_add(1);
             if record.sequence == u64::MAX {
                 break 'poll false;
             }
@@ -307,38 +298,6 @@ pub fn handle_get_records(
         resp.insert("NextShardIterator".to_owned(), Value::String(encoded));
     }
     Ok(Value::Object(resp))
-}
-
-fn measure_response_envelopes(
-    token_key: &[u8; 32],
-    token: &StreamIteratorToken,
-    now_ms: u64,
-) -> Result<(usize, usize), DynamoError> {
-    let sample_token = StreamIteratorToken {
-        issued_ms: now_ms,
-        ..token.clone()
-    };
-    let sample_encoded = encode_iterator_token(token_key, &sample_token)?;
-    let with_iter = serde_json::to_vec(&json!({
-        "Records": [],
-        "NextShardIterator": sample_encoded,
-    }))
-    .map_err(|e| {
-        DynamoError::new(
-            DynamoErrorCode::InternalServerError,
-            format!("failed to size GetRecords envelope: {e}"),
-        )
-    })?
-    .len();
-    let without_iter = serde_json::to_vec(&json!({ "Records": [] }))
-        .map_err(|e| {
-            DynamoError::new(
-                DynamoErrorCode::InternalServerError,
-                format!("failed to size GetRecords envelope: {e}"),
-            )
-        })?
-        .len();
-    Ok((with_iter, without_iter))
 }
 
 fn check_in_generation_bounds(

@@ -281,6 +281,11 @@ pub fn validate_item(item: &Item) -> Result<()> {
 
 /// Validate all attribute names, nesting depths, values, and an explicit item byte ceiling.
 pub fn validate_item_with_limit(item: &Item, max_bytes: usize) -> Result<()> {
+    validated_item_bytes(item, max_bytes).map(|_| ())
+}
+
+/// Validate an item against the byte ceiling and return its logical size.
+pub fn validated_item_bytes(item: &Item, max_bytes: usize) -> Result<usize> {
     check_item_len(item.len())?;
     let mut total_bytes = 0usize;
     for (name, val) in item {
@@ -288,7 +293,7 @@ pub fn validate_item_with_limit(item: &Item, max_bytes: usize) -> Result<()> {
         add_bytes(&mut total_bytes, name.len(), max_bytes)?;
         val.validate_inner(0, &mut total_bytes, max_bytes)?;
     }
-    Ok(())
+    Ok(total_bytes)
 }
 
 pub(super) fn check_item_len(len: usize) -> Result<()> {

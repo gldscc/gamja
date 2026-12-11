@@ -99,7 +99,7 @@ pub use item::{
     MAX_ITEM_ATTR_NAME_BYTES, MAX_ITEM_BYTES, MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS,
     MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, MAX_PARTITION_KEY_BYTES, MAX_PLATFORM_ITEM_BYTES,
     MAX_SORT_KEY_BYTES, MAX_SPARSE_TERMS, TableKey, cmp_number_str, encode_canonical_number,
-    validate_item, validate_item_with_limit,
+    validate_item, validate_item_with_limit, validated_item_bytes,
 };
 pub use key_cond::extract_key_condition_pk_value_token;
 pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};

@@ -1,13 +1,16 @@
 //! AWS DynamoDB Streams record projection per [`StreamViewType`] and response sizing.
 
 use crate::{
-    dynamo::{encode_item, encode_key, estimate_item_bytes},
-    error::{DynamoError, DynamoErrorCode},
+    dynamo::encode_item,
+    error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
-use contracts::table::{CdcEventKind, StreamViewType, TableSchema, TableStreamRecord};
+use contracts::table::{
+    CdcEventKind, Item, MAX_ITEM_BYTES, StreamViewType, TableSchema, TableStreamRecord,
+    validated_item_bytes,
+};
 use serde_json::{Map, Value, json};
 
-/// AWS DynamoDB Streams `GetRecords` multi-record wire budget (1 MiB).
+/// AWS DynamoDB Streams `GetRecords` page budget in logical bytes (1 MiB).
 pub const MAX_GET_RECORDS_BYTES: usize = 1024 * 1024;
 
 /// Format a CDC sequence number as a canonical 21-digit zero-padded AWS Streams sequence string.
@@ -16,7 +19,7 @@ pub fn format_sequence_number(seq: u64) -> String {
 }
 
 /// Project one [`TableStreamRecord`] into an AWS DynamoDB Streams JSON 1.0 `Record` object
-/// according to `view_type`, returning `(record_json, wire_bytes)`.
+/// according to `view_type`, returning `(record_json, logical_bytes)`.
 pub fn project_stream_record(
     record: &TableStreamRecord,
     schema: &TableSchema,
@@ -29,8 +32,15 @@ pub fn project_stream_record(
         CdcEventKind::Remove => "REMOVE",
     };
 
-    let keys_map = encode_key(&record.key, &schema.key_schema);
-    let mut size_bytes = estimate_key_bytes(&record.key, &schema.key_schema);
+    let mut keys = Item::from([(
+        schema.key_schema.partition_key.name.clone(),
+        record.key.pk.to_attribute_value(),
+    )]);
+    if let (Some(attr), Some(value)) = (&schema.key_schema.sort_key, &record.key.sk) {
+        keys.insert(attr.name.clone(), value.to_attribute_value());
+    }
+    let mut size_bytes =
+        validated_item_bytes(&keys, MAX_ITEM_BYTES).map_err(DynamoErrorMapper::from_model_error)?;
 
     let include_new = matches!(
         view_type,
@@ -46,15 +56,17 @@ pub fn project_stream_record(
         "ApproximateCreationDateTime".to_owned(),
         json!(record.timestamp_ms as f64 / 1000.0),
     );
-    ddb.insert("Keys".to_owned(), Value::Object(keys_map));
+    ddb.insert("Keys".to_owned(), Value::Object(encode_item(&keys)?));
 
-    if include_new && let Some(new_img) = &record.new_image {
-        size_bytes = size_bytes.saturating_add(estimate_item_bytes(new_img));
-        ddb.insert("NewImage".to_owned(), Value::Object(encode_item(new_img)?));
-    }
-    if include_old && let Some(old_img) = &record.old_image {
-        size_bytes = size_bytes.saturating_add(estimate_item_bytes(old_img));
-        ddb.insert("OldImage".to_owned(), Value::Object(encode_item(old_img)?));
+    for (include, name, image) in [
+        (include_new, "NewImage", &record.new_image),
+        (include_old, "OldImage", &record.old_image),
+    ] {
+        if include && let Some(image) = image {
+            size_bytes += validated_item_bytes(image, MAX_ITEM_BYTES)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            ddb.insert(name.to_owned(), Value::Object(encode_item(image)?));
+        }
     }
 
     ddb.insert(
@@ -85,29 +97,5 @@ pub fn project_stream_record(
         "dynamodb": Value::Object(ddb),
     });
 
-    let wire_bytes = serde_json::to_vec(&value)
-        .map_err(|e| {
-            DynamoError::new(
-                DynamoErrorCode::InternalServerError,
-                format!("failed to serialize stream record: {e}"),
-            )
-        })?
-        .len();
-
-    Ok((value, wire_bytes))
-}
-
-fn estimate_key_bytes(key: &contracts::table::TableKey, ks: &contracts::table::KeySchema) -> usize {
-    let mut total = ks.partition_key.name.len() + scalar_bytes(&key.pk);
-    if let (Some(sk_attr), Some(sk_val)) = (&ks.sort_key, &key.sk) {
-        total = total.saturating_add(sk_attr.name.len() + scalar_bytes(sk_val));
-    }
-    total
-}
-
-fn scalar_bytes(scalar: &contracts::table::KeyScalar) -> usize {
-    match scalar {
-        contracts::table::KeyScalar::String(s) | contracts::table::KeyScalar::Number(s) => s.len(),
-        contracts::table::KeyScalar::Binary(b) => b.len(),
-    }
+    Ok((value, size_bytes))
 }
