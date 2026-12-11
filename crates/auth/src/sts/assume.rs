@@ -2,7 +2,7 @@
 
 use super::{
     DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, ValidatedAssumeRoleInput,
-    trust, validate_session_name,
+    trust,
 };
 use crate::{
     Authority,
@@ -10,7 +10,7 @@ use crate::{
     identity::{Identity, IdentityProvider},
     sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
 };
-use contracts::authz::{Arn, canonical_role_key, parse_arn};
+use contracts::authz::{Arn, canonical_role_key, parse_arn, validate_sts_session_name};
 use http::HeaderMap;
 use model::{Error, Result, crypto::ct_eq};
 use std::collections::BTreeMap;
@@ -501,11 +501,12 @@ pub(super) fn canonical_session_role_arn(role_arn: &str) -> Result<String> {
 
 /// Canonical assumed-role session ARN (`arn:gamja:sts::{ns}:assumed-role/{role}/{session}`).
 ///
-/// Fails closed when `role_arn` is not a parseable IAM role ARN.
+/// Validate the complete constructed identity through the canonical ARN parser.
 pub(super) fn build_assumed_role_arn(role_arn: &str, session_name: &str) -> Result<String> {
     let (namespace, role_name) = canonical_role_key(role_arn)?;
-    validate_session_name(session_name)?;
-    Ok(Arn::sts_assumed_role(&namespace, &role_name, session_name).to_gamja_arn())
+    validate_sts_session_name(session_name)?;
+    let canonical = Arn::sts_assumed_role(&namespace, &role_name, session_name).to_gamja_arn();
+    Ok(parse_arn(&canonical)?.to_gamja_arn())
 }
 
 /// IAM user identity of a static-key / user caller (`{DEFAULT_ACCOUNT_ID}` when unset).

@@ -1,13 +1,13 @@
 //! Console-authenticated User Space STS credential issuance under `Authority`.
 
-use super::{Issued, TemporaryCredentials, assume::build_assumed_role_arn, validate_session_name};
+use super::{Issued, TemporaryCredentials, assume::build_assumed_role_arn};
 use crate::{
     Authority,
     identity::{Identity, IdentityProvider},
     session::Principal,
 };
 use contracts::{
-    authz::{Arn, PolicyKind, compile_policy},
+    authz::{Arn, PolicyKind, compile_policy, validate_sts_session_name},
     iam_actions::{dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions},
 };
 use model::{Error, Result};
@@ -206,7 +206,7 @@ impl Authority {
 fn resolve_user_session_name(requested: Option<&str>, principal: &str) -> Result<String> {
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
-            validate_session_name(name)?;
+            validate_sts_session_name(name)?;
             Ok(name.to_owned())
         }
         None => {
@@ -220,7 +220,7 @@ fn resolve_user_session_name(requested: Option<&str>, principal: &str) -> Result
             } else {
                 "user".to_owned()
             };
-            validate_session_name(&candidate)?;
+            validate_sts_session_name(&candidate)?;
             Ok(candidate)
         }
     }

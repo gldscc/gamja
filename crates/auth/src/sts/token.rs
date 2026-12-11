@@ -203,19 +203,6 @@ pub(crate) fn key(access: &str) -> Result<String> {
     Ok(parsed.storage_key(CREDENTIAL_PREFIX))
 }
 
-pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
-    if !(2..=64).contains(&session_name.len())
-        || !session_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
-    {
-        return Err(Error::InvalidArgument(
-            "invalid STS duration or role session name".into(),
-        ));
-    }
-    Ok(())
-}
-
 impl Authority {
     /// Delete an STS session that [`Self::assume_role_as_service`] minted for
     /// `service_principal` and release its authority quota. A missing session is already
@@ -269,6 +256,9 @@ impl Authority {
         mut issued: Issued,
     ) -> Result<TemporaryCredentials> {
         issued.canonicalize_role()?;
+        // Reject unparseable canonical or wire identities before creating the credential.
+        assume::build_assumed_role_arn(&issued.role_arn, &issued.session_name)?;
+        issued.wire_caller_arn()?;
         let access = crate::access_key::AccessKey::generate(crate::access_key::AccessKeyKind::Sts)?;
         let principal = issued.identity.principal(&issued.role_arn);
         issued.principal_id = Some(principal.clone());

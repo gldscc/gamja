@@ -13,8 +13,8 @@ pub use assume::SigV4SessionError;
 pub(crate) use cache::{
     CachedSigningSession, CachedStaticKeyInput, SigningSessionPayload, StsSessionCache,
 };
+pub(super) use token::Issued;
 pub(crate) use token::key;
-pub(super) use token::{Issued, validate_session_name};
 pub use token::{
     STS_ACCESS_KEY_LEN, STS_ACCESS_KEY_PREFIX, SigningCredential, SigningSession,
     TemporaryCredentials, is_sts_access_key,
@@ -30,7 +30,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::authz::{
     AuthMethod, AuthenticatedPrincipalSpec, PolicyKind, Principal, PrincipalKind,
-    canonical_role_key, compile_policy, format_assumed_role_user_arn,
+    canonical_role_key, compile_policy, format_assumed_role_user_arn, validate_sts_session_name,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub(super) struct ValidatedAssumeRoleInput<'a> {
 }
 
 fn validate_session_fields(role_session_name: &str, policy_json: Option<&str>) -> Result<()> {
-    validate_session_name(role_session_name)?;
+    validate_sts_session_name(role_session_name)?;
     if let Some(policy_json) = policy_json {
         compile_policy(policy_json, PolicyKind::Session)?;
     }

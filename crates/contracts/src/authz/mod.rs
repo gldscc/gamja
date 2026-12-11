@@ -29,6 +29,7 @@ pub use arn::{
     aws_wire_service, canonical_role_key, canonical_service, format_assumed_role_user_arn,
     match_arn, normalize_account_to_namespace, parse_arn, parse_s3_arn,
 };
+pub use arn_validate::validate_sts_session_name;
 pub use builtin::{BuiltinPeerPolicySpec, PEER_POLICIES, peer_policy_for_role_name};
 pub use compile::{compile_policy, lint_policy};
 pub use condition::{

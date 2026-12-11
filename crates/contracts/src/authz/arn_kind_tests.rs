@@ -24,6 +24,32 @@ fn iam_user_kind_builds_canonical_and_wire_and_round_trips_both_partitions() {
 }
 
 #[test]
+fn sts_session_names_and_rendered_role_sessions_use_canonical_segment_validation() {
+    use super::{format_assumed_role_user_arn, validate_sts_session_name};
+
+    let role = "arn:aws:iam::000000000000:role/path/reader";
+    for name in [".", "..", "a//b", "a/../b", "a/./b", ""] {
+        let canonical = Arn::sts_assumed_role("root", "path/reader", name).to_gamja_arn();
+        assert!(parse_arn(&canonical).is_err(), "{name:?}");
+        assert!(validate_sts_session_name(name).is_err(), "{name:?}");
+        assert!(
+            format_assumed_role_user_arn(role, name).is_err(),
+            "{name:?}"
+        );
+    }
+    for name in ["ab", "a..b", "_+=,.@-", &"s".repeat(64)] {
+        validate_sts_session_name(name).unwrap();
+        let canonical = Arn::sts_assumed_role("root", "path/reader", name).to_gamja_arn();
+        let wire = format_assumed_role_user_arn(role, name).unwrap();
+        assert_eq!(parse_arn(&wire).unwrap().to_gamja_arn(), canonical);
+    }
+    // General role-session ARN formatting also supports non-credential principals;
+    // short subject identifiers are valid ARNs but not AWS STS RoleSessionNames.
+    assert!(format_assumed_role_user_arn(role, "s").is_ok());
+    assert!(validate_sts_session_name("s").is_err());
+}
+
+#[test]
 fn event_source_mapping_kind_builds_canonical_and_wire_and_rejects_malformed() {
     let arn = Arn::function_event_source_mapping("us-east-1", "team-a", "1f2e-3d4c_5");
     assert_eq!(

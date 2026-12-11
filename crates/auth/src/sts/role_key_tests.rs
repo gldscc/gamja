@@ -215,6 +215,141 @@ fn signing_identity_is_independent_of_validated_wire_presentation() {
 }
 
 #[tokio::test]
+async fn issuance_and_both_caller_identity_accessors_share_sts_validation() {
+    use crate::{
+        identity::{Identity, IdentityProvider},
+        sts::{Issued, token::CREDENTIAL_PREFIX},
+    };
+    use contracts::authz::parse_arn;
+
+    let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
+    seed_lambda_role(&auth);
+    let max_name = "s".repeat(64);
+    let oversized_name = "s".repeat(65);
+    let role = ROLE_SPELLINGS[0];
+    let direct_issued = |role: &str, name: &str| Issued {
+        identity: Identity {
+            provider: IdentityProvider::Local,
+            issuer: "lambda.amazonaws.com".into(),
+            subject: "test-subject".into(),
+            ..Identity::default()
+        },
+        role_arn: role.into(),
+        wire_role: None,
+        principal_id: None,
+        session_name: name.into(),
+        expires: crate::now().unwrap() + 900,
+        revoked: false,
+        inline_policy_json: None,
+        session_policy_json: None,
+        chain_depth: 0,
+        revocation_epoch: None,
+        email_verified: None,
+    };
+    for (name, valid) in [
+        ("ab", true),
+        ("a_+=,.@-9", true),
+        ("a..b", true),
+        (max_name.as_str(), true),
+        ("", false),
+        (".", false),
+        ("..", false),
+        ("a/../b", false),
+        ("a//b", false),
+        ("a/.", false),
+        ("a/b", false),
+        ("a", false),
+        ("bad name", false),
+        ("bad\nname", false),
+        (oversized_name.as_str(), false),
+    ] {
+        let canonical = format!("arn:gamja:sts::root:assumed-role/lambda-exec/{name}");
+        let wire = format!("arn:aws:sts::000000000000:assumed-role/lambda-exec/{name}");
+        let cached = signing_session(CANONICAL_ROLE, Some(name), Some(&wire));
+        assert_eq!(cached.caller_arn().is_ok(), valid, "{name:?}");
+        assert_eq!(cached.caller_identity_wire_arn().is_ok(), valid, "{name:?}");
+
+        let before = auth
+            .records
+            .list(CREDENTIAL_PREFIX, None, 128)
+            .unwrap()
+            .keys;
+        let issued = auth
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: role,
+                    role_session_name: name,
+                    duration_seconds: Some(900),
+                    ..AssumeRoleRequest::default()
+                },
+            )
+            .await;
+        if valid {
+            let issued = issued.unwrap();
+            assert_eq!(issued.assumed_role_arn, wire);
+            let session = auth
+                .signing_session(&issued.credentials.access_key_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session.caller_arn().unwrap(), canonical);
+            assert_eq!(session.caller_identity_wire_arn().unwrap(), wire);
+            assert_eq!(parse_arn(&wire).unwrap().to_gamja_arn(), canonical);
+        } else {
+            assert!(
+                matches!(issued, Err(model::Error::InvalidArgument(_))),
+                "{name:?}"
+            );
+            // The shared persistence boundary must independently reject invalid identity
+            // inputs, even if a caller bypasses its entry point preflight.
+            let direct = auth
+                .persist_issued_credentials(direct_issued(role, name))
+                .await;
+            assert!(
+                matches!(direct, Err(model::Error::InvalidArgument(_))),
+                "{name:?}"
+            );
+            assert_eq!(
+                auth.records
+                    .list(CREDENTIAL_PREFIX, None, 128)
+                    .unwrap()
+                    .keys,
+                before
+            );
+        }
+    }
+
+    // Name and IAM role validate individually, but the complete session ARN exceeds
+    // the canonical parser limit. Neither accessor nor persistence may accept it.
+    let huge_role_name = "r".repeat(4050);
+    let huge_role = format!("arn:gamja:iam::root:role/{huge_role_name}");
+    let huge_session = format!("arn:gamja:sts::root:assumed-role/{huge_role_name}/{max_name}");
+    assert!(parse_arn(&huge_role).is_ok());
+    assert!(contracts::authz::validate_sts_session_name(&max_name).is_ok());
+    assert!(parse_arn(&huge_session).is_err());
+    let cached = signing_session(&huge_role, Some(&max_name), Some(&huge_session));
+    assert!(cached.caller_arn().is_err());
+    assert!(cached.caller_identity_wire_arn().is_err());
+    let before = auth
+        .records
+        .list(CREDENTIAL_PREFIX, None, 128)
+        .unwrap()
+        .keys;
+    let direct = auth
+        .persist_issued_credentials(direct_issued(&huge_role, &max_name))
+        .await;
+    assert!(matches!(direct, Err(model::Error::InvalidArgument(_))));
+    assert_eq!(
+        auth.records
+            .list(CREDENTIAL_PREFIX, None, 128)
+            .unwrap()
+            .keys,
+        before
+    );
+}
+
+#[tokio::test]
 async fn role_invalidation_evicts_sessions_issued_from_all_four_role_arn_spellings() {
     let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
     seed_lambda_role(&auth);

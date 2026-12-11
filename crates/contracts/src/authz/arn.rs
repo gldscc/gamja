@@ -394,13 +394,15 @@ pub fn format_assumed_role_user_arn(
             "expected IAM role/<name> ARN".into(),
         ));
     };
-    Ok(format!(
+    let wire = format!(
         "arn:{}:sts::{}:assumed-role/{}/{}",
         parsed.partition.as_str(),
         parsed.account,
         role_name,
         session_name
-    ))
+    );
+    parse_arn(&wire)?;
+    Ok(wire)
 }
 
 /// Split an ARN string into its 6 `:`-delimited components (`arn:partition:service:region:account:resource`).
