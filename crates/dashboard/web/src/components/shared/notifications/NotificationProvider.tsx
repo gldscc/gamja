@@ -32,8 +32,6 @@ const NotificationContext = React.createContext<NotificationContextValue | null>
 let nextId = 0;
 const newId = () => `notify-${++nextId}`;
 
-const VISIBILITY_THRESHOLDS = [0, 0.25, 0.5, 0.75, 1];
-
 function revealCardInList(list: HTMLElement, card: HTMLElement) {
   if (list.scrollHeight <= list.clientHeight) {
     return;
@@ -52,13 +50,11 @@ function revealCardInList(list: HTMLElement, card: HTMLElement) {
   }
 }
 
-function isCardVisibleInList(entry: IntersectionObserverEntry): boolean {
-  if (!entry.isIntersecting) return false;
-  const cardHeight = entry.boundingClientRect.height;
-  const rootHeight = entry.rootBounds?.height ?? 0;
-  if (cardHeight <= 0 || rootHeight <= 0) return true;
-  const requiredHeight = Math.min(cardHeight, rootHeight) * 0.5;
-  return entry.intersectionRect.height >= requiredHeight;
+function isCardVisibleInList(card: DOMRect, viewport: DOMRect): boolean {
+  const visibleHeight = Math.min(card.bottom, viewport.bottom) - Math.max(card.top, viewport.top);
+  return viewport.height > 0
+    ? visibleHeight >= Math.min(card.height, viewport.height) * 0.5
+    : card.height === 0;
 }
 
 /**
@@ -129,58 +125,45 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
   // Pause countdowns for notifications scrolled outside the bounded list viewport so
   // transient feedback never expires unseen while the user reads another notice.
-  React.useEffect(() => {
-    const activeIds = new Set(items.map((item) => item.id));
-    setHiddenIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (activeIds.has(id)) {
-          next.add(id);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-
+  React.useLayoutEffect(() => {
     const listEl = listRef.current;
-    if (!hasNotifications || !listEl || typeof IntersectionObserver === 'undefined') {
+    if (!listEl) {
+      setHiddenIds((prev) => (prev.size ? new Set() : prev));
       return undefined;
     }
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setHiddenIds((prev) => {
-          let next: Set<string> | null = null;
-          for (const entry of entries) {
-            const id = (entry.target as HTMLElement).dataset.notifyId;
-            if (!id) continue;
-            const shouldHide = !isCardVisibleInList(entry);
-            const wasHidden = (next ?? prev).has(id);
-            if (shouldHide !== wasHidden) {
-              next ??= new Set(prev);
-              if (shouldHide) {
-                next.add(id);
-              } else {
-                next.delete(id);
-              }
-            }
-          }
-          return next ?? prev;
-        });
-      },
-      { root: listEl, threshold: VISIBILITY_THRESHOLDS },
+    const cards = Array.from(listEl.children).filter(
+      (child): child is HTMLElement => child instanceof HTMLElement && Boolean(child.dataset.notifyId),
     );
-
-    for (const child of Array.from(listEl.children)) {
-      if (child instanceof HTMLElement && child.dataset.notifyId) {
-        observer.observe(child);
+    // A fixed intersection-ratio threshold cannot represent half of the list height
+    // for oversized cards. Measure the vertical overlap directly on every scroll
+    // or size change; the stack is bounded and has no vertical entrance transform.
+    const updateVisibility = () => {
+      const viewport = listEl.getBoundingClientRect();
+      const next = new Set<string>();
+      for (const card of cards) {
+        if (!isCardVisibleInList(card.getBoundingClientRect(), viewport)) {
+          next.add(card.dataset.notifyId!);
+        }
       }
-    }
+      setHiddenIds((prev) =>
+        prev.size === next.size && Array.from(next).every((id) => prev.has(id)) ? prev : next,
+      );
+    };
 
-    return () => observer.disconnect();
-  }, [items, hasNotifications]);
+    const observer = new ResizeObserver(updateVisibility);
+    observer.observe(listEl);
+    for (const card of cards) {
+      observer.observe(card);
+    }
+    listEl.addEventListener('scroll', updateVisibility, { passive: true });
+    updateVisibility();
+
+    return () => {
+      observer.disconnect();
+      listEl.removeEventListener('scroll', updateVisibility);
+    };
+  }, [items, footprint]);
 
   return (
     <NotificationContext.Provider value={value}>

@@ -432,11 +432,57 @@ createRoot(document.getElementById('root')).render(
   };
 }
 
+function spawnChrome(userDataDir: string): ChildProcess {
+  return spawn(
+    findChromiumBinary(),
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-breakpad',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-extensions',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ],
+    // Give this disposable browser and its helpers a test-owned process group.
+    { detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+}
+
+async function reapChromeProfile(
+  userDataDir: string,
+  chrome: ChildProcess | undefined,
+  closed: Promise<void> | undefined,
+): Promise<void> {
+  const pid = chrome?.pid;
+  if (pid !== undefined) {
+    // Stop the entire test-owned group, not just Chrome's parent process.
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (err) {
+      // A group that already exited needs no signal; all other failures are fatal.
+      if (!(err instanceof Error && 'code' in err && err.code === 'ESRCH')) {
+        throw err;
+      }
+    }
+  }
+  // Even an asynchronous spawn failure emits close; a synchronous one never started a process.
+  await closed;
+  rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 class HeadlessChromeSession {
-  private readonly chrome: ChildProcess;
-  private readonly closed: Promise<void>;
-  private readonly ws: WebSocket;
-  private readonly userDataDir: string;
+  private chrome?: ChildProcess;
+  private closed?: Promise<void>;
+  private ws?: WebSocket;
+  private readonly stopped = new AbortController();
   private sessionId = '';
   private nextCommandId = 1;
   private readonly pending = new Map<
@@ -446,17 +492,9 @@ class HeadlessChromeSession {
   private readonly eventListeners = new Map<string, Array<(params: unknown) => void>>();
   private readonly pageErrors: string[] = [];
 
-  private constructor(
-    chrome: ChildProcess,
-    closed: Promise<void>,
-    ws: WebSocket,
-    userDataDir: string,
-  ) {
-    this.chrome = chrome;
-    this.closed = closed;
-    this.ws = ws;
-    this.userDataDir = userDataDir;
+  private constructor(private readonly userDataDir: string) {}
 
+  private listen(ws: WebSocket) {
     ws.addEventListener('message', (event) => {
       const payload = JSON.parse(String(event.data)) as {
         id?: number;
@@ -492,37 +530,60 @@ class HeadlessChromeSession {
         }
       }
     });
+    const disconnected = () => {
+      const error = new Error('Chrome DevTools WebSocket disconnected');
+      this.stopped.abort(error);
+      this.rejectPending(error);
+    };
+    ws.addEventListener('close', disconnected);
+    ws.addEventListener('error', disconnected);
   }
 
-  static async launch(url: string): Promise<HeadlessChromeSession> {
-    const binary = findChromiumBinary();
-    const userDataDir = mkdtempSync(join(tmpdir(), 'gamja-dock-chrome-'));
-    const chrome = spawn(
-      binary,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-breakpad',
-        '--disable-background-timer-throttling',
-        '--disable-renderer-backgrounding',
-        '--disable-extensions',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--remote-debugging-port=0',
-        `--user-data-dir=${userDataDir}`,
-        'about:blank',
-      ],
-      // Give this disposable browser and its helpers a test-owned process group.
-      { detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
+  static async launch(
+    url: string,
+    startChrome = spawnChrome,
+    timeoutMs = 25_000,
+  ): Promise<HeadlessChromeSession> {
+    // Own the profile, process and socket before any asynchronous startup step.
+    const session = new HeadlessChromeSession(mkdtempSync(join(tmpdir(), 'gamja-dock-chrome-')));
+    const signal = session.stopped.signal;
+    const timer = setTimeout(
+      () => session.stopped.abort(new Error('Timed out starting Chrome browser session')),
+      timeoutMs,
     );
+    try {
+      const stopped = new Promise<never>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      await Promise.race([session.start(url, startChrome), stopped]);
+      return session;
+    } catch (err) {
+      const pageErrorText = session.pageErrors.length
+        ? `\nBrowser exceptions:\n${session.pageErrors.join('\n')}`
+        : '';
+      const startupError = new Error(`${err instanceof Error ? err.message : String(err)}${pageErrorText}`, {
+        cause: err,
+      });
+      try {
+        await session.close();
+      } catch (cleanupError) {
+        throw new AggregateError([startupError, cleanupError], 'Chrome startup and cleanup failed');
+      }
+      throw startupError;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async start(url: string, startChrome: typeof spawnChrome): Promise<void> {
+    const chrome = startChrome(this.userDataDir);
+    this.chrome = chrome;
     // Observe close from spawn: unlike exit, it also waits for the stdio pipes to close.
-    const closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
+    this.closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
 
     const wsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let stderrText = '';
+      let endpointFound = false;
       const timer = setTimeout(() => {
         rejectUrl(new Error(`Timed out waiting for Chrome DevTools endpoint.\n${stderrText}`));
       }, 15_000);
@@ -536,45 +597,53 @@ class HeadlessChromeSession {
         rejectUrl(new Error(`Chrome exited prematurely (code ${String(code)}).\n${stderrText}`));
       });
       chrome.stderr?.on('data', (chunk) => {
+        if (endpointFound) return;
         stderrText += chunk.toString('utf8');
         const match = stderrText.match(/DevTools listening on (ws:\/\/[^\s]+)/);
         if (match?.[1]) {
+          endpointFound = true;
           clearTimeout(timer);
           resolveUrl(match[1]);
         }
       });
     });
 
-    const ws = await new Promise<WebSocket>((resolveWs, rejectWs) => {
-      const socket = new WebSocket(wsUrl);
-      socket.addEventListener('open', () => resolveWs(socket), { once: true });
-      socket.addEventListener(
+    this.stopped.signal.throwIfAborted();
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+    await new Promise<void>((resolveWs, rejectWs) => {
+      ws.addEventListener('open', () => resolveWs(), { once: true });
+      ws.addEventListener(
         'error',
         () => rejectWs(new Error(`Failed to open Chrome DevTools WebSocket at ${wsUrl}`)),
         { once: true },
       );
+      ws.addEventListener('close', () => rejectWs(new Error('Chrome DevTools WebSocket closed before opening')), {
+        once: true,
+      });
     });
+    this.stopped.signal.throwIfAborted();
+    this.listen(ws);
 
-    const session = new HeadlessChromeSession(chrome, closed, ws, userDataDir);
-    const { targetId } = (await session.send('Target.createTarget', { url: 'about:blank' })) as {
+    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as {
       targetId: string;
     };
-    const { sessionId } = (await session.send('Target.attachToTarget', {
+    const { sessionId } = (await this.send('Target.attachToTarget', {
       targetId,
       flatten: true,
     })) as { sessionId: string };
-    session.sessionId = sessionId;
+    this.sessionId = sessionId;
 
-    await session.sendToPage('Page.enable');
-    await session.sendToPage('Runtime.enable');
-    await session.setViewport(1280, 800);
+    await this.sendToPage('Page.enable');
+    await this.sendToPage('Runtime.enable');
+    await this.setViewport(1280, 800);
 
-    const loaded = session.waitForEvent('Page.loadEventFired', 20_000);
-    await session.sendToPage('Page.navigate', { url });
-    await loaded;
+    await Promise.all([
+      this.waitForEvent('Page.loadEventFired', 20_000),
+      this.sendToPage('Page.navigate', { url }),
+    ]);
 
-    try {
-      await session.evaluate(`
+    await this.evaluate(`
         new Promise((resolve, reject) => {
           const started = Date.now();
           const check = () => {
@@ -590,32 +659,35 @@ class HeadlessChromeSession {
           };
           check();
         })
-      `);
-    } catch (err) {
-      const pageErrorText = session.pageErrors.length
-        ? `\nBrowser exceptions:\n${session.pageErrors.join('\n')}`
-        : '';
-      await session.close();
-      throw new Error(`${err instanceof Error ? err.message : String(err)}${pageErrorText}`);
-    }
-
-    return session;
+    `);
   }
 
   private waitForEvent(method: string, timeoutMs: number): Promise<unknown> {
+    const signal = this.stopped.signal;
+    signal.throwIfAborted();
     return new Promise((resolveEvent, rejectEvent) => {
       const timer = setTimeout(() => {
+        cleanup();
         rejectEvent(new Error(`Timed out waiting for CDP event ${method}`));
       }, timeoutMs);
       const list = this.eventListeners.get(method) ?? [];
-      const handler = (params: unknown) => {
+      const cleanup = () => {
         clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
         const remaining = (this.eventListeners.get(method) ?? []).filter((fn) => fn !== handler);
         this.eventListeners.set(method, remaining);
+      };
+      const abort = () => {
+        cleanup();
+        rejectEvent(signal.reason);
+      };
+      const handler = (params: unknown) => {
+        cleanup();
         resolveEvent(params);
       };
       list.push(handler);
       this.eventListeners.set(method, list);
+      signal.addEventListener('abort', abort, { once: true });
     });
   }
 
@@ -624,6 +696,10 @@ class HeadlessChromeSession {
     params: Record<string, unknown> = {},
     sessionId?: string,
   ): Promise<unknown> {
+    const ws = this.ws;
+    if (this.stopped.signal.aborted || ws?.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Chrome DevTools WebSocket is not open'));
+    }
     const id = this.nextCommandId++;
     const body: Record<string, unknown> = { id, method, params };
     if (sessionId) {
@@ -631,7 +707,12 @@ class HeadlessChromeSession {
     }
     return new Promise((resolveCmd, rejectCmd) => {
       this.pending.set(id, { resolve: resolveCmd, reject: rejectCmd });
-      this.ws.send(JSON.stringify(body));
+      try {
+        ws.send(JSON.stringify(body));
+      } catch (err) {
+        this.pending.delete(id);
+        rejectCmd(err);
+      }
     });
   }
 
@@ -666,31 +747,24 @@ class HeadlessChromeSession {
     return result.result?.value as T;
   }
 
-  async close(): Promise<void> {
+  private rejectPending(error: Error) {
     for (const waiter of this.pending.values()) {
-      waiter.reject(new Error('Chrome session closed'));
+      waiter.reject(error);
     }
     this.pending.clear();
-    if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
-      this.ws.close();
-    }
-    const pid = this.chrome.pid;
-    if (pid === undefined) {
-      throw new Error('Chrome process group was not started');
-    }
-    // No profile state needs to survive this test. Stop the entire group, not just
-    // Chrome's parent process, so helpers cannot keep writing during removal.
+  }
+
+  async close(): Promise<void> {
+    const error = new Error('Chrome session closed');
+    this.stopped.abort(error);
+    this.rejectPending(error);
     try {
-      process.kill(-pid, 'SIGKILL');
-    } catch (err) {
-      // A group that already exited needs no signal; all other failures are fatal.
-      if (!(err instanceof Error && 'code' in err && err.code === 'ESRCH')) {
-        throw err;
+      if (this.ws?.readyState === WebSocket.OPEN || this.ws?.readyState === WebSocket.CONNECTING) {
+        this.ws.close();
       }
+    } finally {
+      await reapChromeProfile(this.userDataDir, this.chrome, this.closed);
     }
-    await this.closed;
-    // Allow bounded retries for filesystem activity already in flight at shutdown.
-    rmSync(this.userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
@@ -735,6 +809,101 @@ function expectPanelControlsUsable(snapshot: LayoutSnapshot, label: string) {
   }
 }
 
+async function expectFailedLaunch(options: {
+  startChrome: typeof spawnChrome;
+  error: RegExp;
+  timeout?: number;
+  url?: string;
+  expectGroupGone?: boolean;
+}) {
+  let profile: string | undefined;
+  let chrome: ChildProcess | undefined;
+  let closed: Promise<void> | undefined;
+  let didClose = false;
+  const trackedSpawn = (userDataDir: string) => {
+    profile = userDataDir;
+    const child = options.startChrome(userDataDir);
+    chrome = child;
+    closed = new Promise<void>((resolveClose) => {
+      child.once('close', () => {
+        didClose = true;
+        resolveClose();
+      });
+    });
+    return child;
+  };
+  try {
+    await expect(
+      HeadlessChromeSession.launch(options.url ?? 'about:blank', trackedSpawn, options.timeout),
+    ).rejects.toThrow(options.error);
+    expect(profile).toBeDefined();
+    if (chrome) expect(didClose).toBe(true);
+    if (options.expectGroupGone) {
+      expect(chrome?.pid).toBeDefined();
+      expect(() => process.kill(-chrome!.pid!, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    }
+    expect(existsSync(profile!)).toBe(false);
+  } finally {
+    // Verify cleanup before repairing a failed fixture; use the same teardown path.
+    if (profile && (existsSync(profile) || (chrome && !didClose))) {
+      await reapChromeProfile(profile, chrome, closed);
+    }
+  }
+}
+
+describe('Chrome browser harness startup cleanup', () => {
+  it.each([
+    ['endpoint timeout', '', 500, /Timed out starting Chrome browser session/],
+    ['invalid endpoint', 'ws://[invalid', 5_000, /WebSocket|URL/i],
+    ['connection failure', 'ws://127.0.0.1:0/devtools/browser/test', 5_000, /Failed to open Chrome DevTools WebSocket/],
+  ] as const)(
+    'reaps the test-owned group and removes its profile on %s',
+    async (_label, endpoint, timeout, error) => {
+      await expectFailedLaunch({
+        startChrome: () => {
+          // A real detached child, with a bounded lifetime even if the harness regresses.
+          const script = endpoint
+            ? `console.error('DevTools listening on ${endpoint}'); setTimeout(() => {}, 10_000);`
+            : 'setTimeout(() => {}, 10_000);';
+          return spawn(process.execPath, ['-e', script], {
+            detached: true,
+            stdio: ['ignore', 'ignore', 'pipe'],
+          });
+        },
+        error,
+        timeout,
+        expectGroupGone: true,
+      });
+    },
+    10_000,
+  );
+
+  it('removes the profile even when spawning Chrome fails', async () => {
+    await expectFailedLaunch({
+      startChrome: (profile) => spawn(join(profile, 'missing-chromium'), [], {
+        detached: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }),
+      error: /ENOENT/,
+    });
+  });
+
+  it('removes the profile when process creation throws synchronously', async () => {
+    await expectFailedLaunch({
+      startChrome: () => { throw new Error('Process creation failed'); },
+      error: /Process creation failed/,
+    });
+  });
+
+  it('reaps Chrome and removes its profile when CDP navigation rejects after attachment', async () => {
+    await expectFailedLaunch({
+      startChrome: spawnChrome,
+      url: 'not a valid URL',
+      error: /Cannot navigate to invalid URL/,
+    });
+  }, 30_000);
+});
+
 describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
   let server: ViteDevServer;
   let browser: HeadlessChromeSession;
@@ -763,11 +932,14 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
       throw new Error('Vite test server failed to bind a local URL');
     }
     browser = await HeadlessChromeSession.launch(`${resolvedUrl.replace(/\/$/, '')}${HARNESS_HTML_PATH}`);
-  }, 30_000);
+  }, 40_000);
 
   afterAll(async () => {
-    await browser?.close();
-    await server?.close();
+    try {
+      await browser?.close();
+    } finally {
+      await server?.close();
+    }
   });
 
   it.each([
@@ -936,6 +1108,89 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
     },
     20_000,
   );
+
+  it('pauses and resumes a partially scrolled detailed transient card at the actual visibility boundary', async () => {
+    await browser.setViewport(900, 420);
+    await browser.evaluate('window.__dockHarness.reset(true)');
+    await browser.evaluate(`(async () => {
+      await window.__dockHarness.notify({ tone: 'info', title: 'Earlier notice', persist: true });
+      await window.__dockHarness.notify({
+        tone: 'error',
+        title: 'Cluster update could not complete: verify that the services are running and reachable',
+        detail: 'The service is busy or temporarily unavailable while quorum re-elects a leader. ' +
+          'Review the service health and retry after recovery completes.',
+      });
+      await window.__dockHarness.notify({
+        tone: 'info',
+        title: 'Later notice',
+        detail: 'A separate maintenance operation is pending while the cluster recovers. Review this notice for details.',
+        persist: true,
+      });
+    })()`);
+
+    const measure = async () => {
+      const snapshot = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
+      const list = snapshot.dock.listRect;
+      const card = snapshot.dock.cards.find((c) => c.title.startsWith('Cluster update could not complete'));
+      expect(list).not.toBeNull();
+      expect(card).toBeDefined();
+      if (!list || !card) throw new Error('Detailed transient notification and scrolling list must be mounted');
+      const overlap = Math.max(0, Math.min(card.rect.bottom, list.bottom) - Math.max(card.rect.top, list.top));
+      return {
+        card,
+        list,
+        overlap,
+        requiredHeight: Math.min(card.rect.height, list.height) / 2,
+        scrollTop: snapshot.dock.listScrollTop,
+      };
+    };
+    const initial = await measure();
+    expect(initial.card.rect.height).toBeGreaterThan(initial.list.height);
+
+    // Clip the top of the card to just either side of half the viewport, without
+    // crossing any of the old 25%-spaced intersection-ratio thresholds.
+    const bottom = initial.scrollTop + initial.card.rect.bottom - initial.list.top;
+    const scrollToOverlap = async (height: number) => {
+      await browser.evaluate(`window.__dockHarness.scrollNotifications(${Math.round(bottom - height)})`);
+      return measure();
+    };
+    const visible = await scrollToOverlap(initial.requiredHeight + 3);
+    expect(visible.overlap).toBeGreaterThan(visible.requiredHeight);
+    expect(visible.overlap).toBeLessThan(visible.list.height);
+    expect(visible.card.visibleAttr).toBe('true');
+    expect(visible.card.timerPlayState).toBe('running');
+
+    const hidden = await scrollToOverlap(initial.requiredHeight - 3);
+    expect(hidden.overlap).toBeGreaterThan(0);
+    expect(hidden.overlap).toBeLessThan(hidden.requiredHeight);
+    expect(Math.floor(4 * hidden.overlap / hidden.card.rect.height)).toBe(
+      Math.floor(4 * visible.overlap / visible.card.rect.height),
+    );
+    expect(hidden.card.visibleAttr).toBe('false');
+    expect(hidden.card.timerPlayState).toBe('paused');
+
+    const resumed = await scrollToOverlap(initial.requiredHeight + 3);
+    expect(resumed.overlap).toBeGreaterThan(resumed.requiredHeight);
+    expect(resumed.card.visibleAttr).toBe('true');
+    expect(resumed.card.timerPlayState).toBe('running');
+
+    // Changing only the list height moves the visibility boundary, even when
+    // the card's partial intersection and scroll position remain unchanged.
+    await browser.setViewport(900, 480);
+    const resized = await measure();
+    expect(resized.scrollTop).toBe(resumed.scrollTop);
+    expect(resized.overlap).toBeCloseTo(resumed.overlap, 0);
+    expect(resized.overlap).toBeLessThan(resized.requiredHeight);
+    expect(resized.card.visibleAttr).toBe('false');
+    expect(resized.card.timerPlayState).toBe('paused');
+
+    await browser.setViewport(900, 420);
+    const restored = await measure();
+    expect(restored.scrollTop).toBe(resumed.scrollTop);
+    expect(restored.overlap).toBeGreaterThan(restored.requiredHeight);
+    expect(restored.card.visibleAttr).toBe('true');
+    expect(restored.card.timerPlayState).toBe('running');
+  }, 20_000);
 
   it.each([
     [1024, 480],

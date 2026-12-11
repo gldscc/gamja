@@ -43,6 +43,7 @@ declare module 'node:path' {
 
 declare const __dirname: string;
 declare const process: {
+  execPath: string;
   env: Record<string, string | undefined>;
-  kill(pid: number, signal: string): void;
+  kill(pid: number, signal: string | number): void;
 };
