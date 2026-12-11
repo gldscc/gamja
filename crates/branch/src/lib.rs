@@ -20,7 +20,7 @@ pub use change_index::{
     DEFAULT_PRUNE_BATCH, HistoryMaintenanceGuard, HistoryMaintenanceLock, MAX_CHANGE_SCAN_LIMIT,
     PruneOwner, PrunePlan, backfill_history_index, backfill_history_index_step,
     backfill_history_index_step_with, backfill_history_index_with, branch_history_index_pending,
-    changed_since, changed_since_counted, history_maintenance_lock,
+    changed_since, changed_since_counted, commit_backfill_ops_with, history_maintenance_lock,
     is_branch_history_index_pending, is_history_index_ready, is_rdb_owned_history_key,
     min_active_pin_generation, min_retained_history_generation, min_retained_timestamp_generation,
     needs_history_index_backfill, plan_backfill_step, plan_prune_history_batch,

@@ -1,5 +1,6 @@
 //! Trusted embedded-owner publication. No cross-service transaction or durability shortcut.
 use crate::{MetadataStore, format::*};
+use contracts::branch_cow::HistoryChangeKind;
 use model::*;
 
 pub enum NativeCommit {
@@ -364,6 +365,7 @@ impl NativeObjectTarget<'_> {
                             self.dataset,
                             self.key,
                             Some(raw),
+                            HistoryChangeKind::Put,
                         )?)
                     } else {
                         None
@@ -376,6 +378,7 @@ impl NativeObjectTarget<'_> {
                             self.dataset,
                             self.key,
                             None,
+                            HistoryChangeKind::Put,
                         )?)
                     } else {
                         None

@@ -1,3 +1,5 @@
+mod object_history_index;
+
 use super::*;
 use crate::{
     Pool,

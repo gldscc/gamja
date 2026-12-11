@@ -1,6 +1,7 @@
 use crate::MetadataStore;
 use crate::format::*;
 use contracts::MetadataPort;
+use contracts::branch_cow::HistoryChangeKind;
 use model::*;
 impl MetadataPort for MetadataStore {
     fn decision_outbox(&self) -> &dyn contracts::DecisionOutbox {
@@ -245,6 +246,7 @@ impl MetadataStore {
                         request.dataset_id,
                         &request.key,
                         Some(raw),
+                        HistoryChangeKind::Put,
                     )?)
                 } else {
                     None
@@ -257,6 +259,7 @@ impl MetadataStore {
                         request.dataset_id,
                         &request.key,
                         None,
+                        HistoryChangeKind::Put,
                     )?)
                 } else {
                     None

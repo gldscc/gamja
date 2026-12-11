@@ -3,7 +3,10 @@ use crate::{
     NativeCommit,
     cow::{arm_next_history_stage_failure, disarm_history_stage_failure},
 };
-use contracts::branch_cow::{BRANCH_HIST_PREFIX, BRANCH_PIN_PREFIX, branch_obj_key};
+use contracts::branch_cow::{
+    BRANCH_HIST_PREFIX, BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, HIST_GEN, HistoryChangeKind,
+    branch_hist_gen_key, branch_obj_key,
+};
 use std::thread;
 
 fn seed_branch_pin(store: &MetadataStore, generation: u64, branch_id: &str) {
@@ -47,6 +50,18 @@ fn hist_entries_for_object(store: &MetadataStore, ds: DatasetId, key: &str) -> V
         cursor = Some(next);
     }
     out
+}
+
+fn assert_no_history(store: &MetadataStore) -> Result<()> {
+    let snap = store.database.raw_store().snapshot()?;
+    assert!(
+        snap.scan_prefix(BRANCH_HIST_PREFIX, None, 1)?
+            .entries
+            .is_empty()
+    );
+    assert!(snap.scan_prefix(HIST_GEN, None, 1)?.entries.is_empty());
+    assert!(snap.get(BRANCH_MAIN_LAST_GEN)?.is_none());
+    Ok(())
 }
 
 fn pub_req(ds: u64, key: &str, tag: &[u8]) -> PublicationRequest {
@@ -96,7 +111,7 @@ fn cow_history_failure_at_publication_boundary_aborts_atomically() -> Result<()>
     disarm_history_stage_failure();
     assert!(matches!(err, Error::Io(_)));
     assert_eq!(store.head(ds, "k1")?, orig_k1);
-    assert!(hist_entries_for_object(&store, ds, "k1").is_empty());
+    assert_no_history(&store)?;
 
     // 2. `commit_publication` (idempotent publication) fails at history boundary -> main unchanged & op not committed.
     let preq = pub_req(10, "k1", b"pub-req-1");
@@ -113,7 +128,7 @@ fn cow_history_failure_at_publication_boundary_aborts_atomically() -> Result<()>
         store.decision(ds, reserved.operation_id)?,
         OperationDecision::Pending(reserved.clone())
     );
-    assert!(hist_entries_for_object(&store, ds, "k1").is_empty());
+    assert_no_history(&store)?;
 
     // 3. `commit_native_object` fails at history boundary -> main unchanged.
     let r_native = PreparedReceipt {
@@ -132,7 +147,7 @@ fn cow_history_failure_at_publication_boundary_aborts_atomically() -> Result<()>
     disarm_history_stage_failure();
     assert!(matches!(err, Error::Io(_)));
     assert_eq!(store.head(ds, "k1")?, orig_k1);
-    assert!(hist_entries_for_object(&store, ds, "k1").is_empty());
+    assert_no_history(&store)?;
 
     // 4. `delete_object` fails at history boundary -> main unchanged.
     arm_next_history_stage_failure();
@@ -142,7 +157,7 @@ fn cow_history_failure_at_publication_boundary_aborts_atomically() -> Result<()>
     disarm_history_stage_failure();
     assert!(matches!(err, Error::Io(_)));
     assert_eq!(store.head(ds, "k1")?, orig_k1);
-    assert!(hist_entries_for_object(&store, ds, "k1").is_empty());
+    assert_no_history(&store)?;
 
     // 5. `rename_object` fails at history boundary -> neither source nor destination mutated.
     arm_next_history_stage_failure();
@@ -153,8 +168,7 @@ fn cow_history_failure_at_publication_boundary_aborts_atomically() -> Result<()>
     assert!(matches!(err, Error::Io(_)));
     assert_eq!(store.head(ds, "k1")?, orig_k1);
     assert_eq!(store.head(ds, "k2")?, orig_k2);
-    assert!(hist_entries_for_object(&store, ds, "k1").is_empty());
-    assert!(hist_entries_for_object(&store, ds, "k2").is_empty());
+    assert_no_history(&store)?;
 
     // After disarm, commit succeeds and records exact pre-image atomically.
     let committed = store.commit_publication(&preq, &reserved, &r_pub)?.object;
@@ -222,6 +236,36 @@ fn cow_history_delete_and_rename_preserve_exact_preimages() -> Result<()> {
         fresh_hist_after[1].1.len() > 1,
         "delete pre-image must contain the previous committed object receipt"
     );
+    drop(store);
+
+    // Reopen the durable store and verify both change kinds against their pre-image generations.
+    let reopened = open_store(&path)?;
+    let snap = reopened.database.raw_store().snapshot()?;
+    let expected = [
+        ("src", src_hist[0].0, HistoryChangeKind::Delete),
+        ("dst", dst_hist[0].0, HistoryChangeKind::Put),
+        ("dst", fresh_hist[0].0, HistoryChangeKind::Delete),
+        ("fresh", fresh_hist[0].0, HistoryChangeKind::Put),
+        ("fresh", fresh_hist_after[1].0, HistoryChangeKind::Delete),
+    ];
+    for (key, generation, kind) in expected {
+        let gen_key = branch_hist_gen_key(generation, &branch_obj_key(ds, key)?)?;
+        assert_eq!(
+            snap.get(&gen_key)?.as_deref(),
+            Some(kind.encode().as_slice())
+        );
+    }
+    assert_eq!(
+        snap.scan_prefix(HIST_GEN, None, 10)?.entries.len(),
+        expected.len()
+    );
+    assert_eq!(
+        snap.scan_prefix(BRANCH_HIST_PREFIX, None, 10)?
+            .entries
+            .len(),
+        expected.len()
+    );
+    assert!(matches!(reopened.head(ds, "fresh"), Err(Error::NotFound)));
     Ok(())
 }
 

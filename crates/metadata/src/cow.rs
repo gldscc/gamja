@@ -1,28 +1,35 @@
 //! Atomic COW branch pre-image capture inside authoritative [`MetadataStore`] write transactions.
 //!
 //! Single Source of Truth for object-layer `\x82branch_hist/`, `\x82branch_main/last_write_gen`,
-//! and `\x82branch_ts/` updates: every `MetadataStore` object mutation (put, prepared put,
+//! `\x82branch_hgen/`, and `\x82branch_ts/` updates: every `MetadataStore` object mutation (put, prepared put,
 //! clone, compose, idempotent publication, delete, rename, and checkpoint materialization)
 //! records the serialized previous `OBJECTS` entry in the exact same WAL/CoW transaction.
 
 use crate::{MetadataStore, format::OperationRecord};
 use contracts::branch_cow::{
-    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, branch_hist_key, branch_obj_key,
-    branch_ts_key, encode_live_overlay_value, encode_object_preimage_bytes,
+    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, HistoryChangeKind,
+    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_overlay_value,
+    encode_object_preimage_bytes,
 };
 use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
 
 /// Pre-mutation object state captured inside a serialized write transaction.
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectPreimage {
-    pub(crate) dataset: DatasetId,
-    pub(crate) key: String,
-    pub(crate) previous: Option<(PreparedReceipt, Vec<u8>)>,
+    dataset: DatasetId,
+    key: String,
+    previous: Option<(PreparedReceipt, Vec<u8>)>,
+    change: HistoryChangeKind,
 }
 
 impl ObjectPreimage {
     /// Decode the pre-mutation `(PreparedReceipt, application_metadata)` from a raw `OBJECTS` row.
-    pub(crate) fn from_raw(dataset: DatasetId, key: &str, raw: Option<&[u8]>) -> Result<Self> {
+    pub(crate) fn from_raw(
+        dataset: DatasetId,
+        key: &str,
+        raw: Option<&[u8]>,
+        change: HistoryChangeKind,
+    ) -> Result<Self> {
         let previous = match raw {
             None => None,
             Some(bytes) => {
@@ -35,6 +42,7 @@ impl ObjectPreimage {
             dataset,
             key: key.to_owned(),
             previous,
+            change,
         })
     }
 }
@@ -88,7 +96,7 @@ impl MetadataStore {
     /// transaction (`capture_cow = false`). If a branch pin or timestamp anchor exists — or
     /// appears concurrently before the overlay guard is acquired — upgrades to an exclusive
     /// native `volume::Transaction` (`capture_cow = true`) serialized with `BranchStore` so the
-    /// object mutation and its `\x82branch_hist/` pre-image commit atomically at one generation.
+    /// object mutation, history pre-image, and change index commit atomically at one generation.
     pub(crate) fn begin_object_mutation_tx(
         &self,
         dataset: DatasetId,
@@ -120,9 +128,6 @@ impl MetadataStore {
             if !has_branch_history_demand_raw(raw)? {
                 return Ok(());
             }
-            #[cfg(test)]
-            fault::check_injected_fault()?;
-
             let last_main_gen = match raw.get(BRANCH_MAIN_LAST_GEN)? {
                 Some(bytes) => {
                     if bytes.len() != 8 {
@@ -137,7 +142,7 @@ impl MetadataStore {
 
             for preimage in preimages {
                 let obj_key = branch_obj_key(preimage.dataset, &preimage.key)?;
-                let hist_key = branch_hist_key(&obj_key, write_gen, volume::tree::MAX_KEY_BYTES)?;
+                let (hist_key, gen_key) = branch_hist_pair_keys(&obj_key, write_gen)?;
                 let payload = encode_object_preimage_bytes(
                     preimage
                         .previous
@@ -146,6 +151,9 @@ impl MetadataStore {
                 )?;
                 let encoded = encode_live_overlay_value(&payload, volume::tree::MAX_VALUE_BYTES)?;
                 raw.put(&hist_key, &encoded)?;
+                raw.put(&gen_key, &preimage.change.encode())?;
+                #[cfg(test)]
+                fault::check_injected_fault()?;
             }
 
             let gen_bytes = write_gen.to_be_bytes();
@@ -163,12 +171,14 @@ pub(crate) use fault::{arm_next_history_stage_failure, disarm_history_stage_fail
 #[cfg(test)]
 mod fault {
     use model::{Error, Result};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::Cell;
 
-    static FAIL_NEXT_HISTORY_STAGE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static FAIL_NEXT_HISTORY_STAGE: Cell<bool> = const { Cell::new(false) };
+    }
 
     pub(super) fn check_injected_fault() -> Result<()> {
-        if FAIL_NEXT_HISTORY_STAGE.swap(false, Ordering::SeqCst) {
+        if FAIL_NEXT_HISTORY_STAGE.replace(false) {
             return Err(Error::Io(std::io::Error::other(
                 "injected COW history staging failure",
             )));
@@ -177,10 +187,10 @@ mod fault {
     }
 
     pub(crate) fn arm_next_history_stage_failure() {
-        FAIL_NEXT_HISTORY_STAGE.store(true, Ordering::SeqCst);
+        FAIL_NEXT_HISTORY_STAGE.set(true);
     }
 
     pub(crate) fn disarm_history_stage_failure() {
-        FAIL_NEXT_HISTORY_STAGE.store(false, Ordering::SeqCst);
+        FAIL_NEXT_HISTORY_STAGE.set(false);
     }
 }

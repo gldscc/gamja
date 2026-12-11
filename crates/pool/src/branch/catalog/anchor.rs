@@ -167,6 +167,7 @@ impl BranchStore {
             ),
         };
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
+        let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         drop(snap);
 
         let anchor = ShardSnapshotAnchor {
@@ -180,7 +181,7 @@ impl BranchStore {
             base_target_overlay_gen: 0,
             last_overlay_gen: 0,
         };
-        let ops = [
+        let mut ops = vec![
             OwnedKvOp::Put(anchor_key, anchor.encode().to_vec()),
             OwnedKvOp::Put(
                 keys::branch_pin_key(base_generation, &anchor_branch_id),
@@ -191,6 +192,12 @@ impl BranchStore {
                 base_generation.to_be_bytes().to_vec(),
             ),
         ];
+        if stamp_marker {
+            ops.push(OwnedKvOp::Put(
+                keys::HIST_GEN_MARKER.to_vec(),
+                keys::HIST_GEN_MARKER_VALUE.to_vec(),
+            ));
+        }
         let result = commit_branch_ops(&self.store, self.bridge(), &ops, true);
         if result.is_err() {
             self.pin_cache.note_pin_deleted();

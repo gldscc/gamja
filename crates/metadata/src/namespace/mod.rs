@@ -3,6 +3,7 @@ pub(crate) mod publication;
 mod roots;
 pub use roots::{visit_snapshot_datasets, visit_snapshot_receipts};
 
+use contracts::branch_cow::HistoryChangeKind;
 use contracts::{MAX_OBJECT_BATCH, NamespacePort};
 use model::*;
 
@@ -212,6 +213,7 @@ impl NamespacePort for MetadataStore {
                                 dataset,
                                 key,
                                 Some(raw),
+                                HistoryChangeKind::Delete,
                             )?)
                         } else {
                             None
@@ -286,6 +288,7 @@ impl NamespacePort for MetadataStore {
                             dataset,
                             source,
                             Some(raw),
+                            HistoryChangeKind::Delete,
                         )?)
                     } else {
                         None
@@ -304,6 +307,7 @@ impl NamespacePort for MetadataStore {
                                 dataset,
                                 destination,
                                 Some(raw),
+                                HistoryChangeKind::Put,
                             )?)
                         } else {
                             None
@@ -316,6 +320,7 @@ impl NamespacePort for MetadataStore {
                                 dataset,
                                 destination,
                                 None,
+                                HistoryChangeKind::Put,
                             )?)
                         } else {
                             None

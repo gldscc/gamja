@@ -8,7 +8,9 @@ use super::{
 use crate::{
     SCAN_PAGE,
     branch::{
-        commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay},
+        commit::{
+            OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog, lock_overlay,
+        },
         diff_merge,
     },
 };
@@ -19,12 +21,15 @@ use branch::{
     keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
-use contracts::branch::{
-    AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchStatus, CreateBranchReq,
-    DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+use contracts::{
+    branch::{
+        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchStatus, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+    },
+    storage::tkv1_put_batch_bytes,
 };
 use model::{Error, Result};
-use volume::{Snapshot, Transaction};
+use volume::{Snapshot, Transaction, tree::MAX_KEY_BYTES};
 
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
@@ -400,17 +405,21 @@ impl BranchStore {
     /// `\x82branch_hgen/` through this store's [`contracts::storage::KvDurabilityPort`].
     pub fn backfill_history_index_step(&self, batch_limit: usize) -> Result<BackfillStepReport> {
         let _catalog_guard = lock_catalog();
-        branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
-            self.commit_backfill_ops(ops)
-        })
+        branch::backfill_history_index_step_with(
+            &self.store,
+            self.backfill_batch_limit(batch_limit),
+            |ops| self.commit_backfill_ops(ops),
+        )
     }
 
     /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
     pub fn backfill_history_index(&self) -> Result<BackfillReport> {
         let _catalog_guard = lock_catalog();
-        branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
-            self.commit_backfill_ops(ops)
-        })
+        branch::backfill_history_index_with(
+            &self.store,
+            self.backfill_batch_limit(DEFAULT_BACKFILL_BATCH),
+            |ops| self.commit_backfill_ops(ops),
+        )
     }
 
     /// Run open-time backfill only when pre-existing history or branch/timestamp metadata exists
@@ -456,17 +465,26 @@ impl BranchStore {
     }
 
     fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let owned: Vec<OwnedKvOp> = ops
-            .iter()
-            .map(|op| match op {
-                BackfillOp::Put(k, v) => OwnedKvOp::Put(k.clone(), v.clone()),
-                BackfillOp::Delete(k) => OwnedKvOp::Delete(k.clone()),
-            })
-            .collect();
-        commit_branch_ops(&self.store, self.bridge(), &owned, false)
+        branch::commit_backfill_ops_with(&self.store, ops, |guards, kv_ops| {
+            commit_conditional_branch_ops(&self.store, self.bridge(), guards, kv_ops)
+        })
+    }
+
+    fn backfill_batch_limit(&self, requested: usize) -> usize {
+        let Some(transfer_limit) = self.bridge().tkv1_transfer_limit() else {
+            return requested;
+        };
+        // Bound the replicated batch with the cursor/marker and both copies of each index key.
+        let budget = transfer_limit.min(self.store.limits().max_write_bytes);
+        let progress_bytes = tkv1_put_batch_bytes(
+            2,
+            keys::HIST_GEN_CURSOR.len()
+                + MAX_KEY_BYTES
+                + keys::HIST_GEN_MARKER.len()
+                + keys::HIST_GEN_MARKER_VALUE.len(),
+        );
+        let entry_bytes = tkv1_put_batch_bytes(2, 2 * MAX_KEY_BYTES + 1);
+        requested.min((budget.saturating_sub(progress_bytes) / entry_bytes).max(1))
     }
 
     fn commit_delete_keys(&self, keys_to_del: &[Vec<u8>]) -> Result<()> {
