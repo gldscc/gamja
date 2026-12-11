@@ -150,6 +150,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
               visiblePrescriptions={session.visiblePrescriptions}
               extraCards={session.extraCards}
               cardsById={session.cardsById}
+              prescriptionsByCardId={session.prescriptionsByCardId}
               confirmVerb={session.confirmVerb}
               disabled={session.busy || session.analyzing}
               locale={locale}

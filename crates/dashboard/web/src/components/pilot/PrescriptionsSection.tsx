@@ -18,6 +18,7 @@ interface PrescriptionsSectionProps {
   visiblePrescriptions: DecisionPrescription[];
   extraCards: AutopilotApprovalCard[];
   cardsById: Map<string, AutopilotApprovalCard>;
+  prescriptionsByCardId: Map<string, DecisionPrescription>;
   confirmVerb: string;
   disabled: boolean;
   locale: Locale;
@@ -32,6 +33,7 @@ export function PrescriptionsSection({
   visiblePrescriptions,
   extraCards,
   cardsById,
+  prescriptionsByCardId,
   confirmVerb,
   disabled,
   locale,
@@ -135,7 +137,8 @@ export function PrescriptionsSection({
                 );
               })}
               {extraCards.map((card) => {
-                const presentation = resolveDecisionPresentation(card, null);
+                const matchedRx = prescriptionsByCardId.get(card.card_id) ?? null;
+                const presentation = resolveDecisionPresentation(card, matchedRx);
                 return (
                   <article key={card.card_id} className="py-2 first:pt-0.5">
                     <span className="block truncate text-xs font-medium text-ink">
@@ -148,9 +151,19 @@ export function PrescriptionsSection({
                           `${t('decision_ai.brand', undefined, locale)} ${presentation.review.decision} ${presentation.review.confidence_pct}%`,
                       ]}
                     />
+                    {presentation.review?.fallback_reason && (
+                      <p className="mt-0.5 text-2xs text-warn-strong">
+                        {presentation.review.fallback_reason}
+                      </p>
+                    )}
                     <div className="mt-1">
                       <TextAction
-                        onClick={() => onInspect({ cardId: card.card_id, prescriptionId: null })}
+                        onClick={() =>
+                          onInspect({
+                            cardId: card.card_id,
+                            prescriptionId: matchedRx?.prescription_id ?? null,
+                          })
+                        }
                       >
                         {t('decision_ai.inspect_dossier', undefined, locale)}
                       </TextAction>

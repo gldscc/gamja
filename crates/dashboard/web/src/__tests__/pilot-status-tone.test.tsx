@@ -46,6 +46,7 @@ describe('Pilot lifecycle status presentation', () => {
             visiblePrescriptions={[prescription]}
             extraCards={[card]}
             cardsById={new Map()}
+            prescriptionsByCardId={new Map()}
             confirmVerb="Confirm"
             disabled={false}
             locale="en"

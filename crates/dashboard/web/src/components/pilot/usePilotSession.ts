@@ -31,7 +31,7 @@ import {
 const MAX_TRANSIENT_DECISIONS = 16;
 
 interface AnchoredTransientDecisions {
-  baseStatus: AutopilotStatus | null;
+  generation: number;
   prescriptions: DecisionPrescription[];
   cards: AutopilotApprovalCard[];
 }
@@ -81,8 +81,17 @@ export function usePilotSession({
   const modeError = modeAction.error ?? '';
   const [inspectorTarget, setInspectorTarget] = React.useState<PilotInspectorTarget | null>(null);
   const [transient, setTransient] = React.useState<AnchoredTransientDecisions | null>(null);
-  const latestStatusRef = React.useRef<AutopilotStatus | null>(autopilotStatus);
-  latestStatusRef.current = autopilotStatus;
+  const statusSnapshotRef = React.useRef<{
+    status: AutopilotStatus | null;
+    generation: number;
+  }>({ status: autopilotStatus, generation: 0 });
+  if (statusSnapshotRef.current.status !== autopilotStatus) {
+    statusSnapshotRef.current = {
+      status: autopilotStatus,
+      generation: statusSnapshotRef.current.generation + 1,
+    };
+  }
+  const currentStatusGeneration = statusSnapshotRef.current.generation;
   const scrollEndRef = React.useRef<HTMLDivElement>(null);
   const promptReq = useLatestRequest();
   const analyzeReq = useLatestRequest();
@@ -97,8 +106,10 @@ export function usePilotSession({
 
   // Any newer authoritative status snapshot supersedes transient local responses.
   React.useEffect(() => {
-    setTransient((prev) => (prev && prev.baseStatus === autopilotStatus ? prev : null));
-  }, [autopilotStatus]);
+    setTransient((prev) =>
+      prev && prev.generation === currentStatusGeneration ? prev : null,
+    );
+  }, [currentStatusGeneration]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -106,20 +117,26 @@ export function usePilotSession({
   }, [messages, open]);
 
   const recordTransientDecisions = React.useCallback(
-    (update: {
-      prescriptions?: DecisionPrescription[];
-      cards?: AutopilotApprovalCard[];
-    }) => {
+    (
+      update: {
+        prescriptions?: DecisionPrescription[];
+        cards?: AutopilotApprovalCard[];
+      },
+      requestGeneration: number,
+    ) => {
       const incomingRx = update.prescriptions ?? [];
       const incomingCards = update.cards ?? [];
       if (incomingRx.length === 0 && incomingCards.length === 0) {
         return;
       }
-      const baseStatus = latestStatusRef.current;
+      // Drop late responses whose originating status snapshot was already superseded.
+      if (statusSnapshotRef.current.generation !== requestGeneration) {
+        return;
+      }
       setTransient((prev) => {
-        const current = prev && prev.baseStatus === baseStatus ? prev : null;
+        const current = prev && prev.generation === requestGeneration ? prev : null;
         return {
-          baseStatus,
+          generation: requestGeneration,
           prescriptions: prependUniqueById(
             incomingRx,
             current?.prescriptions ?? [],
@@ -167,6 +184,7 @@ export function usePilotSession({
     if (!trimmed || busy) return;
 
     const token = promptReq.begin();
+    const requestGeneration = statusSnapshotRef.current.generation;
     setMessages((prev) =>
       appendBoundedPilotMessage(prev, {
         id: makePilotMessageId('u'),
@@ -179,7 +197,8 @@ export function usePilotSession({
     try {
       const reply = await askAutopilot(trimmed, csrfToken, attachedTarget);
       if (!promptReq.isCurrent(token)) return;
-      if (Array.isArray(reply.suggested_prompts)) {
+      const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
+      if (isSameGeneration && Array.isArray(reply.suggested_prompts)) {
         setSuggestedFromServer(
           reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0),
         );
@@ -189,7 +208,7 @@ export function usePilotSession({
         ...(Array.isArray(reply.blocked_cards) ? reply.blocked_cards : []),
       ];
       if (returnedCards.length > 0) {
-        recordTransientDecisions({ cards: returnedCards });
+        recordTransientDecisions({ cards: returnedCards }, requestGeneration);
       }
       const assistantMsg: PilotMessage = {
         id: makePilotMessageId('a'),
@@ -226,6 +245,7 @@ export function usePilotSession({
   async function handleRunAnalyze() {
     if (busy || analyzing) return;
     const token = analyzeReq.begin();
+    const requestGeneration = statusSnapshotRef.current.generation;
     setAnalyzing(true);
     try {
       const evalResult = await runAutopilotDecide(
@@ -233,14 +253,18 @@ export function usePilotSession({
         csrfToken,
       );
       if (!analyzeReq.isCurrent(token)) return;
-      recordTransientDecisions({
-        prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
-        cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
-      });
-      if (evalResult?.tier2_approval_mode) {
+      const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
+      recordTransientDecisions(
+        {
+          prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
+          cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
+        },
+        requestGeneration,
+      );
+      if (isSameGeneration && evalResult?.tier2_approval_mode) {
         setTier2Mode(normalizeTier2Mode(evalResult.tier2_approval_mode));
       }
-      if (evalResult?.circuit_breaker) {
+      if (isSameGeneration && evalResult?.circuit_breaker) {
         setBreakerStatus(evalResult.circuit_breaker);
       }
       if (evalResult?.prescription) {
@@ -279,7 +303,7 @@ export function usePilotSession({
   }
 
   const activeTransient =
-    transient && transient.baseStatus === autopilotStatus ? transient : null;
+    transient && transient.generation === currentStatusGeneration ? transient : null;
 
   const prescriptionSnapshot = React.useMemo(
     () =>

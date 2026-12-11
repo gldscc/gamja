@@ -243,6 +243,34 @@ export function resolveInspectorTarget(
   return { card, prescription };
 }
 
+const CONFIRM_PROMPT_RE = /^(?:confirm|승인)\s+(\S+)$/i;
+const REJECT_PROMPT_RE = /^(?:reject|거절)\s+(\S+)(?:\s+.*)?$/i;
+const EXPLAIN_PROMPT_RE = /^explain\s+(\S+)$/i;
+
+function isSuggestedPromptValidForSnapshot(
+  prompt: string,
+  snapshot: PilotPrescriptionSnapshot,
+  pendingCardIds: ReadonlySet<string>,
+): boolean {
+  const trimmed = prompt.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const confirmMatch = CONFIRM_PROMPT_RE.exec(trimmed);
+  if (confirmMatch) {
+    return pendingCardIds.has(confirmMatch[1]!);
+  }
+  const rejectMatch = REJECT_PROMPT_RE.exec(trimmed);
+  if (rejectMatch) {
+    return pendingCardIds.has(rejectMatch[1]!);
+  }
+  const explainMatch = EXPLAIN_PROMPT_RE.exec(trimmed);
+  if (explainMatch) {
+    return snapshot.prescriptionsById.has(explainMatch[1]!);
+  }
+  return true;
+}
+
 export function deriveSuggestedChips(
   snapshot: PilotPrescriptionSnapshot,
   prescriptionsOpen: boolean,
@@ -261,16 +289,22 @@ export function deriveSuggestedChips(
       const presentation = resolveDecisionPresentation(matchedCard, rx);
       if (presentation.canConfirm && presentation.cardId) {
         stripChipLabels.add(`${confirmVerb} ${presentation.cardId}`);
+        stripChipLabels.add(`confirm ${presentation.cardId}`);
       }
     }
   }
+
+  const pendingCardIds = new Set(snapshot.pendingCards.map((c) => c.card_id));
+  const reconciledServerPrompts = suggestedFromServer.filter((prompt) =>
+    isSuggestedPromptValidForSnapshot(prompt, snapshot, pendingCardIds),
+  );
 
   const suggestedChips = Array.from(
     new Set([
       ...(attachedTarget ? [`Inspect ${attachedTarget.id}`] : []),
       ...snapshot.pendingCards.slice(0, 2).map((c) => `${confirmVerb} ${c.card_id}`),
       ...snapshot.visiblePrescriptions.slice(0, 1).map((rx) => `Explain ${rx.prescription_id}`),
-      ...suggestedFromServer,
+      ...reconciledServerPrompts,
       'Diagnose high tail latency',
       'Check durability & scrub status',
     ]),

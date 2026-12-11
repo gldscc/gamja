@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
 import {
   derivePrescriptionSnapshot,
+  deriveSuggestedChips,
   resolveDecisionPresentation,
 } from '@/components/pilot/pilotDerivedState';
 import { type SyncState, useConsolePolling } from '@/hooks/useConsolePolling';
@@ -537,5 +538,413 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
 
     // Zero calls to the superseded /console/api/autopilot/prescriptions endpoint.
     expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
+  });
+
+  it('reconciles ask-provided confirm/reject chips against authoritative status refreshes across chips, rows, and inspector', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.askAutopilot).mockResolvedValue({
+      configured: true,
+      mode: 'enabled',
+      answer: 'card-001 is waiting for Tier 2 operator approval.',
+      model_used: 'gpt-4o-mini',
+      escalated_to_deep: false,
+      steps_taken: 1,
+      audit_seq: 51,
+      decision_status: 'pending_approval',
+      suggested_prompts: [
+        'confirm card-001',
+        'reject card-001',
+        'Explain rx-001',
+        'Check cluster health and quorum status',
+      ],
+    });
+
+    const { rerender } = render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+        autopilotSync={LIVE_SYNC}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={vi.fn()}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+
+    // Trigger an ask while card-001 is pending so the server returns confirm/reject suggestions.
+    await user.click(within(panel).getByRole('button', { name: 'Explain rx-001' }));
+    await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledTimes(1));
+
+    // While pending, reject chip is actionable in the input bar and row + inspector are pending.
+    expect(within(panel).getByRole('button', { name: 'reject card-001' })).toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'confirm card-001' })).toBeInTheDocument();
+
+    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    const openDrawer = await screen.findByRole('dialog');
+    expect(within(openDrawer).getByText('Pending approval')).toBeInTheDocument();
+    expect(within(openDrawer).getByRole('button', { name: 'Approve Card' })).toBeInTheDocument();
+    expect(within(openDrawer).getByRole('button', { name: 'Reject Card' })).toBeInTheDocument();
+
+    // Deliver a successful terminal-status refresh without issuing another ask.
+    const terminalStatus = makeUpdatedStatus({ cardStatus: 'approved', rxStatus: 'approved' });
+    rerender(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={terminalStatus}
+        autopilotSync={LIVE_SYNC}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={vi.fn()}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    // Row and open inspector reflect the terminal status with pending actions removed.
+    const updatedDrawer = screen.getByRole('dialog');
+    expect(within(updatedDrawer).getByText('Approved')).toBeInTheDocument();
+    expect(within(updatedDrawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
+    expect(within(updatedDrawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+
+    // Close the modal drawer so panel accessibility roles are active again.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Input bar drops both confirm and reject suggestions while keeping non-decision suggestions.
+    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
+    expect(
+      within(panel).getByRole('button', { name: 'Check cluster health and quorum status' }),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText('Approved')).toBeInTheDocument();
+    expect(within(panel).queryByText('Pending approval')).toBeNull();
+
+    // Collapsing the prescriptions section must still keep stale confirm/reject chips absent.
+    await user.click(within(panel).getByRole('button', { name: /Active Prescriptions/ }));
+    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
+
+    // Verify localized confirm/reject verbs and evicted Explain suggestions are also reconciled.
+    const terminalSnapshot = derivePrescriptionSnapshot(
+      terminalStatus.prescriptions,
+      terminalStatus.cards,
+    );
+    const { suggestedChips } = deriveSuggestedChips(
+      terminalSnapshot,
+      false,
+      null,
+      [
+        'confirm card-001',
+        'reject card-001',
+        '승인 card-001',
+        '거절 card-001',
+        'Explain rx-evicted',
+        'Check cluster health and quorum status',
+      ],
+      'ko',
+    );
+    expect(suggestedChips).not.toContain('confirm card-001');
+    expect(suggestedChips).not.toContain('reject card-001');
+    expect(suggestedChips).not.toContain('승인 card-001');
+    expect(suggestedChips).not.toContain('거절 card-001');
+    expect(suggestedChips).not.toContain('Explain rx-evicted');
+    expect(suggestedChips).toContain('Check cluster health and quorum status');
+  });
+
+  it('prevents delayed ask and analyze responses from overriding a newer status through settlement and a failed follow-up refresh', async () => {
+    const user = userEvent.setup();
+    let resolveAsk!: (value: Awaited<ReturnType<typeof api.askAutopilot>>) => void;
+    const deferredAsk = new Promise<Awaited<ReturnType<typeof api.askAutopilot>>>((resolve) => {
+      resolveAsk = resolve;
+    });
+    vi.mocked(api.askAutopilot).mockReturnValueOnce(deferredAsk);
+
+    let resolveDecide!: (value: Awaited<ReturnType<typeof api.runAutopilotDecide>>) => void;
+    const deferredDecide = new Promise<Awaited<ReturnType<typeof api.runAutopilotDecide>>>(
+      (resolve) => {
+        resolveDecide = resolve;
+      },
+    );
+    vi.mocked(api.runAutopilotDecide).mockReturnValueOnce(deferredDecide);
+
+    const onAfterAction = vi.fn();
+    const staleSync: SyncState = {
+      status: 'error',
+      updatedAt: Date.now() - 10_000,
+      error: new api.ApiError(503),
+    };
+
+    const { rerender } = render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+        autopilotSync={LIVE_SYNC}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+
+    // Dispatch an ask request while the initial pending snapshot (generation 0) is active.
+    await user.click(within(panel).getByRole('button', { name: 'Explain rx-001' }));
+    expect(api.askAutopilot).toHaveBeenCalledTimes(1);
+
+    // Open the inspector while the ask is in flight.
+    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    expect(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Approve Card' }),
+    ).toBeInTheDocument();
+
+    // Before the ask settles, an independent poll delivers a newer approved status (generation 1).
+    const newerStatus = makeUpdatedStatus({
+      cardStatus: 'approved',
+      rxStatus: 'approved',
+      decidedBy: 'ops-lead',
+    });
+    rerender(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={newerStatus}
+        autopilotSync={LIVE_SYNC}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+    expect(within(panel).getByText('Approved')).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog')).getByText('Approved')).toBeInTheDocument();
+
+    // Now the delayed ask resolves with older pending card data and pending suggestions.
+    resolveAsk({
+      configured: true,
+      mode: 'enabled',
+      answer: 'Older ask response.',
+      model_used: 'gpt-4o-mini',
+      escalated_to_deep: false,
+      steps_taken: 1,
+      audit_seq: 12,
+      decision_status: 'pending_approval',
+      card: CONFIGURED_AUTOPILOT_STATUS.cards[0]!,
+      suggested_prompts: ['confirm card-001', 'reject card-001'],
+    });
+    await waitFor(() => expect(onAfterAction).toHaveBeenCalledTimes(1));
+
+    // Simulate the follow-up refresh failing (503) so autopilotStatus stays at newerStatus.
+    rerender(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={newerStatus}
+        autopilotSync={staleSync}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    // Newer status remains authoritative in the open inspector.
+    const drawerAfterAsk = screen.getByRole('dialog');
+    expect(within(drawerAfterAsk).getByText('Approved')).toBeInTheDocument();
+    expect(within(drawerAfterAsk).getByText('ops-lead')).toBeInTheDocument();
+    expect(within(drawerAfterAsk).queryByRole('button', { name: 'Approve Card' })).toBeNull();
+    expect(within(drawerAfterAsk).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+
+    // Close the drawer and verify row, chips, and stale notice on the panel.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(within(panel).getByText('Approved')).toBeInTheDocument();
+    expect(within(panel).queryByText('Pending approval')).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
+    expect(within(panel).getByRole('status')).toHaveTextContent(
+      /AI Ops pilot could not be refreshed/,
+    );
+
+    // Repeat the same race for Analyze (runAutopilotDecide) settling after a newer status arrives.
+    await user.click(within(panel).getByRole('button', { name: 'Analyze' }));
+    expect(api.runAutopilotDecide).toHaveBeenCalledTimes(1);
+
+    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+    const executedStatus = makeUpdatedStatus({
+      cardStatus: 'executed',
+      rxStatus: 'executed',
+      decidedBy: 'ops-lead-2',
+    });
+    rerender(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={executedStatus}
+        autopilotSync={LIVE_SYNC}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    resolveDecide({
+      prescription: {
+        ...SAMPLE_PRESCRIPTIONS[0]!,
+        title: 'Stale pending analyze prescription',
+        status: 'pending_approval',
+      },
+      executed_tier1: [],
+      blocked_cards: [CONFIGURED_AUTOPILOT_STATUS.cards[0]!],
+    });
+    await waitFor(() => expect(onAfterAction).toHaveBeenCalledTimes(2));
+
+    rerender(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={executedStatus}
+        autopilotSync={staleSync}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const updatedRow = within(panel).getByText('Drain degraded node-2 (updated)').closest('article');
+    expect(updatedRow).not.toBeNull();
+    expect(within(panel).queryByText('Stale pending analyze prescription')).toBeNull();
+    expect(within(panel).queryByText('Pending approval')).toBeNull();
+    expect(within(updatedRow!).getByText('Executed')).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog')).getByText('Executed')).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog')).queryByRole('button', { name: 'Approve Card' })).toBeNull();
+  });
+
+  it('applies identical card/prescription status and review precedence to extra-card rows whose linked prescription is outside the visible window', async () => {
+    const user = userEvent.setup();
+    const visiblePrescriptions: DecisionPrescription[] = Array.from({ length: 6 }, (_, index) => ({
+      ...SAMPLE_PRESCRIPTIONS[1]!,
+      prescription_id: `rx-visible-${index + 1}`,
+      title: `Visible advisory prescription ${index + 1}`,
+      status: 'advisory',
+      approval_card_id: null,
+      created_at_ms: 1_700_000_900_000 - index * 1_000,
+    }));
+
+    const overflowReview: Tier2AiReview = {
+      decision: 'approve',
+      confidence_pct: 96,
+      reasoning: 'Quorum healthy for overflow linked card.',
+      risk_checks: ['quorum_safe'],
+      model: 'openai/gpt-4o',
+      actor: 'decision-ai:openrouter:openai/gpt-4o',
+      evidence_hash: SAMPLE_DOSSIER.evidence_hash,
+      reviewed_at_ms: 1_700_000_500_000,
+      fallback_reason: 'Fallback review carried on prescription',
+    };
+    const overflowRx: DecisionPrescription = {
+      ...SAMPLE_PRESCRIPTIONS[0]!,
+      prescription_id: 'rx-overflow-007',
+      approval_card_id: 'card-overflow-007',
+      title: 'Overflow linked prescription',
+      status: 'approved',
+      ai_review: overflowReview,
+      created_at_ms: 1_700_000_100_000,
+    };
+    const overflowCard: AutopilotApprovalCard = {
+      ...CONFIGURED_AUTOPILOT_STATUS.cards[0]!,
+      card_id: 'card-overflow-007',
+      action_name: 'drain_overflow_node',
+      status: 'pending',
+      ai_review: null,
+    };
+
+    const overflowStatus: AutopilotStatus = {
+      ...CONFIGURED_AUTOPILOT_STATUS,
+      prescriptions: [...visiblePrescriptions, overflowRx],
+      cards: [overflowCard],
+      prescriptions_count: 7,
+      pending_count: 0,
+    };
+
+    render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={overflowStatus}
+        autopilotSync={LIVE_SYNC}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={vi.fn()}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+
+    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+
+    // The 7th prescription is outside the 6-row visible window, so its card renders as an extra row.
+    expect(within(panel).queryByText('Overflow linked prescription')).toBeNull();
+    const extraRowHeading = within(panel).getByText('drain_overflow_node');
+    const extraRow = extraRowHeading.closest('article');
+    expect(extraRow).not.toBeNull();
+
+    // Extra row uses the same card/prescription precedence as badge and inspector:
+    // approved prescription supersedes skewed pending card and supplies review + fallback_reason.
+    expect(within(extraRow!).getByText('Approved')).toBeInTheDocument();
+    expect(within(extraRow!).queryByText('Pending approval')).toBeNull();
+    expect(within(extraRow!).getByText('Decision AI approve 96%')).toBeInTheDocument();
+    expect(
+      within(extraRow!).getByText('Fallback review carried on prescription'),
+    ).toBeInTheDocument();
+
+    // Opening the inspector from the extra row resolves the identical non-pending presentation.
+    await user.click(within(extraRow!).getByRole('button', { name: 'Inspect Dossier' }));
+    const drawer = await screen.findByRole('dialog');
+    expect(within(drawer).getByText('Approved')).toBeInTheDocument();
+    expect(within(drawer).queryByText('Pending approval')).toBeNull();
+    expect(within(drawer).getByText('Confidence 96%')).toBeInTheDocument();
+    expect(within(drawer).getByText('Fallback review carried on prescription')).toBeInTheDocument();
+    expect(within(drawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
   });
 });
