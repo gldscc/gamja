@@ -1,7 +1,5 @@
 import type * as React from 'react';
-import { TableCell, TableRow } from '@/components/ui/table';
-import { EmptyState } from './state/EmptyState';
-import { SkeletonLines } from './state/Skeleton';
+import { TableStateRow } from './state/TableStateRow';
 
 export interface TableEmptyRowProps {
   colSpan: number;
@@ -15,14 +13,12 @@ export interface TableEmptyRowProps {
 /** The single body row for a table with nothing to list. */
 export function TableEmptyRow({ colSpan, message, loading = false, action }: TableEmptyRowProps) {
   return (
-    <TableRow className="hover:bg-transparent">
-      <TableCell colSpan={colSpan} className="p-3">
-        {loading ? (
-          <SkeletonLines lines={3} className="px-2 py-4" />
-        ) : (
-          <EmptyState title={message} action={action} className="py-6" />
-        )}
-      </TableCell>
-    </TableRow>
+    <TableStateRow
+      colSpan={colSpan}
+      loading={loading}
+      error={null}
+      emptyMessage={message}
+      emptyAction={action}
+    />
   );
 }
