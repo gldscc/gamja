@@ -91,6 +91,28 @@ impl RawEncoding {
         }
     }
 
+    /// Decodes one little-endian raw vector into `out`.
+    ///
+    /// Returns `Error::Corruption` if the byte length does not match the
+    /// output dimension, leaving `out` unchanged.
+    pub fn decode_slice_to_f32(self, raw: &[u8], out: &mut [f32]) -> Result<()> {
+        if raw.len() != self.bytes_per_vec(out.len()) {
+            return Err(Error::corruption(
+                "raw vector byte length does not match output dimension",
+            ));
+        }
+        match self {
+            Self::Float32 => {
+                let (chunks, _) = raw.as_chunks::<4>();
+                for (src, dst) in chunks.iter().zip(out.iter_mut()) {
+                    *dst = f32::from_le_bytes(*src);
+                }
+            }
+            Self::Float16 => f16::decode_f16_le(raw, out),
+        }
+        Ok(())
+    }
+
     /// Byte length of one raw vector of dimension `dim`.
     pub const fn bytes_per_vec(self, dim: usize) -> usize {
         match self {

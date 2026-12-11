@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::{SpfreshConfig, VectorRecordId};
 use super::{PostingList, PostingListAppendScratch};
-use crate::{DistanceMetric, QuantizerKind, RawEncoding};
+use crate::{DistanceMetric, Error, QuantizerKind, RawEncoding};
 
 const QUANTIZERS: [QuantizerKind; 4] = [
     QuantizerKind::RaBitQ4,
@@ -97,6 +97,53 @@ fn assert_aligned(list: &PostingList, expected: &HashMap<u64, (u64, u64, Vec<f32
         (&dec.record_ids, &dec.rabitq1_codes, &dec.raw_vecs),
         (&list.record_ids, &list.rabitq1_codes, &list.raw_vecs)
     );
+}
+
+#[test]
+fn raw_slice_decoding_preserves_bits_and_rejects_mismatched_lengths() -> crate::Result<()> {
+    let values = [-0.0, 1.000_244_1, f32::from_bits(0x3380_0000)];
+    for (encoding, expected) in [
+        (RawEncoding::Float32, values),
+        (RawEncoding::Float16, [-0.0, 1.0, values[2]]),
+    ] {
+        let mut cfg = SpfreshConfig::new(values.len(), DistanceMetric::L2, QuantizerKind::Float32);
+        cfg.raw_encoding = encoding;
+        let mut list = PostingList::new(&cfg, 1, 1, vec![0.0; values.len()]);
+        list.append_vector(10, 1, 0, &[2.0; 3])?;
+        list.append_vector(11, 1, 0, &values)?;
+
+        let mut out = [0.0; 3];
+        let stride = encoding.bytes_per_vec(values.len());
+        let raw = &list.raw_vecs[stride..];
+        encoding.decode_slice_to_f32(raw, &mut out)?;
+        assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+        list.extract_raw_f32(1, &mut out)?;
+        assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+
+        encoding.decode_slice_to_f32(&[], &mut [])?;
+        for bad in [&[][..], &raw[..stride - 1], &list.raw_vecs[stride - 1..]] {
+            out.fill(-99.0);
+            assert!(matches!(
+                encoding.decode_slice_to_f32(bad, &mut out),
+                Err(Error::Corruption(_))
+            ));
+            assert_eq!(out, [-99.0; 3]);
+        }
+        let mut short_out = [-99.0; 2];
+        assert!(matches!(
+            encoding.decode_slice_to_f32(raw, &mut short_out),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(short_out, [-99.0; 2]);
+
+        list.raw_vecs.pop();
+        assert!(matches!(
+            list.extract_raw_f32(1, &mut out),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(out, [-99.0; 3]);
+    }
+    Ok(())
 }
 
 #[test]

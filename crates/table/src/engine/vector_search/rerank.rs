@@ -3,7 +3,6 @@ use crate::{
     engine::{
         TableEngine,
         codec::{RawOrSlab, SpfreshMapEntry, decode_raw_or_slab, decode_spfresh_table_key},
-        vector_tiering::decode_raw_slice_to_f32,
     },
     keys,
 };
@@ -119,11 +118,10 @@ impl TableEngine {
                     .checked_add(raw_stride)
                     .filter(|&end| end <= raw_vecs.len())
                     .ok_or_else(|| Error::corruption("hot raw vector slot out of bounds"))?;
-                decode_raw_slice_to_f32(
-                    raw_encoding,
+                raw_encoding.decode_slice_to_f32(
                     &raw_vecs[start..end],
                     &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
-                );
+                )?;
             }
         }
 
