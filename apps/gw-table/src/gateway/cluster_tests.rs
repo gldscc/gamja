@@ -25,13 +25,18 @@ async fn cluster_h2_listener_contract() {
     )
     .await;
     let backend = MapCluster::<StubPort>::empty();
-    let adm = Arc::new(TableAdmissionController::new(16, 4 * 1024 * 1024, 0, 0, 5).unwrap());
+    let adm = Arc::new(TableAdmissionController::new(4 * 1024 * 1024, 0, 0, 5).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(16),
+    )
+    .unwrap();
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
         backend,
         adm,
+        plane,
         verifier,
         GatewayLimits::new(4096, Duration::from_secs(30)),
     );

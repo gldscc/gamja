@@ -156,6 +156,9 @@ fn base_config_and_runtime_limits_env_and_validation() {
         model::env::METRICS_BIND => Some("off".into()),
         model::env::DRAIN_TIMEOUT_SECS => Some("45".into()),
         model::env::AGENT_WAIT_SECS => Some("12".into()),
+        model::env::CP_MAX_CONCURRENT => Some("6".into()),
+        model::env::DP_RATE_LIMIT_RPS => Some("50".into()),
+        model::env::DP_BURST => Some("10".into()),
         _ => None,
     });
     base.apply_env(&env, &base_spec).unwrap();
@@ -163,7 +166,14 @@ fn base_config_and_runtime_limits_env_and_validation() {
     assert_eq!(base.metrics_bind, None);
     assert_eq!(base.drain_timeout_seconds, 45);
     assert_eq!(base.agent_wait_seconds, 12);
-    base.validate(&base_spec).unwrap();
+    let owned = base.as_view().to_owned_config();
+    assert_eq!(owned.plane_isolation, base.plane_isolation);
+    let eff = owned.effective_plane_isolation(20);
+    assert_eq!(eff.control.max_concurrent, 6);
+    assert_eq!(eff.data.max_concurrent, 20);
+    assert_eq!(eff.data.rate_limit_rps, 50);
+    assert_eq!(eff.data.burst, 10);
+    base.validate_with_max_active(&base_spec, 20).unwrap();
 
     base.drain_timeout_seconds = 4;
     assert!(matches!(

@@ -203,11 +203,15 @@ impl Harness {
         .await;
 
         let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+        let plane = gateway_kit::PlaneIsolation::new(
+            gateway_kit::PlaneIsolationLimits::default_for_max_active(8),
+        )
+        .unwrap();
         let app = SqsGatewayApp::new(
             Arc::clone(&backend) as Arc<dyn SqsPort>,
             verifier,
+            plane,
             SqsGatewayLimits {
-                max_active_requests: 8,
                 max_body_bytes: 64 * 1024,
                 max_inflight_body_bytes: 256 * 1024,
                 max_inflight_response_bytes: default_max_inflight_response_bytes(),

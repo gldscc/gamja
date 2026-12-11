@@ -673,11 +673,16 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         delay: Duration::from_millis(120),
     });
     let (verifier, ak, sk) = make_auth_verifier(None).await;
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(16),
+    )
+    .unwrap();
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
         backend,
         Arc::new(test_adm()),
+        plane,
         verifier,
         crate::gateway::GatewayLimits::new(4 << 20, Duration::from_millis(25)),
     );

@@ -13,6 +13,7 @@ pub enum DataApiErrorKind {
     BadRequestException,
     AccessDeniedException,
     NotFoundException,
+    ThrottlingException,
     StatementTimeoutException,
     DatabaseErrorException,
     InternalServerErrorException,
@@ -24,6 +25,7 @@ impl DataApiErrorKind {
             Self::BadRequestException => "BadRequestException",
             Self::AccessDeniedException => "AccessDeniedException",
             Self::NotFoundException => "NotFoundException",
+            Self::ThrottlingException => "ThrottlingException",
             Self::StatementTimeoutException => "StatementTimeoutException",
             Self::DatabaseErrorException => "DatabaseErrorException",
             Self::InternalServerErrorException => "InternalServerErrorException",
@@ -37,6 +39,7 @@ impl DataApiErrorKind {
             | Self::DatabaseErrorException => StatusCode::BAD_REQUEST,
             Self::AccessDeniedException => StatusCode::FORBIDDEN,
             Self::NotFoundException => StatusCode::NOT_FOUND,
+            Self::ThrottlingException => StatusCode::TOO_MANY_REQUESTS,
             Self::InternalServerErrorException => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -47,6 +50,7 @@ impl DataApiErrorKind {
 pub struct DataApiError {
     pub kind: DataApiErrorKind,
     pub message: String,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl DataApiError {
@@ -54,6 +58,7 @@ impl DataApiError {
         Self {
             kind: DataApiErrorKind::BadRequestException,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -61,6 +66,7 @@ impl DataApiError {
         Self {
             kind: DataApiErrorKind::AccessDeniedException,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -68,6 +74,15 @@ impl DataApiError {
         Self {
             kind: DataApiErrorKind::NotFoundException,
             message: msg.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn throttled(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            kind: DataApiErrorKind::ThrottlingException,
+            message: msg.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
         }
     }
 
@@ -75,6 +90,7 @@ impl DataApiError {
         Self {
             kind: DataApiErrorKind::StatementTimeoutException,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -100,6 +116,7 @@ impl DataApiError {
         Self {
             kind,
             message: err.to_string(),
+            retry_after_secs: None,
         }
     }
 }
@@ -113,12 +130,30 @@ struct AwsErrorBody<'a> {
 
 /// Render a [`DataApiError`] into an AWS REST JSON HTTP response.
 pub fn to_http_error(err: &DataApiError, req_id: &str) -> Response<Full<Bytes>> {
-    to_http_error_with_status(
+    let mut resp = to_http_error_with_status(
         err.kind.status_code(),
         err.kind.aws_type(),
         &err.message,
         req_id,
-    )
+    );
+    if let Some(secs) = err.retry_after_secs
+        && let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string())
+    {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
+pub(crate) fn parse_json<T: for<'de> serde::Deserialize<'de>>(
+    bytes: &[u8],
+) -> std::result::Result<T, DataApiError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| DataApiError::bad_request(format!("invalid JSON request body: {e}")))
+}
+
+pub(crate) fn to_json_vec<T: Serialize>(value: &T) -> std::result::Result<Vec<u8>, DataApiError> {
+    serde_json::to_vec(value)
+        .map_err(|e| DataApiError::bad_request(format!("response serialization error: {e}")))
 }
 
 /// Render a [`BodyCollectError`] into an AWS REST JSON HTTP response with canonical status
