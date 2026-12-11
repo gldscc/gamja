@@ -9,7 +9,8 @@ import type {
   Locale,
 } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import { formatTierLabel } from './pilotTypes';
+import { resolveDecisionPresentation } from './pilotDerivedState';
+import { formatTierLabel, type PilotInspectorTarget } from './pilotTypes';
 
 interface PrescriptionsSectionProps {
   open: boolean;
@@ -22,7 +23,7 @@ interface PrescriptionsSectionProps {
   locale: Locale;
   onToggleOpen: () => void;
   onSendPrompt: (text: string) => void;
-  onInspect: (card: AutopilotApprovalCard | null, rx: DecisionPrescription | null) => void;
+  onInspect: (target: PilotInspectorTarget) => void;
 }
 
 export function PrescriptionsSection({
@@ -77,14 +78,7 @@ export function PrescriptionsSection({
                 const matchedCard = rx.approval_card_id
                   ? (cardsById.get(rx.approval_card_id) ?? null)
                   : null;
-                const review = rx.ai_review ?? matchedCard?.ai_review ?? null;
-                const dossier = rx.dossier ?? matchedCard?.dossier ?? null;
-                const canInspect = Boolean(
-                  dossier ||
-                    review ||
-                    rx.tier === 'tier2_human_approval_required' ||
-                    rx.approval_card_id,
-                );
+                const presentation = resolveDecisionPresentation(matchedCard, rx);
                 return (
                   <article key={rx.prescription_id} className="py-2 first:pt-0.5">
                     <div className="flex items-baseline justify-between gap-2">
@@ -96,13 +90,15 @@ export function PrescriptionsSection({
                     <MetaLine
                       parts={[
                         formatTierLabel(rx.tier),
-                        <StatusLabel key="status" state={rx.status} textOnly />,
-                        review &&
-                          `${t('decision_ai.brand', undefined, locale)} ${review.decision} ${review.confidence_pct}%`,
+                        <StatusLabel key="status" state={presentation.status} textOnly />,
+                        presentation.review &&
+                          `${t('decision_ai.brand', undefined, locale)} ${presentation.review.decision} ${presentation.review.confidence_pct}%`,
                       ]}
                     />
-                    {review?.fallback_reason && (
-                      <p className="mt-0.5 text-2xs text-warn-strong">{review.fallback_reason}</p>
+                    {presentation.review?.fallback_reason && (
+                      <p className="mt-0.5 text-2xs text-warn-strong">
+                        {presentation.review.fallback_reason}
+                      </p>
                     )}
                     <div className="mt-1 flex flex-wrap items-center gap-3">
                       <TextAction
@@ -112,18 +108,25 @@ export function PrescriptionsSection({
                       >
                         {t('autopilot.explain', undefined, locale)}
                       </TextAction>
-                      {rx.approval_card_id && rx.status === 'pending_approval' && (
+                      {presentation.canConfirm && presentation.cardId && (
                         <TextAction
                           strong
                           disabled={disabled}
-                          aria-label={`${confirmVerb} ${rx.approval_card_id}`}
-                          onClick={() => onSendPrompt(`${confirmVerb} ${rx.approval_card_id}`)}
+                          aria-label={`${confirmVerb} ${presentation.cardId}`}
+                          onClick={() => onSendPrompt(`${confirmVerb} ${presentation.cardId}`)}
                         >
                           {t('autopilot.confirm', undefined, locale)}
                         </TextAction>
                       )}
-                      {canInspect && (
-                        <TextAction onClick={() => onInspect(matchedCard, rx)}>
+                      {presentation.canInspect && (
+                        <TextAction
+                          onClick={() =>
+                            onInspect({
+                              cardId: presentation.cardId,
+                              prescriptionId: rx.prescription_id,
+                            })
+                          }
+                        >
                           {t('decision_ai.inspect_dossier', undefined, locale)}
                         </TextAction>
                       )}
@@ -131,23 +134,30 @@ export function PrescriptionsSection({
                   </article>
                 );
               })}
-              {extraCards.map((card) => (
-                <article key={card.card_id} className="py-2 first:pt-0.5">
-                  <span className="block truncate text-xs font-medium text-ink">{card.action_name}</span>
-                  <MetaLine
-                    parts={[
-                      <StatusLabel key="status" state={card.status} textOnly />,
-                      card.ai_review &&
-                        `${t('decision_ai.brand', undefined, locale)} ${card.ai_review.decision} ${card.ai_review.confidence_pct}%`,
-                    ]}
-                  />
-                  <div className="mt-1">
-                    <TextAction onClick={() => onInspect(card, null)}>
-                      {t('decision_ai.inspect_dossier', undefined, locale)}
-                    </TextAction>
-                  </div>
-                </article>
-              ))}
+              {extraCards.map((card) => {
+                const presentation = resolveDecisionPresentation(card, null);
+                return (
+                  <article key={card.card_id} className="py-2 first:pt-0.5">
+                    <span className="block truncate text-xs font-medium text-ink">
+                      {card.action_name}
+                    </span>
+                    <MetaLine
+                      parts={[
+                        <StatusLabel key="status" state={presentation.status} textOnly />,
+                        presentation.review &&
+                          `${t('decision_ai.brand', undefined, locale)} ${presentation.review.decision} ${presentation.review.confidence_pct}%`,
+                      ]}
+                    />
+                    <div className="mt-1">
+                      <TextAction
+                        onClick={() => onInspect({ cardId: card.card_id, prescriptionId: null })}
+                      >
+                        {t('decision_ai.inspect_dossier', undefined, locale)}
+                      </TextAction>
+                    </div>
+                  </article>
+                );
+              })}
             </>
           )}
         </div>

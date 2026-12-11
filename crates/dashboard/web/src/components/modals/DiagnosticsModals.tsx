@@ -3,6 +3,7 @@ import type { AdminPage } from '@/components/layout/consoleNav';
 import { isAutopilotActive, PilotWidget } from '@/components/pilot/PilotWidget';
 import { DetailSheet } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
+import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   AdminOpExecuteReply,
   AutopilotStatus,
@@ -22,10 +23,11 @@ export interface DiagnosticsModalsProps {
   locale: Locale;
   clusterSnapshot: ClusterSnapshot | null;
   autopilotStatus: AutopilotStatus | null;
+  autopilotSync?: SyncState;
   overlays: AdminOverlayController;
   onNavigate: (page: AdminPage) => void;
   onOpExecuted: (reply: AdminOpExecuteReply) => void;
-  onRefreshAdminState: () => void;
+  onRefreshAdminState: () => void | Promise<void>;
 }
 
 export function DiagnosticsModals({
@@ -34,6 +36,7 @@ export function DiagnosticsModals({
   locale,
   clusterSnapshot,
   autopilotStatus,
+  autopilotSync,
   overlays,
   onNavigate,
   onOpExecuted,
@@ -90,6 +93,7 @@ export function DiagnosticsModals({
             workspace="admin"
             isAdmin={session.is_admin}
             autopilotStatus={autopilotStatus}
+            autopilotSync={autopilotSync}
             activeViewLabel={pageTitle}
             attachedTarget={overlays.attachedPilotTarget}
             open={overlays.pilotOpen}

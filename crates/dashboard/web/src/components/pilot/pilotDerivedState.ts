@@ -4,8 +4,10 @@ import type {
   AutopilotContext,
   CircuitBreakerStatus,
   DecisionPrescription,
+  Tier2AiReview,
+  Tier2EvidenceDossier,
 } from '@/lib/types';
-import type { PilotMessage, PilotWidgetProps } from './pilotTypes';
+import type { PilotInspectorTarget, PilotMessage, PilotWidgetProps } from './pilotTypes';
 
 /** Maximum number of messages retained in a Pilot chat session transcript. */
 export const PILOT_TRANSCRIPT_MAX_MESSAGES = 80;
@@ -66,9 +68,86 @@ export function formatAnalyzePrescriptionText(rx: DecisionPrescription): string 
   return `${rx.title} (${rx.prescription_id}) · ${rx.confidence_pct}% · ${rx.status}\n${rx.root_cause}\n${rx.recommended_action}`;
 }
 
+export interface TransientPilotDecisions {
+  prescriptions?: readonly DecisionPrescription[];
+  cards?: readonly AutopilotApprovalCard[];
+}
+
+export interface ResolvedDecisionPresentation {
+  cardId: string | null;
+  status: string;
+  isPending: boolean;
+  canConfirm: boolean;
+  canInspect: boolean;
+  dossier: Tier2EvidenceDossier | null;
+  review: Tier2AiReview | null;
+}
+
+export function isPendingDecisionStatus(status: string | null | undefined): boolean {
+  return status === 'pending' || status === 'pending_approval';
+}
+
+/**
+ * Single authority for row, badge, chip, and inspector presentation derived
+ * from the authoritative status snapshot. Both pending states agree on the
+ * prescription status, while any non-pending transition on either record
+ * immediately supersedes a stale pending state.
+ */
+export function resolveDecisionPresentation(
+  card: AutopilotApprovalCard | null,
+  prescription: DecisionPrescription | null,
+): ResolvedDecisionPresentation {
+  const cardId = card?.card_id ?? prescription?.approval_card_id ?? null;
+  let status = '';
+  if (prescription && card) {
+    const rxPending = isPendingDecisionStatus(prescription.status);
+    const cardPending = isPendingDecisionStatus(card.status);
+    status = rxPending && !cardPending ? card.status : prescription.status;
+  } else if (prescription) {
+    status = prescription.status;
+  } else if (card) {
+    status = card.status;
+  }
+  const isPending = isPendingDecisionStatus(status);
+  const dossier = card?.dossier ?? prescription?.dossier ?? null;
+  const review = card?.ai_review ?? prescription?.ai_review ?? null;
+  const canConfirm = Boolean(cardId && isPending);
+  const canInspect = Boolean(
+    card ||
+      dossier ||
+      review ||
+      prescription?.tier === 'tier2_human_approval_required' ||
+      cardId,
+  );
+  return {
+    cardId,
+    status,
+    isPending,
+    canConfirm,
+    canInspect,
+    dossier,
+    review,
+  };
+}
+
+function mergeTransientById<T>(
+  base: readonly T[] | undefined,
+  overrides: readonly T[] | undefined,
+  getId: (item: T) => string,
+): T[] {
+  const baseList = base ?? [];
+  if (!overrides || overrides.length === 0) {
+    return [...baseList];
+  }
+  const overrideIds = new Set(overrides.map(getId));
+  return [...overrides, ...baseList.filter((item) => !overrideIds.has(getId(item)))];
+}
+
 export interface PilotPrescriptionSnapshot {
   activePrescriptions: DecisionPrescription[];
   visiblePrescriptions: DecisionPrescription[];
+  prescriptionsById: Map<string, DecisionPrescription>;
+  prescriptionsByCardId: Map<string, DecisionPrescription>;
   cardsById: Map<string, AutopilotApprovalCard>;
   extraCards: AutopilotApprovalCard[];
   pendingCards: AutopilotApprovalCard[];
@@ -76,39 +155,92 @@ export interface PilotPrescriptionSnapshot {
 }
 
 export function derivePrescriptionSnapshot(
-  statusPrescriptions: DecisionPrescription[] | undefined,
-  livePrescriptions: DecisionPrescription[] | null,
-  statusCards: AutopilotApprovalCard[] | undefined,
+  statusPrescriptions: readonly DecisionPrescription[] | undefined,
+  statusCards: readonly AutopilotApprovalCard[] | undefined,
+  transient?: TransientPilotDecisions | null,
 ): PilotPrescriptionSnapshot {
-  const rawPrescriptions = livePrescriptions ?? statusPrescriptions ?? [];
-  const activePrescriptions = [...rawPrescriptions].sort(
-    (a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0),
-  );
+  const activePrescriptions = mergeTransientById(
+    statusPrescriptions,
+    transient?.prescriptions,
+    (rx) => rx.prescription_id,
+  ).sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0));
   const visiblePrescriptions = activePrescriptions.slice(0, 6);
-  const cards = statusCards ?? [];
+  const cards = mergeTransientById(statusCards, transient?.cards, (c) => c.card_id);
   const cardsById = new Map(cards.map((c) => [c.card_id, c]));
+  const prescriptionsById = new Map<string, DecisionPrescription>();
+  const prescriptionsByCardId = new Map<string, DecisionPrescription>();
+  for (const rx of activePrescriptions) {
+    prescriptionsById.set(rx.prescription_id, rx);
+    if (rx.approval_card_id && !prescriptionsByCardId.has(rx.approval_card_id)) {
+      prescriptionsByCardId.set(rx.approval_card_id, rx);
+    }
+  }
+
   const visibleCardIds = new Set(
     visiblePrescriptions.map((rx) => rx.approval_card_id).filter((id): id is string => Boolean(id)),
   );
   const extraCards = cards.filter((c) => !visibleCardIds.has(c.card_id));
 
-  const pendingCards = cards.filter((c) => c.status === 'pending');
-  const pendingCardIds = new Set(pendingCards.map((c) => c.card_id));
-  const extraPendingRx = activePrescriptions.filter(
-    (rx) =>
-      rx.status === 'pending_approval' &&
-      (!rx.approval_card_id || !pendingCardIds.has(rx.approval_card_id)),
-  ).length;
-  const pendingCount = pendingCards.length + extraPendingRx;
+  const linkedCardIds = new Set<string>();
+  const countedPendingCardIds = new Set<string>();
+  let pendingCount = 0;
+  for (const rx of activePrescriptions) {
+    const matchedCard = rx.approval_card_id ? (cardsById.get(rx.approval_card_id) ?? null) : null;
+    if (rx.approval_card_id) {
+      linkedCardIds.add(rx.approval_card_id);
+    }
+    const presentation = resolveDecisionPresentation(matchedCard, rx);
+    if (presentation.isPending) {
+      if (!rx.approval_card_id || !countedPendingCardIds.has(rx.approval_card_id)) {
+        pendingCount += 1;
+        if (rx.approval_card_id) {
+          countedPendingCardIds.add(rx.approval_card_id);
+        }
+      }
+    }
+  }
+
+  const pendingCards: AutopilotApprovalCard[] = [];
+  for (const card of cards) {
+    const matchedRx = prescriptionsByCardId.get(card.card_id) ?? null;
+    const presentation = resolveDecisionPresentation(card, matchedRx);
+    if (presentation.isPending) {
+      pendingCards.push(card);
+      if (!linkedCardIds.has(card.card_id)) {
+        pendingCount += 1;
+      }
+    }
+  }
 
   return {
     activePrescriptions,
     visiblePrescriptions,
+    prescriptionsById,
+    prescriptionsByCardId,
     cardsById,
     extraCards,
     pendingCards,
     pendingCount,
   };
+}
+
+export function resolveInspectorTarget(
+  snapshot: PilotPrescriptionSnapshot,
+  target: PilotInspectorTarget | null,
+): { card: AutopilotApprovalCard | null; prescription: DecisionPrescription | null } {
+  if (!target) {
+    return { card: null, prescription: null };
+  }
+  const byPrescriptionId = target.prescriptionId
+    ? snapshot.prescriptionsById.get(target.prescriptionId)
+    : undefined;
+  const byCardId = target.cardId
+    ? snapshot.prescriptionsByCardId.get(target.cardId)
+    : undefined;
+  const prescription = byPrescriptionId ?? byCardId ?? null;
+  const resolvedCardId = target.cardId ?? prescription?.approval_card_id ?? null;
+  const card = resolvedCardId ? (snapshot.cardsById.get(resolvedCardId) ?? null) : null;
+  return { card, prescription };
 }
 
 export function deriveSuggestedChips(
@@ -123,8 +255,12 @@ export function deriveSuggestedChips(
   if (prescriptionsOpen) {
     for (const rx of snapshot.visiblePrescriptions) {
       stripChipLabels.add(`Explain ${rx.prescription_id}`);
-      if (rx.approval_card_id && rx.status === 'pending_approval') {
-        stripChipLabels.add(`${confirmVerb} ${rx.approval_card_id}`);
+      const matchedCard = rx.approval_card_id
+        ? (snapshot.cardsById.get(rx.approval_card_id) ?? null)
+        : null;
+      const presentation = resolveDecisionPresentation(matchedCard, rx);
+      if (presentation.canConfirm && presentation.cardId) {
+        stripChipLabels.add(`${confirmVerb} ${presentation.cardId}`);
       }
     }
   }

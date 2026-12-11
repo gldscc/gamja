@@ -1,10 +1,16 @@
 import type { WorkspaceKind } from '@/components/layout/ConsoleShell';
+import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   AutopilotContext,
   AutopilotStatus,
   Locale,
   Tier2ApprovalMode,
 } from '@/lib/types';
+
+export interface PilotInspectorTarget {
+  cardId: string | null;
+  prescriptionId: string | null;
+}
 
 export interface PilotMessage {
   id: string;
@@ -21,12 +27,13 @@ export interface PilotWidgetProps {
   workspace: WorkspaceKind;
   isAdmin: boolean;
   autopilotStatus: AutopilotStatus | null;
+  autopilotSync?: SyncState;
   activeViewLabel: string;
   attachedTarget: AutopilotContext | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onClearAttachedTarget: () => void;
-  onAfterAction: () => void;
+  onAfterAction: () => void | Promise<void>;
   csrfToken: string;
   locale: Locale;
 }

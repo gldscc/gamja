@@ -5,6 +5,7 @@ import { ApiError, askAutopilot, runAutopilotDecide, setDecisionAiMode } from '@
 import { t } from '@/lib/i18n';
 import type {
   AutopilotApprovalCard,
+  AutopilotStatus,
   CircuitBreakerStatus,
   DecisionPrescription,
   Tier2ApprovalMode,
@@ -18,18 +19,39 @@ import {
   formatAnalyzePrescriptionText,
   formatPilotApiError,
   makePilotMessageId,
+  resolveInspectorTarget,
 } from './pilotDerivedState';
 import {
-  isAutopilotActive,
   normalizeTier2Mode,
+  type PilotInspectorTarget,
   type PilotMessage,
   type PilotWidgetProps,
 } from './pilotTypes';
-import { usePilotPrescriptions } from './usePilotPrescriptions';
+
+const MAX_TRANSIENT_DECISIONS = 16;
+
+interface AnchoredTransientDecisions {
+  baseStatus: AutopilotStatus | null;
+  prescriptions: DecisionPrescription[];
+  cards: AutopilotApprovalCard[];
+}
+
+function prependUniqueById<T>(
+  incoming: readonly T[],
+  existing: readonly T[],
+  getId: (item: T) => string,
+): T[] {
+  if (incoming.length === 0) {
+    return existing.slice(0, MAX_TRANSIENT_DECISIONS);
+  }
+  const incomingIds = new Set(incoming.map(getId));
+  return [...incoming, ...existing.filter((item) => !incomingIds.has(getId(item)))].slice(
+    0,
+    MAX_TRANSIENT_DECISIONS,
+  );
+}
 
 export function usePilotSession({
-  workspace,
-  isAdmin,
   autopilotStatus,
   activeViewLabel,
   attachedTarget,
@@ -39,6 +61,7 @@ export function usePilotSession({
   locale,
 }: PilotWidgetProps) {
   const [messages, setMessages] = React.useState<PilotMessage[]>([]);
+  const [prescriptionsOpen, setPrescriptionsOpen] = React.useState(true);
   const [suggestedFromServer, setSuggestedFromServer] = React.useState<string[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [analyzing, setAnalyzing] = React.useState(false);
@@ -56,27 +79,13 @@ export function usePilotSession({
   });
   const modeBusy = modeAction.loading;
   const modeError = modeAction.error ?? '';
-  const [drawerOpen, setDrawerOpen] = React.useState(false);
-  const [inspectedCard, setInspectedCard] = React.useState<AutopilotApprovalCard | null>(null);
-  const [inspectedRx, setInspectedRx] = React.useState<DecisionPrescription | null>(null);
+  const [inspectorTarget, setInspectorTarget] = React.useState<PilotInspectorTarget | null>(null);
+  const [transient, setTransient] = React.useState<AnchoredTransientDecisions | null>(null);
+  const latestStatusRef = React.useRef<AutopilotStatus | null>(autopilotStatus);
+  latestStatusRef.current = autopilotStatus;
   const scrollEndRef = React.useRef<HTMLDivElement>(null);
   const promptReq = useLatestRequest();
   const analyzeReq = useLatestRequest();
-
-  const isConnectedAndConfigured = isAutopilotActive(autopilotStatus);
-  const {
-    livePrescriptions,
-    prescriptionsOpen,
-    setPrescriptionsOpen,
-    refreshPrescriptions,
-    refreshPrescriptionsAfterAnalyze,
-  } = usePilotPrescriptions({
-    open,
-    workspace,
-    isAdmin,
-    isConnectedAndConfigured,
-    autopilotStatus,
-  });
 
   React.useEffect(() => {
     setTier2Mode(normalizeTier2Mode(autopilotStatus?.tier2_approval_mode));
@@ -86,10 +95,46 @@ export function usePilotSession({
     setBreakerStatus(autopilotStatus?.circuit_breaker ?? null);
   }, [autopilotStatus?.circuit_breaker]);
 
+  // Any newer authoritative status snapshot supersedes transient local responses.
+  React.useEffect(() => {
+    setTransient((prev) => (prev && prev.baseStatus === autopilotStatus ? prev : null));
+  }, [autopilotStatus]);
+
   React.useEffect(() => {
     if (!open) return;
     scrollEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
   }, [messages, open]);
+
+  const recordTransientDecisions = React.useCallback(
+    (update: {
+      prescriptions?: DecisionPrescription[];
+      cards?: AutopilotApprovalCard[];
+    }) => {
+      const incomingRx = update.prescriptions ?? [];
+      const incomingCards = update.cards ?? [];
+      if (incomingRx.length === 0 && incomingCards.length === 0) {
+        return;
+      }
+      const baseStatus = latestStatusRef.current;
+      setTransient((prev) => {
+        const current = prev && prev.baseStatus === baseStatus ? prev : null;
+        return {
+          baseStatus,
+          prescriptions: prependUniqueById(
+            incomingRx,
+            current?.prescriptions ?? [],
+            (rx) => rx.prescription_id,
+          ),
+          cards: prependUniqueById(
+            incomingCards,
+            current?.cards ?? [],
+            (card) => card.card_id,
+          ),
+        };
+      });
+    },
+    [],
+  );
 
   async function handleTier2ModeChange(nextMode: Tier2ApprovalMode) {
     if (modeBusy || nextMode === tier2Mode) return;
@@ -101,17 +146,21 @@ export function usePilotSession({
       if (res.value.circuit_breaker) {
         setBreakerStatus(res.value.circuit_breaker);
       }
-      onAfterAction();
+      void onAfterAction();
     } else if (!res.aborted) {
       setTier2Mode(prevMode);
     }
   }
 
-  function openInspector(card: AutopilotApprovalCard | null, rx: DecisionPrescription | null) {
-    setInspectedCard(card);
-    setInspectedRx(rx);
-    setDrawerOpen(true);
-  }
+  const openInspector = React.useCallback((target: PilotInspectorTarget) => {
+    setInspectorTarget(target);
+  }, []);
+
+  const setDrawerOpen = React.useCallback((nextOpen: boolean) => {
+    if (!nextOpen) {
+      setInspectorTarget(null);
+    }
+  }, []);
 
   async function sendPrompt(promptText: string) {
     const trimmed = promptText.trim();
@@ -135,6 +184,13 @@ export function usePilotSession({
           reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0),
         );
       }
+      const returnedCards = [
+        ...(reply.card ? [reply.card] : []),
+        ...(Array.isArray(reply.blocked_cards) ? reply.blocked_cards : []),
+      ];
+      if (returnedCards.length > 0) {
+        recordTransientDecisions({ cards: returnedCards });
+      }
       const assistantMsg: PilotMessage = {
         id: makePilotMessageId('a'),
         role: 'assistant',
@@ -146,9 +202,7 @@ export function usePilotSession({
         decisionStatus: reply.decision_status ?? null,
       };
       setMessages((prev) => appendBoundedPilotMessage(prev, assistantMsg));
-      await refreshPrescriptions();
-      if (!promptReq.isCurrent(token)) return;
-      onAfterAction();
+      void onAfterAction();
     } catch (err) {
       if (!promptReq.isCurrent(token)) return;
       setMessages((prev) =>
@@ -179,8 +233,16 @@ export function usePilotSession({
         csrfToken,
       );
       if (!analyzeReq.isCurrent(token)) return;
-      await refreshPrescriptionsAfterAnalyze(evalResult?.prescription);
-      if (!analyzeReq.isCurrent(token)) return;
+      recordTransientDecisions({
+        prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
+        cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
+      });
+      if (evalResult?.tier2_approval_mode) {
+        setTier2Mode(normalizeTier2Mode(evalResult.tier2_approval_mode));
+      }
+      if (evalResult?.circuit_breaker) {
+        setBreakerStatus(evalResult.circuit_breaker);
+      }
       if (evalResult?.prescription) {
         const rx = evalResult.prescription;
         setMessages((prev) =>
@@ -195,7 +257,7 @@ export function usePilotSession({
         );
       }
       setPrescriptionsOpen(true);
-      onAfterAction();
+      void onAfterAction();
     } catch (err) {
       if (!analyzeReq.isCurrent(token)) return;
       setMessages((prev) =>
@@ -216,14 +278,22 @@ export function usePilotSession({
     }
   }
 
+  const activeTransient =
+    transient && transient.baseStatus === autopilotStatus ? transient : null;
+
   const prescriptionSnapshot = React.useMemo(
     () =>
       derivePrescriptionSnapshot(
         autopilotStatus?.prescriptions,
-        livePrescriptions,
         autopilotStatus?.cards,
+        activeTransient,
       ),
-    [autopilotStatus?.prescriptions, livePrescriptions, autopilotStatus?.cards],
+    [autopilotStatus?.prescriptions, autopilotStatus?.cards, activeTransient],
+  );
+
+  const inspected = React.useMemo(
+    () => resolveInspectorTarget(prescriptionSnapshot, inspectorTarget),
+    [prescriptionSnapshot, inspectorTarget],
   );
 
   const chipState = React.useMemo(
@@ -248,10 +318,10 @@ export function usePilotSession({
     modeBusy,
     modeError,
     effectiveBreaker: breakerStatus ?? DEFAULT_CIRCUIT_BREAKER,
-    drawerOpen,
+    drawerOpen: inspectorTarget !== null,
     setDrawerOpen,
-    inspectedCard,
-    inspectedRx,
+    inspectedCard: inspected.card,
+    inspectedRx: inspected.prescription,
     scrollEndRef,
     handleTier2ModeChange,
     openInspector,
