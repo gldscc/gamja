@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/gldscc/gamja-operator
+  repository: ghcr.io/sigee-hub/gamja-operator
   # Empty `tag` derives from `.Chart.AppVersion` automatically.
   tag: ""
   pullPolicy: IfNotPresent
@@ -8,7 +8,8 @@ imagePullSecrets: []
 replicaCount: 2
 
 config:
-  gamjaEndpoint: "https://gamja.storage.svc.cluster.local:8443"
+  # Required. Use the public HTTPS origin that serves STS, e.g. https://sts.gamja.example.com.
+  gamjaEndpoint: ""
   region: "us-east-1"
   stsAudience: "gamja-sts"
   resyncIntervalSeconds: 300

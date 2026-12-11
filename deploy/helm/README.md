@@ -184,10 +184,17 @@ See [`deploy/observability/README.md`](../observability/README.md) for the full 
 
 The `gamja-operator` subchart (`deploy/helm/charts/operator`) is disabled by default (`operator.enabled=false`). Core Gamja supports Kubernetes `>= 1.29`, while enabling `operator.enabled=true` requires Kubernetes **`>= 1.33`** (enforced at template render time).
 
+Set `operator.config.gamjaEndpoint` to the public HTTPS origin of the STS Ingress.
+This example uses a dedicated `ingress.idVaultHost` and assumes `storage-values.yaml` configures
+cluster mode, Id Vault, and Ingress TLS for that hostname. Use a hostname that operator Pods can
+resolve and reach, and include only its scheme and authority.
+
 ```sh
-helm upgrade --install gamja ./deploy/helm -n storage \
+STS_INGRESS_HOST=sts.gamja.example.com
+helm upgrade --install gamja ./deploy/helm -n storage -f storage-values.yaml \
+  --set ingress.idVaultHost="$STS_INGRESS_HOST" \
   --set operator.enabled=true \
-  --set operator.config.gamjaEndpoint=https://gamja.storage.svc.cluster.local:8443 \
+  --set operator.config.gamjaEndpoint="https://$STS_INGRESS_HOST" \
   --set 'operator.tenantNamespaces={team-a,team-b}'
 ```
 

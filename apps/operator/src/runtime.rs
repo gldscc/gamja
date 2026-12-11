@@ -9,7 +9,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use kube::Client;
-use model::Result;
+use model::{
+    Result,
+    time::{Clock, SystemClock},
+};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 use transport::http_client::HttpClient;
@@ -23,7 +26,9 @@ pub struct ControllerContext {
     pub metrics: Arc<OperatorMetrics>,
 }
 
-/// Pluggable controller specification started by [`OperatorRuntime::run`] when this replica leads.
+/// Pluggable controller started by [`OperatorRuntime::run`] while this replica leads.
+/// The runtime cancels the controller future on lease loss. Reconciliation work must be
+/// scoped to that future so it stops with the leadership term.
 #[async_trait]
 pub trait ControllerSpec: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -36,21 +41,33 @@ pub struct OperatorRuntime {
     config: Arc<OperatorConfig>,
     credentials: Arc<NamespaceCredentials>,
     metrics: Arc<OperatorMetrics>,
+    clock: Arc<dyn Clock>,
 }
 
 impl OperatorRuntime {
     pub fn new(client: Client, config: OperatorConfig, http_client: HttpClient) -> Self {
-        let credentials = Arc::new(NamespaceCredentials::new(
+        Self::with_clock(client, config, http_client, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        client: Client,
+        config: OperatorConfig,
+        http_client: HttpClient,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let credentials = Arc::new(NamespaceCredentials::with_clock(
             client.clone(),
             http_client,
             config.gamja_endpoint.clone(),
             config.sts_audience.clone(),
+            clock.clone(),
         ));
         Self {
             client,
             config: Arc::new(config),
             credentials,
             metrics: Arc::new(OperatorMetrics::new()),
+            clock,
         }
     }
 
@@ -100,8 +117,8 @@ impl OperatorRuntime {
             lease_duration: Duration::from_secs(self.config.lease_duration_s),
             renew_period: Duration::from_secs(self.config.renew_period_s),
         };
-        let elector = LeaseElector::new(self.client.clone(), lease_cfg);
-        let (leader_tx, mut leader_rx) = watch::channel(false);
+        let elector = LeaseElector::new(self.client.clone(), lease_cfg, self.clock);
+        let (leader_tx, mut leader_rx) = watch::channel(None);
         let elector_task = tokio::spawn(elector.run(leader_tx, shutdown.clone()));
 
         let controllers: Arc<Vec<Box<dyn ControllerSpec>>> = Arc::new(controllers);
@@ -115,36 +132,34 @@ impl OperatorRuntime {
         let mut active_stop: Option<watch::Sender<bool>> = None;
         let mut active_tasks: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
 
-        loop {
+        while !*shutdown.borrow() {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
+                _ = shutdown.changed() => break,
                 changed = leader_rx.changed() => {
                     if changed.is_err() {
                         break;
                     }
-                    let is_leader = *leader_rx.borrow();
-                    self.metrics.set_leader(is_leader);
-                    if is_leader && active_stop.is_none() {
+                    let leadership = leader_rx.borrow_and_update().clone();
+                    stop_controllers(&mut active_stop, &mut active_tasks).await;
+                    self.metrics.set_leader(leadership.is_some());
+                    if let Some(leadership) = leadership {
                         let (stop_tx, stop_rx) = watch::channel(false);
                         for idx in 0..controllers.len() {
                             let specs = controllers.clone();
                             let ctrl_ctx = ctx.clone();
                             let ctrl_stop = stop_rx.clone();
+                            let mut leadership = leadership.clone();
                             active_tasks.spawn(async move {
                                 let spec = &specs[idx];
-                                let kind = spec.kind();
-                                let res = spec.run(ctrl_ctx, ctrl_stop).await;
-                                (kind, res)
+                                tokio::select! {
+                                    biased;
+                                    () = leadership.lost() => (spec.kind(), Ok(())),
+                                    result = spec.run(ctrl_ctx, ctrl_stop) => (spec.kind(), result),
+                                }
                             });
                         }
                         active_stop = Some(stop_tx);
-                    } else if !is_leader {
-                        stop_controllers(&mut active_stop, &mut active_tasks).await;
                     }
                 }
                 Some(joined) = active_tasks.join_next(), if !active_tasks.is_empty() => {

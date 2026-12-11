@@ -64,6 +64,10 @@ pub enum CredentialError {
     Configuration(&'static str),
     Profile(&'static str),
     TokenUnavailable,
+    TokenRequest {
+        status: Option<http::StatusCode>,
+        detail: String,
+    },
     Sts(PublicApiError),
     InvalidStsResponse,
     Expired,
@@ -75,6 +79,7 @@ impl fmt::Display for CredentialError {
             Self::Configuration(message) => write!(f, "credential configuration: {message}"),
             Self::Profile(message) => write!(f, "credential profile: {message}"),
             Self::TokenUnavailable => f.write_str("web identity token unavailable"),
+            Self::TokenRequest { .. } => f.write_str("web identity token request failed"),
             Self::Sts(error) => write!(f, "STS exchange failed: {error}"),
             Self::InvalidStsResponse => f.write_str("invalid STS credentials response"),
             Self::Expired => f.write_str("credentials have expired"),

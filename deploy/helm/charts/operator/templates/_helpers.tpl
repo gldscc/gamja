@@ -18,8 +18,20 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- if not (semverCompare ">=1.33-0" .Capabilities.KubeVersion.Version) -}}
 {{- fail (printf "gamja-operator requires Kubernetes >= 1.33 (detected %s); set operator.enabled=false on clusters below 1.33" .Capabilities.KubeVersion.Version) -}}
 {{- end -}}
-{{- if not (or (hasPrefix "https://" .Values.config.gamjaEndpoint) (hasPrefix "http://127.0.0.1" .Values.config.gamjaEndpoint) (hasPrefix "http://localhost" .Values.config.gamjaEndpoint)) -}}
-{{- fail "operator.config.gamjaEndpoint must use https:// (or loopback http:// for local testing)" -}}
+{{- $endpoint := .Values.config.gamjaEndpoint | trim | lower -}}
+{{- $portAndRoot := "(:[0-9]+)?/?$" -}}
+{{- $https := regexMatch (printf "^https://([a-z0-9._~-]+|\\[[a-f0-9:.]+\\])%s" $portAndRoot) $endpoint -}}
+{{- $octet := "([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])" -}}
+{{- $ipv4 := regexMatch (printf "^http://127(\\.%s){3}%s" $octet $portAndRoot) $endpoint -}}
+{{- $ipv6 := false -}}
+{{- if regexMatch (printf "^http://\\[[0-9:]+\\]%s" $portAndRoot) $endpoint -}}
+  {{- $host := regexFind "\\[[0-9:]+\\]" $endpoint | trimAll "[]" -}}
+  {{- $expanded := regexMatch "^(0{1,4}:){7}0{0,3}1$" $host -}}
+  {{- $compressed := and (regexMatch "^(0{1,4}(:0{1,4}){0,5})?::(0{1,4}:){0,6}0{0,3}1$" $host) (lt (len (compact (splitList ":" $host))) 8) -}}
+  {{- $ipv6 = or $expanded $compressed -}}
+{{- end -}}
+{{- if not (or $https $ipv4 $ipv6) -}}
+{{- fail "operator.config.gamjaEndpoint must be an HTTPS STS origin, or an HTTP loopback IP origin for local testing" -}}
 {{- end -}}
 {{- if empty .Values.config.region -}}
 {{- fail "operator.config.region must not be empty" -}}

@@ -5,6 +5,7 @@ use gateway_kit::GatewayConfig;
 use model::{Error, Result, fs::read_text};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::Path, time::Duration};
+use transport::public_client::endpoint_origin;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/gamja/operator.toml";
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
@@ -132,15 +133,8 @@ impl OperatorConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !(self.gamja_endpoint.starts_with("https://")
-            || self.gamja_endpoint.starts_with("http://127.0.0.1")
-            || self.gamja_endpoint.starts_with("http://localhost")
-            || self.gamja_endpoint.starts_with("http://[::1]"))
-        {
-            return Err(Error::InvalidArgument(
-                "gamja_endpoint must use https:// (or loopback http:// for local testing)".into(),
-            ));
-        }
+        endpoint_origin(&self.gamja_endpoint)
+            .map_err(|err| Error::InvalidArgument(format!("gamja_endpoint: {err}").into()))?;
         if self.region.is_empty() {
             return Err(Error::InvalidArgument("region must not be empty".into()));
         }

@@ -26,8 +26,8 @@ use contracts::{
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use gamja_operator::{
-    ElectionState, IDLE_EVICTION_SECS, IdentityError, LeaderElectionConfig, LeaseElector,
-    NamespaceCredentials, OPERATOR_SERVICE_ACCOUNT, OperatorConfig, OperatorMetrics,
+    ControllerContext, ControllerSpec, IDLE_EVICTION_SECS, IdentityError, NamespaceCredentials,
+    OPERATOR_SERVICE_ACCOUNT, OperatorConfig, OperatorMetrics, OperatorRuntime,
     TOKEN_EXPIRATION_SECONDS, server::OperatorHttpServer,
 };
 use gateway_kit::http::{HttpServerConfig, serve_api_http};
@@ -51,6 +51,7 @@ use model::{
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
+    future::pending,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
@@ -58,7 +59,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep_until, timeout_at},
+};
 use tower_test::mock;
 use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest};
 
@@ -97,10 +101,12 @@ impl MockLeaseStore {
 
 fn spawn_mock_lease_api(
     store: Arc<Mutex<MockLeaseStore>>,
+    stall_after_renewal: Option<mpsc::UnboundedSender<()>>,
 ) -> (Client, tokio::task::JoinHandle<()>) {
     let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
     let client = Client::new(mock_service, "gamja-system");
     let task = tokio::spawn(async move {
+        let mut renewed = false;
         while let Some((req, send)) = handle.next_request().await {
             let method = req.method().clone();
             let path = req.uri().path().to_owned();
@@ -111,6 +117,14 @@ fn spawn_mock_lease_api(
                 .expect("collect mock request body")
                 .to_bytes();
 
+            if method == Method::PUT {
+                if renewed && let Some(stalled) = &stall_after_renewal {
+                    stalled.send(()).expect("record stalled renewal");
+                    // The other replica's connection can still access the Lease.
+                    pending::<()>().await;
+                }
+                renewed = true;
+            }
             let resp = handle_lease_request(&store, &method, &path, &body_bytes);
             send.send_response(resp);
         }
@@ -196,54 +210,124 @@ fn k8s_status(status: StatusCode, reason: &str, message: &str) -> Response<KubeB
     )
 }
 
-#[tokio::test]
+struct PendingController(mpsc::UnboundedSender<bool>);
+
+struct Reconciling(mpsc::UnboundedSender<bool>);
+
+impl Drop for Reconciling {
+    fn drop(&mut self) {
+        let _ = self.0.send(false);
+    }
+}
+
+#[async_trait::async_trait]
+impl ControllerSpec for PendingController {
+    fn kind(&self) -> &'static str {
+        "PendingController"
+    }
+
+    async fn run(&self, _ctx: ControllerContext, _shutdown: watch::Receiver<bool>) -> Result<()> {
+        let _reconciling = Reconciling(self.0.clone());
+        self.0.send(true).expect("record controller start");
+        pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn leader_election_single_leader_and_failover_within_one_lease() {
     let store = MockLeaseStore::new();
-    let clock = FakeClock::new_ms(1_700_000_000_000);
-    let (client_a, task_a) = spawn_mock_lease_api(store.clone());
-    let (client_b, task_b) = spawn_mock_lease_api(store.clone());
+    let (stalled, mut renewal_stalled) = mpsc::unbounded_channel();
+    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), Some(stalled));
+    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None);
+    let config = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        lease_namespace = "gamja-system"
+        holder_identity = "replica-a"
+        bind = "127.0.0.1:0"
+        "#,
+    )
+    .expect("operator config");
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (events_a_tx, mut events_a) = mpsc::unbounded_channel();
+    let (events_b_tx, mut events_b) = mpsc::unbounded_channel();
+    let runtime_a = OperatorRuntime::with_clock(
+        client_a,
+        config.clone(),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_700_000_000_000),
+    );
+    let runtime_b = OperatorRuntime::with_clock(
+        client_b,
+        OperatorConfig {
+            holder_identity: "replica-b".to_owned(),
+            ..config
+        },
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_800_000_000_000),
+    );
 
-    let cfg_a = LeaderElectionConfig {
-        lease_name: "gamja-operator-leader".to_owned(),
-        namespace: "gamja-system".to_owned(),
-        holder_identity: "replica-a".to_owned(),
-        lease_duration: Duration::from_secs(15),
-        renew_period: Duration::from_secs(5),
-    };
-    let cfg_b = LeaderElectionConfig {
-        holder_identity: "replica-b".to_owned(),
-        ..cfg_a.clone()
-    };
+    let stop_a = stop_rx.clone();
+    let started = Instant::now();
+    let run_a = tokio::spawn(async move {
+        runtime_a
+            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
+            .await
+    });
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(1), events_a.recv())
+            .await
+            .expect("initial leader"),
+        Some(true)
+    );
 
-    let elector_a = LeaseElector::with_clock(client_a, cfg_a, clock.clone());
-    let elector_b = LeaseElector::with_clock(client_b, cfg_b, clock.clone());
+    // Offset the follower's observations from the leader's renewal period.
+    sleep_until(started + Duration::from_secs(4)).await;
+    let run_b = tokio::spawn(async move {
+        runtime_b
+            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
+            .await
+    });
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(11), renewal_stalled.recv())
+            .await
+            .expect("leader attempts its second renewal"),
+        Some(())
+    );
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(13), events_a.recv())
+            .await
+            .expect("stalled leader cancels in-flight reconciliation"),
+        Some(false)
+    );
+    assert_eq!(store.lock().version, 2, "only the first renewal committed");
+    assert!(
+        timeout_at(started + Duration::from_secs(18), events_b.recv())
+            .await
+            .is_err(),
+        "the skewed follower cannot take over early"
+    );
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(20), events_b.recv())
+            .await
+            .expect("failover within one configured lease"),
+        Some(true)
+    );
+    assert!(events_a.try_recv().is_err(), "old leader must stay stopped");
 
-    // Replica A acquires first; replica B sees an active lease and stays follower.
-    assert_eq!(elector_a.step().await, ElectionState::Leader);
-    assert_eq!(elector_b.step().await, ElectionState::Follower);
-
-    // At +5s (one renew period), replica A renews; replica B still cannot take over.
-    clock.advance_secs(5);
-    assert_eq!(elector_a.step().await, ElectionState::Leader);
-    assert_eq!(elector_b.step().await, ElectionState::Follower);
-
-    // Replica A stops renewing. Before the 15s lease expires (+14s), B stays follower.
-    clock.advance_secs(14);
-    assert_eq!(elector_b.step().await, ElectionState::Follower);
-
-    // At +15s (within one lease duration), replica B takes over cleanly.
-    clock.advance_secs(1);
-    assert_eq!(elector_b.step().await, ElectionState::Leader);
-
-    // Lease metadata records the new holder and incremented transition count.
     let lease = store.lock().lease.clone().expect("lease exists");
     let spec = lease.spec.expect("lease spec");
     assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
     assert_eq!(spec.lease_transitions, Some(1));
 
-    // Stale replica A now observes B's active lease and steps down to follower.
-    assert_eq!(elector_a.step().await, ElectionState::Follower);
-
+    stop_tx.send(true).expect("shutdown");
+    for task in [run_a, run_b] {
+        timeout_at(Instant::now() + Duration::from_secs(1), task)
+            .await
+            .expect("shutdown while Kubernetes is stalled")
+            .expect("operator task")
+            .expect("operator result");
+    }
     task_a.abort();
     task_b.abort();
 }
@@ -345,30 +429,30 @@ async fn token_request_targets_gamja_stack_with_audience_and_maps_errors() {
         .expect_err("stub STS denies");
     assert!(matches!(err, IdentityError::Denied { .. }), "{err:?}");
 
-    // 2. Missing SA (404) -> IdentityError::MissingServiceAccount.
-    let err = creds
-        .credentials_for("missing-sa", "arn:gamja:iam::acme:role/Stack")
-        .await
-        .expect_err("404");
-    assert_eq!(
-        err,
-        IdentityError::MissingServiceAccount {
-            namespace: "missing-sa".to_owned(),
-            service_account: OPERATOR_SERVICE_ACCOUNT.to_owned(),
-        }
-    );
-
-    // 3. RBAC 403 -> IdentityError::NamespaceNotEnrolled.
-    let err = creds
-        .credentials_for("untrusted-ns", "arn:gamja:iam::acme:role/Stack")
-        .await
-        .expect_err("403");
-    assert_eq!(
-        err,
-        IdentityError::NamespaceNotEnrolled {
-            namespace: "untrusted-ns".to_owned(),
-        }
-    );
+    // Both callers queue behind the same Kubernetes request for each denial.
+    const ROLE: &str = "arn:gamja:iam::acme:role/Stack";
+    for (namespace, expected) in [
+        (
+            "missing-sa",
+            IdentityError::MissingServiceAccount {
+                namespace: "missing-sa".to_owned(),
+                service_account: OPERATOR_SERVICE_ACCOUNT.to_owned(),
+            },
+        ),
+        (
+            "untrusted-ns",
+            IdentityError::NamespaceNotEnrolled {
+                namespace: "untrusted-ns".to_owned(),
+            },
+        ),
+    ] {
+        let (first, second) = tokio::join!(
+            creds.credentials_for(namespace, ROLE),
+            creds.credentials_for(namespace, ROLE),
+        );
+        assert_eq!(first.expect_err("TokenRequest denied"), expected);
+        assert_eq!(second.expect_err("shared TokenRequest denial"), expected);
+    }
 
     // Verify all TokenRequests targeted SA `gamja-stack` with audience `custom-gamja-sts` and 15m expiry.
     let seen = recorded.lock().clone();
@@ -648,7 +732,7 @@ async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust()
 async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
     let cfg = OperatorConfig::from_toml_str(
         r#"
-        gamja_endpoint = "https://gamja.storage.svc.cluster.local:8443"
+        gamja_endpoint = "https://sts.gamja.example.com"
         region = "us-east-1"
         sts_audience = "gamja-sts"
         "#,
@@ -663,10 +747,29 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
         assert!(d >= Duration::from_secs(270) && d <= Duration::from_secs(330));
     }
 
-    // Reject insecure non-loopback endpoint and invalid renew/lease ratio.
-    assert!(
-        OperatorConfig::from_toml_str(r#"gamja_endpoint = "http://gamja.example.com""#).is_err()
-    );
+    for endpoint in [
+        "https://sts.gamja.example.com:8443/",
+        "http://127.1.2.3:8443",
+        "http://[::1]:8443/",
+    ] {
+        OperatorConfig::from_toml_str(&format!("gamja_endpoint = {endpoint:?}"))?;
+    }
+    for endpoint in [
+        "",
+        "http://gamja.example.com",
+        "http://localhost",
+        "http://127.0.0.1.example.com",
+        "https://",
+        "https://sts.gamja.example.com/sts",
+        "https://sts.gamja.example.com/?q=1",
+        "https://sts.gamja.example.com/#fragment",
+        "https://user@sts.gamja.example.com",
+    ] {
+        assert!(
+            OperatorConfig::from_toml_str(&format!("gamja_endpoint = {endpoint:?}")).is_err(),
+            "{endpoint:?} must fail startup config validation"
+        );
+    }
     assert!(
         OperatorConfig::from_toml_str(
             r#"

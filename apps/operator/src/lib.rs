@@ -7,7 +7,7 @@
 
 pub mod config;
 pub mod identity;
-pub mod leader;
+mod leader;
 pub mod metrics;
 pub mod runtime;
 pub mod server;
@@ -17,7 +17,6 @@ pub use identity::{
     IDLE_EVICTION_SECS, IdentityError, NamespaceCredentials, OPERATOR_SERVICE_ACCOUNT,
     TOKEN_EXPIRATION_SECONDS,
 };
-pub use leader::{ElectionState, LeaderElectionConfig, LeaseElector};
 pub use metrics::OperatorMetrics;
 pub use runtime::{ControllerContext, ControllerSpec, OperatorRuntime};
 

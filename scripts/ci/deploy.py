@@ -346,7 +346,7 @@ def check_release_workflow():
     if 'image="ghcr.io/${OWNER}/${image_name}"' not in merge_run or "[.id, .image]" not in merge_run:
         raise SystemExit(f"{release_path}: merge-manifests must iterate (.id, .image) from COMPONENTS_JSON")
 
-    # 4. publish-charts must package via scripts/ci/package-helm.sh so charts/csi appVersion stays synced with SEMVER.
+    # 4. Chart packaging must receive the same registry owner and SemVer as the manifest job.
     charts_job = jobs.get("publish-charts") or {}
     pkg_step = next(
         (s for s in (charts_job.get("steps") or []) if "helm push" in str(s.get("run") or "")),
@@ -354,10 +354,16 @@ def check_release_workflow():
     )
     if not pkg_step:
         raise SystemExit(f"{release_path}: publish-charts missing helm push step")
+    pkg_env = pkg_step.get("env") or {}
+    if (pkg_env.get("OWNER"), pkg_env.get("SEMVER")) != (
+        "${{ needs.prepare.outputs.owner }}",
+        "${{ needs.prepare.outputs.semver }}",
+    ):
+        raise SystemExit(f"{release_path}: publish-charts must receive the release OWNER and SEMVER")
     pkg_run = str(pkg_step.get("run") or "")
     if 'bash scripts/ci/package-helm.sh "${SEMVER}"' not in pkg_run:
         raise SystemExit(
-            f"{release_path}: publish-charts must package via scripts/ci/package-helm.sh so charts/csi receives SEMVER"
+            f"{release_path}: publish-charts must package via scripts/ci/package-helm.sh to set release image defaults"
         )
 
 
