@@ -32,6 +32,8 @@ pub const HIST_GEN_MARKER_VALUE: [u8; 2] = HIST_GEN_FORMAT_VERSION.to_be_bytes()
 pub const OHIST: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
 pub const STATE: &[u8] = b"\x82branch_state/";
+/// Resumable merge progress checkpoint prefix: `\x82branch_merge/<merge_id>`.
+pub const MERGE_PROGRESS: &[u8] = b"\x82branch_merge/";
 /// Main trunk mutation tracker key.
 pub const MAIN_LAST_GEN: &[u8] = b"\x82branch_main/last_write_gen";
 
@@ -116,6 +118,7 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(HIST_GEN_META)
         || key.starts_with(OHIST)
         || key.starts_with(STATE)
+        || key.starts_with(MERGE_PROGRESS)
         || key == MAIN_LAST_GEN
 }
 
@@ -190,6 +193,15 @@ pub fn decode_overlay_value_owner(raw: Value) -> Result<Option<Bytes>> {
         OverlayEntry::Live(_) => Ok(Some(Bytes::from_owner(raw).slice(1..))),
         OverlayEntry::Tombstone => Ok(None),
     }
+}
+
+/// Encode resumable merge progress key: `\x82branch_merge/<merge_id>`.
+pub fn branch_merge_key(merge_id: &str) -> Result<Vec<u8>> {
+    contracts::branch::validate_merge_id(merge_id)?;
+    let mut key = Vec::with_capacity(MERGE_PROGRESS.len() + merge_id.len());
+    key.extend_from_slice(MERGE_PROGRESS);
+    key.extend_from_slice(merge_id.as_bytes());
+    Ok(key)
 }
 
 /// Encode catalog metadata key: `\x82branch/<branch_id>`.

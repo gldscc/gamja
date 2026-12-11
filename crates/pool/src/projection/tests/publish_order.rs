@@ -454,7 +454,8 @@ impl KvDurabilityPort for MidStagingBranchHook {
                         branches.merge_branch(&MergeBranchReq {
                             source_branch: self.branch_id.clone(),
                             target_branch: BranchId::main(),
-                            strategy: MergeStrategy::SourceWins,
+                            strategy: MergeStrategy::PreferBranch,
+                            merge_id: None,
                         })?;
                     }
                 }

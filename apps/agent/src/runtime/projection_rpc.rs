@@ -477,7 +477,8 @@ mod tests {
         branches.merge_branch(&MergeBranchReq {
             source_branch: branch_id.clone(),
             target_branch: BranchId::main(),
-            strategy: MergeStrategy::FastForward,
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: None,
         })?;
         drop(branches);
         drop(target_shard);
@@ -1197,7 +1198,8 @@ mod tests {
             branch_target.branch_store().merge_branch(&MergeBranchReq {
                 source_branch: archived_branch.clone(),
                 target_branch: BranchId::main(),
-                strategy: MergeStrategy::FastForward,
+                strategy: MergeStrategy::FailOnConflict,
+                merge_id: None,
             })?;
             let cow_req = make_create_req(
                 rejected_branch,

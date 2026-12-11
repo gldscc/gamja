@@ -16,12 +16,12 @@ pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
 pub(super) use query::{has_active_child_branch_snap, read_internal_state_snap};
 pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 
-use super::overlay::BranchOverlayView;
+use super::{overlay::BranchOverlayView, registry::MergeApplierRegistry};
 use crate::approval::Runtime;
 use contracts::{
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
-        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
@@ -36,6 +36,7 @@ pub struct BranchStore {
     pin_cache: Arc<BranchPinPresenceCache>,
     bridge: Arc<dyn KvDurabilityPort>,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    registry: Arc<MergeApplierRegistry>,
 }
 
 impl BranchStore {
@@ -57,6 +58,7 @@ impl BranchStore {
             pin_cache,
             bridge,
             clock_ms: Arc::new(now_ms),
+            registry: Arc::new(MergeApplierRegistry::new()),
         };
         let _ = this.backfill_history_index_if_needed();
         this
@@ -70,6 +72,7 @@ impl BranchStore {
             pin_cache,
             bridge: Arc::new(NoopKvDurabilityPort),
             clock_ms,
+            registry: Arc::new(MergeApplierRegistry::new()),
         };
         let _ = this.backfill_history_index_if_needed();
         this
@@ -106,6 +109,50 @@ impl BranchStore {
         (self.clock_ms)()
     }
 
+    /// Attach a [`MergeApplierRegistry`] for typed diff decoding and per-service write-path merge.
+    pub fn with_merge_registry(mut self, registry: Arc<MergeApplierRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// Borrow the configured [`MergeApplierRegistry`].
+    pub fn merge_registry(&self) -> &Arc<MergeApplierRegistry> {
+        &self.registry
+    }
+
+    /// Returns `true` when at least one active branch pin exists in this store.
+    pub fn has_active_pins(&self) -> Result<bool> {
+        let snap = self.store.snapshot()?;
+        self.pin_cache.has_any_pins_snap(&snap)
+    }
+
+    /// Record a `main` S3 pre-image in `\x82branch_hist/` when active branch pins exist.
+    pub fn record_main_s3_preimage(
+        &self,
+        dataset_id: model::DatasetId,
+        key: &str,
+        previous_etag: Option<&str>,
+    ) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        if !self.pin_cache.has_any_pins_snap(&snap)? {
+            return Ok(());
+        }
+        let user_key = objects::dataset_obj_key(dataset_id, key)?;
+        let write_gen = snap.generation().saturating_add(1);
+        drop(snap);
+        let hist_key = branch::keys::branch_hist_key(&user_key, write_gen)?;
+        let val = match previous_etag {
+            Some(etag) => branch::keys::encode_live_value(etag.as_bytes())?,
+            None => branch::keys::encode_tombstone().to_vec(),
+        };
+        super::commit::commit_branch_ops(
+            &self.store,
+            self.bridge(),
+            &[super::commit::OwnedKvOp::Put(hist_key, val)],
+            false,
+        )
+    }
+
     /// Open a [`BranchOverlayView`] for a branch and optional `as_of` target.
     pub fn open_view(
         &self,
@@ -136,7 +183,7 @@ impl BranchPort for BranchStore {
         Self::delete_branch(self, req)
     }
 
-    fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+    fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         Self::diff_branches(self, req)
     }
 

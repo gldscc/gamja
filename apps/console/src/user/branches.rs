@@ -7,8 +7,8 @@ use crate::{
 };
 use contracts::authz::Arn;
 use contracts::branch::{
-    BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
-    DiffBranchReq, MergeBranchReq, MergeReport,
+    BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage,
+    MergeBranchReq, MergeReport,
 };
 
 fn branch_arn(branch_id: &BranchId) -> String {
@@ -176,7 +176,7 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
         req: &DiffBranchReq,
-    ) -> ApiResult<Vec<BranchDiffEntry>> {
+    ) -> ApiResult<DiffPage> {
         req.validate()?;
         let is_admin = self.is_branch_admin(auth).await?;
         let owners = self.catalogs.owners.load_branch_owners()?;

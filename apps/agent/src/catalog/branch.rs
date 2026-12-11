@@ -148,6 +148,24 @@ impl BranchObjectRouter {
         }
     }
 
+    fn capture_main_preimage(&self, dataset: DatasetId, key: &str) -> Result<()> {
+        let shard = self.backend.router.shard_for_dataset_healthy(dataset)?;
+        let bs = shard.branch_store();
+        if !bs.has_active_pins()? {
+            return Ok(());
+        }
+        let prev_etag = match self.inner.head_object(dataset, key) {
+            Ok(info) => Some(
+                info.content_hash
+                    .map(|h| model::hex::encode(&h.0))
+                    .unwrap_or_else(|| model::hex::encode(&info.version.0)),
+            ),
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+        bs.record_main_s3_preimage(dataset, key, prev_etag.as_deref())
+    }
+
     fn split_key(key: &str) -> Result<Option<(BranchSelector, &str)>> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
             return Ok(None);
@@ -226,9 +244,11 @@ impl ObjectService for BranchObjectRouter {
                     Ok(info)
                 })
             }
-            None => self
-                .inner
-                .put_object(dataset, key, input, condition, metadata),
+            None => {
+                self.capture_main_preimage(dataset, key)?;
+                self.inner
+                    .put_object(dataset, key, input, condition, metadata)
+            }
         }
     }
 
@@ -241,6 +261,7 @@ impl ObjectService for BranchObjectRouter {
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
+            self.capture_main_preimage(dataset, key)?;
             return self
                 .inner
                 .put_object_bytes(dataset, key, input, condition, metadata);
@@ -258,6 +279,7 @@ impl ObjectService for BranchObjectRouter {
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
+            self.capture_main_preimage(dataset, key)?;
             return self
                 .inner
                 .put_verified_buffered(dataset, key, input, condition, metadata);
@@ -302,7 +324,10 @@ impl ObjectService for BranchObjectRouter {
                 condition,
                 Some(&sel),
             ),
-            None => self.inner.delete_object(dataset, key, condition),
+            None => {
+                self.capture_main_preimage(dataset, key)?;
+                self.inner.delete_object(dataset, key, condition)
+            }
         }
     }
 
