@@ -1,3 +1,4 @@
+// Entry point for the user console web application.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { UserApp } from '@/apps/UserApp';
