@@ -35,9 +35,7 @@ function makeMessage(index: number): PilotMessage {
 
 describe('Pilot transcript retention policy and render isolation (#1316)', () => {
   const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
-  let scrollIntoViewSpy: ReturnType<
-    typeof vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>
-  >;
+  let scrollIntoViewSpy: ReturnType<typeof vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>>;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -147,19 +145,27 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     expect(within(panel).getByText(`Reply #${turns} for Prompt #${turns}`)).toBeInTheDocument();
     expect(scrollIntoViewSpy).toHaveBeenCalledWith({ behavior: 'smooth' });
 
-    // Collapse widget: transcript unmounts without triggering scrollIntoView.
+    // Type an unsent draft, collapse widget, and reopen: both bounded transcript and draft survive.
+    fireEvent.change(input, { target: { value: 'unsent draft across collapse' } });
+    expect(input).toHaveValue('unsent draft across collapse');
+
     scrollIntoViewSpy.mockClear();
-    await user.click(within(panel).getByRole('button', { name: t('pilot.close', undefined, 'en') }));
+    await user.click(
+      within(panel).getByRole('button', { name: t('pilot.close', undefined, 'en') }),
+    );
     expect(screen.queryByRole('region', { name: 'AI Ops pilot' })).toBeNull();
     expect(scrollIntoViewSpy).not.toHaveBeenCalled();
 
-    // Reopen widget: bounded transcript is preserved and scrolled into view.
+    // Reopen widget: bounded transcript and unsent draft are preserved and scrolled into view.
     await user.click(screen.getByRole('button', { name: t('pilot.open', undefined, 'en') }));
     const reopenedPanel = await screen.findByRole('region', { name: 'AI Ops pilot' });
     expect(reopenedPanel.querySelectorAll('[data-pilot-message-id]')).toHaveLength(
       PILOT_TRANSCRIPT_MAX_MESSAGES,
     );
-    expect(within(reopenedPanel).getByText(/Analyze cap verification \(rx-analyze-cap\)/)).toBeInTheDocument();
+    expect(
+      within(reopenedPanel).getByText(/Analyze cap verification \(rx-analyze-cap\)/),
+    ).toBeInTheDocument();
+    expect(within(reopenedPanel).getByRole('textbox')).toHaveValue('unsent draft across collapse');
     expect(scrollIntoViewSpy).toHaveBeenCalledWith({ behavior: 'smooth' });
   });
 

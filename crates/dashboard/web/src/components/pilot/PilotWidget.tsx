@@ -1,9 +1,10 @@
+import * as React from 'react';
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
 import { useDockFootprint } from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
 import type { AutopilotStatus } from '@/lib/types';
 import { Header, PilotDecisionBar } from './Header';
-import { InputBar } from './InputBar';
+import { createPilotDraftStore, InputBar } from './InputBar';
 import { MessageList } from './MessageList';
 import { PrescriptionsSection } from './PrescriptionsSection';
 import { isAutopilotActive, type PilotWidgetProps } from './pilotTypes';
@@ -14,7 +15,10 @@ export { isAutopilotActive };
 export function PilotWidget(props: PilotWidgetProps) {
   const { workspace, isAdmin, autopilotStatus, open } = props;
   const visible =
-    workspace === 'admin' && isAdmin && isAutopilotActive(autopilotStatus) && Boolean(autopilotStatus);
+    workspace === 'admin' &&
+    isAdmin &&
+    isAutopilotActive(autopilotStatus) &&
+    Boolean(autopilotStatus);
   useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
 
   if (!visible || !autopilotStatus) {
@@ -41,6 +45,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
   } = props;
 
   const session = usePilotSession(props);
+  const [draftStore] = React.useState(createPilotDraftStore);
 
   const isLlmEnabled =
     autopilotStatus.llm_enabled !== undefined
@@ -63,11 +68,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
           aria-label={t('pilot.open', undefined, locale)}
           className="inline-flex h-10 items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95"
         >
-          <img
-            src="/console/assets/brand/mark-inverse.svg"
-            alt=""
-            className="h-4 w-4 shrink-0"
-          />
+          <img src="/console/assets/brand/mark-inverse.svg" alt="" className="h-4 w-4 shrink-0" />
           <span>Pilot</span>
           {session.pendingCount > 0 && (
             <span className="text-rail-muted tabular-nums">{session.pendingCount}</span>
@@ -125,6 +126,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         />
 
         <InputBar
+          draftStore={draftStore}
           suggestedChips={session.suggestedChips}
           disabled={session.busy || session.analyzing}
           locale={locale}
