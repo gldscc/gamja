@@ -127,8 +127,7 @@ impl LireState {
     ) -> std::result::Result<(), E> {
         check(LirePhase::Prepare)?;
         let dim = self.dir.config.dim;
-        let max_list_size = self.dir.config.max_list_size;
-        let seed_nlist = (upserts.len() / max_list_size).max(1).min(upserts.len());
+        let seed_nlist = usize::from(self.dir.config.initial_nlist).min(upserts.len());
 
         let centroids = if seed_nlist == 1 {
             let mut mean = vec![0.0f64; dim];

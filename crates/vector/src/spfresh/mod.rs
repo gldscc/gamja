@@ -59,12 +59,14 @@ pub struct SpfreshConfig {
     pub quantizer_kind: QuantizerKind,
     pub raw_encoding: RawEncoding,
     pub rotation_seed: u64,
+    /// Initial centroid list count, capped by the number of available vectors at seeding.
+    pub initial_nlist: u16,
 }
 
 impl SpfreshConfig {
     /// Creates an [`SpfreshConfig`] with SPFresh defaults (`max_list_size = 128`,
     /// `min_list_size = 16`, `k_neighbors = 8`, `raw_encoding = RawEncoding::Float32`,
-    /// `rotation_seed = FwhtRotator::default_seed()`).
+    /// `rotation_seed = FwhtRotator::default_seed()`, `initial_nlist = 1`).
     pub fn new(dim: usize, metric: DistanceMetric, quantizer_kind: QuantizerKind) -> Self {
         Self {
             max_list_size: 128,
@@ -75,6 +77,7 @@ impl SpfreshConfig {
             quantizer_kind,
             raw_encoding: RawEncoding::Float32,
             rotation_seed: FwhtRotator::default_seed(),
+            initial_nlist: 1,
         }
     }
 
@@ -98,6 +101,15 @@ impl SpfreshConfig {
         if self.k_neighbors > u32::MAX as usize {
             return Err(Error::InvalidArgument(
                 "k_neighbors exceeds u32::MAX".into(),
+            ));
+        }
+        if !(1..=contracts::table::MAX_VECTOR_NLIST).contains(&self.initial_nlist) {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "initial_nlist must be within 1..={}",
+                    contracts::table::MAX_VECTOR_NLIST
+                )
+                .into(),
             ));
         }
         Ok(())
