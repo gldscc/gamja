@@ -54,7 +54,7 @@ impl SqsGatewayNode {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -79,7 +79,11 @@ impl SqsGatewayNode {
             .with_sync_tracker(Arc::clone(&sync_tracker)),
         );
 
-        let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let app = SqsGatewayApp::new(
             backend,
             verifier,
@@ -93,7 +97,7 @@ impl SqsGatewayNode {
             },
         );
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -109,7 +113,7 @@ impl SqsGatewayNode {
 
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let task = tokio::spawn(async move {
             let res =
                 router::serve_http(listener, tls, app, max_conns, req_timeout, drain, stopping)
@@ -119,14 +123,11 @@ impl SqsGatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let plane_metrics = Arc::clone(&plane);
-        let extra_metrics: ExtraMetricsProvider =
-            Arc::new(move || plane_metrics.render_openmetrics());
-        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
+        let (metrics, metrics_addr) = start_metrics_listener(
+            config.base.metrics_bind,
             Arc::clone(&ready),
-            pool,
-            Some(extra_metrics),
+            Some(pool),
+            Arc::clone(&plane),
         )?;
 
         Ok(Self {
@@ -187,4 +188,15 @@ impl SqsGatewayNode {
         )
         .await
     }
+}
+
+/// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
+pub(crate) fn start_metrics_listener(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: Option<transport::AgentPool>,
+    plane: Arc<PlaneIsolation>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let extra_metrics: ExtraMetricsProvider = Arc::new(move || plane.render_openmetrics());
+    start_gateway_metrics_with_extra(metrics_bind, ready, pool, Some(extra_metrics))
 }

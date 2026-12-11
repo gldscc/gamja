@@ -126,6 +126,7 @@ impl ConsoleConfig {
             drain_timeout_seconds: self.drain_timeout_seconds,
             agent_wait_seconds: self.agent_wait_seconds,
             bootstrap: self.bootstrap.as_ref(),
+            plane_isolation: None,
         }
     }
 
@@ -141,6 +142,7 @@ impl ConsoleConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
+            plane_isolation: None,
         }
     }
 

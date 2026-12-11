@@ -50,7 +50,11 @@ impl FunctionGatewayApp {
         config: &FunctionGatewayConfig,
     ) -> Result<Arc<Self>> {
         let request_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let body_budget = Arc::new(Semaphore::new(
             config
                 .max_body_bytes

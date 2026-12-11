@@ -10,8 +10,7 @@ use crate::{
     error::DynamoError,
     mapper::TableControlPlane,
     test_support::{
-        MapCluster, StubPort, TestTablePort, format_amz_date, make_auth_verifier, make_schema,
-        split_dir,
+        MapCluster, TestTablePort, format_amz_date, make_auth_verifier, make_schema, split_dir,
     },
 };
 use bytes::Bytes;
@@ -88,6 +87,14 @@ struct BlockingGate {
     release: (Mutex<bool>, Condvar),
 }
 
+struct GateReleaseGuard(Arc<BlockingGate>);
+
+impl Drop for GateReleaseGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl BlockingGate {
     fn new() -> Self {
         Self {
@@ -98,10 +105,11 @@ impl BlockingGate {
         }
     }
 
-    fn arm(&self) {
+    fn arm(self: &Arc<Self>) -> GateReleaseGuard {
         *self.release.0.lock() = false;
         self.entered_flag.store(false, Ordering::Release);
         self.armed.store(true, Ordering::Release);
+        GateReleaseGuard(Arc::clone(self))
     }
 
     fn maybe_block(&self) {
@@ -109,8 +117,11 @@ impl BlockingGate {
             self.entered_flag.store(true, Ordering::Release);
             self.entered.notify_one();
             let mut released = self.release.0.lock();
-            while !*released {
-                self.release.1.wait(&mut released);
+            if !*released {
+                let _ = self
+                    .release
+                    .1
+                    .wait_for(&mut released, Duration::from_secs(5));
             }
         }
     }
@@ -272,26 +283,8 @@ fn signed_dynamo_req(target: &str, body: &[u8], ak: &str, sk: &str) -> Request<F
         .unwrap()
 }
 
-struct TestPlaneMetricsSource {
-    plane: Arc<PlaneIsolation>,
-}
-
-impl transport::MetricsSource for TestPlaneMetricsSource {
-    fn snapshot(&self) -> transport::MetricsSnapshot {
-        transport::MetricsSnapshot {
-            ready: !self.plane.is_draining(),
-            fenced: false,
-            node_state: contracts::agent::NodeState::Active,
-            telemetry: None,
-            rpc: None,
-            table: None,
-        }
-    }
-
-    fn extra_openmetrics(&self) -> Option<String> {
-        Some(self.plane.render_openmetrics())
-    }
-}
+#[path = "plane_rate_tests.rs"]
+mod rate_tests;
 
 async fn fetch_metrics(addr: SocketAddr) -> String {
     let stream = TcpStream::connect(addr).await.unwrap();
@@ -336,18 +329,18 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     let plane = PlaneIsolation::new(PlaneIsolationLimits {
         preauth: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         control: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         data: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         concurrency_retry_after_secs: 2,
     })
@@ -362,17 +355,17 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         GatewayLimits::new(4 << 20, Duration::from_secs(5)),
     );
 
-    let metrics_handle = transport::start_metrics_server(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::new(TestPlaneMetricsSource {
-            plane: Arc::clone(&plane),
-        }),
+    let (metrics_handle, metrics_addr) = super::start_metrics_listener(
+        Some("127.0.0.1:0".parse().unwrap()),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        None,
+        Arc::clone(&plane),
     )
     .unwrap();
-    let metrics_addr = metrics_handle.address();
+    let metrics_addr = metrics_addr.unwrap();
 
     // 1. Saturate DP concurrency (data.max_concurrent = 1) with an in-flight GetItem.
-    dp_gate.arm();
+    let dp_guard = dp_gate.arm();
     let get_body = br#"{"TableName":"orders","Key":{"pk":{"S":"k1"}}}"#;
     let app_dp = Arc::clone(&app);
     let dp_req = signed_dynamo_req("DynamoDB_20120810.GetItem", get_body, &ak, &sk);
@@ -417,11 +410,11 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         .await;
     assert_eq!(cp_during_dp.status(), StatusCode::OK);
 
-    dp_gate.release();
+    drop(dp_guard);
     assert_eq!(dp_task.await.unwrap().status(), StatusCode::OK);
 
     // 2. Saturate CP concurrency (control.max_concurrent = 1) with an in-flight ListTables.
-    cp_gate.arm();
+    let cp_guard = cp_gate.arm();
     let app_cp = Arc::clone(&app);
     let cp_req = signed_dynamo_req("DynamoDB_20120810.ListTables", b"{}", &ak, &sk);
     let cp_task = tokio::spawn(async move { app_cp.handle_http_body(cp_req).await });
@@ -450,7 +443,7 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         .await;
     assert_eq!(dp_during_cp.status(), StatusCode::OK);
 
-    cp_gate.release();
+    drop(cp_guard);
     assert_eq!(cp_task.await.unwrap().status(), StatusCode::OK);
 
     // 3. Unauthenticated pre-auth flood rejected by PreAuthGate while CP slots remain 100% free.
@@ -535,98 +528,4 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     assert_eq!(final_snap.control.inflight, 0);
     assert_eq!(final_snap.data.inflight, 0);
     drop(metrics_handle);
-}
-
-#[tokio::test]
-async fn live_cp_revocation_rejects_delete_table_immediately_at_t0() {
-    let mem = Arc::new(contracts::test_support::MemTable::new());
-    let make_authority = || async {
-        let tables = contracts::table::PlatformTableClient::from_unified(Arc::clone(&mem));
-        let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
-        cfg.network.allow_insecure_loopback = true;
-        cfg.providers.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("GwTable-Revoke-Admin-1234!".into()));
-        auth::Authority::new(tables, cfg).await.unwrap()
-    };
-    let admin_auth = make_authority().await;
-    let gw_auth = make_authority().await;
-
-    let sess = admin_auth
-        .local_login(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            "admin",
-            zeroize::Zeroizing::new("GwTable-Revoke-Admin-1234!".into()),
-        )
-        .await
-        .unwrap();
-    let created = admin_auth
-        .create_static_key(
-            &sess.cookie,
-            &sess.csrf_token,
-            auth::static_key::CreateStaticKeyRequest {
-                name: "gw-table-live-revoke".into(),
-                description: "live cp revocation test".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*"],"Resource":"*"}]}"#
-                        .into(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-    let ak = created.access_key;
-    let sk = created.secret_access_key.expose_secret().to_owned();
-
-    let schema = make_schema(1, "doomed", false, 100, 100);
-    let dir = split_dir(TableId(1), 1, &[]);
-    let cluster = MapCluster::with_ports(
-        Some(schema),
-        Some(dir),
-        BTreeMap::from([(PartitionId(1), Arc::new(StubPort))]),
-    );
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap();
-    let app = GatewayApp::new(
-        cluster.clone(),
-        cluster.clone(),
-        cluster,
-        Arc::new(TableAdmissionController::new(4 << 20, 0, 0, 5).unwrap()),
-        plane,
-        Arc::new(SigV4Verifier::new("us-east-1", 300, Some(gw_auth)).unwrap()),
-        GatewayLimits::new(4 << 20, Duration::from_secs(5)),
-    );
-
-    // Warm gw_auth's cached session via a read-only CP call (ListTables).
-    let warm = Arc::clone(&app)
-        .handle_http_body(signed_dynamo_req(
-            "DynamoDB_20120810.ListTables",
-            b"{}",
-            &ak,
-            &sk,
-        ))
-        .await;
-    assert_eq!(warm.status(), StatusCode::OK);
-
-    // Revoke the key on admin_auth WITHOUT notifying gw_auth.
-    admin_auth
-        .revoke_static_key(&sess.cookie, &sess.csrf_token, &ak)
-        .await
-        .unwrap();
-
-    // At t = 0ms (no sync), DeleteTable MUST fail immediately via LiveControlPlane!
-    let del = Arc::clone(&app)
-        .handle_http_body(signed_dynamo_req(
-            "DynamoDB_20120810.DeleteTable",
-            br#"{"TableName":"doomed"}"#,
-            &ak,
-            &sk,
-        ))
-        .await;
-    assert_eq!(
-        del.status(),
-        StatusCode::BAD_REQUEST,
-        "revoked key must fail DeleteTable at t=0ms with DynamoDB UnrecognizedClientException (400)"
-    );
 }

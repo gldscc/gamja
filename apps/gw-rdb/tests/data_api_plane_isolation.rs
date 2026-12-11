@@ -12,8 +12,8 @@ use bytes::Bytes;
 use contracts::{
     rdb::{
         RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
-        RdbIsolationLevel, RdbPort, RdbQueryResult, RdbRoleAuthInfo, RdbSessionContext, RdbTxId,
-        RdbValue,
+        RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap, RdbRoleAuthInfo,
+        RdbSessionContext, RdbTxId, RdbValue,
     },
     table::PlatformTableClient,
     test_support::MemTable,
@@ -71,8 +71,19 @@ impl RdbPort for StubRdbPort {
                 command_tag: RdbCommandTag::Select(0),
                 rows_affected: 0,
                 tx_id: None,
+                truncated: false,
             })
         })
+    }
+
+    fn execute_statement_capped<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        params: &'a [RdbValue],
+        _cap: Option<RdbResultCap>,
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        self.execute_statement(session, sql, params)
     }
 
     fn batch_execute<'a>(
@@ -162,27 +173,6 @@ impl SecretResolver for StubSecretResolver {
                 password: Zeroizing::new("pw".into()),
             })
         })
-    }
-}
-
-struct TestPlaneMetricsSource {
-    plane: Arc<PlaneIsolation>,
-}
-
-impl transport::MetricsSource for TestPlaneMetricsSource {
-    fn snapshot(&self) -> transport::MetricsSnapshot {
-        transport::MetricsSnapshot {
-            ready: !self.plane.is_draining(),
-            fenced: false,
-            node_state: contracts::agent::NodeState::Active,
-            telemetry: None,
-            rpc: None,
-            table: None,
-        }
-    }
-
-    fn extra_openmetrics(&self) -> Option<String> {
-        Some(self.plane.render_openmetrics())
     }
 }
 
@@ -300,18 +290,18 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     let plane = PlaneIsolation::new(PlaneIsolationLimits {
         preauth: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         control: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         data: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         concurrency_retry_after_secs: 2,
     })
@@ -332,14 +322,14 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         },
     );
 
-    let metrics_handle = transport::start_metrics_server(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::new(TestPlaneMetricsSource {
-            plane: Arc::clone(&plane),
-        }),
+    let (metrics_handle, metrics_addr) = gamja_gw_rdb::gateway::start_metrics_listener(
+        Some("127.0.0.1:0".parse().unwrap()),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        None,
+        Arc::clone(&plane),
     )
     .unwrap();
-    let metrics_addr = metrics_handle.address();
+    let metrics_addr = metrics_addr.unwrap();
 
     let exec_body = json!({
         "resourceArn": RESOURCE_ARN,
@@ -457,6 +447,111 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     assert_eq!(final_snap.control.inflight, 0);
     assert_eq!(final_snap.data.inflight, 0);
     drop(metrics_handle);
+}
+
+#[tokio::test]
+async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
+    let (_admin, gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities().await;
+    let exec_body = json!({
+        "resourceArn": RESOURCE_ARN,
+        "secretArn": SECRET_ARN,
+        "database": "postgres",
+        "sql": "SELECT 1"
+    });
+    let begin_body = json!({
+        "resourceArn": RESOURCE_ARN,
+        "secretArn": SECRET_ARN,
+        "database": "postgres"
+    });
+
+    for (dp_rps, dp_burst, cp_rps, cp_burst, exhaust_dp) in
+        [(1, 1, 1_000, 1_000, true), (1_000, 1_000, 1, 1, false)]
+    {
+        let plane = PlaneIsolation::new(PlaneIsolationLimits {
+            preauth: PlaneBudgetLimits {
+                max_concurrent: 4,
+                rate_limit_rps: 1_000,
+                burst: 1_000,
+            },
+            control: PlaneBudgetLimits {
+                max_concurrent: 4,
+                rate_limit_rps: cp_rps,
+                burst: cp_burst,
+            },
+            data: PlaneBudgetLimits {
+                max_concurrent: 4,
+                rate_limit_rps: dp_rps,
+                burst: dp_burst,
+            },
+            concurrency_retry_after_secs: 3,
+        })
+        .unwrap();
+        let app = RdsDataApiApp::new(
+            Arc::new(StubRdbPort::new()),
+            Arc::new(RdsDataVerifier::new(
+                "us-east-1",
+                300,
+                Some(Arc::clone(&gw_auth)),
+            )),
+            Some(Arc::new(StubSecretResolver)),
+            DataApiOptions {
+                default_cluster: "default".into(),
+                tx_token_key: Zeroizing::new([0x44u8; 32]),
+                plane: Arc::clone(&plane),
+                max_body_bytes: 64 * 1024,
+                max_inflight_body_bytes: 256 * 1024,
+                body_read_timeout: Duration::from_secs(5),
+                request_timeout: Duration::from_secs(5),
+            },
+        );
+        let (_metrics, metrics_addr) = gamja_gw_rdb::gateway::start_metrics_listener(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            None,
+            Arc::clone(&plane),
+        )
+        .unwrap();
+        let metrics_addr = metrics_addr.unwrap();
+
+        let (exhaust_path, exhaust_body, opp_path, opp_body, label) = if exhaust_dp {
+            (
+                "/Execute",
+                &exec_body,
+                "/BeginTransaction",
+                &begin_body,
+                "data",
+            )
+        } else {
+            (
+                "/BeginTransaction",
+                &begin_body,
+                "/Execute",
+                &exec_body,
+                "control",
+            )
+        };
+
+        let r1 = Arc::clone(&app)
+            .handle_http_body(signed_data_api_req(exhaust_path, exhaust_body, &ak, &sk))
+            .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = Arc::clone(&app)
+            .handle_http_body(signed_data_api_req(exhaust_path, exhaust_body, &ak, &sk))
+            .await;
+        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(r2.headers().contains_key(header::RETRY_AFTER));
+
+        let opp = Arc::clone(&app)
+            .handle_http_body(signed_data_api_req(opp_path, opp_body, &ak, &sk))
+            .await;
+        assert_eq!(opp.status(), StatusCode::OK);
+
+        let body = fetch_metrics(metrics_addr).await;
+        let expected = format!(
+            "gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"rate_limit\"}} 1"
+        );
+        assert!(body.contains(&expected), "missing {expected} in:\n{body}");
+    }
 }
 
 #[tokio::test]

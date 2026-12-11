@@ -2,18 +2,18 @@
 //! revocation freshness mapping, and AWS Lambda REST-JSON `429` throttling
 //! responses for `gamja-gw-function` (`:8082`).
 
-use function::{FunctionError, aws::LambdaHttpResponse};
+use function::{
+    FunctionError,
+    aws::{
+        LambdaHttpResponse,
+        router::{RoutePlaneKind, classify_route_plane},
+    },
+};
 use gateway_kit::{
     plane::{PlaneClass, PlaneRejection},
     sigv4::VerificationFreshness,
 };
 use http::{HeaderMap, HeaderValue, Method, header};
-
-const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
-const EVENT_INVOKE_PREFIX: &str = "/2019-09-25/functions/";
-const TAGS_PREFIX: &str = "/2017-03-31/tags/";
-const ESM_PREFIX: &str = "/2015-03-31/event-source-mappings";
-const GAMJA_TARGET_PREFIX: &str = "GamjaFunction_20260101.";
 
 /// Classify a Lambda HTTP request into [`PlaneClass::Data`] (`Invoke` and unknown routes)
 /// or [`PlaneClass::Control`] (all management CRUD/code/config/versions/aliases/policies/ESM/tags).
@@ -23,20 +23,11 @@ pub(crate) fn classify_function_plane(
     path: &str,
     headers: &HeaderMap,
 ) -> PlaneClass {
-    if is_invoke_route(method, path) {
-        return PlaneClass::Data;
+    match classify_route_plane(method, path, headers) {
+        RoutePlaneKind::Invoke => PlaneClass::Data,
+        RoutePlaneKind::ControlRead | RoutePlaneKind::ControlWrite => PlaneClass::Control,
+        RoutePlaneKind::Unknown => PlaneClass::default_unclassified(),
     }
-    if path == FUNCTIONS_PREFIX
-        || path.starts_with("/2015-03-31/functions/")
-        || path == ESM_PREFIX
-        || path.starts_with("/2015-03-31/event-source-mappings/")
-        || path.starts_with(EVENT_INVOKE_PREFIX)
-        || path.starts_with(TAGS_PREFIX)
-        || (*method == Method::POST && path == "/" && is_gamja_target(headers))
-    {
-        return PlaneClass::Control;
-    }
-    PlaneClass::default_unclassified()
 }
 
 /// Select credential verification freshness: mutating `POST`/`PUT`/`DELETE` Control-Plane
@@ -48,22 +39,11 @@ pub(crate) fn freshness_for_function_route(
     path: &str,
     headers: &HeaderMap,
 ) -> VerificationFreshness {
-    if classify_function_plane(method, path, headers) != PlaneClass::Control {
-        return VerificationFreshness::CachedDataPlane;
-    }
-    if *method == Method::POST
-        && path == "/"
-        && headers
-            .get(contracts::headers::amz::TARGET)
-            .and_then(|v| v.to_str().ok())
-            == Some("GamjaFunction_20260101.ListDeadLetters")
-    {
-        return VerificationFreshness::CachedDataPlane;
-    }
-    if matches!(*method, Method::POST | Method::PUT | Method::DELETE) {
-        VerificationFreshness::LiveControlPlane
-    } else {
-        VerificationFreshness::CachedDataPlane
+    match classify_route_plane(method, path, headers) {
+        RoutePlaneKind::ControlWrite => VerificationFreshness::LiveControlPlane,
+        RoutePlaneKind::Invoke | RoutePlaneKind::ControlRead | RoutePlaneKind::Unknown => {
+            VerificationFreshness::CachedDataPlane
+        }
     }
 }
 
@@ -81,26 +61,6 @@ pub(crate) fn plane_rejection_response(
     resp
 }
 
-fn is_invoke_route(method: &Method, path: &str) -> bool {
-    if *method != Method::POST {
-        return false;
-    }
-    let Some(rest) = path.strip_prefix("/2015-03-31/functions/") else {
-        return false;
-    };
-    let Some(name) = rest.strip_suffix("/invocations") else {
-        return false;
-    };
-    !name.is_empty() && !name.contains('/')
-}
-
-fn is_gamja_target(headers: &HeaderMap) -> bool {
-    headers
-        .get(contracts::headers::amz::TARGET)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|t| t.starts_with(GAMJA_TARGET_PREFIX))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,22 +70,24 @@ mod tests {
     #[test]
     fn function_plane_classification_and_freshness_cover_invoke_cp_and_unknown() {
         let empty = HeaderMap::new();
-        assert_eq!(
-            classify_function_plane(
-                &Method::POST,
-                "/2015-03-31/functions/my-fn/invocations",
-                &empty
-            ),
-            PlaneClass::Data
-        );
-        assert_eq!(
-            freshness_for_function_route(
-                &Method::POST,
-                "/2015-03-31/functions/my-fn/invocations",
-                &empty
-            ),
-            VerificationFreshness::CachedDataPlane
-        );
+        for invoke_path in [
+            "/2015-03-31/functions/my-fn/invocations",
+            "/2015-03-31/functions/my-fn/invocations/",
+            "/2015-03-31/functions/my-fn/%69nvocations",
+            "/2015-03-31/functions/my-fn/%69nvocations/",
+            "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3Aroot%3Afunction%3Amy-fn/invocations/",
+        ] {
+            assert_eq!(
+                classify_function_plane(&Method::POST, invoke_path, &empty),
+                PlaneClass::Data,
+                "POST {invoke_path}"
+            );
+            assert_eq!(
+                freshness_for_function_route(&Method::POST, invoke_path, &empty),
+                VerificationFreshness::CachedDataPlane,
+                "POST {invoke_path}"
+            );
+        }
 
         for (method, path, expected_freshness) in [
             (

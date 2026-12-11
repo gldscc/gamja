@@ -212,10 +212,9 @@ fn padded_json_body(target_len: usize) -> Vec<u8> {
 async fn concurrent_known_length_requests_exhaust_budget_before_buffering() {
     let backend = MapCluster::<StubPort>::empty();
     let adm = Arc::new(TableAdmissionController::new(2048, 0, 0, 5).unwrap());
-    let plane = gateway_kit::PlaneIsolation::new(
-        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
-    )
-    .unwrap();
+    let mut plane_limits = gateway_kit::PlaneIsolationLimits::default_for_max_active(4);
+    plane_limits.control.max_concurrent = 1;
+    let plane = gateway_kit::PlaneIsolation::new(plane_limits).unwrap();
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
@@ -281,10 +280,9 @@ async fn concurrent_known_length_requests_exhaust_budget_before_buffering() {
 async fn concurrent_chunked_streaming_requests_exhaust_budget_mid_stream() {
     let backend = MapCluster::<StubPort>::empty();
     let adm = Arc::new(TableAdmissionController::new(1024, 0, 0, 5).unwrap());
-    let plane = gateway_kit::PlaneIsolation::new(
-        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
-    )
-    .unwrap();
+    let mut plane_limits = gateway_kit::PlaneIsolationLimits::default_for_max_active(4);
+    plane_limits.control.max_concurrent = 1;
+    let plane = gateway_kit::PlaneIsolation::new(plane_limits).unwrap();
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
@@ -348,10 +346,9 @@ async fn concurrent_chunked_streaming_requests_exhaust_budget_mid_stream() {
 async fn chunked_http1_tcp_requests_respect_aggregate_budget() {
     let backend = MapCluster::<StubPort>::empty();
     let adm = Arc::new(TableAdmissionController::new(1024, 0, 0, 5).unwrap());
-    let plane = gateway_kit::PlaneIsolation::new(
-        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
-    )
-    .unwrap();
+    let mut plane_limits = gateway_kit::PlaneIsolationLimits::default_for_max_active(4);
+    plane_limits.control.max_concurrent = 1;
+    let plane = gateway_kit::PlaneIsolation::new(plane_limits).unwrap();
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
@@ -423,10 +420,9 @@ async fn reservation_held_across_parse_authz_and_dispatch_released_on_success_er
     let control = Arc::new(BlockingControlPlane::new(Arc::clone(&inner)));
     let (verifier, ak, sk) = make_auth_verifier(None).await;
     let adm = Arc::new(TableAdmissionController::new(1024, 0, 0, 5).unwrap());
-    let plane = gateway_kit::PlaneIsolation::new(
-        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
-    )
-    .unwrap();
+    let mut plane_limits = gateway_kit::PlaneIsolationLimits::default_for_max_active(4);
+    plane_limits.control.max_concurrent = 1;
+    let plane = gateway_kit::PlaneIsolation::new(plane_limits).unwrap();
     let app = GatewayApp::new(
         Arc::clone(&control) as _,
         Arc::clone(&inner) as _,
@@ -493,7 +489,8 @@ async fn reservation_held_across_parse_authz_and_dispatch_released_on_success_er
     assert_eq!(plane.snapshot().preauth.inflight, 0);
 
     // 3b. Cancellation mid-dispatch: dropping the handler future while blocked in dispatch
-    // releases both the byte budget and active plane permit immediately.
+    // releases the byte budget, but keeps the post-auth plane permit held until the blocking
+    // worker exits so a subsequent same-plane request cannot exceed concurrency limits.
     control.reset_gate(true);
     let req_mid = signed_list_tables_request(&ak, &sk, padded_json_body(700));
     let app_mid = Arc::clone(&app);
@@ -503,15 +500,53 @@ async fn reservation_held_across_parse_authz_and_dispatch_released_on_success_er
     h_mid.abort();
     let _ = h_mid.await;
     assert_eq!(adm.inflight_body_bytes(), 0);
-    assert_eq!(plane.snapshot().control.inflight, 0);
-    control.release_dispatch();
+    assert_eq!(plane.snapshot().control.inflight, 1);
 
-    // Subsequent full-budget request succeeds cleanly.
+    let blocked_same_plane = signed_list_tables_request(&ak, &sk, padded_json_body(128));
+    let blocked_resp = Arc::clone(&app).handle_http_body(blocked_same_plane).await;
+    assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(plane.snapshot().control.inflight, 1);
+
+    control.release_dispatch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while plane.snapshot().control.inflight != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Subsequent full-budget request succeeds cleanly once the blocking worker exits.
     control.reset_gate(false);
     let final_req = signed_list_tables_request(&ak, &sk, padded_json_body(900));
     let final_resp = Arc::clone(&app).handle_http_body(final_req).await;
     assert_eq!(final_resp.status(), StatusCode::OK);
     assert_eq!(adm.inflight_body_bytes(), 0);
+    assert_eq!(plane.snapshot().control.inflight, 0);
+
+    // 3c. Drain waits for an already-started blocking worker after handler cancellation.
+    control.reset_gate(true);
+    let req_drain = signed_list_tables_request(&ak, &sk, padded_json_body(256));
+    let app_drain = Arc::clone(&app);
+    let h_drain = tokio::spawn(async move { app_drain.handle_http_body(req_drain).await });
+    control.wait_until_entered().await;
+    h_drain.abort();
+    let _ = h_drain.await;
+    assert_eq!(plane.snapshot().control.inflight, 1);
+
+    let drain_plane = Arc::clone(&plane);
+    let mut drain_task = tokio::spawn(async move { drain_plane.drain().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut drain_task)
+            .await
+            .is_err(),
+        "plane drain must wait while cancelled blocking worker is still running"
+    );
+    control.release_dispatch();
+    tokio::time::timeout(Duration::from_secs(2), drain_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(plane.snapshot().control.inflight, 0);
 }
 

@@ -62,7 +62,7 @@ impl TableGatewayNode {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -90,7 +90,11 @@ impl TableGatewayNode {
             config.default_wcu,
             config.burst_seconds,
         )?);
-        let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let body_read_timeout = Duration::from_secs(config.effective_body_read_timeout_seconds());
         let verifier = Arc::new(
             SigV4Verifier::new(
@@ -115,7 +119,7 @@ impl TableGatewayNode {
             },
         );
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -137,20 +141,17 @@ impl TableGatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let plane_metrics = Arc::clone(&plane);
-        let extra_metrics: ExtraMetricsProvider =
-            Arc::new(move || plane_metrics.render_openmetrics());
-        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
+        let (metrics, metrics_addr) = start_metrics_listener(
+            config.base.metrics_bind,
             Arc::clone(&ready),
-            pool,
-            Some(extra_metrics),
+            Some(pool),
+            Arc::clone(&plane),
         )?;
 
         Ok(Self {
             http_addr,
             metrics_addr,
-            drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
             stop,
             exited: Some(exited),
@@ -223,4 +224,15 @@ impl TableGatewayNode {
         )
         .await
     }
+}
+
+/// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
+pub(crate) fn start_metrics_listener(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: Option<transport::AgentPool>,
+    plane: Arc<PlaneIsolation>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let extra_metrics: ExtraMetricsProvider = Arc::new(move || plane.render_openmetrics());
+    start_gateway_metrics_with_extra(metrics_bind, ready, pool, Some(extra_metrics))
 }

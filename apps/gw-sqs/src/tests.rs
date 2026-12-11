@@ -559,7 +559,7 @@ fn config_env_overrides_and_validation() {
         _ => None,
     })
     .unwrap();
-    assert_eq!(cfg.bind.port(), 8085);
+    assert_eq!(cfg.base.bind.port(), 8085);
     assert_eq!(cfg.region, "ap-northeast-2");
     assert_eq!(cfg.max_body_bytes, 65_536);
     assert_eq!(cfg.max_inflight_body_bytes, 131_072);

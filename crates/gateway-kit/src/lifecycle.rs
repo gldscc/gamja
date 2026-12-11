@@ -68,14 +68,18 @@ pub type ExtraMetricsProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
 struct GatewayMetricsSource {
     ready: Arc<AtomicBool>,
-    pool: AgentPool,
+    pool: Option<AgentPool>,
     extra_metrics: Option<ExtraMetricsProvider>,
 }
 
 impl MetricsSource for GatewayMetricsSource {
     fn snapshot(&self) -> MetricsSnapshot {
         let flag = self.ready.load(Ordering::Acquire);
-        let is_ready = flag && !self.pool.endpoints().is_empty();
+        let is_ready = flag
+            && self
+                .pool
+                .as_ref()
+                .is_none_or(|pool| !pool.endpoints().is_empty());
         MetricsSnapshot {
             ready: is_ready,
             fenced: false,
@@ -104,14 +108,15 @@ pub fn start_gateway_metrics(
     start_gateway_metrics_with_extra(metrics_bind, ready, pool, None)
 }
 
-/// Start the optional `:9090` probes/metrics server backed by `ready`, `pool.endpoints()`,
+/// Start the optional `:9090` probes/metrics server backed by `ready`, optional `pool.endpoints()`,
 /// and an optional `extra_metrics` OpenMetrics callback appended to `/metrics`.
 pub fn start_gateway_metrics_with_extra(
     metrics_bind: Option<SocketAddr>,
     ready: Arc<AtomicBool>,
-    pool: AgentPool,
+    pool: impl Into<Option<AgentPool>>,
     extra_metrics: Option<ExtraMetricsProvider>,
 ) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let pool = pool.into();
     let metrics = if let Some(bind) = metrics_bind {
         Some(start_metrics_server(
             bind,

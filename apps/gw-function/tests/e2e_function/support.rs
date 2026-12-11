@@ -110,6 +110,8 @@ pub struct MockS3State {
 
 pub struct Fixture {
     gateway: Server,
+    _metrics: Option<transport::MetricsServerHandle>,
+    metrics_addr: Option<SocketAddr>,
     _s3: Server,
     _sqs: Server,
     /// Mock `gamja-id` that mints and revokes every execution-role session over cluster mTLS.
@@ -148,13 +150,19 @@ impl Fixture {
         Self::start_with_s3_access(pass_role, &[]).await
     }
 
+    fn default_test_config() -> FunctionGatewayConfig {
+        let mut cfg = FunctionGatewayConfig::default();
+        cfg.base.metrics_bind = None;
+        cfg
+    }
+
     pub async fn start_with_s3_access(pass_role: PassRole, s3_resources: &[&str]) -> Self {
         Self::start_with_caller(
             pass_role,
             "root",
             None,
             s3_resources,
-            Default::default(),
+            Self::default_test_config(),
             None,
         )
         .await
@@ -165,7 +173,7 @@ impl Fixture {
     }
 
     pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
-        let mut config = FunctionGatewayConfig::default();
+        let mut config = Self::default_test_config();
         config.internal_gateways.s3_endpoint = Some(s3_endpoint);
         config.max_body_bytes = 128 * 1024 * 1024;
         Self::start_with_caller(PassRole::Lambda, "root", None, s3_resources, config, None).await
@@ -181,7 +189,7 @@ impl Fixture {
             namespace,
             boundary_policy,
             s3_resources,
-            Default::default(),
+            Self::default_test_config(),
             None,
         )
         .await
@@ -196,7 +204,7 @@ impl Fixture {
             "root",
             None,
             &[],
-            Default::default(),
+            Self::default_test_config(),
             Some(pki),
         )
         .await
@@ -302,6 +310,14 @@ impl Fixture {
         let verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));
         let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config).unwrap();
+        let (metrics, metrics_addr) = gamja_gw_function::gateway::start_metrics_listener(
+            config.base.metrics_bind,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            None,
+            Arc::clone(service.metrics()),
+            Arc::clone(app.plane()),
+        )
+        .unwrap();
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
@@ -314,6 +330,8 @@ impl Fixture {
         ));
         Self {
             gateway: Server { addr, stop, task },
+            _metrics: metrics,
+            metrics_addr,
             _s3: s3,
             _sqs: sqs_srv,
             id_vault,
@@ -347,6 +365,10 @@ impl Fixture {
 
     pub fn authority(&self) -> &Arc<Authority> {
         &self.authority
+    }
+
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
     }
 
     pub fn table(&self) -> &Arc<MemTable> {

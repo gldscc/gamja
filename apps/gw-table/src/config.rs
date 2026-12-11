@@ -1,18 +1,14 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
+use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits,
-    PlaneIsolationLimitsWire, RuntimeLimits, default_agent_wait_secs, default_connections,
-    default_drain_secs, default_metrics_bind, default_timeout_secs, load_env, loopback_addr,
-    read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, default_connections,
+    default_timeout_secs, load_env, loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 use transport::BootstrapConfig;
-
-/// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
-pub type BootstrapSettings = transport::BootstrapSettings;
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(8000)
@@ -152,20 +148,16 @@ fn validate_table_auth(region: &str, auth: &AuthSettings) -> Result<()> {
 
 /// Top-level configuration for `gamja-gw-table`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "TableGatewayConfigWire")]
 pub struct TableGatewayConfig {
-    #[serde(default = "default_bind")]
-    pub bind: SocketAddr,
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
+    #[serde(flatten)]
+    pub base: BaseConfig,
     #[serde(default = "default_region")]
     pub region: String,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default)]
     pub authz: AuthzSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
     #[serde(default = "default_connections")]
     pub max_connections: usize,
     #[serde(default = "default_active_requests")]
@@ -182,10 +174,6 @@ pub struct TableGatewayConfig {
     pub body_read_timeout_seconds: Option<u64>,
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
     #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
     #[serde(default)]
@@ -196,23 +184,82 @@ pub struct TableGatewayConfig {
     pub burst_seconds: u64,
     #[serde(default = "default_directory_cache_capacity")]
     pub directory_cache_capacity: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
+}
+
+#[derive(Deserialize)]
+struct TableGatewayConfigWire {
+    #[serde(flatten)]
+    base: BaseConfigWire,
+    #[serde(default = "default_region")]
+    region: String,
+    #[serde(default)]
+    auth: AuthSettings,
+    #[serde(default)]
+    authz: AuthzSettings,
+    #[serde(default = "default_connections")]
+    max_connections: usize,
+    #[serde(default = "default_active_requests")]
+    max_active_requests: usize,
+    #[serde(default = "default_blocking_workers")]
+    max_blocking_workers: usize,
+    #[serde(default)]
+    io_worker_threads: Option<usize>,
+    #[serde(default = "default_max_body_bytes")]
+    max_body_bytes: usize,
+    #[serde(default = "default_max_inflight_body_bytes")]
+    max_inflight_body_bytes: usize,
+    #[serde(default)]
+    body_read_timeout_seconds: Option<u64>,
+    #[serde(default = "default_timeout_secs")]
+    request_timeout_seconds: u64,
+    #[serde(default = "default_clock_skew_secs")]
+    max_clock_skew_seconds: u64,
+    #[serde(default)]
+    default_rcu: u64,
+    #[serde(default)]
+    default_wcu: u64,
+    #[serde(default = "default_burst_secs")]
+    burst_seconds: u64,
+    #[serde(default = "default_directory_cache_capacity")]
+    directory_cache_capacity: usize,
+    #[serde(flatten)]
+    _deny_unknown: RejectUnknownFields,
+}
+
+impl From<TableGatewayConfigWire> for TableGatewayConfig {
+    fn from(w: TableGatewayConfigWire) -> Self {
+        Self {
+            base: w.base.into_base(default_bind()),
+            region: w.region,
+            auth: w.auth,
+            authz: w.authz,
+            max_connections: w.max_connections,
+            max_active_requests: w.max_active_requests,
+            max_blocking_workers: w.max_blocking_workers,
+            io_worker_threads: w.io_worker_threads,
+            max_body_bytes: w.max_body_bytes,
+            max_inflight_body_bytes: w.max_inflight_body_bytes,
+            body_read_timeout_seconds: w.body_read_timeout_seconds,
+            request_timeout_seconds: w.request_timeout_seconds,
+            max_clock_skew_seconds: w.max_clock_skew_seconds,
+            default_rcu: w.default_rcu,
+            default_wcu: w.default_wcu,
+            burst_seconds: w.burst_seconds,
+            directory_cache_capacity: w.directory_cache_capacity,
+        }
+    }
 }
 
 impl Default for TableGatewayConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_bind());
         let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         let auth_cfg = TableAuthConfig::default();
         let throughput = TableThroughputLimits::default();
         Self {
-            bind: base.bind,
-            metrics_bind: base.metrics_bind,
+            base: BaseConfig::with_bind(default_bind()),
             region: auth_cfg.region,
             auth: auth_cfg.auth,
             authz: AuthzSettings::default(),
-            bootstrap: base.bootstrap,
             max_connections: throughput.max_connections,
             max_active_requests: throughput.max_active_requests,
             max_blocking_workers: runtime.max_blocking_workers,
@@ -221,37 +268,16 @@ impl Default for TableGatewayConfig {
             max_inflight_body_bytes: throughput.max_inflight_body_bytes,
             body_read_timeout_seconds: None,
             request_timeout_seconds: throughput.request_timeout_seconds,
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
             max_clock_skew_seconds: auth_cfg.max_clock_skew_seconds,
             default_rcu: throughput.default_rcu,
             default_wcu: throughput.default_wcu,
             burst_seconds: throughput.burst_seconds,
             directory_cache_capacity: throughput.directory_cache_capacity,
-            plane_isolation: base.plane_isolation,
         }
     }
 }
 
 impl TableGatewayConfig {
-    /// Resolve effective two-phase CP/DP [`PlaneIsolationLimits`].
-    #[must_use]
-    pub fn effective_plane_isolation(&self) -> PlaneIsolationLimits {
-        self.plane_isolation
-            .unwrap_or_default()
-            .into_limits(self.max_active_requests)
-    }
-    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-        }
-    }
-
     /// Return the shared async runtime worker limits.
     pub const fn runtime_limits(&self) -> RuntimeLimits {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
@@ -288,16 +314,6 @@ impl TableGatewayConfig {
         }
     }
 
-    fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-        }
-    }
-
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
@@ -324,7 +340,7 @@ impl TableGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BaseSpec::TABLE)?;
+        self.base.apply_env(&env, &BaseSpec::TABLE)?;
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
         self.authz.apply_env(&env)?;
         env.apply_edge_origin_env(
@@ -364,12 +380,11 @@ impl TableGatewayConfig {
             &mut self.directory_cache_capacity,
             "invalid GAMJA_TABLE_LRU_CAP",
         )?;
-        env.apply_plane_isolation(&mut self.plane_isolation)?;
         Ok(())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
+        self.base
             .build_bootstrap_config(BaseSpec::TABLE.service_name)
     }
 
@@ -378,11 +393,10 @@ impl TableGatewayConfig {
         validate_table_auth(&self.region, &self.auth)?;
         self.throughput_limits()
             .validate(BaseSpec::TABLE.invalid_limits_err)?;
-        self.effective_plane_isolation()
-            .validate(BaseSpec::TABLE.invalid_limits_err)?;
         self.runtime_limits()
             .validate(128, BaseSpec::TABLE.invalid_limits_err)?;
-        self.base().validate(&BaseSpec::TABLE)
+        self.base
+            .validate_with_max_active(&BaseSpec::TABLE, self.max_active_requests)
     }
 }
 

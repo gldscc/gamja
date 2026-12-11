@@ -1,5 +1,6 @@
 //! Side-effect-free Lambda REST route and IAM classification.
 
+pub use super::plane_classify::{RoutePlaneKind, classify_route_plane};
 use super::{
     dlq_router::parse_gamja_target_route,
     error::{FunctionError, FunctionResult},
@@ -26,9 +27,9 @@ use contracts::{authz::Arn, iam_actions::lambda as action};
 use http::Method;
 use model::encoding::percent_decode_utf8;
 
-const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
-const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";
-const TAGS_PREFIX: &str = "/2017-03-31/tags";
+pub(super) const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
+pub(super) const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";
+pub(super) const TAGS_PREFIX: &str = "/2017-03-31/tags";
 
 /// IAM checks that must all pass before a request executes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,9 +164,14 @@ impl ClassifiedLambdaRequest {
     }
 }
 
+/// Normalize a Lambda REST path by stripping a single trailing slash.
+pub(super) fn normalize_path(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
+
 /// Maximum HTTP body bytes allowed for the method and path before request parsing.
 pub fn request_body_limit(method: &Method, path: &str, code: usize, invoke: usize) -> usize {
-    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = normalize_path(path);
     match (method.as_str(), decode_segments(path, FUNCTIONS_PREFIX)) {
         ("POST", Ok(Some(segments))) if segments.is_empty() => code,
         ("PUT", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "code" => code,
@@ -182,7 +188,7 @@ pub fn classify_request(
     region: &str,
     namespace: &str,
 ) -> FunctionResult<ClassifiedLambdaRequest> {
-    let path = req.path.strip_suffix('/').unwrap_or(&req.path);
+    let path = normalize_path(&req.path);
     let query = Query::parse(&req.query)?;
     let parser = RouteParser {
         req,
@@ -227,7 +233,7 @@ fn unknown_operation() -> FunctionError {
 }
 
 /// Split the path below `prefix` into decoded segments, or `None` outside `prefix`.
-fn decode_segments(path: &str, prefix: &str) -> FunctionResult<Option<Vec<String>>> {
+pub(super) fn decode_segments(path: &str, prefix: &str) -> FunctionResult<Option<Vec<String>>> {
     let Some(rest) = path.strip_prefix(prefix) else {
         return Ok(None);
     };

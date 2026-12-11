@@ -126,22 +126,22 @@ impl LiveRdbStack {
         let (edge_cert_pem, edge_key_pem) =
             sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-e2e", "127.0.0.1");
         let mut gw_cfg = RdbGatewayConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
             data_api_bind: "127.0.0.1:0".parse().unwrap(),
-            metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
             id_vault_url: id_vault_url.clone(),
             pg_tls: PgTlsSettings {
                 mode: PgTlsMode::EdgeMtls,
             },
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(rpc_addr.to_string()),
-                tls_dir: Some(gw_tls_dir.clone()),
-                ..Default::default()
-            }),
             ..Default::default()
         };
+        gw_cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+        gw_cfg.base.metrics_bind = None;
+        gw_cfg.base.bootstrap = Some(BootstrapSettings {
+            agent_addr: Some(rpc_addr.to_string()),
+            tls_dir: Some(gw_tls_dir.clone()),
+            ..Default::default()
+        });
         gw_cfg.auth.allow_insecure_loopback = true;
         let (sc, sk) = sign_leaf(
             &ca,
@@ -246,22 +246,22 @@ impl LiveRdbStack {
     /// Start a second independent stateless `gamja-gw-rdb` replica sharing the same backend.
     pub async fn start_replica_gw(&self) -> RdbGatewayNode {
         let mut gw_cfg = RdbGatewayConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
             data_api_bind: "127.0.0.1:0".parse().unwrap(),
-            metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
             id_vault_url: self.id_vault_url.clone(),
             pg_tls: PgTlsSettings {
                 mode: PgTlsMode::EdgeMtls,
             },
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(self.agent.rpc_addr().to_string()),
-                tls_dir: Some(self.gw_tls_dir.clone()),
-                ..Default::default()
-            }),
             ..Default::default()
         };
+        gw_cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+        gw_cfg.base.metrics_bind = None;
+        gw_cfg.base.bootstrap = Some(BootstrapSettings {
+            agent_addr: Some(self.agent.rpc_addr().to_string()),
+            tls_dir: Some(self.gw_tls_dir.clone()),
+            ..Default::default()
+        });
         gw_cfg.auth.allow_insecure_loopback = true;
         RdbGatewayNode::start(gw_cfg).await.unwrap()
     }

@@ -79,7 +79,7 @@ impl FunctionGatewayNode {
         };
         denied_read_paths.extend(config.config_dir.clone());
         denied_read_paths.extend(config.authz.bootstrap_file.clone());
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds());
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -133,7 +133,7 @@ impl FunctionGatewayNode {
         .with_sync_tracker(Arc::clone(&sync_tracker));
         let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -149,21 +149,14 @@ impl FunctionGatewayNode {
 
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let ready = Arc::new(AtomicBool::new(true));
-        let metrics_source = Arc::clone(service.metrics());
-        let plane_metrics = Arc::clone(app.plane());
-        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
+        let (metrics, metrics_addr) = start_metrics_listener(
+            config.base.metrics_bind,
             Arc::clone(&ready),
-            pool,
-            Some(Arc::new(move || {
-                format!(
-                    "{}{}",
-                    metrics_source.render_prometheus(),
-                    plane_metrics.render_openmetrics()
-                )
-            })),
+            Some(pool),
+            Arc::clone(service.metrics()),
+            Arc::clone(app.plane()),
         )?;
         let async_workers = Some(AsyncWorkerPool::spawn(
             Arc::clone(&service),
@@ -280,4 +273,26 @@ impl FunctionGatewayNode {
         )
         .await
     }
+}
+
+/// Start the production `:9090` probes/metrics listener exporting Function + plane isolation metrics.
+pub fn start_metrics_listener(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: Option<transport::AgentPool>,
+    service_metrics: Arc<function::metrics::FunctionMetrics>,
+    plane: Arc<gateway_kit::PlaneIsolation>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    start_gateway_metrics_with_extra(
+        metrics_bind,
+        ready,
+        pool,
+        Some(Arc::new(move || {
+            format!(
+                "{}{}",
+                service_metrics.render_prometheus(),
+                plane.render_openmetrics()
+            )
+        })),
+    )
 }

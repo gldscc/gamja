@@ -319,26 +319,8 @@ async fn make_shared_authorities() -> (
     (admin, gw, sess.cookie, sess.csrf_token, ak, sk)
 }
 
-struct TestPlaneMetricsSource {
-    plane: Arc<PlaneIsolation>,
-}
-
-impl transport::MetricsSource for TestPlaneMetricsSource {
-    fn snapshot(&self) -> transport::MetricsSnapshot {
-        transport::MetricsSnapshot {
-            ready: !self.plane.is_draining(),
-            fenced: false,
-            node_state: contracts::agent::NodeState::Active,
-            telemetry: None,
-            rpc: None,
-            table: None,
-        }
-    }
-
-    fn extra_openmetrics(&self) -> Option<String> {
-        Some(self.plane.render_openmetrics())
-    }
-}
+#[path = "tests_plane_rate.rs"]
+mod rate_tests;
 
 async fn fetch_metrics(addr: SocketAddr) -> String {
     let stream = TcpStream::connect(addr).await.unwrap();
@@ -384,18 +366,18 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     let plane = PlaneIsolation::new(PlaneIsolationLimits {
         preauth: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         control: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         data: PlaneBudgetLimits {
             max_concurrent: 1,
-            rate_limit_rps: 0,
-            burst: 0,
+            rate_limit_rps: 1_000,
+            burst: 1_000,
         },
         concurrency_retry_after_secs: 2,
     })
@@ -413,14 +395,14 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         },
     );
 
-    let metrics_handle = transport::start_metrics_server(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::new(TestPlaneMetricsSource {
-            plane: Arc::clone(&plane),
-        }),
+    let (metrics_handle, metrics_addr) = crate::gateway::start_metrics_listener(
+        Some("127.0.0.1:0".parse().unwrap()),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        None,
+        Arc::clone(&plane),
     )
     .unwrap();
-    let metrics_addr = metrics_handle.address();
+    let metrics_addr = metrics_addr.unwrap();
 
     let send_body = serde_json::to_vec(&serde_json::json!({
         "QueueUrl": created_q.queue_url,

@@ -54,7 +54,7 @@ impl RdbGatewayNode {
     pub async fn start(config: RdbGatewayConfig) -> Result<Self> {
         config.validate()?;
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, data_tls) =
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
@@ -110,7 +110,11 @@ impl RdbGatewayNode {
             })
             .transpose()?;
         let tx_token_key = authority.derive_domain_key(TX_TOKEN_DOMAIN);
-        let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let data_app = RdsDataApiApp::new(
             backend,
             data_verifier,
@@ -128,7 +132,7 @@ impl RdbGatewayNode {
             },
         );
 
-        let pg_listener = TcpListener::bind(config.bind).await?;
+        let pg_listener = TcpListener::bind(config.base.bind).await?;
         let pg_addr = pg_listener.local_addr()?;
         let data_listener = TcpListener::bind(config.data_api_bind).await?;
         let data_api_addr = data_listener.local_addr()?;
@@ -145,7 +149,7 @@ impl RdbGatewayNode {
         ));
 
         let max_conns = config.max_connections;
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let stop_pg = stopping.clone();
         let stop_data = stopping;
         let task = tokio::spawn(async move {
@@ -165,14 +169,11 @@ impl RdbGatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let plane_metrics = Arc::clone(&plane);
-        let extra_metrics: ExtraMetricsProvider =
-            Arc::new(move || plane_metrics.render_openmetrics());
-        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
+        let (metrics, metrics_addr) = start_metrics_listener(
+            config.base.metrics_bind,
             Arc::clone(&ready),
-            pool,
-            Some(extra_metrics),
+            Some(pool),
+            Arc::clone(&plane),
         )?;
 
         Ok(Self {
@@ -242,4 +243,15 @@ impl RdbGatewayNode {
         )
         .await
     }
+}
+
+/// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
+pub fn start_metrics_listener(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: Option<transport::AgentPool>,
+    plane: Arc<PlaneIsolation>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let extra_metrics: ExtraMetricsProvider = Arc::new(move || plane.render_openmetrics());
+    start_gateway_metrics_with_extra(metrics_bind, ready, pool, Some(extra_metrics))
 }

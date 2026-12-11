@@ -221,7 +221,7 @@ impl GatewayApp {
             return DynamoErrorMapper::to_http_response(&err, req_id);
         }
 
-        let _plane_permit = match preauth.handoff(plane_class) {
+        let plane_permit = match preauth.handoff(plane_class) {
             Ok(permit) => permit,
             Err(rej) => return plane_rejection_response(rej, req_id),
         };
@@ -234,6 +234,7 @@ impl GatewayApp {
             DYNAMO_JSON_CONTENT_TYPE,
             req_id,
             move || {
+                let _plane_permit = plane_permit;
                 dispatch_target(
                     &target,
                     json_body.as_ref(),
