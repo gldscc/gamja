@@ -1,0 +1,153 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { DoctorDialog } from '@/components/modals/diagnostics/DoctorDialog';
+import { getOpsDoctor, getOpsPreflight } from '@/lib/api';
+import type { DoctorReport } from '@/lib/types';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    getOpsDoctor: vi.fn(),
+    getOpsPreflight: vi.fn(),
+  };
+});
+
+const report: DoctorReport = {
+  generated_at_ms: 1,
+  overall: 'warn',
+  passed: 0,
+  warned: 1,
+  failed: 0,
+  checks: [
+    {
+      id: 'nodes.reachable',
+      category: 'cluster',
+      status: 'warn',
+      summary: 'No storage agents visible',
+      remediation: 'Check storage agents',
+    },
+  ],
+};
+
+function deferredReport() {
+  let resolve!: (value: DoctorReport) => void;
+  const promise = new Promise<DoctorReport>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+describe('DoctorDialog', () => {
+  beforeEach(() => {
+    vi.mocked(getOpsDoctor).mockReset();
+    vi.mocked(getOpsPreflight).mockReset();
+  });
+
+  it('renders Doctor results on open and rerun without waiting for preflight', async () => {
+    const initial = deferredReport();
+    const rerun = deferredReport();
+    vi.mocked(getOpsDoctor).mockReturnValueOnce(initial.promise).mockReturnValueOnce(rerun.promise);
+    vi.mocked(getOpsPreflight).mockReturnValue(new Promise(() => {}));
+
+    render(<DoctorDialog open onOpenChange={vi.fn()} />);
+
+    expect(screen.getByText('Running diagnostics...')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Re-run' })).toBeDisabled();
+    expect(getOpsDoctor).toHaveBeenCalledTimes(1);
+
+    await act(async () => initial.resolve(report));
+
+    expect(screen.getByText('warn')).toBeInTheDocument();
+    expect(screen.getByText('nodes.reachable')).toBeInTheDocument();
+    expect(screen.getByText('No storage agents visible')).toBeInTheDocument();
+    expect(screen.getByText('Check storage agents')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Re-run' })).toBeEnabled();
+    expect(getOpsPreflight).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
+    expect(screen.getByRole('button', { name: 'Re-run' })).toBeDisabled();
+    expect(getOpsDoctor).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      rerun.resolve({
+        ...report,
+        overall: 'pass',
+        passed: 1,
+        warned: 0,
+        checks: [{ ...report.checks[0], status: 'pass', summary: 'All agents visible' }],
+      });
+    });
+
+    expect(screen.getByText('pass')).toBeInTheDocument();
+    expect(screen.getByText('All agents visible')).toBeInTheDocument();
+    expect(screen.queryByText('No storage agents visible')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Re-run' })).toBeEnabled();
+    expect(getOpsPreflight).not.toHaveBeenCalled();
+  });
+
+  it('preserves an empty Doctor checks array even if preflight has checks', async () => {
+    vi.mocked(getOpsDoctor).mockResolvedValue({
+      ...report,
+      overall: 'pass',
+      warned: 0,
+      checks: [],
+    });
+    vi.mocked(getOpsPreflight).mockResolvedValue({
+      generated_at_ms: 2,
+      ready: false,
+      checks: report.checks,
+    });
+
+    render(<DoctorDialog open onOpenChange={vi.fn()} />);
+
+    expect(await screen.findByText('pass')).toBeInTheDocument();
+    expect(screen.getByText('No checks returned.')).toBeInTheDocument();
+    expect(screen.queryByText('nodes.reachable')).not.toBeInTheDocument();
+    expect(getOpsDoctor).toHaveBeenCalledTimes(1);
+    expect(getOpsPreflight).not.toHaveBeenCalled();
+  });
+
+  it('reports Doctor failure and recovers on rerun even if preflight is unavailable', async () => {
+    vi.mocked(getOpsDoctor)
+      .mockRejectedValueOnce(new Error('Doctor offline'))
+      .mockResolvedValueOnce(report);
+    vi.mocked(getOpsPreflight).mockRejectedValue(new Error('Preflight offline'));
+
+    render(<DoctorDialog open onOpenChange={vi.fn()} />);
+
+    expect(await screen.findByText('Diagnostics unavailable.')).toBeInTheDocument();
+    expect(screen.queryByText('nodes.reachable')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Re-run' })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
+
+    expect(await screen.findByText('nodes.reachable')).toBeInTheDocument();
+    expect(screen.queryByText('Diagnostics unavailable.')).not.toBeInTheDocument();
+    expect(getOpsDoctor).toHaveBeenCalledTimes(2);
+    expect(getOpsPreflight).not.toHaveBeenCalled();
+  });
+
+  it('aborts on close and ignores a late response after reopening', async () => {
+    const initial = deferredReport();
+    vi.mocked(getOpsDoctor)
+      .mockReturnValueOnce(initial.promise)
+      .mockResolvedValueOnce({ ...report, overall: 'pass', warned: 0, checks: [] });
+    const onOpenChange = vi.fn();
+    const { rerender } = render(<DoctorDialog open onOpenChange={onOpenChange} />);
+    const signal = vi.mocked(getOpsDoctor).mock.calls[0][0]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    rerender(<DoctorDialog open={false} onOpenChange={onOpenChange} />);
+    expect(signal?.aborted).toBe(true);
+    rerender(<DoctorDialog open onOpenChange={onOpenChange} />);
+
+    expect(await screen.findByText('pass')).toBeInTheDocument();
+    await act(async () => initial.resolve(report));
+
+    expect(screen.getByText('No checks returned.')).toBeInTheDocument();
+    expect(screen.queryByText('nodes.reachable')).not.toBeInTheDocument();
+    expect(getOpsDoctor).toHaveBeenCalledTimes(2);
+    expect(getOpsPreflight).not.toHaveBeenCalled();
+  });
+});
