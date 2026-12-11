@@ -339,6 +339,14 @@ impl Authority {
         next_identity.transitive_tag_keys = merged.transitive;
         next_identity.source_identity = final_source_identity;
         next_identity.validate()?;
+        if next_identity.provider != IdentityProvider::Local
+            && self
+                .scim_enrichment_live(&next_identity)
+                .await?
+                .is_some_and(|s| !s.active)
+        {
+            return Err(Error::Unauthorized);
+        }
 
         let expires = now_secs
             .checked_add(effective_duration)

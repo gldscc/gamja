@@ -9,7 +9,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use std::sync::Arc;
 
-#[cfg(any(feature = "scim-admin", test))]
 pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
     user.external_id.as_deref() == Some(identity.subject.as_str())
         || user.user_name == identity.subject
@@ -74,19 +73,30 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
+        if identity.tenant.is_some() {
+            return self.scim_enrichment_live(identity).await;
+        }
         let dir = self.scim_directory().await?;
         Ok(dir.enrichment(identity))
     }
 
-    /// Live `consistent_read: true` SCIM enrichment bypassing `ScimDirectoryCache`
-    /// (`VerificationFreshness::LiveControlPlane`).
+    /// Strongly consistent (`consistent_read: true`) authoritative directory status lookup
+    /// bypassing `ScimDirectoryCache` (`VerificationFreshness::LiveControlPlane`).
+    ///
+    /// - Tenant-scoped identities (`identity.tenant.is_some()`): direct base-table `GetItem` on
+    ///   `USER#{tenant}#{subject}`, failing closed if suspended or missing.
+    /// - SCIM / external identities (`identity.tenant.is_none()`): strongly consistent base-table
+    ///   lookups on `USER#root#{subject}` and `SCIM_LOOKUP#*` index rows followed by `GetItem`
+    ///   on the authoritative user row. Fails closed on any storage/RPC error.
     pub(crate) async fn scim_enrichment_live(
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
-        let users = self.load_all_scim_users().await?;
-        let snapshot = super::cache::CachedScimDirectory::build(0, users, Vec::new());
-        Ok(snapshot.enrichment(identity))
+        let store = Arc::clone(&self.idp_directory);
+        let identity_owned = identity.clone();
+        tokio::task::spawn_blocking(move || store.lookup_user_live(&identity_owned))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))?
     }
 
     pub async fn issue_scim_token(

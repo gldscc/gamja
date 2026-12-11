@@ -32,6 +32,8 @@ pub struct Identity {
     #[serde(default)]
     pub provider: IdentityProvider,
     pub issuer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     pub subject: String,
     #[serde(default)]
     pub email: Option<String>,
@@ -56,6 +58,10 @@ impl Identity {
     pub fn validate(&self) -> Result<()> {
         if self.issuer.is_empty()
             || self.issuer.len() > 2048
+            || self
+                .tenant
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 128 || v.chars().any(char::is_control))
             || self.subject.is_empty()
             || self.subject.len() > 256
             || self

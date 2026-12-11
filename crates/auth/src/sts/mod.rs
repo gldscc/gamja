@@ -330,7 +330,7 @@ impl Authority {
         let effective_duration = validated.effective_duration(role)?;
         if identity.provider != crate::identity::IdentityProvider::Local
             && self
-                .scim_enrichment(&identity)
+                .scim_enrichment_live(&identity)
                 .await?
                 .is_some_and(|s| !s.active)
         {

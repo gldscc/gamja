@@ -43,25 +43,10 @@ pub(super) async fn check_session_quarantine(
             if !must_check {
                 return Ok(());
             }
-            let auth = Arc::clone(authority);
-            let ak = access_key.to_owned();
-            let principal = session.credential.principal.clone();
-            let authz_keys: Vec<String> = session
-                .authz_principal()
-                .map(|p| p.quarantine_keys())
-                .unwrap_or_default();
-            let quarantined = tokio::task::spawn_blocking(move || {
-                let mut refs: Vec<&str> = Vec::with_capacity(2 + authz_keys.len());
-                refs.push(ak.as_str());
-                refs.push(principal.as_str());
-                for k in &authz_keys {
-                    refs.push(k.as_str());
-                }
-                auth.check_quarantine_live(&refs, now_secs)
-            })
-            .await
-            .map_err(|_| GatewaySigV4Error::Backend("live quarantine check worker failed".into()))?
-            .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?;
+            let quarantined = authority
+                .check_session_quarantine_live(access_key, session, now_secs)
+                .await
+                .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?;
             if quarantined {
                 return Err(GatewaySigV4Error::Quarantined);
             }

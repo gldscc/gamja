@@ -152,7 +152,12 @@ impl IdVaultService {
         let readiness_policy = ReadinessPolicy::for_provider(unseal.as_ref());
         let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
         let audit = Arc::new(AuditLog::new(store.clone()));
-        let dir = DirectoryService::new(store.clone(), Arc::clone(&keys), Arc::clone(&authority));
+        let dir = DirectoryService::new(
+            store.clone(),
+            Arc::clone(&keys),
+            Arc::clone(&authority),
+            cfg.issuer.clone(),
+        );
         let mut iam_inner = IamBridge::new(Arc::clone(&authority), &cfg.region);
         if let Some(tracker) = sync_tracker {
             iam_inner = iam_inner.with_sync_tracker(tracker);

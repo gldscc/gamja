@@ -22,7 +22,13 @@ impl IdpDirectoryStore {
             |u| u.user_name == user_name,
             quota,
             build,
-            |user| self.put_user_row(&IdpUserRow::from_scim(user, None), Some(absent_condition())),
+            |user| {
+                self.put_user_row(
+                    &IdpUserRow::from_scim(user, None),
+                    None,
+                    Some(absent_condition()),
+                )
+            },
         )
     }
 

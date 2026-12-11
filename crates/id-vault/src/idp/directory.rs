@@ -50,14 +50,21 @@ pub struct DirectoryService {
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
     pub authority: Arc<Authority>,
+    pub issuer: String,
 }
 
 impl DirectoryService {
-    pub fn new(store: VaultStore, keys: Arc<KeyHierarchy>, authority: Arc<Authority>) -> Self {
+    pub fn new(
+        store: VaultStore,
+        keys: Arc<KeyHierarchy>,
+        authority: Arc<Authority>,
+        issuer: String,
+    ) -> Self {
         Self {
             store,
             keys,
             authority,
+            issuer: issuer.trim_end_matches('/').to_owned(),
         }
     }
 
@@ -323,7 +330,8 @@ impl DirectoryService {
             Ok(())
         })?;
         if status == UserStatus::Suspended {
-            self.authority.revoke_sts_sessions_for_user(user_id)?;
+            self.authority
+                .revoke_sts_sessions_for_user(&self.issuer, tenant, user_id)?;
         }
         Ok(updated)
     }

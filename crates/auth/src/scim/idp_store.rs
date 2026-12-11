@@ -11,19 +11,24 @@
 //! Zero `ScanReq` operations and zero `"__*"` magic keys: all list operations run indexed
 //! `QueryReq`s (`gsi_kind` for users/groups and base PK `SCIM_TOKEN` for tokens).
 
+use super::directory::matches_scim_user;
+use super::types::{ScimEnrichment, ScimTokenRecord, ScimUserRecord};
 #[cfg(any(feature = "scim-admin", test))]
 use super::types::{ScimGroupMember, ScimGroupRecord};
-use super::types::{ScimTokenRecord, ScimUserRecord};
+use crate::identity::Identity;
 #[cfg(any(feature = "scim-admin", test))]
 use contracts::table::DeleteItemReq;
 use contracts::table::{
     AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar,
     MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId,
-    TableKey, platform_specs::idp_directory_spec,
+    TableKey, TransactWriteAction, TransactWriteReq, platform_specs::idp_directory_spec,
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 #[cfg(any(feature = "scim-admin", test))]
 mod creation;
@@ -31,6 +36,9 @@ mod creation;
 const SCIM_TENANT: &str = "root";
 const SK_META: &str = "META";
 const PK_SCIM_TOKEN: &str = "SCIM_TOKEN";
+const PK_SCIM_LOOKUP_EXT: &str = "SCIM_LOOKUP#EXT#";
+const PK_SCIM_LOOKUP_UNAME: &str = "SCIM_LOOKUP#UNAME#";
+const PK_SCIM_LOOKUP_EMAIL: &str = "SCIM_LOOKUP#EMAIL#";
 const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
 #[cfg(any(feature = "scim-admin", test))]
@@ -235,7 +243,126 @@ impl IdpDirectoryStore {
     }
 
     pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
-        self.list_kind(KIND_USER, max_items, IdpUserRow::into_scim)
+        let rows: Vec<IdpUserRow> = self.list_kind(KIND_USER, max_items, |r| r)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.tenant == SCIM_TENANT)
+            .map(IdpUserRow::into_scim)
+            .collect())
+    }
+
+    /// Strongly consistent (`consistent_read: true`) authoritative user status lookup.
+    pub(crate) fn lookup_user_live(&self, identity: &Identity) -> Result<Option<ScimEnrichment>> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return if identity.tenant.is_some() {
+                Ok(Some(ScimEnrichment {
+                    user_id: identity.subject.clone(),
+                    active: false,
+                    display_name: None,
+                    email: None,
+                    groups: Vec::new(),
+                    roles: Vec::new(),
+                }))
+            } else {
+                Ok(None)
+            };
+        };
+
+        if let Some(tenant) = identity.tenant.as_deref() {
+            let pk = format!("USER#{tenant}#{}", identity.subject);
+            let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+                return Ok(Some(ScimEnrichment {
+                    user_id: identity.subject.clone(),
+                    active: false,
+                    display_name: None,
+                    email: None,
+                    groups: Vec::new(),
+                    roles: Vec::new(),
+                }));
+            };
+            let row: IdpUserRow = decode_payload(&item)?;
+            return Ok(Some(scim_enrichment_from_user(&row.into_scim())));
+        }
+
+        let mut candidate_ids = BTreeSet::new();
+        let mut lookup_pks = vec![
+            format!("{PK_SCIM_LOOKUP_EXT}{}", identity.subject),
+            format!("{PK_SCIM_LOOKUP_UNAME}{}", identity.subject),
+        ];
+        if let Some(email) = identity.email.as_deref().filter(|e| !e.is_empty()) {
+            lookup_pks.push(format!("{PK_SCIM_LOOKUP_EMAIL}{email}"));
+        }
+        for pk in &lookup_pks {
+            self.collect_lookup_user_ids(tid, pk, &mut candidate_ids)?;
+        }
+        // Also check direct primary key `USER#root#{subject}` for users whose id == subject.
+        candidate_ids.insert(identity.subject.clone());
+
+        let mut active_match: Option<ScimEnrichment> = None;
+        for user_id in candidate_ids {
+            let pk = format!("USER#{SCIM_TENANT}#{user_id}");
+            let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+                continue;
+            };
+            let row: IdpUserRow = decode_payload(&item)?;
+            if row.tenant != SCIM_TENANT {
+                continue;
+            }
+            let rec = row.into_scim();
+            if !matches_scim_user(&rec, identity) && rec.id != identity.subject {
+                continue;
+            }
+            let enrichment = scim_enrichment_from_user(&rec);
+            if !enrichment.active {
+                return Ok(Some(enrichment));
+            }
+            if active_match.is_none() {
+                active_match = Some(enrichment);
+            }
+        }
+        Ok(active_match)
+    }
+
+    fn collect_lookup_user_ids(
+        &self,
+        table_id: TableId,
+        lookup_pk: &str,
+        out: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let mut cursor = None;
+        loop {
+            let resp = self.tables.tables().query(&QueryReq {
+                table_id,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression: "pk = :pk".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":pk".to_owned(),
+                        AttributeValue::S(lookup_pk.to_owned()),
+                    )]),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit: 64,
+                exclusive_start_key: cursor,
+            })?;
+            for item in resp.items {
+                if let Some(AttributeValue::S(uid)) = item.get("sk")
+                    && !uid.is_empty()
+                {
+                    out.insert(uid.clone());
+                }
+            }
+            if resp.last_evaluated_key.is_none() {
+                break;
+            }
+            cursor = resp.last_evaluated_key;
+        }
+        Ok(())
     }
 
     pub(crate) fn update_user(
@@ -244,18 +371,48 @@ impl IdpDirectoryStore {
         expected_rev: Option<&[u8]>,
     ) -> Result<()> {
         let existing = self.get_row(KIND_USER, &user.id)?.map(|(r, _)| r);
-        let row = IdpUserRow::from_scim(user, existing);
-        self.put_user_row(&row, expected_rev.map(rev_condition))
+        let row = IdpUserRow::from_scim(user, existing.clone());
+        self.put_user_row(&row, existing.as_ref(), expected_rev.map(rev_condition))
     }
 
     #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn delete_user(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
         let tid = self.table_id()?;
+        let existing = self.get_row::<IdpUserRow>(KIND_USER, id)?.map(|(r, _)| r);
         let pk = format!("USER#{SCIM_TENANT}#{id}");
-        self.delete_item(tid, &pk, SK_META, expected_rev.map(rev_condition))
+        let mut actions = vec![TransactWriteAction::Delete {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String(pk),
+                sk: Some(KeyScalar::String(SK_META.to_owned())),
+            },
+            condition: expected_rev.map(rev_condition),
+        }];
+        if let Some(prev) = existing.as_ref() {
+            for lookup_pk in scim_lookup_pks(prev) {
+                actions.push(TransactWriteAction::Delete {
+                    table_id: tid,
+                    key: TableKey {
+                        pk: KeyScalar::String(lookup_pk),
+                        sk: Some(KeyScalar::String(prev.user_id.clone())),
+                    },
+                    condition: None,
+                });
+            }
+        }
+        self.tables.tables().transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: actions,
+        })?;
+        Ok(())
     }
 
-    fn put_user_row(&self, row: &IdpUserRow, condition: Option<ConditionExpr>) -> Result<()> {
+    fn put_user_row(
+        &self,
+        row: &IdpUserRow,
+        prev: Option<&IdpUserRow>,
+        condition: Option<ConditionExpr>,
+    ) -> Result<()> {
         let tid = self.table_id()?;
         let payload = serde_json::to_string(row).map_err(Error::backend)?;
         let rev = ChunkId::from_bytes(payload.as_bytes()).0.to_vec();
@@ -284,7 +441,47 @@ impl IdpDirectoryStore {
                 AttributeValue::S(format!("{}#{email_key}", row.tenant)),
             );
         }
-        self.put_item(tid, item, condition)
+        let check_req = PutItemReq {
+            table_id: tid,
+            item: item.clone(),
+            condition: condition.clone(),
+            return_values: ReturnValues::None,
+        };
+        check_req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+
+        let old_pks = prev.map(scim_lookup_pks).unwrap_or_default();
+        let new_pks = scim_lookup_pks(row);
+        let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
+        actions.push(TransactWriteAction::Put {
+            table_id: tid,
+            item,
+            condition,
+        });
+        for lookup_pk in new_pks.difference(&old_pks) {
+            actions.push(TransactWriteAction::Put {
+                table_id: tid,
+                item: BTreeMap::from([
+                    ("pk".to_owned(), AttributeValue::S(lookup_pk.clone())),
+                    ("sk".to_owned(), AttributeValue::S(row.user_id.clone())),
+                ]),
+                condition: None,
+            });
+        }
+        for stale_pk in old_pks.difference(&new_pks) {
+            actions.push(TransactWriteAction::Delete {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String(stale_pk.clone()),
+                    sk: Some(KeyScalar::String(row.user_id.clone())),
+                },
+                condition: None,
+            });
+        }
+        self.tables.tables().transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: actions,
+        })?;
+        Ok(())
     }
 
     #[cfg(any(feature = "scim-admin", test))]
@@ -542,6 +739,40 @@ impl IdpDirectoryStore {
         }
         Ok(out)
     }
+}
+
+fn scim_enrichment_from_user(user: &ScimUserRecord) -> ScimEnrichment {
+    ScimEnrichment {
+        user_id: user.id.clone(),
+        active: user.active,
+        display_name: user.display_name.clone(),
+        email: user.email.clone(),
+        groups: Vec::new(),
+        roles: Vec::new(),
+    }
+}
+
+fn scim_lookup_pks(row: &IdpUserRow) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if row.tenant != SCIM_TENANT {
+        return keys;
+    }
+    if let Some(ext) = row.external_id.as_deref().filter(|s| !s.is_empty()) {
+        keys.insert(format!("{PK_SCIM_LOOKUP_EXT}{ext}"));
+    }
+    let user_name = row
+        .user_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!row.email.is_empty()).then_some(row.email.as_str()))
+        .unwrap_or(row.user_id.as_str());
+    if !user_name.is_empty() {
+        keys.insert(format!("{PK_SCIM_LOOKUP_UNAME}{user_name}"));
+    }
+    if !row.email.is_empty() {
+        keys.insert(format!("{PK_SCIM_LOOKUP_EMAIL}{}", row.email));
+    }
+    keys
 }
 
 fn decode_payload<T: serde::de::DeserializeOwned>(item: &Item) -> Result<T> {

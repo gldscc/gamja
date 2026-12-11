@@ -169,13 +169,15 @@ impl Authority {
         Ok(())
     }
 
-    /// Delete an STS session that [`Self::assume_role_as_service`] minted for
-    /// `service_principal`, CAS-bump `auth/revocation_epoch`, and release its authority quota.
+    /// Atomically mark an STS session minted by [`Self::assume_role_as_service`] for
+    /// `service_principal` as `revoked = true` alongside a CAS bump of `auth/revocation_epoch`
+    /// in a single `TransactWrite`, then reclaim the row and release its authority quota.
     ///
     /// A missing session is already revoked; a session minted for any other principal is
-    /// `Unauthorized` and left intact without bumping the epoch. The epoch bump executes BEFORE
-    /// the row deletion so a lost bump fails closed and a deleted row can never outlive a stale
-    /// peer cache.
+    /// `Unauthorized` and left intact without bumping the epoch. Committing `revoked = true` and
+    /// the epoch bump in the same transaction guarantees that any concurrent peer cache refresh
+    /// observing the bumped epoch will either see `revoked = true` or a deleted row, never an
+    /// active credential.
     pub async fn revoke_service_sts_credential(
         &self,
         service_principal: &str,
@@ -188,17 +190,56 @@ impl Authority {
                 && issued.identity.issuer == service_principal
         };
 
-        let Some((issued, _)) = self.json::<Issued>(key.clone()).await? else {
-            self.sts_cache.invalidate_access(access_key_id);
-            return Ok(());
-        };
-        if !owned(&issued) {
-            return Err(Error::Unauthorized);
+        enum RevokeCommit {
+            Missing,
+            AlreadyRevoked,
+            RevokedAt(u64),
         }
 
-        // Fail-closed ordering: bump the shared revocation epoch BEFORE deleting the row so
-        // any concurrent peer sync invalidates its cache and a failed bump aborts revocation.
-        self.bump_revocation_epoch_for_access(access_key_id).await?;
+        let commit = cas_mutate_authority(
+            self,
+            DEFAULT_CAS_RETRIES,
+            "service STS credential revocation CAS contention",
+            || async {
+                let Some((mut issued, raw)) = self.json::<Issued>(key.clone()).await? else {
+                    return Ok(CasStep::Done(RevokeCommit::Missing));
+                };
+                if !owned(&issued) {
+                    return Err(Error::Unauthorized);
+                }
+                if issued.revoked {
+                    return Ok(CasStep::Done(RevokeCommit::AlreadyRevoked));
+                }
+                issued.normalize_loaded_role()?;
+                issued.revoked = true;
+                let (epoch_mut, next) = self.load_epoch_mutation().await?;
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        AuthRecordMutation::put(
+                            key.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                            records::encode(&issued)?,
+                        ),
+                        epoch_mut,
+                    ],
+                    output: RevokeCommit::RevokedAt(next),
+                })
+            },
+        )
+        .await?;
+
+        match commit {
+            RevokeCommit::Missing => {
+                self.sts_cache.invalidate_access(access_key_id);
+                return Ok(());
+            }
+            RevokeCommit::AlreadyRevoked => {
+                self.sts_cache.invalidate_access(access_key_id);
+            }
+            RevokeCommit::RevokedAt(next) => {
+                self.finish_epoch_bump(next, LocalInvalidation::Access(access_key_id));
+            }
+        }
 
         let result = self.delete_issued_credential(&key, owned).await;
         self.sts_cache.invalidate_access(access_key_id);
@@ -227,12 +268,47 @@ impl Authority {
         ))
     }
 
-    /// Synchronously revoke every active `ASIA...` STS session minted for `user_id` and bump
-    /// `auth/revocation_epoch` via CAS (called on `id-vault` user suspension).
+    /// Synchronously revoke every active `ASIA...` STS session minted by `issuer` for
+    /// `(tenant, user_id)` and bump `auth/revocation_epoch` via CAS (called on `id-vault` user
+    /// suspension after `UserStatus::Suspended` has been durably committed in `_gamja.idp.directory`).
     ///
-    /// Each revoked session commits `revoked = true` + epoch bump atomically in one `TransactWrite`;
-    /// if the user has zero active STS sessions, `auth/revocation_epoch` is still bumped once.
-    pub fn revoke_sts_sessions_for_user(&self, user_id: &str) -> Result<usize> {
+    /// Fail-closed ordering:
+    /// 1. Bumps `auth/revocation_epoch` and invalidates local caches BEFORE scanning credential
+    ///    rows so even a partial failure during the multi-row scan propagates an immediate cache
+    ///    invalidation boundary and forces reloads through the authoritative suspended-user gate.
+    /// 2. Marks each matching `(IdentityProvider::Oidc, issuer, tenant, user_id)` session
+    ///    `revoked = true` + epoch bump atomically in one `TransactWrite`, preserving unrelated
+    ///    tenants, external issuers, and service identities.
+    /// 3. Always invalidates local caches on exit (including on error).
+    pub fn revoke_sts_sessions_for_user(
+        &self,
+        issuer: &str,
+        tenant: &str,
+        user_id: &str,
+    ) -> Result<usize> {
+        let expected_issuer = issuer.trim_end_matches('/');
+        if expected_issuer.is_empty() || tenant.is_empty() || user_id.is_empty() {
+            return Err(Error::InvalidArgument(
+                "issuer, tenant, and user_id are required for user STS revocation".into(),
+            ));
+        }
+
+        // Establish the cross-instance invalidation boundary up front so any partial failure
+        // during the multi-row scan still forces peers to reload against the durable suspended
+        // user record in `_gamja.idp.directory`.
+        self.bump_revocation_epoch()?;
+
+        let res = self.revoke_matching_user_sts_rows(expected_issuer, tenant, user_id);
+        self.apply_local_invalidation(LocalInvalidation::All);
+        res
+    }
+
+    fn revoke_matching_user_sts_rows(
+        &self,
+        expected_issuer: &str,
+        tenant: &str,
+        user_id: &str,
+    ) -> Result<usize> {
         let max_items = self.config.limits.max_credentials as usize;
         let mut cursor = None;
         let mut scanned = 0usize;
@@ -256,7 +332,11 @@ impl Authority {
                             return Ok(CasStep::Done(None));
                         };
                         let mut issued: Issued = records::decode(&raw)?;
-                        if issued.revoked || issued.identity.subject != user_id {
+                        let matches_user = issued.identity.provider == IdentityProvider::Oidc
+                            && issued.identity.issuer.trim_end_matches('/') == expected_issuer
+                            && issued.identity.tenant.as_deref() == Some(tenant)
+                            && issued.identity.subject == user_id;
+                        if issued.revoked || !matches_user {
                             return Ok(CasStep::Done(None));
                         }
                         issued.normalize_loaded_role()?;
@@ -286,11 +366,6 @@ impl Authority {
             cursor = page.next_cursor;
         }
 
-        if revoked_count == 0 {
-            self.bump_revocation_epoch()?;
-        } else {
-            self.apply_local_invalidation(LocalInvalidation::All);
-        }
         Ok(revoked_count)
     }
 

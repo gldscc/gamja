@@ -142,7 +142,9 @@ impl TablePort for CountingMemTable {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        if self.fail_next_transact.swap(false, Ordering::SeqCst) {
+        if self.fail_next_transact.swap(false, Ordering::SeqCst)
+            || self.fail_next_write.swap(false, Ordering::SeqCst)
+        {
             return Err(Error::backend_message("injected transact failure"));
         }
         self.inner.transact_write(req)

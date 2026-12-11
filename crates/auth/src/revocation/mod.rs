@@ -187,13 +187,6 @@ impl Authority {
             .await
     }
 
-    /// Bump the shared revocation epoch for remote gateways while surgically evicting one access
-    /// key from the originating instance's local cache.
-    pub(crate) async fn bump_revocation_epoch_for_access(&self, access: &str) -> Result<u64> {
-        self.bump_revocation_epoch_with_invalidation(LocalInvalidation::Access(access))
-            .await
-    }
-
     /// Poll [`AUTH_REVOCATION_EPOCH_KEY`] and invalidate the local STS session cache if another
     /// instance has bumped the cluster revocation epoch.
     ///

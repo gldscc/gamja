@@ -123,7 +123,11 @@ fn paginated_create_retains_duplicate_precedence_and_exact_quota() {
         let u = user(&id, &format!("user-{id}"));
         let g = group(&id, &format!("group-{id}"));
         store
-            .put_user_row(&IdpUserRow::from_scim(&u, None), Some(absent_condition()))
+            .put_user_row(
+                &IdpUserRow::from_scim(&u, None),
+                None,
+                Some(absent_condition()),
+            )
             .unwrap();
         store
             .put_group_row(

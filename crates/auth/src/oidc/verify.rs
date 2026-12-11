@@ -367,6 +367,7 @@ impl Authority {
             provider: crate::identity::IdentityProvider::Oidc,
             claims: captured,
             issuer: claims.iss,
+            tenant: None,
             subject: claims.sub,
             email,
             display_name,

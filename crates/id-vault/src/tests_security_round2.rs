@@ -750,23 +750,56 @@ mod round2_tests {
         Ok(())
     }
 
+    fn xml_tag_value<'a>(xml: &'a str, tag: &str) -> &'a str {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = xml.find(&open).expect("open tag") + open.len();
+        let end = xml[start..].find(&close).expect("close tag") + start;
+        &xml[start..end]
+    }
+
+    async fn assume_role_with_web_identity_ak(
+        svc: &IdVaultService,
+        role_arn: &str,
+        session_name: &str,
+        token: &str,
+    ) -> Result<String> {
+        let params = BTreeMap::from([
+            ("Action".to_owned(), "AssumeRoleWithWebIdentity".to_owned()),
+            ("RoleArn".to_owned(), role_arn.to_owned()),
+            ("RoleSessionName".to_owned(), session_name.to_owned()),
+            ("WebIdentityToken".to_owned(), token.to_owned()),
+            ("DurationSeconds".to_owned(), "900".to_owned()),
+        ]);
+        let xml = svc.sts.handle_query(&params, None).await?;
+        Ok(xml_tag_value(&xml, "AccessKeyId").to_owned())
+    }
+
     #[tokio::test]
-    async fn suspending_user_immediately_revokes_active_sts_sessions_and_bumps_epoch() -> Result<()>
-    {
+    async fn suspending_user_revokes_only_matching_tenant_and_issuer_sessions() -> Result<()> {
         let h = open_vault(None).await?;
         let svc = &h.svc;
 
+        // Seed two users with identical user_id "bob" in different tenants ("acme" and "beta").
         seed_user_and_client(
             svc,
             "acme",
             "bob",
             "bob@acme.test",
             true,
-            "cli-1",
+            "cli-acme",
+            BTreeMap::new(),
+        )?;
+        seed_user_and_client(
+            svc,
+            "beta",
+            "bob",
+            "bob@beta.test",
+            true,
+            "cli-beta",
             BTreeMap::new(),
         )?;
 
-        // Seed a role and issue an ASIA... STS session for user_id "bob".
         let actor = ActorAuthority::root();
         svc.authority.authz_store().upsert_namespace(
             &actor,
@@ -783,6 +816,176 @@ mod round2_tests {
                 namespace: "123456789012".into(),
                 name: "bob-role".into(),
                 description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"},{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+
+        let role_arn = "arn:aws:iam::123456789012:role/bob-role";
+        // 1. Real local IdP OIDC -> STS session for ("acme", "bob").
+        let (acme_tok, _) =
+            issue_interactive_token(svc, "acme", "bob", "cli-acme", BTreeMap::new()).await?;
+        let acme_ak =
+            assume_role_with_web_identity_ak(svc, role_arn, "acme-bob-sess", &acme_tok).await?;
+
+        // 2. Real local IdP OIDC -> STS session for ("beta", "bob") (same subject, different tenant).
+        let (beta_tok, _) =
+            issue_interactive_token(svc, "beta", "bob", "cli-beta", BTreeMap::new()).await?;
+        let beta_ak =
+            assume_role_with_web_identity_ak(svc, role_arn, "beta-bob-sess", &beta_tok).await?;
+
+        // 3. External issuer OIDC STS session with the same subject "bob".
+        let ext_ak = svc
+            .authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: auth::identity::Identity {
+                    provider: auth::identity::IdentityProvider::Oidc,
+                    issuer: "https://external-idp.example.test".into(),
+                    tenant: None,
+                    subject: "bob".into(),
+                    groups: vec![],
+                    ..Default::default()
+                },
+                token_exp: now_secs() + 3600,
+                email_verified: Some(true),
+                role_arn,
+                session_name: "ext-bob-sess",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .credentials
+            .access_key_id;
+
+        // 4. Local service identity STS session.
+        let svc_ak = svc
+            .authority
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                auth::sts::assume::AssumeRoleRequest {
+                    role_arn,
+                    role_session_name: "bob",
+                    duration_seconds: Some(900),
+                    policy_json: None,
+                    external_id: None,
+                    tags: &[],
+                    transitive_tag_keys: &[],
+                    source_identity: None,
+                },
+            )
+            .await?
+            .credentials
+            .access_key_id;
+
+        // Warm caches for all four sessions.
+        for ak in [&acme_ak, &beta_ak, &ext_ak, &svc_ak] {
+            assert!(
+                svc.authority
+                    .signing_session_with_freshness(
+                        ak,
+                        auth::VerificationFreshness::CachedDataPlane,
+                    )
+                    .await?
+                    .is_some()
+            );
+        }
+        let epoch_before = svc.authority.local_revocation_epoch();
+
+        // Suspend ONLY ("acme", "bob").
+        svc.dir
+            .set_user_status("acme", "bob", crate::idp::types::UserStatus::Suspended)?;
+        assert!(svc.authority.local_revocation_epoch() > epoch_before);
+
+        // ("acme", "bob") is immediately rejected under both LiveControlPlane and CachedDataPlane.
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &acme_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none()
+        );
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &acme_ak,
+                    auth::VerificationFreshness::CachedDataPlane,
+                )
+                .await?
+                .is_none()
+        );
+
+        // Unrelated tenant ("beta", "bob"), external issuer, and service sessions remain intact.
+        for (label, ak) in [
+            ("beta tenant", &beta_ak),
+            ("external issuer", &ext_ak),
+            ("service identity", &svc_ak),
+        ] {
+            assert!(
+                svc.authority
+                    .signing_session_with_freshness(
+                        ak,
+                        auth::VerificationFreshness::LiveControlPlane,
+                    )
+                    .await?
+                    .is_some(),
+                "{label} session must remain active when acme/bob is suspended"
+            );
+            assert!(
+                svc.authority
+                    .signing_session_with_freshness(
+                        ak,
+                        auth::VerificationFreshness::CachedDataPlane,
+                    )
+                    .await?
+                    .is_some(),
+                "{label} cached session must remain active when acme/bob is suspended"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn suspending_user_fails_closed_on_partial_revocation_and_concurrent_issuance()
+    -> Result<()> {
+        let h = open_vault(None).await?;
+        let svc = &h.svc;
+
+        seed_user_and_client(
+            svc,
+            "acme",
+            "carol",
+            "carol@acme.test",
+            true,
+            "cli-carol",
+            BTreeMap::new(),
+        )?;
+
+        let actor = ActorAuthority::root();
+        svc.authority.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "123456789012".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        svc.authority.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "123456789012".into(),
+                name: "carol-role".into(),
+                description: None,
                 trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
                 attached_policies: vec![],
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
@@ -792,69 +995,57 @@ mod round2_tests {
                 enabled: true,
             },
         )?;
-        let creds = svc
-            .authority
-            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
-                identity: auth::identity::Identity {
-                    provider: auth::identity::IdentityProvider::Oidc,
-                    issuer: "https://id-vault.example.test".into(),
-                    subject: "bob".into(),
-                    groups: vec![],
-                    ..Default::default()
-                },
-                token_exp: now_secs() + 3600,
-                email_verified: Some(true),
-                role_arn: "arn:aws:iam::123456789012:role/bob-role",
-                session_name: "bob-sess",
-                duration_seconds: Some(900),
-                session_policy_json: None,
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            })
-            .await?
-            .credentials;
+        let role_arn = "arn:aws:iam::123456789012:role/carol-role";
 
-        // Warm authority's local STS session cache before suspending.
+        // Issue two interactive tokens and one active STS session before suspension.
+        let (tok_1, _) =
+            issue_interactive_token(svc, "acme", "carol", "cli-carol", BTreeMap::new()).await?;
+        let (tok_concurrent, _) =
+            issue_interactive_token(svc, "acme", "carol", "cli-carol", BTreeMap::new()).await?;
+        let ak_existing =
+            assume_role_with_web_identity_ak(svc, role_arn, "carol-existing", &tok_1).await?;
+
+        // Simulate partial suspension: user status is durably committed to Suspended in
+        // `_gamja.idp.directory` BEFORE the multi-row credential revocation completes (e.g. crash
+        // or transient error between update_user_cas and revoke_sts_sessions_for_user).
+        svc.dir.update_user_cas("acme", "carol", |u| {
+            u.status = crate::idp::types::UserStatus::Suspended;
+            Ok(())
+        })?;
+
+        // 1. Even before the STS credential row is marked `revoked = true`, LiveControlPlane MUST
+        //    fail closed against the authoritative suspended user record in `_gamja.idp.directory`.
         assert!(
             svc.authority
                 .signing_session_with_freshness(
-                    &creds.access_key_id,
-                    auth::VerificationFreshness::CachedDataPlane,
-                )
-                .await?
-                .is_some()
-        );
-        let epoch_before = svc.authority.local_revocation_epoch();
-
-        // Suspend user "bob" — must immediately revoke active STS sessions and bump epoch.
-        svc.dir
-            .set_user_status("acme", "bob", crate::idp::types::UserStatus::Suspended)?;
-        assert!(
-            svc.authority.local_revocation_epoch() > epoch_before,
-            "suspending user must bump auth/revocation_epoch"
-        );
-
-        // Both LiveControlPlane and CachedDataPlane must immediately reject the revoked STS session.
-        assert!(
-            svc.authority
-                .signing_session_with_freshness(
-                    &creds.access_key_id,
+                    &ak_existing,
                     auth::VerificationFreshness::LiveControlPlane,
                 )
                 .await?
                 .is_none(),
-            "suspended user's STS session must be rejected immediately under LiveControlPlane"
+            "authoritative suspension gate must reject un-revoked STS session under LiveControlPlane"
         );
+
+        // 2. Concurrent issuance using an already-issued, unexpired OIDC access token MUST fail closed.
+        let concurrent_res =
+            assume_role_with_web_identity_ak(svc, role_arn, "carol-race", &tok_concurrent).await;
+        assert!(
+            matches!(concurrent_res, Err(Error::Unauthorized)),
+            "concurrent STS issuance for a suspended user must fail closed with Unauthorized, got: {concurrent_res:?}"
+        );
+
+        // 3. Safe idempotent completion: re-running set_user_status(Suspended) completes credential
+        //    revocation and invalidates caches cleanly.
+        svc.dir
+            .set_user_status("acme", "carol", crate::idp::types::UserStatus::Suspended)?;
         assert!(
             svc.authority
                 .signing_session_with_freshness(
-                    &creds.access_key_id,
+                    &ak_existing,
                     auth::VerificationFreshness::CachedDataPlane,
                 )
                 .await?
-                .is_none(),
-            "suspended user's STS session must be evicted from local cache"
+                .is_none()
         );
         Ok(())
     }

@@ -74,7 +74,7 @@ pub struct Authority {
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
     pub(crate) local_revocation_epoch: Arc<AtomicU64>,
-    pub(crate) local_authz_epoch: Arc<AtomicU64>,
+    pub(crate) local_authz_epochs: Arc<authz::store::AuthzEpochTracker>,
     closing: AtomicBool,
 }
 
@@ -136,7 +136,7 @@ impl Authority {
         ));
         let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
-        let local_authz_epoch = authz_store.local_epoch_handle();
+        let local_authz_epochs = authz_store.local_epochs_handle();
         let trusted_local_issuers = Arc::new(RwLock::new(BTreeSet::new()));
         let issuer_ext = initial_external_auth.clone();
         let issuer_idp_oidc = Arc::clone(&idp_oidc);
@@ -156,7 +156,7 @@ impl Authority {
                 last_security_sync_ms.clone(),
                 local_revocation_epoch.clone(),
             )
-            .with_authz_epoch(local_authz_epoch.clone())
+            .with_authz_epochs(local_authz_epochs.clone())
             .with_issuer_check(Arc::new(move |issuer| {
                 let norm = issuer.trim_end_matches('/');
                 if matches!(norm, "" | "local" | "scim://directory" | "sts") {
@@ -214,12 +214,12 @@ impl Authority {
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
             local_revocation_epoch,
-            local_authz_epoch,
+            local_authz_epochs,
             closing: AtomicBool::new(false),
         });
-        let cur_authz_epoch = this.authz_store.epoch()?;
-        this.local_authz_epoch
-            .store(cur_authz_epoch, Ordering::Release);
+        let (cur_policy_epoch, cur_resource_epoch) = this.authz_store.epoch_pair()?;
+        this.local_authz_epochs
+            .observe_pair(cur_policy_epoch, cur_resource_epoch);
         this.authz_store.verify_no_legacy_rbac_keys()?;
         let initial_rev_epoch = {
             let store = this.records.clone();
@@ -517,9 +517,11 @@ impl Authority {
     /// Note: does NOT advance `Authorizer::last_security_sync_ms`; composite security sync
     /// records sync freshness only when quarantine, revocation epoch, and authz epoch all succeed.
     pub fn sync_authz_epoch(&self) -> Result<bool> {
-        let remote = self.authz_store.epoch()?;
-        let prev = self.local_authz_epoch.swap(remote, Ordering::AcqRel);
-        if remote > prev {
+        let (remote_policy, remote_resource) = self.authz_store.epoch_pair()?;
+        if self
+            .local_authz_epochs
+            .observe_pair(remote_policy, remote_resource)
+        {
             self.authorizer.invalidate_cache();
             self.sts_cache.invalidate_all();
             return Ok(true);

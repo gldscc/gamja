@@ -6,7 +6,10 @@
 use crate::{
     audit::{AuditInput, AuditLog},
     authz_bridge::{IamBridge, VerifiedCaller},
-    idp::{jwks::AwsTagsClaim, oauth::OidcIdp},
+    idp::{
+        jwks::{AwsTagsClaim, TOKEN_PURPOSE_CLIENT},
+        oauth::OidcIdp,
+    },
     sts_xml::{new_request_id, parse_sts_tags, req_param},
 };
 use auth::{
@@ -267,9 +270,14 @@ impl StsService {
     async fn verify_web_identity_token(&self, token: &str) -> Result<VerifiedTokenIdentity> {
         // 1. Local gamja-id OIDC 1.0 IdP token.
         if let Ok(claims) = self.idp.verify_access_token(token) {
+            let verified_user_tenant = (claims.token_purpose.as_deref()
+                != Some(TOKEN_PURPOSE_CLIENT))
+            .then_some(claims.tenant);
             return Ok(build_token_identity(
                 claims.iss,
+                verified_user_tenant,
                 claims.sub,
+                claims.email,
                 vec![claims.aud],
                 claims.exp.max(now_secs() + 1),
                 claims.email_verified,
@@ -303,9 +311,12 @@ struct VerifiedTokenIdentity {
     email_verified: Option<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_token_identity(
     iss: String,
+    tenant: Option<String>,
     sub: String,
+    email: Option<String>,
     aud: Vec<String>,
     token_exp: u64,
     email_verified: Option<bool>,
@@ -332,8 +343,9 @@ fn build_token_identity(
     let identity = Identity {
         provider: IdentityProvider::Oidc,
         issuer: iss,
+        tenant,
         subject: sub,
-        email: None,
+        email,
         display_name: None,
         groups,
         roles: Vec::new(),

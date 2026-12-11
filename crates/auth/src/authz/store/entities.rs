@@ -61,7 +61,7 @@ impl AuthzStore {
         let ckey = ns_counts_key(&namespace);
         let now = now_secs();
 
-        self.commit_cas_epoch(&self.authz, "authz policy CAS contention", || {
+        self.commit_policy_cas_epoch("authz policy CAS contention", || {
             let existing = self.load_json_with_raw::<ManagedPolicyRecord>(&self.authz, &pkey)?;
             let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
@@ -144,7 +144,7 @@ impl AuthzStore {
         let pkey = policy_key(ns, name);
         let ckey = ns_counts_key(ns);
 
-        self.commit_cas_epoch(&self.authz, "authz policy delete contention", || {
+        self.commit_policy_cas_epoch("authz policy delete contention", || {
             let Some((_, raw)) =
                 self.load_json_with_raw::<ManagedPolicyRecord>(&self.authz, &pkey)?
             else {
@@ -280,7 +280,7 @@ impl AuthzStore {
         let ckey = ns_counts_key(&input.namespace);
         let now = now_secs();
 
-        self.commit_cas_epoch(&self.authz, "authz role CAS contention", || {
+        self.commit_policy_cas_epoch("authz role CAS contention", || {
             let existing = self.load_json_with_raw::<RoleRecord>(&self.authz, &rkey)?;
             let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
@@ -379,7 +379,7 @@ impl AuthzStore {
         let rkey = role_key(ns, name);
         let ckey = ns_counts_key(ns);
 
-        self.commit_cas_epoch(&self.authz, "authz role delete contention", || {
+        self.commit_policy_cas_epoch("authz role delete contention", || {
             let Some((_, raw)) = self.load_json_with_raw::<RoleRecord>(&self.authz, &rkey)? else {
                 return Err(Error::NotFound);
             };
@@ -444,24 +444,21 @@ impl AuthzStore {
             updated_at: now_secs(),
         };
         let encoded = encode_json(&record)?;
-        let epoch = self.commit_cas_epoch(
-            &self.resources,
-            "authz resource policy CAS contention",
-            || {
+        let epoch =
+            self.commit_resource_cas_epoch("authz resource policy CAS contention", || {
                 let existing =
                     self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?;
                 let condition = condition_for(existing.as_ref().map(|(_, r)| r));
-                let (next_epoch, epoch_mut) = self.bump_resource_epoch_mutation()?;
+                let (next_res, combined, epoch_mut) = self.bump_resource_epoch_mutation()?;
                 Ok(CasStep::Apply {
                     changes: vec![
                         AuthRecordMutation::put(rkey.clone(), condition, encoded.clone())
-                            .with_epoch(next_epoch),
+                            .with_epoch(combined),
                         epoch_mut,
                     ],
-                    output: next_epoch,
+                    output: (combined, next_res),
                 })
-            },
-        )?;
+            })?;
         Ok((record, epoch))
     }
 
@@ -476,31 +473,27 @@ impl AuthzStore {
     pub fn delete_resource_policy(&self, actor: &ActorAuthority, bucket: &str) -> Result<u64> {
         validate_bucket_name(bucket)?;
         let rkey = resource_s3_key(bucket);
-        self.commit_cas_epoch(
-            &self.resources,
-            "authz resource policy delete contention",
-            || {
-                let Some((existing, raw)) =
-                    self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?
-                else {
-                    return Err(Error::NotFound);
-                };
-                if !actor.can_mutate_namespace(&existing.authoring_namespace) {
-                    return Err(Error::Unauthorized);
-                }
-                let (next_epoch, epoch_mut) = self.bump_resource_epoch_mutation()?;
-                Ok(CasStep::Apply {
-                    changes: vec![
-                        AuthRecordMutation::delete(
-                            rkey.clone(),
-                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        ),
-                        epoch_mut,
-                    ],
-                    output: next_epoch,
-                })
-            },
-        )
+        self.commit_resource_cas_epoch("authz resource policy delete contention", || {
+            let Some((existing, raw)) =
+                self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?
+            else {
+                return Err(Error::NotFound);
+            };
+            if !actor.can_mutate_namespace(&existing.authoring_namespace) {
+                return Err(Error::Unauthorized);
+            }
+            let (next_res, combined, epoch_mut) = self.bump_resource_epoch_mutation()?;
+            Ok(CasStep::Apply {
+                changes: vec![
+                    AuthRecordMutation::delete(
+                        rkey.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    ),
+                    epoch_mut,
+                ],
+                output: (combined, next_res),
+            })
+        })
     }
 
     /// Resolve a role and all attached policies, permission boundary, and authoring namespace boundaries.

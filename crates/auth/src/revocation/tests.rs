@@ -468,6 +468,9 @@ fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch
 struct ToggleFailTable {
     inner: MemTable,
     fail_reads: std::sync::atomic::AtomicBool,
+    fail_table_reads: parking_lot::Mutex<Option<TableId>>,
+    fail_delete_transact: std::sync::atomic::AtomicBool,
+    non_consistent_or_gsi_queries: AtomicUsize,
 }
 
 impl ToggleFailTable {
@@ -475,11 +478,35 @@ impl ToggleFailTable {
         Self {
             inner: MemTable::new(),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
+            fail_table_reads: parking_lot::Mutex::new(None),
+            fail_delete_transact: std::sync::atomic::AtomicBool::new(false),
+            non_consistent_or_gsi_queries: AtomicUsize::new(0),
         }
     }
 
     fn set_fail_reads(&self, fail: bool) {
         self.fail_reads.store(fail, Ordering::Release);
+    }
+
+    fn set_fail_table_reads(&self, table_id: Option<TableId>) {
+        *self.fail_table_reads.lock() = table_id;
+    }
+
+    fn set_fail_delete_transact(&self, fail: bool) {
+        self.fail_delete_transact.store(fail, Ordering::Release);
+    }
+
+    fn reset_query_audit(&self) {
+        self.non_consistent_or_gsi_queries
+            .store(0, Ordering::Release);
+    }
+
+    fn non_consistent_or_gsi_queries(&self) -> usize {
+        self.non_consistent_or_gsi_queries.load(Ordering::Acquire)
+    }
+
+    fn should_fail_read(&self, table_id: TableId) -> bool {
+        self.fail_reads.load(Ordering::Acquire) || *self.fail_table_reads.lock() == Some(table_id)
     }
 }
 
@@ -488,8 +515,12 @@ impl TablePort for ToggleFailTable {
         self.inner.put_item(req)
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        if self.fail_reads.load(Ordering::Acquire) {
+        if self.should_fail_read(req.table_id) {
             return Err(Error::backend_message("injected live read outage"));
+        }
+        if !req.consistent_read {
+            self.non_consistent_or_gsi_queries
+                .fetch_add(1, Ordering::AcqRel);
         }
         self.inner.get_item(req)
     }
@@ -500,8 +531,12 @@ impl TablePort for ToggleFailTable {
         self.inner.delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        if self.fail_reads.load(Ordering::Acquire) {
+        if self.should_fail_read(req.table_id) {
             return Err(Error::backend_message("injected live query outage"));
+        }
+        if !req.consistent_read || req.index_name.is_some() {
+            self.non_consistent_or_gsi_queries
+                .fetch_add(1, Ordering::AcqRel);
         }
         self.inner.query(req)
     }
@@ -512,6 +547,14 @@ impl TablePort for ToggleFailTable {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        if self.fail_delete_transact.load(Ordering::Acquire)
+            && req
+                .items
+                .iter()
+                .any(|item| matches!(item, TransactWriteAction::Delete { .. }))
+        {
+            return Err(Error::backend_message("injected delete transact failure"));
+        }
         self.inner.transact_write(req)
     }
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
@@ -804,8 +847,10 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
         "CachedDataPlane must perform 0 live table read RPCs"
     );
 
-    // LiveControlPlane capabilities batch must read authz epoch ONCE for the whole batch
-    // (policy epoch + resource epoch = 2 get_item calls), not 3 * 2 = 6.
+    // LiveControlPlane capabilities batch bypasses EffectiveSetCache (never mistaking a
+    // cached-mode entry for a live generation) and resolves the authz epoch pair once per batch:
+    // 2 get_item calls for epoch + 3 live role lookups + 1 S3 bucket policy lookup = 6
+    // (instead of 3 * 2 = 6 epoch reads + 4 = 10).
     store.reset_read_counts();
     let live_caps = auth.authorizer().capabilities_with_freshness(
         &principal,
@@ -815,8 +860,8 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
     assert_eq!(live_caps.len(), 3);
     assert_eq!(
         store.get_calls(),
-        2,
-        "LiveControlPlane capabilities_with_freshness must read authz epoch once per batch"
+        6,
+        "LiveControlPlane capabilities_with_freshness must read authz epoch once per batch and bypass EffectiveSetCache"
     );
     Ok(())
 }
@@ -906,5 +951,517 @@ async fn revoke_service_sts_credential_bumps_revocation_epoch_across_instances()
             .await?
             .is_none()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_independently()
+-> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let console = build_authority(client.clone(), &idp).await;
+    seed_revocation_role(&console);
+    let gateway = build_authority(client.clone(), &idp).await;
+
+    // Provision SCIM user with externalId = "alice", userName = "alice-login", email = "alice@example.test".
+    let (status, created) = scim_call(
+        &console,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(serde_json::json!({
+            "userName": "alice-login",
+            "externalId": "alice",
+            "emails": [{"value": "alice@example.test", "primary": true}],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let scim_user_id = created["id"].as_str().unwrap().to_owned();
+
+    let (identity, token_exp) = console
+        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
+        .await?;
+    let sts_ak = console
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name: "scim-live",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials
+        .access_key_id;
+
+    // Warm gateway caches while user is active.
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_some()
+    );
+
+    // 1. LiveControlPlane check while active must use ONLY consistent_read: true base-table ops (zero GSI).
+    raw.reset_query_audit();
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        raw.non_consistent_or_gsi_queries(),
+        0,
+        "LiveControlPlane directory check must never use eventually consistent or GSI queries"
+    );
+
+    // 2. Inject a read failure ONLY on `_gamja.idp.directory` while `_gamja.auth.sessions` succeeds.
+    let dir_tid = client
+        .resolve_readonly(&contracts::table::platform_specs::idp_directory_spec().name)?
+        .expect("idp directory table id");
+    raw.set_fail_table_reads(Some(dir_tid));
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await
+            .is_err(),
+        "directory read outage must fail closed independently of credential-row reads"
+    );
+    raw.set_fail_table_reads(None);
+
+    // 3. Deactivate the SCIM user directly in `_gamja.idp.directory` WITHOUT revoking the STS row
+    //    or invalidating gateway's ScimDirectoryCache. LiveControlPlane must immediately reject it.
+    let (mut rec, rev) = console
+        .idp_directory
+        .get_user(&scim_user_id)?
+        .expect("scim user");
+    rec.active = false;
+    console.idp_directory.update_user(&rec, rev.as_deref())?;
+
+    raw.reset_query_audit();
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_none(),
+        "LiveControlPlane must immediately reject a freshly deactivated SCIM user even when STS row is unrevoked"
+    );
+    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypasses_cached()
+-> Result<()> {
+    use crate::authz::AuthzRequest;
+
+    let idp = MockOidcIdp::start().await;
+    let mem = Arc::new(MemTable::new());
+    let client = PlatformTableClient::from_unified(mem);
+    let console = build_authority(client.clone(), &idp).await;
+    seed_revocation_role(&console);
+    let gateway = build_authority(client.clone(), &idp).await;
+
+    let (identity, token_exp) = console
+        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
+        .await?;
+    let sts_ak = console
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name: "authz-gen",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials
+        .access_key_id;
+    let principal = gateway
+        .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+        .await?
+        .expect("session")
+        .authz_principal()
+        .expect("principal")
+        .clone();
+    let req = AuthzRequest::new("s3:GetObject", "arn:aws:s3:::bucket/key");
+
+    // Warm gateway's CachedDataPlane EffectiveSetCache with Allow.
+    assert!(
+        gateway
+            .authorizer()
+            .authorize_with_freshness(&principal, &req, VerificationFreshness::CachedDataPlane)?
+            .is_allow()
+    );
+
+    // Concurrent mutation + sync storm on console must never regress local_authz_epochs.
+    let c_mut = Arc::clone(&console);
+    let c_sync = Arc::clone(&console);
+    let mut_handle = std::thread::spawn(move || {
+        let actor = ActorAuthority::root();
+        for i in 0..8 {
+            let allow = i % 2 == 0;
+            let effect = if allow { "Allow" } else { "Deny" };
+            let (_, committed) = c_mut
+                .authz_store()
+                .upsert_role(
+                    &actor,
+                    UpsertRoleInput {
+                        namespace: "123456789012".into(),
+                        name: "revocation-tester".into(),
+                        description: Some(format!("rev-{i}")),
+                        trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                        attached_policies: vec![],
+                        inline_policy_json: Some(format!(
+                            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Action":"s3:GetObject","Resource":"*"}}]}}"#
+                        )),
+                        permission_boundary: None,
+                        max_session_secs: 3600,
+                        allow_console_admin: false,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+            let (obs_pol, _) = c_mut.local_authz_epochs.load_pair();
+            assert!(
+                obs_pol >= committed,
+                "local policy epoch {obs_pol} regressed below committed {committed}"
+            );
+        }
+    });
+    let sync_handle = std::thread::spawn(move || {
+        let mut last = (0u64, 0u64);
+        for _ in 0..32 {
+            let _ = c_sync.sync_authz_epoch().unwrap();
+            let cur = c_sync.local_authz_epochs.load_pair();
+            assert!(
+                cur.0 >= last.0 && cur.1 >= last.1,
+                "sync_authz_epoch regressed local_authz_epochs from {last:?} to {cur:?}"
+            );
+            last = cur;
+        }
+    });
+    mut_handle.join().unwrap();
+    sync_handle.join().unwrap();
+
+    // Final mutation ended with Deny (i = 7). Gateway has NOT synced yet, so its CachedDataPlane
+    // cache still holds Allow — LiveControlPlane MUST immediately see Deny and never mistake the
+    // cached-mode entry for a current live generation.
+    assert!(
+        !gateway
+            .authorizer()
+            .authorize_with_freshness(&principal, &req, VerificationFreshness::LiveControlPlane)?
+            .is_allow(),
+        "LiveControlPlane must immediately reflect committed Deny without hitting CachedDataPlane entry"
+    );
+
+    // After sync_authz_epoch, CachedDataPlane also sees Deny.
+    let _ = gateway.sync_authz_epoch()?;
+    assert!(
+        !gateway
+            .authorizer()
+            .authorize_with_freshness(&principal, &req, VerificationFreshness::CachedDataPlane)?
+            .is_allow()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoke_service_sts_credential_atomic_boundary_under_concurrent_refresh() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let console = build_authority(client.clone(), &idp).await;
+    let actor = ActorAuthority::root();
+    console.authz_store().upsert_namespace(
+        &actor,
+        UpsertNamespaceInput {
+            namespace: "123456789012".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    console.authz_store().upsert_role(
+        &actor,
+        UpsertRoleInput {
+            namespace: "123456789012".into(),
+            name: "svc-atomic-role".into(),
+            description: None,
+            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#.into(),
+            attached_policies: vec![],
+            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    let gateway = build_authority(client.clone(), &idp).await;
+
+    let ak = console
+        .assume_role_as_service(
+            "lambda.amazonaws.com",
+            crate::sts::assume::AssumeRoleRequest {
+                role_arn: "arn:aws:iam::123456789012:role/svc-atomic-role",
+                role_session_name: "svc-atomic",
+                duration_seconds: Some(900),
+                policy_json: None,
+                external_id: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            },
+        )
+        .await?
+        .credentials
+        .access_key_id;
+
+    // Warm gateway cache.
+    assert!(
+        gateway
+            .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_some()
+    );
+
+    // Inject failure on Phase 2 (row deletion) so Phase 1 (atomic `revoked = true` + epoch bump)
+    // commits while the row is still present in storage — simulating a concurrent peer refresh
+    // landing between epoch bump and row deletion.
+    raw.set_fail_delete_transact(true);
+    let err = console
+        .revoke_service_sts_credential("lambda.amazonaws.com", &ak)
+        .await;
+    assert!(err.is_err(), "Phase 2 delete failure must surface error");
+
+    // Concurrent peer sync observes the bumped epoch and refreshes its cache BEFORE deletion:
+    // because `revoked = true` committed atomically with the epoch bump, the peer MUST reject it
+    // and never re-cache it as active.
+    assert!(gateway.sync_revocation_epoch()?);
+    assert!(
+        gateway
+            .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_none(),
+        "concurrent peer refresh after atomic Phase 1 must reject revoked service credential"
+    );
+    assert!(
+        gateway
+            .signing_session_with_freshness(&ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_none()
+    );
+
+    // Once transient delete error clears, retrying revoke_service_sts_credential reclaims the row.
+    raw.set_fail_delete_transact(false);
+    console
+        .revoke_service_sts_credential("lambda.amazonaws.com", &ak)
+        .await?;
+    assert!(
+        gateway
+            .signing_session_with_freshness(&ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fail_closed()
+-> Result<()> {
+    use crate::{authz::AuthzRequest, sigv4::SigV4Request};
+    use contracts::authz::{Decision, DenyReason};
+    use sha2::Digest;
+
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let console = build_authority(client.clone(), &idp).await;
+    seed_revocation_role(&console);
+    let gateway = build_authority(client.clone(), &idp).await;
+
+    let (identity, token_exp) = console
+        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
+        .await?;
+    let creds = console
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name: "live-q-test",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials;
+
+    let now_secs = model::time::now_secs();
+    let amz_date = {
+        let rfc = model::time::format_rfc3339_utc(now_secs);
+        // Convert `YYYY-MM-DDTHH:MM:SSZ` -> `YYYYMMDDTHHMMSSZ`.
+        rfc.replace(['-', ':'], "")
+    };
+    let payload_hash = model::hex::encode(&sha2::Sha256::digest(b"payload"));
+    let sign_req = || {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("host", "s3.example.test".parse().unwrap());
+        headers.insert("x-amz-date", amz_date.parse().unwrap());
+        headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
+        headers.insert("x-amz-security-token", creds.session_token.parse().unwrap());
+        let auth_hdr = crate::sigv4::sign_v4(
+            crate::sigv4::SigV4Credentials {
+                access_key: &creds.access_key_id,
+                secret_key: creds.secret_access_key.expose_secret(),
+                region: "us-east-1",
+                service: "s3",
+            },
+            "PUT",
+            "/bucket/key",
+            "",
+            &[
+                ("host", "s3.example.test"),
+                ("x-amz-content-sha256", &payload_hash),
+                ("x-amz-date", &amz_date),
+                ("x-amz-security-token", &creds.session_token),
+            ],
+            &amz_date,
+            &payload_hash,
+        );
+        headers.insert("authorization", auth_hdr.parse().unwrap());
+        headers
+    };
+
+    // Baseline: unquarantined caller passes both verify_sigv4_session_live_at and authorize_with_freshness.
+    let headers = sign_req();
+    let (ak, session) = gateway
+        .verify_sigv4_session_live_at(
+            SigV4Request {
+                method: "PUT",
+                path: "/bucket/key",
+                query: "",
+                headers: &headers,
+                body: b"payload",
+            },
+            "us-east-1",
+            &["s3"],
+            now_secs,
+        )
+        .await?;
+    assert_eq!(ak, creds.access_key_id);
+    let principal = session.authz_principal().expect("principal").clone();
+    let write_req = AuthzRequest::new("iam:CreateAccessKey", "*");
+    assert!(
+        gateway
+            .authorizer()
+            .authorize_with_freshness(
+                &principal,
+                &write_req,
+                VerificationFreshness::LiveControlPlane
+            )?
+            .is_allow()
+    );
+
+    // Write quarantine record for `principal.arn()` into `_gamja.shield.quarantine` WITHOUT syncing
+    // gateway's local QuarantineSet.
+    let q_spec = contracts::table::platform_specs::shield_quarantine_spec();
+    let q_tid = raw
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![q_spec],
+        })?
+        .tables[0]
+        .table_id;
+    let rec: contracts::QuarantinedPrincipal = serde_json::from_value(serde_json::json!({
+        "principal_id": principal.arn(),
+        "reason": "incident",
+        "worm_lock_id": null,
+        "incident_id": "inc-live-boundary",
+        "quarantined_at_ms": 1000,
+        "quarantined_by": "controller",
+    }))
+    .expect("valid quarantine record");
+    raw.transact_write(&contracts::shield::put_quarantine_record_transact(
+        q_tid, &rec, None,
+    )?)?;
+    assert!(!gateway.is_quarantined(principal.arn()));
+
+    // 1. Public `verify_sigv4_session_live_at` MUST reject the quarantined identity at t = 0ms.
+    let headers_q = sign_req();
+    assert!(
+        gateway
+            .verify_sigv4_session_live_at(
+                SigV4Request {
+                    method: "PUT",
+                    path: "/bucket/key",
+                    query: "",
+                    headers: &headers_q,
+                    body: b"payload",
+                },
+                "us-east-1",
+                &["s3"],
+                now_secs,
+            )
+            .await
+            .is_err(),
+        "verify_sigv4_session_live_at must enforce live quarantine"
+    );
+
+    // 2. Public `Authorizer::authorize_with_freshness(..., LiveControlPlane)` MUST deny with Quarantine.
+    assert_eq!(
+        gateway.authorizer().authorize_with_freshness(
+            &principal,
+            &write_req,
+            VerificationFreshness::LiveControlPlane,
+        )?,
+        Decision::Deny(DenyReason::Quarantine)
+    );
+
+    // 3. Inject storage read failure ONLY on `_gamja.shield.quarantine`: both public APIs MUST fail closed.
+    raw.set_fail_table_reads(Some(q_tid));
+    let headers_err = sign_req();
+    assert!(
+        gateway
+            .verify_sigv4_session_live_at(
+                SigV4Request {
+                    method: "PUT",
+                    path: "/bucket/key",
+                    query: "",
+                    headers: &headers_err,
+                    body: b"payload",
+                },
+                "us-east-1",
+                &["s3"],
+                now_secs,
+            )
+            .await
+            .is_err(),
+        "verify_sigv4_session_live_at must fail closed on quarantine table read error"
+    );
+    assert!(
+        gateway
+            .authorizer()
+            .authorize_with_freshness(
+                &principal,
+                &write_req,
+                VerificationFreshness::LiveControlPlane,
+            )
+            .is_err(),
+        "Authorizer::authorize_with_freshness(LiveControlPlane) must fail closed on quarantine table read error"
+    );
+    raw.set_fail_table_reads(None);
     Ok(())
 }
