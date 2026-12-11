@@ -224,3 +224,34 @@ fn log_to_filters_by_min_level_and_writes_single_terminated_line() {
     );
     assert!(output.ends_with('\n'));
 }
+
+#[test]
+fn log_capture_records_filtered_events_and_cleans_up_on_drop() {
+    let debug_capture = LogCapture::new(LogLevel::Debug);
+    let warn_capture = LogCapture::new(LogLevel::Warn);
+
+    debug(
+        "capture-test",
+        "debug-event",
+        &[Field::str("marker", "dbg-1")],
+    );
+    warn(
+        "capture-test",
+        "warn-event",
+        &[Field::str("marker", "wrn-1")],
+    );
+
+    let debug_out = debug_capture.snapshot();
+    assert!(debug_out.contains("debug-event"));
+    assert!(debug_out.contains("dbg-1"));
+    assert!(debug_out.contains("warn-event"));
+    assert!(debug_out.contains("wrn-1"));
+
+    let warn_out = warn_capture.snapshot();
+    assert!(!warn_out.contains("debug-event"));
+    assert!(warn_out.contains("warn-event"));
+    assert!(warn_out.contains("wrn-1"));
+
+    drop(warn_capture);
+    drop(debug_capture);
+}

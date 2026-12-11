@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
+async-trait.workspace = true
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["object", "files", "block", "table", "sqs", "rdb", "control", "async-admission"] }
 pki = { path = "../pki" }
@@ -29,6 +30,8 @@ tokio-rustls = { workspace = true, features = ["ring"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 zeroize.workspace = true
+toml.workspace = true
+xmltree.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

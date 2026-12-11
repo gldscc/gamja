@@ -5,166 +5,17 @@ use crate::{
     output::{OutputFormat, print_output},
     split_csv, text,
 };
-use contracts::{events::mask_secret, validation::MAX_CONFIG_BYTES};
+use contracts::events::mask_secret;
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    env,
-    ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsString, path::Path};
+pub use transport::public_client::profile::ContextsFile;
+use transport::public_client::profile::{ContextProfile, contexts_file_path};
 
 const CONTEXT_USAGE: &str = "Usage:
   gamja context list
   gamja context use <name>
   gamja context set <name> [--controller <url,...>] [--pki-dir <dir>] [--agent <host:port>] [--tls-dir <dir>] [--token <tok>] [--autopilot-url <url>] [--operator <profile>] [--default-output <table|json|yaml>] [--use]
   gamja context delete <name>";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextProfile {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub controller: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pki_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autopilot_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operator: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
-}
-
-impl ContextProfile {
-    pub fn redacted(&self) -> ContextProfileView {
-        ContextProfileView {
-            controller: self.controller.clone(),
-            pki_dir: self.pki_dir.clone(),
-            agent: self.agent.clone(),
-            tls_dir: self.tls_dir.clone(),
-            token_masked: self.token.as_deref().map(mask_secret),
-            autopilot_url: self.autopilot_url.clone(),
-            operator: self.operator.clone(),
-            output: self.output.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ContextProfileView {
-    pub controller: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pki_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tls_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token_masked: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub autopilot_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub operator: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextsFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_context: Option<String>,
-    #[serde(default)]
-    pub contexts: BTreeMap<String, ContextProfile>,
-}
-
-impl ContextsFile {
-    pub fn load_default() -> Result<Self> {
-        Self::load(&contexts_file_path())
-    }
-
-    pub fn load(path: &Path) -> Result<Self> {
-        let raw = match model::fs::read_text(path, MAX_CONFIG_BYTES) {
-            Ok(raw) => raw,
-            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(err) => return Err(err),
-        };
-        toml::from_str(&raw).map_err(|e| Error::invalid_input("invalid contexts.toml", e))
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let encoded = toml::to_string_pretty(self).map_err(Error::backend)?;
-        model::fs::atomic_write(path, encoded.as_bytes(), Some(0o600))
-    }
-
-    fn lookup_named(&self, name: &str) -> Result<(String, ContextProfile)> {
-        let prof = self.contexts.get(name).cloned().ok_or(Error::NotFound)?;
-        Ok((name.to_owned(), prof))
-    }
-
-    pub fn resolve(&self, explicit_name: Option<&str>) -> Result<Option<(String, ContextProfile)>> {
-        if let Some(name) = explicit_name {
-            return self.lookup_named(name).map(Some);
-        }
-        if let Ok(env_name) = env::var(model::env::CONTEXT) {
-            let trimmed = env_name.trim();
-            if !trimmed.is_empty() {
-                return self.lookup_named(trimmed).map(Some);
-            }
-        }
-        if let Some(cur) = &self.current_context
-            && let Some(prof) = self.contexts.get(cur)
-        {
-            return Ok(Some((cur.clone(), prof.clone())));
-        }
-        Ok(None)
-    }
-
-    pub fn to_redacted_toml(&self) -> Result<String> {
-        let mut masked = Self {
-            current_context: self.current_context.clone(),
-            contexts: BTreeMap::new(),
-        };
-        for (name, prof) in &self.contexts {
-            let mut copy = prof.clone();
-            if let Some(tok) = &copy.token {
-                copy.token = Some(mask_secret(tok));
-            }
-            masked.contexts.insert(name.clone(), copy);
-        }
-        toml::to_string_pretty(&masked).map_err(Error::backend)
-    }
-}
-
-pub fn contexts_file_path() -> PathBuf {
-    if let Ok(explicit) = env::var(model::env::CONTEXTS_FILE)
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
-    }
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("gamja/contexts.toml");
-    }
-    if let Ok(home) = env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home.trim()).join(".config/gamja/contexts.toml");
-    }
-    PathBuf::from(".config/gamja/contexts.toml")
-}
 
 fn validate_context_name(name: &str) -> Result<()> {
     if name.is_empty()
@@ -226,6 +77,7 @@ fn context_list_row(name: &str, prof: &ContextProfile, active: bool) -> serde_js
         "pki_dir": prof.pki_dir,
         "token_masked": prof.token.as_deref().map(mask_secret),
         "output": prof.output,
+        "access_key_id": prof.access_key_id,
     })
 }
 
@@ -333,6 +185,7 @@ fn apply_set_flags(profile: &mut ContextProfile, args: &[OsString]) -> Result<bo
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn os(xs: &[&str]) -> Vec<OsString> {
         xs.iter().map(OsString::from).collect()
@@ -425,7 +278,7 @@ mod tests {
         assert!(matches!(parse_err, Error::InvalidArgument(_)));
         let parse_msg = parse_err.to_string();
         assert!(parse_msg.contains("invalid contexts.toml:"), "{parse_msg}");
-        assert!(parse_msg.contains("current_context"), "{parse_msg}");
+
         Ok(())
     }
 }

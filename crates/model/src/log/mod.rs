@@ -15,7 +15,7 @@ pub use format::format_record;
 pub use format::{escape_json_str, format_timestamp_ms};
 #[cfg(test)]
 pub use sink::log_to;
-pub use sink::{LogEntry, debug, error, info, log, warn};
+pub use sink::{LogCapture, LogEntry, debug, error, info, log, warn};
 
 use crate::env::{LOG_FORMAT, LOG_LEVEL};
 use std::{fmt, sync::OnceLock};

@@ -1,3 +1,4 @@
+use contracts::public_api::{STS_PATH, ServiceId};
 use std::borrow::Cow;
 
 use super::{RequestMeta, RouteTarget, RouterConfig, UpstreamService};
@@ -57,18 +58,22 @@ pub(super) fn is_s3_host(cfg: &RouterConfig, host: Option<&str>) -> bool {
 }
 
 pub(super) fn route_amz_target(target: &str) -> Option<UpstreamService> {
-    let t = target.trim();
-    if t.starts_with("AmazonEC2ContainerRegistry_V20150921.") {
-        Some(UpstreamService::GwRegistry)
-    } else if t.starts_with("AmazonSQS.") {
-        Some(UpstreamService::GwSqs)
-    } else if t.starts_with("TrentService.") || t.starts_with("secretsmanager.") {
-        Some(UpstreamService::IdVault)
-    } else if t.starts_with("DynamoDB_") || t.starts_with("GamjaVector_") {
-        Some(UpstreamService::GwTable)
-    } else {
-        None
-    }
+    ServiceId::from_amz_target(target).and_then(service_upstream)
+}
+
+/// Keep the gateway mapping in one place for both target and SigV4 scope routing.
+pub(super) fn service_upstream(service: ServiceId) -> Option<UpstreamService> {
+    Some(match service {
+        ServiceId::S3 => UpstreamService::GwS3,
+        ServiceId::Ecr => UpstreamService::GwRegistry,
+        ServiceId::Sqs => UpstreamService::GwSqs,
+        ServiceId::Lambda => UpstreamService::GwFunction,
+        ServiceId::RdsData => UpstreamService::GwRdb,
+        ServiceId::DynamoDb | ServiceId::GamjaVector => UpstreamService::GwTable,
+        ServiceId::Kms | ServiceId::SecretsManager | ServiceId::Sts => UpstreamService::IdVault,
+        // Native id-vault paths impose their own scope/path pairing.
+        ServiceId::Pki | ServiceId::Ssh => return None,
+    })
 }
 
 /// One control-only path rule. `Under` matches the path itself and every `/`-separated
@@ -137,7 +142,7 @@ pub(super) fn is_id_vault_control_path(path: &str) -> bool {
 }
 
 pub(super) fn is_id_vault_data_path(method: &str, path: &str) -> bool {
-    (method.eq_ignore_ascii_case("POST") && path == "/sts")
+    (method.eq_ignore_ascii_case("POST") && path == STS_PATH)
         || (method.eq_ignore_ascii_case("GET") && path == "/verify-email")
         || path.starts_with("/.well-known/")
         || path.starts_with("/oauth/")
@@ -230,7 +235,7 @@ pub(super) fn is_control_only_path(path: &str) -> bool {
 
 pub(super) fn is_data_only_path(method: &str, path: &str) -> bool {
     is_id_vault_data_path(method, path)
-        || path == "/sts"
+        || path == STS_PATH
         || path_is_or_under(path, "/v2")
         || path_is_or_under(path, "/dav")
         || is_rdb_data_path(method, path)

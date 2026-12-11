@@ -3,6 +3,7 @@
 mod canonical;
 mod crypto;
 mod presign;
+mod sign;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ pub use presign::{
     EMPTY_BODY_SHA256, MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, SigV4PresignedRequest,
     ValidatedPresignedRequest, presign_v4,
 };
+pub use sign::{SigV4Signer, sign_request};
 
 use canonical::{build_string_to_sign, now_secs, parse_authorization, verify_payload_hash};
 use http::HeaderMap;

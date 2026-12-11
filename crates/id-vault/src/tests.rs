@@ -535,6 +535,274 @@ async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> 
     Ok(())
 }
 
+async fn exchange_projected_identity(
+    svc: Arc<IdVaultService>,
+    projected_token: &str,
+) -> Result<transport::public_client::credentials::Credentials> {
+    use gateway_kit::http::{HttpServerConfig, serve_api_http};
+    use std::{
+        future::{Future, poll_fn},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        task::Poll,
+        time::Duration,
+    };
+    use transport::{
+        http_client::{HttpClient, HttpClientConfig},
+        public_client::credentials::{
+            CachingProvider, CredentialProvider, TokenSource, WebIdentityProvider,
+        },
+    };
+
+    struct TestClock(AtomicU64);
+    impl model::time::Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("projected-token");
+    model::fs::atomic_write(&path, projected_token.as_bytes(), Some(0o600))?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let server = tokio::spawn(serve_api_http(
+        listener,
+        None,
+        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
+        stopping,
+        move |request, peer| {
+            let svc = svc.clone();
+            let count = count.clone();
+            async move {
+                assert_eq!(request.uri().path(), contracts::public_api::STS_PATH);
+                if request.headers().contains_key(http::header::AUTHORIZATION) {
+                    assert!(
+                        request
+                            .headers()
+                            .contains_key(contracts::headers::amz::SECURITY_TOKEN)
+                    );
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                crate::http::handle_hyper_request(svc, request, peer.map(|addr| addr.ip()), None)
+                    .await
+            }
+        },
+    ));
+    let provider = Arc::new(
+        WebIdentityProvider::new(
+            HttpClient::new(HttpClientConfig::default())?,
+            &endpoint,
+            TokenSource::File(path),
+            "arn:gamja:iam::acme:role/PlatformAdmin",
+            "alice-session",
+        )
+        .map_err(Error::backend)?,
+    );
+    let log_capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+    let clock = Arc::new(TestClock(AtomicU64::new(now_ms())));
+    let cache = Arc::new(CachingProvider::with_clock(provider, clock.clone()));
+    let first = cache.credentials().await.map_err(Error::backend)?;
+    let first_expiry = first.expires_at.expect("STS expiration");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    clock.0.store((first_expiry - 301) * 1000, Ordering::SeqCst);
+    assert_eq!(
+        cache
+            .credentials()
+            .await
+            .map_err(Error::backend)?
+            .access_key_id,
+        first.access_key_id
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    clock.0.store((first_expiry - 300) * 1000, Ordering::SeqCst);
+
+    // Poll all 50 futures once before any socket I/O can complete on this
+    // current-thread test runtime. This proves single flight even when the
+    // refreshed STS expiry is still within the artificial clock's window.
+    let mut waiters: Vec<_> = (0..50).map(|_| Box::pin(cache.credentials())).collect();
+    let mut refreshed = Vec::with_capacity(50);
+    poll_fn(|cx| {
+        let mut index = 0;
+        while index < waiters.len() {
+            match waiters[index].as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    drop(waiters.swap_remove(index));
+                    refreshed.push(result);
+                }
+                Poll::Pending => index += 1,
+            }
+        }
+        if waiters.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let mut refreshed = refreshed.into_iter();
+    let creds = refreshed
+        .next()
+        .expect("first result")
+        .map_err(Error::backend)?;
+    assert_ne!(creds.access_key_id, first.access_key_id);
+    for result in refreshed {
+        assert_eq!(
+            result.map_err(Error::backend)?.access_key_id,
+            creds.access_key_id
+        );
+    }
+    let debug_output = format!("{creds:?}");
+    assert!(!debug_output.contains(creds.secret_access_key.expose_secret()));
+    assert!(
+        !debug_output.contains(
+            creds
+                .session_token
+                .as_ref()
+                .expect("session token")
+                .expose_secret()
+        )
+    );
+    // Actual signed client call: verify the refreshed ASIA credentials are
+    // accepted by the unchanged id-vault verifier at the configured edge origin.
+    clock.0.store(now_ms(), Ordering::SeqCst);
+    let client = transport::public_client::PublicClient::new(
+        &endpoint,
+        "us-east-1",
+        cache.clone(),
+        Arc::new(auth::sigv4::SigV4Signer),
+        HttpClient::new(HttpClientConfig::default())?,
+    )
+    .map_err(Error::backend)?;
+    let response = client
+        .call(
+            transport::public_client::ServiceId::Sts,
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(contracts::public_api::STS_PATH)
+                .header(
+                    http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(Bytes::from_static(
+                    b"Action=GetCallerIdentity&Version=2011-06-15",
+                ))
+                .map_err(Error::backend)?,
+        )
+        .await
+        .map_err(Error::backend)?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(
+        std::str::from_utf8(&response.body)
+            .map_err(Error::backend)?
+            .contains("GetCallerIdentityResult")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Exercise signed HTTP error handling through the live id-vault STS endpoint.
+    let signed_err = client
+        .call(
+            transport::public_client::ServiceId::Sts,
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(contracts::public_api::STS_PATH)
+                .header(
+                    http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(Bytes::from_static(
+                    b"Action=UnsupportedAction&Version=2011-06-15",
+                ))
+                .map_err(Error::backend)?,
+        )
+        .await
+        .expect_err("unsupported STS action must fail");
+    assert!(matches!(
+        signed_err,
+        transport::public_client::PublicApiError::Response {
+            status: StatusCode::BAD_REQUEST,
+            code: transport::public_client::AwsErrorCode::InvalidParameterValue,
+        }
+    ));
+
+    // Exercise STS WebIdentity exchange error handling with a test-only invalid
+    // projected token and confirm neither token nor any credential secret leaks.
+    let bad_token = "test-only-rejected-web-identity-token-sentinel";
+    let bad_token_path = dir.path().join("rejected-token");
+    model::fs::atomic_write(&bad_token_path, bad_token.as_bytes(), Some(0o600))?;
+    let failing_provider = WebIdentityProvider::new(
+        HttpClient::new(HttpClientConfig::default())?,
+        &endpoint,
+        TokenSource::File(bad_token_path),
+        "arn:gamja:iam::acme:role/PlatformAdmin",
+        "alice-session",
+    )
+    .map_err(Error::backend)?;
+    let exchange_err = failing_provider
+        .credentials()
+        .await
+        .expect_err("rejected projected token must fail STS exchange");
+    assert!(matches!(
+        exchange_err,
+        transport::public_client::credentials::CredentialError::Sts(
+            transport::public_client::PublicApiError::Response { .. }
+        )
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let captured_logs = log_capture.snapshot();
+    assert!(
+        captured_logs.contains("exchanging web identity token via STS"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("STS web identity exchange failed"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("signed public API request"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("sending signed public API request"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("public API request failed"),
+        "{captured_logs}"
+    );
+    for secret in [
+        projected_token,
+        bad_token,
+        first.secret_access_key.expose_secret(),
+        first
+            .session_token
+            .as_ref()
+            .expect("first session token")
+            .expose_secret(),
+        creds.secret_access_key.expose_secret(),
+        creds
+            .session_token
+            .as_ref()
+            .expect("refreshed session token")
+            .expose_secret(),
+    ] {
+        assert!(
+            !captured_logs.contains(secret),
+            "secret material leaked in captured logs"
+        );
+    }
+
+    drop(client);
+    stop.send(true).map_err(Error::backend)?;
+    server.await.map_err(Error::backend)??;
+    Ok(creds)
+}
+
 #[tokio::test]
 async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
     let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x22u8; 32]));
@@ -658,54 +926,16 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
     assert_eq!(sim.role_trust_allowed, Some(true));
     assert_eq!(sim.action_allowed, Some(true));
 
-    // STS AssumeRoleWithWebIdentity
-    let sts_body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("Action", "AssumeRoleWithWebIdentity")
-        .append_pair("Version", "2011-06-15")
-        .append_pair("RoleArn", "arn:gamja:iam::acme:role/PlatformAdmin")
-        .append_pair("RoleSessionName", "alice-session")
-        .append_pair("WebIdentityToken", &oidc_tok.access_token)
-        .finish();
-    let sts_resp = svc
-        .handle_raw(
-            &Method::POST,
-            "/sts",
-            &HeaderMap::new(),
-            Bytes::from(sts_body),
-            None,
-        )
-        .await;
-    assert_eq!(sts_resp.status(), StatusCode::OK);
-    let xml = String::from_utf8(
-        sts_resp
-            .into_body()
-            .collect()
-            .await
-            .expect("b")
-            .to_bytes()
-            .to_vec(),
-    )
-    .expect("utf8");
-    let doc = xmltree::Element::parse(xml.as_bytes()).expect("xml");
-    let creds = doc
-        .get_child("AssumeRoleWithWebIdentityResult")
-        .and_then(|r| r.get_child("Credentials"))
-        .expect("creds");
-    let ak = creds
-        .get_child("AccessKeyId")
-        .and_then(|e| e.get_text())
-        .expect("ak")
-        .into_owned();
-    let sk = creds
-        .get_child("SecretAccessKey")
-        .and_then(|e| e.get_text())
-        .expect("sk")
-        .into_owned();
+    // Exercise the actual unsigned WebIdentity exchange over the shared HTTP
+    // transport, including the refresh boundary and concurrent in-flight waiters.
+    let creds = exchange_projected_identity(svc.clone(), &oidc_tok.access_token).await?;
+    let ak = creds.access_key_id;
+    let sk = creds.secret_access_key.expose_secret();
     let st = creds
-        .get_child("SessionToken")
-        .and_then(|e| e.get_text())
-        .expect("st")
-        .into_owned();
+        .session_token
+        .as_ref()
+        .expect("STS session token")
+        .expose_secret();
 
     // Secrets Manager over SigV4 HTTP + branch isolation
     let (s, _) = call_sigv4(
@@ -714,8 +944,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("secretsmanager.CreateSecret"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({ "Name": "db/pass", "SecretString": "s3cr3t!" })).expect("j"),
         &[],
     )
@@ -727,8 +957,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("secretsmanager.GetSecretValue"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({ "SecretId": "db/pass" })).expect("j"),
         &[],
     )
@@ -744,8 +974,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("secretsmanager.CreateSecret"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({ "Name": "db/pass", "SecretString": "branch-secret" }))
             .expect("j"),
         &[("x-gamja-branch", "feat-1")],
@@ -758,8 +988,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("secretsmanager.GetSecretValue"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({ "SecretId": "db/pass" })).expect("j"),
         &[("x-gamja-branch", "feat-1")],
     )
@@ -776,8 +1006,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("TrentService.CreateKey"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({ "KeySpec": "SYMMETRIC_DEFAULT" })).expect("j"),
         &[],
     )
@@ -793,8 +1023,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("TrentService.Encrypt"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({
             "KeyId": key_id,
             "Plaintext": STANDARD.encode(b"kms-envelope-test"),
@@ -815,8 +1045,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("TrentService.Decrypt"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({
             "CiphertextBlob": cipher_b64,
             "EncryptionContext": { "bucket": "docs" }
@@ -839,8 +1069,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("TrentService.CreateKey"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({ "KeySpec": "ED25519" })).expect("j"),
         &[],
     )
@@ -855,8 +1085,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("TrentService.Sign"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({
             "KeyId": ed_id,
             "Message": STANDARD.encode(b"sign-me"),
@@ -877,8 +1107,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/",
         Some("TrentService.Verify"),
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({
             "KeyId": ed_id,
             "Message": STANDARD.encode(b"sign-me"),
@@ -938,8 +1168,8 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         "/v1/pki/issue/ops",
         None,
         &ak,
-        &sk,
-        Some(&st),
+        sk,
+        Some(st),
         serde_json::to_vec(&json!({
             "common_name": "app-01",
             "san_dns": ["app-01.acme.internal"]
