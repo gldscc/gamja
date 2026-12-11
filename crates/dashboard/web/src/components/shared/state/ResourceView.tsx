@@ -36,16 +36,23 @@ export function ResourceView<T>({
   if (data === undefined) {
     if (status === 'error' && error) {
       return (
-        <ErrorState error={error} subject={subject} onRetry={retry} retrying={refreshing} className={className} />
+        <ErrorState
+          error={error}
+          subject={subject}
+          onRetry={retry}
+          retrying={refreshing}
+          className={className}
+        />
       );
     }
     return <div className={className}>{loading ?? <SkeletonLines />}</div>;
   }
 
   const body = isEmpty?.(data) ? <EmptyState {...empty} /> : children(data);
-  if (status === 'error' && error) {
-    return (
-      <div className={className}>
+  // Keep the notice slot and content parent stable during refresh failure and recovery.
+  const content = (
+    <>
+      {status === 'error' && error && (
         <StaleNotice
           error={error}
           subject={subject}
@@ -54,9 +61,9 @@ export function ResourceView<T>({
           retrying={refreshing}
           className="mb-3"
         />
-        {body}
-      </div>
-    );
-  }
-  return className ? <div className={className}>{body}</div> : <>{body}</>;
+      )}
+      {body}
+    </>
+  );
+  return className ? <div className={className}>{content}</div> : content;
 }
