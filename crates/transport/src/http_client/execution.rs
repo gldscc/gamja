@@ -73,7 +73,7 @@ pub(super) fn resend_after_reuse_failure(
 }
 
 /// Idempotent request methods per RFC 9110 section 9.2.2.
-pub(super) fn method_is_idempotent(method: &Method) -> bool {
+pub(crate) fn method_is_idempotent(method: &Method) -> bool {
     matches!(
         *method,
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::PUT | Method::DELETE

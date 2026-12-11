@@ -47,6 +47,7 @@ pub mod ops;
 pub mod projection;
 #[cfg(feature = "files")]
 pub mod projection_rpc;
+pub mod public_api;
 #[cfg(feature = "object")]
 pub mod puts;
 #[cfg(feature = "control")]

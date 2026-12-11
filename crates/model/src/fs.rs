@@ -337,11 +337,15 @@ pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
 /// Read at most `max_bytes` bytes from `path`, failing closed with [`Error::ResourceExhausted`]
 /// if the file exceeds `max_bytes`.
 pub fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    read_open_file_bounded(File::open(path)?, path, max_bytes)
+}
+
+fn read_open_file_bounded(file: File, path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    file.take(limit).read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
         return Err(Error::ResourceExhausted(
             format!("file '{}' exceeds {max_bytes}-byte limit", path.display()).into(),
@@ -376,6 +380,32 @@ pub fn write_all_vectored<W: Write>(writer: &mut W, mut bufs: &mut [IoSlice<'_>]
 pub fn read_text(path: &Path, max_bytes: usize) -> Result<String> {
     let bytes = read_bounded(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|err| Error::invalid_input("file must be valid UTF-8", err))
+}
+
+/// Read a private UTF-8 configuration file. Check the same open file descriptor
+/// that will supply the bytes, rather than trusting path metadata before opening.
+pub fn read_private_text(path: &Path, max_bytes: usize) -> Result<String> {
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    let private = {
+        let metadata = file.metadata()?;
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o600
+    };
+    #[cfg(not(unix))]
+    let private = false;
+    if !private {
+        return Err(Error::InvalidArgument(
+            format!(
+                "private configuration file '{}' must be a regular file with mode 0600",
+                path.display()
+            )
+            .into(),
+        ));
+    }
+    let bytes = read_open_file_bounded(file, path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|_| Error::InvalidArgument("private configuration must be valid UTF-8".into()))
 }
 
 #[cfg(test)]
@@ -1116,6 +1146,23 @@ mod tests {
                 Err(Error::InvalidArgument(_))
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_private_text_enforces_exact_mode_and_bounds() -> Result<()> {
+        let dir = TempDirGuard::new("private-text")?;
+        let path = dir.path().join("config.toml");
+        atomic_write(&path, b"example", Some(0o644))?;
+        let error = read_private_text(&path, 10).unwrap_err();
+        assert!(error.to_string().contains("0600"));
+        atomic_write(&path, b"example", Some(0o600))?;
+        assert_eq!(read_private_text(&path, 7)?, "example");
+        assert!(matches!(
+            read_private_text(&path, 6),
+            Err(Error::ResourceExhausted(_))
+        ));
+        Ok(())
     }
 
     #[test]

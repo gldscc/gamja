@@ -5,6 +5,7 @@
 //! separation between `--role control` and `--role data` (Law 1: zero combined mode).
 //! Zero NFS (`:2049`) routes or config fields exist anywhere in this module.
 
+use contracts::public_api::{STS_PATH, ServiceId};
 use serde::{Deserialize, Serialize};
 
 #[path = "router_match.rs"]
@@ -15,7 +16,7 @@ use matchers::{
     is_console_static_asset, is_control_only_path, is_data_only_host, is_data_only_path,
     is_id_vault_control_path, is_id_vault_data_path, is_rdb_data_path, is_s3_host, is_unsigned,
     is_user_console_path, path_is_or_under, query_has_cache_cluster_action, route_amz_target,
-    route_data_by_host,
+    route_data_by_host, service_upstream,
 };
 pub use matchers::{PathRule, extract_sigv4_service, strip_host_port};
 
@@ -321,7 +322,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
             reason: "control service denied on data role",
         };
     }
-    let s3_request = sigv4_svc == Some("s3") || is_s3_host(cfg, host);
+    let s3_request = sigv4_svc == Some(ServiceId::S3.sigv4_name()) || is_s3_host(cfg, host);
     if !s3_request && is_control_only_path(req.path) {
         return RouteTarget::Deny {
             status: 404,
@@ -349,7 +350,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     if s3_request {
         let conflicting = host_svc.is_some_and(|h| h != UpstreamService::GwS3)
             || amz_target_svc.is_some()
-            || sigv4_svc.is_some_and(|s| s != "s3");
+            || sigv4_svc.is_some_and(|s| s != ServiceId::S3.sigv4_name());
         return if conflicting {
             RouteTarget::Deny {
                 status: 404,
@@ -368,14 +369,8 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
 
     // 3. Generic SigV4 Authorization service scope & presigned query.
     let resolved_sigv4 = if let Some(svc) = sigv4_svc {
-        match svc {
-            "s3" => Some(UpstreamService::GwS3),
-            "ecr" => Some(UpstreamService::GwRegistry),
-            "sqs" => Some(UpstreamService::GwSqs),
-            "lambda" => Some(UpstreamService::GwFunction),
-            "rds-data" => Some(UpstreamService::GwRdb),
-            "dynamodb" | "gamjavector" => Some(UpstreamService::GwTable),
-            "kms" | "secretsmanager" | "sts" => Some(UpstreamService::IdVault),
+        match ServiceId::from_sigv4(svc).and_then(service_upstream) {
+            Some(upstream) => Some(upstream),
             _ => {
                 return RouteTarget::Deny {
                     status: 404,
@@ -460,13 +455,13 @@ fn route_native_id_vault_data(
 ) -> Option<RouteTarget> {
     let allowed_scope: Option<&str> =
         if req.method.eq_ignore_ascii_case("POST") && req.path.starts_with("/v1/pki/issue/") {
-            Some("pki")
+            Some(ServiceId::Pki.sigv4_name())
         } else if req.method.eq_ignore_ascii_case("POST") && req.path.starts_with("/v1/ssh/sign/") {
-            Some("ssh")
+            Some(ServiceId::Ssh.sigv4_name())
         } else if req.path.starts_with("/v1/secret/data/") {
-            Some("secretsmanager")
-        } else if req.method.eq_ignore_ascii_case("POST") && req.path == "/sts" {
-            Some("sts")
+            Some(ServiceId::SecretsManager.sigv4_name())
+        } else if req.method.eq_ignore_ascii_case("POST") && req.path == STS_PATH {
+            Some(ServiceId::Sts.sigv4_name())
         } else {
             return None;
         };
