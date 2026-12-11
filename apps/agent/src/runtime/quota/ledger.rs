@@ -10,6 +10,7 @@ use super::AgentQuotaRuntime;
 use contracts::{
     MAX_OBJECT_BATCH,
     containers::{Directory, Kind as ContainerKind},
+    ops::QUOTA_DATASET_BYTES_PREFIX,
     storage::KvBatchOp,
 };
 use model::{DatasetId, binary::read_u64_be};
@@ -25,9 +26,6 @@ use std::{
     },
 };
 
-/// Replicated operational KV prefix storing durable per-dataset logical byte totals:
-/// `\x82ops/quota/ds_bytes/<dataset_u64_be>` -> `<logical_bytes_u64_be>`.
-pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
 const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
 
 pub(crate) fn quota_dataset_bytes_key(dataset: DatasetId) -> [u8; QUOTA_DATASET_BYTES_KEY_LEN] {

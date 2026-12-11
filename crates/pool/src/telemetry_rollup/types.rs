@@ -7,11 +7,7 @@ use model::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Reserved internal ops namespace in data `volume::Store` (never Raft `controller.img`).
-pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
-pub const ROLLUP_1M_PREFIX: &[u8] = b"\x82ops/1m/";
-pub const ROLLUP_5M_PREFIX: &[u8] = b"\x82ops/5m/";
-pub const ROLLUP_1H_PREFIX: &[u8] = b"\x82ops/1h/";
+pub use contracts::ops::{OPS_KEY_PREFIX, ROLLUP_1H_PREFIX, ROLLUP_1M_PREFIX, ROLLUP_5M_PREFIX};
 
 pub const ROLLUP_1M_BUCKET_MS: u64 = 60_000;
 pub const ROLLUP_5M_BUCKET_MS: u64 = 300_000;

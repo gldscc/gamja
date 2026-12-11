@@ -44,9 +44,6 @@ pub const PROJ_INODE_PREFIX: &[u8] = b"\x82proj_inode/";
 /// Reserved `volume::Store` keyspace prefixes for container catalog KV records.
 pub const CAT_KEY_PREFIX: &[u8] = b"\x82cat/";
 pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
-/// Reserved `volume::Store` keyspace prefix for replicated operational state
-/// (snapshot schedules, ILM cold markers, durable quota byte ledger).
-pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
 /// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
 pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
 /// Reserved `volume::Store` keyspace prefix for block volume metadata and sectors.
@@ -78,7 +75,7 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(PROJ_INODE_PREFIX)
         || key.starts_with(CAT_KEY_PREFIX)
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
-        || key.starts_with(OPS_KEY_PREFIX)
+        || crate::ops::is_replicated_ops_key(key)
         || key.starts_with(WORM_KEY_PREFIX)
         || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
         || (key.starts_with(PENDING_SHARD_DELETE_KEY_PREFIX)
@@ -428,6 +425,88 @@ pub fn decode_tkv1_owned(
 mod tests {
     use super::*;
     use model::binary::{assert_rejects_legacy_json, assert_unchecksummed_codec_contract};
+
+    #[test]
+    fn ops_namespace_preserves_persisted_prefixes_and_separates_durability() -> Result<()> {
+        use crate::ops::{
+            ILM_COLD_MARKER_PREFIX, OPS_KEY_PREFIX, QUOTA_DATASET_BYTES_PREFIX, ROLLUP_1H_PREFIX,
+            ROLLUP_1M_PREFIX, ROLLUP_5M_PREFIX, SNAP_SCHED_STATE_PREFIX,
+        };
+
+        // Pin the on-disk bytes independently of the producer constants.
+        assert_eq!(OPS_KEY_PREFIX, b"\x82ops/");
+        for (prefix, persisted) in [
+            (ROLLUP_1M_PREFIX, b"\x82ops/1m/".as_slice()),
+            (ROLLUP_5M_PREFIX, b"\x82ops/5m/".as_slice()),
+            (ROLLUP_1H_PREFIX, b"\x82ops/1h/".as_slice()),
+            (SNAP_SCHED_STATE_PREFIX, b"\x82ops/snap_sched/".as_slice()),
+            (ILM_COLD_MARKER_PREFIX, b"\x82ops/ilm/cold/".as_slice()),
+            (
+                QUOTA_DATASET_BYTES_PREFIX,
+                b"\x82ops/quota/ds_bytes/".as_slice(),
+            ),
+        ] {
+            assert_eq!(prefix, persisted);
+            assert!(prefix.starts_with(OPS_KEY_PREFIX));
+        }
+
+        let dataset = 42u64.to_be_bytes();
+        let authoritative = [
+            [SNAP_SCHED_STATE_PREFIX, b"schedule-a"].concat(),
+            [ILM_COLD_MARKER_PREFIX, &dataset, b"/object"].concat(),
+            [QUOTA_DATASET_BYTES_PREFIX, &dataset].concat(),
+        ];
+        let ops: Vec<_> = authoritative
+            .iter()
+            .map(|key| KvBatchOp::Put(key, b"value"))
+            .collect();
+        for key in &authoritative {
+            assert!(is_authoritative_kv_key(key));
+        }
+        let limits = Tkv1Limits::default();
+        let encoded = encode_tkv1_ops(ops.iter().copied(), 0)?;
+        assert_eq!(
+            decode_tkv1_ops(&encoded, &limits, is_authoritative_kv_key)?,
+            ops
+        );
+
+        let timestamp = 3_600_000u64.to_be_bytes();
+        let non_authoritative = [
+            [ROLLUP_1M_PREFIX, &timestamp, b"/metric"].concat(),
+            [ROLLUP_5M_PREFIX, &timestamp, b"/metric"].concat(),
+            [ROLLUP_1H_PREFIX, &timestamp, b"/metric"].concat(),
+            b"\x82ops/ring_replay_seq".to_vec(),
+            b"\x82ops/rollup_retirement_v2".to_vec(),
+            OPS_KEY_PREFIX.to_vec(),
+            b"\x82ops/unknown/key".to_vec(),
+            b"\x82ops/snap_sched".to_vec(),
+            b"\x82ops/snap_sched_extra/key".to_vec(),
+            b"\x82ops/ilm/coldish/key".to_vec(),
+            b"\x82ops/quota/ds_bytes_extra/key".to_vec(),
+            b"\x82ops-other/snap_sched/key".to_vec(),
+        ];
+        for key in &non_authoritative {
+            assert!(
+                !is_authoritative_kv_key(key),
+                "admitted non-authoritative key {key:?}"
+            );
+            // A local telemetry key must reject the entire batch even after a valid
+            // replicated operation; it must not be accepted by any TKV1 operation tag.
+            for op in [
+                KvBatchOp::Put(key, b"value"),
+                KvBatchOp::Delete(key),
+                KvBatchOp::AssertAbsent(key),
+                KvBatchOp::AssertEq(key, b"value"),
+            ] {
+                let encoded = encode_tkv1_ops([ops[0], op], 0)?;
+                assert!(matches!(
+                    decode_tkv1_ops(&encoded, &limits, is_authoritative_kv_key),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn tkv1_put_batch_size_matches_encoder() -> Result<()> {

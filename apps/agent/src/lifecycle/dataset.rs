@@ -3,7 +3,7 @@
 
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
-    ops::SnapshotSchedule,
+    ops::{SNAP_SCHED_STATE_PREFIX, SnapshotSchedule},
 };
 use model::{DatasetId, Result};
 use pool::SnapshotSchedulePolicy;
@@ -128,9 +128,6 @@ fn insert_matching_dataset(
         }
     }
 }
-
-/// Internal durable KV prefix (`\x82ops/snap_sched/<schedule_key>`) storing `[last_run_ms:8][last_window_id:8]`.
-const SNAP_SCHED_STATE_PREFIX: &[u8] = b"\x82ops/snap_sched/";
 
 /// Deterministically derive a path-safe, collision-resistant snapshot/lock ID (`<= 128` bytes)
 /// for `(schedule_key, window_id)`.

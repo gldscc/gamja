@@ -41,8 +41,30 @@ pub use telemetry::{
     WorkloadMix, default_latency_histogram, latency_percentiles_ms,
 };
 
-/// Reserved internal operations namespace prefix in data `volume::Store` (never Raft `controller.img`).
+/// Reserved internal operations namespace in data `volume::Store` (never Raft `controller.img`).
+/// Contains both replicated operational state and node-local best-effort telemetry.
 pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
+
+/// Node-local telemetry rollup resolution prefixes, not replicated through TKV1.
+pub const ROLLUP_1M_PREFIX: &[u8] = b"\x82ops/1m/";
+pub const ROLLUP_5M_PREFIX: &[u8] = b"\x82ops/5m/";
+pub const ROLLUP_1H_PREFIX: &[u8] = b"\x82ops/1h/";
+
+/// Replicated snapshot schedule state: schedule key -> last run and window ID.
+pub const SNAP_SCHED_STATE_PREFIX: &[u8] = b"\x82ops/snap_sched/";
+/// Replicated ILM cold marker: dataset/key -> object version and transition timestamp.
+pub const ILM_COLD_MARKER_PREFIX: &[u8] = b"\x82ops/ilm/cold/";
+/// Replicated quota ledger: dataset ID -> logical byte total.
+pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
+
+/// Only explicitly replicated ops namespaces may enter authoritative KV batches.
+/// Node-local rollups, their checkpoint/retirement metadata, and unknown operations
+/// keys are excluded even though they share the reserved operations namespace.
+pub(crate) fn is_replicated_ops_key(key: &[u8]) -> bool {
+    key.starts_with(SNAP_SCHED_STATE_PREFIX)
+        || key.starts_with(ILM_COLD_MARKER_PREFIX)
+        || key.starts_with(QUOTA_DATASET_BYTES_PREFIX)
+}
 
 #[cfg(test)]
 mod tests {
