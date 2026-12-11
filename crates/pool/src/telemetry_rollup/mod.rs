@@ -59,7 +59,6 @@ impl TelemetryRollupStore {
         16usize
             .min(limit.operations.saturating_sub(overhead.operations) / item.operations)
             .min(limit.bytes.saturating_sub(overhead.bytes) / item.bytes)
-            .max(1)
     }
 
     pub(super) fn merge_batch_limit(&self) -> usize {

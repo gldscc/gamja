@@ -132,41 +132,46 @@ impl<'a> Window<'a> {
         Ok(live)
     }
 
-    /// Establish the accounting baseline for pre-accounting parents before
-    /// changing their live children. Subtract only the surviving contribution
-    /// from additive fields. Extrema and last are idempotent under merge:
-    /// retaining the historical envelope preserves known observations even
-    /// when their individual source rows are no longer present.
+    /// Establish the accounting baseline for a pre-accounting parent in a
+    /// standalone atomic transaction before changing its live children.
+    /// Subtract only the surviving contribution from additive fields. Extrema
+    /// and last are idempotent under merge: retaining the historical envelope
+    /// preserves known observations even when their individual source rows are
+    /// no longer present.
     ///
     /// Counts/sums are already saturating; a stale parent may be smaller than
     /// its live children, and no deleted information can be reconstructed
     /// beyond what its persisted summary still contains.
-    fn load_base(
-        self,
-        tx: &mut Transaction<'_>,
-        live: impl FnOnce(&mut Transaction<'_>) -> Result<Option<RollupBucket>>,
-    ) -> Result<Option<RollupBucket>> {
+    fn init_historical_base(self, tx: &mut Transaction<'_>) -> Result<()> {
         let key = self.base_key()?;
-        if let Some(bytes) = tx.get(&key)? {
-            return decode_checked_bucket(bytes.as_slice(), self.target, self.start, self.metric)
-                .map(Some);
+        if tx.get(&key)?.is_some() {
+            return Ok(());
         }
         let Some(bytes) = tx.get(&self.parent_key())? else {
-            return Ok(None);
+            return Ok(());
         };
         let mut base =
             decode_checked_bucket(bytes.as_slice(), self.target, self.start, self.metric)?;
-        if let Some(children) = live(tx)? {
+        if let Some(children) = self.read_children(tx)? {
             base.count = base.count.saturating_sub(children.count);
             base.sum = base.sum.saturating_sub(children.sum);
         }
-        tx.put(&key, &encode_bucket(&base)?)?;
-        Ok(Some(base))
+        tx.put(&key, &encode_bucket(&base)?)
     }
 
-    fn prepare_child_change(self, tx: &mut Transaction<'_>) -> Result<()> {
-        self.load_base(tx, |tx| self.read_children(tx))?;
-        Ok(())
+    /// Load an already-staged base or confirm no pre-accounting parent exists.
+    /// Fails closed if a pre-accounting parent was not staged beforehand.
+    fn load_staged_base(self, tx: &mut Transaction<'_>) -> Result<Option<RollupBucket>> {
+        if let Some(bytes) = tx.get(&self.base_key()?)? {
+            return decode_checked_bucket(bytes.as_slice(), self.target, self.start, self.metric)
+                .map(Some);
+        }
+        if tx.get(&self.parent_key())?.is_some() {
+            return Err(Error::ResourceExhausted(
+                "telemetry rollup historical baseline not staged".into(),
+            ));
+        }
+        Ok(None)
     }
 
     fn write_parent(
@@ -177,7 +182,7 @@ impl<'a> Window<'a> {
     ) -> Result<()> {
         // A 5m write is itself a child mutation at the hourly tier.
         if let Some(upper) = Self::for_child(self.target, self.start, self.metric) {
-            upper.prepare_child_change(tx)?;
+            upper.load_staged_base(tx)?;
         }
         if let Some(children) = live {
             base.merge(&children);
@@ -187,7 +192,7 @@ impl<'a> Window<'a> {
 
     fn recompute(self, tx: &mut Transaction<'_>) -> Result<bool> {
         let live = self.read_children(tx)?;
-        let base = match self.load_base(tx, |_| Ok(live.clone()))? {
+        let base = match self.load_staged_base(tx)? {
             Some(base) => base,
             None if live.is_some() => {
                 // Persist even an empty base with the new parent. Its
@@ -205,14 +210,14 @@ impl<'a> Window<'a> {
 }
 
 /// Called by both direct flush and ring replay before merging a child.
-pub(super) fn prepare_parent_for_child_write(
+pub(super) fn require_parent_base_staged(
     tx: &mut Transaction<'_>,
     bucket: &RollupBucket,
 ) -> Result<()> {
     if let Some(window) =
         Window::for_child(bucket.resolution, bucket.bucket_start_ms, &bucket.metric)
     {
-        window.prepare_child_change(tx)?;
+        window.load_staged_base(tx)?;
     }
     Ok(())
 }
@@ -231,22 +236,26 @@ fn slots(source: RollupResolution, target: RollupResolution) -> usize {
     (target.bucket_ms() / source.bucket_ms()) as usize
 }
 
-fn base_init_cost(source: RollupResolution) -> WriteCost {
-    parent_resolution(source).map_or(WriteCost::default(), |target| {
-        // Base get, historical parent get, child gets, base put.
-        rollup_cost(3 + slots(source, target), 1)
-    })
+fn base_check_cost() -> WriteCost {
+    // Base get plus parent get when confirming no pre-accounting parent exists.
+    rollup_cost(2, 0)
+}
+
+fn base_init_cost(source: RollupResolution, target: RollupResolution) -> WriteCost {
+    // Base get, historical parent get, child gets, base put.
+    rollup_cost(3 + slots(source, target), 1)
 }
 
 pub(super) fn merge_cost() -> WriteCost {
-    // Before the direct/replayed minute get + put, initialize its parent.
-    base_init_cost(RollupResolution::OneMinute) + rollup_cost(2, 1)
+    // Staged-base check for the 5m parent plus minute get/put.
+    base_check_cost() + rollup_cost(2, 1)
 }
 
 fn recompute_cost(source: RollupResolution, target: RollupResolution) -> WriteCost {
-    // Child gets, base get, historical parent get, base put, parent put,
-    // plus initialization of the next tier before changing its child.
-    rollup_cost(slots(source, target) + 4, 2) + base_init_cost(target)
+    // Child gets, staged-base check, optional empty-base put, parent put,
+    // plus staged-base check for the next tier before changing its child.
+    let upper = parent_resolution(target).map_or(WriteCost::default(), |_| base_check_cost());
+    rollup_cost(slots(source, target) + 4, 2) + upper
 }
 
 fn prune_cost(source: RollupResolution) -> WriteCost {
@@ -260,11 +269,9 @@ fn prune_cost(source: RollupResolution) -> WriteCost {
         0,
     );
     parent_resolution(source).map_or(own, |target| {
-        // Initialize base before deletion, fold it with one put, read the
-        // remaining children, put the parent and initialize its upper tier.
-        own + base_init_cost(source)
-            + rollup_cost(slots(source, target) + 2, 2)
-            + base_init_cost(target)
+        // Staged-base check, folded base put, remaining child gets, parent put,
+        // and staged-base check for the upper tier.
+        own + recompute_cost(source, target)
     })
 }
 
@@ -312,6 +319,65 @@ impl TelemetryRollupStore {
         Ok(report)
     }
 
+    /// Stage missing historical baselines for `source -> parent` windows in
+    /// individually affordable atomic transactions before mutating children.
+    pub(super) fn stage_historical_bases<'a>(
+        &self,
+        source: RollupResolution,
+        windows: impl IntoIterator<Item = (u64, &'a str)>,
+    ) -> Result<()> {
+        let Some(target) = parent_resolution(source) else {
+            return Ok(());
+        };
+        let mut unique: BTreeSet<(u64, &'a str)> = BTreeSet::new();
+        for (ts, metric) in windows {
+            unique.insert((target.align_ts(ts), metric));
+        }
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let snap = self.store.snapshot()?;
+        let mut missing: Vec<(u64, &'a str)> = Vec::new();
+        for (start, metric) in unique {
+            let window = Window {
+                source,
+                target,
+                start,
+                metric,
+            };
+            let has_base = snap.get_with(&window.base_key()?, |_| Ok(()))?.is_some();
+            if !has_base && snap.get_with(&window.parent_key(), |_| Ok(()))?.is_some() {
+                missing.push((start, metric));
+            }
+        }
+        drop(snap);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let batch_limit =
+            self.rollup_batch_limit(base_init_cost(source, target), WriteCost::default());
+        if batch_limit == 0 {
+            return Err(Error::ResourceExhausted(
+                "telemetry rollup write limit too small for historical baseline".into(),
+            ));
+        }
+        for chunk in missing.chunks(batch_limit) {
+            self.write_rollup_tx(|tx| {
+                for &(start, metric) in chunk {
+                    let window = Window {
+                        source,
+                        target,
+                        start,
+                        metric,
+                    };
+                    window.init_historical_base(tx)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Returns `Ok(None)` when a transient store outage/congestion aborts background work non-blockingly.
     fn aggregate_resolution(
         &self,
@@ -321,6 +387,9 @@ impl TelemetryRollupStore {
     ) -> Result<Option<usize>> {
         let batch_limit =
             self.rollup_batch_limit(recompute_cost(source, target), WriteCost::default());
+        if batch_limit == 0 {
+            return Ok(None);
+        }
         let mut written = 0usize;
         let mut batch: Vec<(u64, String)> = Vec::with_capacity(batch_limit);
         let mut emit_window = |target_ts: u64, metrics: BTreeSet<String>| -> Result<()> {
@@ -376,6 +445,14 @@ impl TelemetryRollupStore {
         target: RollupResolution,
         targets: &[(u64, String)],
     ) -> Result<usize> {
+        self.stage_historical_bases(
+            source,
+            targets.iter().map(|(ts, metric)| (*ts, metric.as_str())),
+        )?;
+        self.stage_historical_bases(
+            target,
+            targets.iter().map(|(ts, metric)| (*ts, metric.as_str())),
+        )?;
         let mut count = 0usize;
         self.write_rollup_tx(|tx| {
             count = 0;
@@ -401,6 +478,9 @@ impl TelemetryRollupStore {
         };
         let prune_batch_limit =
             self.rollup_batch_limit(prune_cost(resolution), WriteCost::default());
+        if prune_batch_limit == 0 {
+            return Ok(0);
+        }
         let mut deleted = 0usize;
         let mut cursor: Option<Vec<u8>> = None;
         loop {
@@ -422,6 +502,22 @@ impl TelemetryRollupStore {
             if chunk.is_empty() {
                 break;
             }
+            if let Some(parent_target) = parent_resolution(resolution) {
+                let live_parents = chunk
+                    .iter()
+                    .filter(|(ts, _, _)| {
+                        !is_expired(parent_target, parent_target.align_ts(*ts), now_ms)
+                    })
+                    .map(|(ts, metric, _)| (*ts, metric.as_str()));
+                match self
+                    .stage_historical_bases(resolution, live_parents.clone())
+                    .and_then(|()| self.stage_historical_bases(parent_target, live_parents))
+                {
+                    Ok(()) => {}
+                    Err(err) if is_transient(&err) => break,
+                    Err(err) => return Err(err),
+                }
+            }
             let mut chunk_deleted = 0usize;
             match self.write_rollup_tx(|tx| {
                 chunk_deleted = 0;
@@ -430,11 +526,10 @@ impl TelemetryRollupStore {
                         continue;
                     };
                     let bucket = decode_checked_bucket(raw.as_slice(), resolution, *ts, metric)?;
-                    // Initialize the parent against the pre-delete children.
                     let parent = Window::for_child(resolution, *ts, metric)
                         .filter(|window| !is_expired(window.target, window.start, now_ms));
                     let base = parent
-                        .map(|window| window.load_base(tx, |tx| window.read_children(tx)))
+                        .map(|window| window.load_staged_base(tx))
                         .transpose()?
                         .flatten();
                     tx.delete(source_key)?;
