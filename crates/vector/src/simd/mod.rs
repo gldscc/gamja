@@ -10,6 +10,10 @@ mod batch;
 mod scalar;
 
 pub use batch::fastscan32_lut_blocks_batch;
+#[cfg(test)]
+pub(crate) use batch::{
+    FastScan32Backend, fastscan32_lut_blocks_batch_with_backend, fastscan32_lut_blocks_with_backend,
+};
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
@@ -34,8 +38,8 @@ pub(crate) use scalar::{
 };
 #[cfg(not(test))]
 use scalar::{
-    cosine_distance_f16_scalar, dot_f16_scalar, dot_i8_scalar, fastscan32_lut_blocks_scalar,
-    fastscan64_lut_blocks_scalar, hamming_binary_scalar, l2_squared_f16_scalar,
+    cosine_distance_f16_scalar, dot_f16_scalar, dot_i8_scalar, fastscan64_lut_blocks_scalar,
+    hamming_binary_scalar, l2_squared_f16_scalar,
 };
 pub use scalar::{cosine_distance_f32_scalar, dot_f32_scalar, l2_squared_f32_scalar};
 use scalar::{fastscan32_lut_scalar, fastscan64_lut_scalar};
@@ -478,50 +482,12 @@ pub fn fastscan32_lut_blocks(
     luts: &[[u8; 16]],
     out_u32: &mut [u32; 32],
 ) {
-    let num_pairs = validate_fastscan_luts(luts.len(), "fastscan32_lut_blocks");
-    assert_eq!(
-        packed_blocks.len(),
-        num_pairs,
-        "fastscan32_lut_blocks packed_blocks length mismatch"
+    batch::fastscan32_lut_blocks_with_backend(
+        batch::FastScan32Backend::detect(),
+        packed_blocks,
+        luts,
+        out_u32,
     );
-    if num_pairs == 0 {
-        out_u32.fill(0);
-        return;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        #[allow(unsafe_code)]
-        // SAFETY: NEON verified; `luts.len()` is even and `packed_blocks.len() == num_pairs`.
-        unsafe {
-            neon::fastscan32_lut_blocks_neon(packed_blocks, luts, out_u32)
-        };
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F+BW verified; `luts.len()` is even and `packed_blocks.len() == num_pairs`.
-            unsafe {
-                avx512::fastscan32_lut_blocks_avx512(packed_blocks, luts, out_u32)
-            };
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 verified; `luts.len()` is even and `packed_blocks.len() == num_pairs`.
-            unsafe {
-                avx2::fastscan32_lut_blocks_avx2(packed_blocks, luts, out_u32)
-            };
-            return;
-        }
-    }
-
-    fastscan32_lut_blocks_scalar(packed_blocks, luts, out_u32);
 }
 
 /// Accumulates 4-bit FastScan64 LUT lookups across 64 vectors per pair (`32` bytes low + `32` bytes high)
