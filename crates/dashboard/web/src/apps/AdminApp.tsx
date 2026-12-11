@@ -5,7 +5,7 @@ import { LoginView } from '@/components/auth/LoginView';
 import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
 import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { type AdminPage, ConsoleShell, type NavPage } from '@/components/layout/ConsoleShell';
-import { ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
+import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
 import { NotificationProvider, useToast } from '@/components/shared/notifications';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
@@ -22,19 +22,19 @@ import {
   parseAdminHashRoute,
 } from '@/lib/adminRouting';
 
-const OverviewView = React.lazy(() =>
+const OverviewView = lazyView(() =>
   import('@/views/admin/OverviewView').then((m) => ({ default: m.OverviewView })),
 );
-const TopologyView = React.lazy(() =>
+const TopologyView = lazyView(() =>
   import('@/views/admin/TopologyView').then((m) => ({ default: m.TopologyView })),
 );
-const DataView = React.lazy(() =>
+const DataView = lazyView(() =>
   import('@/views/admin/DataView').then((m) => ({ default: m.DataView })),
 );
-const AutomationView = React.lazy(() =>
+const AutomationView = lazyView(() =>
   import('@/views/admin/AutomationView').then((m) => ({ default: m.AutomationView })),
 );
-const SecurityView = React.lazy(() =>
+const SecurityView = lazyView(() =>
   import('@/views/admin/SecurityView').then((m) => ({ default: m.SecurityView })),
 );
 

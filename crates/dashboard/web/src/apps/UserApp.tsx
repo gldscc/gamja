@@ -4,32 +4,32 @@ import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { ConsoleShell, type NavPage, type UserPage } from '@/components/layout/ConsoleShell';
 import { USER_NAV_ITEMS } from '@/components/layout/userNav';
-import { ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
+import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useConsoleSession } from '@/hooks/useConsoleSession';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
 import { formatUserHashRoute, getUserPageTitle, parseUserHashRoute } from '@/lib/userRouting';
 
-const BucketsView = React.lazy(() =>
+const BucketsView = lazyView(() =>
   import('@/views/user/BucketsView').then((m) => ({ default: m.BucketsView })),
 );
-const UserTablesView = React.lazy(() =>
+const UserTablesView = lazyView(() =>
   import('@/views/user/UserTablesView').then((m) => ({ default: m.UserTablesView })),
 );
-const FilesView = React.lazy(() =>
+const FilesView = lazyView(() =>
   import('@/views/user/FilesView').then((m) => ({ default: m.FilesView })),
 );
-const RegistryView = React.lazy(() =>
+const RegistryView = lazyView(() =>
   import('@/views/user/RegistryView').then((m) => ({ default: m.RegistryView })),
 );
-const UserVolumesView = React.lazy(() =>
+const UserVolumesView = lazyView(() =>
   import('@/views/user/UserVolumesView').then((m) => ({ default: m.UserVolumesView })),
 );
-const UserWebhooksView = React.lazy(() =>
+const UserWebhooksView = lazyView(() =>
   import('@/views/user/UserWebhooksView').then((m) => ({ default: m.UserWebhooksView })),
 );
-const CredentialsView = React.lazy(() =>
+const CredentialsView = lazyView(() =>
   import('@/views/user/CredentialsView').then((m) => ({ default: m.CredentialsView })),
 );
 

@@ -6,7 +6,7 @@ import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
-import { ViewErrorBoundary } from '@/components/layout/ViewBoundary';
+import { lazyView, ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -442,6 +442,7 @@ describe('PaginationBar', () => {
   it('ViewErrorBoundary catches view errors, retries cleanly, and resets on route key change', async () => {
     const user = userEvent.setup();
     const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onReset = vi.fn();
     let shouldThrow = true;
 
     function Bomb({ label }: { label: string }) {
@@ -452,7 +453,7 @@ describe('PaginationBar', () => {
     }
 
     const { rerender } = render(
-      <ViewErrorBoundary resetKey="admin:security">
+      <ViewErrorBoundary resetKey="admin:security" onReset={onReset}>
         <Bomb label="Security ok" />
       </ViewErrorBoundary>,
     );
@@ -464,10 +465,11 @@ describe('PaginationBar', () => {
     shouldThrow = false;
     await user.click(within(alert).getByRole('button', { name: 'Retry' }));
     expect(screen.getByText('Security ok')).toBeInTheDocument();
+    expect(onReset).toHaveBeenCalledTimes(1);
 
     shouldThrow = true;
     rerender(
-      <ViewErrorBoundary resetKey="admin:security">
+      <ViewErrorBoundary resetKey="admin:security" onReset={onReset}>
         <Bomb label="Security ok" />
       </ViewErrorBoundary>,
     );
@@ -475,11 +477,124 @@ describe('PaginationBar', () => {
 
     shouldThrow = false;
     rerender(
-      <ViewErrorBoundary resetKey="admin:overview">
+      <ViewErrorBoundary resetKey="admin:overview" onReset={onReset}>
         <Bomb label="Overview ok" />
       </ViewErrorBoundary>,
     );
     expect(screen.getByText('Overview ok')).toBeInTheDocument();
+    expect(onReset).toHaveBeenCalledTimes(1);
     consoleErr.mockRestore();
+  });
+});
+
+describe('Lazy view recovery', () => {
+  it.each([
+    ['admin:security', '/console/#/admin/security', new TypeError('Network request failed')],
+    ['user:files', '/console/user/#/files', 'Chunk unavailable'],
+    ['user:tables', '/console/user/#/tables', null],
+  ])('reloads the current route after a failed %s import', async (route, path, rejection) => {
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onReset = vi.fn();
+    const reload = vi.fn();
+    const url = new URL(path, window.location.href).href;
+    vi.stubGlobal('location', { href: url, reload });
+    const load = vi.fn<() => Promise<{ default: () => React.ReactNode }>>()
+      .mockRejectedValueOnce(rejection)
+      .mockResolvedValue({ default: () => <div>View loaded</div> });
+    const FailedView = lazyView(load);
+    try {
+      const { rerender, unmount } = render(
+        <ViewErrorBoundary resetKey={route} onReset={onReset}>
+          <React.Suspense fallback={<div>Loading</div>}>
+            <FailedView />
+          </React.Suspense>
+        </ViewErrorBoundary>,
+      );
+      const alert = await screen.findByRole('alert');
+      expect(within(alert).getByText('View failed to load')).toBeInTheDocument();
+      expect(
+        within(alert).getByText(
+          rejection instanceof Error
+            ? rejection.message
+            : rejection ?? 'Reload the page to retry loading this view.',
+        ),
+      ).toBeInTheDocument();
+      expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+
+      // Leaving the failed view still clears the local boundary.
+      rerender(
+        <ViewErrorBoundary resetKey="another-view" onReset={onReset}>
+          <div>Another view</div>
+        </ViewErrorBoundary>,
+      );
+      expect(screen.getByText('Another view')).toBeInTheDocument();
+      rerender(
+        <ViewErrorBoundary resetKey={route} onReset={onReset}>
+          <React.Suspense fallback={<div>Loading</div>}>
+            <FailedView />
+          </React.Suspense>
+        </ViewErrorBoundary>,
+      );
+      // The old React.lazy object retains its rejected promise across navigation.
+      fireEvent.click(await screen.findByRole('button', { name: 'Reload page' }));
+      expect(reload).toHaveBeenCalledExactlyOnceWith();
+      expect(window.location.href).toBe(url);
+      expect(onReset).not.toHaveBeenCalled();
+      expect(load).toHaveBeenCalledTimes(1);
+
+      // A document reload creates fresh lazy objects; simulate that in jsdom.
+      unmount();
+      const FreshView = lazyView(load);
+      render(
+        <ViewErrorBoundary resetKey={route} onReset={onReset}>
+          <React.Suspense fallback={<div>Loading</div>}>
+            <FreshView />
+          </React.Suspense>
+        </ViewErrorBoundary>,
+      );
+      expect(await screen.findByText('View loaded')).toBeInTheDocument();
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      consoleErr.mockRestore();
+    }
+  });
+
+  it('locally retries render errors even inside a successfully imported lazy view', async () => {
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reload = vi.fn();
+    vi.stubGlobal('location', { href: window.location.href, reload });
+    const onReset = vi.fn();
+    let shouldThrow = true;
+    const load = vi.fn(async () => ({
+      default: () => {
+        if (shouldThrow) throw new Error('Failed to fetch dynamically imported module');
+        return <div>View rendered</div>;
+      },
+    }));
+    const LazyView = lazyView(load);
+    try {
+      render(
+        <ViewErrorBoundary resetKey="admin:overview" onReset={onReset}>
+          <React.Suspense fallback={<div>Loading</div>}>
+            <LazyView />
+          </React.Suspense>
+        </ViewErrorBoundary>,
+      );
+      const alert = await screen.findByRole('alert');
+      expect(within(alert).getByText('View failed to render')).toBeInTheDocument();
+      expect(within(alert).queryByRole('button', { name: 'Reload page' })).toBeNull();
+      shouldThrow = false;
+      fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+      expect(screen.getByText('View rendered')).toBeInTheDocument();
+      expect(onReset).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      consoleErr.mockRestore();
+    }
   });
 });
