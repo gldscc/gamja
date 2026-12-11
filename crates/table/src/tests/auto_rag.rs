@@ -1034,6 +1034,25 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
         }),
     );
     let table_id = TableId(871);
+    let assert_replayed_vectors =
+        |engine: &crate::engine::TableEngine, indexed_chunks: u64| -> Result<()> {
+            // Hash-based mock embeddings can rank many chunks from one document first.
+            let top_k = usize::try_from(indexed_chunks).expect("fixture chunk count fits in usize");
+            let mut vec_q = hybrid_req(table_id, top_k);
+            vec_q.dense_index = Some("rag_vec".into());
+            vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
+            vec_q.consistent_read = true;
+            let hits = engine.hybrid_query(&vec_q)?;
+            assert_eq!(hits.items.len(), top_k);
+            for object_key in ["guides/payload-replay.md", "guides/chunks-replay.md"] {
+                let pk = KeyScalar::String(format!("rag#kb#{object_key}"));
+                assert!(
+                    hits.items.iter().any(|hit| hit.key.pk == pk),
+                    "missing dense index hit for {object_key}"
+                );
+            }
+            Ok(())
+        };
 
     // 1. Failing embedder: reject oversized unreplayable events fail-closed at admission,
     //    and durably persist accepted Put events (payload + source_chunks) with oversized metadata.
@@ -1198,24 +1217,7 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
                 .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/chunks-replay.md".into()))
         );
 
-        // Verify dense vectors were indexed into the vector index for both documents.
-        let mut vec_q = hybrid_req(table_id, 20);
-        vec_q.dense_index = Some("rag_vec".into());
-        vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
-        vec_q.consistent_read = true;
-        let vec_hits = engine.hybrid_query(&vec_q)?;
-        assert!(
-            vec_hits
-                .items
-                .iter()
-                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/payload-replay.md".into()))
-        );
-        assert!(
-            vec_hits
-                .items
-                .iter()
-                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/chunks-replay.md".into()))
-        );
+        assert_replayed_vectors(&engine, st.indexed_chunks)?;
     }
 
     // 3. Reopen again after replay: cleared DLQ and indexed vectors remain durable on disk.
@@ -1228,11 +1230,8 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
             .entries
             .is_empty()
     );
-    assert_eq!(worker.stats(pid)?.indexed_objects, 2);
-    let mut vec_q = hybrid_req(table_id, 20);
-    vec_q.dense_index = Some("rag_vec".into());
-    vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
-    vec_q.consistent_read = true;
-    assert!(engine.hybrid_query(&vec_q)?.items.len() >= 2);
+    let st = worker.stats(pid)?;
+    assert_eq!(st.indexed_objects, 2);
+    assert_replayed_vectors(&engine, st.indexed_chunks)?;
     Ok(())
 }
