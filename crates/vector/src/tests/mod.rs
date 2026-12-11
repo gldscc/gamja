@@ -326,6 +326,116 @@ fn spfresh_codec_roundtrip_and_tamper_checks() {
 }
 
 #[test]
+fn spfresh_codec_boundary_and_corruption_paths() {
+    use crate::spfresh::{DIRECTORY_MAGIC, DirEntry, NlistTarget, POSTING_MAGIC};
+    use model::binary::{BLAKE3_TRAILER_LEN, seal_blake3_frame_with};
+
+    let dim = 8;
+    let mut cfg = SpfreshConfig::new(dim, DistanceMetric::L2, QuantizerKind::Float32);
+    cfg.nlist_target = NlistTarget::Configured(16);
+
+    // Empty directory with configured nlist_target round-trips with exact bytes and magic.
+    let empty_dir = CentroidDirectory::new(cfg.clone()).unwrap();
+    let empty_dir_bytes = empty_dir.encode().unwrap();
+    assert_eq!(&empty_dir_bytes[..8], &DIRECTORY_MAGIC);
+    let decoded_empty_dir = CentroidDirectory::decode(&empty_dir_bytes).unwrap();
+    assert_eq!(decoded_empty_dir, empty_dir);
+    assert_eq!(decoded_empty_dir.encode().unwrap(), empty_dir_bytes);
+
+    // Directory with one entry: test truncated body, trailing byte, and invalid nlist_target.
+    let mut dir = empty_dir;
+    dir.next_list_id = 2;
+    dir.global_version = 9;
+    dir.entries.push(DirEntry {
+        list_id: 1,
+        version: 3,
+        count: 0,
+        centroid: vec![0.5; dim],
+    });
+    let dir_bytes = dir.encode().unwrap();
+    let dir_body = &dir_bytes[8..dir_bytes.len() - BLAKE3_TRAILER_LEN];
+
+    let truncated_dir = seal_blake3_frame_with(&DIRECTORY_MAGIC, dir_body.len() - 1, |out| {
+        out.extend_from_slice(&dir_body[..dir_body.len() - 1]);
+        Ok::<(), Error>(())
+    })
+    .unwrap();
+    assert!(matches!(
+        CentroidDirectory::decode(&truncated_dir),
+        Err(Error::Corruption(_))
+    ));
+
+    let trailing_dir = seal_blake3_frame_with(&DIRECTORY_MAGIC, dir_body.len() + 1, |out| {
+        out.extend_from_slice(dir_body);
+        out.push(0xAA);
+        Ok::<(), Error>(())
+    })
+    .unwrap();
+    assert!(matches!(
+        CentroidDirectory::decode(&trailing_dir),
+        Err(Error::Corruption(_))
+    ));
+
+    let mut bad_tag_body = dir_body.to_vec();
+    bad_tag_body[23] = 2; // invalid nlist_target tag
+    let bad_tag_dir = seal_blake3_frame_with(&DIRECTORY_MAGIC, bad_tag_body.len(), |out| {
+        out.extend_from_slice(&bad_tag_body);
+        Ok::<(), Error>(())
+    })
+    .unwrap();
+    assert!(matches!(
+        CentroidDirectory::decode(&bad_tag_dir),
+        Err(Error::Corruption(_))
+    ));
+
+    // Empty posting list round-trips with exact bytes and magic; truncated/trailing/reserved fail.
+    let list = PostingList::new(&cfg, 1, 3, vec![0.5; dim]);
+    let list_bytes = list.encode().unwrap();
+    assert_eq!(&list_bytes[..8], &POSTING_MAGIC);
+    let decoded_list = PostingList::decode(&list_bytes).unwrap();
+    assert_eq!(decoded_list.list_id, 1);
+    assert_eq!(decoded_list.version, 3);
+    assert_eq!(decoded_list.centroid, vec![0.5; dim]);
+    assert_eq!(decoded_list.encode().unwrap(), list_bytes);
+
+    let list_body = &list_bytes[8..list_bytes.len() - BLAKE3_TRAILER_LEN];
+
+    let truncated_list = seal_blake3_frame_with(&POSTING_MAGIC, list_body.len() - 1, |out| {
+        out.extend_from_slice(&list_body[..list_body.len() - 1]);
+        Ok::<(), Error>(())
+    })
+    .unwrap();
+    assert!(matches!(
+        PostingList::decode(&truncated_list),
+        Err(Error::Corruption(_))
+    ));
+
+    let trailing_list = seal_blake3_frame_with(&POSTING_MAGIC, list_body.len() + 1, |out| {
+        out.extend_from_slice(list_body);
+        out.push(0x55);
+        Ok::<(), Error>(())
+    })
+    .unwrap();
+    assert!(matches!(
+        PostingList::decode(&trailing_list),
+        Err(Error::Corruption(_))
+    ));
+
+    let mut bad_reserved_body = list_body.to_vec();
+    bad_reserved_body[23] = 1; // reserved byte at offset 4+4+8+4+1+1+1 = 23
+    let bad_reserved_list =
+        seal_blake3_frame_with(&POSTING_MAGIC, bad_reserved_body.len(), |out| {
+            out.extend_from_slice(&bad_reserved_body);
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    assert!(matches!(
+        PostingList::decode(&bad_reserved_list),
+        Err(Error::Corruption(_))
+    ));
+}
+
+#[test]
 fn spfresh_lire_split_merge_and_zero_duplicates() {
     let dim = 32;
     let mut rng = TestRng::new(0x112E_5001);

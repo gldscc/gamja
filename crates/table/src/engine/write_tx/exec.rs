@@ -12,7 +12,7 @@ use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::TableId,
 };
-use model::Result;
+use model::{Error, Result};
 use std::sync::Arc;
 
 pub(crate) struct PendingSlabRelease {
@@ -119,19 +119,34 @@ impl TableEngine {
         }
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
-        if !self.bridge.commit_kv_ops(table_id, &encoded)? {
-            if matches!(
-                ctx.kind,
-                WriteOpKind::CreateTable
-                    | WriteOpKind::UpdateTableSchema
-                    | WriteOpKind::DeleteTable
-                    | WriteOpKind::MigrateTable
-            ) {
-                wtx.apply_to_store_cow(&self.store, self.write_timeout)?;
-            } else {
-                wtx.apply_to_store(&self.store, self.write_timeout)?;
-            }
-        }
+        self.bridge
+            .commit_kv_ops(table_id, &encoded)
+            .and_then(|replicated| {
+                if replicated {
+                    return Ok(());
+                }
+                if matches!(
+                    ctx.kind,
+                    WriteOpKind::CreateTable
+                        | WriteOpKind::UpdateTableSchema
+                        | WriteOpKind::DeleteTable
+                        | WriteOpKind::MigrateTable
+                ) {
+                    wtx.apply_to_store_cow(&self.store, self.write_timeout)
+                } else {
+                    wtx.apply_to_store(&self.store, self.write_timeout)
+                }
+            })
+            .inspect_err(|err| {
+                if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
+                    && matches!(err, Error::OutcomeUnknown(_))
+                {
+                    // Replay may publish the staged directory and its old-extent release intent.
+                    // An unapplied commit leaves a staged reference on retry until
+                    // https://github.com/sigee-hub/gamja/issues/1612.
+                    let _ = wtx.staged_extents.disarm_after_kv_commit();
+                }
+            })?;
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime
             .record_local_cold_index_bytes(cold_changes);

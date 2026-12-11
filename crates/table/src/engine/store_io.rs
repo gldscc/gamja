@@ -3,8 +3,8 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab, encode_raw_or_slab_owned_tx,
-            release_slab_blob_tx, stored_raw_or_slab_bytes,
+            decode_raw_or_slab, encode_raw_or_slab_owned_tx, release_slab_blob_tx,
+            stored_raw_or_slab_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -13,7 +13,9 @@ use crate::{
 use contracts::{slab::SlabPort, table::TableId};
 use model::Result;
 use std::ops::ControlFlow;
-use vector::spfresh::{CentroidDirectory, DIRECTORY_MAGIC, PostingList, PostingListId};
+use vector::spfresh::{
+    CentroidDirectory, NlistTarget, PostingList, PostingListId, codec::DIRECTORY_FORMAT_STAMP,
+};
 use volume::{PageCursorIter, Snapshot, Transaction, tree::MAX_SCAN};
 
 /// Parameters for a bounded `volume::Snapshot` range scan over `[start_inclusive, end_exclusive)`.
@@ -386,9 +388,10 @@ pub fn write_centroid_directory_tx(
     vidx_id: u32,
     dir: &CentroidDirectory,
 ) -> Result<(u64, u64)> {
+    let key = keys::spfresh_dir_key(table_id, vidx_id)?;
+    let stamp_key = keys::spfresh_dir_format_key(table_id, vidx_id)?;
     let encoded = dir.encode()?;
     let new_bytes = encoded.len() as u64;
-    let key = keys::spfresh_dir_key(table_id, vidx_id)?;
     let old_raw = tx.get(&key)?;
     let old_bytes = old_raw
         .as_deref()
@@ -397,6 +400,7 @@ pub fn write_centroid_directory_tx(
         .unwrap_or(0) as u64;
     let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
     tx.put_owned(key, stored)?;
+    tx.put(&stamp_key, &DIRECTORY_FORMAT_STAMP)?;
     Ok((old_bytes, new_bytes))
 }
 
@@ -409,30 +413,22 @@ pub fn load_centroid_directory(
 ) -> Result<Option<CentroidDirectory>> {
     let key = keys::spfresh_dir_key(table_id, vidx_id)?;
     snap.get_with(&key, |raw| {
-        let bytes = decode_raw_or_slab(slab, raw)?;
-        CentroidDirectory::decode(&bytes)
-    })
-}
-
-/// Reads `CentroidDirectory::global_version` from `snap` without decoding centroids when inline.
-pub fn peek_centroid_directory_version(
-    snap: &Snapshot,
-    slab: &dyn SlabPort,
-    table_id: TableId,
-    vidx_id: u32,
-) -> Result<Option<u64>> {
-    let key = keys::spfresh_dir_key(table_id, vidx_id)?;
-    snap.get_with(&key, |raw| {
-        if !matches!(
-            raw.first().copied(),
-            Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
-        ) && raw.len() >= 56
-            && raw[..8] == DIRECTORY_MAGIC
+        let stamp_key = keys::spfresh_dir_format_key(table_id, vidx_id)?;
+        if !snap
+            .get_with(&stamp_key, |raw| Ok(raw == DIRECTORY_FORMAT_STAMP))?
+            .unwrap_or(false)
         {
-            return model::binary::read_u64_le(&raw[44..52]);
+            return Err(model::Error::corruption(
+                "SPFresh directory format has not been activated",
+            ));
         }
         let bytes = decode_raw_or_slab(slab, raw)?;
-        let dir = CentroidDirectory::decode(&bytes)?;
-        Ok(dir.global_version)
+        let directory = CentroidDirectory::decode(&bytes)?;
+        if directory.config.nlist_target == NlistTarget::Unconfigured {
+            return Err(model::Error::corruption(
+                "table SPFresh directory has no configured nlist",
+            ));
+        }
+        Ok(directory)
     })
 }

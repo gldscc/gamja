@@ -36,6 +36,7 @@ pub struct MicroStoreTableRouter {
     pub(super) auto_rag_tokio: Arc<ArcSwapOption<tokio::runtime::Handle>>,
     pub(super) auto_rag_wake: ShutdownSignal,
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
+    checking_startup_guards: bool,
     /// The only source of table ids this router installs (#889).
     pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
     schema_authority: Arc<dyn TableSchemaAuthority>,
@@ -61,50 +62,22 @@ impl MicroStoreTableRouter {
             auto_rag_tokio: Arc::new(ArcSwapOption::empty()),
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
+            checking_startup_guards: false,
             table_ids: Arc::new(EmbeddedTableIdCatalog),
             schema_authority: Arc::new(EmbeddedTableIdCatalog),
         }
     }
 
-    fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
-        let mut cloned = self.clone();
-        cloned.schema_fences = Arc::from(fences);
-        cloned
-    }
-
-    pub(super) fn table_port_for_runtime(&self, rt: Arc<TableRuntime>) -> Arc<dyn TablePort> {
-        if self.schema_fences.is_empty() {
-            rt
-        } else {
-            Arc::new(rt.engine().with_schema_fences(&self.schema_fences))
-        }
-    }
-
-    pub(super) fn table_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn TablePort>> {
-        let rt = self.engine_for_table(table_id)?;
-        Ok(self.table_port_for_runtime(rt))
-    }
-
-    fn scan_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn TableScanPort>> {
-        let rt = self.engine_for_table(table_id)?;
-        if self.schema_fences.is_empty() {
-            Ok(rt)
-        } else {
-            Ok(Arc::new(
-                rt.engine().with_schema_fences(&self.schema_fences),
-            ))
-        }
-    }
-
-    fn vector_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn VectorSearchPort>> {
-        let rt = self.engine_for_table(table_id)?;
-        if self.schema_fences.is_empty() {
-            Ok(rt)
-        } else {
-            Ok(Arc::new(
-                rt.engine().with_schema_fences(&self.schema_fences),
-            ))
-        }
+    /// Check startup guards through the same shard engines before owner activation.
+    pub(crate) fn open_after_startup_guards(
+        self,
+        check: impl FnOnce(Arc<Self>) -> Result<()>,
+    ) -> Result<Arc<Self>> {
+        let mut preflight = self.clone();
+        preflight.checking_startup_guards = true;
+        check(Arc::new(preflight))?;
+        self.all_shard_engines()?;
+        Ok(Arc::new(self))
     }
 
     /// Attaches a partition-aware [`GsiPartitionRouter`] to all current and future shard
@@ -117,6 +90,14 @@ impl MicroStoreTableRouter {
         &self,
         shard: &MicroStoreShard,
     ) -> Result<Arc<TableRuntime>> {
+        let runtime = self.prepare_shard_engine(shard)?;
+        if !self.checking_startup_guards {
+            runtime.activate_owner_vector_format()?;
+        }
+        Ok(runtime)
+    }
+
+    fn prepare_shard_engine(&self, shard: &MicroStoreShard) -> Result<Arc<TableRuntime>> {
         let mut guard = self.engines.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
@@ -126,7 +107,7 @@ impl MicroStoreTableRouter {
             self.config.partition_id,
             self.config.group_id,
         ));
-        let runtime = TableRuntime::open_with_slab_and_maintenance(
+        let runtime = TableRuntime::prepare(
             shard.engine_composition_store().0,
             Arc::clone(shard.runtime()),
             self.config.clone(),
@@ -394,40 +375,6 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl TableScanPort for MicroStoreTableRouter {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.scan_port_for_table(req.table_id)?.scan(req)
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl VectorSearchPort for MicroStoreTableRouter {
-    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        self.vector_port_for_table(req.table_id)?.vector_query(req)
-    }
-
-    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        self.vector_port_for_table(req.table_id)?
-            .compact_vectors(req)
-    }
-
-    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        self.vector_port_for_table(req.table_id)?.hybrid_query(req)
-    }
-
-    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        self.vector_port_for_table(req.table_id)?
-            .multi_vector_query(req)
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
         Some(Arc::new(self.with_fences(fences)))
     }
 }

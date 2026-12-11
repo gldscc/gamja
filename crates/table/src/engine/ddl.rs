@@ -205,7 +205,23 @@ impl TableEngine {
             let releases = {
                 let _ddl_guard = self.schema_catalog.lock_ddl();
                 let _write_guard = self.lock_write_shard(table_id);
-                let plan = self.plan_table_delete(table_id)?;
+                let local_schema_key = keys::meta_key(table_id, b"schema")?;
+                let raw_schema = self
+                    .store
+                    .snapshot()?
+                    .get(&local_schema_key)?
+                    .ok_or(Error::NotFound)?;
+                let schema = decode_table_schema(&raw_schema)?;
+                let migration = WriteContext {
+                    table_id,
+                    kind: WriteOpKind::VectorDirectoryMigration,
+                };
+                for spec in &schema.vector_indexes {
+                    let index_id = keys::deterministic_index_id(&spec.name);
+                    let prefix = keys::spfresh_dir_release_prefix(table_id, index_id)?;
+                    self.drain_vector_directory_release_locked(&migration, &prefix)?;
+                }
+                let plan = self.plan_table_delete(table_id, schema, local_schema_key)?;
                 let releases = self.execute_table_delete_batches(table_id, &ctx, &plan)?;
                 self.cold_runtime
                     .perf()
@@ -228,12 +244,13 @@ impl TableEngine {
         Ok(())
     }
 
-    fn plan_table_delete(&self, table_id: TableId) -> Result<DeleteTablePlan> {
+    fn plan_table_delete(
+        &self,
+        table_id: TableId,
+        schema: TableSchema,
+        local_schema_key: Vec<u8>,
+    ) -> Result<DeleteTablePlan> {
         let snap = self.store.snapshot()?;
-        let local_schema_key = keys::meta_key(table_id, b"schema")?;
-        let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
-        let schema = decode_table_schema(&raw_schema)?;
-
         let global_id_key = global_table_id_key(table_id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
         let prefix = keys::table_prefix(table_id)?;

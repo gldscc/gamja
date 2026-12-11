@@ -122,11 +122,6 @@ pub(super) fn init_data_services(
         Arc::clone(router),
         "function",
     )?);
-    super::legacy_guard::verify_no_legacy_lambda_state(
-        router,
-        &opened_tables.directory_port,
-        &opened_tables.table_port,
-    )?;
 
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
@@ -278,18 +273,23 @@ fn open_table_services(
             ),
         },
     };
-    let routed = Arc::new(
-        MicroStoreTableRouter::new(
-            Arc::clone(&storage.microstore_router),
-            table_cfg,
-            Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-            Some(storage.maintenance.clone()),
+    let routed = MicroStoreTableRouter::new(
+        Arc::clone(&storage.microstore_router),
+        table_cfg,
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+        Some(storage.maintenance.clone()),
+    )
+    .with_table_id_authority(table_ids)
+    .with_schema_authority(schema_authority)
+    .open_after_startup_guards(|preflight| {
+        let directory: Arc<dyn contracts::table::PartitionDirectoryPort> = preflight.clone();
+        let tables: Arc<dyn TablePort> = preflight;
+        super::legacy_guard::verify_no_legacy_lambda_state(
+            &storage.microstore_router,
+            &directory,
+            &tables,
         )
-        .with_table_id_authority(table_ids)
-        .with_schema_authority(schema_authority),
-    );
-    // Eagerly initialize shard engines so startup validates table config & inventory.
-    let _ = routed.all_shard_engines()?;
+    })?;
     let table_port: Arc<dyn TablePort> = routed.clone();
     let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
     let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();

@@ -38,7 +38,8 @@ pub struct PublicClient {
     client: HttpClient,
 }
 
-pub(crate) fn endpoint_origin(endpoint: &str) -> Result<String, PublicApiError> {
+/// Validate and normalize the origin accepted by the public client and STS provider.
+pub fn endpoint_origin(endpoint: &str) -> Result<String, PublicApiError> {
     let parsed = parse_http_url(endpoint)
         .map_err(|_| PublicApiError::InvalidRequest("invalid edge endpoint"))?;
     if !parsed.is_https

@@ -185,7 +185,8 @@ impl<'a> SpfreshMaintainer<'a> {
             .ok_or(Error::InvalidArgument("vector index not found".into()))?;
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let dim = vidx.dimension as usize;
-        let config = SpfreshConfig::new(dim, vidx.metric, vidx.quantization);
+        let mut config = SpfreshConfig::new(dim, vidx.metric, vidx.quantization);
+        config.nlist_target = vector::spfresh::NlistTarget::Configured(vidx.nlist);
         Ok((
             IndexTarget {
                 table_id,

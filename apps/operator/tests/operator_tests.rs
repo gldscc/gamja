@@ -1,0 +1,1112 @@
+//! Deterministic unit and in-process integration tests for `gamja-operator`.
+//!
+//! Covers:
+//! 1. Lease-based leader election (`tower-test` mocked API server): two replicas, single leader,
+//!    and failover within one lease duration.
+//! 2. `TokenRequest` (`tower-test` mocked API server): strictly for SA `gamja-stack` with the
+//!    configured audience and 15-minute expiry, plus 404/403 error mapping and 1h idle eviction.
+//! 3. End-to-end per-namespace web-identity exchange against an in-process `id-vault` STS:
+//!    allowed namespace succeeds with `ASIA...` session credentials, and a role whose trust
+//!    names another namespace fails with `IdentityError::Denied`.
+//! 4. Config parsing/jitter and `:8080` `/healthz`, `/readyz`, `/metrics` HTTP endpoints.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used)]
+
+use auth::{
+    Authority, Config as AuthConfig, OidcConfig,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+    oidc::JwtAlgorithm,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use contracts::{
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    test_support::MemTable,
+};
+use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+use gamja_operator::{
+    ControllerContext, ControllerSpec, IDLE_EVICTION_SECS, IdentityError, NamespaceCredentials,
+    OPERATOR_SERVICE_ACCOUNT, OperatorConfig, OperatorMetrics, OperatorRuntime,
+    TOKEN_EXPIRATION_SECONDS, server::OperatorHttpServer,
+};
+use gateway_kit::http::{HttpServerConfig, serve_api_http};
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use id_vault::{
+    IdVaultConfig, IdVaultService,
+    crypto::StaticAutoUnseal,
+    idp::InMemoryMailSender,
+    tables::{VaultStore, ensure_vault_tables},
+};
+use k8s_openapi::api::{
+    authentication::v1::{TokenRequest, TokenRequestStatus},
+    coordination::v1::Lease,
+};
+use kube::{Client, client::Body as KubeBody};
+use model::{
+    Result,
+    time::{Clock, now_ms, now_secs},
+};
+use parking_lot::Mutex;
+use serde_json::json;
+use std::{
+    future::pending,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep_until, timeout_at},
+};
+use tower_test::mock;
+use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest};
+
+struct FakeClock(AtomicU64);
+
+impl FakeClock {
+    fn new_ms(ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(ms)))
+    }
+
+    fn advance_secs(&self, secs: u64) {
+        self.0
+            .fetch_add(secs.saturating_mul(1000), Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct MockLeaseStore {
+    lease: Option<Lease>,
+    version: u64,
+    last_replace: Option<Instant>,
+    first_delayed_read: Option<Instant>,
+}
+
+impl MockLeaseStore {
+    fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            lease: None,
+            version: 0,
+            last_replace: None,
+            first_delayed_read: None,
+        }))
+    }
+}
+
+fn spawn_mock_lease_api(
+    store: Arc<Mutex<MockLeaseStore>>,
+    stall_after_renewal: Option<mpsc::UnboundedSender<()>>,
+    response_latency: Duration,
+) -> (Client, tokio::task::JoinHandle<()>) {
+    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let client = Client::new(mock_service, "gamja-system");
+    let task = tokio::spawn(async move {
+        let mut renewed = false;
+        while let Some((req, send)) = handle.next_request().await {
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            let body_bytes = req
+                .into_body()
+                .collect()
+                .await
+                .expect("collect mock request body")
+                .to_bytes();
+
+            if method == Method::PUT {
+                if renewed && let Some(stalled) = &stall_after_renewal {
+                    stalled.send(()).expect("record stalled renewal");
+                    // The other replica's connection can still access the Lease.
+                    pending::<()>().await;
+                }
+                renewed = true;
+            }
+            let resp = handle_lease_request(&store, &method, &path, &body_bytes);
+            if !response_latency.is_zero() {
+                let now = Instant::now();
+                if method == Method::GET {
+                    store.lock().first_delayed_read.get_or_insert(now);
+                }
+                sleep_until(now + response_latency).await;
+            }
+            send.send_response(resp);
+        }
+    });
+    (client, task)
+}
+
+fn spawn_mock_lease_api_with_latency<F>(
+    store: Arc<Mutex<MockLeaseStore>>,
+    mut response_latency: F,
+) -> (Client, tokio::task::JoinHandle<()>)
+where
+    F: FnMut(&Method, usize) -> Duration + Send + 'static,
+{
+    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let client = Client::new(mock_service, "gamja-system");
+    let task = tokio::spawn(async move {
+        let mut request_idx = 0usize;
+        while let Some((req, send)) = handle.next_request().await {
+            request_idx += 1;
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            let body_bytes = req
+                .into_body()
+                .collect()
+                .await
+                .expect("collect mock request body")
+                .to_bytes();
+
+            let resp = handle_lease_request(&store, &method, &path, &body_bytes);
+            let delay = response_latency(&method, request_idx);
+            if delay.is_zero() {
+                send.send_response(resp);
+            } else {
+                let deliver_at = Instant::now() + delay;
+                tokio::spawn(async move {
+                    sleep_until(deliver_at).await;
+                    send.send_response(resp);
+                });
+            }
+        }
+    });
+    (client, task)
+}
+
+fn handle_lease_request(
+    store: &Arc<Mutex<MockLeaseStore>>,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+) -> Response<KubeBody> {
+    let mut state = store.lock();
+    match (method, path) {
+        (
+            &Method::GET,
+            "/apis/coordination.k8s.io/v1/namespaces/gamja-system/leases/gamja-operator-leader",
+        ) => {
+            if let Some(lease) = &state.lease {
+                json_response(StatusCode::OK, lease)
+            } else {
+                k8s_status(StatusCode::NOT_FOUND, "NotFound", "lease not found")
+            }
+        }
+        (&Method::POST, "/apis/coordination.k8s.io/v1/namespaces/gamja-system/leases") => {
+            if state.lease.is_some() {
+                return k8s_status(StatusCode::CONFLICT, "AlreadyExists", "lease exists");
+            }
+            let mut lease: Lease = serde_json::from_slice(body).expect("valid Lease JSON");
+            state.version += 1;
+            lease.metadata.resource_version = Some(state.version.to_string());
+            state.lease = Some(lease.clone());
+            json_response(StatusCode::CREATED, &lease)
+        }
+        (
+            &Method::PUT,
+            "/apis/coordination.k8s.io/v1/namespaces/gamja-system/leases/gamja-operator-leader",
+        ) => {
+            let mut incoming: Lease = serde_json::from_slice(body).expect("valid Lease JSON");
+            let current_rv = state
+                .lease
+                .as_ref()
+                .and_then(|l| l.metadata.resource_version.as_deref());
+            let incoming_rv = incoming.metadata.resource_version.as_deref();
+            if current_rv != incoming_rv {
+                return k8s_status(StatusCode::CONFLICT, "Conflict", "resourceVersion mismatch");
+            }
+            state.version += 1;
+            incoming.metadata.resource_version = Some(state.version.to_string());
+            state.lease = Some(incoming.clone());
+            state.last_replace = Some(Instant::now());
+            json_response(StatusCode::OK, &incoming)
+        }
+        _ => k8s_status(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            &format!("unexpected path: {method} {path}"),
+        ),
+    }
+}
+
+fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<KubeBody> {
+    let bytes = serde_json::to_vec(value).expect("serialize JSON");
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(KubeBody::from(bytes))
+        .expect("build response")
+}
+
+fn k8s_status(status: StatusCode, reason: &str, message: &str) -> Response<KubeBody> {
+    json_response(
+        status,
+        &json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": message,
+            "reason": reason,
+            "code": status.as_u16(),
+        }),
+    )
+}
+
+struct PendingController(mpsc::UnboundedSender<bool>);
+
+struct Reconciling(mpsc::UnboundedSender<bool>);
+
+impl Drop for Reconciling {
+    fn drop(&mut self) {
+        let _ = self.0.send(false);
+    }
+}
+
+#[async_trait::async_trait]
+impl ControllerSpec for PendingController {
+    fn kind(&self) -> &'static str {
+        "PendingController"
+    }
+
+    async fn run(&self, _ctx: ControllerContext, _shutdown: watch::Receiver<bool>) -> Result<()> {
+        let _reconciling = Reconciling(self.0.clone());
+        self.0.send(true).expect("record controller start");
+        pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_election_single_leader_and_failover_within_one_lease() {
+    let store = MockLeaseStore::new();
+    let (stalled, mut renewal_stalled) = mpsc::unbounded_channel();
+    let response_latency = Duration::from_secs(1);
+    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), Some(stalled), Duration::ZERO);
+    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let config = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        lease_namespace = "gamja-system"
+        holder_identity = "replica-a"
+        bind = "127.0.0.1:0"
+        "#,
+    )
+    .expect("operator config");
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (events_a_tx, mut events_a) = mpsc::unbounded_channel();
+    let (events_b_tx, mut events_b) = mpsc::unbounded_channel();
+    let runtime_a = OperatorRuntime::with_clock(
+        client_a,
+        config.clone(),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_700_000_000_000),
+    );
+    let runtime_b = OperatorRuntime::with_clock(
+        client_b,
+        OperatorConfig {
+            holder_identity: "replica-b".to_owned(),
+            ..config
+        },
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_800_000_000_000),
+    );
+
+    let stop_a = stop_rx.clone();
+    let started = Instant::now();
+    let run_a = tokio::spawn(async move {
+        runtime_a
+            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
+            .await
+    });
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(1), events_a.recv())
+            .await
+            .expect("initial leader"),
+        Some(true)
+    );
+
+    // The follower reads the old version just before renewal, then receives it after renewal.
+    sleep_until(started + Duration::from_millis(4_900)).await;
+    let run_b = tokio::spawn(async move {
+        runtime_b
+            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
+            .await
+    });
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(11), renewal_stalled.recv())
+            .await
+            .expect("leader attempts its second renewal"),
+        Some(())
+    );
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(13), events_a.recv())
+            .await
+            .expect("stalled leader cancels in-flight reconciliation"),
+        Some(false)
+    );
+    let last_renewal = {
+        let state = store.lock();
+        assert_eq!(state.version, 2, "only the first renewal committed");
+        let last_renewal = state.last_replace.expect("renewal commit time");
+        let first_read = state.first_delayed_read.expect("follower read time");
+        assert!(first_read < last_renewal && last_renewal < first_read + response_latency);
+        last_renewal
+    };
+    assert!(
+        events_b.try_recv().is_err(),
+        "follower still honors Lease expiry"
+    );
+    assert_eq!(
+        timeout_at(last_renewal + Duration::from_secs(15), events_b.recv())
+            .await
+            .expect("failover including the delayed acquisition GET and PUT response"),
+        Some(true)
+    );
+    assert!(events_a.try_recv().is_err(), "old leader must stay stopped");
+
+    let lease = store.lock().lease.clone().expect("lease exists");
+    let spec = lease.spec.expect("lease spec");
+    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
+    assert_eq!(spec.lease_transitions, Some(1));
+
+    stop_tx.send(true).expect("shutdown");
+    for task in [run_a, run_b] {
+        timeout_at(Instant::now() + Duration::from_secs(1), task)
+            .await
+            .expect("shutdown while Kubernetes is stalled")
+            .expect("operator task")
+            .expect("operator result");
+    }
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_election_recovers_after_committed_write_times_out_past_combined_deadline() {
+    let store = MockLeaseStore::new();
+    // 1.3s GET + 1.3s committed write = 2.6s, exceeding the combined 2.5s API deadline.
+    let response_latency = Duration::from_millis(1_300);
+    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let config = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        lease_namespace = "gamja-system"
+        holder_identity = "replica-a"
+        bind = "127.0.0.1:0"
+        "#,
+    )
+    .expect("operator config");
+    let (stop_a_tx, stop_a_rx) = watch::channel(false);
+    let (stop_b_tx, stop_b_rx) = watch::channel(false);
+    let (events_a_tx, mut events_a) = mpsc::unbounded_channel();
+    let (events_b_tx, mut events_b) = mpsc::unbounded_channel();
+    let runtime_a = OperatorRuntime::with_clock(
+        client_a,
+        config.clone(),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_700_000_000_000),
+    );
+    let runtime_b = OperatorRuntime::with_clock(
+        client_b,
+        OperatorConfig {
+            holder_identity: "replica-b".to_owned(),
+            ..config
+        },
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_800_000_000_000),
+    );
+
+    let started = Instant::now();
+    let run_a = tokio::spawn(async move {
+        runtime_a
+            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a_rx)
+            .await
+    });
+
+    // Replica B starts right after replica A's initial POST commits at 1.3s, before its 2.6s response.
+    sleep_until(started + Duration::from_millis(1_500)).await;
+    assert_eq!(store.lock().version, 1, "initial create already committed");
+    let run_b = tokio::spawn(async move {
+        runtime_b
+            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_b_rx)
+            .await
+    });
+
+    // At 2.5s the combined deadline fires before the POST response arrives; replica A still has no term.
+    sleep_until(started + Duration::from_millis(2_500)).await;
+    assert!(events_a.try_recv().is_err());
+    assert!(events_b.try_recv().is_err());
+
+    // On re-read, replica A adopts its committed Lease without blindly rewriting it.
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(5), events_a.recv())
+            .await
+            .expect("replica A adopts committed create past combined deadline"),
+        Some(true)
+    );
+    assert_eq!(
+        store.lock().version,
+        1,
+        "adopting committed create must not rewrite the Lease"
+    );
+    assert!(events_b.try_recv().is_err(), "replica B stays follower");
+
+    // Replica A keeps renewing cleanly past a full lease duration without flapping.
+    sleep_until(started + Duration::from_secs(16)).await;
+    assert!(
+        events_a.try_recv().is_err(),
+        "active leader keeps reconciling without dropping leadership"
+    );
+    assert!(events_b.try_recv().is_err(), "replica B stays follower");
+    let (last_renewal, pre_failover_version) = {
+        let state = store.lock();
+        assert!(state.version >= 2, "leader renewed its Lease");
+        (
+            state.last_replace.expect("renewal commit time"),
+            state.version,
+        )
+    };
+
+    // Shut down replica A so replica B must fail over with a 1.3s GET + 1.3s PUT (> 2.5s deadline).
+    stop_a_tx.send(true).expect("shutdown replica A");
+    assert_eq!(
+        timeout_at(Instant::now() + Duration::from_secs(1), events_a.recv())
+            .await
+            .expect("replica A stops reconciling"),
+        Some(false)
+    );
+    timeout_at(Instant::now() + Duration::from_secs(1), run_a)
+        .await
+        .expect("replica A shutdown")
+        .expect("replica A task")
+        .expect("replica A result");
+
+    assert_eq!(
+        timeout_at(last_renewal + Duration::from_secs(15), events_b.recv())
+            .await
+            .expect("replica B adopts committed takeover write past combined deadline"),
+        Some(true)
+    );
+    let (version, lease) = {
+        let state = store.lock();
+        (state.version, state.lease.clone().expect("lease exists"))
+    };
+    assert_eq!(
+        version,
+        pre_failover_version + 1,
+        "adopting committed takeover must not rewrite the Lease"
+    );
+    let spec = lease.spec.expect("lease spec");
+    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
+    assert_eq!(spec.lease_transitions, Some(1));
+
+    stop_b_tx.send(true).expect("shutdown replica B");
+    timeout_at(Instant::now() + Duration::from_secs(1), run_b)
+        .await
+        .expect("replica B shutdown")
+        .expect("replica B task")
+        .expect("replica B result");
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader() {
+    let store = MockLeaseStore::new();
+    // Replica A's GET (1.3s) + POST (1.3s) commits v1 past the 2.5s deadline, then its
+    // subsequent GETs time out past the local fencing deadline (8.8s) before recovering at 10s.
+    let (client_a, task_a) = spawn_mock_lease_api_with_latency(store.clone(), |method, idx| {
+        if idx <= 2 {
+            Duration::from_millis(1_300)
+        } else if *method == Method::GET && idx <= 5 {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let (client_b, task_b) =
+        spawn_mock_lease_api_with_latency(store.clone(), |_, _| Duration::ZERO);
+    let config = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        lease_namespace = "gamja-system"
+        holder_identity = "replica-a"
+        bind = "127.0.0.1:0"
+        "#,
+    )
+    .expect("operator config");
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (events_a_tx, mut events_a) = mpsc::unbounded_channel();
+    let (events_b_tx, mut events_b) = mpsc::unbounded_channel();
+    let runtime_a = OperatorRuntime::with_clock(
+        client_a,
+        config.clone(),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_700_000_000_000),
+    );
+    let runtime_b = OperatorRuntime::with_clock(
+        client_b,
+        OperatorConfig {
+            holder_identity: "replica-b".to_owned(),
+            ..config
+        },
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_800_000_000_000),
+    );
+
+    let stop_a = stop_rx.clone();
+    let started = Instant::now();
+    let run_a = tokio::spawn(async move {
+        runtime_a
+            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
+            .await
+    });
+
+    sleep_until(started + Duration::from_millis(1_500)).await;
+    assert_eq!(store.lock().version, 1, "replica A committed v1");
+    let run_b = tokio::spawn(async move {
+        runtime_b
+            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
+            .await
+    });
+
+    // At 10.0s replica A reads its own unadoptable v1 (past 8.8s deadline) and must not renew it.
+    sleep_until(started + Duration::from_secs(11)).await;
+    assert_eq!(
+        store.lock().version,
+        1,
+        "replica A must not extend an unadoptable Lease with no active local leader"
+    );
+    assert!(events_a.try_recv().is_err());
+
+    // Replica B observes v1 expire at 11.5s and takes over cleanly.
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(13), events_b.recv())
+            .await
+            .expect("replica B takes over unextended Lease"),
+        Some(true)
+    );
+    assert!(events_a.try_recv().is_err(), "replica A never reconciled");
+
+    let lease = store.lock().lease.clone().expect("lease exists");
+    let spec = lease.spec.expect("lease spec");
+    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
+    assert_eq!(spec.lease_transitions, Some(1));
+    assert_eq!(store.lock().version, 2);
+
+    stop_tx.send(true).expect("shutdown");
+    for task in [run_a, run_b] {
+        timeout_at(Instant::now() + Duration::from_secs(1), task)
+            .await
+            .expect("shutdown")
+            .expect("operator task")
+            .expect("operator result");
+    }
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test]
+async fn token_request_targets_gamja_stack_with_audience_and_maps_errors() {
+    #[derive(Clone)]
+    struct RecordedTokenRequest {
+        path: String,
+        audiences: Vec<String>,
+        expiration_seconds: Option<i64>,
+    }
+
+    let recorded: Arc<Mutex<Vec<RecordedTokenRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = recorded.clone();
+    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let kube_client = Client::new(mock_service, "gamja-system");
+
+    let api_task = tokio::spawn(async move {
+        while let Some((req, send)) = handle.next_request().await {
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            let body_bytes = req
+                .into_body()
+                .collect()
+                .await
+                .expect("read body")
+                .to_bytes();
+
+            assert_eq!(method, Method::POST);
+            let parsed: TokenRequest = serde_json::from_slice(&body_bytes).expect("TokenRequest");
+            recorded_srv.lock().push(RecordedTokenRequest {
+                path: path.clone(),
+                audiences: parsed.spec.audiences.clone(),
+                expiration_seconds: parsed.spec.expiration_seconds,
+            });
+
+            if path.contains("/namespaces/missing-sa/") {
+                send.send_response(k8s_status(
+                    StatusCode::NOT_FOUND,
+                    "NotFound",
+                    "serviceaccounts \"gamja-stack\" not found",
+                ));
+            } else if path.contains("/namespaces/untrusted-ns/") {
+                send.send_response(k8s_status(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden",
+                    "cannot create resource serviceaccounts/token",
+                ));
+            } else {
+                let mut reply = parsed;
+                reply.status = Some(TokenRequestStatus {
+                    token: "mock-projected-token".to_owned(),
+                    expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                        k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                    ),
+                });
+                send.send_response(json_response(StatusCode::CREATED, &reply));
+            }
+        }
+    });
+
+    // Local stub STS server returning 403 AccessDenied so TokenRequest succeeds first and we can
+    // inspect the exact TokenRequest payload sent to Kubernetes.
+    let sts_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub STS");
+    let sts_endpoint = format!("http://{}", sts_listener.local_addr().expect("addr"));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sts_task = tokio::spawn(serve_api_http(
+        sts_listener,
+        None,
+        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
+        stop_rx,
+        |_req, _| async move {
+            Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(header::CONTENT_TYPE, "text/xml")
+                .body(Full::new(Bytes::from_static(
+                    b"<ErrorResponse><Error><Code>AccessDenied</Code><Message>denied</Message></Error></ErrorResponse>",
+                )))
+                .expect("resp")
+        },
+    ));
+
+    let clock = FakeClock::new_ms(1_700_000_000_000);
+    let creds = NamespaceCredentials::with_clock(
+        kube_client,
+        HttpClient::new(HttpClientConfig::default()).expect("http client"),
+        sts_endpoint,
+        "custom-gamja-sts",
+        clock.clone(),
+    );
+
+    // 1. Valid namespace sends TokenRequest strictly for SA `gamja-stack` with configured audience.
+    let err = creds
+        .credentials_for("tenant-a", "arn:gamja:iam::acme:role/Stack")
+        .await
+        .expect_err("stub STS denies");
+    assert!(matches!(err, IdentityError::Denied { .. }), "{err:?}");
+
+    // Both callers queue behind the same Kubernetes request for each denial.
+    const ROLE: &str = "arn:gamja:iam::acme:role/Stack";
+    for (namespace, expected) in [
+        (
+            "missing-sa",
+            IdentityError::MissingServiceAccount {
+                namespace: "missing-sa".to_owned(),
+                service_account: OPERATOR_SERVICE_ACCOUNT.to_owned(),
+            },
+        ),
+        (
+            "untrusted-ns",
+            IdentityError::NamespaceNotEnrolled {
+                namespace: "untrusted-ns".to_owned(),
+            },
+        ),
+    ] {
+        let (first, second) = tokio::join!(
+            creds.credentials_for(namespace, ROLE),
+            creds.credentials_for(namespace, ROLE),
+        );
+        assert_eq!(first.expect_err("TokenRequest denied"), expected);
+        assert_eq!(second.expect_err("shared TokenRequest denial"), expected);
+    }
+
+    // Verify all TokenRequests targeted SA `gamja-stack` with audience `custom-gamja-sts` and 15m expiry.
+    let seen = recorded.lock().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[0].path,
+        format!("/api/v1/namespaces/tenant-a/serviceaccounts/{OPERATOR_SERVICE_ACCOUNT}/token")
+    );
+    for req in &seen {
+        assert!(
+            req.path.ends_with(&format!(
+                "/serviceaccounts/{OPERATOR_SERVICE_ACCOUNT}/token"
+            )),
+            "unexpected path: {}",
+            req.path
+        );
+        assert_eq!(req.audiences, vec!["custom-gamja-sts".to_owned()]);
+        assert_eq!(req.expiration_seconds, Some(TOKEN_EXPIRATION_SECONDS));
+    }
+
+    // 4. Cached providers are evicted after 1 hour idle.
+    assert_eq!(creds.cached_len(), 3);
+    clock.advance_secs(IDLE_EVICTION_SECS - 1);
+    assert_eq!(creds.evict_idle(), 0);
+    clock.advance_secs(1);
+    assert_eq!(creds.evict_idle(), 3);
+    assert_eq!(creds.cached_len(), 0);
+
+    let _ = stop_tx.send(true);
+    let _ = sts_task.await;
+    api_task.abort();
+}
+
+#[tokio::test]
+async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust() -> Result<()> {
+    // 1. Start a local Ed25519 OIDC discovery + JWKS endpoint representing Kubernetes' OIDC issuer.
+    let signing_key = SigningKey::from_bytes(&[0x37u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let x_b64 = URL_SAFE_NO_PAD.encode(verifying_key.as_bytes());
+    let jwks_json = json!({
+        "keys": [{
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": "k8s-key-1",
+            "alg": "EdDSA",
+            "use": "sig",
+            "x": x_b64,
+        }]
+    });
+    let der = signing_key.to_pkcs8_der().expect("pkcs8 der");
+    let encoding_key = jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes());
+
+    let jwks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let jwks_addr = jwks_listener.local_addr()?;
+    let issuer = format!("http://{jwks_addr}");
+    let (jwks_stop, jwks_stopping) = watch::channel(false);
+    let iss_for_oidc = issuer.clone();
+    let jwks_for_oidc = jwks_json.clone();
+    let jwks_task = tokio::spawn(serve_api_http(
+        jwks_listener,
+        None,
+        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
+        jwks_stopping,
+        move |req, _| {
+            let iss = iss_for_oidc.clone();
+            let jwks = jwks_for_oidc.clone();
+            async move {
+                let body = match req.uri().path() {
+                    "/.well-known/openid-configuration" => json!({
+                        "issuer": iss,
+                        "authorization_endpoint": format!("{iss}/authorize"),
+                        "token_endpoint": format!("{iss}/token"),
+                        "jwks_uri": format!("{iss}/openid/v1/jwks"),
+                        "code_challenge_methods_supported": ["S256"],
+                    }),
+                    "/openid/v1/jwks" => jwks,
+                    _ => json!({}),
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(body.to_string())))
+                    .expect("oidc resp")
+            }
+        },
+    ));
+
+    // 2. Open an in-process IdVaultService trusting the mock K8s OIDC issuer.
+    let mem = Arc::new(MemTable::default());
+    let ids = ensure_vault_tables(mem.as_ref(), mem.as_ref())?;
+    let table_port: Arc<dyn TablePort> = Arc::clone(&mem) as Arc<dyn TablePort>;
+    let platform_tables = PlatformTableClient::new(
+        Arc::clone(&table_port),
+        Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>,
+    );
+    let mut auth_cfg = AuthConfig::new("http://127.0.0.1:8084")?;
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.authz.security_max_staleness_secs = 3600;
+    let mut oidc = OidcConfig::new(&issuer, "gamja-sts");
+    oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
+    auth_cfg.providers.oidc = Some(oidc);
+    let authority = Authority::new(platform_tables, auth_cfg).await?;
+    let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x22u8; 32]));
+    let svc = IdVaultService::new(
+        VaultStore::new(table_port, ids),
+        authority,
+        unseal,
+        IdVaultConfig {
+            issuer: "https://id.gamja.test".to_owned(),
+            region: "us-east-1".to_owned(),
+            admin_token: Some("adm-tok".to_owned().into()),
+            allow_loopback_webhooks: true,
+            ..IdVaultConfig::default()
+        },
+        Some(Arc::new(InMemoryMailSender::default())),
+    );
+    svc.bootstrap_auto_unseal()?;
+
+    let root = ActorAuthority::root();
+    svc.authority.authz_store().upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "acme".to_owned(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    svc.authority.authz_store().upsert_policy(
+        &root,
+        UpsertPolicyInput {
+            namespace: "acme".to_owned(),
+            name: "stack-rw".to_owned(),
+            description: None,
+            policy_json: json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["s3:*"],
+                    "Resource": "*"
+                }]
+            })
+            .to_string(),
+        },
+    )?;
+    for (role_name, allowed_ns) in [("TenantARole", "tenant-a"), ("TenantBRole", "tenant-b")] {
+        svc.authority.authz_store().upsert_role(
+            &root,
+            UpsertRoleInput {
+                namespace: "acme".to_owned(),
+                name: role_name.to_owned(),
+                description: None,
+                trust_policy_json: json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Principal": "*",
+                        "Action": "sts:AssumeRoleWithWebIdentity",
+                        "Condition": {
+                            "StringEquals": {
+                                "gamja:sub": format!("system:serviceaccount:{allowed_ns}:gamja-stack")
+                            }
+                        }
+                    }]
+                })
+                .to_string(),
+                attached_policies: vec!["stack-rw".to_owned()],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+    }
+    svc.authority.sync_authz_epoch()?;
+
+    // 3. Serve the in-process IdVaultService over loopback HTTP for WebIdentityProvider.
+    let sts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let sts_endpoint = format!("http://{}", sts_listener.local_addr()?);
+    let (sts_stop, sts_stopping) = watch::channel(false);
+    let sts_svc = svc.clone();
+    let sts_task = tokio::spawn(serve_api_http(
+        sts_listener,
+        None,
+        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
+        sts_stopping,
+        move |req, peer| {
+            let svc = sts_svc.clone();
+            async move {
+                id_vault::http::handle_hyper_request(svc, req, peer.map(|a| a.ip()), None).await
+            }
+        },
+    ));
+
+    // 4. Mock Kubernetes API server that mints a real EdDSA JWT for the requested namespace's SA.
+    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let kube_client = Client::new(mock_service, "gamja-system");
+    let issuer_for_k8s = issuer.clone();
+    let k8s_task = tokio::spawn(async move {
+        while let Some((req, send)) = handle.next_request().await {
+            let path = req.uri().path().to_owned();
+            let ns = path
+                .strip_prefix("/api/v1/namespaces/")
+                .and_then(|rest| rest.split('/').next())
+                .expect("namespace segment");
+            let body_bytes = req.into_body().collect().await.expect("body").to_bytes();
+            let mut token_req: TokenRequest =
+                serde_json::from_slice(&body_bytes).expect("TokenRequest");
+            let aud = token_req
+                .spec
+                .audiences
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+            header.kid = Some("k8s-key-1".to_owned());
+            let now = now_secs();
+            let claims = json!({
+                "iss": issuer_for_k8s,
+                "sub": format!("system:serviceaccount:{ns}:{OPERATOR_SERVICE_ACCOUNT}"),
+                "aud": aud,
+                "iat": now,
+                "exp": now + 900,
+            });
+            let jwt = jsonwebtoken::encode(&header, &claims, &encoding_key).expect("sign jwt");
+            token_req.status = Some(TokenRequestStatus {
+                token: jwt,
+                expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::from_second(
+                        i64::try_from(now + 900).unwrap_or(i64::MAX),
+                    )
+                    .expect("ts"),
+                ),
+            });
+            send.send_response(json_response(StatusCode::CREATED, &token_req));
+        }
+    });
+
+    // 5. Allowed namespace receives valid ASIA... session credentials; mismatched namespace is denied.
+    let creds = NamespaceCredentials::new(
+        kube_client,
+        HttpClient::new(HttpClientConfig::default())?,
+        sts_endpoint,
+        "gamja-sts",
+    );
+
+    let session = creds
+        .credentials_for("tenant-a", "arn:gamja:iam::acme:role/TenantARole")
+        .await
+        .expect("allowed namespace must receive STS session credentials");
+    assert!(
+        session.access_key_id.starts_with("ASIA"),
+        "expected ASIA temporary key, got {}",
+        session.access_key_id
+    );
+    assert!(session.session_token.is_some());
+
+    let denied = creds
+        .credentials_for("tenant-a", "arn:gamja:iam::acme:role/TenantBRole")
+        .await
+        .expect_err("role trusting another namespace must be denied");
+    assert!(
+        matches!(denied, IdentityError::Denied { .. }),
+        "expected IdentityError::Denied, got {denied:?}"
+    );
+
+    let _ = sts_stop.send(true);
+    let _ = jwks_stop.send(true);
+    let _ = sts_task.await;
+    let _ = jwks_task.await;
+    k8s_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
+    let cfg = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        region = "us-east-1"
+        sts_audience = "gamja-sts"
+        "#,
+    )?;
+    assert_eq!(cfg.resync_interval_s, 300);
+    assert_eq!(cfg.max_concurrent_reconciles, 8);
+    assert_eq!(cfg.lease_name, "gamja-operator-leader");
+    assert_eq!(cfg.lease_duration_s, 15);
+    assert_eq!(cfg.renew_period_s, 5);
+    for seed in 0..32u64 {
+        let d = cfg.jittered_resync_interval(seed);
+        assert!(d >= Duration::from_secs(270) && d <= Duration::from_secs(330));
+    }
+
+    for endpoint in [
+        "https://sts.gamja.example.com:8443/",
+        "https://sts.gamja.example.com:65535",
+        "http://127.1.2.3:8443",
+        "http://[::1]:8443/",
+    ] {
+        OperatorConfig::from_toml_str(&format!("gamja_endpoint = {endpoint:?}"))?;
+    }
+    for endpoint in [
+        "",
+        "http://gamja.example.com",
+        "http://localhost",
+        "http://127.0.0.1.example.com",
+        "https://",
+        "https://sts.gamja.example.com/sts",
+        "https://sts.gamja.example.com/?q=1",
+        "https://sts.gamja.example.com/#fragment",
+        "https://user@sts.gamja.example.com",
+        "https://sts.gamja.example.com:0",
+        "https://sts.gamja.example.com:65536",
+    ] {
+        assert!(
+            OperatorConfig::from_toml_str(&format!("gamja_endpoint = {endpoint:?}")).is_err(),
+            "{endpoint:?} must fail startup config validation"
+        );
+    }
+    assert!(
+        OperatorConfig::from_toml_str(
+            r#"
+            gamja_endpoint = "https://gamja.example.com"
+            lease_duration_s = 10
+            renew_period_s = 10
+            "#
+        )
+        .is_err()
+    );
+
+    // Verify /healthz, /readyz, and /metrics (with reconcile_total and reconcile_duration_seconds).
+    let metrics = Arc::new(OperatorMetrics::new());
+    let server = OperatorHttpServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        metrics.clone(),
+    )
+    .await?;
+    let base = format!("http://{}", server.addr());
+    let http = HttpClient::new(HttpClientConfig::default())?;
+
+    let health = http
+        .send(HttpRequest::get(format!("{base}/healthz")))
+        .await?;
+    assert_eq!(health.status, StatusCode::OK);
+
+    let not_ready = http
+        .send(HttpRequest::get(format!("{base}/readyz")))
+        .await?;
+    assert_eq!(not_ready.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    metrics.set_ready(true);
+    metrics.set_leader(true);
+    metrics.record_reconcile("GamjaStack", "ok", Duration::from_millis(42));
+
+    let ready = http
+        .send(HttpRequest::get(format!("{base}/readyz")))
+        .await?;
+    assert_eq!(ready.status, StatusCode::OK);
+
+    let prom = http
+        .send(HttpRequest::get(format!("{base}/metrics")))
+        .await?;
+    assert_eq!(prom.status, StatusCode::OK);
+    let text = String::from_utf8(prom.body.to_vec()).expect("utf8 metrics");
+    assert!(text.contains("reconcile_total{kind=\"GamjaStack\",result=\"ok\"} 1"));
+    assert!(text.contains("reconcile_duration_seconds_bucket{kind=\"GamjaStack\",le=\"0.05\"} 1"));
+    assert!(text.contains("reconcile_duration_seconds_count{kind=\"GamjaStack\"} 1"));
+    assert!(text.contains("gamja_operator_leader 1"));
+
+    server.shutdown().await;
+    let _ = now_ms();
+    Ok(())
+}

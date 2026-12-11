@@ -88,6 +88,8 @@ fn any_eq_ignore_ascii_case(candidate: &str, patterns: &[&str]) -> bool {
 }
 
 /// Single UTF-8-safe text chunk produced by the Auto-RAG chunker.
+///
+/// The half-open byte range in the original source selects exactly `text`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextChunk {
     pub index: usize,
@@ -266,7 +268,62 @@ pub fn chunk_text(
 
 #[cfg(test)]
 mod tests {
-    use super::ContentFormat;
+    use super::{ContentFormat, chunk_text};
+
+    #[test]
+    fn padded_chunk_offsets_match_returned_text() {
+        let expected = "café 한";
+        for (leading, trailing) in [
+            (" \t", "\r\n"),
+            ("\u{2003}", "\u{00a0}"),
+            (" \u{2003}", "\u{00a0}\t"),
+            ("", "\u{00a0}"),
+            ("\u{2003}", ""),
+            ("", ""),
+        ] {
+            let source = format!("{leading}{expected}{trailing}");
+            let chunks = chunk_text(&source, ContentFormat::PlainText, 16, 0);
+            assert_eq!(chunks.len(), 1);
+            let chunk = &chunks[0];
+            assert_eq!(chunk.text, expected);
+            let start = leading.len();
+            let end = start + expected.len();
+            assert_eq!(
+                (chunk.byte_start, chunk.byte_end),
+                (start, end),
+                "{source:?}"
+            );
+            assert_eq!(&source[chunk.byte_start..chunk.byte_end], chunk.text);
+        }
+    }
+
+    #[test]
+    fn separate_chunk_offsets_are_absolute_after_trimming() {
+        let first = "café 한";
+        let second = "東京";
+        let leading = "\t";
+        let between = "\u{2003}\n\n\u{00a0} ";
+        let source = format!("{leading}{first}{between}{second}\t");
+        let chunks = chunk_text(&source, ContentFormat::PlainText, 2, 0);
+        assert_eq!(chunks.len(), 2);
+        let second_start = leading.len() + first.len() + between.len();
+        for (chunk, (start, expected)) in chunks
+            .iter()
+            .zip([(leading.len(), first), (second_start, second)])
+        {
+            assert_eq!(chunk.text, expected);
+            assert_eq!(
+                (chunk.byte_start, chunk.byte_end),
+                (start, start + expected.len())
+            );
+            assert_eq!(&source[chunk.byte_start..chunk.byte_end], chunk.text);
+        }
+    }
+
+    #[test]
+    fn whitespace_only_input_produces_no_chunk() {
+        assert!(chunk_text(" \t\u{2003}\u{00a0}\n", ContentFormat::PlainText, 16, 0).is_empty());
+    }
 
     #[test]
     fn detect_content_format_is_case_insensitive_for_mime_and_extensions() {
