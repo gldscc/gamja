@@ -115,8 +115,10 @@ fn every_resource_and_variant_round_trips_with_rust_defaults() {
     let spec = decode(full());
     let valid = validate(&spec).unwrap();
     let round_trip = parse_toml(&to_toml(&spec)).unwrap();
-    assert_eq!(round_trip, spec);
-    assert_eq!(digest(&validate(&round_trip).unwrap()), digest(&valid));
+    let round_trip_valid = validate(&round_trip).unwrap();
+    assert_eq!(round_trip_valid, valid);
+    assert_eq!(digest(&round_trip_valid), digest(&valid));
+    assert_eq!(to_toml(&round_trip), to_toml(&spec));
     assert_eq!(spec.rdb["database"].deletion_policy, DeletionPolicy::Retain);
     assert_eq!(spec.kv["cache"].deletion_policy, DeletionPolicy::Retain);
     assert_eq!(spec.queues["work"].deletion_policy, DeletionPolicy::Delete);
@@ -385,8 +387,9 @@ fn kubernetes_refs_parse_but_cannot_cross_engine_boundary() {
         let mut spec = full();
         *spec.pointer_mut(path).unwrap() = secret;
         let spec = decode(spec);
-        assert_eq!(parse_toml(&to_toml(&spec)).unwrap(), spec);
         let valid = validate(&spec).unwrap();
+        let round_trip = parse_toml(&to_toml(&spec)).unwrap();
+        assert_eq!(validate(&round_trip).unwrap(), valid);
         let err = ResolvedStackSpec::try_from(valid).unwrap_err();
         assert_eq!(err.kind, SpecErrorKind::UnresolvedSecret);
         assert_eq!(err.path, path);
@@ -480,6 +483,107 @@ fn duplicate_s3_event_set_ignores_event_order() {
         SpecErrorKind::DuplicateTrigger,
         "/triggers/z-object/source",
     );
+}
+
+#[test]
+fn duplicate_trigger_rejects_differing_starting_positions_and_physical_aliases() {
+    // Same table stream and function with differing startingPosition share one
+    // (sourceArn, function) mapping identity and must be rejected.
+    let mut spec = value();
+    spec["triggers"]["z-trim"] = json!({
+        "function": "ingest",
+        "source": {
+            "tableStream": {
+                "table": "orders",
+                "startingPosition": "trimHorizon"
+            }
+        }
+    });
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::DuplicateTrigger,
+        "/triggers/z-trim/source",
+    );
+
+    // Distinct logical aliases resolving to the same physical table and function
+    // names also collide on mapping identity.
+    let mut spec = value();
+    spec["tables"]["orders-alias"] = spec["tables"]["orders"].clone();
+    spec["tables"]["orders-alias"]["name"] = json!("orders");
+    spec["functions"]["ingest-alias"] = spec["functions"]["ingest"].clone();
+    spec["functions"]["ingest-alias"]["name"] = json!("ingest");
+    spec["triggers"]["z-alias"] = json!({
+        "function": "ingest-alias",
+        "source": {
+            "tableStream": {
+                "table": "orders-alias",
+                "startingPosition": "trimHorizon"
+            }
+        }
+    });
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::DuplicateTrigger,
+        "/triggers/z-alias/source",
+    );
+
+    // Distinct logical SQS queue aliases with the same physical queue name collide.
+    let mut spec = full();
+    spec["queues"]["work-alias"] = spec["queues"]["work"].clone();
+    spec["triggers"]["z-work-alias"] = json!({
+        "function": "consumer",
+        "source": { "sqs": { "queue": "work-alias" } }
+    });
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::DuplicateTrigger,
+        "/triggers/z-work-alias/source",
+    );
+}
+
+#[test]
+fn toml_string_policies_preserve_containing_field_pointers() {
+    let raw = format!(
+        r#"{SHOP}
+[buckets.assets]
+autoIndex = {{ enabled = true }}
+policy = '{{"Statement":{{"Resource":"ref:bucket.missing"}}}}'
+
+[iam.policies]
+reader = '{{"Statement":[{{"Resource":"ref:unknown.x"}}]}}'
+
+[iam.policies.inline]
+Statement = [{{ Resource = "ref:bucket.missing" }}]
+
+[iam.roles.doc]
+trust = {{ document = '{{"Statement":{{"Resource":"ref:bucket.missing"}}}}' }}
+"#
+    );
+    // Replace the original [buckets.assets] header from SHOP to avoid duplicate TOML table.
+    let raw = raw.replacen("[buckets.assets]\nautoIndex = { enabled = true }\n", "", 1);
+    let parsed = parse_toml(&raw).unwrap();
+    let found = validate(&parsed).unwrap_err();
+    assert_error(
+        &found,
+        SpecErrorKind::UnresolvedReference,
+        "/buckets/assets/policy",
+    );
+    assert_error(
+        &found,
+        SpecErrorKind::UnresolvedReference,
+        "/iam/policies/reader",
+    );
+    assert_error(
+        &found,
+        SpecErrorKind::UnresolvedReference,
+        "/iam/roles/doc/trust/document",
+    );
+    assert_error(
+        &found,
+        SpecErrorKind::UnresolvedReference,
+        "/iam/policies/inline/Statement/0/Resource",
+    );
+    assert_eq!(found.len(), 4);
 }
 
 #[test]

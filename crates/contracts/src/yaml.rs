@@ -6,6 +6,8 @@ use serde_json::{Map, Number, Value};
 
 const MAX_YAML_LINES: usize = 8_192;
 const MAX_YAML_DEPTH: usize = 32;
+/// YAML 1.2.2 §8.2.2 limits implicit mapping keys to 1024 Unicode characters.
+const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
 
 /// Parse either JSON or standard declarative YAML into [`serde_json::Value`].
 pub fn parse_json_or_yaml(raw: &str) -> Result<Value> {
@@ -140,7 +142,7 @@ fn parse_sequence(
             } else {
                 items.push(Value::Null);
             }
-        } else if let Some((k, v_opt)) = split_key_value(rest) {
+        } else if let Some((k, v_opt)) = split_key_value(rest)? {
             let item_indent = base_indent + 2;
             let mut map = Map::new();
             let (first_val, mut next_idx) =
@@ -150,7 +152,7 @@ fn parse_sequence(
                 && lines[next_idx].indent >= item_indent
                 && !is_seq_item(&lines[next_idx].text)
             {
-                let (sub_k, sub_v_opt) = split_key_value(&lines[next_idx].text)
+                let (sub_k, sub_v_opt) = split_key_value(&lines[next_idx].text)?
                     .ok_or_else(|| Error::InvalidArgument("expected YAML mapping key".into()))?;
                 let (sub_val, after_sub) = parse_key_rhs(
                     lines,
@@ -180,11 +182,31 @@ fn parse_mapping(
 ) -> Result<(Value, usize)> {
     let mut map = Map::new();
     while idx < lines.len() && lines[idx].indent == base_indent && !is_seq_item(&lines[idx].text) {
-        let (key, val_opt) = split_key_value(&lines[idx].text)
-            .ok_or_else(|| Error::InvalidArgument("expected YAML 'key: value' entry".into()))?;
-        let (val, next_idx) = parse_key_rhs(lines, idx, base_indent, val_opt, depth + 1)?;
-        map.insert(key, val);
-        idx = next_idx;
+        if let Some(rest) = lines[idx].text.strip_prefix("? ") {
+            let key = unquote_key(rest.trim()).ok_or_else(|| {
+                Error::InvalidArgument("invalid YAML explicit mapping key".into())
+            })?;
+            let next = idx + 1;
+            if next < lines.len()
+                && lines[next].indent == base_indent
+                && (lines[next].text == ":" || lines[next].text.starts_with(": "))
+            {
+                let after = lines[next].text.strip_prefix(':').unwrap_or("").trim();
+                let val_opt = (!after.is_empty()).then_some(after);
+                let (val, after_val) = parse_key_rhs(lines, next, base_indent, val_opt, depth + 1)?;
+                map.insert(key, val);
+                idx = after_val;
+            } else {
+                map.insert(key, Value::Null);
+                idx = next;
+            }
+        } else {
+            let (key, val_opt) = split_key_value(&lines[idx].text)?
+                .ok_or_else(|| Error::InvalidArgument("expected YAML 'key: value' entry".into()))?;
+            let (val, next_idx) = parse_key_rhs(lines, idx, base_indent, val_opt, depth + 1)?;
+            map.insert(key, val);
+            idx = next_idx;
+        }
     }
     Ok((Value::Object(map), idx))
 }
@@ -234,7 +256,7 @@ fn parse_key_rhs(
     }
 }
 
-fn split_key_value(line: &str) -> Option<(String, Option<&str>)> {
+fn split_key_value(line: &str) -> Result<Option<(String, Option<&str>)>> {
     let bytes = line.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -256,13 +278,20 @@ fn split_key_value(line: &str) -> Option<(String, Option<&str>)> {
             let after = &line[i + 1..];
             if after.is_empty() || after.starts_with(' ') {
                 let raw_key = line[..i].trim();
-                let key = unquote_key(raw_key)?;
+                if raw_key.chars().count() > MAX_IMPLICIT_KEY_CHARS {
+                    return Err(Error::InvalidArgument(
+                        "YAML implicit mapping key exceeds 1024 characters".into(),
+                    ));
+                }
+                let Some(key) = unquote_key(raw_key) else {
+                    return Ok(None);
+                };
                 let rhs = after.trim();
-                return Some((key, (!rhs.is_empty()).then_some(rhs)));
+                return Ok(Some((key, (!rhs.is_empty()).then_some(rhs))));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn unquote_key(raw: &str) -> Option<String> {
@@ -343,10 +372,22 @@ fn emit_node(value: &Value, indent: usize, out: &mut String) {
         Value::Object(map) if !map.is_empty() => {
             let mut keys: Vec<_> = map.keys().collect();
             keys.sort_unstable();
+            let mut encoded_key = String::new();
             for key in keys {
-                out.push_str(&padding);
-                emit_quoted(key, out);
-                out.push(':');
+                encoded_key.clear();
+                emit_quoted(key, &mut encoded_key);
+                if encoded_key.chars().count() > MAX_IMPLICIT_KEY_CHARS {
+                    out.push_str(&padding);
+                    out.push_str("? ");
+                    out.push_str(&encoded_key);
+                    out.push('\n');
+                    out.push_str(&padding);
+                    out.push(':');
+                } else {
+                    out.push_str(&padding);
+                    out.push_str(&encoded_key);
+                    out.push(':');
+                }
                 emit_after_indicator(&map[key], indent, out);
             }
         }
@@ -435,5 +476,45 @@ mod emitter_tests {
             "\"line\": \"a\\u0085b\\u2028c\\u2029d\\u007f\"\n"
         );
         assert_eq!(parse_json_or_yaml(&emit_yaml(&unicode)).unwrap(), unicode);
+    }
+
+    #[test]
+    fn emits_explicit_keys_above_yaml_implicit_key_limit() {
+        let exact_implicit = "a".repeat(MAX_IMPLICIT_KEY_CHARS - 2);
+        let over_by_one = "b".repeat(MAX_IMPLICIT_KEY_CHARS - 1);
+        // 171 ASCII control chars encode as `\u0001` (6 chars each) + 2 quotes = 1028 > 1024.
+        let heavily_escaped = "\u{0001}".repeat(171);
+        // 400 multi-byte chars exceed 1024 UTF-8 bytes (1202) but are 402 Unicode chars <= 1024.
+        let multibyte_implicit = "한".repeat(400);
+        // 1023 multi-byte chars are 1025 Unicode chars > 1024.
+        let multibyte_explicit = "한".repeat(MAX_IMPLICIT_KEY_CHARS - 1);
+
+        let mut nested = Map::new();
+        nested.insert(over_by_one.clone(), json!({"inner": [1, {"k": "v"}]}));
+        nested.insert(exact_implicit.clone(), json!("at-limit"));
+        nested.insert(heavily_escaped.clone(), json!([]));
+        nested.insert(multibyte_implicit.clone(), json!({}));
+        nested.insert(multibyte_explicit.clone(), json!(null));
+        let doc = json!({
+            "nested": Value::Object(nested),
+            "seq": [{ over_by_one.clone(): "in-seq" }],
+        });
+
+        let yaml = emit_yaml(&doc);
+        // Boundary: 1024 encoded chars stays implicit; 1025 encoded chars becomes explicit.
+        assert!(yaml.contains(&format!("  \"{exact_implicit}\": \"at-limit\"\n")));
+        assert!(yaml.contains(&format!("  ? \"{over_by_one}\"\n  :\n    \"inner\":\n")));
+        assert!(yaml.contains(&format!("  \"{multibyte_implicit}\": {{}}\n")));
+        assert!(yaml.contains(&format!("  ? \"{multibyte_explicit}\"\n  : null\n")));
+        let escaped_key = format!("\"{}\"", "\\u0001".repeat(171));
+        assert!(yaml.contains(&format!("  ? {escaped_key}\n  : []\n")));
+        assert!(yaml.contains(&format!("    ? \"{over_by_one}\"\n    : \"in-seq\"\n")));
+
+        // Deterministic ordering and round-trip through conforming YAML parser.
+        assert_eq!(parse_json_or_yaml(&yaml).unwrap(), doc);
+
+        // Conforming parser rejects >1024-char implicit keys.
+        let invalid_implicit = format!("\"{over_by_one}\": \"v\"\n");
+        assert!(parse_json_or_yaml(&invalid_implicit).is_err());
     }
 }

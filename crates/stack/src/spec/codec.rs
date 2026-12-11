@@ -14,22 +14,20 @@ pub fn parse_toml(input: &str) -> Result<StackSpec, SpecError> {
             "stack TOML exceeds 1 MiB",
         ));
     }
-    let mut spec = toml::from_str(input).map_err(|error| {
+    toml::from_str(input).map_err(|error| {
         let message = if let Some(span) = error.span() {
             format!("invalid stack TOML at bytes {}..{}", span.start, span.end)
         } else {
             "invalid stack TOML".to_owned()
         };
         SpecError::new("", SpecErrorKind::Parse, message)
-    })?;
-    canonicalize_policies(&mut spec);
-    Ok(spec)
+    })
 }
 
 /// Encode the canonical stack wire form. IAM documents use the existing JSON
 /// string representation in TOML because JSON values (e.g. null) do not all
 /// have a native TOML encoding. Both inline and JSON-string input normalize to
-/// the same policy object; no new policy grammar is introduced.
+/// the same policy object upon validation; no new policy grammar is introduced.
 pub fn to_toml(spec: &StackSpec) -> String {
     let mut wire = spec.clone();
     canonicalize_policies(&mut wire);

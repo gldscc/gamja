@@ -13,7 +13,7 @@ use contracts::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeMap, fmt, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeSet, fmt, sync::LazyLock};
 
 pub const MAX_RESOURCES: usize = 500;
 
@@ -355,7 +355,7 @@ impl Validator {
             }
             self.function_secrets(function, &path);
         }
-        let mut seen = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         for (name, trigger) in &spec.triggers {
             let path = self.resource("/triggers", name);
             self.name(name, trigger.name.as_deref(), &path, |v| {
@@ -392,17 +392,16 @@ impl Validator {
                 ),
                 TriggerSource::Schedule { .. } => {}
             }
-            // Event subscriptions are sets; permutation and duplicate event
-            // names must not create a second mapping for the same source.
-            let mut normalized_source = trigger.source.clone();
-            if let TriggerSource::S3 { events, .. } = &mut normalized_source {
-                events.sort_unstable();
-                events.dedup();
-            }
-            if seen
-                .insert((normalized_source, &trigger.function), name)
-                .is_some()
-            {
+            // Deduplicate by actual event-source mapping identity (physical
+            // source/target names, excluding non-identifying source config such
+            // as table-stream starting position). Event subscriptions are sets.
+            let physical_function = spec
+                .functions
+                .get(&trigger.function)
+                .and_then(|f| f.name.as_deref())
+                .unwrap_or(&trigger.function);
+            let source_identity = trigger_source_identity(spec, &trigger.source);
+            if !seen.insert((source_identity, physical_function)) {
                 self.error(
                     &source_path,
                     SpecErrorKind::DuplicateTrigger,
@@ -469,6 +468,70 @@ impl Validator {
         for (name, secret) in &spec.outputs.export_secrets {
             self.secret(secret, &pointer("/outputs/exportSecrets", name));
         }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TriggerIdentity<'a> {
+    Sqs {
+        queue: &'a str,
+    },
+    S3 {
+        bucket: &'a str,
+        events: Vec<&'a str>,
+        prefix: Option<&'a str>,
+        suffix: Option<&'a str>,
+    },
+    TableStream {
+        table: &'a str,
+    },
+    Schedule {
+        expression: &'a str,
+    },
+}
+
+fn trigger_source_identity<'a>(
+    spec: &'a StackSpec,
+    source: &'a TriggerSource,
+) -> TriggerIdentity<'a> {
+    match source {
+        TriggerSource::Sqs { queue } => TriggerIdentity::Sqs {
+            queue: spec
+                .queues
+                .get(queue)
+                .and_then(|q| q.name.as_deref())
+                .unwrap_or(queue),
+        },
+        TriggerSource::S3 {
+            bucket,
+            events,
+            prefix,
+            suffix,
+        } => {
+            let mut normalized_events: Vec<&str> = events.iter().map(String::as_str).collect();
+            normalized_events.sort_unstable();
+            normalized_events.dedup();
+            TriggerIdentity::S3 {
+                bucket: spec
+                    .buckets
+                    .get(bucket)
+                    .and_then(|b| b.name.as_deref())
+                    .unwrap_or(bucket),
+                events: normalized_events,
+                prefix: prefix.as_deref(),
+                suffix: suffix.as_deref(),
+            }
+        }
+        TriggerSource::TableStream { table, .. } => TriggerIdentity::TableStream {
+            table: spec
+                .tables
+                .get(table)
+                .and_then(|t| t.name.as_deref())
+                .unwrap_or(table),
+        },
+        TriggerSource::Schedule { expression } => TriggerIdentity::Schedule {
+            expression: expression.as_str(),
+        },
     }
 }
 
