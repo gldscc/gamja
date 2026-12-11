@@ -56,26 +56,30 @@ export function VectorResultsTable({
               }
             />
           ) : (
-            pagedHits.rows.map((hit, idx) => (
-              <TableRow key={`${pagedHits.window.start + idx}`}>
-                <TableCell className="tabular-nums">
-                  #{pagedHits.window.start + idx + 1}
-                </TableCell>
-                <TableCell className="font-code">{formatTableKey(hit.key)}</TableCell>
-                <TableCell className="tabular-nums">
-                  {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}
-                </TableCell>
-                <TableCell className="tabular-nums">
-                  {hit.dense_rank != null ? `#${number(hit.dense_rank)}` : '-'}
-                </TableCell>
-                <TableCell className="tabular-nums">
-                  {hit.sparse_rank != null ? `#${number(hit.sparse_rank)}` : '-'}
-                </TableCell>
-                <TableCell className="max-w-xs truncate font-code text-xs text-muted">
-                  {formatItemPreview(hit.item)}
-                </TableCell>
-              </TableRow>
-            ))
+            pagedHits.rows.map((hit, idx) => {
+              const denseRank = 'dense_rank' in hit ? hit.dense_rank : null;
+              const sparseRank = 'sparse_rank' in hit ? hit.sparse_rank : null;
+              return (
+                <TableRow key={`${pagedHits.window.start + idx}`}>
+                  <TableCell className="tabular-nums">
+                    #{pagedHits.window.start + idx + 1}
+                  </TableCell>
+                  <TableCell className="font-code">{formatTableKey(hit.key)}</TableCell>
+                  <TableCell className="tabular-nums">
+                    {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}
+                  </TableCell>
+                  <TableCell className="tabular-nums">
+                    {denseRank != null ? `#${number(denseRank)}` : '-'}
+                  </TableCell>
+                  <TableCell className="tabular-nums">
+                    {sparseRank != null ? `#${number(sparseRank)}` : '-'}
+                  </TableCell>
+                  <TableCell className="max-w-xs truncate font-code text-xs text-muted">
+                    {formatItemPreview(hit.item)}
+                  </TableCell>
+                </TableRow>
+              );
+            })
           )}
         </TableBody>
       </Table>

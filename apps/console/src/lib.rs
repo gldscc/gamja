@@ -90,6 +90,7 @@ pub mod wire {
         TableClusterTelemetry, TableMetricsView, TableOverviewView, TablePartitionView,
         TableSecondaryIndexView, TableSparseIndexView,
     };
+    pub use crate::table_view::query::{HybridSearchResp, MultiVecSearchResp};
 }
 
 impl gateway_kit::GatewayConfig for ConsoleConfig {

@@ -755,6 +755,87 @@
     "vector_spfresh_merges_total": 2,
     "vector_rabitq4_fastscan_queries_total": 4100
   },
+  "hybrid_search_response": {
+    "table": "docs_rag",
+    "table_id": 42,
+    "items": [
+      {
+        "key": {
+          "pk": {
+            "String": "doc#1"
+          },
+          "sk": {
+            "Number": "1"
+          }
+        },
+        "item": {
+          "doc_id": {
+            "S": "doc#1"
+          },
+          "title": {
+            "S": "NVMe Latency"
+          }
+        },
+        "score": 0.9375,
+        "dense_rank": 1,
+        "sparse_rank": 2
+      },
+      {
+        "key": {
+          "pk": {
+            "String": "doc#2"
+          },
+          "sk": null
+        },
+        "item": null,
+        "score": 0.5,
+        "dense_rank": null,
+        "sparse_rank": null
+      }
+    ],
+    "plan": {
+      "execution_path": "HybridRrf",
+      "estimated_candidates": 64,
+      "selectivity_bps": 1200
+    }
+  },
+  "multivec_search_response": {
+    "table": "docs_rag",
+    "table_id": 42,
+    "items": [
+      {
+        "key": {
+          "pk": {
+            "String": "doc#1"
+          },
+          "sk": {
+            "Number": "1"
+          }
+        },
+        "item": {
+          "doc_id": {
+            "S": "doc#1"
+          }
+        },
+        "score": 0.875
+      },
+      {
+        "key": {
+          "pk": {
+            "String": "doc#2"
+          },
+          "sk": null
+        },
+        "item": null,
+        "score": 0.625
+      }
+    ],
+    "plan": {
+      "execution_path": "MultiVectorMaxSim",
+      "estimated_candidates": 32,
+      "selectivity_bps": 500
+    }
+  },
   "cluster_telemetry_summary": {
     "captured_at_ms": 1794582000000,
     "window": "one_min",
