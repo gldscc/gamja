@@ -9,7 +9,7 @@ use super::{
 use crate::auto_rag::{
     chunker::{self, ContentFormat},
     diff::{self, SourceChunk},
-    schema::{ResolvedRagTableAttrs, SYSTEM_CHUNK_HASH_ATTR, resolve_table_attrs},
+    schema::{ChunkHashProof, ResolvedRagTableAttrs, resolve_table_attrs},
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
@@ -227,17 +227,11 @@ impl ResolvedRagTableAttrs {
         (self.writes_body() && attr == self.body_attr)
             || self.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
     }
-
-    fn has_independent_chunk_hash_attr(&self) -> bool {
-        !self.payload_overrides("chunk_hash")
-            && self.pk_attr != "chunk_hash"
-            && self.sk_attr != "chunk_hash"
-    }
 }
 
 fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
     let writes_body = attrs.writes_body();
-    let mut keys = [""; 7];
+    let mut keys = [""; 6];
     let mut count = 0usize;
     let mut insert = |key: &'static str| {
         if !keys[..count].contains(&key) {
@@ -251,7 +245,6 @@ fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
     insert("chunk_index");
     insert("chunk_hash");
     insert("source_chunk_hash");
-    insert(SYSTEM_CHUNK_HASH_ATTR);
 
     let mut extra = 0usize;
     let dyn_keys: [Option<&str>; 4] = [
@@ -292,6 +285,9 @@ fn fast_path_matches_target(
     planned: &[PlannedChunk<'_>],
     existing_items: &[Item],
 ) -> bool {
+    if attrs.chunk_hash_proof != ChunkHashProof::Available {
+        return false;
+    }
     let Some(prev) = req.prev_record else {
         return planned.is_empty() && existing_items.is_empty();
     };
@@ -320,12 +316,7 @@ fn fast_path_matches_target(
 
     let mut seen_slots = vec![false; expected_len];
     for item in existing_items {
-        let expected_len_for_item = if item.contains_key(SYSTEM_CHUNK_HASH_ATTR) {
-            expected_attr_count
-        } else {
-            expected_attr_count - 1
-        };
-        if item.len() != expected_len_for_item {
+        if item.len() != expected_attr_count {
             return false;
         }
         let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
@@ -378,11 +369,6 @@ fn fast_path_matches_target(
         if !verify_chunk_hash(item, attrs, &expected.chunk_hash) {
             return false;
         }
-        if !attrs.payload_overrides("chunk_hash")
-            && !matches!(item.get("chunk_hash"), Some(AttributeValue::S(hash)) if hash == &*expected.chunk_hash)
-        {
-            return false;
-        }
         if !attrs.payload_overrides("source_chunk_hash")
             && !matches!(item.get("source_chunk_hash"), Some(AttributeValue::S(h)) if h == expected.source_chunk_hash)
         {
@@ -401,24 +387,15 @@ fn fast_path_matches_target(
     true
 }
 
-/// Verify that `item` carries independent hash proof for `expected_hash`.
+/// Verify that `item` carries independent `chunk_hash` proof for `expected_hash`.
 ///
-/// Post-upgrade rows carry the collision-free system-owned proof attribute; when present,
-/// it is authoritative (no fallback). Legacy rows written before the upgrade lack that
-/// attribute and are verified via their independent `chunk_hash` attribute when no schema
-/// key, body, or vector attribute collides with `"chunk_hash"`.
+/// Proof is only available when no resolved key, body, or vector attribute aliases `"chunk_hash"`.
 fn verify_chunk_hash(item: &Item, attrs: &ResolvedRagTableAttrs, expected_hash: &str) -> bool {
-    match item.get(SYSTEM_CHUNK_HASH_ATTR) {
-        Some(AttributeValue::S(hash)) => hash == expected_hash,
-        Some(_) => false,
-        None => {
-            attrs.has_independent_chunk_hash_attr()
-                && matches!(
-                    item.get("chunk_hash"),
-                    Some(AttributeValue::S(hash)) if hash == expected_hash
-                )
-        }
-    }
+    attrs.chunk_hash_proof == ChunkHashProof::Available
+        && matches!(
+            item.get("chunk_hash"),
+            Some(AttributeValue::S(hash)) if hash == expected_hash
+        )
 }
 
 type CachedBodies = HashMap<Rc<String>, Option<Rc<Vec<f32>>>>;

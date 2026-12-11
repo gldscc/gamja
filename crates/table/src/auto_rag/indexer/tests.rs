@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     auto_rag::{
-        schema::{SYSTEM_CHUNK_HASH_ATTR, resolve_table_attrs},
+        schema::{ChunkHashProof, resolve_table_attrs},
         store::idx_key,
     },
     engine::TableEngine,
@@ -15,6 +15,7 @@ use contracts::{
         PartitionDirectoryPort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
         QueryReq, QueryResp, ReturnValues, TableId, TableKey, TableMetricsSnapshot,
         TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        validate_item_with_limit,
     },
     test_support::MemTable,
 };
@@ -961,8 +962,9 @@ fn exact_match_repairs_corrupted_body_without_reusing_its_vector() -> Result<()>
             ..req
         })?;
         assert_eq!(repaired.indexed_chunks, 1, "vector_attr={vector_attr}");
+        let expected_skipped = u64::from(vector_attr != "chunk_hash");
         assert_eq!(
-            repaired.skipped_unchanged_chunks, 1,
+            repaired.skipped_unchanged_chunks, expected_skipped,
             "vector_attr={vector_attr}"
         );
         let repaired_rows = batch::query_object_items(&target, &schema, &pk)?;
@@ -971,9 +973,14 @@ fn exact_match_repairs_corrupted_body_without_reusing_its_vector() -> Result<()>
             "vector_attr={vector_attr}"
         );
         assert_eq!(repaired_rows, expected_rows, "vector_attr={vector_attr}");
+        let expected_embedded: &[&str] = if vector_attr == "chunk_hash" {
+            &["Distinct document chunk 0.", "Distinct document chunk 1."]
+        } else {
+            &["Distinct document chunk 0."]
+        };
         assert_eq!(
             embedder.take_embedded_texts(),
-            ["Distinct document chunk 0."],
+            expected_embedded,
             "vector_attr={vector_attr}"
         );
     }
@@ -1169,97 +1176,111 @@ fn exact_match_repairs_corrupted_attributes_and_empty_doc_stale_rows() -> Result
 }
 
 #[test]
-fn deletion_reuses_cached_vector_when_vector_attr_is_chunk_hash() -> Result<()> {
+fn resolve_table_attrs_reports_chunk_hash_proof_availability() -> Result<()> {
     let policy = recovery_policy(Some(4))?;
-    let mut schema = default_rag_table_schema(TableId(911), &policy)?;
-    schema.vector_indexes[0].vector_attr = "chunk_hash".into();
-    let target = PartialAckTarget::with_schema(&schema, None)?;
-    let chunks = exact_chunks(2);
-    let req = exact_chunk_request(&policy, &chunks);
-    let pk = object_partition_key(req.bucket, req.object_key);
-    let cdc = FastCdcParams::default();
-    let embedder = CountingDenseEmbedder::new(4);
-
-    let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
-    assert_eq!(fresh.indexed_chunks, 2);
-    assert_eq!(embedder.take_embedded_texts().len(), 2);
-    let initial_rows = batch::query_object_items(&target, &schema, &pk)?;
-    assert_eq!(initial_rows.len(), 2);
-    assert!(initial_rows.iter().all(|row| {
-        matches!(row.get("body"), Some(AttributeValue::S(_)))
-            && matches!(row.get("chunk_hash"), Some(AttributeValue::V(_)))
-    }));
-
-    // Deleting the last source chunk must reuse chunk 0's cached vector without calling
-    // the embedding provider and delete the obsolete chunk#1 row.
-    let deleted =
-        AutoRagIndexer::new(&target, &NoopEmbedder, cdc).index_object(IndexObjectRequest {
-            exact_source_chunks: Some(&chunks[..1]),
-            prev_record: Some(&fresh.record),
-            ..req
-        })?;
-    assert_eq!(deleted.indexed_chunks, 0);
-    assert_eq!(deleted.skipped_unchanged_chunks, 1);
+    let base = default_rag_table_schema(TableId(911), &policy)?;
     assert_eq!(
-        deleted.record.chunk_item_keys,
-        vec![fresh.record.chunk_item_keys[0].clone()]
+        resolve_table_attrs(&base, &policy)?.chunk_hash_proof,
+        ChunkHashProof::Available
     );
-    assert_eq!(
-        batch::query_object_items(&target, &schema, &pk)?,
-        vec![initial_rows[0].clone()]
-    );
-    Ok(())
-}
 
-#[test]
-fn resolve_table_attrs_allows_legacy_attr_and_rejects_system_proof_attr() -> Result<()> {
-    let policy = recovery_policy(Some(4))?;
-    let base = default_rag_table_schema(TableId(912), &policy)?;
-
-    // Existing custom schemas naming `_gamja.autorag.chunk_hash` remain valid and indexable.
     let mut custom = base.clone();
-    custom.vector_indexes[0].vector_attr = "_gamja.autorag.chunk_hash".into();
+    custom.vector_indexes[0].vector_attr = "custom_vec".into();
     custom.validate()?;
-    let resolved = resolve_table_attrs(&custom, &policy)?;
     assert_eq!(
-        resolved.vec_attr_dim,
-        Some(("_gamja.autorag.chunk_hash".to_owned(), 4))
+        resolve_table_attrs(&custom, &policy)?.chunk_hash_proof,
+        ChunkHashProof::Available
     );
 
-    // No valid schema can ever name the collision-free system proof attribute (> 255 bytes).
     for mutate in [
-        |s: &mut TableSchema| s.key_schema.partition_key.name = SYSTEM_CHUNK_HASH_ATTR.into(),
+        |s: &mut TableSchema| s.key_schema.partition_key.name = "chunk_hash".into(),
         |s: &mut TableSchema| {
-            s.key_schema.sort_key.as_mut().unwrap().name = SYSTEM_CHUNK_HASH_ATTR.into();
+            if let Some(sk) = s.key_schema.sort_key.as_mut() {
+                sk.name = "chunk_hash".into();
+            }
         },
-        |s: &mut TableSchema| s.sparse_indexes[0].attribute = SYSTEM_CHUNK_HASH_ATTR.into(),
-        |s: &mut TableSchema| s.vector_indexes[0].vector_attr = SYSTEM_CHUNK_HASH_ATTR.into(),
+        |s: &mut TableSchema| s.sparse_indexes[0].attribute = "chunk_hash".into(),
+        |s: &mut TableSchema| s.vector_indexes[0].vector_attr = "chunk_hash".into(),
     ] {
         let mut schema = base.clone();
         mutate(&mut schema);
-        assert!(matches!(
-            schema.validate(),
-            Err(model::Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            resolve_table_attrs(&schema, &policy),
-            Err(model::Error::InvalidArgument(_))
-        ));
+        schema.validate()?;
+        assert_eq!(
+            resolve_table_attrs(&schema, &policy)?.chunk_hash_proof,
+            ChunkHashProof::Unavailable
+        );
     }
     Ok(())
 }
 
 #[test]
-fn upgrade_preserves_verified_legacy_rows_and_custom_vector_attr() -> Result<()> {
+fn custom_schema_with_body_attr_chunk_hash_takes_full_path_and_indexes_correctly() -> Result<()> {
     let cdc = FastCdcParams::default();
     let chunks = exact_chunks(2);
 
-    // Both default hybrid tables ("emb") and existing custom schemas whose vector_attr is
-    // "_gamja.autorag.chunk_hash" must preserve verified pre-upgrade rows without re-embedding.
-    for (table_id, vector_attr) in [(913, "emb"), (914, "_gamja.autorag.chunk_hash")] {
+    // Sparse-only custom schema where the body attribute is named `chunk_hash`.
+    {
+        let policy = recovery_policy(None)?;
+        let mut schema = default_rag_table_schema(TableId(912), &policy)?;
+        schema.sparse_indexes[0].attribute = "chunk_hash".into();
+        schema.validate()?;
+        assert_eq!(
+            resolve_table_attrs(&schema, &policy)?.chunk_hash_proof,
+            ChunkHashProof::Unavailable
+        );
+
+        let target = PartialAckTarget::with_schema(&schema, None)?;
+        let req = exact_chunk_request(&policy, &chunks);
+        let pk = object_partition_key(req.bucket, req.object_key);
+        let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, cdc);
+
+        let fresh = indexer.index_object(req)?;
+        assert_eq!(fresh.indexed_chunks, 2);
+        let rows = batch::query_object_items(&target, &schema, &pk)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].get("chunk_hash"),
+            Some(&AttributeValue::S("Distinct document chunk 0.".into()))
+        );
+        assert_eq!(
+            rows[1].get("chunk_hash"),
+            Some(&AttributeValue::S("Distinct document chunk 1.".into()))
+        );
+
+        // Re-indexing skips the exact-match fast path (proof unavailable) and runs the full path.
+        let reindexed = indexer.index_object(IndexObjectRequest {
+            prev_record: Some(&fresh.record),
+            ..req
+        })?;
+        assert_eq!(reindexed.indexed_chunks, 0);
+        assert_eq!(reindexed.skipped_unchanged_chunks, 0);
+        assert_eq!(batch::query_object_items(&target, &schema, &pk)?, rows);
+
+        // Deleting a row is repaired cleanly on the full path.
+        target.table.delete_item(&DeleteItemReq {
+            table_id: schema.id,
+            key: TableKey {
+                pk: KeyScalar::String(pk.clone()),
+                sk: Some(KeyScalar::String(chunk_sort_key(1))),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        let repaired = indexer.index_object(IndexObjectRequest {
+            prev_record: Some(&fresh.record),
+            ..req
+        })?;
+        assert_eq!(repaired.indexed_chunks, 1);
+        assert_eq!(repaired.skipped_unchanged_chunks, 0);
+        assert_eq!(batch::query_object_items(&target, &schema, &pk)?, rows);
+    }
+
+    // Hybrid custom schema where the body attribute is named `chunk_hash`: proof is unavailable,
+    // so unchanged re-index skips the fast path and re-embeds rather than trusting unverified rows.
+    {
         let policy = recovery_policy(Some(4))?;
-        let mut schema = default_rag_table_schema(TableId(table_id), &policy)?;
-        schema.vector_indexes[0].vector_attr = vector_attr.into();
+        let mut schema = default_rag_table_schema(TableId(913), &policy)?;
+        schema.sparse_indexes[0].attribute = "chunk_hash".into();
         schema.validate()?;
         let target = PartialAckTarget::with_schema(&schema, None)?;
         let req = exact_chunk_request(&policy, &chunks);
@@ -1267,156 +1288,170 @@ fn upgrade_preserves_verified_legacy_rows_and_custom_vector_attr() -> Result<()>
         let embedder = CountingDenseEmbedder::new(4);
 
         let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
-        assert_eq!(fresh.indexed_chunks, 2, "vector_attr={vector_attr}");
-        let seeded_rows = batch::query_object_items(&target, &schema, &pk)?;
-        let expected_vec0 = seeded_rows[0][vector_attr].clone();
+        assert_eq!(fresh.indexed_chunks, 2);
+        assert_eq!(embedder.take_embedded_texts().len(), 2);
 
-        // Simulate pre-upgrade rows by stripping the system proof attribute from every row.
-        for mut row in seeded_rows {
-            assert!(row.remove(SYSTEM_CHUNK_HASH_ATTR).is_some());
-            target.table.put_item(&PutItemReq {
-                table_id: schema.id,
-                item: row,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
-        }
+        let err = AutoRagIndexer::new(&target, &NoopEmbedder, cdc)
+            .index_object(IndexObjectRequest {
+                prev_record: Some(&fresh.record),
+                ..req
+            })
+            .unwrap_err();
+        assert!(matches!(err, model::Error::InvalidArgument(_)));
 
-        // Unchanged re-index must succeed on the fast path with NoopEmbedder and zero writes.
-        let writes_before = target.batch_sizes.lock().len();
-        let unchanged =
-            AutoRagIndexer::new(&target, &NoopEmbedder, cdc).index_object(IndexObjectRequest {
+        let reindexed =
+            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
                 prev_record: Some(&fresh.record),
                 ..req
             })?;
-        assert_eq!(unchanged.indexed_chunks, 0, "vector_attr={vector_attr}");
-        assert_eq!(
-            unchanged.skipped_unchanged_chunks, 2,
-            "vector_attr={vector_attr}"
-        );
-        assert_eq!(
-            target.batch_sizes.lock().len(),
-            writes_before,
-            "vector_attr={vector_attr}"
-        );
+        assert_eq!(reindexed.indexed_chunks, 0);
+        assert_eq!(reindexed.skipped_unchanged_chunks, 0);
+        assert_eq!(embedder.take_embedded_texts().len(), 2);
 
-        // Deletion-only edit must reuse chunk 0's verified legacy vector with NoopEmbedder,
-        // delete chunk#1, and backfill the system proof attribute onto chunk#0.
         let deleted =
-            AutoRagIndexer::new(&target, &NoopEmbedder, cdc).index_object(IndexObjectRequest {
+            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
+                exact_source_chunks: Some(&chunks[..1]),
+                prev_record: Some(&reindexed.record),
+                ..req
+            })?;
+        assert_eq!(deleted.indexed_chunks, 0);
+        assert_eq!(deleted.skipped_unchanged_chunks, 0);
+        assert_eq!(embedder.take_embedded_texts().len(), 1);
+        assert_eq!(batch::query_object_items(&target, &schema, &pk)?.len(), 1);
+    }
+
+    // Custom schema with `vector_attr == "chunk_hash"` also skips the fast path and re-embeds.
+    {
+        let policy = recovery_policy(Some(4))?;
+        let mut schema = default_rag_table_schema(TableId(914), &policy)?;
+        schema.vector_indexes[0].vector_attr = "chunk_hash".into();
+        schema.validate()?;
+        let target = PartialAckTarget::with_schema(&schema, None)?;
+        let req = exact_chunk_request(&policy, &chunks);
+        let pk = object_partition_key(req.bucket, req.object_key);
+        let embedder = CountingDenseEmbedder::new(4);
+
+        let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
+        assert_eq!(fresh.indexed_chunks, 2);
+        embedder.take_embedded_texts();
+
+        let err = AutoRagIndexer::new(&target, &NoopEmbedder, cdc)
+            .index_object(IndexObjectRequest {
+                prev_record: Some(&fresh.record),
+                ..req
+            })
+            .unwrap_err();
+        assert!(matches!(err, model::Error::InvalidArgument(_)));
+
+        let deleted =
+            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
                 exact_source_chunks: Some(&chunks[..1]),
                 prev_record: Some(&fresh.record),
                 ..req
             })?;
-        assert_eq!(
-            deleted.skipped_unchanged_chunks, 1,
-            "vector_attr={vector_attr}"
-        );
-        assert_eq!(
-            deleted.record.chunk_item_keys,
-            vec![fresh.record.chunk_item_keys[0].clone()],
-            "vector_attr={vector_attr}"
-        );
+        assert_eq!(deleted.indexed_chunks, 0);
+        assert_eq!(deleted.skipped_unchanged_chunks, 0);
+        assert_eq!(embedder.take_embedded_texts().len(), 1);
         let remaining = batch::query_object_items(&target, &schema, &pk)?;
-        assert_eq!(remaining.len(), 1, "vector_attr={vector_attr}");
-        assert_eq!(
-            remaining[0][vector_attr], expected_vec0,
-            "vector_attr={vector_attr}"
-        );
-        assert!(
-            matches!(
-                remaining[0].get(SYSTEM_CHUNK_HASH_ATTR),
-                Some(AttributeValue::S(_))
-            ),
-            "vector_attr={vector_attr}"
-        );
+        assert_eq!(remaining.len(), 1);
+        assert!(matches!(
+            remaining[0].get("chunk_hash"),
+            Some(AttributeValue::V(_))
+        ));
     }
 
-    // Legacy rows whose identity cannot be verified must still be rejected:
-    // 1. Default hybrid row missing/mismatched chunk_hash without system proof.
-    {
-        let policy = recovery_policy(Some(4))?;
-        let schema = default_rag_table_schema(TableId(915), &policy)?;
-        let target = PartialAckTarget::with_schema(&schema, None)?;
-        let req = exact_chunk_request(&policy, &chunks);
-        let pk = object_partition_key(req.bucket, req.object_key);
-        let embedder = CountingDenseEmbedder::new(4);
+    Ok(())
+}
 
-        let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
-        embedder.take_embedded_texts();
-        let rows = batch::query_object_items(&target, &schema, &pk)?;
+#[test]
+fn near_limit_exact_source_chunk_indexes_and_repairs_through_user_batch_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let group = Group::create_image(dir.path().join("near-limit.img"), 16 << 20)?;
+    let store = Arc::new(Store::new(group, Limits::default())?);
+    let engine = TableEngine::new_for_test(store);
+    let policy = test_policy()?;
+    let schema = ensure_rag_table(&engine, TableId(915), &policy)?;
 
-        let mut unverified = rows[0].clone();
-        unverified.remove(SYSTEM_CHUNK_HASH_ATTR);
-        unverified.insert("chunk_hash".into(), AttributeValue::S("mismatched".into()));
-        target.table.put_item(&PutItemReq {
-            table_id: schema.id,
-            item: unverified,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
+    let bucket = "docs";
+    let object_key = "near-limit.txt";
+    let pk = object_partition_key(bucket, object_key);
+    let non_body_bytes = "pk".len()
+        + pk.len()
+        + "sk".len()
+        + chunk_sort_key(0).len()
+        + "bucket".len()
+        + bucket.len()
+        + "object_key".len()
+        + object_key.len()
+        + "policy_id".len()
+        + policy.policy_id.len()
+        + "chunk_index".len()
+        + "0".len()
+        + "chunk_hash".len()
+        + 64
+        + "source_chunk_hash".len()
+        + 64
+        + "body".len();
+    let target_row_bytes = 409_500usize;
+    let body_bytes = target_row_bytes - non_body_bytes;
+    let spaces = body_bytes - "alpha".len() - "omega".len();
+    let chunk_text = format!("alpha{}omega", " ".repeat(spaces));
+    assert_eq!(chunk_text.len(), body_bytes);
 
-        let err = AutoRagIndexer::new(&target, &NoopEmbedder, cdc)
-            .index_object(IndexObjectRequest {
-                prev_record: Some(&fresh.record),
-                ..req
-            })
-            .unwrap_err();
-        assert!(matches!(err, model::Error::InvalidArgument(_)));
+    let exact_chunks = [chunk_text.into_bytes()];
+    let req = IndexObjectRequest {
+        policy: &policy,
+        bucket,
+        object_key,
+        etag: Some("etag-near-limit"),
+        content_type: Some("text/plain"),
+        payload: &[],
+        exact_source_chunks: Some(&exact_chunks),
+        prev_record: None,
+        now_ms: 1_700_000_001_000,
+    };
+    let indexer = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::default());
 
-        let repaired =
-            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
-                prev_record: Some(&fresh.record),
-                ..req
-            })?;
-        assert_eq!(repaired.indexed_chunks, 1);
-        assert_eq!(repaired.skipped_unchanged_chunks, 1);
-        assert_eq!(
-            embedder.take_embedded_texts(),
-            ["Distinct document chunk 0."]
-        );
-    }
+    let fresh = indexer.index_object(req)?;
+    assert_eq!(fresh.indexed_chunks, 1);
+    assert_eq!(fresh.skipped_unchanged_chunks, 0);
 
-    // 2. Custom schema with vector_attr == "chunk_hash" lacking system proof has no independent
-    //    hash evidence and must be rejected until backfilled.
-    {
-        let policy = recovery_policy(Some(4))?;
-        let mut schema = default_rag_table_schema(TableId(916), &policy)?;
-        schema.vector_indexes[0].vector_attr = "chunk_hash".into();
-        let target = PartialAckTarget::with_schema(&schema, None)?;
-        let req = exact_chunk_request(&policy, &chunks);
-        let pk = object_partition_key(req.bucket, req.object_key);
-        let embedder = CountingDenseEmbedder::new(4);
+    let rows = batch::query_object_items(&engine, &schema, &pk)?;
+    assert_eq!(rows.len(), 1);
+    validate_item_with_limit(&rows[0], target_row_bytes)?;
+    assert!(validate_item_with_limit(&rows[0], target_row_bytes - 1).is_err());
 
-        let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
-        embedder.take_embedded_texts();
-        for mut row in batch::query_object_items(&target, &schema, &pk)? {
-            assert!(row.remove(SYSTEM_CHUNK_HASH_ATTR).is_some());
-            target.table.put_item(&PutItemReq {
-                table_id: schema.id,
-                item: row,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
-        }
+    // Unchanged re-index hits the exact-match fast path without rewriting the near-limit row.
+    let unchanged = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&fresh.record),
+        now_ms: 1_700_000_002_000,
+        ..req
+    })?;
+    assert_eq!(unchanged.indexed_chunks, 0);
+    assert_eq!(unchanged.skipped_unchanged_chunks, 1);
 
-        let err = AutoRagIndexer::new(&target, &NoopEmbedder, cdc)
-            .index_object(IndexObjectRequest {
-                prev_record: Some(&fresh.record),
-                ..req
-            })
-            .unwrap_err();
-        assert!(matches!(err, model::Error::InvalidArgument(_)));
+    // Delete the row and verify repair succeeds through TableEngine's user-table batch path.
+    engine.delete_item(&DeleteItemReq {
+        table_id: schema.id,
+        key: TableKey {
+            pk: KeyScalar::String(pk.clone()),
+            sk: Some(KeyScalar::String(chunk_sort_key(0))),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert!(batch::query_object_items(&engine, &schema, &pk)?.is_empty());
 
-        let backfilled =
-            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
-                prev_record: Some(&fresh.record),
-                ..req
-            })?;
-        assert_eq!(backfilled.indexed_chunks, 2);
-        assert_eq!(backfilled.skipped_unchanged_chunks, 0);
-        assert_eq!(embedder.take_embedded_texts().len(), 2);
-    }
+    let repaired = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&fresh.record),
+        now_ms: 1_700_000_003_000,
+        ..req
+    })?;
+    assert_eq!(repaired.indexed_chunks, 1);
+    assert_eq!(repaired.skipped_unchanged_chunks, 0);
 
+    let restored = batch::query_object_items(&engine, &schema, &pk)?;
+    assert_eq!(restored, rows);
+    validate_item_with_limit(&restored[0], target_row_bytes)?;
     Ok(())
 }
