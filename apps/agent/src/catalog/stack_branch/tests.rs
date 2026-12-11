@@ -98,17 +98,20 @@ struct K4Parts {
 }
 
 struct K4Fixture {
-    _dir: tempfile::TempDir,
+    parts: Option<K4Parts>,
     root: std::path::PathBuf,
     clock: Arc<FakeClock>,
-    workers: Option<crate::lifecycle::ApprovalWorkers>,
-    router: Arc<MicroStoreRouter>,
-    catalog: Arc<Catalog>,
-    table_router: Arc<MicroStoreTableRouter>,
-    branch_router: Arc<MicroStoreBranchRouter>,
-    objects: Arc<BranchObjectRouter>,
-    slab: Arc<dyn SlabPort>,
-    stack: Arc<StackBranchService>,
+    _dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for K4Fixture {
+    type Target = K4Parts;
+
+    fn deref(&self) -> &Self::Target {
+        self.parts
+            .as_ref()
+            .expect("K4Fixture parts must be initialized")
+    }
 }
 
 impl K4Fixture {
@@ -118,17 +121,10 @@ impl K4Fixture {
         let clock = FakeClock::new(start_ms);
         let parts = Self::open_at(&root, Arc::clone(&clock), None);
         Self {
-            _dir: dir,
+            parts: Some(parts),
             root,
             clock,
-            workers: Some(parts.workers),
-            router: parts.router,
-            catalog: parts.catalog,
-            table_router: parts.table_router,
-            branch_router: parts.branch_router,
-            objects: parts.objects,
-            slab: parts.slab,
-            stack: parts.stack,
+            _dir: dir,
         }
     }
 
@@ -229,29 +225,26 @@ impl K4Fixture {
     fn reopen_clean(&mut self) {
         let root = self.root.clone();
         let clock = Arc::clone(&self.clock);
-        // Shut down approval workers & drop old storage handles before reopening on-disk images.
-        self.workers = None;
-        let dummy_dir = tempfile::tempdir().unwrap();
-        let dummy = Self::open_at(dummy_dir.path(), Arc::clone(&clock), None);
-        self.stack = dummy.stack;
-        self.objects = dummy.objects;
-        self.branch_router = dummy.branch_router;
-        self.table_router = dummy.table_router;
-        self.catalog = dummy.catalog;
-        self.router = dummy.router;
-        self.slab = dummy.slab;
-        drop(dummy.workers);
-        drop(dummy_dir);
+        // Shut down approval workers & drop every pre-crash storage owner before reopening
+        // on-disk images, matching a freshly restarted process.
+        if let Some(mut parts) = self.parts.take() {
+            let slab_weak = Arc::downgrade(&parts.slab);
+            let router_weak = Arc::downgrade(&parts.router);
+            let table_router_weak = Arc::downgrade(&parts.table_router);
+            let _ = parts.workers.shutdown();
+            drop(parts);
+            assert!(
+                slab_weak.strong_count() == 0
+                    && router_weak.strong_count() == 0
+                    && table_router_weak.strong_count() == 0,
+                "reopen_clean requires all pre-crash handles to be dropped (slab={}, router={}, table_router={})",
+                slab_weak.strong_count(),
+                router_weak.strong_count(),
+                table_router_weak.strong_count(),
+            );
+        }
 
-        let parts = Self::open_at(&root, clock, None);
-        self.workers = Some(parts.workers);
-        self.router = parts.router;
-        self.catalog = parts.catalog;
-        self.table_router = parts.table_router;
-        self.branch_router = parts.branch_router;
-        self.objects = parts.objects;
-        self.slab = parts.slab;
-        self.stack = parts.stack;
+        self.parts = Some(Self::open_at(&root, clock, None));
     }
 
     fn create_bucket(&self, name: &str) -> DatasetId {
@@ -816,11 +809,10 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         .iter()
         .find(|m| m.service == MemberService::Table)
         .unwrap();
-    let tbl_rt = fx
+    let leak = fx
         .table_router
         .engine_for_table(orders_after_reopen)
-        .unwrap();
-    let leak = tbl_rt
+        .unwrap()
         .get_item_branch(
             &GetItemReq {
                 table_id: orders_after_reopen,
