@@ -207,9 +207,15 @@ describe('lib/format.ts SSOT formatters', () => {
 
       expect(formatUsageBytes(-1)).toBe(MISSING_VALUE);
       expect(formatUsageBytes(null)).toBe(MISSING_VALUE);
+      expect(formatUsageBytes(null, true)).toBe(MISSING_VALUE);
+      expect(formatUsageBytes(0, true)).toBe('>= 0 B');
       expect(formatUsageBytes(1024, false)).toBe('1.0 KiB');
       expect(formatUsageCount(-1)).toBe(MISSING_VALUE);
+      expect(formatUsageCount(null, true)).toBe(MISSING_VALUE);
       expect(formatUsageCount(undefined)).toBe(MISSING_VALUE);
+      expect(formatUsageCount(undefined, true)).toBe(MISSING_VALUE);
+      expect(formatUsageCount(0, false)).toBe('0');
+      expect(formatUsageCount(0, true)).toBe('>= 0');
       expect(formatUsageCount(42, false)).toBe('42');
 
       expect(timeLabel(1_700_000_000_000)).toMatch(/^\d{2}:\d{2}$/);

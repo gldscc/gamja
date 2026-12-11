@@ -1,5 +1,5 @@
 import { Card, CardContent } from '@/components/ui/card';
-import { byteText, formatUsageBytes, number } from '@/lib/format';
+import { byteText, formatUsageBytes, formatUsageCount } from '@/lib/format';
 import type { BucketQuotaIlmSummary, UserUsageResponse } from '@/lib/types';
 import { t } from '@/lib/i18n';
 
@@ -15,8 +15,16 @@ export function BucketMetricsCards({
   bucketSummary,
 }: BucketMetricsCardsProps) {
   const bucketSpace = usage?.spaces.find((s) => s.kind === 'bucket' && s.name === selectedBucket);
-  const effectiveUsedBytes = bucketSummary?.used_bytes ?? bucketSpace?.logical_bytes ?? null;
-  const effectiveObjCount = bucketSummary?.object_count ?? bucketSpace?.item_count ?? null;
+  const hasSummaryUsedBytes = bucketSummary?.used_bytes != null;
+  const effectiveUsedBytes = hasSummaryUsedBytes
+    ? bucketSummary.used_bytes
+    : (bucketSpace?.logical_bytes ?? null);
+  const usedBytesTruncated = hasSummaryUsedBytes ? false : Boolean(bucketSpace?.truncated);
+  const hasSummaryObjCount = bucketSummary?.object_count != null;
+  const effectiveObjCount = hasSummaryObjCount
+    ? bucketSummary.object_count
+    : (bucketSpace?.item_count ?? null);
+  const objCountTruncated = hasSummaryObjCount ? false : Boolean(bucketSpace?.truncated);
   const ilmRules = bucketSummary?.ilm_rules ?? [];
 
   return (
@@ -25,7 +33,7 @@ export function BucketMetricsCards({
         <CardContent className="p-3.5">
           <div className="text-2xs font-medium text-muted">{t('buckets.usage_label')}</div>
           <div className="mt-1 text-base font-semibold tabular-nums">
-            {formatUsageBytes(effectiveUsedBytes, bucketSpace?.truncated)}
+            {formatUsageBytes(effectiveUsedBytes, usedBytesTruncated)}
           </div>
         </CardContent>
       </Card>
@@ -33,7 +41,7 @@ export function BucketMetricsCards({
         <CardContent className="p-3.5">
           <div className="text-2xs font-medium text-muted">{t('user.objects')}</div>
           <div className="mt-1 text-base font-semibold tabular-nums">
-            {effectiveObjCount != null ? number(effectiveObjCount) : '-'}
+            {formatUsageCount(effectiveObjCount, objCountTruncated)}
           </div>
         </CardContent>
       </Card>
