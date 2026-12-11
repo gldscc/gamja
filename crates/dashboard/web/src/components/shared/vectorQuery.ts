@@ -9,26 +9,82 @@ export function clampTopK(raw: string): number {
   return Math.min(1024, Math.max(1, Number(raw) || 10));
 }
 
+const PREVIEW_MAX_ATTRIBUTES = 4;
+const PREVIEW_MAX_CHARS = 256;
+const PREVIEW_MAX_NAME_CHARS = 32;
+const PREVIEW_MAX_SCALAR_CHARS = 80;
+const PREVIEW_MAX_MAP_KEYS = 32;
+
+const COLLECTION_SUMMARIES = [
+  ['B', 'bytes'],
+  ['L', 'list'],
+  ['Ss', 'string set'],
+  ['Ns', 'number set'],
+  ['Bs', 'binary set'],
+  ['V', 'vec'],
+  ['SV', 'sparse'],
+  ['MV', 'mv'],
+] as const;
+
+function truncatePreviewText(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  if (limit === 0) return '';
+  // Leave room for the ellipsis without splitting a surrogate pair.
+  let end = limit - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return `${text.slice(0, end)}…`;
+}
+
+function formatScalar(val: unknown): string {
+  if (typeof val === 'string') return truncatePreviewText(val, PREVIEW_MAX_SCALAR_CHARS);
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return '-';
+}
+
+function formatMapSummary(map: object): string {
+  let count = 0;
+  // Exact counts for small maps, a lower bound for larger ones.
+  for (const key in map) {
+    if (!Object.hasOwn(map, key)) continue;
+    if (count === PREVIEW_MAX_MAP_KEYS) return `[map(${count}+)]`;
+    count++;
+  }
+  return `[map(${count})]`;
+}
+
 export function formatAttrSummary(val: unknown): string {
-  if (val == null || typeof val !== 'object') return String(val ?? '-');
+  if (val == null || typeof val !== 'object') return formatScalar(val);
   const obj = val as Record<string, unknown>;
-  if ('S' in obj) return String(obj.S);
-  if ('N' in obj) return String(obj.N);
-  if ('Bool' in obj) return String(obj.Bool);
-  if ('Ss' in obj && Array.isArray(obj.Ss)) return `[${obj.Ss.slice(0, 4).join(', ')}]`;
-  if ('V' in obj && Array.isArray(obj.V)) return `[vec(${obj.V.length})]`;
-  if ('SV' in obj && Array.isArray(obj.SV)) return `[sparse(${obj.SV.length})]`;
-  if ('MV' in obj && Array.isArray(obj.MV)) return `[mv(${obj.MV.length})]`;
-  return JSON.stringify(obj);
+  if ('S' in obj) return formatScalar(obj.S);
+  if ('N' in obj) return formatScalar(obj.N);
+  if ('Bool' in obj) return formatScalar(obj.Bool);
+  for (const [tag, label] of COLLECTION_SUMMARIES) {
+    const collection = obj[tag];
+    if (Array.isArray(collection)) return `[${label}(${collection.length})]`;
+  }
+  const map = obj.M;
+  if (map !== null && typeof map === 'object') return formatMapSummary(map);
+  return '[object]';
 }
 
 export function formatItemPreview(item: Record<string, unknown> | null | undefined): string {
   if (!item) return '-';
-  const entries = Object.entries(item)
-    .filter(([, v]) => !(v && typeof v === 'object' && ('V' in v || 'MV' in v)))
-    .slice(0, 4)
-    .map(([k, v]) => `${k}=${formatAttrSummary(v)}`);
-  return entries.length > 0 ? entries.join(' · ') : '-';
+  let preview = '';
+  let count = 0;
+  const separator = ' · ';
+  // Do not materialize entries or access values outside the visible prefix.
+  for (const key in item) {
+    if (!Object.hasOwn(item, key)) continue;
+    const prefix = count === 0 ? '' : separator;
+    const remaining = PREVIEW_MAX_CHARS - preview.length - prefix.length;
+    const entry = `${truncatePreviewText(key, PREVIEW_MAX_NAME_CHARS)}=${formatAttrSummary(item[key])}`;
+    preview += prefix + truncatePreviewText(entry, remaining);
+    if (++count === PREVIEW_MAX_ATTRIBUTES || preview.length + separator.length >= PREVIEW_MAX_CHARS) {
+      break;
+    }
+  }
+  return preview || '-';
 }
 
 // Accept decimal/scientific notation, not JavaScript-specific coercions such as
