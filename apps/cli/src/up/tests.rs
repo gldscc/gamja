@@ -701,11 +701,18 @@ fn first_up_initializes_env_issues_900s_single_use_tokens_and_never_leaks_secret
         assert!(tok.starts_with("gjt1."), "{key} must hold a gjt1 token");
     }
 
-    // Verify every issued token used TTL 900s and max_uses 1.
+    // Verify every issued token used TTL 900s and max_uses 1, and startup is staged by tier.
     let st = runner.state.lock();
     assert_eq!(st.init_calls, vec!["init-storage", "init-controller"]);
-    assert_eq!(st.up_calls.len(), 2);
-    assert_eq!(st.up_calls[0], vec!["gamja-controller"]);
+    assert_eq!(
+        st.up_calls,
+        vec![
+            vec!["gamja-controller"],
+            vec!["gamja-agent"],
+            vec!["gamja-console-user", "gamja-console-admin"],
+            vec!["gamja-gw-s3", "gamja-edge-data", "gamja-edge-control"],
+        ]
+    );
     assert_eq!(st.issue_calls.len(), 6);
     for &(_, _, ttl, max_uses) in &st.issue_calls {
         assert_eq!(ttl, 900);
@@ -4216,5 +4223,37 @@ fn round2_finding9_compose_compatible_dotenv_quotes_and_interpolation() {
             .any(|(role, id, _, _)| *role == PeerRole::GatewayS3 && id == "custom-s3-77"),
         "expected GatewayS3 join token for single-quoted node_id `custom-s3-77`, got {:?}",
         st.issue_calls
+    );
+}
+
+#[test]
+fn up_stages_agents_and_credential_authorities_before_stateless_gateways() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let runner = FakeComposeRunner::new();
+    let mut args = default_up_args(&state_dir, &repo_docker_dir());
+    args.with = vec![
+        OptionalService::IdVault,
+        OptionalService::Function,
+        OptionalService::Rdb,
+    ];
+
+    let summary = execute_up(&runner, &args).unwrap();
+    assert!(summary.all_healthy);
+    let st = runner.state.lock();
+    assert_eq!(
+        st.up_calls,
+        vec![
+            vec!["gamja-controller"],
+            vec!["gamja-agent"],
+            vec!["gamja-console-user", "gamja-console-admin", "gamja-id"],
+            vec![
+                "gamja-gw-s3",
+                "gamja-edge-data",
+                "gamja-edge-control",
+                "gamja-gw-function",
+                "gamja-gw-rdb",
+            ],
+        ]
     );
 }

@@ -24,6 +24,7 @@ pub use args::{DownArgs, StatusArgs, UpArgs};
 use bootstrap::{
     EnrollmentState, check_workload_enrollment, ensure_initialized_targets, index_project_volumes,
 };
+use contracts::controller::PeerRole;
 pub use down_status::{execute_down, execute_status};
 use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
@@ -471,10 +472,21 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
             }
         }
 
-        // 5. Start only the services that are not already running & healthy, and wait for health.
-        let names: Vec<&str> = workloads_to_start.iter().map(|s| s.service).collect();
-        runner.compose_up_wait(&ctx, &names, args.timeout_secs)?;
-        started_services.extend(names.iter().map(|s| (*s).to_owned()));
+        // 5. Start only the services that are not already running & healthy, staged by dependency
+        //    tier (storage agents -> credential authorities -> stateless gateways/edge) so
+        //    read-only gateways never race `_gamja.auth.sessions` initialization during `--wait`.
+        for tier in 0..=2u8 {
+            let names: Vec<&str> = workloads_to_start
+                .iter()
+                .filter(|s| workload_startup_tier(s.role) == tier)
+                .map(|s| s.service)
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            runner.compose_up_wait(&ctx, &names, args.timeout_secs)?;
+            started_services.extend(names.iter().map(|s| (*s).to_owned()));
+        }
     }
 
     // 6. Derive endpoints (file path only for admin password, never the secret) and return summary.
@@ -492,6 +504,17 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         tokens_issued_count,
         all_healthy: true,
     })
+}
+
+/// Ordered startup tiers for non-controller workloads so storage agents and writable credential
+/// authorities (`gamja-id`, consoles) initialize `_gamja.auth.sessions` before read-only
+/// stateless protocol gateways boot via `Authority::open_readonly`.
+const fn workload_startup_tier(role: PeerRole) -> u8 {
+    match role {
+        PeerRole::Agent => 0,
+        PeerRole::IdVault | PeerRole::Console => 1,
+        _ => 2,
+    }
 }
 
 pub(crate) fn resolve_cli_image(env_file: &EnvFile) -> String {
