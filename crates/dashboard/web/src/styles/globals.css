@@ -294,6 +294,107 @@
 }
 
 /*
+ * Bottom-right dock geometry: single static CSS authority shared by the notification
+ * stack (components/shared/notifications) and docked widgets (components/pilot).
+ * Keeps launcher, open panel, and notifications strictly non-overlapping across wide,
+ * narrow, and short viewports without inline styles (CSP `style-src 'self'`).
+ */
+:root {
+  --dock-edge: 1rem;
+  --dock-gap: 1rem;
+  --dock-launcher-height: 2.5rem;
+  --dock-panel-edge: 0.75rem;
+  --dock-panel-gap: 0.75rem;
+  --dock-panel-width: 392px;
+  --dock-panel-max-height: 560px;
+  --dock-stack-max-width: 24rem;
+  --dock-compact-notify-max-height: clamp(4.5rem, 24vh, 8.5rem);
+}
+
+.dock-launcher {
+  position: fixed;
+  right: var(--dock-edge);
+  bottom: var(--dock-edge);
+  z-index: 40;
+}
+
+.dock-launcher-trigger {
+  height: var(--dock-launcher-height);
+}
+
+.dock-panel {
+  position: fixed;
+  right: var(--dock-panel-edge);
+  bottom: var(--dock-panel-edge);
+  z-index: 40;
+  width: min(var(--dock-panel-width), calc(100vw - 2 * var(--dock-panel-edge)));
+  height: min(var(--dock-panel-max-height), calc(100vh - 2 * var(--dock-panel-edge)));
+}
+
+.dock-panel[data-dock-notifications='active'] {
+  height: min(
+    var(--dock-panel-max-height),
+    calc(
+      100vh - 2 * var(--dock-panel-edge) - var(--dock-compact-notify-max-height) -
+        var(--dock-panel-gap)
+    )
+  );
+}
+
+.dock-notifications {
+  position: fixed;
+  right: var(--dock-edge);
+  bottom: var(--dock-edge);
+  z-index: 50;
+  width: min(var(--dock-stack-max-width), calc(100vw - 2 * var(--dock-edge)));
+  max-height: calc(100vh - 2 * var(--dock-edge));
+}
+
+.dock-notifications[data-dock='launcher'] {
+  bottom: calc(var(--dock-edge) + var(--dock-launcher-height) + var(--dock-gap));
+  max-height: calc(100vh - 2 * var(--dock-edge) - var(--dock-launcher-height) - var(--dock-gap));
+}
+
+.dock-notifications[data-dock='panel'] {
+  top: var(--dock-panel-edge);
+  right: var(--dock-panel-edge);
+  bottom: auto;
+  width: min(var(--dock-panel-width), calc(100vw - 2 * var(--dock-panel-edge)));
+  max-height: var(--dock-compact-notify-max-height);
+}
+
+@media (max-height: 36rem) {
+  .dock-panel-prescriptions {
+    max-height: 4.5rem;
+  }
+
+  .dock-panel-chips {
+    max-height: 2.75rem;
+    overflow-y: auto;
+  }
+}
+
+@media (min-width: 64rem) {
+  .dock-panel[data-dock-notifications='active'] {
+    height: min(var(--dock-panel-max-height), calc(100vh - 2 * var(--dock-panel-edge)));
+  }
+
+  .dock-notifications[data-dock='panel'] {
+    top: auto;
+    right: calc(var(--dock-panel-edge) + var(--dock-panel-width) + var(--dock-panel-gap));
+    bottom: var(--dock-panel-edge);
+    width: min(
+      var(--dock-stack-max-width),
+      calc(
+        100vw - var(--dock-panel-edge) - var(--dock-panel-width) - var(--dock-panel-gap) -
+          var(--dock-edge)
+      )
+    );
+    max-height: calc(100vh - 2 * var(--dock-panel-edge));
+  }
+}
+
+/*
  * Notifications (components/shared/notifications). The progress bar's animation is the
  * countdown itself: its `animationend` dismisses the card, so hover/focus pausing the
  * animation pauses the countdown too. The duration comes from `--notify-ms` per tone.

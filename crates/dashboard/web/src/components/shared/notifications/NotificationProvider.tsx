@@ -1,7 +1,12 @@
 import * as React from 'react';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
-import { DOCK_POSITION_CLASSES, type DockFootprint, DockReportContext } from './dock';
+import {
+  DOCK_CLASS,
+  DockContext,
+  type DockFootprint,
+  type DockNotificationState,
+} from './dock';
 import {
   type NotificationItem,
   type NotifyInput,
@@ -47,35 +52,48 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   }, []);
   const dismissAll = React.useCallback(() => setItems([]), []);
 
+  const hasNotifications = items.length > 0;
+  const dockNotifications: DockNotificationState = hasNotifications ? 'active' : 'idle';
+  const dockValue = React.useMemo(
+    () => ({ reportFootprint: setFootprint, notifications: dockNotifications }),
+    [dockNotifications],
+  );
   const value = React.useMemo(() => ({ notify, toast, dismiss, dismissAll }), [notify, toast, dismiss, dismissAll]);
 
   return (
     <NotificationContext.Provider value={value}>
-      <DockReportContext.Provider value={setFootprint}>
+      <DockContext.Provider value={dockValue}>
         {children}
         <section
           aria-label={t('notify.region')}
           aria-live="polite"
           data-dock={footprint}
-          className={cn(
-            'pointer-events-none fixed z-50 flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2',
-            DOCK_POSITION_CLASSES[footprint],
-          )}
+          data-dock-notifications={dockNotifications}
+          className={cn(DOCK_CLASS.notifications, 'pointer-events-none flex flex-col gap-2')}
         >
           {items.length > 1 && (
             <button
               type="button"
               onClick={dismissAll}
-              className="pointer-events-auto self-end rounded-full bg-rail/80 px-2.5 py-0.5 text-2xs font-medium text-rail-ink shadow transition-gamja-fast hover:bg-rail"
+              className="pointer-events-auto shrink-0 self-end rounded-full bg-rail/80 px-2.5 py-0.5 text-2xs font-medium text-rail-ink shadow transition-gamja-fast hover:bg-rail"
             >
               {t('notify.dismiss_all')}
             </button>
           )}
-          {items.map((item) => (
-            <NotificationCard key={item.id} item={item} onDismiss={dismiss} />
-          ))}
+          {hasNotifications && (
+            <div
+              className={cn(
+                DOCK_CLASS.notificationsList,
+                'pointer-events-auto flex min-h-0 flex-col gap-2 overflow-x-hidden overflow-y-auto overscroll-contain',
+              )}
+            >
+              {items.map((item) => (
+                <NotificationCard key={item.id} item={item} onDismiss={dismiss} />
+              ))}
+            </div>
+          )}
         </section>
-      </DockReportContext.Provider>
+      </DockContext.Provider>
     </NotificationContext.Provider>
   );
 }

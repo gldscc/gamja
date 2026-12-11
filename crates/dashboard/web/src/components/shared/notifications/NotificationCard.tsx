@@ -58,7 +58,7 @@ export function NotificationCard({ item, onDismiss }: NotificationCardProps) {
     <div
       role={tone === 'error' ? 'alert' : 'status'}
       className={cn(
-        'notify-card notify-enter pointer-events-auto relative overflow-hidden rounded-xl border shadow-lg',
+        'notify-card notify-enter pointer-events-auto relative shrink-0 overflow-hidden rounded-xl border shadow-lg',
         TONE_CLASSES[tone],
       )}
     >

@@ -3,7 +3,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
-import { NotificationProvider } from '@/components/shared/notifications';
+import { DOCK_CLASS, NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { AutomationView } from '@/views/admin/AutomationView';
@@ -156,8 +156,8 @@ describe('Admin-only pure conversational PilotWidget', () => {
     await user.click(screen.getByRole('button', { name: 'Pilot 열기' }));
 
     const panel = await screen.findByRole('region', { name: 'AI Ops 파일럿' });
-    expect(panel.className).toContain('w-[min(392px,calc(100vw-1.5rem))]');
-    expect(panel.className).toContain('h-[min(560px,calc(100vh-1.5rem))]');
+    expect(panel).toHaveClass(DOCK_CLASS.panel);
+    expect(panel).toHaveAttribute('data-dock-notifications', 'idle');
     expect(within(panel).getByText('device-00')).toBeInTheDocument();
     expect(within(panel).getByText('하이브리드')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();

@@ -57,7 +57,7 @@ export function PrescriptionsSection({
       </button>
 
       {open && (
-        <div className="max-h-40 divide-y divide-line-soft overflow-y-auto px-3 pb-2">
+        <div className="dock-panel-prescriptions max-h-40 divide-y divide-line-soft overflow-y-auto px-3 pb-2">
           {visiblePrescriptions.length === 0 && extraCards.length === 0 ? (
             <p className="py-1 text-2xs text-muted">
               {t('autopilot.no_prescriptions', undefined, locale)}

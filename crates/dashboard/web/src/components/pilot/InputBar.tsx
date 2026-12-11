@@ -67,7 +67,7 @@ export const InputBar = React.memo(function InputBar({
 
   return (
     <div className="shrink-0 space-y-2 border-t border-line-soft bg-surface p-3">
-      <div className="flex flex-col items-start">
+      <div className="dock-panel-chips flex flex-col items-start">
         {suggestedChips.slice(0, 3).map((chip) => (
           <button
             key={chip}
