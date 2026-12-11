@@ -12,13 +12,32 @@ import {
   subscribeOutboxStream,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { HookConfig } from '@/lib/types';
+import type { HookConfig, OutboxEventRecord } from '@/lib/types';
 import { DlqTab } from './automation/DlqTab';
 import { HooksCard } from './automation/HooksCard';
 import { OutboxStreamCard } from './automation/OutboxStreamCard';
 import { SnapshotsDrTab } from './automation/SnapshotsDrTab';
 
-const MAX_STREAMED_EVENTS = 200;
+export const MAX_STREAMED_EVENTS = 200;
+
+/**
+ * Sequence-aware merge for outbox events: deduplicates by `seq`, orders newest-first
+ * (descending `seq`), and enforces the bounded stream history cap.
+ */
+export function mergeOutboxEvents(
+  existing: readonly OutboxEventRecord[] | undefined,
+  incoming: readonly OutboxEventRecord[],
+  maxEvents: number = MAX_STREAMED_EVENTS,
+): OutboxEventRecord[] {
+  const bySeq = new Map<number, OutboxEventRecord>();
+  for (const ev of existing ?? []) {
+    bySeq.set(ev.seq, ev);
+  }
+  for (const ev of incoming) {
+    bySeq.set(ev.seq, ev);
+  }
+  return [...bySeq.values()].sort((a, b) => b.seq - a.seq).slice(0, maxEvents);
+}
 
 function ResourceNotice<T>({ subject, resource }: { subject: string; resource: Resource<T> }) {
   if (!resource.error) return null;
@@ -42,8 +61,9 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const hooks = useResource(async () => (await getHooks()).hooks ?? [], [refreshKey]);
   const dlq = useResource(async () => (await getHookDlq()).entries ?? [], [refreshKey]);
   const events = useResource(
-    async () => [...((await getOutboxEvents({ since_seq: 0, limit: 100 })).events ?? [])].reverse(),
+    async () => (await getOutboxEvents({ since_seq: 0, limit: 100 })).events ?? [],
     [refreshKey],
+    { reconcile: mergeOutboxEvents },
   );
   const schedules = useResource(loadBackupSchedules, [refreshKey]);
 
@@ -65,8 +85,8 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
       maxSeq,
       (rec) => {
         setStreamDown(false);
-        events.mutate((prev = []) =>
-          prev.some((p) => p.seq === rec.seq) ? prev : [rec, ...prev].slice(0, MAX_STREAMED_EVENTS),
+        events.mutate((prev) =>
+          prev?.some((p) => p.seq === rec.seq) ? prev : mergeOutboxEvents(prev, [rec]),
         );
       },
       () => setStreamDown(true),

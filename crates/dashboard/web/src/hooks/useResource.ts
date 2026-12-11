@@ -18,6 +18,15 @@ export interface Resource<T> {
   mutate: (update: (prev: T | undefined) => T) => void;
 }
 
+export interface UseResourceOptions<T> {
+  /**
+   * Reconciles a freshly loaded snapshot with the current resource data when a
+   * load succeeds (for example, to preserve streamed updates that arrived while
+   * the reload was in flight). When omitted, the loaded snapshot replaces `prev`.
+   */
+  reconcile?: (prev: T | undefined, loaded: T) => T;
+}
+
 type ResourceSnapshot<T> = Omit<Resource<T>, 'reload' | 'mutate'>;
 
 const INITIAL: ResourceSnapshot<never> = {
@@ -34,10 +43,16 @@ const INITIAL: ResourceSnapshot<never> = {
  * Built on `useLatestRequest` (the canonical stale-response guard); reloads whenever
  * `deps` change.
  */
-export function useResource<T>(load: () => Promise<T>, deps: React.DependencyList): Resource<T> {
+export function useResource<T>(
+  load: () => Promise<T>,
+  deps: React.DependencyList,
+  options?: UseResourceOptions<T>,
+): Resource<T> {
   const req = useLatestRequest();
   const loadRef = React.useRef(load);
   loadRef.current = load;
+  const reconcileRef = React.useRef(options?.reconcile);
+  reconcileRef.current = options?.reconcile;
   const [snap, setSnap] = React.useState<ResourceSnapshot<T>>(INITIAL);
 
   const reload = React.useCallback(async () => {
@@ -45,7 +60,13 @@ export function useResource<T>(load: () => Promise<T>, deps: React.DependencyLis
     await req.run(
       () => loadRef.current(),
       (value) =>
-        setSnap({ status: 'ready', data: value, error: null, updatedAt: Date.now(), refreshing: false }),
+        setSnap((prev) => ({
+          status: 'ready',
+          data: reconcileRef.current ? reconcileRef.current(prev.data, value) : value,
+          error: null,
+          updatedAt: Date.now(),
+          refreshing: false,
+        })),
       (err) =>
         setSnap((prev) => ({
           status: 'error',
@@ -58,7 +79,10 @@ export function useResource<T>(load: () => Promise<T>, deps: React.DependencyLis
   }, [req]);
 
   const mutate = React.useCallback((update: (prev: T | undefined) => T) => {
-    setSnap((prev) => ({ ...prev, data: update(prev.data) }));
+    setSnap((prev) => {
+      const next = update(prev.data);
+      return Object.is(next, prev.data) ? prev : { ...prev, data: next };
+    });
   }, []);
 
   React.useEffect(() => {

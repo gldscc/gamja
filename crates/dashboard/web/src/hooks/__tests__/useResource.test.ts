@@ -98,6 +98,66 @@ describe('useResource', () => {
     expect(result.current.data).toEqual([1, 2]);
   });
 
+  it('replaces local mutations on reload settlement by default when no reconciler is provided', async () => {
+    const pendingReload = deferred<number[]>();
+    const load = vi
+      .fn<() => Promise<number[]>>()
+      .mockResolvedValueOnce([1])
+      .mockReturnValueOnce(pendingReload.promise);
+    const { result } = renderHook(() => useResource(load, []));
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+
+    const reloadPromise = act(async () => {
+      void result.current.reload();
+    });
+    await reloadPromise;
+    expect(result.current.refreshing).toBe(true);
+
+    act(() => result.current.mutate((prev) => [...(prev ?? []), 99]));
+    expect(result.current.data).toEqual([1, 99]);
+
+    await act(async () => {
+      pendingReload.resolve([1, 2]);
+      await pendingReload.promise;
+    });
+
+    expect(result.current.data).toEqual([1, 2]);
+    expect(result.current.refreshing).toBe(false);
+  });
+
+  it('reconciles in-flight reload settlement with mutations applied during the load', async () => {
+    const pendingReload = deferred<number[]>();
+    const load = vi
+      .fn<() => Promise<number[]>>()
+      .mockResolvedValueOnce([2, 1])
+      .mockReturnValueOnce(pendingReload.promise);
+    const reconcile = (prev: number[] | undefined, loaded: number[]) =>
+      [...new Set([...(prev ?? []), ...loaded])].sort((a, b) => b - a);
+
+    const { result } = renderHook(() => useResource(load, [], { reconcile }));
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    expect(result.current.data).toEqual([2, 1]);
+
+    act(() => {
+      void result.current.reload();
+    });
+    expect(result.current.refreshing).toBe(true);
+
+    // Streamed update arrives after reload started.
+    act(() => result.current.mutate((prev) => [4, ...(prev ?? [])]));
+    expect(result.current.data).toEqual([4, 2, 1]);
+
+    // Reload settles with an older snapshot (seqs 3, 2, 1) that predates seq 4.
+    await act(async () => {
+      pendingReload.resolve([3, 2, 1]);
+      await pendingReload.promise;
+    });
+
+    expect(result.current.status).toBe('ready');
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.data).toEqual([4, 3, 2, 1]);
+  });
+
   it('does not update state after unmount', async () => {
     const pending = deferred<string>();
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
