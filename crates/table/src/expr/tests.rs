@@ -383,6 +383,221 @@ fn condition_filter_key_projection_and_update_expressions() {
     assert_eq!(update::decimal_add("42.5", "42.5", true).unwrap(), "0");
 }
 
+const THREE_ACTION_ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+#[test]
+fn positional_list_updates_preserve_preimage_across_permutations() {
+    let text = |value: &str| AttributeValue::S(value.into());
+    let list =
+        |values: &[&str]| AttributeValue::L(values.iter().map(|value| text(value)).collect());
+    let key = tkey("user#1", None);
+    let schema = simple_schema(TableId(1), "test", "pk", false);
+    let item = Item::from([
+        ("pk".into(), text("user#1")),
+        ("items".into(), list(&["a", "b", "c", "d", "e"])),
+    ]);
+    let mut expected = item.clone();
+    expected.insert("items".into(), list(&["b", "d", "c", "first", "last"]));
+    let expected_new = Item::from([("items".into(), list(&["c", "first", "last"]))]);
+    let expected_old = Item::from([("items".into(), list(&["a", "c", "e"]))]);
+
+    let sets = [
+        "items[4] = items[2]",
+        "items[5] = :first",
+        "items[10] = :last",
+    ];
+    let removes = ["items[0]", "items[2]", "items[6]"];
+    for set_order in THREE_ACTION_ORDERS {
+        let set = format!("SET {}", set_order.map(|idx| sets[idx]).join(", "));
+        for remove_order in THREE_ACTION_ORDERS {
+            let remove = format!("REMOVE {}", remove_order.map(|idx| removes[idx]).join(", "));
+            for expression in [format!("{set} {remove}"), format!("{remove} {set}")] {
+                let expr = UpdateExpr {
+                    expression,
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (":first".into(), text("first")),
+                        (":last".into(), text("last")),
+                    ]),
+                };
+                let compiled = CompiledUpdate::compile(&expr).unwrap();
+                for (mode, projected) in [
+                    (ReturnValues::UpdatedNew, &expected_new),
+                    (ReturnValues::UpdatedOld, &expected_old),
+                ] {
+                    let (updated, returned) = compiled
+                        .apply(Some(&item), &key, &schema.key_schema, mode)
+                        .unwrap();
+                    assert_eq!(updated, expected, "{}", expr.expression);
+                    assert_eq!(returned.as_ref(), Some(projected), "{}", expr.expression);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_list_updates_resolve_each_parent_locally() {
+    let text = |value: &str| AttributeValue::S(value.into());
+    let row = |label: &str, child: &str| {
+        AttributeValue::M(Item::from([
+            ("label".into(), text(label)),
+            ("child".into(), text(child)),
+        ]))
+    };
+    let inner =
+        |children| AttributeValue::M(Item::from([("inner".into(), AttributeValue::L(children))]));
+    let key = tkey("user#1", None);
+    let schema = simple_schema(TableId(1), "test", "pk", false);
+    let item = Item::from([
+        ("pk".into(), text("user#1")),
+        (
+            "items".into(),
+            AttributeValue::L(vec![
+                row("a", "old a"),
+                AttributeValue::M(Item::from([
+                    ("child".into(), text("old b")),
+                    (
+                        "inner".into(),
+                        AttributeValue::L(vec![
+                            row("p", "old p"),
+                            row("q", "old q"),
+                            row("r", "old r"),
+                        ]),
+                    ),
+                ])),
+                row("c", "old c"),
+            ]),
+        ),
+    ]);
+    let mut expected = item.clone();
+    expected.insert(
+        "items".into(),
+        AttributeValue::L(vec![
+            inner(vec![row("q", "old q"), row("updated r", "old r")]),
+            row("c", "updated c"),
+        ]),
+    );
+    let expected_new = Item::from([(
+        "items".into(),
+        AttributeValue::L(vec![
+            inner(vec![AttributeValue::M(Item::from([(
+                "label".into(),
+                text("updated r"),
+            )]))]),
+            AttributeValue::M(Item::from([("child".into(), text("updated c"))])),
+        ]),
+    )]);
+
+    let removes = ["items[0]", "items[1].child", "items[1].inner[0]"];
+    for order in THREE_ACTION_ORDERS {
+        let remove = order.map(|idx| removes[idx]).join(", ");
+        for set in [
+            "items[2].child = :c, items[1].inner[2].label = :r",
+            "items[1].inner[2].label = :r, items[2].child = :c",
+        ] {
+            let expr = UpdateExpr {
+                expression: format!("REMOVE {remove} SET {set}"),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([
+                    (":c".into(), text("updated c")),
+                    (":r".into(), text("updated r")),
+                ]),
+            };
+            let (updated, returned) = CompiledUpdate::compile(&expr)
+                .unwrap()
+                .apply(
+                    Some(&item),
+                    &key,
+                    &schema.key_schema,
+                    ReturnValues::UpdatedNew,
+                )
+                .unwrap();
+            assert_eq!(updated, expected, "{}", expr.expression);
+            assert_eq!(
+                returned.as_ref(),
+                Some(&expected_new),
+                "{}",
+                expr.expression
+            );
+        }
+    }
+}
+
+#[test]
+fn positional_list_updates_respect_missing_paths_and_removal_only_returns() {
+    let key = tkey("user#1", None);
+    let schema = simple_schema(TableId(1), "test", "pk", false);
+    let item = Item::from([
+        ("pk".into(), AttributeValue::S("user#1".into())),
+        (
+            "items".into(),
+            AttributeValue::L(vec![
+                AttributeValue::Bool(false),
+                AttributeValue::Bool(true),
+            ]),
+        ),
+    ]);
+    for expression in [
+        "SET items[9] = :map, items[2].child = :value",
+        "SET items[2].child = :value, items[9] = :map",
+    ] {
+        let expr = UpdateExpr {
+            expression: expression.into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([
+                (":map".into(), AttributeValue::M(Item::new())),
+                (":value".into(), AttributeValue::Bool(true)),
+            ]),
+        };
+        let error = CompiledUpdate::compile(&expr)
+            .unwrap()
+            .apply(
+                Some(&item),
+                &key,
+                &schema.key_schema,
+                ReturnValues::UpdatedNew,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, model::Error::InvalidArgument(_)),
+            "{expression}: {error}"
+        );
+    }
+
+    for expression in [
+        "REMOVE items[0], items[2].child",
+        "REMOVE items[2].child, items[0]",
+    ] {
+        let expr = UpdateExpr {
+            expression: expression.into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        };
+        let (updated, returned) = CompiledUpdate::compile(&expr)
+            .unwrap()
+            .apply(
+                Some(&item),
+                &key,
+                &schema.key_schema,
+                ReturnValues::UpdatedNew,
+            )
+            .unwrap();
+        assert_eq!(
+            updated["items"],
+            AttributeValue::L(vec![AttributeValue::Bool(true)])
+        );
+        assert_eq!(returned, None);
+    }
+}
+
 struct ExprOracleEnv {
     item: Item,
     names: BTreeMap<String, String>,
