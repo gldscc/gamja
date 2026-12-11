@@ -5,6 +5,8 @@ import { computePageWindow, paginateSlice } from '@/components/shared/Pagination
 import { TooltipProvider } from '@/components/ui/tooltip';
 import type { ClusterSnapshot, Snapshot } from '@/lib/types';
 import { OverviewView } from '@/views/admin/OverviewView';
+import { OverviewChartsGrid } from '@/views/admin/overview/OverviewChartsGrid';
+import { OverviewKpiGrid } from '@/views/admin/overview/OverviewKpiGrid';
 import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
 import { FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, SAMPLE_AGENT, LIVE_SYNC } from './fixtures';
 
@@ -135,7 +137,12 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     // No workload band reported: the CSI share would only be a remainder guess.
     expect(metrics.workloadMix).toBeNull();
     expect(metrics.rwSeries['15m']).toHaveLength(2);
+    expect(metrics.rwSeries['15m']).toEqual([
+      { ts_ms: 1_700_000_000_000, read_bps: null, write_bps: null, read_iops: 2000, write_iops: 1000 },
+      { ts_ms: 1_700_000_060_000, read_bps: null, write_bps: null, read_iops: 3000, write_iops: 1500 },
+    ]);
     expect(metrics.iopsSpark).toEqual([3000, 4500]);
+    expect(metrics.bwSpark).toEqual([]);
     expect(metrics.latSpark).toEqual([2.5, 3.2]);
     // No measured histogram: none is synthesized from p50/p99.
     expect(metrics.histogram).toBeNull();
@@ -234,6 +241,144 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.histogram).toBe(FULL_TELEMETRY.latency_histogram);
     expect(metrics.rwSeries).toBe(FULL_TELEMETRY.read_write_series);
     expect(metrics.totalIops).toBe(18500);
+    expect(metrics.readBps).toBe(300_000_000);
+    expect(metrics.writeBps).toBe(150_000_000);
+    expect(metrics.totalBps).toBe(450_000_000);
+    expect(metrics.bwSpark).toEqual([420_000_000, 450_000_000]);
+  });
+
+  it('keeps bandwidth unavailable and omits bandwidth sparkline when node history only reports IOPS', () => {
+    const base = makeNodeSnapshot();
+    const iopsOnlySnap: Snapshot = {
+      ...base,
+      performance: {
+        ...base.performance,
+        read_bytes_per_second: null,
+        write_bytes_per_second: null,
+      },
+    };
+    const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, iopsOnlySnap);
+
+    expect(metrics.readIops).toBe(3000);
+    expect(metrics.writeIops).toBe(1500);
+    expect(metrics.totalIops).toBe(4500);
+    expect(metrics.iopsSpark).toEqual([3000, 4500]);
+    expect(metrics.readBps).toBeNull();
+    expect(metrics.writeBps).toBeNull();
+    expect(metrics.totalBps).toBeNull();
+    expect(metrics.bwSpark).toEqual([]);
+    expect(metrics.rwSeries['15m'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(true);
+    expect(metrics.rwSeries['1h'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(true);
+
+    render(
+      <TooltipProvider>
+        <OverviewKpiGrid metrics={metrics} />
+        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByText('3.0k read · 1.5k write')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'IOPS trend' })).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: 'Throughput trend' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/MB\/s|KB\/s|B\/s/)).not.toBeInTheDocument();
+    expect(screen.getByText('3.0k ops/s')).toBeInTheDocument();
+    expect(screen.getByText('1.5k ops/s')).toBeInTheDocument();
+  });
+
+  it('distinguishes measured zero byte rates from unavailable bandwidth and positive byte rates', () => {
+    const base = makeNodeSnapshot();
+    const zeroNodeSnap: Snapshot = {
+      ...base,
+      performance: {
+        ...base.performance,
+        read_bytes_per_second: 0,
+        write_bytes_per_second: 0,
+      },
+    };
+    const zeroSnapMetrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, zeroNodeSnap);
+    expect(zeroSnapMetrics.readBps).toBe(0);
+    expect(zeroSnapMetrics.writeBps).toBe(0);
+    expect(zeroSnapMetrics.totalBps).toBe(0);
+    expect(zeroSnapMetrics.bwSpark).toEqual([]);
+
+    const zeroTelemetry = {
+      ...FULL_TELEMETRY,
+      total_iops: 0,
+      total_bandwidth_bps: 0,
+      nodes: FULL_TELEMETRY.nodes.map((n) => ({
+        ...n,
+        iops_read: 0,
+        iops_write: 0,
+        throughput_read_bps: 0,
+        throughput_write_bps: 0,
+      })),
+      read_write_series: {
+        '15m': [
+          { ts_ms: 1_700_000_000_000, read_bps: 0, write_bps: 0, read_iops: 0, write_iops: 0 },
+          { ts_ms: 1_700_000_060_000, read_bps: 0, write_bps: 0, read_iops: 0, write_iops: 0 },
+        ],
+        '1h': [],
+        '6h': [],
+      },
+    };
+    const zeroTelMetrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, zeroTelemetry, null);
+    expect(zeroTelMetrics.readBps).toBe(0);
+    expect(zeroTelMetrics.writeBps).toBe(0);
+    expect(zeroTelMetrics.totalBps).toBe(0);
+    expect(zeroTelMetrics.bwSpark).toEqual([0, 0]);
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <OverviewKpiGrid metrics={zeroSnapMetrics} />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText('0 B/s')).toBeInTheDocument();
+    expect(screen.getByText('0 B/s read · 0 B/s write')).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: 'Throughput trend' })).not.toBeInTheDocument();
+
+    const positiveMetrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, null);
+    rerender(
+      <TooltipProvider>
+        <OverviewKpiGrid metrics={positiveMetrics} />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText('450 MB/s')).toBeInTheDocument();
+    expect(screen.getByText('300 MB/s read · 150 MB/s write')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Throughput trend' })).toBeInTheDocument();
+  });
+
+  it('keeps ReadWriteDualChart in IOPS mode when IOPS-only history samples are zero', () => {
+    const base = makeNodeSnapshot();
+    const zeroIopsOnlySnap: Snapshot = {
+      ...base,
+      performance: {
+        ...base.performance,
+        read_iops: 0,
+        write_iops: 0,
+        read_bytes_per_second: null,
+        write_bytes_per_second: null,
+      },
+      history: [
+        { at_ms: 1_700_000_000_000, read_iops: 0, write_iops: 0, p99_ms: 1.0, rss_bytes: null, accounted_bytes: 0 },
+        { at_ms: 1_700_000_060_000, read_iops: 0, write_iops: 0, p99_ms: 1.1, rss_bytes: null, accounted_bytes: 0 },
+      ],
+      history_hour: [],
+      history_six_hours: [],
+    };
+    const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, zeroIopsOnlySnap);
+
+    expect(metrics.totalIops).toBe(0);
+    expect(metrics.totalBps).toBeNull();
+    expect(metrics.bwSpark).toEqual([]);
+
+    render(
+      <TooltipProvider>
+        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getAllByText('0 ops/s')).toHaveLength(2);
+    expect(screen.queryByText(/B\/s/)).not.toBeInTheDocument();
   });
 });
 

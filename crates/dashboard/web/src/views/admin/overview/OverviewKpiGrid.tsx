@@ -63,6 +63,10 @@ function ratioText(ratio: number | null, label: string): string | null {
   return ratio !== null && Number.isFinite(ratio) ? `${number(ratio, 1)}x ${label}` : null;
 }
 
+function bpsText(value: number | null): string {
+  return value !== null ? `${byteText(value, true)}/s` : MISSING_VALUE;
+}
+
 function joinParts(parts: Array<string | null | false>): string {
   return parts.filter(Boolean).join(' · ');
 }
@@ -98,10 +102,10 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
 
       <OverviewKpiCard
         title={t('overview.kpi.throughput')}
-        value={m.totalBps !== null ? `${byteText(m.totalBps, true)}/s` : null}
+        value={m.totalBps !== null ? bpsText(m.totalBps) : null}
         subtitle={t('overview.kpi.read_write', {
-          read: `${byteText(m.readBps, true)}/s`,
-          write: `${byteText(m.writeBps, true)}/s`,
+          read: bpsText(m.readBps),
+          write: bpsText(m.writeBps),
         })}
         sparkValues={m.bwSpark}
         sparkAriaLabel={t('overview.kpi.throughput_trend')}
