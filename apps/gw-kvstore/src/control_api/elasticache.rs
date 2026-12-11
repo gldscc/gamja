@@ -17,7 +17,10 @@ use contracts::{
 };
 use http::{Response, StatusCode};
 use http_body_util::Full;
-use kvstore::{CreateClusterInput, ModifyClusterInput, validate_cluster_id};
+use kvstore::{
+    ClusterPage, CreateClusterInput, ModifyClusterInput, control::MAX_LIST_CLUSTERS_LIMIT,
+    validate_cluster_id,
+};
 use model::ErrorKind;
 use std::sync::Arc;
 
@@ -66,12 +69,11 @@ async fn execute_op(
             app.authorize(caller, kvstore_actions::CREATE_CLUSTER, arn, transport)
                 .await
                 .map_err(map_auth_err)?;
+            validate_public_port(port, app.store.endpoint_port())?;
             let input = CreateClusterInput {
                 namespace: ns.to_owned(),
                 cluster_id,
                 engine,
-                endpoint_host: app.default_endpoint_host.clone(),
-                endpoint_port: Some(port.unwrap_or(app.default_endpoint_port)),
                 tls_enabled: tls_enabled.unwrap_or(app.default_tls_enabled),
                 tags,
             };
@@ -82,8 +84,17 @@ async fn execute_op(
         ElastiCacheOp::DescribeCacheClusters {
             cluster_id,
             max_records,
+            marker,
         } => {
+            if max_records.is_some_and(|n| !(1..=MAX_LIST_CLUSTERS_LIMIT).contains(&n)) {
+                return Err(ElastiCacheErr::invalid_param("MaxRecords must be 1..=100"));
+            }
             if let Some(ref id) = cluster_id {
+                if marker.is_some() {
+                    return Err(ElastiCacheErr::invalid_param(
+                        "Marker cannot be used with CacheClusterId",
+                    ));
+                }
                 validate_cluster_id(id).map_err(map_store_err)?;
                 let arn = Arn::kvstore_cluster(&app.region, ns, id).to_gamja_arn();
                 app.authorize(caller, kvstore_actions::DESCRIBE_CLUSTERS, arn, transport)
@@ -95,7 +106,13 @@ async fn execute_op(
                 let rec = run_blocking(move || store.get_cluster(&ns_owned, &id_owned))
                     .await?
                     .ok_or_else(|| ElastiCacheErr::not_found("CacheCluster not found"))?;
-                Ok(("DescribeCacheClusters", OpResult::ClusterList(vec![rec])))
+                Ok((
+                    "DescribeCacheClusters",
+                    OpResult::ClusterList(ClusterPage {
+                        records: vec![rec],
+                        next_token: None,
+                    }),
+                ))
             } else {
                 let arn = Arn::kvstore_cluster(&app.region, ns, "*").to_gamja_arn();
                 app.authorize(caller, kvstore_actions::DESCRIBE_CLUSTERS, arn, transport)
@@ -103,8 +120,10 @@ async fn execute_op(
                     .map_err(map_auth_err)?;
                 let store = Arc::clone(&app.store);
                 let ns_owned = ns.to_owned();
-                let list =
-                    run_blocking(move || store.list_clusters(&ns_owned, max_records)).await?;
+                let list = run_blocking(move || {
+                    store.list_clusters(&ns_owned, max_records, marker.as_deref())
+                })
+                .await?;
                 Ok(("DescribeCacheClusters", OpResult::ClusterList(list)))
             }
         }
@@ -129,11 +148,10 @@ async fn execute_op(
             app.authorize(caller, kvstore_actions::MODIFY_CLUSTER, arn, transport)
                 .await
                 .map_err(map_auth_err)?;
+            validate_public_port(port, app.store.endpoint_port())?;
             let input = ModifyClusterInput {
                 namespace: ns.to_owned(),
                 cluster_id,
-                endpoint_host: None,
-                endpoint_port: port,
                 tls_enabled,
                 tags: None,
             };
@@ -183,6 +201,18 @@ async fn execute_op(
             Ok(("ListTagsForResource", OpResult::TagList(tags)))
         }
     }
+}
+
+fn validate_public_port(
+    port: Option<u16>,
+    public_port: u16,
+) -> std::result::Result<(), ElastiCacheErr> {
+    if port.is_some_and(|p| p != public_port) {
+        return Err(ElastiCacheErr::invalid_param(
+            "Port must match the configured shared RESP endpoint",
+        ));
+    }
+    Ok(())
 }
 
 async fn run_blocking<T, F>(f: F) -> std::result::Result<T, ElastiCacheErr>
@@ -258,6 +288,11 @@ fn map_store_err(err: model::Error) -> ElastiCacheErr {
         ErrorKind::InvalidArgument => ElastiCacheErr::invalid_param(err.to_string()),
         ErrorKind::Conflict => ElastiCacheErr::already_exists("CacheCluster already exists"),
         ErrorKind::NotFound => ElastiCacheErr::not_found("CacheCluster not found"),
+        ErrorKind::ResourceExhausted => ElastiCacheErr {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "ThrottlingException",
+            message: err.to_string(),
+        },
         _ => ElastiCacheErr {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "InternalFailure",

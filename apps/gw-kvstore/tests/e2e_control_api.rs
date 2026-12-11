@@ -8,8 +8,8 @@ mod common;
 use auth::sigv4::{SIGV4_ALGORITHM, derive_signing_key};
 use bytes::Bytes;
 use common::{
-    LiveKvStoreStack, PresignTokenParams, create_oidc_role_in_ns, generate_kvstore_auth_token,
-    mint_akia_key_in_ns,
+    LiveKvStoreStack, PresignTokenParams, RespTestClient, create_oidc_role_in_ns,
+    generate_kvstore_auth_token, mint_akia_key_in_ns,
 };
 use contracts::authz::Arn;
 use hmac::{Hmac, KeyInit, Mac};
@@ -308,6 +308,17 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         "arn:gamja:kvstore:us-east-1:acme:cluster:native-c1"
     );
     assert_eq!(created["engine"], "kvstore");
+    let advertised = SocketAddr::new(
+        created["endpoint_host"].as_str().unwrap().parse().unwrap(),
+        created["endpoint_port"]
+            .as_u64()
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(advertised, stack.public_resp_addr());
+    assert_ne!(advertised, stack.pod_a.resp_addr());
+    assert_ne!(advertised, stack.pod_b.resp_addr());
 
     // 3. Immediately visible via AWS ElastiCache Query XML DescribeCacheClusters (SigV4 "elasticache").
     let query_body = b"Action=DescribeCacheClusters&CacheClusterId=native-c1".to_vec();
@@ -385,6 +396,140 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         "arn:gamja:kvstore:us-east-1:acme:cluster:ec-c2"
     );
     assert_eq!(get_json["tags"]["tier"], "gold");
+    assert_eq!(get_json["endpoint_host"], created["endpoint_host"]);
+    assert_eq!(get_json["endpoint_port"], created["endpoint_port"]);
+    assert_eq!(
+        ec_json["CacheCluster"]["ConfigurationEndpoint"]["Address"],
+        created["endpoint_host"]
+    );
+    assert_eq!(
+        ec_json["CacheCluster"]["ConfigurationEndpoint"]["Port"],
+        created["endpoint_port"]
+    );
+
+    // Bounded continuations work across pods and all three wire formats.
+    let (st, page) = send_h2_mtls(
+        api_addr,
+        &edge_tls,
+        Method::GET,
+        "/v1/kvstore/clusters?limit=1",
+        bearer_hdrs.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page: Value = serde_json::from_slice(&page).unwrap();
+    assert_eq!(page["clusters"].as_array().unwrap().len(), 1);
+    assert_eq!(page["clusters"][0]["cluster_id"], "ec-c2");
+    let next = page["next_token"].as_str().unwrap();
+    let (st, page) = send_h2_mtls(
+        stack.pod_b.api_addr(),
+        &edge_tls,
+        Method::GET,
+        &format!("/v1/kvstore/clusters?limit=1&next_token={next}"),
+        bearer_hdrs.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page: Value = serde_json::from_slice(&page).unwrap();
+    assert_eq!(page["clusters"].as_array().unwrap().len(), 1);
+    assert_eq!(page["clusters"][0]["cluster_id"], "native-c1");
+    assert!(page["next_token"].is_null());
+
+    let mut marker = None;
+    for expected in ["ec-c2", "native-c1"] {
+        let mut payload = json!({"MaxRecords":1});
+        if let Some(marker) = marker.as_ref() {
+            payload["Marker"] = json!(marker);
+        }
+        let body = serde_json::to_vec(&payload).unwrap();
+        let headers = sign_sigv4_headers(
+            "POST",
+            "/",
+            &host,
+            &body,
+            &acme_ec,
+            &[
+                ("content-type", "application/x-amz-json-1.1"),
+                ("x-amz-target", "AmazonElastiCache.DescribeCacheClusters"),
+            ],
+        );
+        let (st, raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", headers, body).await;
+        assert_eq!(st, StatusCode::OK);
+        let page: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(page["CacheClusters"].as_array().unwrap().len(), 1);
+        assert_eq!(page["CacheClusters"][0]["CacheClusterId"], expected);
+        marker = page["Marker"].as_str().map(str::to_owned);
+        if expected == "ec-c2" {
+            assert_eq!(marker.as_deref(), Some("ec-c2"));
+        }
+    }
+    assert!(marker.is_none());
+
+    let mut marker = String::new();
+    for expected in ["ec-c2", "native-c1"] {
+        let body = format!("Action=DescribeCacheClusters&MaxRecords=1{marker}").into_bytes();
+        let headers = sign_sigv4_headers(
+            "POST",
+            "/",
+            &host,
+            &body,
+            &acme_ec,
+            &[("content-type", "application/x-www-form-urlencoded")],
+        );
+        let (st, raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", headers, body).await;
+        assert_eq!(st, StatusCode::OK);
+        let xml = String::from_utf8(raw).unwrap();
+        assert_eq!(xml.matches("<CacheClusterId>").count(), 1);
+        assert!(xml.contains(&format!("<CacheClusterId>{expected}</CacheClusterId>")));
+        if expected == "ec-c2" {
+            let next = xml
+                .split_once("<Marker>")
+                .unwrap()
+                .1
+                .split_once("</Marker>")
+                .unwrap()
+                .0;
+            marker = format!("&Marker={next}");
+        } else {
+            assert!(!xml.contains("<Marker>"));
+        }
+    }
+
+    // Per-request endpoint overrides cannot replace the configured Edge address.
+    let invalid =
+        serde_json::to_vec(&json!({"cluster_id":"bad-endpoint", "endpoint_host":"pod.local"}))
+            .unwrap();
+    let (st, _) = send_h2_mtls(
+        api_addr,
+        &edge_tls,
+        Method::POST,
+        "/v1/kvstore/clusters",
+        bearer_hdrs.clone(),
+        invalid,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let invalid_port = if advertised.port() == 6379 {
+        6380
+    } else {
+        6379
+    };
+    let body = format!("Action=CreateCacheCluster&CacheClusterId=bad-port&Port={invalid_port}")
+        .into_bytes();
+    let headers = sign_sigv4_headers(
+        "POST",
+        "/",
+        &host,
+        &body,
+        &acme_ec,
+        &[("content-type", "application/x-www-form-urlencoded")],
+    );
+    let (st, raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", headers, body).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&raw).contains("InvalidParameterValueException"));
 
     // 6. Modify via PATCH /v1/kvstore/clusters/native-c1 and ElastiCache ModifyCacheCluster.
     let patch_body = serde_json::to_vec(&json!({ "tls_enabled": false })).unwrap();
@@ -524,8 +669,9 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     let (st, _) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, beta_tags).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 10. Data plane (:6379 RESP2/RESP3) works for Tenant A and is isolated from Tenant B.
-    let resp_host = stack.pod_a.resp_addr().to_string();
+    // 10. Connect through the endpoint returned by CreateCluster in RESP2 and
+    // RESP3. The shared Edge endpoint has namespace-scoped sessions until #1452.
+    let resp_host = advertised.to_string();
     let acme_tok = generate_kvstore_auth_token(&PresignTokenParams {
         host_port: &resp_host,
         region: "us-east-1",
@@ -548,7 +694,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         epoch_secs: now_secs(),
         expires_secs: 300,
     });
-    let mut cli_a = stack.connect_pod_a_tls().await;
+    let mut cli_a = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
     assert_eq!(
         cli_a.cmd(&["AUTH", "app-a", &acme_tok]).await,
         RespValue::SimpleString(Bytes::from_static(b"OK"))
@@ -557,12 +703,45 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         cli_a.cmd(&["SET", "shared-key", "acme-secret"]).await,
         RespValue::SimpleString(Bytes::from_static(b"OK"))
     );
-    let mut cli_b = stack.connect_pod_a_tls().await;
+    let mut cli_a3 = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
+    assert!(matches!(
+        cli_a3
+            .cmd(&["HELLO", "3", "AUTH", "app-a", &acme_tok])
+            .await,
+        RespValue::Map(_)
+    ));
+    assert_eq!(
+        cli_a3.cmd(&["GET", "shared-key"]).await,
+        RespValue::bulk("acme-secret")
+    );
+    let mut cli_b = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
     assert_eq!(
         cli_b.cmd(&["AUTH", "app-b", &beta_tok]).await,
         RespValue::SimpleString(Bytes::from_static(b"OK"))
     );
     assert_eq!(cli_b.cmd(&["GET", "shared-key"]).await, RespValue::Null);
+    assert!(matches!(
+        cli_b.cmd(&["HELLO", "3"]).await,
+        RespValue::Map(_)
+    ));
+    assert_eq!(cli_b.cmd(&["GET", "shared-key"]).await, RespValue::Null);
+    assert_eq!(
+        cli_b.cmd(&["SET", "shared-key", "beta-only"]).await,
+        RespValue::SimpleString(Bytes::from_static(b"OK"))
+    );
+    assert_eq!(
+        cli_a.cmd(&["GET", "shared-key"]).await,
+        RespValue::bulk("acme-secret")
+    );
+    assert_eq!(
+        cli_a3.cmd(&["GET", "shared-key"]).await,
+        RespValue::bulk("acme-secret")
+    );
+    assert_eq!(
+        cli_b.cmd(&["GET", "shared-key"]).await,
+        RespValue::bulk("beta-only")
+    );
+    drop((cli_a, cli_a3, cli_b));
 
     // 11. Delete clusters via DeleteCacheCluster and native DELETE /v1/kvstore/clusters/{id}.
     let del_ec = b"Action=DeleteCacheCluster&CacheClusterId=ec-c2".to_vec();

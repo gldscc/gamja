@@ -546,10 +546,10 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
     CliCommandSpec {
         name: "kvstore",
         category: CommandCategory::ClusterAdmin,
-        summary: "Manage KVStore clusters via the native /v1/kvstore/clusters API",
+        summary: "Manage KVStore clusters (RESP sessions namespace-scoped until #1452)",
         usage_lines: &[
             "kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tag <k=v>...] [--addr <url>]",
-            "kvstore list [--addr <url>]",
+            "kvstore list [--limit <1..100>] [--next-token <token>] [--addr <url>]",
             "kvstore get <cluster-id> [--addr <url>]",
             "kvstore delete <cluster-id> [--addr <url>]",
         ],

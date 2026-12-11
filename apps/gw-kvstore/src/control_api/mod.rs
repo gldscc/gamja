@@ -7,6 +7,8 @@
 //! Both boundaries authenticate via `GatewaySigV4Authorizer` (`"kvstore"` + `"elasticache"`)
 //! or Bearer OIDC JWT (native API), authorize canonical `kvstore:*` IAM actions against
 //! `arn:gamja:kvstore:<region>:<ns>:cluster:<id>`, and delegate to `KvstoreControlStore`.
+//! Catalog endpoints advertise the configured shared Edge RESP endpoint. RESP
+//! sessions are namespace-scoped until per-cluster binding lands (#1452).
 
 pub mod elasticache;
 mod elasticache_wire;
@@ -59,8 +61,6 @@ pub struct ControlApiConfig {
     pub role_claim: String,
     pub max_clock_skew_secs: u64,
     pub max_active_requests: usize,
-    pub default_endpoint_host: String,
-    pub default_endpoint_port: u16,
     pub default_tls_enabled: bool,
 }
 
@@ -107,8 +107,6 @@ pub struct ControlApiApp {
     roles: RoleSessionResolver,
     sync_tracker: Arc<SecuritySyncTracker>,
     pub(crate) region: String,
-    pub(crate) default_endpoint_host: String,
-    pub(crate) default_endpoint_port: u16,
     pub(crate) default_tls_enabled: bool,
     active_limit: Arc<Semaphore>,
     body_budget: Arc<BodyByteBudget>,
@@ -137,8 +135,6 @@ impl ControlApiApp {
             roles,
             sync_tracker,
             region: cfg.region,
-            default_endpoint_host: cfg.default_endpoint_host,
-            default_endpoint_port: cfg.default_endpoint_port,
             default_tls_enabled: cfg.default_tls_enabled,
             active_limit: Arc::new(Semaphore::new(cfg.max_active_requests.max(1))),
             body_budget: Arc::new(BodyByteBudget::new(MAX_INFLIGHT_BODY_BYTES)),

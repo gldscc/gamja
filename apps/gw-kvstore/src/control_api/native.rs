@@ -1,4 +1,7 @@
 //! Gamja native KVStore management JSON API (`/v1/kvstore/clusters[/{id}]`).
+//! List accepts `limit` (1..=100) and `next_token` from the previous page.
+//! Endpoints are configured by the gateway; RESP sessions are namespace-scoped
+//! until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452).
 
 use super::{ControlApiApp, ControlAuthError, ControlHttpRequest, build_response};
 use bytes::Bytes;
@@ -21,10 +24,6 @@ struct CreateClusterPayload {
     #[serde(default)]
     engine: Option<String>,
     #[serde(default)]
-    endpoint_host: Option<String>,
-    #[serde(default)]
-    endpoint_port: Option<u16>,
-    #[serde(default)]
     tls_enabled: Option<bool>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
@@ -33,10 +32,6 @@ struct CreateClusterPayload {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchClusterPayload {
-    #[serde(default)]
-    endpoint_host: Option<String>,
-    #[serde(default)]
-    endpoint_port: Option<u16>,
     #[serde(default)]
     tls_enabled: Option<bool>,
     #[serde(default)]
@@ -155,10 +150,6 @@ async fn handle_create(
         namespace: ns,
         cluster_id: payload.cluster_id,
         engine: payload.engine,
-        endpoint_host: payload
-            .endpoint_host
-            .unwrap_or_else(|| app.default_endpoint_host.clone()),
-        endpoint_port: Some(payload.endpoint_port.unwrap_or(app.default_endpoint_port)),
         tls_enabled: payload.tls_enabled.unwrap_or(app.default_tls_enabled),
         tags: payload.tags,
     };
@@ -196,14 +187,27 @@ async fn handle_list(
         return auth_error_response(e, req.req_id);
     }
 
+    let (limit, next_token) = match list_params(req.query) {
+        Ok(params) => params,
+        Err(err) => return store_error_response(err, req.req_id),
+    };
     let store = Arc::clone(&app.store);
-    match tokio::task::spawn_blocking(move || store.list_clusters(&ns, None)).await {
-        Ok(Ok(records)) => {
-            let clusters: Vec<NativeClusterView> = records
+    match tokio::task::spawn_blocking(move || {
+        store.list_clusters(&ns, limit, next_token.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(page)) => {
+            let clusters: Vec<NativeClusterView> = page
+                .records
                 .into_iter()
                 .map(|r| NativeClusterView::from_record(&app.region, r))
                 .collect();
-            json_ok(StatusCode::OK, &json!({ "clusters": clusters }), req.req_id)
+            json_ok(
+                StatusCode::OK,
+                &json!({ "clusters": clusters, "next_token": page.next_token }),
+                req.req_id,
+            )
         }
         Ok(Err(e)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
@@ -213,6 +217,29 @@ async fn handle_list(
             req.req_id,
         ),
     }
+}
+
+fn list_params(query: &str) -> model::Result<(Option<usize>, Option<String>)> {
+    let mut limit = None;
+    let mut next_token = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "limit" if limit.is_none() => {
+                limit = Some(
+                    value
+                        .parse()
+                        .map_err(|_| model::Error::InvalidArgument("invalid limit".into()))?,
+                );
+            }
+            "next_token" if next_token.is_none() => next_token = Some(value.into_owned()),
+            _ => {
+                return Err(model::Error::InvalidArgument(
+                    "unknown or duplicate list parameter".into(),
+                ));
+            }
+        }
+    }
+    Ok((limit, next_token))
 }
 
 async fn handle_get(
@@ -300,8 +327,6 @@ async fn handle_patch(
     let input = ModifyClusterInput {
         namespace: ns,
         cluster_id: cluster_id.to_owned(),
-        endpoint_host: payload.endpoint_host,
-        endpoint_port: payload.endpoint_port,
         tls_enabled: payload.tls_enabled,
         tags: payload.tags,
     };
@@ -414,6 +439,12 @@ fn store_error_response(err: model::Error, req_id: &str) -> Response<Full<Bytes>
             StatusCode::CONFLICT,
             "AlreadyExists",
             "KVStore cluster already exists",
+            req_id,
+        ),
+        ErrorKind::ResourceExhausted => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Throttling",
+            &err.to_string(),
             req_id,
         ),
         ErrorKind::NotFound => json_error(

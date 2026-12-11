@@ -33,7 +33,7 @@ pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  gamja kvstore create <cluster-id> [--engine <kvstore|valkey>] [--endpoint-host <host>] [--endpoint-port <port>] [--tls <true|false>] [--tag <k=v>...] [--addr <url>] [--token <tok>]\n  gamja kvstore list [--addr <url>] [--token <tok>]\n  gamja kvstore get <cluster-id> [--addr <url>] [--token <tok>]\n  gamja kvstore delete <cluster-id> [--addr <url>] [--token <tok>]"
+    "Usage:\n  gamja kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tls <true|false>] [--tag <k=v>...] [--addr <url>] [--token <tok>]\n  gamja kvstore list [--limit <1..100>] [--next-token <token>] [--addr <url>] [--token <tok>]\n  gamja kvstore get <cluster-id> [--addr <url>] [--token <tok>]\n  gamja kvstore delete <cluster-id> [--addr <url>] [--token <tok>]\nRESP uses the configured shared Edge endpoint and sessions are namespace-scoped until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452). Use the returned next_token for the next list page."
 }
 
 #[derive(Default)]
@@ -104,8 +104,6 @@ fn cmd_create(args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut opts = KvstoreOpts::default();
     let mut cluster_id: Option<String> = None;
     let mut engine: Option<String> = None;
-    let mut endpoint_host: Option<String> = None;
-    let mut endpoint_port: Option<u16> = None;
     let mut tls_enabled: Option<bool> = None;
     let mut tags = BTreeMap::new();
 
@@ -120,18 +118,6 @@ fn cmd_create(args: &[OsString], format: OutputFormat) -> Result<()> {
             "--engine" => {
                 i += 1;
                 engine = Some(next_str(args, i, "--engine")?.to_owned());
-            }
-            "--endpoint-host" => {
-                i += 1;
-                endpoint_host = Some(next_str(args, i, "--endpoint-host")?.to_owned());
-            }
-            "--endpoint-port" => {
-                i += 1;
-                let raw = next_str(args, i, "--endpoint-port")?;
-                endpoint_port = Some(
-                    raw.parse::<u16>()
-                        .map_err(|_| Error::InvalidArgument("invalid --endpoint-port".into()))?,
-                );
             }
             "--tls" => {
                 i += 1;
@@ -175,12 +161,6 @@ fn cmd_create(args: &[OsString], format: OutputFormat) -> Result<()> {
     if let Some(eng) = engine {
         payload.insert("engine".into(), json!(eng));
     }
-    if let Some(host) = endpoint_host {
-        payload.insert("endpoint_host".into(), json!(host));
-    }
-    if let Some(port) = endpoint_port {
-        payload.insert("endpoint_port".into(), json!(port));
-    }
     if let Some(tls) = tls_enabled {
         payload.insert("tls_enabled".into(), json!(tls));
     }
@@ -197,6 +177,8 @@ fn cmd_create(args: &[OsString], format: OutputFormat) -> Result<()> {
 
 fn cmd_list(args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut opts = KvstoreOpts::default();
+    let mut limit = None;
+    let mut next_token = None;
     let mut i = 0;
     while i < args.len() {
         let s = text(&args[i])?;
@@ -204,11 +186,42 @@ fn cmd_list(args: &[OsString], format: OutputFormat) -> Result<()> {
             i += 1;
             continue;
         }
-        return Err(Error::InvalidArgument(
-            format!("unexpected argument `{s}`").into(),
+        match s {
+            "--limit" if limit.is_none() => {
+                i += 1;
+                let raw = next_str(args, i, "--limit")?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| Error::InvalidArgument("invalid --limit".into()))?;
+                limit = Some(n);
+            }
+            "--next-token" if next_token.is_none() => {
+                i += 1;
+                next_token = Some(next_str(args, i, "--next-token")?.to_owned());
+            }
+            _ => {
+                return Err(Error::InvalidArgument(
+                    format!("unexpected argument `{s}`").into(),
+                ));
+            }
+        }
+        i += 1;
+    }
+    let mut params = Vec::new();
+    if let Some(n) = limit {
+        params.push(format!("limit={n}"));
+    }
+    if let Some(token) = next_token {
+        params.push(format!(
+            "next_token={}",
+            model::encoding::uri_encode(token.as_bytes())
         ));
     }
-    let url = format!("{}/v1/kvstore/clusters", opts.resolve_addr());
+    let mut url = format!("{}/v1/kvstore/clusters", opts.resolve_addr());
+    if !params.is_empty() {
+        url.push('?');
+        url.push_str(&params.join("&"));
+    }
     let auth = opts.auth_header();
     let headers = auth_headers(auth.as_deref());
     let resp = http_request("GET", &url, &headers, &[], HTTP_TIMEOUT)?;
@@ -331,7 +344,7 @@ mod tests {
         let addr = format!("http://{}", listener.local_addr().expect("addr"));
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).expect("read");
@@ -343,10 +356,16 @@ mod tests {
                         "201 Created",
                         r#"{"arn":"arn:gamja:kvstore:us-east-1:acme:cluster:c1","cluster_id":"c1","status":"available","engine":"kvstore","endpoint_host":"127.0.0.1","endpoint_port":6379,"tls_enabled":true}"#,
                     )
+                } else if first_line.starts_with("GET /v1/kvstore/clusters?limit=1&next_token=c1 ")
+                {
+                    (
+                        "200 OK",
+                        r#"{"clusters":[{"cluster_id":"c2"}],"next_token":null}"#,
+                    )
                 } else if first_line.starts_with("GET /v1/kvstore/clusters ") {
                     (
                         "200 OK",
-                        r#"{"clusters":[{"arn":"arn:gamja:kvstore:us-east-1:acme:cluster:c1","cluster_id":"c1","status":"available","engine":"kvstore","endpoint_host":"127.0.0.1","endpoint_port":6379,"tls_enabled":true}]}"#,
+                        r#"{"clusters":[{"arn":"arn:gamja:kvstore:us-east-1:acme:cluster:c1","cluster_id":"c1","status":"available","engine":"kvstore","endpoint_host":"127.0.0.1","endpoint_port":6379,"tls_enabled":true}],"next_token":"c1"}"#,
                     )
                 } else {
                     (
@@ -376,6 +395,21 @@ mod tests {
         )
         .expect("list");
         run(
+            &os(&[
+                "list",
+                "--limit",
+                "1",
+                "--next-token",
+                "c1",
+                "--addr",
+                &addr,
+                "--token",
+                "tok1",
+            ]),
+            OutputFormat::Json,
+        )
+        .expect("next page");
+        run(
             &os(&["get", "c1", "--addr", &addr, "--token", "tok1"]),
             OutputFormat::Json,
         )
@@ -389,7 +423,8 @@ mod tests {
         let seen = handle.join().expect("server thread");
         assert!(seen[0].starts_with("POST /v1/kvstore/clusters "));
         assert!(seen[1].starts_with("GET /v1/kvstore/clusters "));
-        assert!(seen[2].starts_with("GET /v1/kvstore/clusters/c1 "));
-        assert!(seen[3].starts_with("DELETE /v1/kvstore/clusters/c1 "));
+        assert!(seen[2].starts_with("GET /v1/kvstore/clusters?limit=1&next_token=c1 "));
+        assert!(seen[3].starts_with("GET /v1/kvstore/clusters/c1 "));
+        assert!(seen[4].starts_with("DELETE /v1/kvstore/clusters/c1 "));
     }
 }

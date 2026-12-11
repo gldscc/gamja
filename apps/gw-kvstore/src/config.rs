@@ -1,4 +1,11 @@
 //! Configuration for stateless `gamja-gw-kvstore` (`:6379` TCP/TLS RESP2/RESP3 + `:9090` probes).
+//!
+//! Set `public_endpoint_host` and `public_endpoint_port` (or the corresponding
+//! `GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST` / `GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT` env
+//! variables) explicitly on every gateway. In a local deployment with Edge
+//! listening on loopback, use `public_endpoint_host = "127.0.0.1"` and
+//! `public_endpoint_port = 6379`; production nodes use the shared public Edge
+//! DNS/IP and port, not their own listener or pod addresses.
 
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RoleClaimAuthzSettings, RuntimeLimits,
@@ -20,7 +27,6 @@ pub type AuthSettings = auth::OriginAuthFileSettings;
 /// Declarative authz bootstrap, staleness, and OIDC role-claim settings.
 pub type AuthzSettings = RoleClaimAuthzSettings;
 
-const DEFAULT_RESP_PORT: u16 = 6379;
 const DEFAULT_API_PORT: u16 = 8088;
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const HARD_MAX_CONNECTIONS: usize = 512;
@@ -39,7 +45,7 @@ const MIN_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MIN_POLL_INTERVAL.as_m
 const MAX_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MAX_POLL_INTERVAL.as_millis() as u64;
 
 const fn default_resp_bind() -> SocketAddr {
-    loopback_addr(DEFAULT_RESP_PORT)
+    loopback_addr(kvstore::DEFAULT_KVSTORE_PORT)
 }
 const fn default_api_bind() -> SocketAddr {
     loopback_addr(DEFAULT_API_PORT)
@@ -137,6 +143,11 @@ pub struct KvGatewayConfig {
     /// `:8088` HTTP/2 + mTLS control-plane listener address (native JSON + AWS ElastiCache).
     #[serde(default = "default_api_bind")]
     pub api_bind: SocketAddr,
+    /// Required client-facing shared Edge RESP endpoint (never the gateway bind).
+    #[serde(default)]
+    pub public_endpoint_host: String,
+    #[serde(default)]
+    pub public_endpoint_port: u16,
     /// Optional `:9090` `/livez`, `/readyz`, `/metrics` HTTP listener address.
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
@@ -188,6 +199,8 @@ impl Default for KvGatewayConfig {
         Self {
             bind: base.bind,
             api_bind: default_api_bind(),
+            public_endpoint_host: String::new(),
+            public_endpoint_port: 0,
             metrics_bind: base.metrics_bind,
             region: default_region(),
             cluster: default_cluster(),
@@ -275,6 +288,15 @@ impl KvGatewayConfig {
             &mut self.api_bind,
             "invalid GAMJA_KVSTORE_API_BIND",
         )?;
+        env.set_str(
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST",
+            &mut self.public_endpoint_host,
+        );
+        env.set_parsed(
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
+            &mut self.public_endpoint_port,
+            "invalid GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
+        )?;
         env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
         env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);
         env.set_opt_str(gamja_env::NODE_ID, &mut self.pod_id);
@@ -311,7 +333,12 @@ impl KvGatewayConfig {
             .build_bootstrap_config(BaseSpec::KVSTORE.service_name)
     }
 
+    pub fn public_endpoint(&self) -> Result<kvstore::ClusterEndpoint> {
+        kvstore::ClusterEndpoint::new(&self.public_endpoint_host, self.public_endpoint_port)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.public_endpoint()?;
         if self.region.is_empty() || self.region.len() > 64 {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
@@ -363,5 +390,43 @@ impl KvGatewayConfig {
         self.runtime_limits()
             .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
         self.base().validate(&BaseSpec::KVSTORE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_endpoint_is_required_and_validated() {
+        let mut config = KvGatewayConfig::default();
+        assert!(config.validate().is_err());
+        assert!(KvGatewayConfig::from_env_with(|_| None).is_err());
+        let local = KvGatewayConfig::from_env_with(|key| match key {
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => Some("127.0.0.1".into()),
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => Some("6379".into()),
+            _ => None,
+        });
+        assert!(local.is_ok());
+        config.public_endpoint_port = 6379;
+        for host in [
+            "",
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "255.255.255.255",
+            "*",
+            "http://edge",
+            "edge:6379",
+            "bad host",
+            "999.999.999.999",
+        ] {
+            config.public_endpoint_host = host.into();
+            assert!(config.validate().is_err(), "accepted {host}");
+        }
+        config.public_endpoint_host = "edge.example.test".into();
+        assert!(config.validate().is_ok());
+        config.public_endpoint_port = 0;
+        assert!(config.validate().is_err());
     }
 }
