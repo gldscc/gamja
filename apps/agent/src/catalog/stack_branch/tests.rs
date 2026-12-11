@@ -267,6 +267,7 @@ impl K4Fixture {
                 },
                 created_at_ms: 0,
                 incarnation: 0,
+                stream_specification: None,
             })
             .unwrap()
             .id
@@ -304,6 +305,7 @@ impl K4Fixture {
                 },
                 created_at_ms: 0,
                 incarnation: 0,
+                stream_specification: None,
             })
             .unwrap()
             .id
