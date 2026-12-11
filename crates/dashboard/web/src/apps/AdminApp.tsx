@@ -66,7 +66,7 @@ function userPortalHref(preserveHash = true): string {
 }
 
 function AdminConsoleApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppProps) {
-  const { toast } = useToast();
+  const { toast, notify } = useToast();
   const [activePage, setActivePage] = React.useState<AdminPage>(ADMIN_HOME_PAGE);
 
   const lifecycleRef = React.useRef<{ dispose: () => void; clear: () => void }>({
@@ -236,8 +236,13 @@ function AdminConsoleApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppP
         autopilotStatus={polling.autopilotStatus}
         overlays={overlays}
         onNavigate={navigate}
-        onOpExecuted={(auditSeq, detail) => {
-          toast(`Audit #${auditSeq}: ${detail}`, 'success');
+        onOpExecuted={(reply) => {
+          notify({
+            tone: reply.ok ? 'success' : 'error',
+            title: `Audit #${reply.audit_seq}: ${reply.outcome ?? (reply.ok ? 'ok' : 'failed')}`,
+            detail: reply.detail,
+            persist: !reply.ok,
+          });
           void polling.refreshAdminState();
         }}
         onRefreshAdminState={() => void polling.refreshAdminState()}

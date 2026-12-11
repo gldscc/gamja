@@ -84,7 +84,7 @@ export function GuardedAdminDialog({
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     if (!preview || !canSubmit) return;
-    const res = await action.run(async () => {
+    const request = await action.run(async () => {
       if (onConfirmOverride) {
         await onConfirmOverride();
         return null;
@@ -92,10 +92,13 @@ export function GuardedAdminDialog({
       if (!op) return null;
       return executeAdminOp(op, preview.confirmation_token, confirmText.trim(), csrfToken);
     });
-    if (res.ok) {
-      onOpenChange(false);
-      if (res.value) onExecuted?.(res.value);
-    }
+    if (!request.ok) return;
+
+    // A resolved audited reply completes the confirmation even if execution
+    // failed. Close the consumed confirmation and let the caller report the
+    // operation outcome; a rejected request keeps the inline error visible.
+    onOpenChange(false);
+    if (request.value) onExecuted?.(request.value);
   }
 
   return (
