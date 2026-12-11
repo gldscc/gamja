@@ -67,6 +67,7 @@ export function AutoRagPolicyTable({
             <TableHead>{t('autorag.bucket', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.table', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.mode', undefined, locale)}</TableHead>
+            <TableHead>{t('common.status', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.indexed', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.cache_hits', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.dlq', undefined, locale)}</TableHead>
@@ -76,7 +77,7 @@ export function AutoRagPolicyTable({
         <TableBody>
           {paged.rows.length === 0 ? (
             <TableStateRow
-              colSpan={8}
+              colSpan={9}
               subject={subject}
               loading={data === undefined && refreshing}
               error={data === undefined ? error : null}
@@ -87,12 +88,7 @@ export function AutoRagPolicyTable({
             paged.rows.map((item) => {
               const { policy, stats, dlq_entries } = item;
               const mode = getAutoRagPolicyMode(policy);
-              const modeLabel =
-                mode === 'hybrid'
-                  ? t('autorag.mode_hybrid', undefined, locale)
-                  : mode === 'dense'
-                    ? t('autorag.mode_dense', undefined, locale)
-                    : t('autorag.mode_bm25', undefined, locale);
+              const status = policy.enabled ? 'enabled' : 'disabled';
               const dlqTotal = Math.max(stats.dlq_count, dlq_entries.length);
               return (
                 <TableRow key={policy.policy_id}>
@@ -115,10 +111,13 @@ export function AutoRagPolicyTable({
                       <span>{policy.target_table}</span>
                     </div>
                   </TableCell>
+                  <TableCell className="text-xs">
+                    {t(`autorag.mode_${mode}`, undefined, locale)}
+                  </TableCell>
                   <TableCell>
                     <StatusLabel
-                      state={mode === 'bm25' ? 'enabled' : 'active'}
-                      label={modeLabel}
+                      state={status}
+                      label={t(`autorag.value_${status}`, undefined, locale)}
                     />
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
