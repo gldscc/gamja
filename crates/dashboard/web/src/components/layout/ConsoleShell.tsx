@@ -6,11 +6,11 @@ import { t } from '@/lib/i18n';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import type { Locale, Session } from '@/lib/types';
-import type { AdminPage, NavItemDef, NavPage, UserPage, WorkspaceKind } from './consoleNav';
+import { type NavItemDef, type NavPage, pageLabel, type WorkspaceKind } from './consoleNav';
 import { ConsoleSidebar } from './ConsoleSidebar';
 import { SyncIndicator } from './SyncIndicator';
 
-export type { AdminPage, NavItemDef, NavPage, UserPage, WorkspaceKind };
+export type { WorkspaceKind };
 
 export interface ConsoleShellProps {
   session: Session;
@@ -18,7 +18,6 @@ export interface ConsoleShellProps {
   navItems: readonly NavItemDef[];
   homePage: NavPage;
   activePage: NavPage;
-  pageTitle: string;
   locale: Locale;
   onNavigate: (page: NavPage) => void;
   onWorkspaceChange?: (workspace: WorkspaceKind) => void;
@@ -39,7 +38,6 @@ export function ConsoleShell({
   navItems,
   homePage,
   activePage,
-  pageTitle,
   locale,
   onNavigate,
   onWorkspaceChange,
@@ -53,6 +51,8 @@ export function ConsoleShell({
   children,
 }: ConsoleShellProps) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  // The header title is the active page's own metadata label, never a separately supplied string.
+  const activeItem = navItems.find((item) => item.id === activePage);
   const [brandSrc, setBrandSrc] = React.useState('/console/assets/brand/logo-inverse.svg');
 
   const handleBrandError = React.useCallback(() => {
@@ -139,7 +139,7 @@ export function ConsoleShell({
               className="lg:hidden"
             />
             <h1 className="truncate text-base font-semibold tracking-tight text-ink">
-              {pageTitle}
+              {activeItem ? pageLabel(activeItem, locale) : null}
             </h1>
           </div>
 

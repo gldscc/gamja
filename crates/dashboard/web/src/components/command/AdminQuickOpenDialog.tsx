@@ -1,16 +1,11 @@
-import {
-  Cpu,
-  Database,
-  Layers,
-  LayoutGrid,
-  Network,
-  RefreshCw,
-  ShieldCheck,
-  Stethoscope,
-  Workflow,
-} from 'lucide-react';
+import { Cpu, Layers, RefreshCw, Stethoscope } from 'lucide-react';
 import * as React from 'react';
-import type { AdminPage } from '@/components/layout/ConsoleShell';
+import {
+  ADMIN_PAGES,
+  type AdminPage,
+  pageLabel,
+  pageSearchValue,
+} from '@/components/layout/consoleNav';
 import {
   Command,
   CommandEmpty,
@@ -21,7 +16,7 @@ import {
   CommandSeparator,
 } from '@/components/ui/command';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
-import { t, type TranslationKey } from '@/lib/i18n';
+import { t } from '@/lib/i18n';
 import type { AgentCardView, TableOverviewView } from '@/lib/types';
 
 export interface AdminQuickOpenDialogProps {
@@ -35,19 +30,6 @@ export interface AdminQuickOpenDialogProps {
   onOpenDoctor: () => void;
   onRefresh: () => void;
 }
-
-const ADMIN_VIEWS: readonly {
-  id: AdminPage;
-  label: string;
-  labelKey: TranslationKey;
-  icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  { id: 'overview', labelKey: 'nav.overview', label: 'Overview', icon: LayoutGrid },
-  { id: 'topology', labelKey: 'nav.topology', label: 'Topology', icon: Network },
-  { id: 'data', labelKey: 'nav.data', label: 'Data', icon: Database },
-  { id: 'automation', labelKey: 'nav.automation', label: 'Automation', icon: Workflow },
-  { id: 'security', labelKey: 'nav.security', label: 'Security', icon: ShieldCheck },
-];
 
 export function AdminQuickOpenDialog({
   open,
@@ -78,17 +60,17 @@ export function AdminQuickOpenDialog({
             <CommandEmpty>{t('quick_open.empty')}</CommandEmpty>
 
             <CommandGroup heading={t('quick_open.group_admin_views')}>
-              {ADMIN_VIEWS.map((view) => {
-                const Icon = view.icon;
+              {ADMIN_PAGES.map((page) => {
+                const Icon = page.icon;
                 return (
                   <CommandItem
-                    key={`admin-${view.id}`}
-                    value={`admin ${view.label} ${t(view.labelKey)}`}
-                    onSelect={() => runAndClose(() => onSelectNav(view.id))}
+                    key={`admin-${page.id}`}
+                    value={pageSearchValue('admin', page)}
+                    onSelect={() => runAndClose(() => onSelectNav(page.id))}
                   >
                     <span className="flex items-center gap-2">
                       <Icon className="h-3.5 w-3.5 text-muted" />
-                      <span>{view.label}</span>
+                      <span>{pageLabel(page)}</span>
                     </span>
                     <span className="font-code text-2xs text-subtle">{t('space.admin_short')}</span>
                   </CommandItem>

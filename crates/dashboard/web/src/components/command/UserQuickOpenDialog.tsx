@@ -1,14 +1,11 @@
-import {
-  Database,
-  Disc,
-  FolderOpen,
-  HardDrive,
-  KeyRound,
-  Package,
-  Webhook,
-} from 'lucide-react';
+import { Database, Disc, FolderOpen, HardDrive, Package } from 'lucide-react';
 import * as React from 'react';
-import type { UserPage } from '@/components/layout/ConsoleShell';
+import {
+  pageLabel,
+  pageSearchValue,
+  USER_PAGES,
+  type UserPage,
+} from '@/components/layout/consoleNav';
 import {
   Command,
   CommandEmpty,
@@ -19,7 +16,7 @@ import {
   CommandSeparator,
 } from '@/components/ui/command';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
-import { t, type TranslationKey } from '@/lib/i18n';
+import { t } from '@/lib/i18n';
 import type { ShareInfo, TableOverviewView, UserVolume } from '@/lib/types';
 
 export interface UserQuickOpenDialogProps {
@@ -37,64 +34,6 @@ export interface UserQuickOpenDialogProps {
   onSelectRepo: (repo: string) => void;
   onSelectVolume?: (volumeId: string) => void;
 }
-
-const USER_VIEWS: readonly {
-  id: UserPage;
-  label: string;
-  labelKey: TranslationKey;
-  keywords: string;
-  icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  {
-    id: 'buckets',
-    labelKey: 'nav.buckets',
-    label: 'Buckets',
-    keywords: 's3 object storage presign copy',
-    icon: HardDrive,
-  },
-  {
-    id: 'tables',
-    labelKey: 'nav.tables',
-    label: 'Tables & Vector',
-    keywords: 'dynamodb vector rag hybrid colbert',
-    icon: Database,
-  },
-  {
-    id: 'files',
-    labelKey: 'nav.files',
-    label: 'File shares',
-    keywords: 'nfs webdav directory mount',
-    icon: FolderOpen,
-  },
-  {
-    id: 'registry',
-    labelKey: 'nav.registry',
-    label: 'Registry',
-    keywords: 'oci docker images tags manifests',
-    icon: Package,
-  },
-  {
-    id: 'volumes',
-    labelKey: 'nav.block_volumes',
-    label: 'Block volumes',
-    keywords: 'csi pvc snapshots storageclass',
-    icon: Disc,
-  },
-  {
-    id: 'webhooks',
-    labelKey: 'nav.webhooks',
-    label: 'Webhooks & CDC',
-    keywords: 'events dlq slack discord hmac',
-    icon: Webhook,
-  },
-  {
-    id: 'credentials',
-    labelKey: 'nav.credentials',
-    label: 'Credentials',
-    keywords: 'sts rbac endpoints tokens account',
-    icon: KeyRound,
-  },
-];
 
 export function UserQuickOpenDialog({
   open,
@@ -129,17 +68,17 @@ export function UserQuickOpenDialog({
             <CommandEmpty>{t('quick_open.empty')}</CommandEmpty>
 
             <CommandGroup heading={t('quick_open.group_user_space')}>
-              {USER_VIEWS.map((view) => {
-                const Icon = view.icon;
+              {USER_PAGES.map((page) => {
+                const Icon = page.icon;
                 return (
                   <CommandItem
-                    key={`user-${view.id}`}
-                    value={`user ${view.label} ${t(view.labelKey)} ${view.keywords}`}
-                    onSelect={() => runAndClose(() => onSelectNav(view.id))}
+                    key={`user-${page.id}`}
+                    value={pageSearchValue('user', page)}
+                    onSelect={() => runAndClose(() => onSelectNav(page.id))}
                   >
                     <span className="flex items-center gap-2">
                       <Icon className="h-3.5 w-3.5 text-muted" />
-                      <span>{view.label}</span>
+                      <span>{pageLabel(page)}</span>
                     </span>
                     <span className="font-code text-2xs text-subtle">{t('space.user_short')}</span>
                   </CommandItem>

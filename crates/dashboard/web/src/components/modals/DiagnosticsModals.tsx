@@ -1,5 +1,5 @@
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
-import type { AdminPage } from '@/components/layout/ConsoleShell';
+import type { AdminPage } from '@/components/layout/consoleNav';
 import { isAutopilotActive, PilotWidget } from '@/components/pilot/PilotWidget';
 import { DetailSheet } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
