@@ -23,6 +23,8 @@ export interface PendingUploadsCardProps {
   resource: CursorResource<UploadListResponse>;
   locale: Locale;
   uploadBusy: boolean;
+  refreshing?: boolean;
+  onRefresh: () => Promise<void>;
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
   onDiscardUpload: (session: UploadSession) => Promise<void>;
 }
@@ -31,6 +33,8 @@ export function PendingUploadsCard({
   resource,
   locale,
   uploadBusy,
+  refreshing = false,
+  onRefresh,
   onUploadFile,
   onDiscardUpload,
 }: PendingUploadsCardProps) {
@@ -133,8 +137,8 @@ export function PendingUploadsCard({
                     label: t('nav.refresh'),
                     ariaLabel: `${t('nav.refresh')} ${sess.path}`,
                     icon: RefreshCw,
-                    disabled: loading,
-                    onClick: onRetry,
+                    disabled: loading || refreshing,
+                    onClick: () => void onRefresh(),
                   });
                 }
                 if (phase.canDiscard) {

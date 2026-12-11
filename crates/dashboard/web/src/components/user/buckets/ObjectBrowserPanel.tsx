@@ -187,6 +187,8 @@ export function ObjectBrowserPanel({
         resource={pendingUploadsResource}
         locale={locale}
         uploadBusy={uploadBusy || !catalogPage}
+        refreshing={loadingObjects}
+        onRefresh={onRefresh}
         onUploadFile={onUploadFile}
         onDiscardUpload={onDiscardUpload}
       />

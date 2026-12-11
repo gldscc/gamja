@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-import { sendUploadPart, uploadCommand, type UploadContext } from './api';
+import { RequestTimeoutError, sendUploadPart, uploadCommand, type UploadContext } from './api';
 import type {
   UploadSession,
   UploadSessionStatus,
@@ -8,6 +8,7 @@ import type {
 } from './types';
 
 const HASH_CHUNK_BYTES = 1024 * 1024;
+const STATUS_POLL_REQUEST_TIMEOUT_MS = 12_000;
 export const DEFAULT_COMPLETION_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_COMPLETION_WAIT_TIMEOUT_MS = 60_000;
 
@@ -258,16 +259,32 @@ export async function monitorUploadPublication(
     }
     shouldWait = true;
 
+    signal?.throwIfAborted();
     const remainingForRequest = deadline - Date.now();
-    const state = await uploadCommand<UploadStatusResponse>(
-      ctx,
-      'status',
-      { id: latestSession.id },
-      {
-        signal,
-        timeoutMs: Math.max(1, Math.min(12_000, remainingForRequest > 0 ? remainingForRequest : 12_000)),
-      },
-    );
+    if (remainingForRequest <= 0) {
+      throw new UploadPublicationPendingError(latestSession);
+    }
+
+    let state: UploadStatusResponse;
+    try {
+      state = await uploadCommand<UploadStatusResponse>(
+        ctx,
+        'status',
+        { id: latestSession.id },
+        {
+          signal,
+          timeoutMs: Math.min(STATUS_POLL_REQUEST_TIMEOUT_MS, remainingForRequest),
+        },
+      );
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      if (err instanceof RequestTimeoutError) {
+        throw new UploadPublicationPendingError(latestSession);
+      }
+      throw err;
+    }
     latestSession = state.session;
     const status = assertUploadSessionStatus(latestSession.status);
 
