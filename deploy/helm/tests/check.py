@@ -190,6 +190,25 @@ def check_console_origins(docs, data_origin: str, admin_origin: str):
         assert env.get("GAMJA_PUBLIC_ORIGIN") == want, (comp, env.get("GAMJA_PUBLIC_ORIGIN"))
 
 
+def check_id_vault_service_readiness(docs, replicas, unseal_secret=None):
+    # Both deployment modes use the daemon's single provider-derived readiness policy.
+    deployment = one(docs, "Deployment", suffix="-id-vault")["spec"]
+    assert deployment["replicas"] == replicas
+    container = deployment["template"]["spec"]["containers"][0]
+    env = {e["name"]: e for e in container["env"]}
+    if unseal_secret is None:
+        assert "GAMJA_ID_VAULT_UNSEAL_KEY" not in env
+    else:
+        assert env["GAMJA_ID_VAULT_UNSEAL_KEY"]["valueFrom"]["secretKeyRef"] == unseal_secret
+    for probe in ("startupProbe", "readinessProbe"):
+        assert container[probe]["httpGet"] == {"path": "/readyz", "port": "metrics"}
+    assert container["livenessProbe"]["httpGet"] == {"path": "/livez", "port": "metrics"}
+    service = one(docs, "Service", suffix="-id-vault")["spec"]
+    assert service["type"] == "ClusterIP" and not service.get("publishNotReadyAddresses", False)
+    assert service["selector"] == deployment["selector"]["matchLabels"]
+    assert service["selector"].items() <= deployment["template"]["metadata"]["labels"].items()
+
+
 def check_webdav_auth_front_door(bin_dir: Path, ingress_base):
     # #962: the dedicated host keeps the public URLs but splits auth and DAV upstreams.
     dav_host = {
@@ -205,14 +224,7 @@ def check_webdav_auth_front_door(bin_dir: Path, ingress_base):
         "networkPolicy": {"enabled": True},
     }
     docs = render(manual)
-    deployment = one(docs, "Deployment", suffix="-id-vault")["spec"]
-    assert deployment["replicas"] == 1
-    container = deployment["template"]["spec"]["containers"][0]
-    assert "GAMJA_ID_VAULT_UNSEAL_KEY" not in {e["name"] for e in container["env"]}
-    for probe in ("startupProbe", "readinessProbe"):
-        assert container[probe]["httpGet"] == {"path": "/readyz", "port": "metrics"}
-    service = one(docs, "Service", suffix="-id-vault")["spec"]
-    assert service["type"] == "ClusterIP" and not service.get("publishNotReadyAddresses", False)
+    check_id_vault_service_readiness(docs, replicas=1)
     configs = config_map(docs)
     for cfg in ("gw-webdav.toml", "id-vault.toml"):
         assert tomllib.loads(configs[cfg])["public_origin"] == "https://dav.gamja.example.invalid"
@@ -221,6 +233,14 @@ def check_webdav_auth_front_door(bin_dir: Path, ingress_base):
     assert edge["router"]["webdav_host"] == "dav.gamja.example.invalid"
     assert edge["upstreams"]["id_vault"]["addr"] == "test-gamja-id-vault:8084"
     assert edge["upstreams"]["gw_webdav"]["addr"] == "test-gamja-gw-webdav:8081"
+    # A dedicated host must not opt a scaled auto-unseal deployment into manual readiness.
+    secret = {"name": "gamja-id-unseal", "key": "unseal-key"}
+    scaled = render({**manual, "idVault": {
+        "enabled": True, "replicaCount": 2, "unsealKeySecret": secret,
+    }})
+    check_id_vault_service_readiness(scaled, replicas=2, unseal_secret=secret)
+    scaled_edge = tomllib.loads(one(scaled, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    assert scaled_edge == edge
     # No new egress by default; explicitly approve the external provider's addresses, never a
     # catch-all CIDR, and leave every other NetworkPolicy (including Console) unchanged.
     oidc = {**manual, "auth": {"oidc": {"enabled": True, "issuer": "https://idp.example.invalid"}}}
@@ -1017,6 +1037,9 @@ def main():
     check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
     check_console_split(production)
     # #962: gamja-id serves the user auth front door, so it checks CSRF/Origin against the public origin.
+    check_id_vault_service_readiness(
+        production, replicas=2, unseal_secret={"name": "gamja-id-unseal", "key": "unseal-key"},
+    )
     assert tomllib.loads(config_map(production)["id-vault.toml"])["public_origin"] == "https://gamja.example.com"
     check_console_origins(production, "https://gamja.example.com", "https://admin.gamja.example.com")
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")

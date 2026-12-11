@@ -602,8 +602,8 @@ rdb:
 # Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics).
 # Multi-replica deployments (`replicaCount > 1`) MUST configure envelope auto-unseal via `unsealKeySecret`;
 # manual Shamir unseal keeps shares/root KEK in pod-local RAM (requires `replicaCount: 1`).
-# `/readyz` reports initialized service readiness, including sealed pods: auth is independent
-# of the seal, while cryptographic operations remain unavailable until unsealed.
+# `/readyz` admits a manually sealed single-replica service once auth is initialized.
+# Auto-unseal pods must be unsealed to be ready, so the shared Service excludes resealed replicas.
 idVault:
   enabled: false
   replicaCount: 1

@@ -1398,7 +1398,7 @@ async fn scim_and_idp_directory_share_single_idp_directory_and_oidc_authority() 
 }
 
 #[tokio::test]
-async fn readyz_tracks_service_readiness_independently_of_vault_seal() -> Result<()> {
+async fn readyz_manual_unseal_keeps_initialized_auth_reachable() -> Result<()> {
     let unseal = Arc::new(ShamirUnsealProvider::new(2, 3)?);
     let h = open_test_vault(unseal).await?;
     let svc = h.svc;
@@ -1464,6 +1464,50 @@ async fn readyz_tracks_service_readiness_independently_of_vault_seal() -> Result
         .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
         .await;
     assert_eq!(not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn readyz_auto_unseal_requires_unsealed_crypto_capability() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x11; 32]))).await?;
+    let svc = h.svc;
+    let headers = HeaderMap::new();
+
+    // An auto-unseal replica must never advertise ready before obtaining its root KEK.
+    for (sealed, expected_status) in [
+        (true, StatusCode::SERVICE_UNAVAILABLE),
+        (false, StatusCode::OK),
+        (true, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        assert_eq!(svc.keys.is_sealed(), sealed);
+        let response = svc
+            .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+            .await;
+        assert_eq!(response.status(), expected_status);
+        let payload: Value = serde_json::from_slice(
+            &response
+                .into_body()
+                .collect()
+                .await
+                .expect("readiness body")
+                .to_bytes(),
+        )
+        .expect("readiness JSON");
+        assert_eq!(payload, json!({"ready": !sealed, "sealed": sealed}));
+        if sealed {
+            svc.bootstrap_auto_unseal()?;
+        } else {
+            svc.keys.seal()?;
+        }
+    }
+
+    // Re-running bootstrap auto-unseal restores the KEK; draining still wins.
+    assert!(!svc.keys.is_sealed());
+    svc.set_ready(false);
+    let response = svc
+        .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
 

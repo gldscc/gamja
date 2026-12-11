@@ -35,7 +35,7 @@ use std::{
 };
 use transport::{
     CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices,
-    bootstrap::write_pki_files_atomic, start_multiplex_tls,
+    bootstrap::write_pki_files_atomic, probe_loopback, start_multiplex_tls,
 };
 use xmltree::Element;
 
@@ -375,7 +375,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
 
     let id = IdVaultNode::start(IdVaultAppConfig {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: None,
+        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         public_origin: ORIGIN.into(),
         bootstrap: Some(BootstrapSettings {
             agent_addr: Some(agent.address().to_string()),
@@ -393,6 +393,12 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     .await
     .expect("gamja-id authority must initialize");
     assert_eq!(id.phase(), NodePhase::Sealed, "no auto-unseal configured");
+    // Compose's probe client checks the same endpoint used by Helm readiness. It must
+    // admit this sealed manual deployment before public-host auth and DAV traffic.
+    probe_loopback(&format!(
+        "http://{}/readyz",
+        id.metrics_addr().expect("metrics listener")
+    ))?;
 
     let gw_addr = gw.webdav_addr().to_string();
     let id_addr = id.http_addr().to_string();

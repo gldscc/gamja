@@ -106,17 +106,15 @@ pub async fn dispatch_raw(
         return json_resp(StatusCode::OK, &json!({ "status": "live" }));
     }
     if method == Method::GET && path == "/readyz" {
-        // A sealed vault can still serve the initialized credential authority. The
-        // crypto route gate below (and peer RPC gate) continues to require unseal.
-        let ready = svc.ready_flag.load(Ordering::Acquire);
-        let code = if ready {
+        let state = svc.readiness();
+        let code = if state.ready {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         };
         return json_resp(
             code,
-            &json!({ "ready": ready, "sealed": svc.keys.is_sealed() }),
+            &json!({ "ready": state.ready, "sealed": state.sealed }),
         );
     }
 

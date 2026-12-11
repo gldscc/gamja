@@ -125,6 +125,89 @@ async fn http_call(
     Ok((resp.status.as_u16(), resp.body.to_vec()))
 }
 
+/// The normal Service only publishes endpoints whose readiness probe succeeds.
+/// Check both probes (and liveness) against each real replica, not a simulated seal flag.
+async fn assert_replica_probes(client: &HttpClient, node: &IdVaultNode, ready: u16) -> Result<()> {
+    let endpoints = [
+        format!("https://localhost:{}", node.http_addr().port()),
+        format!("http://{}", node.metrics_addr().expect("metrics listener")),
+    ];
+    for base in endpoints {
+        let (status, _) =
+            http_call(client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
+        assert_eq!(status, ready, "{base}/readyz");
+        let (status, _) =
+            http_call(client, Method::GET, &format!("{base}/livez"), &[], vec![]).await?;
+        assert_eq!(status, 200, "{base}/livez");
+    }
+    Ok(())
+}
+
+async fn verify_resealed_replica_is_excluded(
+    client: &HttpClient,
+    primary: &IdVaultNode,
+    mut replica_cfg: IdVaultAppConfig,
+    ca: &CaAuthority,
+    pki_dir: &Path,
+) -> Result<()> {
+    let node_id = "id-vault-2";
+    sign_and_write_leaf(ca, pki_dir, 103, PeerRole::IdVault, node_id)?;
+    let bootstrap = replica_cfg.bootstrap.as_mut().expect("cluster bootstrap");
+    bootstrap.pki_dir = Some(pki_dir.to_owned());
+    bootstrap.node_id = Some(node_id.to_owned());
+    // No racing auto-unseal initialization: the first replica already committed its root KEK.
+    replica_cfg.bind = (Ipv4Addr::LOCALHOST, 0).into();
+    replica_cfg.metrics_bind = Some((Ipv4Addr::LOCALHOST, 0).into());
+    let replica = IdVaultNode::start(replica_cfg).await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while replica.phase() != NodePhase::Ready {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("second auto-unseal replica must converge");
+    assert_replica_probes(client, primary, 200).await?;
+    assert_replica_probes(client, &replica, 200).await?;
+
+    let primary_base = format!("https://localhost:{}", primary.http_addr().port());
+    let (status, _) = http_call(
+        client,
+        Method::POST,
+        &format!("{primary_base}/v1/sys/seal"),
+        &[("x-vault-token", "adm-blackout-tok")],
+        vec![],
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(primary.phase(), NodePhase::Sealed);
+    assert_replica_probes(client, primary, 503).await?;
+    assert_eq!(replica.phase(), NodePhase::Ready);
+    assert_replica_probes(client, &replica, 200).await?;
+
+    // The resealed replica cannot serve token operations; the healthy peer still
+    // serves the same public IdP endpoint through its real cluster-mTLS listener.
+    let (status, _) = http_call(
+        client,
+        Method::POST,
+        &format!("{primary_base}/sts"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(status, 503);
+    let replica_base = format!("https://localhost:{}", replica.http_addr().port());
+    let (status, _) = http_call(
+        client,
+        Method::GET,
+        &format!("{replica_base}/.well-known/openid-configuration"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(status, 200);
+    replica.shutdown().await
+}
+
 fn amz_date_now() -> String {
     format_rfc3339_utc(now_secs())
         .chars()
@@ -204,7 +287,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         ..IdVaultAppConfig::default()
     };
 
-    let id_node = IdVaultNode::start(id_cfg).await?;
+    let id_node = IdVaultNode::start(id_cfg.clone()).await?;
     let id_base = format!("https://localhost:{}", id_node.http_addr().port());
     let metrics_base = format!("http://{}", id_node.metrics_addr().expect("maddr"));
 
@@ -584,6 +667,16 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         serde_json::from_slice::<Value>(&aud_b).expect("aj")["valid"],
         true
     );
+
+    // A shared auto-unseal deployment must withdraw only the resealed replica.
+    verify_resealed_replica_is_excluded(
+        &client,
+        &id_node,
+        id_cfg,
+        &ca,
+        &dir.path().join("id-replica-pki"),
+    )
+    .await?;
 
     id_node.shutdown().await?;
     agent_node.shutdown()?;

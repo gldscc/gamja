@@ -30,7 +30,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -53,20 +53,6 @@ pub enum NodePhase {
 }
 
 impl NodePhase {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Sealed,
-            2 => Self::Ready,
-            _ => Self::Bootstrapping,
-        }
-    }
-
-    /// The listener and credential authority are initialized even while vault keys are sealed.
-    /// Crypto routes enforce the seal independently of service readiness.
-    pub const fn is_service_ready(self) -> bool {
-        !matches!(self, Self::Bootstrapping)
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bootstrapping => "Bootstrapping",
@@ -77,7 +63,6 @@ impl NodePhase {
 }
 
 struct RuntimeSlot {
-    phase: AtomicU8,
     service: RwLock<Option<Arc<IdVaultService>>>,
     bootstrap: Mutex<Option<BootstrapHandle>>,
 }
@@ -85,24 +70,23 @@ struct RuntimeSlot {
 impl RuntimeSlot {
     fn new() -> Self {
         Self {
-            phase: AtomicU8::new(NodePhase::Bootstrapping as u8),
             service: RwLock::new(None),
             bootstrap: Mutex::new(None),
         }
     }
 
-    fn current_phase(&self) -> NodePhase {
-        let p = NodePhase::from_u8(self.phase.load(Ordering::Acquire));
-        if p != NodePhase::Bootstrapping
-            && let Some(svc) = self.service.read().as_ref()
-        {
-            return if svc.keys.is_sealed() {
-                NodePhase::Sealed
-            } else {
-                NodePhase::Ready
-            };
-        }
-        p
+    fn probe_state(&self, accepting: &AtomicBool) -> (NodePhase, bool) {
+        let service = self.service.read();
+        let Some(svc) = service.as_ref() else {
+            return (NodePhase::Bootstrapping, false);
+        };
+        let state = svc.readiness();
+        let phase = if state.sealed {
+            NodePhase::Sealed
+        } else {
+            NodePhase::Ready
+        };
+        (phase, accepting.load(Ordering::Acquire) && state.ready)
     }
 }
 
@@ -141,8 +125,7 @@ impl IdVaultNode {
             Some(start_metrics_server(
                 mbind,
                 Arc::new(move || {
-                    let phase = m_slot.current_phase();
-                    let is_ready = r_gate.load(Ordering::Acquire) && phase.is_service_ready();
+                    let (_, is_ready) = m_slot.probe_state(&r_gate);
                     MetricsSnapshot {
                         ready: is_ready,
                         fenced: false,
@@ -227,7 +210,7 @@ impl IdVaultNode {
     }
 
     pub fn phase(&self) -> NodePhase {
-        self.slot.current_phase()
+        self.slot.probe_state(&self.ready).0
     }
 
     pub(crate) fn exit_future(
@@ -300,16 +283,10 @@ async fn activate_cluster_vault(
     let vstore = VaultStore::new(tp, ids);
     let svc = IdVaultService::new(vstore, Arc::clone(&authority), unseal, svc_cfg, None);
     let svc_boot = Arc::clone(&svc);
-    let st = tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
+    tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
         .await
         .map_err(|_| model::Error::ResourceExhausted("id-vault unseal task failed".into()))??;
-    let next_phase = if st.sealed {
-        NodePhase::Sealed
-    } else {
-        NodePhase::Ready
-    };
     *slot.service.write() = Some(svc);
-    slot.phase.store(next_phase as u8, Ordering::Release);
     Ok((authority, tracker))
 }
 
@@ -478,7 +455,7 @@ where
     B::Data: Buf,
 {
     let path = req.uri().path();
-    let phase = slot.current_phase();
+    let (phase, is_ready) = slot.probe_state(&ready_gate);
     if req.method() == http::Method::GET && path == "/livez" {
         return json_status(
             StatusCode::OK,
@@ -486,7 +463,6 @@ where
         );
     }
     if req.method() == http::Method::GET && path == "/readyz" {
-        let is_ready = ready_gate.load(Ordering::Acquire) && phase.is_service_ready();
         let code = if is_ready {
             StatusCode::OK
         } else {

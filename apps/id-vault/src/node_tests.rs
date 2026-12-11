@@ -16,7 +16,10 @@ use transport::{http_json::decode_domain_error, id_vault_rpc::IdVaultRpc};
 
 async fn route(method: Method, path: &str, role: PeerRole) -> (StatusCode, Bytes) {
     let slot = Arc::new(RuntimeSlot::new());
-    assert_eq!(slot.current_phase(), NodePhase::Bootstrapping);
+    assert_eq!(
+        slot.probe_state(&AtomicBool::new(true)),
+        (NodePhase::Bootstrapping, false)
+    );
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -39,10 +42,14 @@ async fn route(method: Method, path: &str, role: PeerRole) -> (StatusCode, Bytes
 }
 
 #[test]
-fn service_readiness_is_independent_of_the_crypto_seal() {
-    assert!(!NodePhase::Bootstrapping.is_service_ready());
-    assert!(NodePhase::Sealed.is_service_ready());
-    assert!(NodePhase::Ready.is_service_ready());
+fn bootstrap_stays_not_ready_even_when_listener_accepts_connections() {
+    let slot = RuntimeSlot::new();
+    for accepting in [false, true] {
+        assert_eq!(
+            slot.probe_state(&AtomicBool::new(accepting)),
+            (NodePhase::Bootstrapping, false)
+        );
+    }
 }
 
 #[tokio::test]
