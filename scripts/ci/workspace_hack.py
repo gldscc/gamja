@@ -226,9 +226,14 @@ def compute_unification_sets(
     linux_target, linux_host = query_tree(
         baseline_args, LINUX_TARGET, all_ws_names, cwd=cwd
     )
-    macos_target, macos_host = query_tree(
+    macos_target, _ = query_tree(
         baseline_args, MACOS_TARGET, all_ws_names, cwd=cwd
     )
+    # `cargo tree --target=<triple>` resolves build/proc-macro dependencies for the
+    # *current* host OS rather than `<triple>` (e.g., `rustix` enables `libc/extra_traits`
+    # on macOS hosts but uses `linux-raw-sys` on Linux hosts). Use `--target=all` for the
+    # host feature union so `--write` and `--check` are identical on macOS and Linux.
+    _, all_host = query_tree(baseline_args, "all", all_ws_names, cwd=cwd)
 
     diff_target_keys: set[tuple[str, str]] = set()
     diff_host_keys: set[tuple[str, str]] = set()
@@ -275,7 +280,10 @@ def compute_unification_sets(
         return common, linux_only
 
     common_deps, linux_deps = split_platform(diff_target_keys, linux_target, macos_target)
-    common_build, linux_build = split_platform(diff_host_keys, linux_host, macos_host)
+    common_build: FeatureMap = {
+        key: all_host.get(key, linux_host[key]) for key in sorted(diff_host_keys)
+    }
+    linux_build: FeatureMap = {}
     return common_deps, linux_deps, common_build, linux_build
 
 
@@ -297,7 +305,8 @@ def format_dep_lines(entries: FeatureMap) -> list[str]:
             fields.append(f'package = "{name}"')
         else:
             key = name
-        fields.append(f'version = "{ver}"')
+        req_ver = ver.split("+", 1)[0]
+        fields.append(f'version = "{req_ver}"')
         if "default" in feats:
             extra = sorted(feats - {"default"})
             if extra:

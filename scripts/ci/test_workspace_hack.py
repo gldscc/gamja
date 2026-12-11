@@ -46,6 +46,7 @@ class WorkspaceHackUnitTest(unittest.TestCase):
             ("libc", "0.2.191"): frozenset({"default", "extra_traits", "std"}),
             ("syn", "2.0.119"): frozenset({"default", "visit-mut"}),
             ("syn", "3.0.10"): frozenset({"default", "fold", "visit-mut"}),
+            ("zstd-sys", "2.1.3+zstd.1.5.7"): frozenset({"legacy", "std"}),
         })
         self.assertEqual(
             lines,
@@ -56,6 +57,7 @@ class WorkspaceHackUnitTest(unittest.TestCase):
                 'libc = { version = "0.2.191", features = ["extra_traits", "std"] }',
                 'syn-2 = { package = "syn", version = "2.0.119", features = ["visit-mut"] }',
                 'syn-3 = { package = "syn", version = "3.0.10", features = ["fold", "visit-mut"] }',
+                'zstd-sys = { version = "2.1.3", default-features = false, features = ["legacy", "std"] }',
             ],
         )
 
