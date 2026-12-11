@@ -6,6 +6,9 @@ mod budget_tests;
 mod cluster_tests;
 #[path = "../gateway_backend.rs"]
 pub(crate) mod gateway_backend;
+pub(crate) mod plane;
+#[cfg(test)]
+mod plane_tests;
 pub mod router;
 pub(crate) mod schema_pin;
 pub mod validate;
@@ -17,8 +20,9 @@ use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
+    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
+    start_gateway_metrics_with_extra,
 };
 use model::Result;
 use std::{
@@ -46,6 +50,7 @@ pub struct TableGatewayNode {
     exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
+    plane: Arc<PlaneIsolation>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -57,7 +62,7 @@ impl TableGatewayNode {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -80,12 +85,16 @@ impl TableGatewayNode {
             config.region.clone(),
         ));
         let admission = Arc::new(TableAdmissionController::new(
-            config.max_active_requests,
             config.max_inflight_body_bytes,
             config.default_rcu,
             config.default_wcu,
             config.burst_seconds,
         )?);
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let body_read_timeout = Duration::from_secs(config.effective_body_read_timeout_seconds());
         let verifier = Arc::new(
             SigV4Verifier::new(
@@ -101,6 +110,7 @@ impl TableGatewayNode {
             Arc::clone(&backend) as _,
             backend,
             admission,
+            Arc::clone(&plane),
             verifier,
             GatewayLimits {
                 max_body_bytes: config.max_body_bytes,
@@ -109,7 +119,7 @@ impl TableGatewayNode {
             },
         );
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -131,18 +141,23 @@ impl TableGatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let (metrics, metrics_addr) = start_metrics_listener(
+            config.base.metrics_bind,
+            Arc::clone(&ready),
+            Some(pool),
+            Arc::clone(&plane),
+        )?;
 
         Ok(Self {
             http_addr,
             metrics_addr,
-            drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
             stop,
             exited: Some(exited),
             task: Some(task),
             sync_task,
+            plane,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -184,9 +199,10 @@ impl TableGatewayNode {
         )
     }
 
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce Authority, stop probes.
+    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, drain planes, quiesce Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
+        let plane = Arc::clone(&self.plane);
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -199,6 +215,7 @@ impl TableGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
                 }
@@ -207,4 +224,15 @@ impl TableGatewayNode {
         )
         .await
     }
+}
+
+/// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
+fn start_metrics_listener(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: Option<transport::AgentPool>,
+    plane: Arc<PlaneIsolation>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let extra_metrics: ExtraMetricsProvider = Arc::new(move || plane.render_openmetrics());
+    start_gateway_metrics_with_extra(metrics_bind, ready, pool, Some(extra_metrics))
 }

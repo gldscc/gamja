@@ -217,7 +217,8 @@ fn build_app(
         DataApiOptions {
             default_cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x44u8; 32]),
-            max_active_requests: 16,
+            plane: gateway_kit::PlaneIsolation::new(gateway_kit::PlaneIsolationLimits::default())
+                .unwrap(),
             max_body_bytes: 1024 * 1024,
             max_inflight_body_bytes: 2 * 1024 * 1024,
             body_read_timeout: Duration::from_secs(5),

@@ -23,6 +23,7 @@ pub enum DynamoErrorCode {
     TransactionConflictException,
     IdempotentParameterMismatchException,
     ProvisionedThroughputExceededException,
+    ThrottlingException,
     AccessDeniedException,
     UnrecognizedClientException,
     InvalidSignatureException,
@@ -42,6 +43,7 @@ impl DynamoErrorCode {
             Self::ProvisionedThroughputExceededException => {
                 "ProvisionedThroughputExceededException"
             }
+            Self::ThrottlingException => "ThrottlingException",
             Self::AccessDeniedException => "AccessDeniedException",
             Self::UnrecognizedClientException => "UnrecognizedClientException",
             Self::InvalidSignatureException => "InvalidSignatureException",
@@ -70,6 +72,7 @@ impl DynamoErrorCode {
     pub const fn http_status(self) -> StatusCode {
         match self {
             Self::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::ThrottlingException => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_REQUEST,
         }
     }

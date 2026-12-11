@@ -409,14 +409,28 @@ impl GatewaySigV4Authorizer {
     where
         F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
     {
-        Self::authorize_actions(
+        self.authorize_session_with_loader_freshness(
             verified,
             input,
-            &[],
             tag_loader,
             VerificationFreshness::CachedDataPlane,
         )
         .await
+    }
+
+    /// Authorize an already-verified SigV4 session with an optional lazy context loader honoring
+    /// `freshness` (`CachedDataPlane` vs `LiveControlPlane`).
+    pub async fn authorize_session_with_loader_freshness<F>(
+        &self,
+        verified: &VerifiedSigV4Session,
+        input: SigV4AuthzInput,
+        tag_loader: Option<F>,
+        freshness: VerificationFreshness,
+    ) -> Result<(), GatewaySigV4Error>
+    where
+        F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
+    {
+        Self::authorize_actions(verified, input, &[], tag_loader, freshness).await
     }
 
     /// Authorize an already-verified SigV4 session for a request that any of several

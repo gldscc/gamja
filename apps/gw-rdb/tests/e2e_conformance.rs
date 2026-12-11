@@ -988,7 +988,7 @@ fn config_env_overrides_and_validation_rules() {
         _ => None,
     })
     .unwrap();
-    assert_eq!(cfg.bind.port(), 5432);
+    assert_eq!(cfg.base.bind.port(), 5432);
     assert_eq!(cfg.data_api_bind.port(), 8086);
     assert_eq!(cfg.region, "ap-northeast-2");
     assert_eq!(cfg.cluster, "prod-aurora");

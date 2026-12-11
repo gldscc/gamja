@@ -200,21 +200,19 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
         &ca,
     )?;
 
-    let mut cfg = TableGatewayConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
-        metrics_bind: None,
-        bootstrap: Some(transport::BootstrapSettings {
-            controller_seeds: vec![],
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(client_tls_dir),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        }),
-        ..TableGatewayConfig::default()
-    };
+    let mut cfg = TableGatewayConfig::default();
+    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.base.metrics_bind = None;
+    cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![],
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent.address().to_string()),
+        tls_dir: Some(client_tls_dir),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
+    });
     cfg.auth.public_origin = "http://127.0.0.1:8080".into();
     cfg.auth.allow_insecure_loopback = true;
 

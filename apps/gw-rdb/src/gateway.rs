@@ -12,8 +12,9 @@ use crate::{
 };
 use contracts::rdb::RdbPort;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
+    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
+    start_gateway_metrics_with_extra,
 };
 use model::Result;
 use std::{
@@ -42,6 +43,7 @@ pub struct RdbGatewayNode {
     exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
+    plane: Arc<PlaneIsolation>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -52,7 +54,7 @@ impl RdbGatewayNode {
     pub async fn start(config: RdbGatewayConfig) -> Result<Self> {
         config.validate()?;
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, data_tls) =
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
@@ -108,6 +110,11 @@ impl RdbGatewayNode {
             })
             .transpose()?;
         let tx_token_key = authority.derive_domain_key(TX_TOKEN_DOMAIN);
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let data_app = RdsDataApiApp::new(
             backend,
             data_verifier,
@@ -115,7 +122,7 @@ impl RdbGatewayNode {
             DataApiOptions {
                 default_cluster: config.cluster.clone(),
                 tx_token_key,
-                max_active_requests: config.max_active_requests,
+                plane: Arc::clone(&plane),
                 max_body_bytes: config.max_body_bytes,
                 max_inflight_body_bytes: config.effective_max_inflight_body_bytes(),
                 body_read_timeout: Duration::from_secs(
@@ -125,7 +132,7 @@ impl RdbGatewayNode {
             },
         );
 
-        let pg_listener = TcpListener::bind(config.bind).await?;
+        let pg_listener = TcpListener::bind(config.base.bind).await?;
         let pg_addr = pg_listener.local_addr()?;
         let data_listener = TcpListener::bind(config.data_api_bind).await?;
         let data_api_addr = data_listener.local_addr()?;
@@ -142,7 +149,7 @@ impl RdbGatewayNode {
         ));
 
         let max_conns = config.max_connections;
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let stop_pg = stopping.clone();
         let stop_data = stopping;
         let task = tokio::spawn(async move {
@@ -162,8 +169,12 @@ impl RdbGatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let (metrics, metrics_addr) = start_metrics_listener(
+            config.base.metrics_bind,
+            Arc::clone(&ready),
+            Some(pool),
+            Arc::clone(&plane),
+        )?;
 
         Ok(Self {
             pg_addr,
@@ -175,6 +186,7 @@ impl RdbGatewayNode {
             exited: Some(exited),
             task: Some(task),
             sync_task,
+            plane,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -206,9 +218,10 @@ impl RdbGatewayNode {
         )
     }
 
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listeners, quiesce Authority, stop probes.
+    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listeners, drain planes, quiesce Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
+        let plane = Arc::clone(&self.plane);
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -221,6 +234,7 @@ impl RdbGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
                 }
@@ -229,4 +243,15 @@ impl RdbGatewayNode {
         )
         .await
     }
+}
+
+/// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
+fn start_metrics_listener(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: Option<transport::AgentPool>,
+    plane: Arc<PlaneIsolation>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let extra_metrics: ExtraMetricsProvider = Arc::new(move || plane.render_openmetrics());
+    start_gateway_metrics_with_extra(metrics_bind, ready, pool, Some(extra_metrics))
 }

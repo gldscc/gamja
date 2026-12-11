@@ -632,7 +632,7 @@ mod tests {
             Some(dir),
             BTreeMap::from([(PartitionId(1), port)]),
         );
-        let adm = TableAdmissionController::new(16, 1024 * 1024, 0, 0, 1).unwrap();
+        let adm = TableAdmissionController::new(1024 * 1024, 0, 0, 1).unwrap();
         let body = json!({
             "TransactItems": [
                 { "Get": { "TableName": "metered", "Key": { "pk": { "S": "a" } } } },

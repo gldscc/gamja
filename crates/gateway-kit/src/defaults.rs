@@ -365,6 +365,70 @@ where
         self.set_opt_path(env::AUTHZ_BOOTSTRAP_FILE, bootstrap_file);
         self.apply_security_staleness(max_staleness_secs)
     }
+
+    /// Apply canonical `GAMJA_PREAUTH_*`, `GAMJA_CP_*`, and `GAMJA_DP_*` plane-isolation overrides.
+    pub fn apply_plane_isolation(
+        &self,
+        target: &mut Option<crate::config::PlaneIsolationLimitsWire>,
+    ) -> Result<()> {
+        let mut wire = target.unwrap_or_default();
+        let mut changed = false;
+        changed |= self.apply_plane_budget(
+            &mut wire.preauth,
+            (
+                env::PREAUTH_MAX_CONCURRENT,
+                "invalid GAMJA_PREAUTH_MAX_CONCURRENT",
+            ),
+            (
+                env::PREAUTH_RATE_LIMIT_RPS,
+                "invalid GAMJA_PREAUTH_RATE_LIMIT_RPS",
+            ),
+            (env::PREAUTH_BURST, "invalid GAMJA_PREAUTH_BURST"),
+        )?;
+        changed |= self.apply_plane_budget(
+            &mut wire.control,
+            (env::CP_MAX_CONCURRENT, "invalid GAMJA_CP_MAX_CONCURRENT"),
+            (env::CP_RATE_LIMIT_RPS, "invalid GAMJA_CP_RATE_LIMIT_RPS"),
+            (env::CP_BURST, "invalid GAMJA_CP_BURST"),
+        )?;
+        changed |= self.apply_plane_budget(
+            &mut wire.data,
+            (env::DP_MAX_CONCURRENT, "invalid GAMJA_DP_MAX_CONCURRENT"),
+            (env::DP_RATE_LIMIT_RPS, "invalid GAMJA_DP_RATE_LIMIT_RPS"),
+            (env::DP_BURST, "invalid GAMJA_DP_BURST"),
+        )?;
+        if changed {
+            *target = Some(wire);
+        }
+        Ok(())
+    }
+
+    fn apply_plane_budget(
+        &self,
+        target: &mut Option<crate::config::PlaneBudgetLimitsWire>,
+        max_conc: (&'static str, &'static str),
+        rps: (&'static str, &'static str),
+        burst: (&'static str, &'static str),
+    ) -> Result<bool> {
+        let mut budget = target.unwrap_or_default();
+        let mut changed = false;
+        if let Some(v) = self.parse::<usize>(max_conc.0, max_conc.1)? {
+            budget.max_concurrent = Some(v);
+            changed = true;
+        }
+        if let Some(v) = self.parse::<u64>(rps.0, rps.1)? {
+            budget.rate_limit_rps = Some(v);
+            changed = true;
+        }
+        if let Some(v) = self.parse::<u64>(burst.0, burst.1)? {
+            budget.burst = Some(v);
+            changed = true;
+        }
+        if changed {
+            *target = Some(budget);
+        }
+        Ok(changed)
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +600,42 @@ mod tests {
             ),
             Err(Error::InvalidArgument(std::borrow::Cow::Borrowed("clash")))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_plane_isolation_parses_all_nine_env_vars_and_rejects_invalid() -> Result<()> {
+        let env = EnvReader::new(|k| match k {
+            env::PREAUTH_MAX_CONCURRENT => Some("12".into()),
+            env::PREAUTH_RATE_LIMIT_RPS => Some("100".into()),
+            env::PREAUTH_BURST => Some("20".into()),
+            env::CP_MAX_CONCURRENT => Some("8".into()),
+            env::CP_RATE_LIMIT_RPS => Some("50".into()),
+            env::CP_BURST => Some("10".into()),
+            env::DP_MAX_CONCURRENT => Some("64".into()),
+            env::DP_RATE_LIMIT_RPS => Some("500".into()),
+            env::DP_BURST => Some("100".into()),
+            _ => None,
+        });
+        let mut wire = None;
+        env.apply_plane_isolation(&mut wire)?;
+        let limits = wire.unwrap_or_default().into_limits(32);
+        assert_eq!(limits.preauth.max_concurrent, 12);
+        assert_eq!(limits.preauth.rate_limit_rps, 100);
+        assert_eq!(limits.preauth.burst, 20);
+        assert_eq!(limits.control.max_concurrent, 8);
+        assert_eq!(limits.control.rate_limit_rps, 50);
+        assert_eq!(limits.control.burst, 10);
+        assert_eq!(limits.data.max_concurrent, 64);
+        assert_eq!(limits.data.rate_limit_rps, 500);
+        assert_eq!(limits.data.burst, 100);
+
+        let bad_env = EnvReader::new(|k| match k {
+            env::CP_RATE_LIMIT_RPS => Some("not-a-number".into()),
+            _ => None,
+        });
+        let mut bad_wire = None;
+        assert!(bad_env.apply_plane_isolation(&mut bad_wire).is_err());
         Ok(())
     }
 }

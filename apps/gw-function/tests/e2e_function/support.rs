@@ -126,6 +126,7 @@ pub struct Fixture {
     origin: String,
     pub async_queue: Arc<dyn AsyncInvocationQueue>,
     pub service: Arc<GatewayService>,
+    pub app: Arc<FunctionGatewayApp>,
     s3_state: Arc<MockS3State>,
     authority: Arc<Authority>,
     client: HttpClient,
@@ -147,23 +148,59 @@ impl Fixture {
         Self::start_with_s3_access(pass_role, &[]).await
     }
 
+    fn default_test_config() -> FunctionGatewayConfig {
+        let mut cfg = FunctionGatewayConfig::default();
+        cfg.base.metrics_bind = None;
+        cfg
+    }
+
     pub async fn start_with_s3_access(pass_role: PassRole, s3_resources: &[&str]) -> Self {
         Self::start_with_caller(
             pass_role,
             "root",
             None,
             s3_resources,
-            Default::default(),
+            Self::default_test_config(),
+            None,
             None,
         )
         .await
     }
 
+    pub async fn start_with_config(config: FunctionGatewayConfig) -> Self {
+        Self::start_with_caller(PassRole::Lambda, "root", None, &[], config, None, None).await
+    }
+
+    pub async fn start_with_config_and_clock(
+        config: FunctionGatewayConfig,
+        plane_clock: Arc<dyn model::time::Clock>,
+    ) -> Self {
+        Self::start_with_caller(
+            PassRole::Lambda,
+            "root",
+            None,
+            &[],
+            config,
+            None,
+            Some(plane_clock),
+        )
+        .await
+    }
+
     pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
-        let mut config = FunctionGatewayConfig::default();
+        let mut config = Self::default_test_config();
         config.internal_gateways.s3_endpoint = Some(s3_endpoint);
         config.max_body_bytes = 128 * 1024 * 1024;
-        Self::start_with_caller(PassRole::Lambda, "root", None, s3_resources, config, None).await
+        Self::start_with_caller(
+            PassRole::Lambda,
+            "root",
+            None,
+            s3_resources,
+            config,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn start_in_namespace(
@@ -176,7 +213,8 @@ impl Fixture {
             namespace,
             boundary_policy,
             s3_resources,
-            Default::default(),
+            Self::default_test_config(),
+            None,
             None,
         )
         .await
@@ -191,8 +229,9 @@ impl Fixture {
             "root",
             None,
             &[],
-            Default::default(),
+            Self::default_test_config(),
             Some(pki),
+            None,
         )
         .await
     }
@@ -204,6 +243,7 @@ impl Fixture {
         s3_resources: &[&str],
         mut config: FunctionGatewayConfig,
         cluster: Option<Arc<ClusterTestPki>>,
+        plane_clock: Option<Arc<dyn model::time::Clock>>,
     ) -> Self {
         let fn_slot = cluster
             .as_ref()
@@ -296,12 +336,25 @@ impl Fixture {
         );
         let verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));
-        let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config).unwrap();
+        let app = match plane_clock {
+            Some(clock) => {
+                let plane = gateway_kit::PlaneIsolation::with_clock(
+                    config
+                        .base
+                        .effective_plane_isolation(config.max_active_requests),
+                    clock,
+                )
+                .unwrap();
+                FunctionGatewayApp::with_plane(Arc::clone(&service), verifier, &config, plane)
+                    .unwrap()
+            }
+            None => FunctionGatewayApp::new(Arc::clone(&service), verifier, &config).unwrap(),
+        };
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
             fn_slot,
-            app,
+            Arc::clone(&app),
             8,
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -330,6 +383,7 @@ impl Fixture {
             cluster,
             async_queue,
             service,
+            app,
             s3_state,
             authority,
             client: HttpClient::new(Default::default()).unwrap(),
@@ -341,6 +395,14 @@ impl Fixture {
 
     pub fn authority(&self) -> &Arc<Authority> {
         &self.authority
+    }
+
+    pub fn table(&self) -> &Arc<MemTable> {
+        &self.table
+    }
+
+    pub fn access_key(&self) -> &str {
+        &self.key.access_key
     }
 
     pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {

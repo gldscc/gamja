@@ -3,7 +3,10 @@ use contracts::authz::LAMBDA_SERVICE_PRINCIPAL;
 use function::{FunctionError, FunctionResult, aws::router::RouteAuthorization};
 use gateway_kit::{
     security::FrontDoorTransport,
-    sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, SigV4AuthzInput, VerifiedSigV4Session},
+    sigv4::{
+        GatewaySigV4Authorizer, GatewaySigV4Error, SigV4AuthzInput, VerificationFreshness,
+        VerifiedSigV4Session,
+    },
 };
 
 pub(crate) async fn authorize(
@@ -13,12 +16,13 @@ pub(crate) async fn authorize(
     resource_policy_json: Option<String>,
     transport: FrontDoorTransport,
     request_id: Option<contracts::RequestId>,
+    freshness: VerificationFreshness,
 ) -> FunctionResult<()> {
     let resource_policy_namespace = resource_policy_json
         .as_ref()
         .map(|_| session.namespace().to_owned());
     authorizer
-        .authorize_session(
+        .authorize_session_with_freshness(
             session,
             SigV4AuthzInput {
                 action: route.action.into(),
@@ -30,13 +34,14 @@ pub(crate) async fn authorize(
                 request_id,
                 ..Default::default()
             },
+            freshness,
         )
         .await
         .map_err(map_error)?;
 
     if let Some(role) = route.pass_role_arn {
         authorizer
-            .authorize_session(
+            .authorize_session_with_freshness(
                 session,
                 SigV4AuthzInput {
                     action: contracts::iam_actions::iam::PASS_ROLE.into(),
@@ -47,6 +52,7 @@ pub(crate) async fn authorize(
                     request_id,
                     ..Default::default()
                 },
+                freshness,
             )
             .await
             .map_err(map_error)?;
@@ -64,7 +70,7 @@ pub(crate) async fn authorize(
             ));
         }
         authorizer
-            .authorize_session(
+            .authorize_session_with_freshness(
                 session,
                 SigV4AuthzInput {
                     action: contracts::iam_actions::s3::GET_OBJECT.into(),
@@ -74,6 +80,7 @@ pub(crate) async fn authorize(
                     request_id,
                     ..Default::default()
                 },
+                freshness,
             )
             .await
             .map_err(map_error)?;
@@ -81,7 +88,7 @@ pub(crate) async fn authorize(
 
     if let Some(target_fn_arn) = route.target_function_arn {
         authorizer
-            .authorize_session(
+            .authorize_session_with_freshness(
                 session,
                 SigV4AuthzInput {
                     action: route.action.into(),
@@ -91,6 +98,7 @@ pub(crate) async fn authorize(
                     request_id,
                     ..Default::default()
                 },
+                freshness,
             )
             .await
             .map_err(map_error)?;

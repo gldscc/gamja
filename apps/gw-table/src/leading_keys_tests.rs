@@ -430,9 +430,7 @@ impl QueryAuthHarness {
             op: Some(TargetOp::Query),
             body: Some(&body),
             executor: Some(&self.executor),
-            source_ip: None,
-            secure_transport: None,
-            request_id: None,
+            ..Default::default()
         };
         self.verifier
             .verify_and_authorize_ctx_at(
