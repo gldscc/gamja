@@ -4,7 +4,10 @@ import type { PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { TableItemsPanel } from '@/components/user/tables/TableItemsPanel';
+import {
+  INITIAL_TABLE_ITEMS_QUERY,
+  TableItemsPanel,
+} from '@/components/user/tables/TableItemsPanel';
 import * as api from '@/lib/api';
 import type { TableItemRecord, TableOverviewView } from '@/lib/types';
 import { SAMPLE_TABLE } from './fixtures';
@@ -41,12 +44,7 @@ function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
       itemsLoading={false}
       itemsError={null}
       itemsUpdatedAt={null}
-      itemMode="scan"
-      onItemModeChange={vi.fn()}
-      queryPk=""
-      onQueryPkChange={vi.fn()}
-      querySk=""
-      onQuerySkChange={vi.fn()}
+      submittedQuery={INITIAL_TABLE_ITEMS_QUERY}
       itemNavigation={{
         page: 1,
         hasNext: false,

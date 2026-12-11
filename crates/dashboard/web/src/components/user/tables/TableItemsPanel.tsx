@@ -24,9 +24,32 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
-import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
+import type {
+  Locale,
+  TableItemRecord,
+  TableItemsQueryRequest,
+  TableOverviewView,
+} from '@/lib/types';
 import { TableItemDialogs } from './TableItemDialogs';
 import { exampleTableKeys, extractItemKey, formatTableItemKey } from './tableUtils';
+
+export const INITIAL_TABLE_ITEMS_QUERY: TableItemsQueryRequest = { mode: 'scan', limit: 100 };
+
+export function buildTableItemsQuery(
+  mode: TableItemsQueryRequest['mode'],
+  pkInput: string,
+  skInput: string,
+  hasSortKey: boolean,
+): TableItemsQueryRequest {
+  const pk = mode === 'scan' ? '' : pkInput.trim();
+  const sk = mode === 'scan' || !hasSortKey ? '' : skInput.trim();
+  return {
+    ...INITIAL_TABLE_ITEMS_QUERY,
+    mode,
+    ...(pk ? { pk } : {}),
+    ...(sk ? { sk } : {}),
+  };
+}
 
 export interface TableItemsPanelProps {
   activeTable: TableOverviewView;
@@ -37,14 +60,9 @@ export interface TableItemsPanelProps {
   itemsLoading: boolean;
   itemsError: Error | null;
   itemsUpdatedAt: number | null;
-  itemMode: 'scan' | 'query' | 'get';
-  onItemModeChange: (mode: 'scan' | 'query' | 'get') => void;
-  queryPk: string;
-  onQueryPkChange: (pk: string) => void;
-  querySk: string;
-  onQuerySkChange: (sk: string) => void;
+  submittedQuery: TableItemsQueryRequest;
   itemNavigation: CursorNavigation;
-  onRunQuery: () => void;
+  onRunQuery: (query: TableItemsQueryRequest) => void;
   onRefresh: () => Promise<void>;
   onItemsMutated: () => Promise<void>;
 }
@@ -58,22 +76,45 @@ export function TableItemsPanel({
   itemsLoading,
   itemsError,
   itemsUpdatedAt,
-  itemMode,
-  onItemModeChange,
-  queryPk,
-  onQueryPkChange,
-  querySk,
-  onQuerySkChange,
+  submittedQuery,
   itemNavigation,
   onRunQuery,
   onRefresh,
   onItemsMutated,
 }: TableItemsPanelProps) {
+  const [syncedQuery, setSyncedQuery] = React.useState(submittedQuery);
+  const [itemMode, setItemMode] = React.useState<TableItemsQueryRequest['mode']>(
+    submittedQuery.mode,
+  );
+  const [queryPk, setQueryPk] = React.useState(submittedQuery.pk ?? '');
+  const [querySk, setQuerySk] = React.useState(submittedQuery.sk ?? '');
+
+  if (syncedQuery !== submittedQuery) {
+    setSyncedQuery(submittedQuery);
+    setItemMode(submittedQuery.mode);
+    setQueryPk(submittedQuery.pk ?? '');
+    setQuerySk(submittedQuery.sk ?? '');
+  }
+
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
   const [itemEditorMode, setItemEditorMode] = React.useState<'put' | 'update'>('put');
   const [editingKey, setEditingKey] = React.useState<Record<string, unknown> | null>(null);
   const [itemJson, setItemJson] = React.useState('');
   const [deleteItemTarget, setDeleteItemTarget] = React.useState<TableItemRecord | null>(null);
+
+  const handleRunQuery = () => {
+    if (itemsLoading || branchRequestOptions === null) return;
+    const query = buildTableItemsQuery(
+      itemMode,
+      queryPk,
+      querySk,
+      Boolean(activeTable.sort_key),
+    );
+    setItemMode(query.mode);
+    setQueryPk(query.pk ?? '');
+    setQuerySk(query.sk ?? '');
+    onRunQuery(query);
+  };
 
   return (
     <>
@@ -93,7 +134,7 @@ export function TableItemsPanel({
           <div className="flex flex-wrap items-center gap-2">
             <Select
               value={itemMode}
-              onValueChange={(v) => onItemModeChange(v as 'scan' | 'query' | 'get')}
+              onValueChange={(v) => setItemMode(v as TableItemsQueryRequest['mode'])}
             >
               <SelectTrigger
                 size="sm"
@@ -112,7 +153,7 @@ export function TableItemsPanel({
               <>
                 <Input
                   value={queryPk}
-                  onChange={(e) => onQueryPkChange(e.target.value)}
+                  onChange={(e) => setQueryPk(e.target.value)}
                   placeholder={t(
                     'tables.pk_value',
                     { name: activeTable.partition_key.name },
@@ -123,7 +164,7 @@ export function TableItemsPanel({
                 {activeTable.sort_key && (
                   <Input
                     value={querySk}
-                    onChange={(e) => onQuerySkChange(e.target.value)}
+                    onChange={(e) => setQuerySk(e.target.value)}
                     placeholder={t(
                       'tables.sk_optional',
                       { name: activeTable.sort_key.name },
@@ -137,7 +178,7 @@ export function TableItemsPanel({
             <Button
               variant="secondary"
               size="sm"
-              onClick={onRunQuery}
+              onClick={handleRunQuery}
               disabled={itemsLoading || branchRequestOptions === null}
               icon={Play}
             >
