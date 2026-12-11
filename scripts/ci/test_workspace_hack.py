@@ -69,11 +69,13 @@ class WorkspaceHackUnitTest(unittest.TestCase):
             linux_deps={("rustix", "1.1.6"): frozenset({"mount"})},
             common_build={("cc", "1.11.2"): frozenset({"parallel"})},
             linux_build={},
+            macos_build={("libc", "0.2.191"): frozenset({"extra_traits"})},
         )
         self.assertIn("[dependencies]\n", manifest)
         self.assertIn('[target.\'cfg(target_os = "linux")\'.dependencies]\n', manifest)
         self.assertIn("[build-dependencies]\n", manifest)
         self.assertNotIn('[target.\'cfg(target_os = "linux")\'.build-dependencies]', manifest)
+        self.assertIn('[target.\'cfg(target_os = "macos")\'.build-dependencies]\n', manifest)
 
     def test_workspace_hack_manifest_drift(self) -> None:
         with mock.patch.dict(os.environ, {"CARGO_TERM_COLOR": "always"}):
@@ -83,36 +85,96 @@ class WorkspaceHackUnitTest(unittest.TestCase):
         real_members, has_hack = wh.load_real_workspace_members()
         self.assertTrue(has_hack)
         all_ws = set(real_members) | {wh.WORKSPACE_HACK_PACKAGE}
-        baseline = wh.query_tree(
-            ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE],
-            wh.LINUX_TARGET,
-            all_ws,
-        )
-        augmented = wh.query_tree(["--workspace"], wh.LINUX_TARGET, all_ws)
-        for kind, original, final in zip(("target", "host"), baseline, augmented):
-            with self.subTest(scope="full", kind=kind):
+        native_target = wh.MACOS_TARGET if sys.platform == "darwin" else wh.LINUX_TARGET
+
+        def assert_scope_pair(
+            label: str,
+            original: wh.FeatureMap,
+            final: wh.FeatureMap,
+            narrowed_list: list[tuple[str, wh.FeatureMap]],
+        ) -> None:
+            with self.subTest(scope="full", kind=label):
                 # Exact equality includes keys, features, and even banned direct crates:
                 # adding the synthetic member must not change the original main graph.
                 self.assertEqual(original, final)
-
-        self.assertIn("dashboard", real_members)
-        for package in real_members:
-            narrowed = wh.query_tree(
-                ["-p", package, "-p", wh.WORKSPACE_HACK_PACKAGE],
-                wh.LINUX_TARGET,
-                all_ws,
-            )
-            for kind, original, selected in zip(("target", "host"), baseline, narrowed):
-                with self.subTest(scope=package, kind=kind):
+            for package, selected in narrowed_list:
+                with self.subTest(scope=package, kind=label):
                     # Narrowed graphs can omit crates, but cannot introduce new ones or
                     # change shared features. Directly banned crates cannot be forced
                     # into the synthetic member and remain covered by full equality.
                     actual = {
-                        k: features for k, features in selected.items()
+                        k: features
+                        for k, features in selected.items()
                         if k[0] not in wh.BANNED_DIRECT_CRATES
                     }
                     expected = {k: original[k] for k in actual if k in original}
                     self.assertEqual(expected, actual)
+
+        # Native target checks both target and host graphs directly via `cargo tree`
+        # (on Linux CI, `native_target == LINUX_TARGET`).
+        base_t, base_h = wh.query_tree(
+            ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE],
+            native_target,
+            all_ws,
+        )
+        aug_t, aug_h = wh.query_tree(["--workspace"], native_target, all_ws)
+        self.assertIn("dashboard", real_members)
+        narrow_t: list[tuple[str, wh.FeatureMap]] = []
+        narrow_h: list[tuple[str, wh.FeatureMap]] = []
+        for package in real_members:
+            nt, nh = wh.query_tree(
+                ["-p", package, "-p", wh.WORKSPACE_HACK_PACKAGE],
+                native_target,
+                all_ws,
+            )
+            narrow_t.append((package, nt))
+            narrow_h.append((package, nh))
+        assert_scope_pair("target", base_t, aug_t, narrow_t)
+        assert_scope_pair("host", base_h, aug_h, narrow_h)
+
+        # Verify the metadata host resolver matches `cargo tree` on this host and also
+        # preserves the Linux host graph regardless of whether tests run on macOS or Linux.
+        metadata = wh.load_workspace_metadata()
+        self.assertEqual(
+            wh.resolve_host_features(metadata, real_members, native_target, all_ws),
+            base_h,
+        )
+        if native_target != wh.LINUX_TARGET:
+            linux_base_t, _ = wh.query_tree(
+                ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE],
+                wh.LINUX_TARGET,
+                all_ws,
+            )
+            linux_aug_t, _ = wh.query_tree(["--workspace"], wh.LINUX_TARGET, all_ws)
+            linux_narrow_t = [
+                (
+                    pkg,
+                    wh.query_tree(
+                        ["-p", pkg, "-p", wh.WORKSPACE_HACK_PACKAGE],
+                        wh.LINUX_TARGET,
+                        all_ws,
+                    )[0],
+                )
+                for pkg in real_members
+            ]
+            assert_scope_pair("linux-target", linux_base_t, linux_aug_t, linux_narrow_t)
+
+            linux_base_h = wh.resolve_host_features(
+                metadata, real_members, wh.LINUX_TARGET, all_ws
+            )
+            linux_aug_h = wh.resolve_host_features(
+                metadata, [*real_members, wh.WORKSPACE_HACK_PACKAGE], wh.LINUX_TARGET, all_ws
+            )
+            linux_narrow_h = [
+                (
+                    pkg,
+                    wh.resolve_host_features(
+                        metadata, [pkg, wh.WORKSPACE_HACK_PACKAGE], wh.LINUX_TARGET, all_ws
+                    ),
+                )
+                for pkg in real_members
+            ]
+            assert_scope_pair("linux-host", linux_base_h, linux_aug_h, linux_narrow_h)
 
 
 if __name__ == "__main__":

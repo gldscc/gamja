@@ -22,6 +22,14 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workspace_hack_host import (  # noqa: E402
+    LINUX_TARGET,
+    MACOS_TARGET,
+    eval_cfg,
+    resolve_host_features,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_HACK_PACKAGE = "workspace-hack"
 WORKSPACE_HACK_DIR = ROOT / "crates" / "workspace-hack"
@@ -33,9 +41,6 @@ WORKSPACE_HACK_BUILD = WORKSPACE_HACK_DIR / "build.rs"
 # are unified transitively through their allowlisted wrapper crates (e.g.
 # `form_urlencoded` unifies `percent-encoding`).
 BANNED_DIRECT_CRATES = frozenset({"reqwest", "percent-encoding", "hex", "constant_time_eq"})
-
-LINUX_TARGET = "x86_64-unknown-linux-gnu"
-MACOS_TARGET = "aarch64-apple-darwin"
 
 SECTION_RE = re.compile(r"^([│├└─\s]*)\[(build|dev)-dependencies\]$")
 CRATE_RE = re.compile(
@@ -209,8 +214,8 @@ def expand_transitive_closure(
 
 def compute_unification_sets(
     cwd: Path = ROOT,
-) -> tuple[FeatureMap, FeatureMap, FeatureMap, FeatureMap]:
-    """Compute `(common_deps, linux_deps, common_build_deps, linux_build_deps)`."""
+) -> tuple[FeatureMap, FeatureMap, FeatureMap, FeatureMap, FeatureMap]:
+    """Compute `(common_deps, linux_deps, common_build, linux_build, macos_build)`."""
     metadata = load_workspace_metadata(cwd)
     members = set(metadata["workspace_members"])
     names = sorted(
@@ -225,68 +230,72 @@ def compute_unification_sets(
         else ["--workspace"]
     )
 
-    linux_target, linux_host = query_tree(
-        baseline_args, LINUX_TARGET, all_ws_names, cwd=cwd
-    )
-    macos_target, _ = query_tree(
-        baseline_args, MACOS_TARGET, all_ws_names, cwd=cwd
-    )
-    # `cargo tree --target=<triple>` resolves build/proc-macro dependencies for the
-    # *current* host OS rather than `<triple>` (e.g., `rustix` enables `libc/extra_traits`
-    # on macOS hosts but uses `linux-raw-sys` on Linux hosts). Use `--target=all` for the
-    # host feature union so `--write` and `--check` are identical on macOS and Linux.
-    _, all_host = query_tree(baseline_args, "all", all_ws_names, cwd=cwd)
+    linux_target, _ = query_tree(baseline_args, LINUX_TARGET, all_ws_names, cwd=cwd)
+    macos_target, _ = query_tree(baseline_args, MACOS_TARGET, all_ws_names, cwd=cwd)
+    linux_host = resolve_host_features(metadata, real_members, LINUX_TARGET, all_ws_names)
+    macos_host = resolve_host_features(metadata, real_members, MACOS_TARGET, all_ws_names)
 
     diff_target_keys: set[tuple[str, str]] = set()
     diff_host_keys: set[tuple[str, str]] = set()
 
-    def scan_member(pkg: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
-        sub_t, sub_h = query_tree(["-p", pkg], LINUX_TARGET, all_ws_names, cwd=cwd)
-        dt = {
+    def scan_member(pkg: str) -> set[tuple[str, str]]:
+        sub_t, _ = query_tree(["-p", pkg], LINUX_TARGET, all_ws_names, cwd=cwd)
+        return {
             k
             for k, fset in sub_t.items()
             if k in linux_target and fset != linux_target[k] and k[0] not in BANNED_DIRECT_CRATES
         }
-        dh = {
-            k
-            for k, fset in sub_h.items()
-            if k in linux_host and fset != linux_host[k] and k[0] not in BANNED_DIRECT_CRATES
-        }
-        return dt, dh
 
     workers = min(8, max(1, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for dt, dh in pool.map(scan_member, real_members):
+        for dt in pool.map(scan_member, real_members):
             diff_target_keys.update(dt)
-            diff_host_keys.update(dh)
+
+    for pkg in real_members:
+        for host_base, target in ((linux_host, LINUX_TARGET), (macos_host, MACOS_TARGET)):
+            sub_h = resolve_host_features(metadata, [pkg], target, all_ws_names)
+            diff_host_keys.update(
+                k
+                for k, fset in sub_h.items()
+                if k in host_base and fset != host_base[k] and k[0] not in BANNED_DIRECT_CRATES
+            )
 
     diff_target_keys = expand_transitive_closure(diff_target_keys, linux_target, metadata)
-    diff_host_keys = expand_transitive_closure(diff_host_keys, linux_host, metadata)
+    diff_host_keys = (
+        expand_transitive_closure(diff_host_keys, linux_host, metadata)
+        | expand_transitive_closure(diff_host_keys, macos_host, metadata)
+    )
 
     def split_platform(
-        keys: set[tuple[str, str]], linux_map: FeatureMap, macos_map: FeatureMap
-    ) -> tuple[FeatureMap, FeatureMap]:
+        keys: set[tuple[str, str]],
+        linux_map: FeatureMap,
+        macos_map: FeatureMap,
+        *,
+        include_macos: bool = False,
+    ) -> tuple[FeatureMap, FeatureMap, FeatureMap]:
         common: FeatureMap = {}
         linux_only: FeatureMap = {}
+        macos_only: FeatureMap = {}
         for key in sorted(keys):
-            lf = linux_map[key]
-            if key in macos_map:
-                mf = macos_map[key]
-                shared = lf & mf
-                extra_linux = lf - mf
-                common[key] = shared
-                if extra_linux:
-                    linux_only[key] = extra_linux
-            else:
+            lf = linux_map.get(key)
+            mf = macos_map.get(key)
+            if lf is not None and mf is not None:
+                common[key] = lf & mf
+                if lf - mf:
+                    linux_only[key] = lf - mf
+                if include_macos and (mf - lf):
+                    macos_only[key] = mf - lf
+            elif lf is not None:
                 linux_only[key] = lf
-        return common, linux_only
+            elif include_macos and mf is not None:
+                macos_only[key] = mf
+        return common, linux_only, macos_only
 
-    common_deps, linux_deps = split_platform(diff_target_keys, linux_target, macos_target)
-    common_build: FeatureMap = {
-        key: all_host.get(key, linux_host[key]) for key in sorted(diff_host_keys)
-    }
-    linux_build: FeatureMap = {}
-    return common_deps, linux_deps, common_build, linux_build
+    common_deps, linux_deps, _ = split_platform(diff_target_keys, linux_target, macos_target)
+    common_build, linux_build, macos_build = split_platform(
+        diff_host_keys, linux_host, macos_host, include_macos=True
+    )
+    return common_deps, linux_deps, common_build, linux_build, macos_build
 
 
 def format_dep_lines(entries: FeatureMap) -> list[str]:
@@ -329,6 +338,7 @@ def render_manifest(
     linux_deps: FeatureMap,
     common_build: FeatureMap,
     linux_build: FeatureMap,
+    macos_build: FeatureMap | None = None,
 ) -> str:
     sections: list[str] = [
         "# AUTO-GENERATED by `python3 scripts/ci/workspace_hack.py --write` — DO NOT EDIT BY HAND.",
@@ -357,6 +367,7 @@ def render_manifest(
     append_section('[target.\'cfg(target_os = "linux")\'.dependencies]', linux_deps)
     append_section("[build-dependencies]", common_build)
     append_section('[target.\'cfg(target_os = "linux")\'.build-dependencies]', linux_build)
+    append_section('[target.\'cfg(target_os = "macos")\'.build-dependencies]', macos_build or {})
     return "\n".join(sections)
 
 
@@ -367,8 +378,8 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--check", action="store_true", help="Verify crates/workspace-hack/Cargo.toml is up to date")
     args = parser.parse_args(argv)
 
-    common_deps, linux_deps, common_build, linux_build = compute_unification_sets()
-    expected = render_manifest(common_deps, linux_deps, common_build, linux_build)
+    common_deps, linux_deps, common_build, linux_build, macos_build = compute_unification_sets()
+    expected = render_manifest(common_deps, linux_deps, common_build, linux_build, macos_build)
 
     if args.write:
         WORKSPACE_HACK_DIR.mkdir(parents=True, exist_ok=True)
@@ -387,7 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Wrote {WORKSPACE_HACK_MANIFEST.relative_to(ROOT)} "
             f"({len(common_deps)} deps, {len(linux_deps)} linux deps, "
-            f"{len(common_build)} build-deps, {len(linux_build)} linux build-deps)."
+            f"{len(common_build)} build-deps, {len(linux_build)} linux build-deps, "
+            f"{len(macos_build)} macos build-deps)."
         )
         return 0
 
@@ -412,7 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"workspace-hack manifest check PASSED "
         f"({len(common_deps)} deps, {len(linux_deps)} linux deps, "
-        f"{len(common_build)} build-deps, {len(linux_build)} linux build-deps)."
+        f"{len(common_build)} build-deps, {len(linux_build)} linux build-deps, "
+        f"{len(macos_build)} macos build-deps)."
     )
     return 0
 

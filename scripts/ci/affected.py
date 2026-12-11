@@ -37,6 +37,7 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     "scripts/ci/affected.py",
     "scripts/ci/pipeline.py",
     "scripts/ci/workspace_hack.py",
+    "scripts/ci/workspace_hack_host.py",
     "scripts/ci/timings.json",
     "scripts/ci/run.sh",
     "scripts/ci/seccomp_profile.py",
