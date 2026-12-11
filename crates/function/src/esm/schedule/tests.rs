@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn ms(value: &str) -> u64 {
     model::time::parse_rfc3339_utc(value).unwrap() * 1000
@@ -121,80 +120,24 @@ fn rate_starts_after_a_full_interval_and_only_returns_the_latest_due_slot() {
 }
 
 #[test]
-fn enforces_input_and_window_inclusive_limits() {
-    let build = |len, window| {
-        Schedule::new(
-            "rate(1 minute)".into(),
-            None,
-            Some(serde_json::json!("x".repeat(len))),
-            Some(window),
-            0,
-        )
-    };
-    let schedule = build(MAX_ASYNC_PAYLOAD_BYTES - 2, 15).unwrap();
-    assert!(schedule.dispatch_delay_ms("id") < 15 * MINUTE_MS);
-    assert!(build(MAX_ASYNC_PAYLOAD_BYTES - 1, 15).is_err());
-    assert!(build(0, 16).is_err());
+fn enforces_wrapped_payload_and_window_inclusive_limits() {
+    let build =
+        |input, window| Schedule::new("rate(1 minute)".into(), None, Some(input), Some(window), 0);
+    let uuid = "48996045-4b19-4385-81a5-1e870c20e1b1";
+    let arn = "arn:gamja:scheduler:us-east-1:acme:schedule/test";
+    let slot = u64::MAX;
+    let id = format!("{uuid}-{slot}");
+    let schedule = build(serde_json::json!("a\\\"💡"), 15).unwrap();
+    let limit = schedule.wrapped_event(arn, &id, slot).unwrap().len();
+    schedule.validate_payload(uuid, arn, limit).unwrap();
+    assert!(matches!(
+        schedule.validate_payload(uuid, arn, limit - 1),
+        Err(FunctionError::RequestTooLarge(_))
+    ));
+    assert!(schedule.dispatch_delay_ms(uuid) < 15 * MINUTE_MS);
+    assert!(build(serde_json::json!({}), 16).is_err());
     let default = Schedule::new("rate(1 minute)".into(), None, None, None, 0).unwrap();
     assert_eq!(default.timezone, "UTC");
     assert_eq!(default.input, serde_json::json!({}));
-    assert_eq!(default.dispatch_delay_ms("id"), 0);
-}
-
-struct LostClaim {
-    attempts: AtomicUsize,
-}
-
-#[async_trait]
-impl ScheduleRuntime for LostClaim {
-    async fn claim(
-        &self,
-        _: &EventSourceMappingRecord,
-        _: &str,
-        slot: u64,
-        _: u64,
-    ) -> FunctionResult<bool> {
-        assert_eq!(slot, 120 * MINUTE_MS);
-        self.attempts.fetch_add(1, Ordering::Relaxed);
-        Ok(false)
-    }
-
-    async fn dispatch(
-        &self,
-        _: &EventSourceMappingRecord,
-        _: String,
-        _: Vec<u8>,
-    ) -> FunctionResult<()> {
-        panic!("an unsuccessful CAS must never enqueue an invocation");
-    }
-}
-
-#[tokio::test]
-async fn lost_claim_skips_the_slot() {
-    let mapping: EventSourceMappingRecord = serde_json::from_value(serde_json::json!({
-        "uuid": "schedule-id", "namespace": "acme", "function_name": "target",
-        "event_source_arn": "arn:gamja:scheduler:us-east-1:acme:schedule/test",
-        "function_arn": "arn:gamja:function:us-east-1:acme:function:target",
-        "enabled": true, "batch_size": 1, "maximum_batching_window_in_seconds": 0,
-        "state": "Enabled", "state_transition_reason": "USER_INITIATED",
-        "last_processing_result": "No records processed", "last_modified_ms": 0,
-        "revision_id": "revision"
-    }))
-    .unwrap();
-    let schedule = Schedule::new("rate(1 minute)".into(), None, None, None, 0).unwrap();
-    let runtime = Arc::new(LostClaim {
-        attempts: AtomicUsize::new(0),
-    });
-    let poller = ScheduleEventSourcePoller {
-        runtime: runtime.clone(),
-        owner: "node1".into(),
-        clock: Arc::new(SystemClock),
-    };
-    assert!(
-        !poller
-            .fire(&mapping, &schedule, 120 * MINUTE_MS)
-            .await
-            .unwrap()
-    );
-    assert_eq!(runtime.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(default.dispatch_delay_ms(uuid), 0);
 }

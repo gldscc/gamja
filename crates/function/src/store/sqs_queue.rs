@@ -7,7 +7,7 @@ use contracts::sqs::{
     ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DlqSourceReceiveMetadata,
     FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME, GetQueueUrlReq,
     MAX_VISIBILITY_TIMEOUT_SECS, PeekMessagesReq, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE,
-    SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
+    SendMessageByIdReq, SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
     StartMessageMoveTaskReq, function_account_dlq_queue_name, queue_gamja_arn,
 };
 use model::{cache::ClockCache, time::now_ms};
@@ -304,6 +304,25 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
             .await
             .map_err(service_error)?;
         Ok(())
+    }
+
+    async fn enqueue_by_id(
+        &self,
+        envelope: AsyncInvocationEnvelope,
+        dedup_id: &str,
+    ) -> FunctionResult<()> {
+        let message_body = serde_json::to_string(&envelope).map_err(service_error)?;
+        self.sqs
+            .send_message_by_id(&SendMessageByIdReq {
+                message: SendMessageReq {
+                    queue_url: self.queue_url.clone(),
+                    message_body,
+                    ..Default::default()
+                },
+                dedup_id: dedup_id.to_owned(),
+            })
+            .await
+            .map_err(service_error)
     }
 
     async fn poll(

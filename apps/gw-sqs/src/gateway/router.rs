@@ -377,6 +377,7 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
         }
         SqsRpcRequest::PeekMessages(_)
         | SqsRpcRequest::ClaimMessageByCursor(_)
+        | SqsRpcRequest::SendMessageById(_)
         | SqsRpcRequest::SendRedrivenMessage(_) => {
             return Err(SqsError::new(
                 SqsErrorCode::UnsupportedOperation,

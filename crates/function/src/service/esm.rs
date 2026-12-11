@@ -122,6 +122,13 @@ where
             last_modified_ms: now,
             revision_id: crate::new_uuid_v4()?,
         };
+        if let EventSource::Schedule(schedule) = &record.source {
+            schedule.validate_payload(
+                &record.uuid,
+                &record.event_source_arn,
+                self.async_payload_limit(),
+            )?;
+        }
         let saved = self.metadata.create_event_source_mapping(record).await?;
         EventSourceMappingConfiguration::from_record(&self.region, saved)
     }
@@ -212,11 +219,31 @@ where
                     ESM_STATE_REASON_USER.to_owned(),
                 )
             };
+            let source_arn = source_arn.to_gamja_arn();
+            let mut source = current.source.clone();
+            match &mut source {
+                EventSource::Schedule(schedule) => {
+                    if let Some(input) = &request.input {
+                        schedule.input = input.clone();
+                    }
+                    schedule.validate_payload(
+                        &current.uuid,
+                        &source_arn,
+                        self.async_payload_limit(),
+                    )?;
+                }
+                EventSource::Sqs if request.input.is_some() => {
+                    return Err(FunctionError::invalid(
+                        "Input requires a schedule EventSourceArn",
+                    ));
+                }
+                EventSource::Sqs => {}
+            }
             let next = EventSourceMappingRecord {
                 uuid: current.uuid.clone(),
                 namespace: current.namespace.clone(),
-                event_source_arn: source_arn.to_gamja_arn(),
-                source: current.source.clone(),
+                event_source_arn: source_arn,
+                source,
                 function_name,
                 qualifier,
                 function_arn: fn_arn,

@@ -12,10 +12,11 @@ use contracts::sqs::{
     ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
     MAX_BATCH_ENTRIES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
-    SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
-    SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort,
-    SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    parse_queue_url_parts, redrive_transfer_dedup_id, validation::validate_batch_entry_id,
+    SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageByIdReq, SendMessageReq,
+    SendMessageResp, SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode,
+    SqsFuture, SqsPort, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq,
+    UntagQueueReq, parse_queue_url_parts, redrive_transfer_dedup_id,
+    validation::validate_batch_entry_id,
 };
 use std::collections::HashSet;
 
@@ -174,11 +175,20 @@ impl SqsPort for SqsEngine {
         })
     }
 
+    fn send_message_by_id<'a>(&'a self, req: &'a SendMessageByIdReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
+            // Durable caller IDs share the marker store with redrive transfer IDs.
+            let id = format!("send:{}", req.dedup_id);
+            rt.send_message_by_id(&queue, &req.message, &id)
+        })
+    }
+
     fn send_redriven_message<'a>(&'a self, req: &'a SendRedrivenMessageReq) -> SqsFuture<'a, ()> {
         Box::pin(async move {
             let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
             let id = redrive_transfer_dedup_id(&req.source_queue_url, &req.source_message_id);
-            rt.send_redriven_message(&queue, &req.message, &id)
+            rt.send_message_by_id(&queue, &req.message, &id)
         })
     }
 

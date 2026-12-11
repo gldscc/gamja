@@ -11,10 +11,10 @@ use contracts::sqs::{
     ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
     MAX_SQS_WIRE_FRAME_BYTES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
-    SendMessageBatchResp, SendMessageReq, SendMessageResp, SendRedrivenMessageReq,
-    SetQueueAttributesReq, SqsError, SqsFuture, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse,
-    StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    decode_rpc_response, encode_rpc_request, parse_queue_arn, parse_queue_url_parts,
+    SendMessageBatchResp, SendMessageByIdReq, SendMessageReq, SendMessageResp,
+    SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsFuture, SqsPort, SqsResult,
+    SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq,
+    UntagQueueReq, decode_rpc_response, encode_rpc_request, parse_queue_arn, parse_queue_url_parts,
 };
 use model::Result;
 use pki::tls::ClientTlsConfig;
@@ -186,6 +186,7 @@ fn request_queue_url(req: &SqsRpcRequest) -> Option<&str> {
         SqsRpcRequest::SetQueueAttributes(r) => Some(&r.queue_url),
         SqsRpcRequest::PurgeQueue(r) => Some(&r.queue_url),
         SqsRpcRequest::SendMessage(r) => Some(&r.queue_url),
+        SqsRpcRequest::SendMessageById(r) => Some(&r.message.queue_url),
         SqsRpcRequest::SendRedrivenMessage(r) => Some(&r.message.queue_url),
         SqsRpcRequest::SendMessageBatch(r) => Some(&r.queue_url),
         SqsRpcRequest::ReceiveMessage(r) => Some(&r.queue_url),
@@ -441,6 +442,13 @@ impl SqsPort for SqsRpcClient {
         ClaimMessageByCursorResp,
         PATH_SQS_CLAIM_MESSAGE_BY_CURSOR,
         ClaimMessageByCursor
+    );
+
+    sqs_ack!(
+        send_message_by_id,
+        SendMessageByIdReq,
+        PATH_SQS_SEND_MESSAGE,
+        SendMessageById
     );
 
     sqs_ack!(

@@ -60,6 +60,8 @@ pub struct UpdateEventSourceMappingRequest {
     pub function_response_types: Option<Vec<FunctionResponseType>>,
     #[serde(default)]
     pub scaling_config: Option<ScalingConfig>,
+    #[serde(default, deserialize_with = "present_json")]
+    pub input: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

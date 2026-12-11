@@ -5,14 +5,14 @@ mod expression;
 mod tests;
 
 use async_trait::async_trait;
-use contracts::authz::parse_arn;
+use contracts::{authz::parse_arn, sqs::DURABLE_SEND_DEDUP_LIFETIME_MS};
 use expression::{MINUTE_MS, ScheduleExpression};
 use jiff::tz::TimeZone;
 use model::{
     crypto::sha256,
     time::{Clock, SystemClock, format_rfc3339_utc},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -22,8 +22,10 @@ use super::{
 };
 use crate::{
     FunctionError, FunctionResult, FunctionService,
-    aws::validation::{MAX_ASYNC_PAYLOAD_BYTES, parse_function_target},
+    aws::validation::parse_function_target,
+    metrics::FunctionMetrics,
     ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    record::AsyncInvocationEnvelope,
 };
 
 const MAX_FLEXIBLE_MINUTES: u32 = 15;
@@ -51,13 +53,6 @@ impl Schedule {
             FunctionError::invalid("ScheduleExpressionTimezone must name an IANA timezone")
         })?;
         let input = input.unwrap_or_else(|| serde_json::json!({}));
-        if serde_json::to_vec(&input)
-            .map_err(|error| FunctionError::invalid(error.to_string()))?
-            .len()
-            > MAX_ASYNC_PAYLOAD_BYTES
-        {
-            return Err(FunctionError::invalid("Input exceeds 256 KiB"));
-        }
         let flexible_time_window_minutes = flexible_time_window_minutes.unwrap_or(0);
         if flexible_time_window_minutes > MAX_FLEXIBLE_MINUTES {
             return Err(FunctionError::invalid(
@@ -74,6 +69,36 @@ impl Schedule {
         })
     }
 
+    pub(crate) fn validate_payload(
+        &self,
+        uuid: &str,
+        arn: &str,
+        limit: usize,
+    ) -> FunctionResult<()> {
+        // Reserve space for the longest slot ID and timestamp this schedule can emit.
+        let slot = u64::MAX;
+        let event = self.wrapped_event(arn, &format!("{uuid}-{slot}"), slot)?;
+        if event.len() > limit {
+            return Err(FunctionError::RequestTooLarge(format!(
+                "Wrapped scheduled event exceeds the async payload limit of {limit} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    fn wrapped_event(&self, arn: &str, id: &str, slot_ms: u64) -> FunctionResult<String> {
+        serde_json::to_string(&ScheduledEvent {
+            version: "0",
+            id,
+            source: "gamja.scheduler",
+            detail_type: "Scheduled Event",
+            time: format_rfc3339_utc(slot_ms / 1000),
+            resources: [arn],
+            detail: &self.input,
+        })
+        .map_err(|error| FunctionError::Service(error.to_string()))
+    }
+
     fn dispatch_delay_ms(&self, mapping_id: &str) -> u64 {
         let max = u64::from(self.flexible_time_window_minutes) * MINUTE_MS;
         if max == 0 {
@@ -84,34 +109,53 @@ impl Schedule {
     }
 }
 
-/// The durable CAS must check the current owner, enabled state, revision and checkpoint.
+/// A claimed slot and the exact invocation it will enqueue. At most one is pending per mapping.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingScheduleDispatch {
+    pub slot_ms: u64,
+    pub claimed_at_ms: u64,
+    pub envelope: AsyncInvocationEnvelope,
+}
+
+/// Schedule dispatch persistence under the current ESM lease.
 #[async_trait]
 pub trait ScheduleSlotStore: Send + Sync {
+    /// Advance the checkpoint and create the pending row in one conditional transaction.
     async fn claim_schedule_slot(
         &self,
         mapping: &EventSourceMappingRecord,
         owner: &str,
-        slot_ms: u64,
+        pending: &PendingScheduleDispatch,
+    ) -> FunctionResult<bool>;
+
+    async fn pending_schedule_dispatch(
+        &self,
+        mapping: &EventSourceMappingRecord,
+        owner: &str,
         now_ms: u64,
+    ) -> FunctionResult<Option<PendingScheduleDispatch>>;
+
+    /// Delete this exact dispatch. Another owner may already have completed it.
+    async fn complete_schedule_dispatch(
+        &self,
+        mapping: &EventSourceMappingRecord,
+        slot_ms: u64,
     ) -> FunctionResult<bool>;
 }
 
 #[async_trait]
 trait ScheduleRuntime: Send + Sync + 'static {
-    async fn claim(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        owner: &str,
-        slot_ms: u64,
-        now_ms: u64,
-    ) -> FunctionResult<bool>;
+    fn slots(&self) -> &dyn ScheduleSlotStore;
+    fn metrics(&self) -> &FunctionMetrics;
 
-    async fn dispatch(
+    async fn prepare(
         &self,
         mapping: &EventSourceMappingRecord,
         id: String,
-        payload: Vec<u8>,
-    ) -> FunctionResult<()>;
+        payload: String,
+    ) -> FunctionResult<AsyncInvocationEnvelope>;
+
+    async fn dispatch(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()>;
 }
 
 #[async_trait]
@@ -121,29 +165,28 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
-    async fn claim(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        owner: &str,
-        slot_ms: u64,
-        now_ms: u64,
-    ) -> FunctionResult<bool> {
+    fn slots(&self) -> &dyn ScheduleSlotStore {
         self.metadata()
-            .claim_schedule_slot(mapping, owner, slot_ms, now_ms)
-            .await
     }
 
-    async fn dispatch(
+    fn metrics(&self) -> &FunctionMetrics {
+        self.metrics()
+    }
+
+    async fn prepare(
         &self,
         mapping: &EventSourceMappingRecord,
         id: String,
-        payload: Vec<u8>,
-    ) -> FunctionResult<()> {
+        payload: String,
+    ) -> FunctionResult<AsyncInvocationEnvelope> {
         let (_, arn) = mapping.parsed_arns()?;
         let target = parse_function_target(&mapping.function_arn, &arn.region, &mapping.namespace)?;
-        self.enqueue_event(&mapping.namespace, &target, id, &payload)
-            .await?;
-        Ok(())
+        self.prepare_async_event(&mapping.namespace, &target, id, payload)
+            .await
+    }
+
+    async fn dispatch(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        self.dispatch_schedule_event(envelope).await
     }
 }
 
@@ -180,32 +223,89 @@ impl ScheduleEventSourcePoller {
         }
     }
 
-    async fn fire(
+    async fn poll_schedule(
         &self,
         mapping: &EventSourceMappingRecord,
         schedule: &Schedule,
-        slot: u64,
+        cancel: &CancellationToken,
     ) -> FunctionResult<bool> {
-        let id = format!("{}-{slot}", mapping.uuid);
-        let payload = serde_json::to_vec(&ScheduledEvent {
-            version: "0",
-            id: &id,
-            source: "gamja.scheduler",
-            detail_type: "Scheduled Event",
-            time: format_rfc3339_utc(slot / 1000),
-            resources: [&mapping.event_source_arn],
-            detail: &schedule.input,
-        })
-        .map_err(|error| FunctionError::Service(error.to_string()))?;
-        if !self
-            .runtime
-            .claim(mapping, &self.owner, slot, self.clock.now_ms())
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let slots = self.runtime.slots();
+        let now = self.clock.now_ms();
+        if let Some(pending) = slots
+            .pending_schedule_dispatch(mapping, &self.owner, now)
             .await?
+        {
+            return self.dispatch_pending(mapping, pending, cancel).await;
+        }
+
+        let expression = ScheduleExpression::parse(&schedule.expression).map_err(|err| {
+            FunctionError::Service(format!("stored ScheduleExpression is invalid: {err}"))
+        })?;
+        let zone = TimeZone::get(&schedule.timezone).map_err(|_| {
+            FunctionError::Service("stored ScheduleExpressionTimezone is invalid".into())
+        })?;
+        let evaluated_at = now.saturating_sub(schedule.dispatch_delay_ms(&mapping.uuid));
+        let Some(slot_ms) = expression.latest_slot(
+            &zone,
+            schedule.start_ms,
+            schedule.last_fired_ms,
+            evaluated_at,
+        ) else {
+            return Ok(false);
+        };
+        let id = format!("{}-{slot_ms}", mapping.uuid);
+        let payload = schedule.wrapped_event(&mapping.event_source_arn, &id, slot_ms)?;
+        let envelope = self.runtime.prepare(mapping, id, payload).await?;
+        let pending = PendingScheduleDispatch {
+            slot_ms,
+            claimed_at_ms: self.clock.now_ms(),
+            envelope,
+        };
+        if cancel.is_cancelled()
+            || !slots
+                .claim_schedule_slot(mapping, &self.owner, &pending)
+                .await?
         {
             return Ok(false);
         }
-        self.runtime.dispatch(mapping, id, payload).await?;
-        Ok(true)
+        self.dispatch_pending(mapping, pending, cancel).await
+    }
+
+    async fn dispatch_pending(
+        &self,
+        mapping: &EventSourceMappingRecord,
+        pending: PendingScheduleDispatch,
+        cancel: &CancellationToken,
+    ) -> FunctionResult<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let age = self.clock.now_ms().saturating_sub(pending.claimed_at_ms);
+        let expired = age >= DURABLE_SEND_DEDUP_LIFETIME_MS;
+        if !expired {
+            self.runtime.dispatch(pending.envelope).await?;
+        }
+        let removed = self
+            .runtime
+            .slots()
+            .complete_schedule_dispatch(mapping, pending.slot_ms)
+            .await?;
+        if expired && removed {
+            self.runtime.metrics().inc_schedule_dispatches_expired();
+            model::log::warn(
+                "function",
+                "pending schedule dispatch expired",
+                &[
+                    model::log::Field::display("mapping_uuid", &mapping.uuid),
+                    model::log::Field::display("slot_ms", &pending.slot_ms),
+                    model::log::Field::display("age_ms", &age),
+                ],
+            );
+        }
+        Ok(!expired)
     }
 }
 
@@ -237,33 +337,14 @@ impl EventSourcePoller for ScheduleEventSourcePoller {
         let EventSource::Schedule(schedule) = &mapping.source else {
             return schedule_error("stored schedule configuration is missing");
         };
-        let Ok(expression) = ScheduleExpression::parse(&schedule.expression) else {
-            return schedule_error("stored ScheduleExpression is invalid");
-        };
-        let Ok(zone) = TimeZone::get(&schedule.timezone) else {
-            return schedule_error("stored ScheduleExpressionTimezone is invalid");
-        };
-        let evaluated_at = self
-            .clock
-            .now_ms()
-            .saturating_sub(schedule.dispatch_delay_ms(&mapping.uuid));
-        if !cancel.is_cancelled()
-            && let Some(slot) = expression.latest_slot(
-                &zone,
-                schedule.start_ms,
-                schedule.last_fired_ms,
-                evaluated_at,
-            )
-        {
-            match self.fire(mapping, schedule, slot).await {
-                Ok(true) => {
-                    return PollOutcome::Processed {
-                        processing_result: ESM_RESULT_OK.into(),
-                    };
-                }
-                Ok(false) => {}
-                Err(error) => return schedule_error(error),
+        match self.poll_schedule(mapping, schedule, cancel).await {
+            Ok(true) => {
+                return PollOutcome::Processed {
+                    processing_result: ESM_RESULT_OK.into(),
+                };
             }
+            Ok(false) => {}
+            Err(error) => return schedule_error(error),
         }
         tokio::select! {
             () = cancel.cancelled() => {}

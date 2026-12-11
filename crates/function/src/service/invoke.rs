@@ -67,6 +67,10 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
+    pub(crate) fn async_payload_limit(&self) -> usize {
+        MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
+    }
+
     pub(crate) async fn invoke(
         &self,
         ns: &str,
@@ -74,7 +78,7 @@ where
         input: InvokeInput,
     ) -> FunctionResult<InvokeOutput> {
         let max_payload = if input.invocation_type == InvocationType::Event {
-            MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
+            self.async_payload_limit()
         } else {
             self.policy.max_payload_bytes
         };
@@ -114,37 +118,52 @@ where
             .await
     }
 
-    pub(crate) async fn enqueue_event(
+    async fn enqueue_event(
         &self,
         ns: &str,
         target: &FunctionTarget,
         request_id: String,
         payload: &[u8],
     ) -> FunctionResult<InvokeOutput> {
-        if payload.len() > self.policy.max_payload_bytes {
-            return Err(FunctionError::RequestTooLarge(
-                "Event exceeds the function payload limit".into(),
-            ));
-        }
-        let snapshot = self.resolve(ns, target).await?;
         let payload = std::str::from_utf8(payload)
             .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
             .to_owned();
-        self.async_queue
-            .enqueue(AsyncInvocationEnvelope {
-                request_id: request_id.clone(),
-                namespace: ns.to_owned(),
-                function_name: target.name.clone(),
-                qualifier: target.qualifier.as_ref().map(ToString::to_string),
-                function_instance_id: Some(snapshot.instance_id),
-                payload,
-                enqueued_at_ms: now_ms(),
-                attempt: 0,
-                first_attempt_ms: None,
-                failure: None,
-            })
+        let envelope = self
+            .prepare_async_event(ns, target, request_id.clone(), payload)
             .await?;
+        self.async_queue.enqueue(envelope).await?;
         Ok(InvokeOutput::Accepted { request_id })
+    }
+
+    pub(crate) async fn prepare_async_event(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        request_id: String,
+        payload: String,
+    ) -> FunctionResult<AsyncInvocationEnvelope> {
+        let snapshot = self.resolve(ns, target).await?;
+        Ok(AsyncInvocationEnvelope {
+            request_id,
+            namespace: ns.to_owned(),
+            function_name: target.name.clone(),
+            qualifier: target.qualifier.as_ref().map(ToString::to_string),
+            function_instance_id: Some(snapshot.instance_id),
+            payload,
+            enqueued_at_ms: now_ms(),
+            attempt: 0,
+            first_attempt_ms: None,
+            failure: None,
+        })
+    }
+
+    pub(crate) async fn dispatch_schedule_event(
+        &self,
+        mut envelope: AsyncInvocationEnvelope,
+    ) -> FunctionResult<()> {
+        envelope.enqueued_at_ms = now_ms();
+        let dedup_id = format!("schedule:{}", envelope.request_id);
+        self.async_queue.enqueue_by_id(envelope, &dedup_id).await
     }
 
     /// Invoke a previously resolved [`FunctionSnapshot`] so queue polling and handler execution

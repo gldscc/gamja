@@ -297,7 +297,7 @@ impl PlatformFunctionMetadataStore {
                 .read_esm_row(namespace, uuid)?
                 .ok_or_else(|| not_found("EventSourceMapping", uuid))?;
             let pair_key = esm_pair_key(&old.row.record)?;
-            let req = TransactWriteReq {
+            let mut req = TransactWriteReq {
                 client_request_token: None,
                 items: vec![
                     TransactWriteAction::Delete {
@@ -312,6 +312,12 @@ impl PlatformFunctionMetadataStore {
                     },
                 ],
             };
+            if matches!(old.row.record.source, EventSource::Schedule(_)) {
+                req.items.push(
+                    self.schedule_dispatches
+                        .delete(self.schedule_dispatches.key(namespace, uuid), None),
+                );
+            }
             Ok(
                 retry_item_lock(|| self.client.tables().transact_write(&req))?
                     .then_some(old.row.record),

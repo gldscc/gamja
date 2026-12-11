@@ -186,6 +186,9 @@ async fn dispatch_request(
         SqsRpcRequest::SendMessage(r) => {
             map_res(engine.send_message(&r).await, SqsRpcResponse::SendMessage)
         }
+        SqsRpcRequest::SendMessageById(r) => map_res(engine.send_message_by_id(&r).await, |()| {
+            SqsRpcResponse::Ack
+        }),
         SqsRpcRequest::SendRedrivenMessage(r) => {
             map_res(engine.send_redriven_message(&r).await, |()| {
                 SqsRpcResponse::Ack
@@ -319,6 +322,11 @@ mod tests {
     fn open_test_engine() -> (tempfile::TempDir, Arc<SqsEngine>, SqsRouteHandler) {
         let dir = tempfile::tempdir().unwrap();
         let group = Group::create_image(dir.path().join("sqs.img"), 32 << 20).unwrap();
+        let (engine, handler) = test_engine_from_group(group);
+        (dir, engine, handler)
+    }
+
+    fn test_engine_from_group(group: Group) -> (Arc<SqsEngine>, SqsRouteHandler) {
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
         let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
         let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
@@ -326,7 +334,7 @@ mod tests {
         let handler = SqsRouteHandler {
             engine: Arc::clone(&engine),
         };
-        (dir, engine, handler)
+        (engine, handler)
     }
 
     fn peer(role: PeerRole) -> PeerPrincipal {
@@ -353,6 +361,54 @@ mod tests {
             })
             .await?;
         decode_rpc_response(&raw)
+    }
+
+    #[tokio::test]
+    async fn function_send_by_id_reuses_the_durable_queue_marker() {
+        let (dir, engine, handler) = open_test_engine();
+        let role = PeerRole::GatewayFunction;
+        let queue = engine
+            .create_queue(&CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let req = SqsRpcRequest::SendMessageById(contracts::sqs::SendMessageByIdReq {
+            message: SendMessageReq {
+                queue_url: queue.queue_url.clone(),
+                message_body: "scheduled event".into(),
+                ..Default::default()
+            },
+            dedup_id: "schedule:uuid-60000".into(),
+        });
+        assert_eq!(
+            call_rpc(&handler, role, &req).await.unwrap(),
+            SqsRpcResponse::Ack
+        );
+        drop(handler);
+        drop(engine);
+        let (engine, handler) =
+            test_engine_from_group(Group::open(&[dir.path().join("sqs.img")]).unwrap());
+        assert_eq!(
+            call_rpc(&handler, role, &req).await.unwrap(),
+            SqsRpcResponse::Ack
+        );
+        assert!(matches!(
+            call_rpc(&handler, PeerRole::GatewaySqs, &req).await,
+            Err(Error::Unauthorized)
+        ));
+        let deliveries = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: queue.queue_url,
+                max_number_of_messages: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(deliveries.messages.len(), 1);
+        assert_eq!(deliveries.messages[0].body, "scheduled event");
     }
 
     #[tokio::test]
