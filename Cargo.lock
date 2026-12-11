@@ -1342,6 +1342,7 @@ dependencies = [
  "rawzip",
  "serde",
  "serde_json",
+ "sqs",
  "table",
  "tempfile",
  "tokio",

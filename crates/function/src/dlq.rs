@@ -53,6 +53,9 @@ pub struct RedriveDeadLettersRequest {
     pub function: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_messages: Option<usize>,
+    /// Resume a bounded synchronous scan using the prior response token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 /// Response body for `GamjaFunction_20260101.RedriveDeadLetters`.
@@ -64,6 +67,9 @@ pub struct RedriveDeadLettersResponse {
     /// Number of messages synchronously re-enqueued (filtered or capped redrive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redriven_count: Option<u64>,
+    /// Continue filtered/capped redrive after the last scanned entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<String>,
 }
 
 /// Durable per-account dead-letter queue operations backed by `_gamja.function.dlq.<account>`.
@@ -92,6 +98,7 @@ pub trait DeadLetterQueue: Send + Sync + 'static {
         namespace: &str,
         function: Option<&str>,
         max_messages: Option<usize>,
+        page: Option<&str>,
     ) -> FunctionResult<RedriveDeadLettersResponse>;
 
     /// Drain up to `max_messages` safety-net dead-lettered events from the shared system DLQ

@@ -6,11 +6,11 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{FunctionError, FunctionResult, metrics::FunctionMetrics, record::InvocationRecord};
@@ -20,8 +20,6 @@ pub const DEFAULT_INVOCATION_RECORD_TTL_SECS: u64 = 7 * 86_400;
 /// Default bounded channel capacity for the non-blocking invocation record writer.
 pub const DEFAULT_INVOCATION_WRITER_CAPACITY: usize = 4_096;
 
-/// Safety bound for waiting on a single in-flight write during synchronous `Drop`.
-const DROP_IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 /// Grace period for the single in-flight write after `shutdown` drain timeout expires.
 const SHUTDOWN_IN_FLIGHT_GRACE: Duration = Duration::from_secs(1);
 
@@ -44,6 +42,8 @@ pub trait InvocationRecordStore: Send + Sync + 'static {
 
     /// Begin persisting one invocation record and return an owned `'static` future so the
     /// caller does not hold an `Arc<dyn InvocationRecordStore>` across `.await`.
+    /// Durable implementations register blocking ownership synchronously here and return a
+    /// future that holds no store handle; their wait methods also cover queued work.
     fn begin_put_invocation_record(
         self: Arc<Self>,
         record: InvocationRecord,
@@ -56,10 +56,10 @@ pub trait InvocationRecordStore: Send + Sync + 'static {
     /// its store handles, even after the outer async task was cancelled/aborted.
     async fn wait_in_flight(&self) {}
 
-    /// Wait synchronously (up to `timeout`) for any in-flight background blocking work spawned by
+    /// Wait synchronously for all in-flight background blocking work spawned by
     /// [`Self::put_invocation_record`] to finish and release its store handles. Safe to call from
     /// `Drop` even on a `current_thread` Tokio runtime because blocking work runs off-reactor.
-    fn wait_in_flight_blocking(&self, _timeout: Duration) {}
+    fn wait_in_flight_blocking(&self) {}
 }
 
 struct WriterState {
@@ -92,7 +92,6 @@ struct WriterShared {
     state: Mutex<WriterState>,
     wake: Notify,
     idle_notify: Notify,
-    idle_cv: Condvar,
     metrics: Arc<FunctionMetrics>,
     capacity: usize,
 }
@@ -177,7 +176,6 @@ impl BoundedInvocationWriter {
             }),
             wake: Notify::new(),
             idle_notify: Notify::new(),
-            idle_cv: Condvar::new(),
             metrics,
             capacity: capacity.max(1),
         });
@@ -327,35 +325,15 @@ impl BoundedInvocationWriter {
 
 impl Drop for BoundedInvocationWriter {
     fn drop(&mut self) {
-        let (store, was_in_flight) = {
+        let store = {
             let mut state = self.shared.state.lock();
             state.closed = true;
             state.drain_on_close = false;
             state.queue.clear();
-            (state.store.take(), state.in_flight.is_some())
+            state.store.take()
         };
         self.shared.wake.notify_one();
         self.shared.idle_notify.notify_waiters();
-
-        // When a single write is actively in flight and we are not blocking a current_thread
-        // executor that must drive the task, wait for the async consumer to exit cleanly.
-        let can_block = tokio::runtime::Handle::try_current()
-            .map(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread)
-            .unwrap_or(true);
-        if can_block && was_in_flight {
-            let deadline = Instant::now() + DROP_IN_FLIGHT_WAIT;
-            let mut state = self.shared.state.lock();
-            while state.in_flight.is_some() {
-                if self
-                    .shared
-                    .idle_cv
-                    .wait_until(&mut state, deadline)
-                    .timed_out()
-                {
-                    break;
-                }
-            }
-        }
 
         if let Some(handle) = self.task.lock().take() {
             handle.abort();
@@ -364,7 +342,7 @@ impl Drop for BoundedInvocationWriter {
         // already-spawned blocking persistence thread to finish and drop its store clone before
         // releasing our final `Arc` reference.
         if let Some(store) = store {
-            store.wait_in_flight_blocking(DROP_IN_FLIGHT_WAIT);
+            store.wait_in_flight_blocking();
             drop(store);
         }
     }
@@ -378,7 +356,6 @@ impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock();
         state.in_flight = None;
-        self.shared.idle_cv.notify_all();
         self.shared.idle_notify.notify_waiters();
     }
 }
@@ -394,12 +371,10 @@ async fn run_consumer(shared: Arc<WriterShared>) {
                 let mut state = shared.state.lock();
                 if state.closed && (!state.drain_on_close || state.queue.is_empty()) {
                     state.queue.clear();
-                    let dropped_store = state.store.take();
+                    // Release before publishing an empty store slot to a concurrent Drop.
+                    drop(state.store.take());
                     state.worker_running = false;
-                    shared.idle_cv.notify_all();
                     shared.idle_notify.notify_waiters();
-                    drop(state);
-                    drop(dropped_store);
                     return;
                 }
                 let mut picked = None;
@@ -410,12 +385,13 @@ async fn run_consumer(shared: Arc<WriterShared>) {
                     if let Some(store) = state.store.clone() {
                         state.in_flight =
                             Some((record.namespace.clone(), record.function_name.clone()));
-                        picked = Some((record, store));
+                        // Register blocking persistence while the state lock is held, so
+                        // Drop cannot observe an idle gate before a picked write registers.
+                        picked = Some(store.begin_put_invocation_record(record));
                         break;
                     }
                     state.queue.clear();
                     state.worker_running = false;
-                    shared.idle_cv.notify_all();
                     shared.idle_notify.notify_waiters();
                     return;
                 }
@@ -424,24 +400,20 @@ async fn run_consumer(shared: Arc<WriterShared>) {
                     && (!state.drain_on_close || state.queue.is_empty())
                 {
                     state.queue.clear();
-                    let dropped_store = state.store.take();
+                    // Release before publishing an empty store slot to a concurrent Drop.
+                    drop(state.store.take());
                     state.worker_running = false;
-                    shared.idle_cv.notify_all();
                     shared.idle_notify.notify_waiters();
-                    drop(state);
-                    drop(dropped_store);
                     return;
                 }
                 picked
             };
 
-            if let Some((record, store)) = next {
-                // `_guard` is declared before `fut` so `fut` drops before clearing `in_flight`
-                // and notifying waiters, even on panic or task cancellation. `store` is consumed
-                // synchronously by `begin_put_invocation_record` so `run_consumer` holds zero
-                // strong store references across `.await`.
+            if let Some(write) = next {
+                // The registered blocking future must drop before the in-flight flag clears,
+                // including on cancellation. It owns no consumer-side strong store reference.
                 let _guard = InFlightGuard { shared: &shared };
-                let fut = store.begin_put_invocation_record(record);
+                let fut = write;
                 let result = fut.await;
                 drop(_guard);
                 match result {

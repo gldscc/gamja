@@ -50,9 +50,11 @@ impl PlatformFunctionMetadataStore {
     pub fn new(client: PlatformTableClient) -> FunctionResult<Self> {
         super::verify_no_legacy_lambda_tables(&client)?;
         let open = |spec| RowTable::new(&client, spec);
+        let functions = open(function_functions_spec())?.with_function_generation();
+        let versions = open(function_versions_spec())?.with_version_generation(functions.clone());
         Ok(Self {
-            functions: open(function_functions_spec())?,
-            versions: open(function_versions_spec())?,
+            functions,
+            versions,
             aliases: open(function_aliases_spec())?,
             event_invoke_configs: open(function_event_invoke_configs_spec())?,
             event_source_mappings: open(function_event_source_mappings_spec())?,

@@ -353,6 +353,9 @@ impl QueueRuntime {
                 _ => self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
             };
             let cell = cell_idx as u16;
+            // Exact Standard cursor selection can observe the durable row before runtime
+            // publication. Use the same message gate through both commit and publication.
+            let _standard_op = (!queue.fifo).then(|| self.msg_ops.lock(cell_idx, seq));
             let sequence_number = fifo_ticket.as_ref().map(|_| format!("{seq:020}"));
             let message_id =
                 format_message_id(&self.qhash, cell, seq, now, group_id.as_deref(), &md5_body);
@@ -367,6 +370,7 @@ impl QueueRuntime {
                 visible_at_ms,
                 receive_count: 0,
                 first_receive_ts_ms: None,
+                last_receive_ts_ms: None,
                 group_id: group_id.as_deref(),
                 dedup_id: dedup_info.as_ref().map(|(id, _)| id.as_str()),
                 sequence_number: sequence_number.as_deref(),

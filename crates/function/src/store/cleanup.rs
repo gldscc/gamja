@@ -6,7 +6,6 @@ use contracts::table::{
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
-    rows::decode,
     service_error,
 };
 use crate::{
@@ -16,7 +15,7 @@ use crate::{
 };
 
 // Function child partitions always contain a namespace/name separator.
-const CLEANUP_PARTITION: &str = "cleanup";
+pub(super) const CLEANUP_PARTITION: &str = "cleanup";
 
 impl FunctionKey {
     pub(super) fn cleanup_intent(
@@ -106,7 +105,13 @@ impl PlatformFunctionMetadataStore {
                 }
                 for item in table.items {
                     let code = if table.table_id == store.functions.id {
-                        let record = decode::<FunctionRecord>(item)?.record;
+                        let Some(row) = store
+                            .functions
+                            .decode_item::<FunctionRecord>(&store.client, item)?
+                        else {
+                            continue;
+                        };
+                        let record = row.record;
                         if intent
                             .deleted_instance_id
                             .as_deref()
@@ -116,7 +121,13 @@ impl PlatformFunctionMetadataStore {
                         }
                         record.code
                     } else if table.table_id == store.versions.id {
-                        decode::<FunctionVersionRecord>(item)?.record.code
+                        let Some(row) = store
+                            .versions
+                            .decode_item::<FunctionVersionRecord>(&store.client, item)?
+                        else {
+                            continue;
+                        };
+                        row.record.code
                     } else {
                         return Err(service_error("unexpected cleanup reference table"));
                     };

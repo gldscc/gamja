@@ -1316,24 +1316,50 @@ impl SqsPort for InMemorySqsPort {
             })
         })
     }
-    fn delete_message_by_cursor<'a>(
+    fn move_message_by_cursor<'a>(
         &'a self,
-        req: &'a contracts::sqs::DeleteMessageByCursorReq,
-    ) -> SqsFuture<'a, contracts::sqs::DeleteMessageByCursorResp> {
+        req: &'a contracts::sqs::MoveMessageByCursorReq,
+    ) -> SqsFuture<'a, contracts::sqs::MoveMessageByCursorResp> {
         Box::pin(async move {
             let seq = req
                 .cursor
                 .parse::<u64>()
                 .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?;
             let mut queues = self.queues.lock();
-            let Some(msgs) = queues.get_mut(&req.queue_url) else {
-                return Ok(contracts::sqs::DeleteMessageByCursorResp { deleted: false });
+            let Some(index) = queues.get(&req.queue_url).and_then(|msgs| {
+                msgs.iter().position(|m| {
+                    m.seq == seq
+                        && m.id == req.message_id
+                        && m.visible_at <= tokio::time::Instant::now()
+                })
+            }) else {
+                return Ok(contracts::sqs::MoveMessageByCursorResp { moved: false });
             };
-            let before = msgs.len();
-            msgs.retain(|m| !(m.seq == seq && m.id == req.message_id));
-            Ok(contracts::sqs::DeleteMessageByCursorResp {
-                deleted: msgs.len() < before,
-            })
+            let body = queues
+                .get(&req.queue_url)
+                .ok_or_else(|| SqsError::internal("source queue disappeared"))?[index]
+                .body
+                .clone();
+            let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            queues
+                .entry(req.destination_queue_url.clone())
+                .or_default()
+                .push(StoredMsg {
+                    seq: id,
+                    id: format!("msg-{id}"),
+                    receipt_handle: format!("rh-{id}"),
+                    body,
+                    receive_count: 0,
+                    first_receive_ms: None,
+                    sent_ts_ms: model::time::now_ms(),
+                    visible_at: tokio::time::Instant::now(),
+                });
+            queues
+                .get_mut(&req.queue_url)
+                .ok_or_else(|| SqsError::internal("source queue disappeared"))?
+                .remove(index);
+            self.notify.notify_waiters();
+            Ok(contracts::sqs::MoveMessageByCursorResp { moved: true })
         })
     }
 }

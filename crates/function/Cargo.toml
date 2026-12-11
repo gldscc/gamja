@@ -27,6 +27,7 @@ v8.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
+sqs = { path = "../sqs" }
 table = { path = "../table" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -397,17 +397,78 @@ pub struct PeekMessagesResp {
     pub next_cursor: Option<String>,
 }
 
-/// Internal race-safe deletion of a previously peeked message by exact cursor and `message_id`.
+/// Original source receive metadata copied only by the automatic DLQ transfer.
+const DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP: &str = "GamjaDlqSourceFirstReceiveTimestamp";
+const DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP: &str = "GamjaDlqSourceLastReceiveTimestamp";
+const DLQ_SOURCE_RECEIVE_COUNT: &str = "GamjaDlqSourceReceiveCount";
+const DLQ_SOURCE_SENT_TIMESTAMP: &str = "GamjaDlqSourceSentTimestamp";
+
+/// Original attempt metadata on an automatic, internal queue-to-DLQ transfer.
+/// The destination's ordinary receive counters/timestamps describe a new lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DlqSourceReceiveMetadata {
+    pub sent_ms: u64,
+    pub attempts: u32,
+    pub first_ms: Option<u64>,
+    pub last_ms: Option<u64>,
+}
+
+impl DlqSourceReceiveMetadata {
+    pub fn attribute_names() -> Vec<String> {
+        [
+            DLQ_SOURCE_SENT_TIMESTAMP,
+            DLQ_SOURCE_RECEIVE_COUNT,
+            DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP,
+            DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    pub fn from_attributes(attrs: &BTreeMap<String, String>) -> Option<Self> {
+        let timestamp = |name| attrs.get(name).and_then(|v| v.parse::<u64>().ok());
+        Some(Self {
+            sent_ms: timestamp(DLQ_SOURCE_SENT_TIMESTAMP)?,
+            attempts: attrs.get(DLQ_SOURCE_RECEIVE_COUNT)?.parse().ok()?,
+            first_ms: timestamp(DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP),
+            last_ms: timestamp(DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP),
+        })
+    }
+
+    pub fn insert_system_attributes(self, attrs: &mut BTreeMap<String, SqsMessageAttributeValue>) {
+        for (name, value) in [
+            (DLQ_SOURCE_SENT_TIMESTAMP, Some(self.sent_ms)),
+            (DLQ_SOURCE_RECEIVE_COUNT, Some(u64::from(self.attempts))),
+            (DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP, self.first_ms),
+            (DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP, self.last_ms),
+        ] {
+            if let Some(value) = value {
+                attrs.insert(
+                    name.into(),
+                    SqsMessageAttributeValue {
+                        data_type: "String".into(),
+                        string_value: Some(value.to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Internal exclusive move of a previously peeked message by exact cursor and message ID.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteMessageByCursorReq {
+pub struct MoveMessageByCursorReq {
     pub queue_url: String,
+    pub destination_queue_url: String,
     pub cursor: String,
     pub message_id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteMessageByCursorResp {
-    pub deleted: bool,
+pub struct MoveMessageByCursorResp {
+    pub moved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

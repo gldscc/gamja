@@ -101,10 +101,12 @@ impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
         _: &str,
         _: Option<&str>,
         _: Option<usize>,
+        _page: Option<&str>,
     ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
         Ok(function::dlq::RedriveDeadLettersResponse {
             task_handle: None,
             redriven_count: Some(0),
+            next_page: None,
         })
     }
 }

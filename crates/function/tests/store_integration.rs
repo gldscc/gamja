@@ -539,10 +539,12 @@ impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
         _: &str,
         _: Option<&str>,
         _: Option<usize>,
+        _page: Option<&str>,
     ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
         Ok(function::dlq::RedriveDeadLettersResponse {
             task_handle: None,
             redriven_count: Some(0),
+            next_page: None,
         })
     }
 }
@@ -1406,163 +1408,258 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
     }
 }
 
-#[tokio::test]
-async fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_and_shutdown_timeout()
- {
-    use async_trait::async_trait;
+#[test]
+fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_and_shutdown_timeout()
+{
     use function::{
         invocations::{BoundedInvocationWriter, InvocationRecordStore, payload_digest},
         metrics::FunctionMetrics,
         record::{InvocationRecord, InvocationSource, InvocationStatus},
     };
-    use parking_lot::{Condvar, Mutex};
-    use std::{
-        future::Future,
-        pin::Pin,
-        sync::Arc,
-        time::{Duration, Instant},
-    };
-    use tokio::sync::Notify;
+    use std::{sync::mpsc, time::Duration};
 
-    struct BlockingGateStore {
-        sentinel: Arc<()>,
-        entered: Arc<Notify>,
-        delay: Duration,
-        active: Arc<(Mutex<usize>, Condvar, Notify)>,
-    }
-
-    impl BlockingGateStore {
-        fn new(sentinel: Arc<()>, delay: Duration) -> Arc<Self> {
-            Arc::new(Self {
-                sentinel,
-                entered: Arc::new(Notify::new()),
-                delay,
-                active: Arc::new((Mutex::new(0), Condvar::new(), Notify::new())),
-            })
-        }
-
-        fn spawn_blocking_put(&self) -> impl Future<Output = FunctionResult<()>> + Send + 'static {
-            let sentinel = Arc::clone(&self.sentinel);
-            let entered = Arc::clone(&self.entered);
-            let delay = self.delay;
-            let active = Arc::clone(&self.active);
-            {
-                let mut count = active.0.lock();
-                *count += 1;
-            }
-            struct GateGuard(Arc<(Mutex<usize>, Condvar, Notify)>);
-            impl Drop for GateGuard {
-                fn drop(&mut self) {
-                    let mut count = self.0.0.lock();
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.0.1.notify_all();
-                        self.0.2.notify_waiters();
-                    }
+    for (shutdown, held_for) in [
+        (false, Duration::from_millis(5_200)),
+        (true, Duration::from_millis(1_200)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let tables = sharded::ShardedTables::open(&path);
+                let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                    tables.clone(),
+                    tables.clone(),
+                ))
+                .unwrap();
+                let function = record(NS, "fn");
+                store.create_function(function.clone()).await.unwrap();
+                let (entered, release) = tables.block_next_transaction();
+                drop(tables);
+                let writer = BoundedInvocationWriter::new(
+                    Arc::new(store),
+                    16,
+                    3600,
+                    Arc::new(FunctionMetrics::new()),
+                );
+                assert!(writer.try_record(InvocationRecord {
+                    namespace: NS.into(),
+                    function_name: "fn".into(),
+                    function_instance_id: function.instance_id,
+                    request_id: "req-held".into(),
+                    started_ms: model::time::now_ms(),
+                    status: InvocationStatus::Succeeded,
+                    attempts: 1,
+                    duration_ms: 1,
+                    source: InvocationSource::Sync,
+                    error_type: None,
+                    payload_digest: payload_digest(b"{}"),
+                    ttl: model::time::now_secs() + 3600,
+                }));
+                // Wait until the real backing transaction enters the controlled blocking gate.
+                entered.await.unwrap();
+                release_tx.send(release).unwrap();
+                if shutdown {
+                    writer.shutdown(Duration::from_millis(10)).await;
                 }
-            }
-            let guard = GateGuard(active);
-            let (_tx, rx) = std::sync::mpsc::channel::<()>();
-            let handle = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                let _held = sentinel;
-                entered.notify_waiters();
-                let _ = rx.recv_timeout(delay);
-                Ok(())
+                drop(writer);
+                // No yield after synchronous Drop: every cloned backing handle must be gone.
+                let reopened = sharded::ShardedTables::open(&path);
+                let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                    reopened.clone(),
+                    reopened,
+                ))
+                .unwrap();
+                let records = store.list_invocation_records(NS, "fn", 10).await.unwrap();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].request_id, "req-held");
+                done_tx.send(()).unwrap();
             });
-            async move { handle.await.unwrap() }
+        });
+        let release = release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Keep the actual transaction blocked past the former five-second Drop timeout or
+        // shutdown's one-second grace; it must not return (or reopen) while the write owns storage.
+        let early = done_rx.recv_timeout(held_for);
+        release.send(()).unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        done_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        worker.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
+    use contracts::table::{
+        AttributeValue, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey,
+        platform_specs::FUNCTION_ROW_PAYLOAD_ATTR,
+    };
+    use function::invocations::InvocationRecordStore;
+    let dir = tempfile::tempdir().unwrap();
+    let fn_key = TableKey {
+        pk: KeyScalar::String(NS.into()),
+        sk: Some(KeyScalar::String("old".into())),
+    };
+    let ver_key = TableKey {
+        pk: KeyScalar::String(format!("{NS}/old")),
+        sk: Some(KeyScalar::String(format!("{:020}", 1))),
+    };
+    let families = [
+        (TableId(1), fn_key.clone(), "instance_id"),
+        (TableId(2), ver_key.clone(), "function_instance_id"),
+    ];
+    let read_req = |id, key: TableKey| GetItemReq {
+        table_id: id,
+        key,
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+    };
+    let old_latest;
+    let old_version;
+    {
+        let tables = sharded::ShardedTables::open(dir.path());
+        let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        store.create_function(record(NS, "old")).await.unwrap();
+        old_version = store
+            .publish_version(NS, "old", publish(1), "initial")
+            .await
+            .unwrap();
+        old_latest = store.get_function(NS, "old").await.unwrap().unwrap();
+        // Persist the exact old JSON shape and remove the new condition attribute.
+        for (id, key, field) in &families {
+            let mut item = tables
+                .get_item(&read_req(*id, key.clone()))
+                .unwrap()
+                .item
+                .unwrap();
+            let AttributeValue::S(raw) = item.get_mut(FUNCTION_ROW_PAYLOAD_ATTR).unwrap() else {
+                panic!("payload")
+            };
+            let mut value: Value = serde_json::from_str(raw).unwrap();
+            value.as_object_mut().unwrap().remove(*field).unwrap();
+            *raw = serde_json::to_string(&value).unwrap();
+            item.remove("instance_id");
+            tables
+                .put_item(&PutItemReq {
+                    table_id: *id,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .unwrap();
         }
     }
-
-    #[async_trait]
-    impl InvocationRecordStore for BlockingGateStore {
-        async fn put_invocation_record(&self, _record: InvocationRecord) -> FunctionResult<()> {
-            self.spawn_blocking_put().await
-        }
-
-        fn begin_put_invocation_record(
-            self: Arc<Self>,
-            _record: InvocationRecord,
-        ) -> Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>> {
-            let fut = self.spawn_blocking_put();
-            drop(self);
-            Box::pin(fut)
-        }
-
-        async fn list_invocation_records(
-            &self,
-            _: &str,
-            _: &str,
-            _: usize,
-        ) -> FunctionResult<Vec<InvocationRecord>> {
-            Ok(Vec::new())
-        }
-
-        async fn wait_in_flight(&self) {
-            loop {
-                let notified = self.active.2.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if *self.active.0.lock() == 0 {
-                    return;
-                }
-                notified.await;
+    let generation;
+    {
+        let tables = sharded::ShardedTables::open(dir.path());
+        let first = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        let second = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        // Invocation/version resolution and a list on another replica race the migration.
+        let (version, latest) = tokio::join!(
+            first.get_version(NS, "old", 1),
+            second.list_functions(NS, None, 10)
+        );
+        let version = version.unwrap().unwrap();
+        let latest = latest.unwrap().items.pop().unwrap();
+        generation = latest.instance_id.clone();
+        assert_ne!(generation, old_latest.instance_id);
+        assert_eq!(version.function_instance_id, generation);
+        assert_eq!(
+            latest,
+            FunctionRecord {
+                instance_id: generation.clone(),
+                ..old_latest
             }
-        }
-
-        fn wait_in_flight_blocking(&self, timeout: Duration) {
-            let deadline = Instant::now() + timeout;
-            let mut count = self.active.0.lock();
-            while *count > 0 {
-                if self.active.1.wait_until(&mut count, deadline).timed_out() {
-                    break;
-                }
+        );
+        assert_eq!(
+            version,
+            function::record::FunctionVersionRecord {
+                function_instance_id: generation.clone(),
+                ..old_version
             }
-        }
+        );
+        let raw = tables
+            .get_item(&read_req(TableId(1), fn_key))
+            .unwrap()
+            .item
+            .unwrap();
+        assert_eq!(
+            raw.get("instance_id"),
+            Some(&AttributeValue::S(generation.clone()))
+        );
+        let raw = tables
+            .get_item(&read_req(TableId(2), ver_key))
+            .unwrap()
+            .item
+            .unwrap();
+        let AttributeValue::S(payload) = raw.get(FUNCTION_ROW_PAYLOAD_ATTR).unwrap() else {
+            panic!("payload")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(payload).unwrap()["function_instance_id"],
+            generation
+        );
     }
-
-    let make_record = |id: &str| InvocationRecord {
+    let tables = sharded::ShardedTables::open(dir.path());
+    let store =
+        PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
+            .unwrap();
+    assert_eq!(
+        store
+            .get_function(NS, "old")
+            .await
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        generation
+    );
+    assert_eq!(
+        store
+            .list_versions(NS, "old", None, 10)
+            .await
+            .unwrap()
+            .items[0]
+            .function_instance_id,
+        generation
+    );
+    let invocation = function::record::InvocationRecord {
         namespace: NS.into(),
-        function_name: "fn".into(),
-        function_instance_id: "inst-1".into(),
-        request_id: id.into(),
-        started_ms: 1_700_000_000_000,
-        status: InvocationStatus::Succeeded,
+        function_name: "old".into(),
+        function_instance_id: generation,
+        request_id: "after-upgrade".into(),
+        started_ms: model::time::now_ms(),
+        status: function::record::InvocationStatus::Succeeded,
         attempts: 1,
         duration_ms: 1,
-        source: InvocationSource::Sync,
+        source: function::record::InvocationSource::Sync,
         error_type: None,
-        payload_digest: payload_digest(b"{}"),
-        ttl: 2_000_000_000,
+        payload_digest: "digest".into(),
+        ttl: model::time::now_secs() + 3600,
     };
-
-    // 1. current_thread Drop without calling shutdown and with ZERO .await after drop(writer):
-    let sentinel = Arc::new(());
-    let store = BlockingGateStore::new(Arc::clone(&sentinel), Duration::from_millis(120));
-    let entered = Arc::clone(&store.entered);
-    let writer = BoundedInvocationWriter::new(store, 16, 3600, Arc::new(FunctionMetrics::new()));
-    assert!(writer.try_record(make_record("req-drop")));
-    entered.notified().await;
-    assert!(Arc::strong_count(&sentinel) >= 2);
-    drop(writer);
-    // Immediately (without yielding to current_thread reactor!) zero writer/worker handles remain.
+    store
+        .put_invocation_record(invocation.clone())
+        .await
+        .unwrap();
     assert_eq!(
-        Arc::strong_count(&sentinel),
-        1,
-        "current_thread Drop must release all spawn_blocking and consumer store handles before returning"
-    );
-
-    // 2. Timed-out shutdown (aborts outer consumer task while spawn_blocking is still running):
-    let sentinel2 = Arc::new(());
-    let store2 = BlockingGateStore::new(Arc::clone(&sentinel2), Duration::from_millis(120));
-    let entered2 = Arc::clone(&store2.entered);
-    let writer2 = BoundedInvocationWriter::new(store2, 16, 3600, Arc::new(FunctionMetrics::new()));
-    assert!(writer2.try_record(make_record("req-shutdown-timeout")));
-    entered2.notified().await;
-    writer2.shutdown(Duration::from_millis(10)).await;
-    assert_eq!(
-        Arc::strong_count(&sentinel2),
-        1,
-        "timed-out shutdown must wait for aborted spawn_blocking write to release store handles"
+        store.list_invocation_records(NS, "old", 10).await.unwrap(),
+        vec![invocation]
     );
 }

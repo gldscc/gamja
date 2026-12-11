@@ -1,13 +1,7 @@
 //! `_gamja.function.invocations` TTL table persistence over `PlatformTableClient`.
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::table::{
@@ -56,6 +50,19 @@ pub(super) struct InFlightBlockingGuard {
     gate: Arc<InFlightBlockingGate>,
 }
 
+/// Capture as one object so cancellation of a queued (not yet started) blocking task
+/// also drops the backing store before publishing gate completion.
+struct BlockingWrite {
+    store: PlatformFunctionMetadataStore,
+    _guard: InFlightBlockingGuard,
+}
+
+impl BlockingWrite {
+    fn run(self, record: InvocationRecord) -> FunctionResult<()> {
+        self.store.put_invocation_record_sync(record)
+    }
+}
+
 impl InFlightBlockingGate {
     pub(super) fn enter(self: &Arc<Self>) -> InFlightBlockingGuard {
         let mut active = self.active.lock();
@@ -65,13 +72,10 @@ impl InFlightBlockingGate {
         }
     }
 
-    pub(super) fn wait_blocking(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+    pub(super) fn wait_blocking(&self) {
         let mut active = self.active.lock();
         while *active > 0 {
-            if self.cv.wait_until(&mut active, deadline).timed_out() {
-                break;
-            }
+            self.cv.wait(&mut active);
         }
     }
 
@@ -321,16 +325,11 @@ impl PlatformFunctionMetadataStore {
         &self,
         record: InvocationRecord,
     ) -> impl Future<Output = FunctionResult<()>> + Send + 'static {
-        let guard = self.invocation_write_gate.enter();
-        let store = self.clone();
-        let handle = tokio::task::spawn_blocking(move || {
-            // `_guard` is declared before `store` so `store` (holding backing table/device
-            // handles) is guaranteed to drop BEFORE `_guard` notifies shutdown/Drop waiters,
-            // even on panic.
-            let _guard = guard;
-            let store = store;
-            store.put_invocation_record_sync(record)
-        });
+        let write = BlockingWrite {
+            store: self.clone(),
+            _guard: self.invocation_write_gate.enter(),
+        };
+        let handle = tokio::task::spawn_blocking(move || write.run(record));
         async move { handle.await.map_err(service_error)? }
     }
 }
@@ -396,7 +395,7 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
         self.invocation_write_gate.wait_async().await;
     }
 
-    fn wait_in_flight_blocking(&self, timeout: Duration) {
-        self.invocation_write_gate.wait_blocking(timeout);
+    fn wait_in_flight_blocking(&self) {
+        self.invocation_write_gate.wait_blocking();
     }
 }

@@ -356,7 +356,7 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
         SqsRpcRequest::ListMessageMoveTasks(r) => {
             SqsRpcResponse::ListMessageMoveTasks(backend.list_message_move_tasks(&r).await?)
         }
-        SqsRpcRequest::PeekMessages(_) | SqsRpcRequest::DeleteMessageByCursor(_) => {
+        SqsRpcRequest::PeekMessages(_) | SqsRpcRequest::MoveMessageByCursor(_) => {
             return Err(SqsError::new(
                 SqsErrorCode::UnsupportedOperation,
                 "Internal SQS operations are not exposed by the AWS HTTP gateway",
@@ -397,7 +397,7 @@ mod tests {
     use super::*;
     use crate::tests::StubSqsBackend;
     use contracts::sqs::{
-        DeleteMessageByCursorReq, DeleteMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
+        MoveMessageByCursorReq, MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
     };
 
     #[tokio::test]
@@ -405,7 +405,7 @@ mod tests {
         let backend = StubSqsBackend::default();
         for request in [
             SqsRpcRequest::PeekMessages(PeekMessagesReq::default()),
-            SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq::default()),
+            SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq::default()),
         ] {
             let error = execute_sqs(&backend, request).await.unwrap_err();
             assert_eq!(error.code, SqsErrorCode::UnsupportedOperation);
@@ -417,7 +417,7 @@ mod tests {
         let budget = BodyByteBudget::new(4096);
         for response in [
             SqsRpcResponse::PeekMessages(PeekMessagesResp::default()),
-            SqsRpcResponse::DeleteMessageByCursor(DeleteMessageByCursorResp { deleted: true }),
+            SqsRpcResponse::MoveMessageByCursor(MoveMessageByCursorResp { moved: true }),
         ] {
             for format in [SqsWireFormat::Json10, SqsWireFormat::QueryXml] {
                 let error = encode_response(

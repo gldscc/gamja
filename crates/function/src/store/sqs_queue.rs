@@ -4,10 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::sqs::{
-    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageByCursorReq, DeleteMessageReq,
+    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DlqSourceReceiveMetadata,
     FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME, GetQueueUrlReq,
-    MAX_VISIBILITY_TIMEOUT_SECS, PeekMessagesReq, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE,
-    SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
+    MAX_VISIBILITY_TIMEOUT_SECS, MoveMessageByCursorReq, PeekMessagesReq, ReceiveMessageReq,
+    SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
     StartMessageMoveTaskReq, function_account_dlq_queue_name, queue_gamja_arn,
 };
 use model::{cache::ClockCache, time::now_ms};
@@ -37,9 +37,9 @@ const DLQ_RETENTION_SECS: &str = "1209600";
 const ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT: u32 = 100;
 /// Bounded cache size for lazily created per-account DLQ `(queue_url, queue_arn)` entries.
 const ACCOUNT_DLQ_CACHE_CAPACITY: usize = 4_096;
-/// Safety upper bound on raw messages scanned per `ListDeadLetters` / `drain_safety_net_dlq` pass.
+/// Bounded requested-entry budget per list/drain pass (including empty peek pages).
 const MAX_DLQ_SCAN_MESSAGES: usize = 1_000;
-/// Upper bound on raw messages scanned per filtered/capped `RedriveDeadLetters` pass.
+/// Bounded requested-entry budget per filtered/capped redrive pass.
 const MAX_DLQ_REDRIVE_SCAN_MESSAGES: usize = 10_000;
 /// Upper bound per `peek_messages` RPC batch.
 const PEEK_BATCH_SIZE: u32 = 100;
@@ -207,11 +207,7 @@ impl SqsAsyncInvocationQueue {
                     max_number_of_messages: Some(batch_size),
                     visibility_timeout: Some(30),
                     wait_time_seconds: Some(0),
-                    attribute_names: vec![
-                        "ApproximateReceiveCount".into(),
-                        "SentTimestamp".into(),
-                        "ApproximateFirstReceiveTimestamp".into(),
-                    ],
+                    attribute_names: DlqSourceReceiveMetadata::attribute_names(),
                     ..Default::default()
                 })
                 .await
@@ -244,23 +240,27 @@ impl SqsAsyncInvocationQueue {
                         continue;
                     }
                 };
-                if envelope.failure.is_none() {
-                    let first_receive_ms = msg
-                        .attributes
-                        .get("ApproximateFirstReceiveTimestamp")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    let attempts = envelope.attempt.max(ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT);
+                let source = DlqSourceReceiveMetadata::from_attributes(&msg.attributes);
+                if envelope.failure.is_none() || source.is_some() {
+                    if let Some(source) = source {
+                        envelope.enqueued_at_ms = source.sent_ms;
+                    }
+                    let attempts =
+                        source.map_or(ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT, |s| s.attempts);
+                    let first = source
+                        .and_then(|s| s.first_ms)
+                        .or(envelope.first_attempt_ms)
+                        .unwrap_or(envelope.enqueued_at_ms);
                     envelope.failure = Some(DeadLetterFailure {
                         attempts,
-                        last_error_type: "MaxReceiveCountExceeded".to_owned(),
+                        last_error_type: "MaxReceiveCountExceeded".into(),
                         last_error_message: format!(
-                            "Async invocation exceeded internal queue safety-net maxReceiveCount ({ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT}) and was moved to the system DLQ"
+                            "Async invocation exhausted the internal queue safety-net after {attempts} receives"
                         ),
-                        first_attempt_ms: envelope
-                            .first_attempt_ms
-                            .or(first_receive_ms)
-                            .unwrap_or(envelope.enqueued_at_ms),
-                        last_attempt_ms: now_ms(),
+                        first_attempt_ms: first,
+                        // Pre-upgrade transfers cannot recover a missing original timestamp.
+                        // Never substitute the safety-net drain time for an attempt.
+                        last_attempt_ms: source.and_then(|s| s.last_ms).unwrap_or(first),
                         source: FailureSource::Async,
                     });
                 }
@@ -453,18 +453,11 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
                     }
                     _ => service_error(err),
                 })?;
-            if resp.messages.is_empty() {
-                return Ok(ListDeadLettersResponse {
-                    dead_letters,
-                    next_page: None,
-                });
-            }
             let batch_len = resp.messages.len();
             let batch_has_more = resp.next_cursor.is_some();
+            scanned += batch_size as usize;
             for (idx, peeked) in resp.messages.into_iter().enumerate() {
-                scanned += 1;
                 let entry_cursor = peeked.cursor;
-                cursor = Some(entry_cursor.clone());
                 let msg = peeked.message;
                 let Ok(envelope) = serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body)
                 else {
@@ -484,13 +477,17 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
                     failure: envelope.failure,
                 });
                 if dead_letters.len() >= limit {
-                    let has_more = idx + 1 < batch_len || batch_has_more;
                     return Ok(ListDeadLettersResponse {
                         dead_letters,
-                        next_page: has_more.then_some(entry_cursor),
+                        next_page: if idx + 1 < batch_len {
+                            Some(entry_cursor)
+                        } else {
+                            resp.next_cursor
+                        },
                     });
                 }
             }
+            cursor = resp.next_cursor;
             if !batch_has_more {
                 return Ok(ListDeadLettersResponse {
                     dead_letters,
@@ -512,6 +509,7 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
         namespace: &str,
         function: Option<&str>,
         max_messages: Option<usize>,
+        page: Option<&str>,
     ) -> FunctionResult<RedriveDeadLettersResponse> {
         if max_messages == Some(0) {
             return Err(FunctionError::invalid("max_messages must be at least 1"));
@@ -520,7 +518,7 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
         let (dlq_url, dlq_arn) = self.ensure_account_dlq(namespace).await?;
 
         // Unfiltered and uncapped redrive delegates directly to SQS StartMessageMoveTask.
-        if function.is_none() && max_messages.is_none() {
+        if function.is_none() && max_messages.is_none() && page.is_none() {
             let resp = self
                 .sqs
                 .start_message_move_task(&StartMessageMoveTaskReq {
@@ -533,13 +531,14 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
             return Ok(RedriveDeadLettersResponse {
                 task_handle: Some(resp.task_handle),
                 redriven_count: None,
+                next_page: None,
             });
         }
 
-        // Filtered or capped redrive: non-destructively peek matching messages, re-enqueue into
-        // `_gamja.function.async`, then delete by exact `(cursor, message_id)` ONLY after enqueue.
+        // Filtered or capped redrive: peek for selection only, then request an exclusive
+        // source-owned transfer. Both this and SQS StartMessageMoveTask share receipt claims.
         let limit = max_messages.unwrap_or(MAX_DLQ_REDRIVE_SCAN_MESSAGES);
-        let mut cursor = None;
+        let mut cursor = page.filter(|s| !s.is_empty()).map(str::to_owned);
         let mut redriven_count = 0u64;
         let mut scanned = 0usize;
 
@@ -554,55 +553,52 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
                     cursor: cursor.clone(),
                 })
                 .await
-                .map_err(service_error)?;
-            if resp.messages.is_empty() {
-                break;
-            }
-            let batch_has_more = resp.next_cursor.is_some();
-            for peeked in resp.messages {
-                scanned += 1;
+                .map_err(|err| match err.code {
+                    SqsErrorCode::InvalidParameterValue => {
+                        FunctionError::invalid("Invalid 'page' token")
+                    }
+                    _ => service_error(err),
+                })?;
+            scanned += batch_size as usize;
+            let batch_len = resp.messages.len();
+            for (idx, peeked) in resp.messages.into_iter().enumerate() {
                 let entry_cursor = peeked.cursor;
-                cursor = Some(entry_cursor.clone());
-                if (redriven_count as usize) >= limit {
-                    break;
-                }
                 let msg = peeked.message;
-                let Ok(mut envelope) = serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body)
+                let Ok(envelope) = serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body)
                 else {
                     continue;
                 };
-                if let Some(fn_name) = function
-                    && envelope.function_name != fn_name
-                {
+                if function.is_some_and(|name| envelope.function_name != name) {
                     continue;
                 }
-                envelope.attempt = 0;
-                envelope.enqueued_at_ms = now_ms();
-                envelope.first_attempt_ms = None;
-                envelope.failure = None;
-                envelope.function_instance_id = None;
-                self.enqueue(envelope).await?;
-                match self
+                let moved = self
                     .sqs
-                    .delete_message_by_cursor(&DeleteMessageByCursorReq {
+                    .move_message_by_cursor(&MoveMessageByCursorReq {
                         queue_url: dlq_url.clone(),
-                        cursor: entry_cursor,
+                        destination_queue_url: self.queue_url.clone(),
+                        cursor: entry_cursor.clone(),
                         message_id: msg.message_id,
                     })
                     .await
-                {
-                    Ok(_) => {}
-                    Err(err) => {
-                        model::log::warn(
-                            "function",
-                            "failed to delete dead-letter message after redrive enqueue",
-                            &[model::log::Field::display("error", &err)],
-                        );
+                    .map_err(service_error)?
+                    .moved;
+                if moved {
+                    redriven_count += 1;
+                    if (redriven_count as usize) == limit {
+                        return Ok(RedriveDeadLettersResponse {
+                            task_handle: None,
+                            redriven_count: Some(redriven_count),
+                            next_page: if idx + 1 < batch_len {
+                                Some(entry_cursor)
+                            } else {
+                                resp.next_cursor
+                            },
+                        });
                     }
                 }
-                redriven_count += 1;
             }
-            if !batch_has_more {
+            cursor = resp.next_cursor;
+            if cursor.is_none() {
                 break;
             }
         }
@@ -610,6 +606,7 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
         Ok(RedriveDeadLettersResponse {
             task_handle: None,
             redriven_count: Some(redriven_count),
+            next_page: cursor,
         })
     }
 

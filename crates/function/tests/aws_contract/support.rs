@@ -955,6 +955,7 @@ impl function::dlq::DeadLetterQueue for FakeAsyncQueue {
         namespace: &str,
         function: Option<&str>,
         max_messages: Option<usize>,
+        _page: Option<&str>,
     ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
         let mut dlq = self.dead_letters.lock();
         let mut enqueued = self.enqueued.lock();
@@ -977,11 +978,13 @@ impl function::dlq::DeadLetterQueue for FakeAsyncQueue {
             Ok(function::dlq::RedriveDeadLettersResponse {
                 task_handle: Some("fake-move-task".into()),
                 redriven_count: None,
+                next_page: None,
             })
         } else {
             Ok(function::dlq::RedriveDeadLettersResponse {
                 task_handle: None,
                 redriven_count: Some(moved),
+                next_page: None,
             })
         }
     }

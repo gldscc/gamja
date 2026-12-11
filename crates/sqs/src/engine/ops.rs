@@ -6,11 +6,11 @@ use contracts::sqs::{
     ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
     ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, CreateQueueReq,
     CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageBatchResultEntry,
-    DeleteMessageByCursorReq, DeleteMessageByCursorResp, DeleteMessageReq, DeleteQueueReq,
-    GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
-    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
-    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
-    MAX_BATCH_ENTRIES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
+    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
+    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
+    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
+    ListQueuesReq, ListQueuesResp, MAX_BATCH_ENTRIES, MoveMessageByCursorReq,
+    MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
     SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort, SqsResult,
@@ -389,13 +389,10 @@ impl SqsPort for SqsEngine {
         })
     }
 
-    fn delete_message_by_cursor<'a>(
+    fn move_message_by_cursor<'a>(
         &'a self,
-        req: &'a DeleteMessageByCursorReq,
-    ) -> SqsFuture<'a, DeleteMessageByCursorResp> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            rt.delete_message_by_cursor(&queue, req)
-        })
+        req: &'a MoveMessageByCursorReq,
+    ) -> SqsFuture<'a, MoveMessageByCursorResp> {
+        Box::pin(async move { self.move_by_cursor_impl(req) })
     }
 }

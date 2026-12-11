@@ -227,7 +227,7 @@ pub fn encode_xml_response(
             }
             out.write_all(b"</ListMessageMoveTasksResult>")?;
         }
-        SqsRpcResponse::PeekMessages(_) | SqsRpcResponse::DeleteMessageByCursor(_) => {
+        SqsRpcResponse::PeekMessages(_) | SqsRpcResponse::MoveMessageByCursor(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Internal SQS response has no AWS Query XML representation",

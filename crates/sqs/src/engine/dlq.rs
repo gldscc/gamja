@@ -2,12 +2,12 @@
 //! backed by `_gamja.sqs.move_tasks`.
 
 use super::SqsEngine;
-use crate::catalog::QueueRecord;
+use crate::{catalog::QueueRecord, cell::QueueRuntime};
 use contracts::sqs::{
     CancelMessageMoveTaskReq, CancelMessageMoveTaskResp, ListMessageMoveTasksReq,
-    ListMessageMoveTasksResp, MessageMoveTaskInfo, ReceiveMessageReq, SqsError, SqsErrorCode,
-    SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, canonical_queue_arn,
-    is_system_queue, wire_queue_arn,
+    ListMessageMoveTasksResp, MessageMoveTaskInfo, MoveMessageByCursorReq, MoveMessageByCursorResp,
+    ReceiveMessageReq, SqsError, SqsErrorCode, SqsMessage, SqsResult, StartMessageMoveTaskReq,
+    StartMessageMoveTaskResp, canonical_queue_arn, is_system_queue, queue_aws_arn, wire_queue_arn,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +19,101 @@ use std::{
     time::Duration,
 };
 
+fn move_receive_req(source: &QueueRecord, max: u32) -> ReceiveMessageReq {
+    ReceiveMessageReq {
+        queue_url: source.queue_url.clone(),
+        attribute_names: vec!["All".into()],
+        message_system_attribute_names: vec!["All".into()],
+        message_attribute_names: vec!["All".into()],
+        max_number_of_messages: Some(max),
+        // Durable recovery deadline if a process stops during the synchronous handoff.
+        visibility_timeout: Some(30),
+        wait_time_seconds: Some(0),
+        receive_request_attempt_id: None,
+    }
+}
+
 impl SqsEngine {
+    pub(crate) fn move_by_cursor_impl(
+        &self,
+        req: &MoveMessageByCursorReq,
+    ) -> SqsResult<MoveMessageByCursorResp> {
+        let (source, rt) = self.resolve_queue(&req.queue_url)?;
+        let (dest, dest_rt) = self.resolve_queue(&req.destination_queue_url)?;
+        if source.pk == dest.pk {
+            return Err(SqsError::invalid_param(
+                "Source and destination must differ",
+            ));
+        }
+        let mut claimed = rt.receive_for_move(&source, &move_receive_req(&source, 1), Some(req))?;
+        let Some(msg) = claimed.pop() else {
+            return Ok(MoveMessageByCursorResp { moved: false });
+        };
+        if let Err(err) = transfer_claimed(&rt, &source, &dest_rt, &dest, &msg) {
+            let _ = rt.release_move_receipt(&source, &msg.receipt_handle, true);
+            return Err(err);
+        }
+        Ok(MoveMessageByCursorResp { moved: true })
+    }
+
+    pub(super) fn redrive_to_dlq(
+        &self,
+        source: &QueueRecord,
+        source_rt: &QueueRuntime,
+        dlq_arn: &str,
+        cand: crate::cell::ExpiredDlqCandidate,
+    ) -> SqsResult<()> {
+        let res = (|| {
+            let (dlq, dlq_rt) = self.resolve_queue_by_arn(dlq_arn)?;
+            if !dlq.allows_redrive_from(&source.queue_arn) {
+                return Err(SqsError::access_denied(
+                    "DLQ RedriveAllowPolicy denies source",
+                ));
+            }
+            let Some(body) = source_rt.load_dlq_payload(&cand)? else {
+                return Ok(());
+            };
+            let source_arn =
+                queue_aws_arn(&self.config.region, &source.namespace, &source.queue_name);
+            let mut sys_attrs = cand.record.message_system_attributes.clone();
+            sys_attrs.insert(
+                "DeadLetterSourceArn".to_owned(),
+                contracts::sqs::SqsMessageAttributeValue {
+                    data_type: "String".to_owned(),
+                    string_value: Some(source_arn),
+                    ..Default::default()
+                },
+            );
+            // The DLQ message has its own receive lifecycle; keep the source attempt
+            // timestamps separately, without changing its body or the destination counters.
+            if is_system_queue(&source.namespace, &source.queue_name) {
+                contracts::sqs::DlqSourceReceiveMetadata {
+                    sent_ms: cand.record.sent_ts_ms,
+                    attempts: cand.record.receive_count,
+                    first_ms: cand.record.first_receive_ts_ms,
+                    last_ms: cand.record.last_receive_ts_ms,
+                }
+                .insert_system_attributes(&mut sys_attrs);
+            }
+            dlq_rt.send_message(
+                &dlq,
+                crate::cell::SendMessageInput {
+                    message_body: &body,
+                    delay_seconds: Some(0),
+                    message_attributes: &cand.record.message_attributes,
+                    message_system_attributes: &sys_attrs,
+                    message_deduplication_id: cand.record.dedup_id.as_deref(),
+                    message_group_id: cand.record.group_id.as_deref(),
+                },
+            )?;
+            source_rt.remove_after_dlq_move(source, &cand)
+        })();
+        if res.is_err() {
+            source_rt.abort_dlq_move(source, &cand);
+        }
+        res
+    }
+
     pub(crate) async fn start_move_task_impl(
         &self,
         req: &StartMessageMoveTaskReq,
@@ -210,18 +304,10 @@ async fn execute_move_loop(
         }
 
         let batch_max = per_sec.map_or(10, |r| r.clamp(1, 10));
-        let msgs = source_rt.try_receive(
+        let msgs = source_rt.receive_for_move(
             source_queue,
-            &ReceiveMessageReq {
-                queue_url: source_queue.queue_url.clone(),
-                attribute_names: vec!["All".to_owned()],
-                message_system_attribute_names: vec!["All".to_owned()],
-                message_attribute_names: vec!["All".to_owned()],
-                max_number_of_messages: Some(batch_max),
-                visibility_timeout: Some(30),
-                wait_time_seconds: Some(0),
-                receive_request_attempt_id: None,
-            },
+            &move_receive_req(source_queue, batch_max),
+            None,
         )?;
 
         if msgs.is_empty() {
@@ -231,55 +317,31 @@ async fn execute_move_loop(
         }
 
         let moved_in_batch = msgs.len() as u64;
-        for msg in msgs {
-            let (dest_queue, dest_rt) = match resolve_destination(
+        let mut pending = msgs.into_iter();
+        while let Some(msg) = pending.next() {
+            let result = resolve_destination(
                 engine,
                 source_queue,
                 info.destination_arn.as_deref(),
                 &msg,
                 &fallback_sources,
-            ) {
-                Ok(dest) => dest,
-                Err(err) => {
-                    let _ = source_rt.change_visibility(source_queue, &msg.receipt_handle, 0);
-                    return Err(err);
+            )
+            .and_then(|(dest_queue, dest_rt)| {
+                transfer_claimed(&source_rt, source_queue, &dest_rt, &dest_queue, &msg)
+            });
+            if let Err(err) = result {
+                // All reservations have no active expiry timer, so release the unprocessed
+                // claims explicitly on every failure path.
+                let _ = source_rt.release_move_receipt(source_queue, &msg.receipt_handle, false);
+                for remaining in pending {
+                    let _ = source_rt.release_move_receipt(
+                        source_queue,
+                        &remaining.receipt_handle,
+                        false,
+                    );
                 }
-            };
-            let mut sys_attrs = BTreeMap::new();
-            let mut group_id = None;
-            let mut dedup_id = None;
-            for (k, v) in &msg.attributes {
-                match k.as_str() {
-                    "MessageGroupId" => group_id = Some(v.clone()),
-                    "MessageDeduplicationId" => dedup_id = Some(v.clone()),
-                    "AWSTraceHeader" => {
-                        sys_attrs.insert(
-                            k.clone(),
-                            contracts::sqs::SqsMessageAttributeValue {
-                                data_type: "String".to_owned(),
-                                string_value: Some(v.clone()),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            if let Err(err) = dest_rt.send_message(
-                &dest_queue,
-                crate::cell::SendMessageInput {
-                    message_body: &msg.body,
-                    delay_seconds: Some(0),
-                    message_attributes: &msg.message_attributes,
-                    message_system_attributes: &sys_attrs,
-                    message_deduplication_id: dedup_id.as_deref(),
-                    message_group_id: group_id.as_deref(),
-                },
-            ) {
-                let _ = source_rt.change_visibility(source_queue, &msg.receipt_handle, 0);
                 return Err(err);
             }
-            source_rt.delete_message(source_queue, &msg.receipt_handle)?;
             info.approximate_number_of_messages_moved =
                 info.approximate_number_of_messages_moved.saturating_add(1);
         }
@@ -295,6 +357,46 @@ async fn execute_move_loop(
             tokio::task::yield_now().await;
         }
     }
+}
+
+fn transfer_claimed(
+    source_rt: &crate::cell::QueueRuntime,
+    source: &QueueRecord,
+    dest_rt: &crate::cell::QueueRuntime,
+    dest: &QueueRecord,
+    msg: &SqsMessage,
+) -> SqsResult<()> {
+    if source.pk == dest.pk {
+        return Err(SqsError::invalid_param(
+            "Source and destination must differ",
+        ));
+    }
+    let mut sys_attrs = BTreeMap::new();
+    if let Some(trace) = msg.attributes.get("AWSTraceHeader") {
+        sys_attrs.insert(
+            "AWSTraceHeader".into(),
+            contracts::sqs::SqsMessageAttributeValue {
+                data_type: "String".into(),
+                string_value: Some(trace.clone()),
+                ..Default::default()
+            },
+        );
+    }
+    dest_rt.send_message(
+        dest,
+        crate::cell::SendMessageInput {
+            message_body: &msg.body,
+            delay_seconds: Some(0),
+            message_attributes: &msg.message_attributes,
+            message_system_attributes: &sys_attrs,
+            message_deduplication_id: msg
+                .attributes
+                .get("MessageDeduplicationId")
+                .map(String::as_str),
+            message_group_id: msg.attributes.get("MessageGroupId").map(String::as_str),
+        },
+    )?;
+    source_rt.complete_move_receipt(source, &msg.receipt_handle)
 }
 
 fn resolve_destination(

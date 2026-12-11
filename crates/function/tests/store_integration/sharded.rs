@@ -59,6 +59,12 @@ pub(super) struct ShardedTables {
     shards: [TableEngine; SHARD_COUNT],
     /// Rows returned by queries on the alias table, to prove indexed reads stay bounded.
     alias_rows_read: AtomicUsize,
+    next_transaction_gate: parking_lot::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 impl ShardedTables {
@@ -78,6 +84,7 @@ impl ShardedTables {
         let tables = Arc::new(Self {
             shards,
             alias_rows_read: AtomicUsize::new(0),
+            next_transaction_gate: parking_lot::Mutex::new(None),
         });
 
         for (index, spec) in function_platform_table_specs().iter().enumerate() {
@@ -90,6 +97,18 @@ impl ShardedTables {
             }
         }
         tables
+    }
+
+    pub(super) fn block_next_transaction(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, wait_entered) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        *self.next_transaction_gate.lock() = Some((entered, wait_release));
+        (wait_entered, release)
     }
 
     pub(super) fn engine(&self, table: TableId) -> &TableEngine {
@@ -166,6 +185,11 @@ impl TablePort for ShardedTables {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let gate = self.next_transaction_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let first = req.items[0].table_id();
         if req.items.iter().all(|action| action.table_id() == first) {

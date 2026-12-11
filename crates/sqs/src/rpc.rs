@@ -114,7 +114,7 @@ const SQS_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
     (paths::PATH_SQS_LIST_MOVE_TASKS, QosTier::P1, Class::Control),
     (paths::PATH_SQS_PEEK_MESSAGES, QosTier::P1, Class::Other),
     (
-        paths::PATH_SQS_DELETE_MESSAGE_BY_CURSOR,
+        paths::PATH_SQS_MOVE_MESSAGE_BY_CURSOR,
         QosTier::P1,
         Class::Other,
     ),
@@ -238,9 +238,9 @@ async fn dispatch_request(
         SqsRpcRequest::PeekMessages(r) => {
             map_res(engine.peek_messages(&r).await, SqsRpcResponse::PeekMessages)
         }
-        SqsRpcRequest::DeleteMessageByCursor(r) => map_res(
-            engine.delete_message_by_cursor(&r).await,
-            SqsRpcResponse::DeleteMessageByCursor,
+        SqsRpcRequest::MoveMessageByCursor(r) => map_res(
+            engine.move_message_by_cursor(&r).await,
+            SqsRpcResponse::MoveMessageByCursor,
         ),
         SqsRpcRequest::GetQueueAuthzInfo { queue_url } => map_res(
             engine.get_queue_authz_info(&queue_url).await,
@@ -259,13 +259,13 @@ mod tests {
         slab::{CompactReport, ExtentPtr, SlabPort},
         sqs::{
             AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityBatchReq,
-            ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageBatchReq,
-            DeleteMessageByCursorReq, DeleteMessageReq, DeleteQueueReq, FUNCTION_ASYNC_QUEUE_NAME,
-            GetQueueAttributesReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
-            ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq, PeekMessagesReq,
-            PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq, SYSTEM_QUEUE_NAMESPACE,
-            SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, StartMessageMoveTaskReq,
-            TagQueueReq, UntagQueueReq, decode_rpc_response, encode_rpc_request,
+            ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageBatchReq, DeleteMessageReq,
+            DeleteQueueReq, FUNCTION_ASYNC_QUEUE_NAME, GetQueueAttributesReq, GetQueueUrlReq,
+            ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq,
+            ListQueuesReq, MoveMessageByCursorReq, PeekMessagesReq, PurgeQueueReq,
+            ReceiveMessageReq, RemovePermissionReq, SYSTEM_QUEUE_NAMESPACE, SendMessageBatchReq,
+            SendMessageReq, SetQueueAttributesReq, StartMessageMoveTaskReq, TagQueueReq,
+            UntagQueueReq, decode_rpc_response, encode_rpc_request,
             function_account_dlq_queue_name, queue_aws_arn, queue_gamja_arn,
         },
     };
@@ -347,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_function_scope_enforces_namespace_prefix_ops_and_redrive() {
-        let (_dir, _engine, handler) = open_test_engine();
+        let (_dir, engine, handler) = open_test_engine();
         let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{FUNCTION_ASYNC_QUEUE_NAME}");
 
         // 1. Minimal required operations succeed on (_gamja, _gamja.function.async).
@@ -492,15 +492,24 @@ mod tests {
             call_rpc(
                 &handler,
                 PeerRole::GatewayFunction,
-                &SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+                &SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                     queue_url: sys_url.clone(),
+                    destination_queue_url: engine
+                        .get_queue_url(&GetQueueUrlReq {
+                            namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                            queue_name: function_account_dlq_queue_name("acme"),
+                            queue_owner_aws_account_id: None
+                        })
+                        .await
+                        .unwrap()
+                        .queue_url,
                     cursor: "00000000000000000001".into(),
                     message_id: "nonexistent".into(),
                 }),
             )
             .await
             .unwrap(),
-            SqsRpcResponse::DeleteMessageByCursor(_)
+            SqsRpcResponse::MoveMessageByCursor(_)
         ));
         assert!(matches!(
             call_rpc(
@@ -571,8 +580,15 @@ mod tests {
                 max_number_of_messages: Some(10),
                 cursor: None,
             }),
-            SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+            SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                 queue_url: "/root/orders".into(),
+                destination_queue_url: sys_url.clone(),
+                cursor: "00000000000000000001".into(),
+                message_id: "x".into(),
+            }),
+            SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
+                queue_url: sys_url.clone(),
+                destination_queue_url: "/root/orders".into(),
                 cursor: "00000000000000000001".into(),
                 message_id: "x".into(),
             }),
@@ -819,8 +835,9 @@ mod tests {
                 max_number_of_messages: Some(10),
                 cursor: None,
             }),
-            SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+            SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                 queue_url: tenant_url.clone(),
+                destination_queue_url: sys_url.clone(),
                 cursor: "00000000000000000001".into(),
                 message_id: "x".into(),
             }),
@@ -1038,7 +1055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peek_and_cursor_delete_are_non_destructive_and_do_not_block_move_task() {
+    async fn peek_and_cursor_move_share_exclusive_move_task_claims() {
         let (_dir, engine, handler) = open_test_engine();
         let src = call_rpc(
             &handler,
@@ -1093,7 +1110,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Tenant gateways cannot call PeekMessages or DeleteMessageByCursor even on tenant queues.
+        // Tenant gateways cannot call PeekMessages or MoveMessageByCursor even on tenant queues.
         assert!(matches!(
             call_rpc(
                 &handler,
@@ -1111,8 +1128,9 @@ mod tests {
             call_rpc(
                 &handler,
                 PeerRole::GatewaySqs,
-                &SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+                &SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                     queue_url: src.queue_url.clone(),
+                    destination_queue_url: dst.queue_url.clone(),
                     cursor: "00000000000000000001".into(),
                     message_id: "m1".into(),
                 }),
@@ -1169,13 +1187,14 @@ mod tests {
         }
         assert_eq!(seen.len(), 7);
 
-        // Delete one message by cursor with mismatched message_id -> deleted=false.
+        // A mismatched message ID cannot claim or move a source record.
         let target = &seen[3];
         let mismatch = call_rpc(
             &handler,
             PeerRole::GatewayFunction,
-            &SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+            &SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                 queue_url: src.queue_url.clone(),
+                destination_queue_url: dst.queue_url.clone(),
                 cursor: target.cursor.clone(),
                 message_id: "wrong-id".into(),
             }),
@@ -1184,15 +1203,16 @@ mod tests {
         .unwrap();
         assert!(matches!(
             mismatch,
-            SqsRpcResponse::DeleteMessageByCursor(r) if !r.deleted
+            SqsRpcResponse::MoveMessageByCursor(r) if !r.moved
         ));
 
-        // Delete with exact (cursor, message_id) -> deleted=true, second delete -> deleted=false.
-        let deleted = call_rpc(
+        // An exact cursor move succeeds once; a repeat must report moved=false.
+        let moved_once = call_rpc(
             &handler,
             PeerRole::GatewayFunction,
-            &SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+            &SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                 queue_url: src.queue_url.clone(),
+                destination_queue_url: dst.queue_url.clone(),
                 cursor: target.cursor.clone(),
                 message_id: target.message.message_id.clone(),
             }),
@@ -1200,14 +1220,15 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            deleted,
-            SqsRpcResponse::DeleteMessageByCursor(r) if r.deleted
+            moved_once,
+            SqsRpcResponse::MoveMessageByCursor(r) if r.moved
         ));
-        let deleted_again = call_rpc(
+        let moved_again = call_rpc(
             &handler,
             PeerRole::GatewayFunction,
-            &SqsRpcRequest::DeleteMessageByCursor(DeleteMessageByCursorReq {
+            &SqsRpcRequest::MoveMessageByCursor(MoveMessageByCursorReq {
                 queue_url: src.queue_url.clone(),
+                destination_queue_url: dst.queue_url.clone(),
                 cursor: target.cursor.clone(),
                 message_id: target.message.message_id.clone(),
             }),
@@ -1215,8 +1236,8 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            deleted_again,
-            SqsRpcResponse::DeleteMessageByCursor(r) if !r.deleted
+            moved_again,
+            SqsRpcResponse::MoveMessageByCursor(r) if !r.moved
         ));
 
         // Remaining 6 messages are all still visible (not inflight) and immediately movable via StartMessageMoveTask.
@@ -1279,5 +1300,13 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        let destination = engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: dst.queue_url,
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(destination.attributes["ApproximateNumberOfMessages"], "7");
     }
 }

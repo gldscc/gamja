@@ -233,7 +233,12 @@ where
         request: RedriveDeadLettersRequest,
     ) -> FunctionResult<RedriveDeadLettersResponse> {
         self.async_queue
-            .redrive_dead_letters(ns, request.function.as_deref(), request.max_messages)
+            .redrive_dead_letters(
+                ns,
+                request.function.as_deref(),
+                request.max_messages,
+                request.page.as_deref(),
+            )
             .await
     }
 }

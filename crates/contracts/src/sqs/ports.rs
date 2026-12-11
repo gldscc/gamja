@@ -7,15 +7,14 @@ use super::{
         AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
         ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
-        DeleteMessageBatchResp, DeleteMessageByCursorReq, DeleteMessageByCursorResp,
-        DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-        GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
+        DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
+        GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
         ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PeekMessagesReq,
-        PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp,
-        RemovePermissionReq, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
-        SendMessageResp, SetQueueAttributesReq, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
-        TagQueueReq, UntagQueueReq,
+        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, MoveMessageByCursorReq,
+        MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
+        ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
+        SendMessageBatchResp, SendMessageReq, SendMessageResp, SetQueueAttributesReq,
+        StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
     },
 };
 use std::{future::Future, pin::Pin};
@@ -96,15 +95,15 @@ pub trait SqsPort: Send + Sync {
         })
     }
 
-    /// Race-safely delete one previously peeked message by exact `(cell, seq)` cursor and
-    /// `message_id` without modifying visibility of any other message. Restricted to internal callers.
-    fn delete_message_by_cursor<'a>(
+    /// Exclusively move a previously peeked message to a destination queue, deleting the source
+    /// only after destination durability. Restricted to internal system callers.
+    fn move_message_by_cursor<'a>(
         &'a self,
-        _req: &'a DeleteMessageByCursorReq,
-    ) -> SqsFuture<'a, DeleteMessageByCursorResp> {
+        _req: &'a MoveMessageByCursorReq,
+    ) -> SqsFuture<'a, MoveMessageByCursorResp> {
         Box::pin(async {
             Err(SqsError::internal(
-                "delete_message_by_cursor is not implemented by this SqsPort",
+                "move_message_by_cursor is not implemented by this SqsPort",
             ))
         })
     }

@@ -1,20 +1,18 @@
-//! Non-destructive cursor-paginated inspection and race-safe cursor deletion over durable
-//! queue cells.
+//! Non-destructive cursor-paginated inspection of durable queue cells and shared response metadata.
 
 use std::collections::BTreeMap;
 
 use contracts::sqs::{
-    DeleteMessageByCursorReq, DeleteMessageByCursorResp, MAX_SQS_DECODED_BYTES,
-    MAX_SQS_WIRE_FRAME_BYTES, PeekMessagesReq, PeekMessagesResp, PeekedSqsMessage,
-    ReceiveResponseBudget, SqsError, SqsMessage, SqsResult,
+    MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, PeekMessagesReq, PeekMessagesResp,
+    PeekedSqsMessage, ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage,
+    SqsMessageAttributeValue, SqsResult,
 };
 
-use super::{NUM_CELLS, QueueRuntime};
+use super::{NUM_CELLS, QueueRuntime, codec::StoredMessageRecord};
 use crate::catalog::QueueRecord;
 
 const MAX_PEEK_MESSAGES: usize = 100;
 const MAX_RAW_PEEK_SCAN: usize = 256;
-const MAX_GUARDED_DELETE_ATTEMPTS: usize = 8;
 
 pub(crate) fn encode_peek_cursor(cell: u16, seq: u64) -> String {
     let mut raw = [0u8; 10];
@@ -79,18 +77,7 @@ impl QueueRuntime {
                     continue;
                 }
                 let body = self.durable.load_payload(&rec.payload)?;
-                let mut attributes = BTreeMap::new();
-                attributes.insert("SentTimestamp".to_owned(), rec.sent_ts_ms.to_string());
-                attributes.insert(
-                    "ApproximateReceiveCount".to_owned(),
-                    rec.receive_count.to_string(),
-                );
-                if let Some(first_ts) = rec.first_receive_ts_ms {
-                    attributes.insert(
-                        "ApproximateFirstReceiveTimestamp".to_owned(),
-                        first_ts.to_string(),
-                    );
-                }
+                let attributes = build_system_attributes(&rec, queue.fifo);
                 let msg = SqsMessage {
                     message_id: rec.message_id,
                     receipt_handle: String::new(),
@@ -136,36 +123,80 @@ impl QueueRuntime {
             next_cursor: cursor.map(|(c, s)| encode_peek_cursor(c, s)),
         })
     }
+}
 
-    /// Race-safely delete one durable message at `req.cursor` if its `message_id` still matches,
-    /// without altering visibility of any other message in the queue.
-    pub fn delete_message_by_cursor(
-        &self,
-        queue: &QueueRecord,
-        req: &DeleteMessageByCursorReq,
-    ) -> SqsResult<DeleteMessageByCursorResp> {
-        let _write_guard = self.acquire_write_guard()?;
-        let (cell, seq) = decode_peek_cursor(&req.cursor)?;
-        let cell_idx = (cell as usize) % NUM_CELLS;
-        let _op_guard = self.msg_ops.lock(cell_idx, seq);
-        for _ in 0..MAX_GUARDED_DELETE_ATTEMPTS {
-            let Some((stored, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)? else {
-                return Ok(DeleteMessageByCursorResp { deleted: false });
-            };
-            if stored.message_id != req.message_id {
-                return Ok(DeleteMessageByCursorResp { deleted: false });
-            }
-            if self
-                .durable
-                .delete_message_if_eq(&self.qhash, cell, seq, &raw)?
-            {
-                self.forget_deleted_by_cursor(queue, cell_idx, seq, stored.visible_at_ms);
-                self.durable.release_payload(&stored.payload);
-                return Ok(DeleteMessageByCursorResp { deleted: true });
-            }
-        }
-        Err(SqsError::internal(
-            "DeleteMessageByCursor lost every guarded commit to concurrent record rewrites",
-        ))
+pub(super) fn build_system_attributes(
+    msg: &StoredMessageRecord,
+    fifo: bool,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert("SenderId".into(), "000000000000".into());
+    map.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
+    map.insert(
+        "ApproximateReceiveCount".into(),
+        msg.receive_count.to_string(),
+    );
+    if let Some(first) = msg.first_receive_ts_ms {
+        map.insert("ApproximateFirstReceiveTimestamp".into(), first.to_string());
     }
+    if fifo {
+        if let Some(ref g) = msg.group_id {
+            map.insert("MessageGroupId".into(), g.clone());
+        }
+        if let Some(ref d) = msg.dedup_id {
+            map.insert("MessageDeduplicationId".into(), d.clone());
+        }
+        if let Some(ref s) = msg.sequence_number {
+            map.insert("SequenceNumber".into(), s.clone());
+        }
+    }
+    for (k, v) in &msg.message_system_attributes {
+        if let Some(ref s) = v.string_value {
+            map.insert(k.clone(), s.clone());
+        }
+    }
+    map
+}
+
+pub(super) fn filter_requested_attrs(
+    attrs: &mut BTreeMap<String, String>,
+    req: &ReceiveMessageReq,
+) {
+    let mut wanted: Vec<&str> = req
+        .attribute_names
+        .iter()
+        .chain(req.message_system_attribute_names.iter())
+        .map(String::as_str)
+        .collect();
+    if wanted.is_empty() {
+        attrs.clear();
+        return;
+    }
+    if wanted.contains(&"All") {
+        return;
+    }
+    wanted.sort_unstable();
+    attrs.retain(|k, _| wanted.contains(&k.as_str()));
+}
+
+pub(super) fn filter_requested_msg_attrs(
+    attrs: &mut BTreeMap<String, SqsMessageAttributeValue>,
+    wanted: &[String],
+) {
+    if wanted.is_empty() {
+        attrs.clear();
+        return;
+    }
+    if wanted.iter().any(|w| w == "All" || w == ".*") {
+        return;
+    }
+    attrs.retain(|k, _| {
+        wanted.iter().any(|pat| {
+            if let Some(prefix) = pat.strip_suffix(".*") {
+                k.starts_with(prefix)
+            } else {
+                k == pat
+            }
+        })
+    });
 }
