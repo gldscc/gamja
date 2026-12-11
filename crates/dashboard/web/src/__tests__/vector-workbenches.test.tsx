@@ -1032,6 +1032,95 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
       screen.queryByRole('navigation', { name: 'User vector hits pagination' }),
     ).not.toBeInTheDocument();
   });
+
+  it('renders no payload attribute control when filter is inactive and exactly one when active across modes', async () => {
+    const user = userEvent.setup();
+    const tableWithPayloads: TableOverviewView = {
+      ...SAMPLE_TABLE,
+      payload_indexes: [
+        ...SAMPLE_TABLE.payload_indexes,
+        { name: 'category_idx', attribute: 'category', field_type: 'Keyword' },
+      ],
+    };
+    const response = {
+      table: tableWithPayloads.name,
+      table_id: tableWithPayloads.table_id,
+      items: [],
+      plan: null,
+    };
+    vi.mocked(api.userHybridSearchTable).mockResolvedValue(response);
+
+    wrap(
+      <VectorHybridWorkbench
+        activeTable={tableWithPayloads}
+        tableEndpoint="https://table.gamja.local"
+        csrfToken="csrf-user"
+        branchRequestOptions={undefined}
+      />,
+    );
+
+    const operator = screen.getByRole('combobox', { name: 'Payload filter operator' });
+    const run = screen.getByRole('button', { name: 'Run Search' });
+
+    // Inactive filter in Dense mode: zero attribute inputs (no duplicate "tenant" field).
+    expect(operator).toHaveTextContent('No filter');
+    expect(screen.queryByPlaceholderText('tenant')).not.toBeInTheDocument();
+    expect(screen.queryAllByPlaceholderText('Payload attribute')).toHaveLength(0);
+    expect(screen.queryAllByRole('textbox', { name: 'Payload attribute' })).toHaveLength(0);
+
+    await user.click(run);
+    expect(api.userHybridSearchTable).toHaveBeenLastCalledWith(
+      tableWithPayloads.name,
+      expect.objectContaining({ payload_filter: null }),
+      'csrf-user',
+      undefined,
+    );
+
+    // Enable filter in Dense mode: exactly one editable attribute input.
+    await user.click(operator);
+    await user.click(await screen.findByRole('option', { name: 'Eq' }));
+    expect(screen.queryByPlaceholderText('tenant')).not.toBeInTheDocument();
+    const attrInputs = screen.getAllByRole('textbox', { name: 'Payload attribute' });
+    expect(attrInputs).toHaveLength(1);
+    expect(attrInputs[0]).toBeEnabled();
+    expect(attrInputs[0]).toHaveValue('tenant');
+
+    fireEvent.change(attrInputs[0], { target: { value: 'category' } });
+    fireEvent.change(screen.getByPlaceholderText('Value'), { target: { value: 'docs' } });
+    await user.click(run);
+    expect(api.userHybridSearchTable).toHaveBeenLastCalledWith(
+      tableWithPayloads.name,
+      expect.objectContaining({
+        payload_filter: { Eq: { attribute: 'category', value: 'docs' } },
+      }),
+      'csrf-user',
+      undefined,
+    );
+
+    // Switching across modes while active keeps exactly one attribute input with the same value.
+    for (const mode of ['Hybrid BM25 + RRF', 'ColBERT MaxSim', 'Dense RaBitQ4']) {
+      await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      await user.click(await screen.findByRole('option', { name: mode }));
+      expect(screen.queryByPlaceholderText('tenant')).not.toBeInTheDocument();
+      const modeAttrInputs = screen.getAllByRole('textbox', { name: 'Payload attribute' });
+      expect(modeAttrInputs).toHaveLength(1);
+      expect(modeAttrInputs[0]).toHaveValue('category');
+    }
+
+    // Deactivating the filter hides the attribute control again and submits payload_filter: null.
+    await user.click(operator);
+    await user.click(await screen.findByRole('option', { name: 'No filter' }));
+    expect(screen.queryByPlaceholderText('tenant')).not.toBeInTheDocument();
+    expect(screen.queryAllByRole('textbox', { name: 'Payload attribute' })).toHaveLength(0);
+
+    await user.click(run);
+    expect(api.userHybridSearchTable).toHaveBeenLastCalledWith(
+      tableWithPayloads.name,
+      expect.objectContaining({ payload_filter: null }),
+      'csrf-user',
+      undefined,
+    );
+  });
 });
 
 describe.each(['admin', 'user'] as const)(

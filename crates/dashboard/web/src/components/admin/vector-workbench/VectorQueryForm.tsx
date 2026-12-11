@@ -10,7 +10,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import type { TableOverviewView } from '@/lib/types';
-import { PayloadFilterFields } from './PayloadFilterFields';
+import { PayloadFilterFields } from '@/components/shared/PayloadFilterFields';
 import type { VectorWorkbenchState } from './useWorkbenchState';
 
 export interface VectorQueryFormProps {
@@ -151,37 +151,37 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
-        <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('vector.payload_attribute')}</label>
-          <Select
-            value={state.payloadAttr}
-            onValueChange={state.setPayloadAttr}
-            disabled={!activeTable || activeTable.payload_indexes.length === 0}
-          >
-            <SelectTrigger aria-label={t('vector.payload_attribute_label')}>
-              <SelectValue placeholder={t('vector.none')} />
-            </SelectTrigger>
-            <SelectContent>
-              {(activeTable?.payload_indexes ?? []).map((p) => (
-                <SelectItem key={p.attribute} value={p.attribute}>
-                  {p.attribute} ({p.field_type})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="md:col-span-3">
-          <PayloadFilterFields
-            payloadOp={state.payloadOp}
-            onChangeOp={state.setPayloadOp}
-            payloadVal={state.payloadVal}
-            onChangeVal={state.setPayloadVal}
-            payloadMax={state.payloadMax}
-            onChangeMax={state.setPayloadMax}
-          />
-        </div>
-      </div>
+      <PayloadFilterFields
+        payloadOp={state.payloadOp}
+        onChangeOp={state.setPayloadOp}
+        payloadVal={state.payloadVal}
+        onChangeVal={state.setPayloadVal}
+        payloadMax={state.payloadMax}
+        onChangeMax={state.setPayloadMax}
+        attributeControl={
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-muted">
+              {t('vector.payload_attribute')}
+            </label>
+            <Select
+              value={state.payloadAttr}
+              onValueChange={state.setPayloadAttr}
+              disabled={!activeTable || activeTable.payload_indexes.length === 0}
+            >
+              <SelectTrigger aria-label={t('vector.payload_attribute_label')}>
+                <SelectValue placeholder={t('vector.none')} />
+              </SelectTrigger>
+              <SelectContent>
+                {(activeTable?.payload_indexes ?? []).map((p) => (
+                  <SelectItem key={p.attribute} value={p.attribute}>
+                    {p.attribute} ({p.field_type})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        }
+      />
     </form>
   );
 }
