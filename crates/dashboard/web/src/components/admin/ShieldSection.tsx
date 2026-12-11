@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
-import { StaleNotice } from '@/components/shared/state';
+import { SkeletonLines, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { QuarantinedPrincipalsCard } from './shield/QuarantinedPrincipalsCard';
@@ -100,16 +100,20 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
         quarantinedCount={status.quarantined_principals.length}
       />
 
-      <ShieldPolicyCard
-        policyDraft={policyDraft}
-        exemptPrincipalsText={exemptPrincipalsText}
-        exemptBucketsText={exemptBucketsText}
-        savingPolicy={savingPolicy}
-        onPatchPolicy={patchPolicyDraft}
-        onChangeExemptPrincipals={updateExemptPrincipalsText}
-        onChangeExemptBuckets={updateExemptBucketsText}
-        onSavePolicy={() => void savePolicy()}
-      />
+      {policyDraft ? (
+        <ShieldPolicyCard
+          policyDraft={policyDraft}
+          exemptPrincipalsText={exemptPrincipalsText}
+          exemptBucketsText={exemptBucketsText}
+          savingPolicy={savingPolicy}
+          onPatchPolicy={patchPolicyDraft}
+          onChangeExemptPrincipals={updateExemptPrincipalsText}
+          onChangeExemptBuckets={updateExemptBucketsText}
+          onSavePolicy={() => void savePolicy()}
+        />
+      ) : !statusError ? (
+        <SkeletonLines lines={5} />
+      ) : null}
 
       <WormLocksTableCard
         locks={status.active_worm_locks}

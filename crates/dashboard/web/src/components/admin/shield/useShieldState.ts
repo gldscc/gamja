@@ -30,7 +30,8 @@ export function useShieldState(csrfToken: string) {
     quarantined_principals: [],
     suspected_alerts_total: 0,
   });
-  const [policyDraft, setPolicyDraft] = React.useState<ShieldPolicy>(DEFAULT_SHIELD_POLICY);
+  // Placeholder status is not an authoritative baseline for a full policy write.
+  const [policyDraft, setPolicyDraft] = React.useState<ShieldPolicy | null>(null);
   const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
   const [exemptBucketsText, setExemptBucketsText] = React.useState('');
   const [savingPolicy, setSavingPolicy] = React.useState(false);
@@ -83,28 +84,32 @@ export function useShieldState(csrfToken: string) {
     [refreshStatus],
   );
 
+  const hasPolicyDraft = policyDraft !== null;
   const markDraftEdited = React.useCallback(() => {
+    if (!hasPolicyDraft) return false;
     draftRevision.current = { version: draftRevision.current.version + 1, dirty: true };
-  }, []);
+    return true;
+  }, [hasPolicyDraft]);
 
   const patchPolicyDraft = React.useCallback((patch: Partial<ShieldPolicy>) => {
-    markDraftEdited();
-    setPolicyDraft((prev) => ({ ...prev, ...patch }));
+    if (!markDraftEdited()) return;
+    setPolicyDraft((prev) => prev && { ...prev, ...patch });
   }, [markDraftEdited]);
 
   const updateExemptPrincipalsText = React.useCallback((raw: string) => {
-    markDraftEdited();
+    if (!markDraftEdited()) return;
     setExemptPrincipalsText(raw);
-    setPolicyDraft((prev) => ({ ...prev, exempt_principals: parseExemptList(raw) }));
+    setPolicyDraft((prev) => prev && { ...prev, exempt_principals: parseExemptList(raw) });
   }, [markDraftEdited]);
 
   const updateExemptBucketsText = React.useCallback((raw: string) => {
-    markDraftEdited();
+    if (!markDraftEdited()) return;
     setExemptBucketsText(raw);
-    setPolicyDraft((prev) => ({ ...prev, exempt_buckets: parseExemptList(raw) }));
+    setPolicyDraft((prev) => prev && { ...prev, exempt_buckets: parseExemptList(raw) });
   }, [markDraftEdited]);
 
   const savePolicy = React.useCallback(async () => {
+    if (!policyDraft) return;
     const submittedDraftVersion = draftRevision.current.version;
     setSavingPolicy(true);
     try {

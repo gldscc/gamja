@@ -104,6 +104,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     previewAdminOp: vi.fn(),
     executeAdminOp: vi.fn(),
     getShieldStatus: vi.fn(),
+    updateShieldPolicy: vi.fn(),
     restoreShieldWorm: vi.fn(),
     unquarantineShieldPrincipal: vi.fn(),
   };
@@ -809,6 +810,59 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(onExecuted).not.toHaveBeenCalled();
     expect(onOutcomeUncertain).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('Shield waits for the first authoritative policy before editing or saving unrelated settings', async () => {
+    const initialRead = createDeferred<ShieldStatusReply>();
+    const serverPolicy = {
+      enabled: false,
+      compression_ratio_floor: 0.82,
+      min_burst_ops: 96,
+      min_burst_bytes: 2_097_152,
+      window_secs: 120,
+      auto_worm_freeze: false,
+      auto_quarantine_principal: false,
+      worm_retain_secs: 172_800,
+      exempt_principals: ['svc:existing'],
+      exempt_buckets: ['existing-archive'],
+    };
+    vi.mocked(api.getShieldStatus).mockReturnValueOnce(initialRead.promise);
+    vi.mocked(api.updateShieldPolicy).mockImplementationOnce(async (policy) => policy);
+
+    render(
+      <TooltipProvider>
+        <NotificationProvider>
+          <ShieldSection csrfToken="csrf-admin" />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+
+    expect(api.getShieldStatus).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText('Min Burst Ops')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Exempt Principals')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Exempt Buckets')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Auto WORM Freeze' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save Shield Policy' })).not.toBeInTheDocument();
+    expect(api.updateShieldPolicy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      initialRead.resolve({ ...SHIELD_STATUS, policy: serverPolicy });
+    });
+
+    expect(screen.getByLabelText('Min Burst Ops')).toHaveValue(96);
+    expect(screen.getByLabelText('Exempt Principals')).toHaveValue('svc:existing');
+    expect(screen.getByLabelText('Exempt Buckets')).toHaveValue('existing-archive');
+    const autoWorm = screen.getByRole('switch', { name: 'Auto WORM Freeze' });
+    expect(autoWorm).not.toBeChecked();
+    fireEvent.click(autoWorm);
+    fireEvent.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
+
+    await waitFor(() =>
+      expect(api.updateShieldPolicy).toHaveBeenCalledExactlyOnceWith(
+        { ...serverPolicy, auto_worm_freeze: true },
+        'csrf-admin',
+      ),
+    );
   });
 
   it('Shield ignores a late successful acknowledgement after closing and selecting another target', async () => {
