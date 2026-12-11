@@ -90,7 +90,8 @@ pub(super) fn parse_policy_route(
             .qualifier
             .as_ref()
             .map(|q| q as &dyn std::fmt::Display),
-    );
+    )
+    .to_gamja_arn();
     match (req.method.as_str(), rest) {
         ("POST", []) => {
             let request: AddPermissionRequest = parse_body(&req.body)?;

@@ -52,12 +52,9 @@ pub(crate) async fn authorize(
     }
 
     if let Some(s3_arn) = route.s3_code_arn {
-        let bucket = s3_arn
-            .strip_prefix("arn:aws:s3:::")
-            .and_then(|rest| rest.split_once('/').map(|(b, _)| b))
-            .ok_or_else(|| FunctionError::invalid("invalid S3 code resource ARN"))?;
+        let bucket = s3_code_bucket(&s3_arn)?;
         let owner_namespace = session
-            .bucket_owner_namespace(bucket)
+            .bucket_owner_namespace(&bucket)
             .await
             .map_err(map_error)?;
         if owner_namespace.as_deref() != Some(session.namespace()) {
@@ -96,6 +93,16 @@ pub(crate) async fn authorize(
             .map_err(map_error)?;
     }
     Ok(())
+}
+
+/// Bucket of an S3 function-code object ARN (`arn:{gamja,aws}:s3:::<bucket>/<key>`), parsed by the
+/// canonical `contracts::authz::parse_s3_arn`; bucket-only, scoped, or malformed ARNs fail closed.
+fn s3_code_bucket(s3_arn: &str) -> FunctionResult<String> {
+    contracts::authz::parse_s3_arn(s3_arn)
+        .ok()
+        .filter(|s3| s3.key.as_deref().is_some_and(|key| !key.is_empty()))
+        .map(|s3| s3.bucket)
+        .ok_or_else(|| FunctionError::invalid("invalid S3 code resource ARN"))
 }
 
 pub(crate) async fn authorize_service(
@@ -153,5 +160,37 @@ pub(crate) fn map_error(error: GatewaySigV4Error) -> FunctionError {
         }
         GatewaySigV4Error::AccessDenied(message) => FunctionError::AccessDenied(message),
         GatewaySigV4Error::Backend(message) => FunctionError::Service(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::s3_code_bucket;
+
+    #[test]
+    fn s3_code_bucket_accepts_canonical_and_aws_partitions() {
+        for arn in [
+            "arn:gamja:s3:::code-bucket/fn.zip",
+            "arn:aws:s3:::code-bucket/dir/fn.zip",
+        ] {
+            assert_eq!(s3_code_bucket(arn).unwrap(), "code-bucket", "{arn}");
+        }
+    }
+
+    #[test]
+    fn s3_code_bucket_fails_closed_for_malformed_wrong_service_and_scoped_arns() {
+        for arn in [
+            "",
+            "code-bucket/fn.zip",
+            "arn:other:s3:::code-bucket/fn.zip",
+            "arn:aws:s3:::code-bucket",
+            "arn:aws:s3:::code-bucket/",
+            "arn:aws:s3::tenant-b:code-bucket/fn.zip",
+            "arn:gamja:s3:us-east-1::code-bucket/fn.zip",
+            "arn:aws:s3:::code-bucket/../fn.zip",
+            "arn:aws:lambda:us-east-1:root:function:code-bucket",
+        ] {
+            assert!(s3_code_bucket(arn).is_err(), "{arn}");
+        }
     }
 }

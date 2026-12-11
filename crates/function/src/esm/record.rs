@@ -48,13 +48,16 @@ pub enum FunctionResponseType {
 pub struct EventSourceMappingRecord {
     pub uuid: String,
     pub namespace: String,
+    /// Canonical internal SQS queue ARN (`arn:gamja:sqs:{region}:{ns}:{queue}`).
     pub event_source_arn: String,
     /// Unqualified target function name.
     pub function_name: String,
     /// Optional qualifier (`"$LATEST"`, published version number, or alias name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
-    /// Canonical target function ARN (`arn:aws:lambda:{region}:{ns}:function:{name}[:{qualifier}]`).
+    /// Canonical internal target function ARN
+    /// (`arn:gamja:function:{region}:{ns}:function:{name}[:{qualifier}]`); rendered as
+    /// `arn:aws:lambda:...` only at the API response edge.
     pub function_arn: String,
     pub enabled: bool,
     pub batch_size: u32,

@@ -64,7 +64,8 @@ where
                 .qualifier
                 .as_ref()
                 .map(|q| q as &dyn std::fmt::Display),
-        );
+        )
+        .to_gamja_arn();
         let statement = build_statement(&request, &resource_arn);
         let statement_json = serde_json::to_string(&statement)
             .map_err(|e| FunctionError::Service(format!("serialize policy statement: {e}")))?;

@@ -3,14 +3,14 @@
 use super::{
     error::{FunctionError, FunctionResult},
     esm_types::{
-        CreateEventSourceMappingRequest, UpdateEventSourceMappingRequest, esm_arn,
-        validate_esm_uuid, validate_sqs_event_source_arn,
+        CreateEventSourceMappingRequest, UpdateEventSourceMappingRequest, validate_esm_uuid,
+        validate_sqs_event_source_arn,
     },
     router::{LambdaRoute, ListPage, RouteAuthorization},
     validation::{FunctionTarget, function_arn, parse_function_target, parse_max_items},
     wire::{LambdaHttpRequest, Query, parse_body},
 };
-use contracts::iam_actions::lambda as action;
+use contracts::{authz::Arn, iam_actions::lambda as action};
 
 pub(super) const EVENT_SOURCE_MAPPINGS_PREFIX: &str = "/2015-03-31/event-source-mappings";
 
@@ -70,7 +70,8 @@ pub(super) fn parse_esm_route(
                     .qualifier
                     .as_ref()
                     .map(|q| q as &dyn std::fmt::Display),
-            );
+            )
+            .to_gamja_arn();
             Ok((
                 RouteAuthorization::new(action::CREATE_EVENT_SOURCE_MAPPING, resource_arn),
                 LambdaRoute::EventSourceMapping(EsmRoute::Create {
@@ -100,7 +101,7 @@ pub(super) fn parse_esm_route(
             Ok((
                 RouteAuthorization::new(
                     action::LIST_EVENT_SOURCE_MAPPINGS,
-                    esm_arn(region, namespace, "*"),
+                    Arn::function_event_source_mapping(region, namespace, "*").to_gamja_arn(),
                 ),
                 LambdaRoute::EventSourceMapping(EsmRoute::List(EsmListFilter {
                     event_source_arn,
@@ -114,7 +115,7 @@ pub(super) fn parse_esm_route(
             Ok((
                 RouteAuthorization::new(
                     action::GET_EVENT_SOURCE_MAPPING,
-                    esm_arn(region, namespace, uuid),
+                    Arn::function_event_source_mapping(region, namespace, uuid).to_gamja_arn(),
                 ),
                 LambdaRoute::EventSourceMapping(EsmRoute::Get((*uuid).to_owned())),
             ))
@@ -128,15 +129,18 @@ pub(super) fn parse_esm_route(
             };
             let mut auth = RouteAuthorization::new(
                 action::UPDATE_EVENT_SOURCE_MAPPING,
-                esm_arn(region, namespace, uuid),
+                Arn::function_event_source_mapping(region, namespace, uuid).to_gamja_arn(),
             );
             if let Some(ref t) = target {
-                auth.target_function_arn = Some(function_arn(
-                    region,
-                    namespace,
-                    &t.name,
-                    t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
-                ));
+                auth.target_function_arn = Some(
+                    function_arn(
+                        region,
+                        namespace,
+                        &t.name,
+                        t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
+                    )
+                    .to_gamja_arn(),
+                );
             }
             Ok((
                 auth,
@@ -152,7 +156,7 @@ pub(super) fn parse_esm_route(
             Ok((
                 RouteAuthorization::new(
                     action::DELETE_EVENT_SOURCE_MAPPING,
-                    esm_arn(region, namespace, uuid),
+                    Arn::function_event_source_mapping(region, namespace, uuid).to_gamja_arn(),
                 ),
                 LambdaRoute::EventSourceMapping(EsmRoute::Delete((*uuid).to_owned())),
             ))

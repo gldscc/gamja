@@ -26,7 +26,7 @@ use crate::{
 use async_trait::async_trait;
 use auth::TemporaryCredentials;
 use bytes::Bytes;
-use contracts::sqs::{MAX_WAIT_TIME_SECS, parse_queue_arn};
+use contracts::sqs::{MAX_WAIT_TIME_SECS, parse_queue_arn, queue_aws_arn};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -243,7 +243,9 @@ where
             return PollOutcome::Idle;
         }
 
-        let payload = build_sqs_event_payload(&messages, &mapping.event_source_arn, &region);
+        // `eventSourceARN` is AWS Lambda wire output; the stored mapping ARN stays canonical.
+        let wire_source_arn = queue_aws_arn(&region, &queue_ns, &queue_name);
+        let payload = build_sqs_event_payload(&messages, &wire_source_arn, &region);
         let request_id = crate::new_uuid_v4().unwrap_or_else(|_| mapping.uuid.clone());
         let invoke_out = self
             .service

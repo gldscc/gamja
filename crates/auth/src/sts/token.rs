@@ -74,9 +74,10 @@ impl SigningSession {
         self.payload.authz_principal.as_ref()
     }
 
-    pub fn caller_arn(&self) -> String {
+    /// Internal caller identity ARN; fails closed when the stored role ARN is unparseable.
+    pub fn caller_arn(&self) -> Result<String> {
         if let Some(arn) = &self.payload.caller_arn {
-            return arn.clone();
+            return Ok(arn.clone());
         }
         assume::build_caller_identity_arn(
             &self.payload.account_id,
@@ -84,6 +85,18 @@ impl SigningSession {
             self.payload.session_name.as_deref(),
             &self.payload.user_id,
         )
+    }
+
+    /// STS `GetCallerIdentity` wire ARN: user identities render in the AWS partition via
+    /// `Arn::to_aws_arn`; role sessions keep their issued presentation.
+    pub(crate) fn caller_identity_wire_arn(&self) -> Result<String> {
+        if self.payload.caller_arn.is_none() && self.payload.role_arn.is_empty() {
+            return Ok(
+                assume::caller_user_arn(&self.payload.account_id, &self.payload.user_id)
+                    .to_aws_arn(),
+            );
+        }
+        self.caller_arn()
     }
 
     /// Wait-free check whether this signing identity or its subject is quarantined.

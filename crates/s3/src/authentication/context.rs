@@ -3,7 +3,7 @@ use crate::{
 };
 use auth::authz::{Authorizer, LazyResourceContext};
 use contracts::{
-    authz::{ContextNeeds, Principal},
+    authz::{Arn, ContextNeeds, Principal},
     iam_actions::s3 as s3_act,
 };
 use model::{Error, encoding::percent_decode_form_utf8};
@@ -44,8 +44,8 @@ pub(super) fn action(operation: &str) -> Cow<'static, str> {
 
 pub(super) fn resource(bucket: Option<&str>, key: Option<&str>) -> String {
     match (bucket, key) {
-        (Some(bucket), Some(key)) => format!("arn:aws:s3:::{bucket}/{key}"),
-        (Some(bucket), None) => format!("arn:aws:s3:::{bucket}"),
+        (Some(bucket), Some(key)) => Arn::s3_object(bucket, key).to_gamja_arn(),
+        (Some(bucket), None) => Arn::s3_bucket(bucket).to_gamja_arn(),
         _ => "*".to_owned(),
     }
 }
@@ -145,7 +145,7 @@ pub(super) fn evaluate_authorizer_batch(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let wildcard_arn = format!("arn:aws:s3:::{bucket}/*");
+    let wildcard_arn = Arn::s3_object(bucket, "*").to_gamja_arn();
     if authorizer.covers_prefix_unconditionally(principal, action, &wildcard_arn)? {
         return Ok(vec![true; keys.len()]);
     }

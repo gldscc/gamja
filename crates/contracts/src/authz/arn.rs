@@ -247,6 +247,56 @@ impl Arn {
     pub fn sts_assumed_role(ns: &str, role: &str, session: &str) -> Self {
         Self::gamja("sts", "", ns, format!("assumed-role/{role}/{session}"))
     }
+
+    /// Construct a canonical IAM user ARN (`arn:gamja:iam::<ns>:user/<user>`).
+    pub fn iam_user(ns: &str, user: &str) -> Self {
+        Self::gamja("iam", "", ns, format!("user/{user}"))
+    }
+
+    /// Construct a canonical Function/Lambda event source mapping ARN
+    /// (`arn:gamja:function:<region>:<ns>:event-source-mapping:<uuid>`).
+    pub fn function_event_source_mapping(region: &str, ns: &str, uuid: &str) -> Self {
+        Self::gamja(
+            "function",
+            region,
+            ns,
+            format!("event-source-mapping:{uuid}"),
+        )
+    }
+
+    /// Owned bucket/key of an S3 bucket or object ARN; any other ARN fails closed.
+    ///
+    /// S3 ARNs are global: a non-empty region or account/namespace section is rejected.
+    pub fn s3_resource(&self) -> Result<S3ArnResource> {
+        if self.canonical_service() != "s3" {
+            return Err(Error::InvalidArgument("expected S3 ARN".into()));
+        }
+        if !self.region.is_empty() || !self.account.is_empty() {
+            return Err(Error::InvalidArgument(
+                "S3 ARN must not carry a region or account".into(),
+            ));
+        }
+        let (bucket, key) = match self.resource.split_once('/') {
+            Some((bucket, key)) => (bucket, Some(key.to_owned())),
+            None => (self.resource.as_str(), None),
+        };
+        Ok(S3ArnResource {
+            bucket: bucket.to_owned(),
+            key,
+        })
+    }
+}
+
+/// Owned bucket and optional object key extracted from an S3 ARN in either partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3ArnResource {
+    pub bucket: String,
+    pub key: Option<String>,
+}
+
+/// Parse an `arn:{aws,gamja}:s3:::<bucket>[/<key>]` ARN into its owned bucket and key.
+pub fn parse_s3_arn(raw: &str) -> Result<S3ArnResource> {
+    parse_arn(raw)?.s3_resource()
 }
 
 /// Normalize an ARN account/namespace field (`"000000000000"` -> `"root"`).
@@ -473,4 +523,31 @@ pub fn match_arn(pattern: &str, candidate: &str, allow_wildcards: bool) -> bool 
         pat_is_legacy_registry_repo,
         allow_wildcards,
     ) && section_matches(p[5], c[5], allow_wildcards)
+}
+
+/// Conservative overlap check between a policy resource `pattern` and every ARN under
+/// `prefix_arn` (an ARN whose resource is a literal prefix, e.g. `arn:gamja:s3:::bucket/`).
+///
+/// Headers are compared with the same partition/service-alias/namespace equivalence as
+/// [`match_arn`], so `arn:aws:s3:::b/x*` and `arn:gamja:s3:::b/` overlap. Returns `true`
+/// (may overlap) whenever the pattern cannot be proven disjoint: `*`, policy variables,
+/// or text that is not a splittable ARN. Callers use it to decide that a `Deny` cannot
+/// restrict any child of the prefix, so uncertainty must fail closed.
+pub fn arn_pattern_may_overlap_prefix(pattern: &str, prefix_arn: &str) -> bool {
+    if pattern == "*" || pattern.contains("${") {
+        return true;
+    }
+    let (Some(p), Some(c)) = (split_arn_parts(pattern), split_arn_parts(prefix_arn)) else {
+        return true;
+    };
+    if !match_arn_header(
+        [p[0], p[1], p[2], p[3], p[4]],
+        [c[0], c[1], c[2], c[3], c[4]],
+        p[5].starts_with(LEGACY_REGISTRY_RESOURCE_PREFIX),
+        true,
+    ) {
+        return false;
+    }
+    let literal = p[5].find(['*', '?']).map_or(p[5], |idx| &p[5][..idx]);
+    literal.starts_with(c[5]) || c[5].starts_with(literal)
 }

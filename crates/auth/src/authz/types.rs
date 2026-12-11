@@ -575,12 +575,10 @@ pub(crate) fn validate_policy_doc_and_lint(
     Ok(PolicyValidationOutcome::Valid { policy, lint: None })
 }
 
-/// Extract the bucket name from an S3 resource ARN (`arn:{aws,gamja}:s3:::<bucket>[/<key>]`).
-pub(crate) fn extract_s3_bucket_from_resource(resource: &str) -> Option<&str> {
-    let rest = resource
-        .strip_prefix("arn:aws:s3:::")
-        .or_else(|| resource.strip_prefix("arn:gamja:s3:::"))?;
-    let bucket = rest.split_once('/').map_or(rest, |(b, _)| b);
-    contracts::validation::validate_bucket_name(bucket).ok()?;
-    Some(bucket)
+/// Owned bucket name of an S3 resource ARN (`arn:{aws,gamja}:s3:::<bucket>[/<key>]`), parsed by the
+/// canonical `contracts::authz::parse_s3_arn`; non-S3 or malformed resources carry no bucket.
+pub(crate) fn extract_s3_bucket_from_resource(resource: &str) -> Option<String> {
+    let s3 = contracts::authz::parse_s3_arn(resource).ok()?;
+    contracts::validation::validate_bucket_name(&s3.bucket).ok()?;
+    Some(s3.bucket)
 }

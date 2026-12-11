@@ -497,7 +497,7 @@ where
     ) -> FunctionError {
         FunctionError::ResourceNotFound(format!(
             "Function not found: {}",
-            function_arn(&self.region, ns, name, qualifier)
+            function_arn(&self.region, ns, name, qualifier).to_aws_arn()
         ))
     }
 
@@ -563,7 +563,7 @@ where
         let settings = snapshot.settings;
         FunctionConfiguration {
             function_name: name.to_owned(),
-            function_arn: function_arn(&self.region, ns, name, qualifier),
+            function_arn: function_arn(&self.region, ns, name, qualifier).to_aws_arn(),
             runtime: settings.runtime,
             role: settings.role_arn,
             handler: settings.handler,

@@ -26,10 +26,11 @@ impl s3::CredentialProvider for SourceGetDenyProvider {
         if ak != ACCESS {
             return Ok(false);
         }
-        if act == "s3:GetObject" && res.starts_with("arn:aws:s3:::test-bucket/private/") {
+        let Ok(s3) = contracts::authz::parse_s3_arn(res) else {
             return Ok(false);
-        }
-        Ok(res == "arn:aws:s3:::test-bucket" || res.starts_with("arn:aws:s3:::test-bucket/"))
+        };
+        let private = s3.key.as_deref().is_some_and(|k| k.starts_with("private/"));
+        Ok(s3.bucket == "test-bucket" && !(act == "s3:GetObject" && private))
     }
 }
 

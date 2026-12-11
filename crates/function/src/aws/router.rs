@@ -21,7 +21,7 @@ use super::{
     },
 };
 use crate::{record::VersionRef, service::InvokeInput};
-use contracts::iam_actions::lambda as action;
+use contracts::{authz::Arn, iam_actions::lambda as action};
 use http::Method;
 use model::encoding::percent_decode_utf8;
 
@@ -240,7 +240,7 @@ type ParsedRoute = (RouteAuthorization, LambdaRoute);
 fn s3_code_arn(source: &CodeSource) -> Option<String> {
     match source {
         CodeSource::ZipFile(_) => None,
-        CodeSource::S3Object { bucket, key } => Some(format!("arn:aws:s3:::{bucket}/{key}")),
+        CodeSource::S3Object { bucket, key } => Some(Arn::s3_object(bucket, key).to_gamja_arn()),
     }
 }
 
@@ -550,6 +550,7 @@ impl RouteParser<'_> {
             name,
             qualifier.map(|q| q as &dyn std::fmt::Display),
         )
+        .to_gamja_arn()
     }
 
     /// Route that accepts a qualifier, which then becomes part of the authorized ARN.

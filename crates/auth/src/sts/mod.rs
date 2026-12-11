@@ -1005,7 +1005,7 @@ mod tests {
             ("arn:gamja:s3:::not-a-role", "expected IAM role ARN"),
             (
                 "arn:gamja:iam::root:user/alice",
-                "unsupported IAM ARN resource",
+                "expected IAM role/<name> ARN",
             ),
             (
                 "arn:gamja:iam::root:policy/read-only",

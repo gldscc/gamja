@@ -1,7 +1,10 @@
 //! Regression: STS sessions are keyed by the canonical `arn:gamja:iam::{ns}:role/{name}` role ARN,
 //! so a role update/deletion invalidates sessions issued from every partition/account spelling.
 
-use super::{AssumeRoleRequest, build_assumed_role_arn, canonical_session_role_arn};
+use super::{
+    AssumeRoleRequest, build_assumed_role_arn, build_caller_identity_arn, caller_user_arn,
+    canonical_session_role_arn, parse_role_account_and_name,
+};
 use crate::{
     Authority,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
@@ -73,8 +76,69 @@ fn canonical_session_role_arn_normalizes_every_partition_and_account_spelling() 
         assert!(canonical_session_role_arn(invalid).is_err(), "{invalid}");
     }
     assert_eq!(
-        build_assumed_role_arn("arn:aws:iam::000000000000:role/lambda-exec", "s1"),
+        build_assumed_role_arn("arn:aws:iam::000000000000:role/lambda-exec", "s1").unwrap(),
         "arn:gamja:sts::root:assumed-role/lambda-exec/s1"
+    );
+}
+
+#[test]
+fn assumed_role_and_caller_identity_arns_are_canonical_internally_and_fail_closed() {
+    for spelling in ROLE_SPELLINGS {
+        assert_eq!(
+            build_assumed_role_arn(spelling, "s1").unwrap(),
+            "arn:gamja:sts::root:assumed-role/lambda-exec/s1",
+            "{spelling}"
+        );
+        assert_eq!(
+            build_caller_identity_arn("", spelling, Some("s1"), "u").unwrap(),
+            "arn:gamja:sts::root:assumed-role/lambda-exec/s1",
+            "{spelling}"
+        );
+    }
+    // Malformed, wrong-service, and foreign-partition role ARNs never fall back to the raw input.
+    for invalid in [
+        "not-an-arn",
+        "arn:aws:s3:::bucket/role/x",
+        "arn:aws:iam::root:user/alice",
+        "arn:other:iam::root:role/x",
+        "arn:aws:iam::root:role/../x",
+    ] {
+        assert!(build_assumed_role_arn(invalid, "s1").is_err(), "{invalid}");
+        assert!(
+            build_caller_identity_arn("", invalid, Some("s1"), "u").is_err(),
+            "{invalid}"
+        );
+        assert_eq!(
+            parse_role_account_and_name(invalid),
+            (None, None),
+            "{invalid}"
+        );
+    }
+    // Static-key / user callers: canonical internally, AWS partition only on the STS wire.
+    assert_eq!(
+        build_caller_identity_arn("000000000000", "", None, "AKIA1").unwrap(),
+        "arn:gamja:iam::root:user/AKIA1"
+    );
+    assert_eq!(
+        build_caller_identity_arn("", "", None, "AKIA1").unwrap(),
+        "arn:gamja:iam::root:user/AKIA1"
+    );
+    assert_eq!(
+        caller_user_arn("tenant-a", "AKIA2").to_gamja_arn(),
+        "arn:gamja:iam::tenant-a:user/AKIA2"
+    );
+    assert_eq!(
+        caller_user_arn("", "AKIA1").to_aws_arn(),
+        "arn:aws:iam::000000000000:user/AKIA1"
+    );
+    // Role account/name extraction preserves the requested account spelling in either partition.
+    assert_eq!(
+        parse_role_account_and_name("arn:gamja:iam::tenant-a:role/path/reader"),
+        (Some("tenant-a".to_owned()), Some("reader".to_owned()))
+    );
+    assert_eq!(
+        parse_role_account_and_name("arn:aws:iam::000000000000:role/reader"),
+        (Some("000000000000".to_owned()), Some("reader".to_owned()))
     );
 }
 

@@ -59,7 +59,8 @@ where
                 .qualifier
                 .as_ref()
                 .map(|q| q as &dyn std::fmt::Display),
-        );
+        )
+        .to_gamja_arn();
         let state = if enabled {
             EventSourceMappingState::Enabled
         } else {
@@ -84,10 +85,7 @@ where
             revision_id: crate::new_uuid_v4()?,
         };
         let saved = self.metadata.create_event_source_mapping(record).await?;
-        Ok(EventSourceMappingConfiguration::from_record(
-            &self.region,
-            saved,
-        ))
+        EventSourceMappingConfiguration::from_record(&self.region, saved)
     }
 
     pub(crate) async fn get_event_source_mapping(
@@ -100,10 +98,7 @@ where
             .get_event_source_mapping(ns, uuid)
             .await?
             .ok_or_else(|| esm_not_found(uuid))?;
-        Ok(EventSourceMappingConfiguration::from_record(
-            &self.region,
-            record,
-        ))
+        EventSourceMappingConfiguration::from_record(&self.region, record)
     }
 
     pub(crate) async fn update_event_source_mapping(
@@ -145,7 +140,8 @@ where
                         ns,
                         &t.name,
                         t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
-                    ),
+                    )
+                    .to_gamja_arn(),
                 ),
                 None => (
                     current.function_name.clone(),
@@ -188,10 +184,7 @@ where
                 .await
             {
                 Ok(saved) => {
-                    return Ok(EventSourceMappingConfiguration::from_record(
-                        &self.region,
-                        saved,
-                    ));
+                    return EventSourceMappingConfiguration::from_record(&self.region, saved);
                 }
                 Err(FunctionError::PreconditionFailed(_)) => {}
                 Err(error) => return Err(error),
@@ -209,10 +202,7 @@ where
         deleted.state = EventSourceMappingState::Deleting;
         deleted.state_transition_reason = ESM_STATE_REASON_USER.to_owned();
         deleted.last_modified_ms = now_ms();
-        Ok(EventSourceMappingConfiguration::from_record(
-            &self.region,
-            deleted,
-        ))
+        EventSourceMappingConfiguration::from_record(&self.region, deleted)
     }
 
     pub(crate) async fn list_event_source_mappings(
@@ -227,6 +217,7 @@ where
                 &t.name,
                 t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
             )
+            .to_gamja_arn()
         });
         let target_fn_name = filter
             .function_target
@@ -250,7 +241,7 @@ where
                 .items
                 .into_iter()
                 .map(|r| EventSourceMappingConfiguration::from_record(&self.region, r))
-                .collect(),
+                .collect::<FunctionResult<_>>()?,
             next_marker,
         })
     }

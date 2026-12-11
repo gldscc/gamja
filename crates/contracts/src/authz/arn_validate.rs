@@ -23,6 +23,10 @@ pub(super) fn validate_resource_by_service(
                 if role.is_empty() || has_unsafe_path_segments(role) {
                     return Err(Error::InvalidArgument("invalid IAM role ARN".into()));
                 }
+            } else if let Some(user) = resource.strip_prefix("user/") {
+                if user.is_empty() || has_unsafe_path_segments(user) {
+                    return Err(Error::InvalidArgument("invalid IAM user ARN".into()));
+                }
             } else if let Some(key) = resource.strip_prefix("static/") {
                 if namespace != "root" || key.is_empty() || key.contains('/') {
                     return Err(Error::InvalidArgument("invalid IAM static key ARN".into()));
@@ -268,9 +272,22 @@ pub(super) fn validate_resource_by_service(
             }
         }
         "function" => {
+            if let Some(uuid) = resource.strip_prefix("event-source-mapping:") {
+                if uuid.is_empty()
+                    || uuid.len() > 128
+                    || !uuid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(Error::InvalidArgument(
+                        "invalid Function/Lambda event source mapping ARN".into(),
+                    ));
+                }
+                return Ok(());
+            }
             let Some(tail) = resource.strip_prefix("function:") else {
                 return Err(Error::InvalidArgument(
-                    "Function/Lambda ARN requires function:<name>[:<qualifier>]".into(),
+                    "Function/Lambda ARN requires function:<name>[:<qualifier>] or event-source-mapping:<uuid>".into(),
                 ));
             };
             let (name, qualifier) = match tail.split_once(':') {

@@ -194,7 +194,7 @@ impl Authority {
             })
             .await?;
 
-        let arn = build_assumed_role_arn(&role_arn, &session_name);
+        let arn = build_assumed_role_arn(&role_arn, &session_name)?;
         Ok(UserStsCredentials {
             credentials,
             scope: req.scope.as_str().to_owned(),

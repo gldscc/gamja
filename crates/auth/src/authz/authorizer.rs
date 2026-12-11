@@ -14,7 +14,8 @@ use contracts::{
     authz::{
         AuthMethod, AuthzDoc, Decision, DenyReason, EffectiveSet, EffectiveSetInput, EvalStage,
         NoTrace, PolicyKind, Principal, PrincipalKind, Recorder, RequestContext, StageOutcome,
-        Tracer, builtin::peer_policy_for_role_name, evaluate, needs,
+        Tracer, arn_pattern_may_overlap_prefix, builtin::peer_policy_for_role_name, evaluate,
+        needs,
     },
     iam_actions::is_read_only_action,
 };
@@ -238,7 +239,7 @@ impl Authorizer {
             return Ok(false);
         }
         let bucket = extract_s3_bucket_from_resource(wildcard_arn);
-        let input = self.build_effective_input(principal, &req, bucket)?;
+        let input = self.build_effective_input(principal, &req, bucket.as_deref())?;
         let action_lower = action.to_ascii_lowercase();
         let mut docs: Vec<&contracts::authz::CompiledPolicy> = input
             .identity_docs
@@ -272,12 +273,10 @@ impl Authorizer {
                 }
                 if stmt.effect == contracts::authz::Effect::Deny {
                     let touches_prefix = stmt.negated_resources
-                        || stmt.resources.iter().any(|tpl| {
-                            let raw = &tpl.raw;
-                            raw == "*"
-                                || raw.starts_with(prefix)
-                                || prefix.starts_with(raw.trim_end_matches('*'))
-                        });
+                        || stmt
+                            .resources
+                            .iter()
+                            .any(|tpl| arn_pattern_may_overlap_prefix(&tpl.raw, prefix));
                     if touches_prefix {
                         return Ok(false);
                     }
@@ -360,7 +359,7 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
     ) -> Result<Arc<EffectiveSet>> {
         let authz_epoch = self.store.epoch()?;
-        let bucket = extract_s3_bucket_from_resource(req.resource).map(str::to_owned);
+        let bucket = extract_s3_bucket_from_resource(req.resource);
         let principal_or_role_id = cache_identity_key(principal);
         let sess_digest = session_digest(
             req.inline_policy_json,

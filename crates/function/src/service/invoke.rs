@@ -177,7 +177,8 @@ where
                 InvocationRequest {
                     request_id: input.request_id,
                     namespace: ns.to_owned(),
-                    function_arn: function_arn(&self.region, ns, &target.name, qualifier),
+                    function_arn: function_arn(&self.region, ns, &target.name, qualifier)
+                        .to_aws_arn(),
                     function_name: target.name.clone(),
                     executed_version: snapshot.version.to_string(),
                     role_arn: settings.role_arn,
@@ -227,7 +228,8 @@ where
         let snapshot = self.resolve(&envelope.namespace, &target).await?;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         Ok(ResolvedAsyncTarget {
-            function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier),
+            function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier)
+                .to_aws_arn(),
             executed_version: snapshot.version.to_string(),
             role_arn: snapshot.settings.role_arn,
             timeout_secs: snapshot.settings.timeout_secs,
@@ -244,7 +246,8 @@ where
         let (snapshot, code_bytes) = self.load_code(&envelope.namespace, &target).await?;
         let settings = snapshot.settings;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
-        let function_arn = function_arn(&self.region, &envelope.namespace, &target.name, qualifier);
+        let function_arn =
+            function_arn(&self.region, &envelope.namespace, &target.name, qualifier).to_aws_arn();
         let resolved = ResolvedAsyncTarget {
             function_arn: function_arn.clone(),
             executed_version: snapshot.version.to_string(),

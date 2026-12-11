@@ -49,7 +49,7 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
     assert_eq!(classified.authorization().action, action::ADD_PERMISSION);
     assert_eq!(
         classified.authorization().resource_arn,
-        "arn:aws:lambda:us-east-1:acme:function:thumb"
+        "arn:gamja:function:us-east-1:acme:function:thumb"
     );
 
     // AddPermission -> 201 Created.

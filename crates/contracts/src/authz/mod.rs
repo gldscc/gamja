@@ -20,12 +20,14 @@ pub mod vars;
 pub mod yaml;
 
 #[cfg(test)]
+mod arn_kind_tests;
+#[cfg(test)]
 mod tests;
 
 pub use arn::{
-    AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, aws_wire_service, canonical_role_key,
-    canonical_service, format_assumed_role_user_arn, match_arn, normalize_account_to_namespace,
-    parse_arn,
+    AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, S3ArnResource, arn_pattern_may_overlap_prefix,
+    aws_wire_service, canonical_role_key, canonical_service, format_assumed_role_user_arn,
+    match_arn, normalize_account_to_namespace, parse_arn, parse_s3_arn,
 };
 pub use builtin::{BuiltinPeerPolicySpec, PEER_POLICIES, peer_policy_for_role_name};
 pub use compile::{compile_policy, lint_policy};

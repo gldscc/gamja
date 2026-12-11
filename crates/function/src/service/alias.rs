@@ -146,7 +146,7 @@ where
             .ok_or_else(|| {
                 FunctionError::ResourceNotFound(format!(
                     "Cannot find alias arn: {}",
-                    function_arn(&self.region, ns, function_name, Some(&alias))
+                    function_arn(&self.region, ns, function_name, Some(&alias)).to_aws_arn()
                 ))
             })
     }
@@ -158,7 +158,8 @@ where
                 &record.namespace,
                 &record.function_name,
                 Some(&record.name),
-            ),
+            )
+            .to_aws_arn(),
             name: record.name,
             function_version: record.target.to_string(),
             description: record.description,
