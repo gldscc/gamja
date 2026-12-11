@@ -115,6 +115,7 @@ export function BucketsView({
             loadingObjects={state.loadingObjects}
             objectPage={state.objectPage}
             onObjectPageChange={state.setObjectPage}
+            uploadBusy={state.uploadBusy}
             uploadProgress={state.uploadProgress}
             uploadStatusText={state.uploadStatusText}
             onUploadFile={state.performUpload}

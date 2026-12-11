@@ -10,6 +10,7 @@ interface BrowserToolbarProps {
   canMkdir: boolean;
   canUpload: boolean;
   loading: boolean;
+  uploadBusy: boolean;
   uploadProgress: number | null;
   uploadStatusText: string;
   locale: Locale;
@@ -25,6 +26,7 @@ export function BrowserToolbar({
   canMkdir,
   canUpload,
   loading,
+  uploadBusy,
   uploadProgress,
   uploadStatusText,
   locale,
@@ -51,17 +53,18 @@ export function BrowserToolbar({
                 ref={fileInputRef}
                 type="file"
                 className="hidden"
+                disabled={uploadBusy}
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   e.target.value = '';
-                  if (file) void onUploadFile(file);
+                  if (!uploadBusy && file) void onUploadFile(file);
                 }}
               />
               <Button
                 variant="primary"
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={uploadProgress !== null}
+                disabled={uploadBusy}
                 icon={Upload}
               >
                 {t('user.upload', undefined, locale)}
