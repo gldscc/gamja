@@ -60,9 +60,7 @@ function makeNodeSnapshot(): Snapshot {
       { at_ms: 1_700_000_000_000, read_iops: 2000, write_iops: 1000, p99_ms: 2.5 },
       { at_ms: 1_700_000_060_000, read_iops: 3000, write_iops: 1500, p99_ms: 3.2 },
     ],
-    history_hour: [
-      { at_ms: 1_699_996_400_000, read_iops: 1500, write_iops: 800, p99_ms: 2.0 },
-    ],
+    history_hour: [{ at_ms: 1_699_996_400_000, read_iops: 1500, write_iops: 800, p99_ms: 2.0 }],
     history_six_hours: [],
     devices: [],
   } as unknown as Snapshot;
@@ -138,8 +136,20 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.workloadMix).toBeNull();
     expect(metrics.rwSeries['15m']).toHaveLength(2);
     expect(metrics.rwSeries['15m']).toEqual([
-      { ts_ms: 1_700_000_000_000, read_bps: null, write_bps: null, read_iops: 2000, write_iops: 1000 },
-      { ts_ms: 1_700_000_060_000, read_bps: null, write_bps: null, read_iops: 3000, write_iops: 1500 },
+      {
+        ts_ms: 1_700_000_000_000,
+        read_bps: null,
+        write_bps: null,
+        read_iops: 2000,
+        write_iops: 1000,
+      },
+      {
+        ts_ms: 1_700_000_060_000,
+        read_bps: null,
+        write_bps: null,
+        read_iops: 3000,
+        write_iops: 1500,
+      },
     ]);
     expect(metrics.iopsSpark).toEqual([3000, 4500]);
     expect(metrics.bwSpark).toEqual([]);
@@ -237,15 +247,98 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
   });
 
   it('uses explicit telemetry latency_histogram and read_write_series over fallbacks', () => {
-    const metrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, makeNodeSnapshot());
+    const metrics = computeOverviewMetrics(
+      FULL_CLUSTER_SNAPSHOT,
+      FULL_TELEMETRY,
+      makeNodeSnapshot(),
+    );
     expect(metrics.histogram).toBe(FULL_TELEMETRY.latency_histogram);
     expect(metrics.rwSeries).toBe(FULL_TELEMETRY.read_write_series);
     expect(metrics.totalIops).toBe(18500);
     expect(metrics.readBps).toBe(300_000_000);
     expect(metrics.writeBps).toBe(150_000_000);
     expect(metrics.totalBps).toBe(450_000_000);
+    expect(metrics.iopsSpark).toEqual([17_000, 18_500]);
     expect(metrics.bwSpark).toEqual([420_000_000, 450_000_000]);
   });
+
+  it.each([0, 1, 2, 15, 16, 17, 40])(
+    'projects only the trailing 16 points of a %i-point throughput series',
+    (length) => {
+      const readOutsideWindow = vi.fn();
+      const points = Array.from({ length }, (_, i) => {
+        const point = {
+          ts_ms: 1_700_000_000_000 + i * 1000,
+          read_iops: i,
+          write_iops: i * 2,
+          read_bps: i * 100,
+          write_bps: i * 200,
+        };
+        // Instrument the discarded prefix, not the array/map implementation.
+        return i < length - 16
+          ? new Proxy(point, {
+              get(target, key, receiver) {
+                readOutsideWindow(key);
+                return Reflect.get(target, key, receiver);
+              },
+            })
+          : point;
+      });
+      const telemetry = {
+        ...FULL_TELEMETRY,
+        read_write_series: { '15m': points, '1h': [], '6h': [] },
+      };
+
+      const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, telemetry, null);
+      const indices = length >= 2 ? Array.from({ length }, (_, i) => i).slice(-16) : [];
+
+      expect(readOutsideWindow).not.toHaveBeenCalled();
+      expect(metrics.iopsSpark).toEqual(indices.map((i) => i * 3));
+      expect(metrics.bwSpark).toEqual(indices.map((i) => i * 300));
+      // The full chart must still retain all of its samples.
+      expect(metrics.rwSeries['15m']).toHaveLength(length);
+      if (length > 0) expect(metrics.rwSeries['15m']).toBe(points);
+    },
+  );
+
+  it.each([0, 1, 2])('uses only %i measured bandwidth samples in the recent window', (measured) => {
+    const points = Array.from({ length: 24 }, (_, i) => {
+      const rate = i < 8 ? 100 : i >= 24 - measured ? (i - 22) * 14 : Number.NaN;
+      return {
+        ts_ms: 1_700_000_000_000 + i * 1000,
+        read_iops: i,
+        write_iops: i,
+        read_bps: rate,
+        write_bps: rate * 2,
+      };
+    });
+    const metrics = computeOverviewMetrics(
+      EMPTY_CLUSTER_SNAPSHOT,
+      { ...FULL_TELEMETRY, read_write_series: { '15m': points, '1h': [], '6h': [] } },
+      null,
+    );
+
+    expect(metrics.iopsSpark).toEqual(Array.from({ length: 16 }, (_, i) => (i + 8) * 2));
+    expect(metrics.bwSpark).toEqual(measured === 2 ? [0, 42] : []);
+  });
+
+  it.each([0, 1, 2, 18])(
+    'preserves the latest finite latency samples with %i measured points',
+    (measured) => {
+      const base = makeNodeSnapshot();
+      const values = Array.from({ length: measured }, (_, i) => i - 3);
+      const history = [null, ...values.flatMap((value) => [value, null, Number.NaN, Infinity])].map(
+        (p99_ms, i) => ({
+          ...base.history[0],
+          at_ms: 1_700_000_000_000 + i * 1000,
+          p99_ms,
+        }),
+      );
+      const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, { ...base, history });
+
+      expect(metrics.latSpark).toEqual(measured >= 2 ? values.slice(-16) : []);
+    },
+  );
 
   it('keeps bandwidth unavailable and omits bandwidth sparkline when node history only reports IOPS', () => {
     const base = makeNodeSnapshot();
@@ -267,8 +360,12 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.writeBps).toBeNull();
     expect(metrics.totalBps).toBeNull();
     expect(metrics.bwSpark).toEqual([]);
-    expect(metrics.rwSeries['15m'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(true);
-    expect(metrics.rwSeries['1h'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(true);
+    expect(metrics.rwSeries['15m'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(
+      true,
+    );
+    expect(metrics.rwSeries['1h'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(
+      true,
+    );
 
     render(
       <TooltipProvider>
@@ -359,8 +456,22 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
         write_bytes_per_second: null,
       },
       history: [
-        { at_ms: 1_700_000_000_000, read_iops: 0, write_iops: 0, p99_ms: 1.0, rss_bytes: null, accounted_bytes: 0 },
-        { at_ms: 1_700_000_060_000, read_iops: 0, write_iops: 0, p99_ms: 1.1, rss_bytes: null, accounted_bytes: 0 },
+        {
+          at_ms: 1_700_000_000_000,
+          read_iops: 0,
+          write_iops: 0,
+          p99_ms: 1.0,
+          rss_bytes: null,
+          accounted_bytes: 0,
+        },
+        {
+          at_ms: 1_700_000_060_000,
+          read_iops: 0,
+          write_iops: 0,
+          p99_ms: 1.1,
+          rss_bytes: null,
+          accounted_bytes: 0,
+        },
       ],
       history_hour: [],
       history_six_hours: [],

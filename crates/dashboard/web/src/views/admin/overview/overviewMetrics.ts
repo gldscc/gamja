@@ -100,8 +100,9 @@ function sumOrNull<T>(items: readonly T[] | undefined, pick: (item: T) => number
   return items.reduce((acc, item) => acc + pick(item), 0);
 }
 
+/** A sparkline needs at least two points in its bounded window. */
 function spark(values: number[]): number[] {
-  return values.length >= 2 ? values.slice(-SPARK_POINTS) : [];
+  return values.length >= 2 ? values : [];
 }
 
 function computeCapacityMetrics(
@@ -177,7 +178,9 @@ function computeThroughputAndLatency(
 
   const rwSeries: ReadWriteChartSeries =
     bandRwSeries &&
-    (bandRwSeries['15m'].length > 0 || bandRwSeries['1h'].length > 0 || bandRwSeries['6h'].length > 0)
+    (bandRwSeries['15m'].length > 0 ||
+      bandRwSeries['1h'].length > 0 ||
+      bandRwSeries['6h'].length > 0)
       ? bandRwSeries
       : {
           '15m': mapSamplesToPoints(nodeSnap?.history ?? []),
@@ -245,7 +248,18 @@ function computeThroughputAndLatency(
 
   const qos: QosPipeStats | null = ext?.qos_pipe ?? snapshot.qos_pipe ?? null;
 
-  return { readIops, writeIops, totalIops, readBps, writeBps, totalBps, p50Ms, p99Ms, qos, rwSeries };
+  return {
+    readIops,
+    writeIops,
+    totalIops,
+    readBps,
+    writeBps,
+    totalBps,
+    p50Ms,
+    p99Ms,
+    qos,
+    rwSeries,
+  };
 }
 
 function computeMemoryAndMaintenance(
@@ -322,17 +336,19 @@ export function computeOverviewMetrics(
   const perf = computeThroughputAndLatency(snapshot, ext, nodeSnap);
   const mem = computeMemoryAndMaintenance(snapshot, ext, nodeSnap);
 
-  const pts15m = perf.rwSeries['15m'];
-  const iopsSpark = spark(pts15m.map((p) => p.read_iops + p.write_iops));
+  // Only project the shared recent window; the full history is kept for the chart.
+  const recentPoints = perf.rwSeries['15m'].slice(-SPARK_POINTS);
+  const iopsSpark = spark(recentPoints.map((p) => p.read_iops + p.write_iops));
   const bwSpark = spark(
-    pts15m
+    recentPoints
       .filter((p) => isMeasuredRate(p.read_bps) || isMeasuredRate(p.write_bps))
       .map((p) => (p.read_bps ?? 0) + (p.write_bps ?? 0)),
   );
   const latSpark = spark(
     (nodeSnap?.history ?? [])
       .map((h) => h.p99_ms)
-      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v)),
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+      .slice(-SPARK_POINTS),
   );
 
   const bandHistogram = ext?.latency_histogram ?? snapshot.latency_histogram;
