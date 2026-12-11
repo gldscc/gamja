@@ -17,7 +17,7 @@ path = "src/main.rs"
 async-trait = { workspace = true }
 bytes = { workspace = true }
 contracts = { path = "../../crates/contracts" }
-gateway-kit = { path = "../../crates/gateway-kit" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 k8s-openapi = { workspace = true }

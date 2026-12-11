@@ -33,6 +33,13 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- if not (or $https $ipv4 $ipv6) -}}
 {{- fail "operator.config.gamjaEndpoint must be an HTTPS STS origin, or an HTTP loopback IP origin for local testing" -}}
 {{- end -}}
+{{- $port := regexFind ":[0-9]+/?$" $endpoint | trimPrefix ":" | trimSuffix "/" -}}
+{{- if $port -}}
+  {{- $digits := regexReplaceAll "^0+" $port "" -}}
+  {{- if or (gt (len $digits) 5) (not $digits) (gt (atoi $digits) 65535) -}}
+    {{- fail "operator.config.gamjaEndpoint port must be in 1..=65535" -}}
+  {{- end -}}
+{{- end -}}
 {{- if empty .Values.config.region -}}
 {{- fail "operator.config.region must not be empty" -}}
 {{- end -}}

@@ -88,6 +88,8 @@ impl Clock for FakeClock {
 struct MockLeaseStore {
     lease: Option<Lease>,
     version: u64,
+    last_replace: Option<Instant>,
+    first_delayed_read: Option<Instant>,
 }
 
 impl MockLeaseStore {
@@ -95,6 +97,8 @@ impl MockLeaseStore {
         Arc::new(Mutex::new(Self {
             lease: None,
             version: 0,
+            last_replace: None,
+            first_delayed_read: None,
         }))
     }
 }
@@ -102,6 +106,7 @@ impl MockLeaseStore {
 fn spawn_mock_lease_api(
     store: Arc<Mutex<MockLeaseStore>>,
     stall_after_renewal: Option<mpsc::UnboundedSender<()>>,
+    response_latency: Duration,
 ) -> (Client, tokio::task::JoinHandle<()>) {
     let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
     let client = Client::new(mock_service, "gamja-system");
@@ -126,6 +131,13 @@ fn spawn_mock_lease_api(
                 renewed = true;
             }
             let resp = handle_lease_request(&store, &method, &path, &body_bytes);
+            if !response_latency.is_zero() {
+                let now = Instant::now();
+                if method == Method::GET {
+                    store.lock().first_delayed_read.get_or_insert(now);
+                }
+                sleep_until(now + response_latency).await;
+            }
             send.send_response(resp);
         }
     });
@@ -176,6 +188,7 @@ fn handle_lease_request(
             state.version += 1;
             incoming.metadata.resource_version = Some(state.version.to_string());
             state.lease = Some(incoming.clone());
+            state.last_replace = Some(Instant::now());
             json_response(StatusCode::OK, &incoming)
         }
         _ => k8s_status(
@@ -237,8 +250,9 @@ impl ControllerSpec for PendingController {
 async fn leader_election_single_leader_and_failover_within_one_lease() {
     let store = MockLeaseStore::new();
     let (stalled, mut renewal_stalled) = mpsc::unbounded_channel();
-    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), Some(stalled));
-    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None);
+    let response_latency = Duration::from_secs(1);
+    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), Some(stalled), Duration::ZERO);
+    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, response_latency);
     let config = OperatorConfig::from_toml_str(
         r#"
         gamja_endpoint = "https://sts.gamja.example.com"
@@ -281,8 +295,8 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
         Some(true)
     );
 
-    // Offset the follower's observations from the leader's renewal period.
-    sleep_until(started + Duration::from_secs(4)).await;
+    // The follower reads the old version just before renewal, then receives it after renewal.
+    sleep_until(started + Duration::from_millis(4_900)).await;
     let run_b = tokio::spawn(async move {
         runtime_b
             .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
@@ -300,17 +314,22 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
             .expect("stalled leader cancels in-flight reconciliation"),
         Some(false)
     );
-    assert_eq!(store.lock().version, 2, "only the first renewal committed");
+    let last_renewal = {
+        let state = store.lock();
+        assert_eq!(state.version, 2, "only the first renewal committed");
+        let last_renewal = state.last_replace.expect("renewal commit time");
+        let first_read = state.first_delayed_read.expect("follower read time");
+        assert!(first_read < last_renewal && last_renewal < first_read + response_latency);
+        last_renewal
+    };
     assert!(
-        timeout_at(started + Duration::from_secs(18), events_b.recv())
-            .await
-            .is_err(),
-        "the skewed follower cannot take over early"
+        events_b.try_recv().is_err(),
+        "follower still honors Lease expiry"
     );
     assert_eq!(
-        timeout_at(started + Duration::from_secs(20), events_b.recv())
+        timeout_at(last_renewal + Duration::from_secs(15), events_b.recv())
             .await
-            .expect("failover within one configured lease"),
+            .expect("failover including the delayed acquisition GET and PUT response"),
         Some(true)
     );
     assert!(events_a.try_recv().is_err(), "old leader must stay stopped");
@@ -749,6 +768,7 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
 
     for endpoint in [
         "https://sts.gamja.example.com:8443/",
+        "https://sts.gamja.example.com:65535",
         "http://127.1.2.3:8443",
         "http://[::1]:8443/",
     ] {
@@ -764,6 +784,8 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
         "https://sts.gamja.example.com/?q=1",
         "https://sts.gamja.example.com/#fragment",
         "https://user@sts.gamja.example.com",
+        "https://sts.gamja.example.com:0",
+        "https://sts.gamja.example.com:65536",
     ] {
         assert!(
             OperatorConfig::from_toml_str(&format!("gamja_endpoint = {endpoint:?}")).is_err(),

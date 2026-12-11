@@ -571,6 +571,7 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
 
     for valid_origin in [
         "https://sts.gamja.example.com:8443/",
+        "https://sts.gamja.example.com:65535",
         "http://127.1.2.3:8443",
         "http://[::1]:8443/",
         "http://[0:0:0:0:0:0:0:1]",
@@ -587,6 +588,8 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         "https://sts.gamja.example.com/?q=1",
         "https://sts.gamja.example.com/#fragment",
         "https://user@sts.gamja.example.com",
+        "https://sts.gamja.example.com:0",
+        "https://sts.gamja.example.com:65536",
     ]
     for origin in bad_origins:
         bad_endpoint = render(

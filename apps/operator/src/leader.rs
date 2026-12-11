@@ -74,8 +74,7 @@ impl LeaseElector {
         leader_tx: watch::Sender<Option<Leadership>>,
         mut shutdown: watch::Receiver<bool>,
     ) {
-        // A healthy follower may first see a renewal one poll after it commits.
-        // Reserve that poll in the configured failover budget.
+        // Reserve part of the configured lease for follower observation and acquisition.
         let lease_seconds = self
             .config
             .lease_duration
@@ -83,9 +82,12 @@ impl LeaseElector {
             .as_secs()
             .clamp(1, i32::MAX as u64) as i32;
         let lease_ttl = Duration::from_secs(lease_seconds.cast_unsigned().into());
-        let poll_period = self.config.renew_period.min(lease_ttl / 2);
-        // Revoke local authority before a follower can expire the advertised Lease.
-        let renewal_window = lease_ttl - poll_period / 2;
+        let renew_period = self.config.renew_period.min(lease_ttl / 2);
+        let follower_period = renew_period / 2;
+        let api_budget = follower_period;
+        // A follower dates a version from its GET start, at most api_budget before
+        // the write could have committed. Revoke local authority by that earliest expiry.
+        let renewal_window = lease_ttl - api_budget;
         let mut term: Option<watch::Sender<Instant>> = None;
         let mut next_attempt = Instant::now();
 
@@ -104,13 +106,17 @@ impl LeaseElector {
                 self.revoke(&mut term, &leader_tx);
             }
             let new_deadline = started + renewal_window;
+            let call_deadline = started + api_budget;
             let api_deadline = term
                 .as_ref()
-                .map_or(new_deadline, |term| new_deadline.min(*term.borrow()));
+                .map_or(call_deadline, |term| call_deadline.min(*term.borrow()));
             let result = tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                result = timeout_at(api_deadline, self.try_claim(lease_seconds, lease_ttl)) => result,
+                result = timeout_at(
+                    api_deadline,
+                    self.try_claim(lease_seconds, lease_ttl, started, api_deadline),
+                ) => result,
             };
 
             match result {
@@ -139,7 +145,13 @@ impl LeaseElector {
             }
 
             let now = Instant::now();
-            next_attempt = now + poll_period;
+            // Schedule from request start so response latency cannot accumulate between polls.
+            next_attempt = started
+                + if term.is_some() {
+                    renew_period
+                } else {
+                    follower_period
+                };
             if term.is_none()
                 && let Some(observed) = &self.observed
                 && observed.expires_at > now
@@ -172,8 +184,17 @@ impl LeaseElector {
         );
     }
 
-    async fn try_claim(&mut self, lease_seconds: i32, lease_ttl: Duration) -> kube::Result<bool> {
+    async fn try_claim(
+        &mut self,
+        lease_seconds: i32,
+        lease_ttl: Duration,
+        started: Instant,
+        api_deadline: Instant,
+    ) -> kube::Result<bool> {
         let existing = self.leases.get_opt(&self.config.lease_name).await?;
+        if Instant::now() >= api_deadline {
+            return Ok(false);
+        }
         // Wall time is recorded for Lease inspection only.
         let now_ts = MicroTime(timestamp_from_ms(self.clock.now_ms()));
         let Some(mut lease) = existing else {
@@ -206,7 +227,7 @@ impl LeaseElector {
         if holder != self.config.holder_identity {
             // Each successful write changes resourceVersion, even with a frozen or skewed clock.
             if !holder.is_empty()
-                && !self.observed_expired(version, spec.lease_duration_seconds, lease_ttl)
+                && !self.observed_expired(version, spec.lease_duration_seconds, lease_ttl, started)
             {
                 return Ok(false);
             }
@@ -228,6 +249,7 @@ impl LeaseElector {
         version: &str,
         lease_seconds: Option<i32>,
         fallback: Duration,
+        started: Instant,
     ) -> bool {
         let now = Instant::now();
         if let Some(observed) = &self.observed
@@ -242,7 +264,7 @@ impl LeaseElector {
             });
         self.observed = Some(ObservedLease {
             resource_version: version.to_owned(),
-            expires_at: now + ttl,
+            expires_at: started + ttl,
         });
         false
     }
