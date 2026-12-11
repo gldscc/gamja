@@ -33,7 +33,9 @@ mod simd;
 
 use crate::{Address, Error, Result, page::PageRead};
 pub use batch::Mutation;
-pub(crate) use read::CURSOR_WORKING_BYTES;
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub use node::{overflow_value_reads, value_materializations};
+pub(crate) use read::{CURSOR_WORKING_BYTES, prefix_successor};
 pub use read::{Cursor, PageCursor, PageVisit};
 
 /// A resolved key with its value still in the tree's leaf representation.

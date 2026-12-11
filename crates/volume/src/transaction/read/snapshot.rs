@@ -431,8 +431,7 @@ impl Snapshot {
         self.scan_prefix_until(prefix, after, None, limit)
     }
 
-    /// Scans keys matching `prefix` strictly after `after` and strictly below `end_exclusive`
-    /// (when provided), stopping before materializing values at or beyond `end_exclusive`.
+    /// Scans `prefix` keys strictly after `after` and below `end_exclusive` without materializing past it.
     pub fn scan_prefix_until(
         &self,
         prefix: &[u8],
@@ -440,9 +439,22 @@ impl Snapshot {
         end_exclusive: Option<&[u8]>,
         limit: usize,
     ) -> Result<Scan> {
+        let opposite = end_exclusive.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        self.scan_prefix_bounded(prefix, after, opposite, false, limit)
+    }
+
+    /// Scans `prefix` keys strictly past `cursor` up to `opposite` without materializing out-of-range values.
+    pub fn scan_prefix_bounded(
+        &self,
+        prefix: &[u8],
+        cursor: Option<&[u8]>,
+        opposite: std::ops::Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Scan> {
         self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
-        collect_scan_prefix(self, prefix, after, end_exclusive, limit)
+        collect_scan_prefix(self, prefix, cursor, opposite, reverse, limit)
     }
 
     /// Construct a bounded cursor-paginated prefix-scan iterator over this snapshot,

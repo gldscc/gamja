@@ -151,6 +151,14 @@ impl OverlaySnapshot {
         self.iter_with_bounds(bounds, reverse)
     }
 
+    pub(crate) fn range_scan_bounded<'a>(
+        &'a self,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+    ) -> OverlayRangeIter<'a> {
+        self.iter_with_bounds(bounds, reverse)
+    }
+
     fn iter_with_bounds<'a>(
         &'a self,
         bounds: (Bound<&[u8]>, Bound<&[u8]>),

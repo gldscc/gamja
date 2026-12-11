@@ -191,18 +191,21 @@ impl<'db> OverlayWriter<'db> {
         })
     }
 
-    pub fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
-        self.run(cursor.len(), |writer| {
+    pub fn scan(
+        &mut self,
+        prefix: &[u8],
+        cursor: Option<&[u8]>,
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<ScanBatch> {
+        self.run(cursor.map_or(0, <[u8]>::len), |writer| {
             if writer.staged.is_empty() {
                 let snap = writer.snapshot_ref()?;
-                let scan = if reverse {
-                    snap.scan_reverse(Some(cursor), limit)?
-                } else {
-                    snap.scan(Some(cursor), limit)?
-                };
+                let scan = scan_snapshot(snap, prefix, cursor, opposite, reverse, limit)?;
                 return Ok(ScanBatch::Volume(Arc::new(scan)));
             }
-            writer.scan_merged(cursor, reverse, limit)
+            writer.scan_merged(prefix, cursor, opposite, reverse, limit)
         })
     }
 
@@ -284,21 +287,49 @@ impl<'db> OverlayWriter<'db> {
         result
     }
 
-    fn scan_merged(&self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
-        if limit == 0 || cursor.len() > tree::MAX_KEY_BYTES {
+    fn scan_merged(
+        &self,
+        prefix: &[u8],
+        cursor: Option<&[u8]>,
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<ScanBatch> {
+        let opposite_key = match opposite {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key),
+            Bound::Unbounded => None,
+        };
+        if limit == 0
+            || prefix.len() > tree::MAX_KEY_BYTES
+            || cursor.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+            || opposite_key.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+        {
             return Err(Error::InvalidArgument(
                 "invalid overlay scan bound/limit".into(),
             ));
         }
         let snap = self.snapshot_ref()?;
-        let mut staged_iter = StagedLiveIter::new(&self.staged, cursor, reverse);
-        let mut snap_cursor = SnapshotCursor::new(snap, &self.staged, cursor, reverse, limit);
+        let is_raw = prefix.is_empty() && matches!(opposite, Bound::Unbounded);
+        if !is_raw && is_bounded_range_empty(prefix, cursor, opposite, reverse) {
+            let lease = snap.reserve_memory(MIN_SCAN_LEASE_BYTES)?;
+            return Ok(ScanBatch::Overlay(Arc::new(OverlayScan {
+                entries: Vec::new(),
+                has_more: false,
+                _lease: lease,
+            })));
+        }
+        let mut staged_iter = StagedLiveIter::new(&self.staged, prefix, cursor, opposite, reverse);
+        let mut snap_cursor =
+            SnapshotCursor::new(snap, &self.staged, prefix, cursor, opposite, reverse, limit);
         let mut staged_next = staged_iter.next();
-        let mut snap_next = snap_cursor.next_entry()?;
+        let mut snap_next: Option<(Vec<u8>, Vec<u8>)> = None;
         let mut entries = Vec::with_capacity(limit);
         let mut accounted_bytes = 0usize;
 
         while entries.len() < limit {
+            if snap_next.is_none() {
+                snap_next = snap_cursor.next_entry()?;
+            }
             let entry = match (staged_next, snap_next.take()) {
                 (Some((sk, sv)), Some((bk, bv))) => {
                     let take_staged = if reverse {
@@ -311,7 +342,6 @@ impl<'db> OverlayWriter<'db> {
                         staged_next = staged_iter.next();
                         (sk.to_vec(), sv.to_vec())
                     } else {
-                        snap_next = snap_cursor.next_entry()?;
                         (bk, bv)
                     }
                 }
@@ -319,10 +349,7 @@ impl<'db> OverlayWriter<'db> {
                     staged_next = staged_iter.next();
                     (sk.to_vec(), sv.to_vec())
                 }
-                (None, Some(entry)) => {
-                    snap_next = snap_cursor.next_entry()?;
-                    entry
-                }
+                (None, Some(entry)) => entry,
                 (None, None) => break,
             };
             let entry_bytes = entry
@@ -339,15 +366,36 @@ impl<'db> OverlayWriter<'db> {
             entries.push(entry);
         }
 
-        let has_more = entries.len() == limit && (staged_next.is_some() || snap_next.is_some());
-        let lease = self
-            .snapshot_ref()?
-            .reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
+        // Release the snapshot page lease and any unused lookahead before admitting the merged page.
+        let cursor_has_more = snap_cursor.into_has_more();
+        let lookahead_has_more = snap_next.take().is_some();
+        let has_more = entries.len() == limit
+            && (staged_next.is_some() || lookahead_has_more || cursor_has_more);
+        let lease = snap.reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
         Ok(ScanBatch::Overlay(Arc::new(OverlayScan {
             entries,
             has_more,
             _lease: lease,
         })))
+    }
+}
+
+fn scan_snapshot(
+    snapshot: &Snapshot,
+    prefix: &[u8],
+    cursor: Option<&[u8]>,
+    opposite: Bound<&[u8]>,
+    reverse: bool,
+    limit: usize,
+) -> Result<volume::Scan> {
+    if prefix.is_empty() && matches!(opposite, Bound::Unbounded) {
+        if reverse {
+            snapshot.scan_reverse(cursor, limit)
+        } else {
+            snapshot.scan(cursor, limit)
+        }
+    } else {
+        snapshot.scan_prefix_bounded(prefix, cursor, opposite, reverse, limit)
     }
 }
 
@@ -363,20 +411,81 @@ fn validate_kv_bounds(key: &[u8], value: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
+fn is_bounded_range_empty(
+    prefix: &[u8],
+    cursor: Option<&[u8]>,
+    opposite: Bound<&[u8]>,
+    reverse: bool,
+) -> bool {
+    if reverse {
+        cursor.is_some_and(|b| b <= prefix)
+            || match opposite {
+                Bound::Unbounded => false,
+                Bound::Included(l) | Bound::Excluded(l) => {
+                    (l >= prefix && !l.starts_with(prefix)) || cursor.is_some_and(|b| b <= l)
+                }
+            }
+    } else {
+        cursor.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
+            || match opposite {
+                Bound::Unbounded => false,
+                Bound::Excluded(u) => u <= prefix || cursor.is_some_and(|a| a >= u),
+                Bound::Included(u) => u < prefix || cursor.is_some_and(|a| a >= u),
+            }
+    }
+}
+
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut next = prefix[..=last].to_vec();
+    next[last] += 1;
+    Some(next)
+}
+
 struct StagedLiveIter<'a> {
     iter: std::collections::btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>,
+    prefix: &'a [u8],
     reverse: bool,
 }
 
 impl<'a> StagedLiveIter<'a> {
-    fn new(staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>, cursor: &[u8], reverse: bool) -> Self {
+    fn new(
+        staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        prefix: &'a [u8],
+        cursor: Option<&[u8]>,
+        opposite: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Self {
+        let succ = prefix_successor(prefix);
         let bounds = if reverse {
-            (Bound::Unbounded, Bound::Excluded(cursor))
+            let lower = match opposite {
+                Bound::Included(l) if l >= prefix => Bound::Included(l),
+                Bound::Excluded(l) if l >= prefix => Bound::Excluded(l),
+                _ => Bound::Included(prefix),
+            };
+            let upper = match (cursor, succ.as_deref()) {
+                (Some(b), Some(s)) => Bound::Excluded(if b <= s { b } else { s }),
+                (Some(b), None) => Bound::Excluded(b),
+                (None, Some(s)) => Bound::Excluded(s),
+                (None, None) => Bound::Unbounded,
+            };
+            (lower, upper)
         } else {
-            (Bound::Excluded(cursor), Bound::Unbounded)
+            let lower = match cursor {
+                Some(a) if a >= prefix => Bound::Excluded(a),
+                _ => Bound::Included(prefix),
+            };
+            let upper = match (opposite, succ.as_deref()) {
+                (Bound::Unbounded, Some(s)) => Bound::Excluded(s),
+                (Bound::Included(u), Some(s)) if u >= s => Bound::Excluded(s),
+                (Bound::Excluded(u), Some(s)) if u > s => Bound::Excluded(s),
+                (other, _) => other,
+            };
+            (lower, upper)
         };
         Self {
             iter: staged.range::<[u8], _>(bounds),
+            prefix,
             reverse,
         }
     }
@@ -389,9 +498,11 @@ impl<'a> StagedLiveIter<'a> {
                 self.iter.next()
             };
             match entry {
-                Some((key, Some(value))) => return Some((key.as_slice(), value.as_slice())),
-                Some((_, None)) => continue,
-                None => return None,
+                Some((key, Some(value))) if key.starts_with(self.prefix) => {
+                    return Some((key.as_slice(), value.as_slice()));
+                }
+                Some((key, None)) if key.starts_with(self.prefix) => continue,
+                _ => return None,
             }
         }
     }
@@ -400,9 +511,11 @@ impl<'a> StagedLiveIter<'a> {
 struct SnapshotCursor<'a> {
     snapshot: &'a Snapshot,
     staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    prefix: &'a [u8],
+    opposite: Bound<&'a [u8]>,
     reverse: bool,
     limit: usize,
-    cursor: Vec<u8>,
+    cursor: Option<Vec<u8>>,
     page: Option<volume::Scan>,
     index: usize,
     exhausted: bool,
@@ -412,16 +525,20 @@ impl<'a> SnapshotCursor<'a> {
     fn new(
         snapshot: &'a Snapshot,
         staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-        cursor: &[u8],
+        prefix: &'a [u8],
+        cursor: Option<&[u8]>,
+        opposite: Bound<&'a [u8]>,
         reverse: bool,
         limit: usize,
     ) -> Self {
         Self {
             snapshot,
             staged,
+            prefix,
+            opposite,
             reverse,
             limit,
-            cursor: cursor.to_vec(),
+            cursor: cursor.map(<[u8]>::to_vec),
             page: None,
             index: 0,
             exhausted: false,
@@ -434,11 +551,14 @@ impl<'a> SnapshotCursor<'a> {
                 if self.exhausted {
                     return Ok(None);
                 }
-                let scan = if self.reverse {
-                    self.snapshot.scan_reverse(Some(&self.cursor), self.limit)?
-                } else {
-                    self.snapshot.scan(Some(&self.cursor), self.limit)?
-                };
+                let scan = scan_snapshot(
+                    self.snapshot,
+                    self.prefix,
+                    self.cursor.as_deref(),
+                    self.opposite,
+                    self.reverse,
+                    self.limit,
+                )?;
                 if scan.entries.len() < self.limit || scan.next_cursor.is_none() {
                     self.exhausted = true;
                 }
@@ -446,7 +566,7 @@ impl<'a> SnapshotCursor<'a> {
                     self.exhausted = true;
                     return Ok(None);
                 };
-                self.cursor = last_key.clone();
+                self.cursor = Some(last_key.clone());
                 self.page = Some(scan);
                 self.index = 0;
             }
@@ -457,10 +577,25 @@ impl<'a> SnapshotCursor<'a> {
                 let (key, value) = &page.entries[self.index];
                 self.index += 1;
                 if !self.staged.contains_key(key.as_slice()) {
-                    return Ok(Some((key.clone(), value.clone())));
+                    let entry = (key.clone(), value.clone());
+                    if self.index >= page.entries.len() {
+                        self.page = None;
+                    }
+                    return Ok(Some(entry));
                 }
             }
             self.page = None;
         }
+    }
+
+    fn into_has_more(self) -> bool {
+        if let Some(page) = self.page.as_ref()
+            && page.entries[self.index..]
+                .iter()
+                .any(|(key, _)| !self.staged.contains_key(key.as_slice()))
+        {
+            return true;
+        }
+        !self.exhausted
     }
 }

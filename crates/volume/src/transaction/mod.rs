@@ -41,6 +41,8 @@ pub use pins::{
 };
 pub use profile::{DeviceQueueLimits, StoreRuntimeProfile};
 pub use queue::{CommitClassStats, CommitQueueStats};
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub use read::overlay_row_materializations;
 pub use read::{PhysicalRangeBatch, Scan, Snapshot, Value};
 pub use reclaim::MAX_RECLAIM_BATCH_SEGMENTS;
 pub use store::{Activity, MemoryTelemetry, Store};
