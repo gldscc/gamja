@@ -46,55 +46,65 @@ pub fn term_id(token: &str) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-fn flush_word(buf: &mut String, out: &mut Vec<String>) {
+#[derive(Default)]
+enum CjkTail {
+    #[default]
+    Empty,
+    Singleton(char),
+    Continued(char),
+}
+
+fn flush_word(buf: &mut String, emit: &mut impl FnMut(&str)) {
     if !buf.is_empty() {
-        out.push(std::mem::take(buf));
+        emit(buf);
+        buf.clear();
     }
 }
 
-fn flush_cjk(cjk_buf: &mut Vec<char>, out: &mut Vec<String>) {
-    if cjk_buf.is_empty() {
-        return;
+fn flush_cjk(tail: &mut CjkTail, emit: &mut impl FnMut(&str)) {
+    // A singleton is emitted only once its run ends. Longer runs have already
+    // emitted every overlapping bigram, so their final character is not a token.
+    if let CjkTail::Singleton(ch) = std::mem::take(tail) {
+        emit(ch.encode_utf8(&mut [0; 4]));
     }
-    if cjk_buf.len() == 1 {
-        let mut s = String::with_capacity(4);
-        s.push(cjk_buf[0]);
-        out.push(s);
-    } else {
-        for pair in cjk_buf.windows(2) {
-            let mut bigram = String::with_capacity(8);
-            bigram.push(pair[0]);
-            bigram.push(pair[1]);
-            out.push(bigram);
+}
+
+fn emit_tokens(text: &str, mut emit: impl FnMut(&str)) {
+    let mut word_buf = String::new();
+    let mut cjk_tail = CjkTail::Empty;
+    let mut scratch = String::new();
+
+    for ch in text.chars().map(normalize_fullwidth) {
+        if is_cjk(ch) {
+            flush_word(&mut word_buf, &mut emit);
+            cjk_tail = match cjk_tail {
+                CjkTail::Empty => CjkTail::Singleton(ch),
+                CjkTail::Singleton(prev) | CjkTail::Continued(prev) => {
+                    scratch.clear();
+                    scratch.push(prev);
+                    scratch.push(ch);
+                    emit(&scratch);
+                    CjkTail::Continued(ch)
+                }
+            };
+        } else {
+            flush_cjk(&mut cjk_tail, &mut emit);
+            if ch.is_alphanumeric() {
+                word_buf.extend(ch.to_lowercase());
+            } else {
+                flush_word(&mut word_buf, &mut emit);
+            }
         }
     }
-    cjk_buf.clear();
+    flush_word(&mut word_buf, &mut emit);
+    flush_cjk(&mut cjk_tail, &mut emit);
 }
 
 /// Extracts normalized lowercase Unicode word tokens and CJK 2-grams (with unigram fallback
 /// for single-character CJK spans) in document order.
 pub fn tokenize_unicode_cjk_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    let mut word_buf = String::new();
-    let mut cjk_buf: Vec<char> = Vec::new();
-
-    for raw_ch in text.chars() {
-        let ch = normalize_fullwidth(raw_ch);
-        if is_cjk(ch) {
-            flush_word(&mut word_buf, &mut tokens);
-            cjk_buf.push(ch);
-        } else if ch.is_alphanumeric() {
-            flush_cjk(&mut cjk_buf, &mut tokens);
-            for lc in ch.to_lowercase() {
-                word_buf.push(lc);
-            }
-        } else {
-            flush_word(&mut word_buf, &mut tokens);
-            flush_cjk(&mut cjk_buf, &mut tokens);
-        }
-    }
-    flush_word(&mut word_buf, &mut tokens);
-    flush_cjk(&mut cjk_buf, &mut tokens);
+    emit_tokens(text, |token| tokens.push(token.to_owned()));
     tokens
 }
 
@@ -109,69 +119,16 @@ pub fn tokenize_for_bm25(text: &str) -> (Vec<(u32, u32)>, u32) {
     let mut counts: HashMap<u32, u32> = HashMap::with_capacity(text.len() / 8);
     let mut total_tokens = 0u32;
 
-    let mut word_buf = String::new();
-    let mut cjk_buf: Vec<char> = Vec::new();
-
-    let mut emit = |tok: &str| {
+    emit_tokens(text, |tok| {
         let tid = term_id(tok);
         let entry = counts.entry(tid).or_insert(0);
         *entry = entry.saturating_add(1);
         total_tokens = total_tokens.saturating_add(1);
-    };
-
-    let mut scratch = String::with_capacity(8);
-
-    for raw_ch in text.chars() {
-        let ch = normalize_fullwidth(raw_ch);
-        if is_cjk(ch) {
-            if !word_buf.is_empty() {
-                emit(&word_buf);
-                word_buf.clear();
-            }
-            cjk_buf.push(ch);
-        } else if ch.is_alphanumeric() {
-            if !cjk_buf.is_empty() {
-                emit_cjk(&mut cjk_buf, &mut scratch, &mut emit);
-            }
-            for lc in ch.to_lowercase() {
-                word_buf.push(lc);
-            }
-        } else {
-            if !word_buf.is_empty() {
-                emit(&word_buf);
-                word_buf.clear();
-            }
-            if !cjk_buf.is_empty() {
-                emit_cjk(&mut cjk_buf, &mut scratch, &mut emit);
-            }
-        }
-    }
-    if !word_buf.is_empty() {
-        emit(&word_buf);
-    }
-    if !cjk_buf.is_empty() {
-        emit_cjk(&mut cjk_buf, &mut scratch, &mut emit);
-    }
+    });
 
     let mut pairs: Vec<(u32, u32)> = counts.into_iter().collect();
     pairs.sort_unstable_by_key(|&(tid, _)| tid);
     (pairs, total_tokens)
-}
-
-fn emit_cjk<F: FnMut(&str)>(cjk_buf: &mut Vec<char>, scratch: &mut String, emit: &mut F) {
-    if cjk_buf.len() == 1 {
-        scratch.clear();
-        scratch.push(cjk_buf[0]);
-        emit(scratch);
-    } else {
-        for pair in cjk_buf.windows(2) {
-            scratch.clear();
-            scratch.push(pair[0]);
-            scratch.push(pair[1]);
-            emit(scratch);
-        }
-    }
-    cjk_buf.clear();
 }
 
 #[cfg(test)]
@@ -179,17 +136,72 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn reference_bm25_btree(text: &str) -> (Vec<(u32, u32)>, u32) {
-        let tokens = tokenize_unicode_cjk_tokens(text);
+    fn reference_bm25_btree(
+        tokens: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> (Vec<(u32, u32)>, u32) {
         let mut counts = BTreeMap::new();
         let mut total = 0u32;
         for tok in tokens {
-            let tid = term_id(&tok);
+            let tid = term_id(tok.as_ref());
             let entry = counts.entry(tid).or_insert(0u32);
             *entry = entry.saturating_add(1);
             total = total.saturating_add(1);
         }
         (counts.into_iter().collect(), total)
+    }
+
+    #[test]
+    fn tokenizer_preserves_order_and_counts_at_run_boundaries() {
+        // Explicit expected tokens, rather than one production API as the
+        // oracle for the other: a shared segmentation bug must fail both.
+        let samples: &[(&str, &[&str])] = &[
+            ("", &[]),
+            ("!　，.\t\n", &[]),
+            ("木", &["木"]),
+            ("木木", &["木木"]),
+            ("木木木木", &["木木", "木木", "木木"]),
+            ("木 木,木", &["木", "木", "木"]),
+            ("木A木木B木", &["木", "a", "木木", "b", "木"]),
+            ("木木　木!木木", &["木木", "木", "木木"]),
+            ("A木木B木C", &["a", "木木", "b", "木", "c"]),
+            (
+                "ＡＢＣ１２３，ａｂｃ　木。木",
+                &["abc123", "abc", "木", "木"],
+            ),
+            (
+                "Rust데이터ベース数据庫2026!",
+                &[
+                    "rust", "데이", "이터", "터ベ", "ベー", "ース", "ス数", "数据", "据庫", "2026",
+                ],
+            ),
+            ("𠀀𠮷x𠀀", &["𠀀𠮷", "x", "𠀀"]),
+            ("ＡİÉ-Ké\u{0301}ｶﾅ", &["ai\u{0307}é", "ké", "ｶﾅ"]),
+        ];
+
+        for &(text, expected_tokens) in samples {
+            assert_eq!(
+                tokenize_unicode_cjk_tokens(text),
+                expected_tokens,
+                "{text:?}"
+            );
+            let expected_bm25 = reference_bm25_btree(expected_tokens);
+            assert_eq!(tokenize_for_bm25(text), expected_bm25, "{text:?}");
+            assert_eq!(tokenize_unicode_cjk(text), expected_bm25.0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_counts_long_cjk_run_without_trailing_singleton() {
+        let run_len = 4096;
+        let text = "木".repeat(run_len);
+        let expected_count = (run_len - 1) as u32;
+        let tokens = tokenize_unicode_cjk_tokens(&text);
+        assert_eq!(tokens.len(), run_len - 1);
+        assert!(tokens.iter().all(|token| token == "木木"));
+        assert_eq!(
+            tokenize_for_bm25(&text),
+            (vec![(term_id("木木"), expected_count)], expected_count)
+        );
     }
 
     #[test]
@@ -209,7 +221,7 @@ mod tests {
         ];
         for sample in samples {
             let got = tokenize_for_bm25(sample);
-            let expected = reference_bm25_btree(sample);
+            let expected = reference_bm25_btree(tokenize_unicode_cjk_tokens(sample));
             assert_eq!(
                 got,
                 expected,
