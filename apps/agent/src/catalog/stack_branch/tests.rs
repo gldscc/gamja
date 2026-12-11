@@ -971,6 +971,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
                 || k.starts_with(b"\x82branch_pin/")
                 || k.starts_with(b"\x82branch_state/")
                 || k.starts_with(b"\x82branch_ts/")
+                || k.starts_with(b"\x82branch_anchor/")
             {
                 branch_meta += 1;
             } else if k.starts_with(&p_stacks) {
@@ -1013,9 +1014,15 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         meta_s <= 35 && meta_l <= 35,
         "branch metadata keys must be O(members) <= 35 (small={meta_s}, large={meta_l})"
     );
+    // The retention baseline precedes registry insertion, so it also preserves the
+    // initial stack row and synchronous index pre-images if the registry shard participates.
+    assert_eq!(
+        hist_s, hist_l,
+        "history must be independent of member data volume"
+    );
     assert!(
-        hist_s <= 35 && hist_l <= 35,
-        "stack-row COW history keys must be O(members) <= 35 (small={hist_s}, large={hist_l})"
+        hist_l <= 45,
+        "stack-row history must stay bounded for five members"
     );
 }
 
@@ -1283,6 +1290,66 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
             "recovery must never substitute a later generation on an already-anchored shard"
         );
     }
+    let mut checked_unanchored = false;
+    for member in &ready.members {
+        checked_unanchored |= member.shard_id != anchored_shard_id;
+        match member.service {
+            MemberService::S3 => {
+                let key = objects::encode_branch_object_key(
+                    &BranchSelector {
+                        branch_name: Some(member.branch_id.to_string()),
+                        as_of_ms: None,
+                    },
+                    "obj",
+                )
+                .unwrap();
+                assert_eq!(
+                    fx.read_object_bytes(b_ds_reopen, &key).unwrap(),
+                    b"v1-pre-anchor"
+                );
+            }
+            MemberService::Table => {
+                let table_id = if member.resource == "cut-orders" {
+                    t1_reopen
+                } else {
+                    t2_reopen
+                };
+                let item = fx
+                    .table_router
+                    .engine_for_table(table_id)
+                    .unwrap()
+                    .get_item_branch(
+                        &GetItemReq {
+                            table_id,
+                            key: TableKey {
+                                pk: KeyScalar::String("k1".into()),
+                                sk: None,
+                            },
+                            consistent_read: true,
+                            projection_expr: None,
+                            expr_attr_names: BTreeMap::new(),
+                        },
+                        Some(&TableBranchContext {
+                            branch_name: Some(member.branch_id.to_string()),
+                            as_of_ms: None,
+                        }),
+                    )
+                    .unwrap()
+                    .item
+                    .unwrap();
+                assert_eq!(
+                    item.get("val"),
+                    Some(&AttributeValue::S("v1-pre-anchor".into()))
+                );
+            }
+            service => panic!("unexpected member service {service:?}"),
+        }
+    }
+    assert!(
+        checked_unanchored,
+        "fixture must exercise a previously unanchored shard"
+    );
+
     // Verify anchor keys were released cleanly upon Ready.
     for shard in fx.router.shards().iter() {
         assert!(
@@ -1298,6 +1365,15 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
 
 #[test]
 fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation() {
+    assert_lease_takeover_fences_worker(false);
+}
+
+#[test]
+fn lease_takeover_fences_a_worker_before_its_first_anchor() {
+    assert_lease_takeover_fences_worker(true);
+}
+
+fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     let fx = K4Fixture::open_new(1_700_000_070_000);
     fx.create_bucket("fence-photos");
     fx.create_kv_table("fence-orders");
@@ -1307,8 +1383,7 @@ fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation()
     let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
     let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
 
-    // Part A: slow worker stalls right before step 1; clock expires lease; worker 2 takes over
-    // and completes the stack (`lease_epoch` bumped to 2). Stale worker wakes up and MUST be fenced!
+    // Pause the stale worker either before its initial anchor or after its first member.
     let slow_svc = Arc::new(
         StackBranchService::new(StackBranchDeps {
             branch_router: Arc::clone(&fx.branch_router),
@@ -1319,11 +1394,14 @@ fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation()
         })
         .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
         .with_fault_hook(Arc::new(move |point| {
-            if matches!(point, SagaFaultPoint::CreateMember(1, _)) {
-                if let Some(tx) = entered_tx.lock().take() {
-                    let _ = tx.send(());
-                }
-                let _ = release_rx.lock().recv();
+            let pause = if pause_before_anchor {
+                matches!(point, SagaFaultPoint::AnchorShard(_))
+            } else {
+                matches!(point, SagaFaultPoint::CreateMember(1, _))
+            };
+            if pause && let Some(tx) = entered_tx.lock().take() {
+                tx.send(()).unwrap();
+                release_rx.lock().recv().unwrap();
             }
             SagaFaultAction::Continue
         })),
@@ -1348,8 +1426,9 @@ fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation()
         })
     };
 
-    // Wait until slow worker has created step 0 and paused before step 1.
-    entered_rx.recv().unwrap();
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .unwrap();
 
     // Advance clock past lease expiry and let the healthy worker take over and finish!
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
@@ -1368,6 +1447,25 @@ fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation()
     assert_eq!(after.stack_id, winner.stack_id);
     assert_eq!(after.state, StackState::Ready);
     assert_eq!(fx.branch_router.list_branches(None).unwrap().len(), 2);
+
+    for shard in fx.router.shards().iter() {
+        assert!(
+            shard
+                .branch_store()
+                .get_snapshot_anchor(&winner.stack_id)
+                .unwrap()
+                .is_none()
+        );
+        let expected_pins = winner
+            .members
+            .iter()
+            .filter(|member| member.shard_id == shard.shard_id)
+            .count();
+        assert_eq!(
+            pool::branch::active_pin_count(&shard.snapshot().unwrap()).unwrap(),
+            expected_pins as u64
+        );
+    }
 
     // Part B: delete + recreate same name -> new `stack_id`, fresh `row_etag = 1`;
     // stale registry CAS with the OLD `stack_id` and `etag = 1` MUST be rejected!

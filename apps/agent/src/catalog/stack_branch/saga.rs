@@ -7,21 +7,13 @@ use contracts::{
     branch::{AsOfPoint, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
         CreateStackReq, MemberService, MemberSpec, STACK_SAGA_LEASE_MS, StackAuthContext,
-        StackBranchError, StackBranchResult, StackMember, StackRef, StackShardCut, StackState,
+        StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
         generate_stack_ulid, stack_arn, stack_member_branch_id,
     },
-    containers::Directory,
-    table::TableName,
 };
 use model::Error;
 use pool::{MicroStoreShard, branch::AnchorPhase};
 use std::{collections::BTreeSet, sync::Arc};
-
-/// Resolved pre-flight placement and stable resource identity for a stack member.
-struct ResolvedMember {
-    shard_id: u32,
-    resource_id: String,
-}
 
 impl StackBranchService {
     pub(super) fn execute_create(
@@ -44,16 +36,8 @@ impl StackBranchService {
             resolved.push(member);
         }
 
+        let (initial_as_of_ms, shard_cuts) = self.plan_shard_cuts(req.as_of, unique_shard_ids)?;
         let now_ms = self.now_ms();
-        let (requested_ts_ms, initial_as_of_ms) = match req.as_of {
-            AsOfPoint::Latest => (0u64, now_ms),
-            AsOfPoint::TimestampMs(ts) => (ts, ts),
-            AsOfPoint::Generation(_) => {
-                return Err(StackBranchError::InvalidArgument(
-                    "stack branch requires AsOfPoint::Latest or AsOfPoint::TimestampMs".into(),
-                ));
-            }
-        };
 
         let stack_id = generate_stack_ulid(now_ms)?;
         let mut members = Vec::with_capacity(sorted_specs.len());
@@ -69,16 +53,6 @@ impl StackBranchService {
                 base_generation: 0,
             });
         }
-
-        let shard_cuts: Vec<StackShardCut> = unique_shard_ids
-            .into_iter()
-            .map(|shard_id| StackShardCut {
-                shard_id,
-                anchored: false,
-                base_generation: 0,
-                base_timestamp_ms: requested_ts_ms,
-            })
-            .collect();
 
         let stack = StackRef {
             stack_id,
@@ -104,7 +78,7 @@ impl StackBranchService {
         };
 
         // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
-        // before anchoring or touching any member shard.
+        // before publishing any per-stack anchors or member branches.
         row.row_etag = self.registry.insert_creating(&row)?;
         self.drive_create_saga(row)
     }
@@ -163,12 +137,16 @@ impl StackBranchService {
                     Err(msg) => return self.enter_compensation(row, "anchor", msg),
                 };
                 let cut = &row.shard_cuts[cut_idx];
-                let as_of = if cut.anchored {
+                let as_of = if cut.base_generation != 0 {
                     AsOfPoint::Generation(cut.base_generation)
                 } else if cut.base_timestamp_ms != 0 {
                     AsOfPoint::TimestampMs(cut.base_timestamp_ms)
                 } else {
-                    AsOfPoint::Latest
+                    return self.enter_compensation(
+                        row,
+                        "anchor",
+                        "creating stack has no recoverable shard cut".into(),
+                    );
                 };
 
                 match shard.branch_store().anchor_snapshot_cut(
@@ -180,7 +158,7 @@ impl StackBranchService {
                     Ok(anchor) => {
                         let was_anchored = row.shard_cuts[cut_idx].anchored;
                         let expected_gen = row.shard_cuts[cut_idx].base_generation;
-                        if was_anchored && anchor.base_generation != expected_gen {
+                        if expected_gen != 0 && anchor.base_generation != expected_gen {
                             return self.enter_compensation(
                                 row,
                                 "anchor",
@@ -535,7 +513,7 @@ impl StackBranchService {
                 state: match phase {
                     AnchorPhase::Compensating => StackState::Compensating,
                     AnchorPhase::Deleting => StackState::Deleting,
-                    AnchorPhase::Active => StackState::Creating,
+                    AnchorPhase::Active | AnchorPhase::Released => StackState::Creating,
                 },
             }),
             Err(err) => Err(StackBranchError::Internal(format!(
@@ -545,7 +523,10 @@ impl StackBranchService {
         }
     }
 
-    fn healthy_shard_by_id(&self, shard_id: u32) -> Result<Arc<MicroStoreShard>, String> {
+    pub(super) fn healthy_shard_by_id(
+        &self,
+        shard_id: u32,
+    ) -> Result<Arc<MicroStoreShard>, String> {
         let shard = self
             .branch_router
             .router()
@@ -575,70 +556,6 @@ impl StackBranchService {
             ));
         }
         Ok(())
-    }
-
-    fn resolve_existing_member(&self, spec: &MemberSpec) -> StackBranchResult<ResolvedMember> {
-        match spec.service {
-            MemberService::S3 => {
-                let dataset = match self.catalog.bucket(&spec.resource) {
-                    Ok(ds) => ds,
-                    Err(Error::NotFound) => {
-                        return Err(StackBranchError::MemberNotFound {
-                            service: spec.service,
-                            resource: spec.resource.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        return Err(StackBranchError::Internal(format!(
-                            "lookup bucket '{}': {err}",
-                            spec.resource
-                        )));
-                    }
-                };
-                let shard = self
-                    .branch_router
-                    .router()
-                    .shard_for_dataset_healthy(dataset)
-                    .map_err(|e| StackBranchError::Internal(format!("bucket shard: {e}")))?;
-                Ok(ResolvedMember {
-                    shard_id: shard.shard_id,
-                    resource_id: format!("dataset:{}", dataset.0),
-                })
-            }
-            MemberService::Table | MemberService::Vector => {
-                let table_name = TableName::parse(&spec.resource).map_err(|e| {
-                    StackBranchError::InvalidArgument(format!(
-                        "invalid table name '{}': {e}",
-                        spec.resource
-                    ))
-                })?;
-                let schema = match self.table_router.get_table_schema_by_name(&table_name) {
-                    Ok(s) => s,
-                    Err(Error::NotFound) => {
-                        return Err(StackBranchError::MemberNotFound {
-                            service: spec.service,
-                            resource: spec.resource.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        return Err(StackBranchError::Internal(format!(
-                            "lookup table '{}': {err}",
-                            spec.resource
-                        )));
-                    }
-                };
-                let shard = self
-                    .branch_router
-                    .router()
-                    .shard_for_key_healthy(&schema.id.0.to_be_bytes())
-                    .map_err(|e| StackBranchError::Internal(format!("table shard: {e}")))?;
-                Ok(ResolvedMember {
-                    shard_id: shard.shard_id,
-                    resource_id: format!("table:{}", schema.id.0),
-                })
-            }
-            other => Err(StackBranchError::UnsupportedService(other)),
-        }
     }
 }
 

@@ -2,6 +2,7 @@
 //! Stack Branch Registry (`_gamja.branch.stacks`), point-in-time create/delete saga,
 //! and periodic lease-expiry reconciliation for requests admitted by trusted peers.
 
+mod cut;
 mod registry;
 mod saga;
 #[cfg(test)]

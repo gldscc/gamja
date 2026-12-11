@@ -545,6 +545,7 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
 fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Result<()> {
     use contracts::{
         block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+        branch::{AsOfPoint, BranchId},
         replication::ReplicaGroupId,
         routing::{OwnerEpoch, ShardId},
         storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
@@ -654,6 +655,8 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
     let group = grp_id(14);
     let cluster_slab = make_cluster_slab(&dir.path().join("cluster-k4-slab"))?;
 
+    const COW_CUT_MS: u64 = 1_000;
+
     let kv_namespaces: [&[u8]; 7] = [
         b"\x82tbl/k4/",
         b"\x82br/k4/",
@@ -739,6 +742,20 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
                 b"meta",
             )?;
 
+            // Materialize the base on both replicas before recording the replicated cut.
+            p_shard.owner.runtime().read_fence()?;
+            p_shard.owner.runtime().settle_all_pending_objects()?;
+            f_shard.owner.runtime().settle_all_pending_objects()?;
+            p_shard.branch_store().record_timestamp(COW_CUT_MS)?;
+            let overwritten_payload = format!("k4-cow-shard-{s}");
+            p_shard.owner.user_objects().put_object_bytes(
+                ds,
+                "item",
+                overwritten_payload.as_bytes(),
+                ObjectCondition::Any,
+                b"meta-cow",
+            )?;
+
             let blk_shard = ShardId(10 + s);
             let vol = VolumeId([s as u8 + 1; 16]);
             let epoch = OwnerEpoch(1);
@@ -782,7 +799,11 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
                 .owner
                 .runtime()
                 .copy_object(ds, "item", &mut got_obj)?;
-            assert_eq!(got_obj, obj_payload, "follower shard {s} object mismatch");
+            assert_eq!(
+                got_obj,
+                overwritten_payload.as_bytes(),
+                "follower shard {s} object mismatch"
+            );
 
             let mut got_blk = vec![0u8; SECTOR_BYTES];
             let f_blk = f_shard.block_owner(blk_shard);
@@ -799,7 +820,7 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
         }
 
         let (_, final_order) = coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
-        assert_eq!(final_order, 12);
+        assert_eq!(final_order, 20);
         for w in workers {
             w.shutdown()?;
         }
@@ -836,7 +857,7 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
                     .copy_object(ds, "item", &mut got_obj)?;
                 assert_eq!(
                     got_obj,
-                    format!("k4-obj-shard-{s}").as_bytes(),
+                    format!("k4-cow-shard-{s}").as_bytes(),
                     "{label} shard {s} object lost across restart"
                 );
                 for (ns_idx, prefix) in kv_namespaces.iter().enumerate() {
@@ -862,6 +883,32 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
         for s in 0..4u32 {
             let new_shard = new_p.router.shard_by_id(s).expect("new primary shard");
             let old_shard = old_p.router.shard_by_id(s).expect("old primary shard");
+
+            let runtime = new_shard.owner.runtime();
+            runtime.settle_all_pending_objects()?;
+            let ds = DatasetId(100 + u64::from(s));
+            let mut body = Vec::new();
+            runtime.copy_object(ds, "item", &mut body)?;
+            assert_eq!(body, format!("k4-cow-shard-{s}").as_bytes());
+
+            let historical = new_shard
+                .branch_store()
+                .open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(COW_CUT_MS)))?;
+            let key = contracts::branch_cow::branch_obj_key(ds, "item")?;
+            let bytes = historical
+                .get(&key)?
+                .expect("COW pre-image survived promotion");
+            let (receipt, _) =
+                pool::branch::keys::decode_receipt_payload(&bytes)?.expect("COW blob receipt");
+            body.clear();
+            contracts::BlobPort::read_range(
+                runtime.pool().blob().as_ref(),
+                &receipt,
+                0,
+                receipt.logical_bytes,
+                &mut body,
+            )?;
+            assert_eq!(body, format!("k4-obj-shard-{s}").as_bytes());
 
             // Old Primary is now fenced across ALL 4 shards.
             let stale_key = pref_key(b"\x82rdb/stale/", &s.to_string());

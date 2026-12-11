@@ -315,13 +315,12 @@ fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<(
 }
 
 #[test]
-fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted()
--> model::Result<()> {
+fn online_gc_retains_timestamp_history_after_the_last_branch_is_deleted() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("gc-pin.img");
     let (base_payload, branch_payload) = (pattern_bytes(160_000, 701), pattern_bytes(160_000, 702));
     let branch_id = BranchId::parse("gc-pin-branch")?;
-    let (base_receipt, branch_receipt);
+    let (base_receipt, branch_receipt, cut);
     {
         let pool = Pool::create_image(&img, 768 << 20, Limits::default())?;
         let objects = pool.user_objects();
@@ -342,13 +341,13 @@ fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted
         pool.raw_store().seal_active_data_segments()?;
 
         let branches = BranchStore::new(pool.raw_store());
+        cut = branches.record_timestamp(1_000)?;
         create_branch(
             &branches,
             &branch_id,
             None,
             BranchScope::Bucket("b1".into()),
         )?;
-        objects.delete_object(DatasetId(1), "base-obj", ObjectCondition::Any)?;
 
         branch_receipt = pool.blob().prepare(
             DatasetId(1),
@@ -396,18 +395,27 @@ fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted
         branches.get_branch(&branch_id),
         Err(model::Error::NotFound)
     ));
+    pool.user_objects().put_object_bytes(
+        DatasetId(1),
+        "base-obj",
+        b"overwritten",
+        ObjectCondition::Any,
+        &[],
+    )?;
     let rep = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
         .run_once(OnlineGcRequest::default())?;
     assert!(rep.ran);
-    assert!(matches!(
-        pool.blob().read_range(
-            &base_receipt,
-            0,
-            base_receipt.logical_bytes,
-            &mut Vec::new()
-        ),
-        Err(model::Error::NotFound)
-    ));
+    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 0);
+    assert_eq!(branches.resolve_as_of(AsOfPoint::TimestampMs(1_000))?, cut);
+    let historical = branches.open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(1_000)))?;
+    let object_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "base-obj")?;
+    let previous = historical.get(&object_key)?.expect("historical object row");
+    let (receipt, _) = super::keys::decode_receipt_payload(&previous)?.expect("historical receipt");
+    assert_eq!(receipt, base_receipt);
+    let mut historical_body = Vec::new();
+    pool.blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut historical_body)?;
+    assert_eq!(historical_body, base_payload);
     assert!(matches!(
         pool.blob().read_range(
             &branch_receipt,

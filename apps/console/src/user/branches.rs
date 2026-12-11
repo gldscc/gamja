@@ -82,16 +82,41 @@ impl UserOpsService {
         if parsed.is_main() {
             return Ok(());
         }
+        self.authorize_branch_id(auth, &parsed, branch_act::GET_BRANCH, false)
+            .await
+    }
+
+    async fn authorize_branch_id(
+        &self,
+        auth: &UserHttpAuth,
+        id: &BranchId,
+        action: &str,
+        write: bool,
+    ) -> ApiResult<()> {
         let (region, account) = self.resolve_branch_auth_scope(auth).await?;
         self.require_authz(
             auth,
-            branch_act::GET_BRANCH,
-            &stack_arn(&region, &account, parsed.as_str()),
+            action,
+            &stack_arn(&region, &account, id.as_str()),
             "branch access denied by IAM policy",
         )
         .await?;
-        let branch = self.catalogs.branches.get_branch(&parsed)?;
-        self.authorize_branch_scope(auth, &branch.scope, false)
+        let branch = self.catalogs.branches.get_branch(id)?;
+        self.authorize_persisted_branch_scope(auth, &branch, &account, write)
+            .await
+    }
+
+    async fn authorize_persisted_branch_scope(
+        &self,
+        auth: &UserHttpAuth,
+        branch: &BranchRef,
+        account: &str,
+        write: bool,
+    ) -> ApiResult<()> {
+        if branch_owner(&branch.branch_id, &branch.scope)? != account {
+            return Err(UserApiError::Forbidden("cross-tenant branch access denied"));
+        }
+        self.authorize_branch_scope(auth, &branch.scope, write)
             .await
     }
 
@@ -185,18 +210,18 @@ impl UserOpsService {
         let branches = self.catalogs.branches.list_branches(scope)?;
         let mut out = Vec::new();
         for branch in branches {
-            let branch_allowed = self
+            if !self
                 .authorize_authz(
                     auth,
                     branch_act::GET_BRANCH,
                     &stack_arn(&region, &account, branch.branch_id.as_str()),
                 )
-                .await?;
-            if !branch_allowed {
+                .await?
+            {
                 continue;
             }
             match self
-                .authorize_branch_scope(auth, &branch.scope, false)
+                .authorize_persisted_branch_scope(auth, &branch, &account, false)
                 .await
             {
                 Ok(()) => out.push(branch),
@@ -214,6 +239,11 @@ impl UserOpsService {
     ) -> ApiResult<BranchRef> {
         req.validate()?;
         let (region, account) = self.resolve_branch_auth_scope(auth).await?;
+        if branch_owner(&req.branch_id, &req.scope)? != account {
+            return Err(UserApiError::Forbidden(
+                "cross-tenant branch creation denied",
+            ));
+        }
         self.require_authz(
             auth,
             branch_act::CREATE_BRANCH,
@@ -225,15 +255,7 @@ impl UserOpsService {
         if let Some(parent) = &req.parent_branch
             && !parent.is_main()
         {
-            self.require_authz(
-                auth,
-                branch_act::GET_BRANCH,
-                &stack_arn(&region, &account, parent.as_str()),
-                "parent branch access denied by IAM policy",
-            )
-            .await?;
-            let parent_ref = self.catalogs.branches.get_branch(parent)?;
-            self.authorize_branch_scope(auth, &parent_ref.scope, false)
+            self.authorize_branch_id(auth, parent, branch_act::GET_BRANCH, false)
                 .await?;
         }
         Ok(self.catalogs.branches.create_branch(&req)?)
@@ -245,18 +267,9 @@ impl UserOpsService {
         req: &DiffBranchReq,
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {
-                self.require_authz(
-                    auth,
-                    branch_act::DIFF_BRANCH,
-                    &stack_arn(&region, &account, id.as_str()),
-                    "branch diff denied by IAM policy",
-                )
-                .await?;
-                let branch = self.catalogs.branches.get_branch(id)?;
-                self.authorize_branch_scope(auth, &branch.scope, false)
+                self.authorize_branch_id(auth, id, branch_act::DIFF_BRANCH, false)
                     .await?;
             }
         }
@@ -269,26 +282,11 @@ impl UserOpsService {
         req: MergeBranchReq,
     ) -> ApiResult<MergeReport> {
         req.validate()?;
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
-        self.require_authz(
-            auth,
-            branch_act::MERGE_BRANCH,
-            &stack_arn(&region, &account, req.source_branch.as_str()),
-            "branch merge denied by IAM policy",
-        )
-        .await?;
-        let src = self.catalogs.branches.get_branch(&req.source_branch)?;
-        self.authorize_branch_scope(auth, &src.scope, true).await?;
-        if !req.target_branch.is_main() {
-            self.require_authz(
-                auth,
-                branch_act::MERGE_BRANCH,
-                &stack_arn(&region, &account, req.target_branch.as_str()),
-                "target branch merge denied by IAM policy",
-            )
+        self.authorize_branch_id(auth, &req.source_branch, branch_act::MERGE_BRANCH, true)
             .await?;
-            let dst = self.catalogs.branches.get_branch(&req.target_branch)?;
-            self.authorize_branch_scope(auth, &dst.scope, true).await?;
+        if !req.target_branch.is_main() {
+            self.authorize_branch_id(auth, &req.target_branch, branch_act::MERGE_BRANCH, true)
+                .await?;
         }
         Ok(self.catalogs.branches.merge_branch(&req)?)
     }
@@ -299,16 +297,7 @@ impl UserOpsService {
         req: &DeleteBranchReq,
     ) -> ApiResult<()> {
         req.validate()?;
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
-        self.require_authz(
-            auth,
-            branch_act::DELETE_BRANCH,
-            &stack_arn(&region, &account, req.branch_id.as_str()),
-            "branch delete denied by IAM policy",
-        )
-        .await?;
-        let branch = self.catalogs.branches.get_branch(&req.branch_id)?;
-        self.authorize_branch_scope(auth, &branch.scope, true)
+        self.authorize_branch_id(auth, &req.branch_id, branch_act::DELETE_BRANCH, true)
             .await?;
         Ok(self.catalogs.branches.delete_branch(req)?)
     }
@@ -324,4 +313,17 @@ impl UserOpsService {
         .await?;
         Ok(self.catalogs.branches.resolve_as_of(pt)?)
     }
+}
+
+/// Per-resource branches have no separate owner field. Only IDs in the authenticated account's
+/// namespace are eligible for user operations. Stack member IDs use the reserved `stk/` prefix.
+fn branch_owner<'a>(id: &'a BranchId, scope: &'a BranchScope) -> ApiResult<&'a str> {
+    if let BranchScope::Namespace(namespace) = scope {
+        return Ok(namespace);
+    }
+    id.as_str()
+        .split_once('/')
+        .filter(|(owner, name)| !owner.is_empty() && *owner != "stk" && !name.is_empty())
+        .map(|(owner, _)| owner)
+        .ok_or(UserApiError::Forbidden("branch has no tenant-scoped ID"))
 }

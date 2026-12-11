@@ -456,6 +456,10 @@ pub(crate) mod tests {
                 AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
                 MergeBranchReq, MergeStrategy,
             },
+            unified_view::{
+                CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
+                ProjectionRbacScope, ProjectionSource,
+            },
         };
         use std::collections::BTreeMap;
 
@@ -511,13 +515,14 @@ pub(crate) mod tests {
                 {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
             ]}"#,
         );
-        // Tenant B is strictly scoped to `tenant-b` namespace and `tenant-b/*` branch names.
+        // Tenant B can address any branch name in its own ARN namespace.
         make_tenant_role(
             "tenant-b",
             "dev-b",
             r#"{"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":"branch:ListBranches","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-b:stack/tenant-b/*"},
+                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
+                {"Effect":"Allow","Action":"storage:ProjectionManage","Resource":"arn:gamja:storage:::projection/*"},
                 {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
             ]}"#,
         );
@@ -615,6 +620,65 @@ pub(crate) mod tests {
         )
         .await
         .expect("tenant-b must create its own branch");
+
+        // The legacy ID predates tenant-scoped creation. Access to the shared bucket and
+        // a wildcard branch grant in tenant B's ARN namespace cannot establish its owner.
+        let legacy = BranchId::parse("legacy-shared").unwrap();
+        ops.catalogs
+            .branches
+            .create_branch(&CreateBranchReq {
+                branch_id: legacy.clone(),
+                parent_branch: None,
+                scope: BranchScope::Bucket("shared-bucket".into()),
+                as_of: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            ops.validate_user_branch_selector(&tenant_b, Some(legacy.as_str()))
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        let attach = CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: ProjectionId::parse("legacy-attach").unwrap(),
+            export_path: "/legacy-attach".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "shared-bucket".into(),
+                prefix: String::new(),
+            },
+            mode: ProjectionMode::CowBranchOverlay {
+                branch_id: legacy.clone(),
+            },
+            rbac: ProjectionRbacScope {
+                owner_principal: "bob".into(),
+                allowed_principals: Vec::new(),
+                allow_read_roles: Vec::new(),
+                allow_write_roles: Vec::new(),
+                read_only_for_non_owners: true,
+            },
+            entries: Vec::new(),
+        });
+        assert!(matches!(
+            ops.user_create_projection(&tenant_b, attach, false).await,
+            Err(UserApiError::Forbidden("branch has no tenant-scoped ID"))
+        ));
+        assert!(matches!(
+            ops.user_delete_branch(&tenant_b, &DeleteBranchReq { branch_id: legacy })
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ops.user_create_branch(
+                &tenant_b,
+                CreateBranchReq {
+                    branch_id: BranchId::parse("tenant-a/forged").unwrap(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("shared-bucket".into()),
+                    as_of: None,
+                }
+            )
+            .await,
+            Err(UserApiError::Forbidden(_))
+        ));
 
         // 1. Selector validation: Tenant B MUST be denied on Tenant A's branch even though both can access `shared-bucket`.
         assert!(matches!(

@@ -149,19 +149,9 @@ impl UserOpsService {
         self.authorize_projection_source(auth, &req.spec.source, is_write)
             .await?;
 
-        if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode
-            && self.catalogs.branches.get_branch(branch_id).is_ok()
-            && !self
-                .authorize_authz(
-                    auth,
-                    contracts::iam_actions::branch::GET_BRANCH,
-                    &contracts::branch_stack::stack_arn("us-east-1", "root", branch_id.as_str()),
-                )
-                .await?
-        {
-            return Err(UserApiError::Forbidden(
-                "cross-tenant projection overlay branch denied",
-            ));
+        if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode {
+            self.validate_user_branch_selector(auth, Some(branch_id.as_str()))
+                .await?;
         }
 
         Ok(self.catalogs.projections.create_projection(&req)?)

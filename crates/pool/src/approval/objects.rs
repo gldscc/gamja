@@ -71,33 +71,6 @@ impl SharedObjects {
         Ok(false)
     }
 
-    fn put_direct_native(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        body: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<model::PutOutcome> {
-        self.runtime.require_writable()?;
-        let footprint = self.runtime.object_footprint(dataset, key)?;
-        let _barrier = self.runtime.enter_barrier(footprint)?;
-        self.runtime.settle_pending(|| {
-            self.runtime
-                .bound
-                .shared
-                .objects
-                .has_pending_key(dataset, key)
-        })?;
-        let publisher = crate::objects::SmallObjects::new(
-            self.runtime.bound.pool.objects.clone(),
-            self.runtime.bound.pool.metadata.clone(),
-            self.runtime.bound.pool.blob.clone(),
-            crate::blob::MAX_SMALL_BYTES,
-        );
-        publisher.put_object(dataset, key, &mut Cursor::new(body), condition, metadata)
-    }
-
     fn put_approved(
         &self,
         dataset: DatasetId,
@@ -106,12 +79,6 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
-        // When any COW branch pin, stack snapshot anchor, or as_of timestamp anchor is active
-        // on this shard, bypass the uncheckpointed approval journal so the object mutation and
-        // its `\x82branch_hist/` pre-image commit atomically in `MetadataStore`.
-        if self.branch_cow_active()? {
-            return self.put_direct_native(dataset, key, &body, condition, metadata);
-        }
         for attempt in 0..3 {
             let completion = self
                 .runtime
@@ -125,7 +92,29 @@ impl SharedObjects {
                 )?
                 .submit(&body, || Ok(1))?;
             match completion.blocking_wait_object() {
-                Ok(object) => return Ok(object),
+                Ok(object) => {
+                    // The approval is already durable. Materialize its COW pre-image through
+                    // the normal checkpoint, which the follower can replay after promotion.
+                    self.branch_cow_active()
+                        .and_then(|active| {
+                            if active {
+                                self.runtime.settle_pending(|| {
+                                    self.runtime
+                                        .bound
+                                        .shared
+                                        .objects
+                                        .has_pending_key(dataset, key)
+                                })?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(|err| {
+                            Error::OutcomeUnknown(
+                                format!("approved PUT checkpoint failed: {err}").into(),
+                            )
+                        })?;
+                    return Ok(object);
+                }
                 Err(ref error) if attempt < 2 && crate::blob::gc::is_chunk_retired(error) => {
                     continue;
                 }

@@ -58,7 +58,8 @@ pub fn visit_branch_live_receipts(
 }
 
 /// Emit receipts owned by branch keyspaces only: `\x82br/` overlays always, and
-/// `\x82branch_hist/` / `\x82branch_ohist/` history while any branch pin is active.
+/// main history needed by active branch pins or retained timestamps, and overlay
+/// history while any branch pin is active.
 ///
 /// Pinned committed base stages are classified by [`crate::roots::visit_pinned_committed_stages`].
 pub(crate) fn visit_branch_owned_receipts(
@@ -66,10 +67,12 @@ pub(crate) fn visit_branch_owned_receipts(
     pinned: bool,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    visit_overlay_receipts(source, keys::OVERLAY, emit)?;
+    visit_overlay_receipts(source, keys::OVERLAY, None, emit)?;
+    if let Some(base) = branch::min_retained_history_generation(source)? {
+        visit_overlay_receipts(source, keys::HIST, Some(base), emit)?;
+    }
     if pinned {
-        visit_overlay_receipts(source, keys::HIST, emit)?;
-        visit_overlay_receipts(source, keys::OHIST, emit)?;
+        visit_overlay_receipts(source, keys::OHIST, None, emit)?;
     }
     Ok(())
 }
@@ -93,6 +96,7 @@ pub fn visit_branch_block_references(
 fn visit_overlay_receipts(
     source: &Snapshot,
     prefix: &[u8],
+    base: Option<u64>,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
     scan_prefix_paged(source, prefix).visit(|key, value| {
@@ -101,7 +105,13 @@ fn visit_overlay_receipts(
         };
         let user_key = match prefix {
             keys::OVERLAY => keys::decode_branch_overlay_key(key)?.1,
-            keys::HIST => keys::decode_branch_hist_key(key)?.0,
+            keys::HIST => {
+                let (user_key, generation) = keys::decode_branch_hist_key(key)?;
+                if base.is_some_and(|base| generation <= base) {
+                    return Ok(());
+                }
+                user_key
+            }
             keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
             _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
         };

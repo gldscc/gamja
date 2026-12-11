@@ -6,7 +6,7 @@ mod mutate;
 mod pin_cache;
 mod query;
 
-pub use anchor::{AnchorPhase, ShardSnapshotAnchor};
+pub use anchor::{AnchorPhase, ShardSnapshotAnchor, StackCutSample};
 pub(crate) use mutate::record_main_preimage;
 pub(crate) use mutate::record_main_preimage_ops;
 pub(crate) use pin_cache::{
