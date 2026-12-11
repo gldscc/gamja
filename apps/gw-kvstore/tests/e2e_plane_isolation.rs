@@ -34,7 +34,7 @@ use gateway_kit::{
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use kvstore::{KvEngine, PubSubBroker, PubSubConfig, RespValue};
+use kvstore::{KvEngine, PubSubBroker, PubSubConfig, RespValue, pubsub::PUBSUB_MAX_CLOCK_SKEW_MS};
 use model::time::{SystemClock, now_secs};
 use serde_json::{Value, json};
 use std::{
@@ -673,7 +673,7 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
     stack.sync_all_pods_authz();
 
     let host = format!("127.0.0.1:{}", stack.pod_a.resp_addr().port());
-    let token = generate_kvstore_auth_token(&PresignTokenParams {
+    let auth = PresignTokenParams {
         host_port: &host,
         region: "us-east-1",
         service: "kvstore",
@@ -683,12 +683,34 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
         session_token: None,
         epoch_secs: now_secs(),
         expires_secs: 600,
-    });
+    };
+    let token = generate_kvstore_auth_token(&auth);
     let mut resp_client = stack.connect_pod_a_tls().await;
     assert_eq!(
         resp_client.cmd(&["AUTH", "u", &token]).await,
         RespValue::ok()
     );
+
+    let channel = "publish-worker-isolation";
+    let remote_host = format!("127.0.0.1:{}", stack.pod_b.resp_addr().port());
+    let remote_token = generate_kvstore_auth_token(&PresignTokenParams {
+        host_port: &remote_host,
+        ..auth
+    });
+    let mut local_sub = stack.connect_pod_a_tls().await;
+    let mut remote_sub = stack.connect_pod_b_edge_mtls().await;
+    for (subscriber, token) in [(&mut local_sub, &token), (&mut remote_sub, &remote_token)] {
+        assert_eq!(subscriber.cmd(&["AUTH", "u", token]).await, RespValue::ok());
+        // SUBSCRIBE acknowledges only after the stripe's baseline scan completes.
+        assert_eq!(
+            subscriber.cmd(&["SUBSCRIBE", channel]).await,
+            RespValue::Array(vec![
+                RespValue::bulk("subscribe"),
+                RespValue::bulk(channel),
+                RespValue::integer(1),
+            ])
+        );
+    }
 
     let executors = Arc::clone(stack.pod_a.executors());
     assert_eq!(executors.control_workers(), 1);
@@ -776,7 +798,14 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
             RespValue::Integer(_)
         ));
 
-        // Release Data workers and verify queued Data work and live Data commands complete.
+        // Plane admission is available, but all Data workers remain blocked.
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(3),
+            resp_client.cmd(&["PUBLISH", channel, "rejected"]),
+        )
+        .await;
+
+        // Release the workers even if PUBLISH failed to return before the deadline.
         tokio::task::spawn_blocking({
             let release = Arc::clone(&dp_release);
             move || release.wait()
@@ -787,6 +816,32 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
             h.await.unwrap();
         }
         assert_eq!(dp_queued.await.unwrap(), "queued-dp");
+        assert_eq!(
+            rejected.expect("PUBLISH must return while Data workers are occupied"),
+            RespValue::error("TRYAGAIN pubsub fanout workers are busy")
+        );
+
+        let window = Duration::from_millis(PUBSUB_MAX_CLOCK_SKEW_MS);
+        tokio::time::timeout(window, async {
+            assert_eq!(
+                resp_client
+                    .cmd(&["PUBLISH", channel, "after-release"])
+                    .await,
+                RespValue::integer(1)
+            );
+            let expected = Some(RespValue::Array(vec![
+                RespValue::bulk("message"),
+                RespValue::bulk(channel),
+                RespValue::bulk("after-release"),
+            ]));
+            // A leaked message from the rejected publish would precede this one.
+            assert_eq!(local_sub.read_frame().await, expected);
+            assert_eq!(remote_sub.read_frame().await, expected);
+        })
+        .await
+        .expect("both active subscribers must receive the retry within the fan-out window");
+        drop(local_sub);
+        drop(remote_sub);
     }
 
     // -------------------------------------------------------------------------

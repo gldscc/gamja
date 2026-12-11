@@ -11,6 +11,7 @@ use model::Result;
 use std::{fmt, sync::Arc};
 use tokio::{
     runtime::{Builder, Runtime},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 
@@ -64,6 +65,20 @@ impl BlockingPool {
             result
         }))
     }
+
+    async fn run<T, F>(self: &Arc<Self>, f: F) -> std::result::Result<T, ExecutorError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.spawn(f)?.await.map_err(|error| {
+            if error.is_panic() {
+                ExecutorError::Panicked
+            } else {
+                ExecutorError::Closed
+            }
+        })
+    }
 }
 
 impl Drop for BlockingPool {
@@ -78,6 +93,28 @@ impl Drop for BlockingPool {
 pub struct PlaneExecutors {
     control: Arc<BlockingPool>,
     data: Arc<BlockingPool>,
+    data_slots: Arc<Semaphore>,
+}
+
+/// Capacity for one blocking Data job, held through completion of the job.
+pub(crate) struct DataWorkerReservation<'a> {
+    pool: &'a Arc<BlockingPool>,
+    slot: OwnedSemaphorePermit,
+}
+
+impl DataWorkerReservation<'_> {
+    pub(crate) async fn run<T, F>(self, f: F) -> std::result::Result<T, ExecutorError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let Self { pool, slot } = self;
+        pool.run(move || {
+            let _slot = slot;
+            f()
+        })
+        .await
+    }
 }
 
 impl PlaneExecutors {
@@ -90,7 +127,11 @@ impl PlaneExecutors {
         let data_workers = max_blocking_workers.saturating_sub(control_workers).max(1);
         let control = BlockingPool::new("cp", control_workers)?;
         let data = BlockingPool::new("dp", data_workers)?;
-        Ok(Arc::new(Self { control, data }))
+        Ok(Arc::new(Self {
+            control,
+            data,
+            data_slots: Arc::new(Semaphore::new(data_workers)),
+        }))
     }
 
     #[must_use]
@@ -103,11 +144,13 @@ impl PlaneExecutors {
         self.data.workers
     }
 
-    fn pool_for(&self, class: PlaneClass) -> &Arc<BlockingPool> {
-        match class {
-            PlaneClass::Control => &self.control,
-            PlaneClass::Data => &self.data,
-        }
+    /// Reserve immediate Data worker capacity before starting time-sensitive work.
+    pub(crate) fn try_reserve_data_worker(&self) -> Option<DataWorkerReservation<'_>> {
+        let slot = Arc::clone(&self.data_slots).try_acquire_owned().ok()?;
+        Some(DataWorkerReservation {
+            pool: &self.data,
+            slot,
+        })
     }
 
     /// Execute a blocking closure on the dedicated worker pool for `class`.
@@ -116,20 +159,29 @@ impl PlaneExecutors {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.pool_for(class).spawn(f)?.await.map_err(|error| {
-            if error.is_panic() {
-                ExecutorError::Panicked
-            } else {
-                ExecutorError::Closed
+        match class {
+            PlaneClass::Control => self.control.run(f).await,
+            PlaneClass::Data => {
+                // Queue before submission so engine work cannot occupy a reserved slot.
+                let slot = Arc::clone(&self.data_slots)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ExecutorError::Closed)?;
+                DataWorkerReservation {
+                    pool: &self.data,
+                    slot,
+                }
+                .run(f)
+                .await
             }
-        })
+        }
     }
 
     /// Execute a blocking closure on the dedicated worker pool for `class` while owning
     /// `permit` inside the worker closure until `f` actually completes.
     ///
-    /// If the awaiting async future is dropped or cancelled mid-flight, `permit` remains
-    /// held by the worker thread until `f` finishes (or unwinds), preventing premature
+    /// Once submitted, the worker holds `permit` until `f` finishes (or unwinds) even
+    /// if the awaiting async future is dropped or cancelled, preventing premature
     /// release during graceful drain.
     pub async fn run_with_permit<P, T, F>(
         &self,
@@ -189,6 +241,7 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(exec.try_reserve_data_worker().is_none());
         let dp_queued = tokio::spawn({
             let ex = Arc::clone(&exec);
             async move { ex.run(PlaneClass::Data, || 42usize).await.unwrap() }
@@ -215,6 +268,8 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(dp_queued.await.unwrap(), 42);
+        let reserved = exec.try_reserve_data_worker().unwrap();
+        assert_eq!(reserved.run(|| "reserved-dp").await.unwrap(), "reserved-dp");
 
         // Now occupy every Control worker with real blocking work plus an extra queued Control job.
         let cp_entered = Arc::new(Barrier::new(exec.control_workers() + 1));
@@ -270,7 +325,7 @@ mod tests {
     #[tokio::test]
     async fn queued_work_completes_after_last_executor_owner_is_dropped() {
         let exec = PlaneExecutors::new(1).unwrap();
-        let pool = exec.pool_for(PlaneClass::Control);
+        let pool = &exec.control;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let running = pool

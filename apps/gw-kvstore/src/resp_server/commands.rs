@@ -232,6 +232,12 @@ pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit:
         ));
         return;
     }
+    // The broker stamps the row and delivers locally during preparation.
+    // Reserve worker capacity first so the write cannot queue behind engine work.
+    let Some(worker) = conn.server.executors.try_reserve_data_worker() else {
+        conn.push_frame(&RespValue::error("TRYAGAIN pubsub fanout workers are busy"));
+        return;
+    };
     let scope = PubSubScope::new(&conn.session.namespace, &conn.session.cluster);
     let persist = match conn
         .server
@@ -241,17 +247,19 @@ pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit:
     {
         Ok(persist) => persist,
         Err(err) => {
+            drop(worker);
             conn.push_frame(&err);
             return;
         }
     };
-    let reply = match conn
-        .server
-        .executors
-        .run_with_permit(permit.class(), permit, persist)
+    let reply = match worker
+        .run(move || {
+            let _permit = permit;
+            persist()
+        })
         .await
     {
-        Ok((result, _permit)) => result.map_or_else(|err| err, RespValue::integer),
+        Ok(result) => result.map_or_else(|err| err, RespValue::integer),
         Err(_) => RespValue::error("ERR pubsub fanout worker failed"),
     };
     conn.push_frame(&reply);
