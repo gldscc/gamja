@@ -1,0 +1,1270 @@
+{
+  "$defs": {
+    "ApiVersion": {
+      "enum": [
+        "stack.gamja.io/v1alpha1"
+      ],
+      "type": "string"
+    },
+    "AttributeType": {
+      "enum": [
+        "S",
+        "N",
+        "B"
+      ],
+      "type": "string"
+    },
+    "AutoIndexSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BucketSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "autoIndex": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoIndexSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyDocument"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CodeSource": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bucket": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "bucket",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sha256"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DeletionPolicy": {
+      "enum": [
+        "retain",
+        "delete"
+      ],
+      "type": "string"
+    },
+    "DistanceMetric": {
+      "enum": [
+        "l2",
+        "cosine",
+        "dot"
+      ],
+      "type": "string"
+    },
+    "FunctionSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "code": {
+          "$ref": "#/$defs/CodeSource"
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "handler": {
+          "type": "string"
+        },
+        "memoryMb": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "secrets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "type": "object"
+        },
+        "timeoutS": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "runtime",
+        "handler",
+        "code"
+      ],
+      "type": "object"
+    },
+    "GlobalSecondaryIndex": {
+      "additionalProperties": false,
+      "properties": {
+        "keySchema": {
+          "$ref": "#/$defs/KeySchema"
+        },
+        "name": {
+          "type": "string"
+        },
+        "projection": {
+          "$ref": "#/$defs/Projection"
+        }
+      },
+      "required": [
+        "name",
+        "keySchema",
+        "projection"
+      ],
+      "type": "object"
+    },
+    "IamSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "policies": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PolicyDocument"
+          },
+          "type": "object"
+        },
+        "roles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RoleSpec"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "KeyAttribute": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/AttributeType"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "type": "object"
+    },
+    "KeySchema": {
+      "additionalProperties": false,
+      "properties": {
+        "partitionKey": {
+          "$ref": "#/$defs/KeyAttribute"
+        },
+        "sortKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyAttribute"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "partitionKey"
+      ],
+      "type": "object"
+    },
+    "KvClusterSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "engine": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "tags": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "tls": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "engine"
+      ],
+      "type": "object"
+    },
+    "LocalSecondaryIndex": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "projection": {
+          "$ref": "#/$defs/Projection"
+        },
+        "sortKey": {
+          "$ref": "#/$defs/KeyAttribute"
+        }
+      },
+      "required": [
+        "name",
+        "sortKey",
+        "projection"
+      ],
+      "type": "object"
+    },
+    "MultiVectorIndexSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "type": "string"
+        },
+        "compression": {
+          "$ref": "#/$defs/QuantizationKind"
+        },
+        "dimensions": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metric": {
+          "$ref": "#/$defs/DistanceMetric"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "attribute",
+        "dimensions",
+        "metric",
+        "compression"
+      ],
+      "type": "object"
+    },
+    "OnBranch": {
+      "enum": [
+        "deploy",
+        "skip"
+      ],
+      "type": "string"
+    },
+    "OutputsSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "appRole": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exportSecrets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "PayloadFieldType": {
+      "enum": [
+        "keyword",
+        "numeric",
+        "bool",
+        "tagSet"
+      ],
+      "type": "string"
+    },
+    "PayloadIndexSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "type": "string"
+        },
+        "fieldType": {
+          "$ref": "#/$defs/PayloadFieldType"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "attribute",
+        "fieldType"
+      ],
+      "type": "object"
+    },
+    "PlatformService": {
+      "enum": [
+        "idp",
+        "vault",
+        "auth",
+        "s3",
+        "nfs",
+        "registry",
+        "webdav",
+        "autorag",
+        "shield",
+        "autopilot",
+        "sqs",
+        "rdb",
+        "csi",
+        "console",
+        "function",
+        "kvstore",
+        "system"
+      ],
+      "type": "string"
+    },
+    "PolicyDocument": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object"
+        }
+      ]
+    },
+    "Projection": {
+      "oneOf": [
+        {
+          "enum": [
+            "all",
+            "keysOnly"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "include": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "include"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProvisionedThroughput": {
+      "additionalProperties": false,
+      "properties": {
+        "readCapacityUnits": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "writeCapacityUnits": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "readCapacityUnits",
+        "writeCapacityUnits"
+      ],
+      "type": "object"
+    },
+    "QuantizationKind": {
+      "enum": [
+        "float32",
+        "float16",
+        "int8Scalar",
+        "raBitQ4"
+      ],
+      "type": "string"
+    },
+    "QueueSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "fifo": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        }
+      },
+      "type": "object"
+    },
+    "RdbDatabaseSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adminSecret": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "adopt": {
+          "type": "boolean"
+        },
+        "cluster": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "extensions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "roles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RdbRoleSpec"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "adminSecret"
+      ],
+      "type": "object"
+    },
+    "RdbRoleSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "login": {
+          "type": "boolean"
+        },
+        "memberOf": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RoleSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "maxSessionS": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "policies": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/Trust"
+        }
+      },
+      "required": [
+        "trust"
+      ],
+      "type": "object"
+    },
+    "SecretArn": {
+      "description": "A concrete Secrets Manager ARN, never a raw credential.",
+      "type": "string"
+    },
+    "SecretKeyRef": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "key"
+      ],
+      "type": "object"
+    },
+    "SecretRef": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "secretArn": {
+              "$ref": "#/$defs/SecretArn"
+            }
+          },
+          "required": [
+            "secretArn"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "secretKeyRef": {
+              "$ref": "#/$defs/SecretKeyRef"
+            }
+          },
+          "required": [
+            "secretKeyRef"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Only the operator may resolve Kubernetes references; neither variant\ncontains plaintext credential material."
+    },
+    "SparseIndexSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attribute": {
+          "type": "string"
+        },
+        "metric": {
+          "$ref": "#/$defs/SparseMetric"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tokenizer": {
+          "$ref": "#/$defs/SparseTokenizerMode"
+        }
+      },
+      "required": [
+        "name",
+        "attribute",
+        "metric",
+        "tokenizer"
+      ],
+      "type": "object"
+    },
+    "SparseMetric": {
+      "oneOf": [
+        {
+          "enum": [
+            "dotProduct"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bm25": {
+              "additionalProperties": false,
+              "properties": {
+                "bMillis": {
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "k1Millis": {
+                  "format": "uint16",
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "k1Millis",
+                "bMillis"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "bm25"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SparseTokenizerMode": {
+      "enum": [
+        "unicodeWordCjk2Gram",
+        "preTokenizedSparse"
+      ],
+      "type": "string"
+    },
+    "StartingPosition": {
+      "enum": [
+        "latest",
+        "trimHorizon"
+      ],
+      "type": "string"
+    },
+    "StreamViewType": {
+      "enum": [
+        "keysOnly",
+        "newImage",
+        "oldImage",
+        "newAndOldImages"
+      ],
+      "type": "string"
+    },
+    "TableOwnership": {
+      "oneOf": [
+        {
+          "enum": [
+            "user"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "platformManaged": {
+              "additionalProperties": false,
+              "properties": {
+                "service": {
+                  "$ref": "#/$defs/PlatformService"
+                }
+              },
+              "required": [
+                "service"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "platformManaged"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TableSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "createdAtMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "gsis": {
+          "items": {
+            "$ref": "#/$defs/GlobalSecondaryIndex"
+          },
+          "type": "array"
+        },
+        "incarnation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lsis": {
+          "items": {
+            "$ref": "#/$defs/LocalSecondaryIndex"
+          },
+          "type": "array"
+        },
+        "multiVectorIndexes": {
+          "items": {
+            "$ref": "#/$defs/MultiVectorIndexSpec"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "ownership": {
+          "$ref": "#/$defs/TableOwnership"
+        },
+        "partitionKey": {
+          "$ref": "#/$defs/KeyAttribute"
+        },
+        "payloadIndexes": {
+          "items": {
+            "$ref": "#/$defs/PayloadIndexSpec"
+          },
+          "type": "array"
+        },
+        "sortKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyAttribute"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sparseIndexes": {
+          "items": {
+            "$ref": "#/$defs/SparseIndexSpec"
+          },
+          "type": "array"
+        },
+        "stream": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StreamViewType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "throughput": {
+          "$ref": "#/$defs/ProvisionedThroughput"
+        },
+        "ttl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TtlSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vectorIndexes": {
+          "items": {
+            "$ref": "#/$defs/VectorIndexSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "partitionKey"
+      ],
+      "type": "object"
+    },
+    "TriggerSource": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "sqs": {
+              "additionalProperties": false,
+              "properties": {
+                "queue": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "queue"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "sqs"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "s3": {
+              "additionalProperties": false,
+              "properties": {
+                "bucket": {
+                  "type": "string"
+                },
+                "events": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "prefix": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "suffix": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "bucket",
+                "events"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "s3"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tableStream": {
+              "additionalProperties": false,
+              "properties": {
+                "startingPosition": {
+                  "$ref": "#/$defs/StartingPosition"
+                },
+                "table": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "table",
+                "startingPosition"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "tableStream"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "schedule": {
+              "additionalProperties": false,
+              "properties": {
+                "expression": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "schedule"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TriggerSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adopt": {
+          "type": "boolean"
+        },
+        "batchSize": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "deletionPolicy": {
+          "$ref": "#/$defs/DeletionPolicy"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "function": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onBranch": {
+          "$ref": "#/$defs/OnBranch"
+        },
+        "onFailure": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/TriggerSource"
+        }
+      },
+      "required": [
+        "function",
+        "source"
+      ],
+      "type": "object"
+    },
+    "Trust": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kubernetesServiceAccount": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "namespace": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "namespace",
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "kubernetesServiceAccount"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "principal": {
+              "additionalProperties": false,
+              "properties": {
+                "arn": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "arn"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "principal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "document": {
+              "$ref": "#/$defs/PolicyDocument"
+            }
+          },
+          "required": [
+            "document"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TtlSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attrName": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "attrName",
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "VectorIndexSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "dimension": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metric": {
+          "$ref": "#/$defs/DistanceMetric"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nlist": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quantization": {
+          "$ref": "#/$defs/QuantizationKind"
+        },
+        "vectorAttr": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "vectorAttr",
+        "dimension",
+        "metric",
+        "quantization",
+        "nlist"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One wire form for gamja.toml and the Kubernetes CRD spec.",
+  "properties": {
+    "account": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "apiVersion": {
+      "$ref": "#/$defs/ApiVersion"
+    },
+    "buckets": {
+      "additionalProperties": {
+        "$ref": "#/$defs/BucketSpec"
+      },
+      "type": "object"
+    },
+    "codeBucket": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "functions": {
+      "additionalProperties": {
+        "$ref": "#/$defs/FunctionSpec"
+      },
+      "type": "object"
+    },
+    "iam": {
+      "$ref": "#/$defs/IamSpec"
+    },
+    "kv": {
+      "additionalProperties": {
+        "$ref": "#/$defs/KvClusterSpec"
+      },
+      "type": "object"
+    },
+    "name": {
+      "type": "string"
+    },
+    "outputs": {
+      "$ref": "#/$defs/OutputsSpec"
+    },
+    "queues": {
+      "additionalProperties": {
+        "$ref": "#/$defs/QueueSpec"
+      },
+      "type": "object"
+    },
+    "rdb": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RdbDatabaseSpec"
+      },
+      "type": "object"
+    },
+    "roleArn": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tables": {
+      "additionalProperties": {
+        "$ref": "#/$defs/TableSpec"
+      },
+      "type": "object"
+    },
+    "triggers": {
+      "additionalProperties": {
+        "$ref": "#/$defs/TriggerSpec"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "name"
+  ],
+  "title": "StackSpec",
+  "type": "object"
+}

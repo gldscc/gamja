@@ -121,6 +121,7 @@ check_forbidden gamja             direct table rdb vector s3 nfs registry webdav
 check_forbidden function          normal pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot gateway-kit id-vault
 check_forbidden kvstore           normal pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot gateway-kit auth id-vault
 check_allowed_direct kvstore      model contracts bytes tokio thiserror serde serde_json
+check_allowed_direct stack        model contracts async-trait futures-util parking_lot regex schemars serde serde_json sha2 tokio toml
 check_forbidden pki               all    transport gateway-kit hyper quinn id-vault
 check_forbidden transport         all    gateway-kit id-vault rdb
 check_forbidden replication       all    pool branch rdb s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault

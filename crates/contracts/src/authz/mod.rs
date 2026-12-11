@@ -17,7 +17,7 @@ pub mod principal;
 pub mod quota;
 pub mod trace;
 pub mod vars;
-pub mod yaml;
+pub use crate::yaml;
 
 #[cfg(test)]
 mod arn_kind_tests;

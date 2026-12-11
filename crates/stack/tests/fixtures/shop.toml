@@ -1,0 +1,15 @@
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+[buckets.assets]
+autoIndex = { enabled = true }
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+stream = "newAndOldImages"
+[functions.ingest]
+runtime = "js"
+handler = "index.handler"
+code = { path = "./functions/ingest" }
+secrets = { DB_PASSWORD = { secretArn = "arn:gamja:secretsmanager:us-east-1:acme:secret:shop/db" } }
+[triggers.on-order]
+function = "ingest"
+source = { tableStream = { table = "orders", startingPosition = "latest" } }
