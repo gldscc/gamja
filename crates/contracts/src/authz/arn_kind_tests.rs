@@ -149,3 +149,20 @@ fn deny_prefix_overlap_is_partition_aware_and_fails_closed() {
         assert!(!overlaps(pattern, prefix), "{pattern} is provably disjoint");
     }
 }
+
+#[test]
+fn scheduler_resource_arn_validation() {
+    let valid = "arn:gamja:scheduler:us-east-1:team-a:schedule/nightly.v1";
+    assert_eq!(parse_arn(valid).unwrap().to_gamja_arn(), valid);
+    for resource in [
+        "nightly",
+        "schedule/",
+        "schedule/group/nightly",
+        "schedule/..",
+        "schedule/a:b",
+        "schedule/a b",
+    ] {
+        let arn = format!("arn:gamja:scheduler:us-east-1:team-a:{resource}");
+        assert!(parse_arn(&arn).is_err(), "{arn}");
+    }
+}

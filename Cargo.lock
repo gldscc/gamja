@@ -1546,6 +1546,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "http",
+ "jiff",
  "model",
  "parking_lot 0.13.0",
  "pki",
@@ -1660,6 +1661,7 @@ dependencies = [
  "contracts",
  "ed25519-dalek",
  "hmac",
+ "http",
  "jsonwebtoken",
  "model",
  "nfs-v4",
@@ -2913,6 +2915,7 @@ checksum = "26699905cc795a23e3949585cc7ba3ee8ade090872a27e4316304a777297894a"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",

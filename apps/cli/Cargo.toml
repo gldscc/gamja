@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 auth = { path = "../../crates/auth" }
+http.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
@@ -17,6 +18,7 @@ volume = { path = "../../crates/volume" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 zeroize.workspace = true
 zstd = { workspace = true, features = ["rust-backend"] }
 

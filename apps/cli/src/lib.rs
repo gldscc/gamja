@@ -20,6 +20,7 @@ mod command_spec;
 mod completions;
 mod context;
 mod diag;
+mod function_schedule;
 mod http_client;
 mod kvstore;
 mod lifecycle_cmd;
@@ -161,6 +162,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
 
     match spec.dispatch {
+        CommandDispatch::Local(LocalCommand::Function) => function_schedule::run(rest, format),
         CommandDispatch::Local(LocalCommand::Completions) => match rest {
             [shell] => completions::run(text(shell)?),
             _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),

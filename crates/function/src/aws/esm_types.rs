@@ -2,9 +2,9 @@
 
 use super::error::{FunctionError, FunctionResult};
 use crate::esm::record::{
-    EventSourceMappingRecord, FunctionResponseType, MAX_ESM_BATCH_SIZE,
+    EventSource, EventSourceMappingRecord, FunctionResponseType, MAX_ESM_BATCH_SIZE,
     MAX_ESM_BATCHING_WINDOW_SECS, MAX_ESM_MAX_CONCURRENCY, MIN_ESM_BATCH_SIZE,
-    MIN_ESM_MAX_CONCURRENCY, scoped_queue_arn,
+    MIN_ESM_MAX_CONCURRENCY, scoped_source_arn,
 };
 use contracts::authz::Arn;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,17 @@ pub struct CreateEventSourceMappingRequest {
     pub function_response_types: Option<Vec<FunctionResponseType>>,
     #[serde(default)]
     pub scaling_config: Option<ScalingConfig>,
+    pub schedule_expression: Option<String>,
+    pub schedule_expression_timezone: Option<String>,
+    #[serde(default, deserialize_with = "present_json")]
+    pub input: Option<serde_json::Value>,
+    pub flexible_time_window_minutes: Option<u32>,
+}
+
+fn present_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -69,6 +80,18 @@ pub struct EventSourceMappingConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling_config: Option<ScalingConfig>,
     pub event_source_mapping_arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_expression_timezone: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_json"
+    )]
+    pub input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flexible_time_window_minutes: Option<u32>,
 }
 
 impl EventSourceMappingConfiguration {
@@ -83,9 +106,23 @@ impl EventSourceMappingConfiguration {
         if target.region != region {
             return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
         }
+        let (event_source_arn, expression, timezone, input, window) = match record.source {
+            EventSource::Sqs => (source.to_aws_arn(), None, None, None, None),
+            EventSource::Schedule(schedule) => (
+                source.to_gamja_arn(),
+                Some(schedule.expression),
+                Some(schedule.timezone),
+                Some(schedule.input),
+                Some(schedule.flexible_time_window_minutes),
+            ),
+        };
         Ok(Self {
             uuid: record.uuid,
-            event_source_arn: source.to_aws_arn(),
+            event_source_arn,
+            schedule_expression: expression,
+            schedule_expression_timezone: timezone,
+            input,
+            flexible_time_window_minutes: window,
             function_arn: target.to_aws_arn(),
             batch_size: record.batch_size,
             maximum_batching_window_in_seconds: record.maximum_batching_window_in_seconds,
@@ -125,14 +162,13 @@ pub fn validate_esm_uuid(uuid: &str) -> FunctionResult<()> {
     Ok(())
 }
 
-/// Validate that `event_source_arn` is a canonical Gamja SQS queue ARN belonging to
-/// `(region, namespace)` and not an internal system queue.
-pub fn validate_sqs_event_source_arn(
+/// Validate and canonicalize a schedule or SQS source in the caller's scope.
+pub fn validate_event_source_arn(
     raw: &str,
     region: &str,
     namespace: &str,
 ) -> FunctionResult<String> {
-    Ok(scoped_queue_arn(raw, region, namespace)?.to_gamja_arn())
+    Ok(scoped_source_arn(raw, region, namespace)?.to_gamja_arn())
 }
 
 /// Validate `BatchSize`, `MaximumBatchingWindowInSeconds`, and `ScalingConfig.MaximumConcurrency`.

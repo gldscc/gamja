@@ -1,10 +1,11 @@
 //! Durable `_gamja.function.event_source_mappings` metadata and multi-replica lease store.
 #![forbid(unsafe_code)]
 
+mod schedule;
+
 use async_trait::async_trait;
 use contracts::{
     authz::{Partition, parse_arn},
-    sqs::canonical_queue_arn,
     table::{
         AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
         ReturnValues, TransactWriteAction, TransactWriteReq,
@@ -20,7 +21,8 @@ use super::{
 use crate::{
     FunctionError, FunctionResult,
     esm::record::{
-        EsmLease, EventSourceMappingRecord, EventSourceMappingState, LeasedEventSourceMapping,
+        EsmLease, EventSource, EventSourceMappingRecord, EventSourceMappingState,
+        LeasedEventSourceMapping, scoped_source_arn,
     },
     ports::{EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, Page},
 };
@@ -39,11 +41,11 @@ fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
     // claims and their transactional uniqueness even when a record's spelling changes.
     target.partition = Partition::Aws;
     target.service = target.aws_wire_service().to_owned();
-    Ok(format!(
-        "{}|{}",
-        source.to_aws_arn(),
-        target.canonical_string()
-    ))
+    let source_key = match record.source {
+        EventSource::Sqs => source.to_aws_arn(),
+        EventSource::Schedule(_) => source.to_gamja_arn(),
+    };
+    Ok(format!("{source_key}|{}", target.canonical_string()))
 }
 
 fn claim_owner_condition(owner_uuid: &str) -> ConditionExpr {
@@ -86,7 +88,7 @@ fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
 
 fn matches_filter(record: &EventSourceMappingRecord, query: &EsmListQuery<'_>) -> bool {
     if let Some(src) = query.event_source_arn
-        && !canonical_queue_arn(&record.event_source_arn).is_ok_and(|stored| stored == src)
+        && !parse_arn(&record.event_source_arn).is_ok_and(|stored| stored.to_gamja_arn() == src)
     {
         return false;
     }
@@ -217,9 +219,16 @@ impl PlatformFunctionMetadataStore {
         old.row.record.check_revision(expected_revision_id)?;
         // Preserve lease ownership across disable so a running batch finishes draining
         // and explicitly releases the lease before another owner can take over.
-        let item = self.esm_item(record, &old.lease)?;
+        let mut record = record.clone();
+        if let (EventSource::Schedule(current), EventSource::Schedule(next)) =
+            (&old.row.record.source, &mut record.source)
+        {
+            // A slot claim can advance row_etag without changing the API revision.
+            next.last_fired_ms = current.last_fired_ms;
+        }
+        let item = self.esm_item(&record, &old.lease)?;
         let old_pair = esm_pair_key(&old.row.record)?;
-        let new_pair = esm_pair_key(record)?;
+        let new_pair = esm_pair_key(&record)?;
         if old_pair != new_pair {
             if self.claim_exists(&record.namespace, &new_pair)? {
                 return Err(duplicate_esm_error(
@@ -250,7 +259,7 @@ impl PlatformFunctionMetadataStore {
                 ],
             };
             if retry_item_lock(|| self.client.tables().transact_write(&req))? {
-                return Ok(record.clone());
+                return Ok(record);
             }
             if self.claim_exists(&record.namespace, &new_pair)? {
                 return Err(duplicate_esm_error(
@@ -269,7 +278,7 @@ impl PlatformFunctionMetadataStore {
             return_values: ReturnValues::None,
         };
         if retry_item_lock(|| self.client.tables().put_item(&req))? {
-            Ok(record.clone())
+            Ok(record)
         } else {
             Err(FunctionError::PreconditionFailed(
                 "The Revision Id provided does not match the latest Revision Id".into(),
@@ -503,9 +512,13 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
         // Normalize filters once, independently of the stored record's spelling.
         let src = query
             .event_source_arn
-            .map(canonical_queue_arn)
-            .transpose()
-            .map_err(|_| FunctionError::invalid("Invalid EventSourceArn"))?;
+            .map(|raw| {
+                let arn =
+                    parse_arn(raw).map_err(|_| FunctionError::invalid("Invalid EventSourceArn"))?;
+                scoped_source_arn(raw, &arn.region, query.namespace)
+                    .map(|source| source.to_gamja_arn())
+            })
+            .transpose()?;
         let fn_arn = query
             .function_arn
             .map(|raw| parse_arn(raw).map(|arn| arn.to_gamja_arn()))

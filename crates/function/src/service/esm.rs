@@ -14,8 +14,8 @@ use crate::{
     },
     esm::record::{
         DEFAULT_ESM_BATCH_SIZE, ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_NO_RECORDS,
-        ESM_STATE_REASON_FUNCTION_DELETED, ESM_STATE_REASON_USER, EventSourceMappingRecord,
-        EventSourceMappingState,
+        ESM_STATE_REASON_FUNCTION_DELETED, ESM_STATE_REASON_USER, EventSource,
+        EventSourceMappingRecord, EventSourceMappingState, Schedule,
     },
     ports::{CodeBundleStore, EsmListQuery, FunctionMetadataStore, FunctionRuntime},
 };
@@ -38,8 +38,45 @@ where
         target: FunctionTarget,
         request: CreateEventSourceMappingRequest,
     ) -> FunctionResult<EventSourceMappingConfiguration> {
+        let now = now_ms();
+        let is_schedule = source_arn.starts_with("arn:gamja:scheduler:");
+        let source = if is_schedule {
+            if request.batch_size.is_some()
+                || request.maximum_batching_window_in_seconds.is_some()
+                || request.scaling_config.is_some()
+                || request.function_response_types.is_some()
+            {
+                return Err(FunctionError::invalid(
+                    "SQS batching and scaling options do not apply to schedules",
+                ));
+            }
+            EventSource::Schedule(Schedule::new(
+                request
+                    .schedule_expression
+                    .ok_or_else(|| FunctionError::invalid("ScheduleExpression is required"))?,
+                request.schedule_expression_timezone,
+                request.input,
+                request.flexible_time_window_minutes,
+                now,
+            )?)
+        } else {
+            if request.schedule_expression.is_some()
+                || request.schedule_expression_timezone.is_some()
+                || request.input.is_some()
+                || request.flexible_time_window_minutes.is_some()
+            {
+                return Err(FunctionError::invalid(
+                    "Schedule options require a schedule EventSourceArn",
+                ));
+            }
+            EventSource::Sqs
+        };
         let enabled = request.enabled.unwrap_or(true);
-        let batch_size = request.batch_size.unwrap_or(DEFAULT_ESM_BATCH_SIZE);
+        let batch_size = request.batch_size.unwrap_or(if is_schedule {
+            1
+        } else {
+            DEFAULT_ESM_BATCH_SIZE
+        });
         let batching_window = request.maximum_batching_window_in_seconds.unwrap_or(0);
         let max_concurrency = request
             .scaling_config
@@ -70,6 +107,7 @@ where
             uuid: crate::new_uuid_v4()?,
             namespace: ns.to_owned(),
             event_source_arn: source_arn,
+            source,
             function_name: target.name,
             qualifier: target.qualifier.map(|q| q.to_string()),
             function_arn: fn_arn,
@@ -81,7 +119,7 @@ where
             state,
             state_transition_reason: ESM_STATE_REASON_USER.to_owned(),
             last_processing_result: ESM_RESULT_NO_RECORDS.to_owned(),
-            last_modified_ms: now_ms(),
+            last_modified_ms: now,
             revision_id: crate::new_uuid_v4()?,
         };
         let saved = self.metadata.create_event_source_mapping(record).await?;
@@ -120,6 +158,16 @@ where
             let (source_arn, current_target) = current.parsed_arns()?;
             if current_target.region != self.region {
                 return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+            }
+            if matches!(current.source, EventSource::Schedule(_))
+                && (request.batch_size.is_some()
+                    || request.maximum_batching_window_in_seconds.is_some()
+                    || request.scaling_config.is_some()
+                    || request.function_response_types.is_some())
+            {
+                return Err(FunctionError::invalid(
+                    "SQS batching and scaling options do not apply to schedules",
+                ));
             }
             let enabled = request.enabled.unwrap_or(current.enabled);
             let batch_size = request.batch_size.unwrap_or(current.batch_size);
@@ -168,6 +216,7 @@ where
                 uuid: current.uuid.clone(),
                 namespace: current.namespace.clone(),
                 event_source_arn: source_arn.to_gamja_arn(),
+                source: current.source.clone(),
                 function_name,
                 qualifier,
                 function_arn: fn_arn,

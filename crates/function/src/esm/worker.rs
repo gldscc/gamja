@@ -7,7 +7,7 @@ use super::{
     supervisor::EsmSupervisorConfig,
 };
 use crate::{FunctionResult, ports::EventSourceMappingStore};
-use model::time::now_ms;
+use model::time::{Clock, now_ms};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -44,6 +44,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
     supervisor_cfg: EsmSupervisorConfig,
     cancel: CancellationToken,
     force_abort: CancellationToken,
+    clock: Arc<dyn Clock>,
 ) {
     let mut in_flight: JoinSet<PollOutcome> = JoinSet::new();
     let mut in_flight_write: Option<InFlightStatusWrite<'_>> = None;
@@ -65,7 +66,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
     while !cancel.is_cancelled() && !force_abort.is_cancelled() {
         let current = config_rx.borrow_and_update().clone();
         let fence_at_ms = lease_fence_deadline_ms(current.lease_expires_at_ms, lease_ttl_ms);
-        let now = now_ms();
+        let now = clock.now_ms();
         if now >= fence_at_ms {
             in_flight_write = None;
             poll_cancel.cancel();
@@ -110,7 +111,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
             }
             () = tokio::time::sleep(lease_remaining) => {
                 let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                if clock.now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
                     in_flight_write = None;
                     poll_cancel.cancel();
                     break;
@@ -170,7 +171,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
     while !in_flight.is_empty() {
         let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
         let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
-        let now = now_ms();
+        let now = clock.now_ms();
         if now >= fence_at_ms {
             drop(in_flight_write.take());
             poll_cancel.cancel();
@@ -198,7 +199,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
             }
             () = tokio::time::sleep(fence_remaining) => {
                 let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                if clock.now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
                     drop(in_flight_write.take());
                     poll_cancel.cancel();
                     in_flight.shutdown().await;
@@ -250,7 +251,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         loop {
             let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
             let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
-            let now = now_ms();
+            let now = clock.now_ms();
             if now >= fence_at_ms {
                 drop(in_flight_write.take());
                 return;
@@ -277,7 +278,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
                 }
                 () = tokio::time::sleep(fence_remaining) => {
                     let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                    if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                    if clock.now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
                         drop(in_flight_write.take());
                         return;
                     }
@@ -307,6 +308,10 @@ fn lease_fence_deadline_ms(lease_expires_at_ms: u64, lease_ttl_ms: u64) -> u64 {
 }
 
 fn effective_concurrency(mapping: &EventSourceMappingRecord, node_cap: usize) -> usize {
+    if matches!(mapping.source, super::EventSource::Schedule(_)) {
+        return 1;
+    }
+
     let requested = mapping
         .maximum_concurrency
         .map(|n| n as usize)

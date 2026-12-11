@@ -113,6 +113,21 @@ pub(super) fn validate_resource_by_service(
                 return Err(Error::InvalidArgument("invalid SQS queue ARN".into()));
             }
         }
+        "scheduler" => {
+            let Some(name) = resource.strip_prefix("schedule/") else {
+                return Err(Error::InvalidArgument(
+                    "Scheduler ARN requires schedule/<name>".into(),
+                ));
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || matches!(name, "." | "..")
+            {
+                return Err(Error::InvalidArgument("invalid Scheduler ARN name".into()));
+            }
+        }
         "table" => {
             let Some(tail) = resource.strip_prefix("table/") else {
                 return Err(Error::InvalidArgument(

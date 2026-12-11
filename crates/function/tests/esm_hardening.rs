@@ -355,6 +355,7 @@ fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
         uuid: uuid.into(),
         event_source_arn: QUEUE_ARN.into(),
         function_arn: format!("arn:aws:lambda:{REGION}:{NS}:function:{fn_name}"),
+        source: function::esm::EventSource::Sqs,
         function_name: fn_name.into(),
         qualifier: None,
         state: EventSourceMappingState::Enabled,

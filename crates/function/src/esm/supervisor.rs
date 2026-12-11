@@ -6,7 +6,7 @@ use super::{
     worker::{WorkerState, run_esm_worker},
 };
 use crate::ports::{EsmLeaseRequest, EventSourceMappingStore};
-use model::time::now_ms;
+use model::time::{Clock, SystemClock};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -127,11 +127,20 @@ impl EsmSupervisor {
     where
         S: EventSourceMappingStore,
     {
+        Self::spawn_with_clock(store, pollers, config, Arc::new(SystemClock))
+    }
+
+    pub fn spawn_with_clock<S: EventSourceMappingStore>(
+        store: Arc<S>,
+        pollers: Vec<Arc<dyn EventSourcePoller>>,
+        config: EsmSupervisorConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
-            supervise_loop(store, pollers, config, loop_cancel, shutdown_rx).await;
+            supervise_loop(store, pollers, config, loop_cancel, shutdown_rx, clock).await;
         });
         Self {
             cancel,
@@ -162,6 +171,7 @@ async fn supervise_loop<S>(
     config: EsmSupervisorConfig,
     cancel: CancellationToken,
     mut shutdown_rx: oneshot::Receiver<Duration>,
+    clock: Arc<dyn Clock>,
 ) where
     S: EventSourceMappingStore,
 {
@@ -173,7 +183,7 @@ async fn supervise_loop<S>(
     };
 
     loop {
-        reconcile_once(&store, &pollers, &config, &cancel, &mut state).await;
+        reconcile_once(&store, &pollers, &config, &cancel, &mut state, &clock).await;
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -300,6 +310,7 @@ async fn reconcile_once<S>(
     config: &EsmSupervisorConfig,
     root_cancel: &CancellationToken,
     state: &mut SupervisorState,
+    clock: &Arc<dyn Clock>,
 ) where
     S: EventSourceMappingStore,
 {
@@ -318,13 +329,13 @@ async fn reconcile_once<S>(
                 "failed to list enabled event source mappings",
                 &[model::log::Field::str("error", err.detail())],
             );
-            fence_expired_workers(now_ms(), workers, draining);
+            fence_expired_workers(clock.now_ms(), workers, draining);
             return;
         }
     };
 
     let mut active_keys = HashSet::with_capacity(enabled.len());
-    let now = now_ms();
+    let now = clock.now_ms();
 
     for leased in enabled {
         if root_cancel.is_cancelled() {
@@ -376,7 +387,7 @@ async fn reconcile_once<S>(
                             model::log::Field::str("error", err.detail()),
                         ],
                     );
-                    if now_ms() >= worker.lease_expires_at_ms
+                    if clock.now_ms() >= worker.lease_expires_at_ms
                         && let Some(removed) = workers.remove(&key)
                     {
                         start_draining(key, removed, false, draining);
@@ -418,7 +429,7 @@ async fn reconcile_once<S>(
                                 model::log::Field::str("error", err.detail()),
                             ],
                         );
-                        if now_ms() >= worker.lease_expires_at_ms {
+                        if clock.now_ms() >= worker.lease_expires_at_ms {
                             worker.release_lease = false;
                         }
                     }
@@ -468,6 +479,7 @@ async fn reconcile_once<S>(
             config.clone(),
             worker_cancel.clone(),
             force_abort.clone(),
+            Arc::clone(clock),
         ));
         workers.insert(
             key,

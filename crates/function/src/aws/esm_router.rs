@@ -4,7 +4,7 @@ use super::{
     error::FunctionResult,
     esm_types::{
         CreateEventSourceMappingRequest, UpdateEventSourceMappingRequest, validate_esm_uuid,
-        validate_sqs_event_source_arn,
+        validate_event_source_arn,
     },
     router::{LambdaRoute, ListPage, RouteAuthorization},
     validation::{FunctionTarget, function_arn, parse_function_target, parse_max_items},
@@ -54,7 +54,7 @@ pub(super) fn parse_create_esm(
     namespace: &str,
 ) -> FunctionResult<(RouteAuthorization, LambdaRoute)> {
     let request: CreateEventSourceMappingRequest = parse_body(&req.body)?;
-    let source_arn = validate_sqs_event_source_arn(&request.event_source_arn, region, namespace)?;
+    let source_arn = validate_event_source_arn(&request.event_source_arn, region, namespace)?;
     let target = parse_function_target(&request.function_name, region, namespace)?;
     let resource_arn = function_arn(
         region,
@@ -82,7 +82,7 @@ pub(super) fn parse_list_esm(
     namespace: &str,
 ) -> FunctionResult<(RouteAuthorization, LambdaRoute)> {
     let event_source_arn = match query.get("EventSourceArn")? {
-        Some(raw) => Some(validate_sqs_event_source_arn(raw, region, namespace)?),
+        Some(raw) => Some(validate_event_source_arn(raw, region, namespace)?),
         None => None,
     };
     let function_target = match query.get("FunctionName")? {

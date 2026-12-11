@@ -102,26 +102,9 @@ where
             return Ok(InvokeOutput::Validated);
         }
         if input.invocation_type == InvocationType::Event {
-            let snapshot = self.resolve(ns, target).await?;
-            let payload_str = std::str::from_utf8(&payload)
-                .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
-                .to_owned();
-            let envelope = AsyncInvocationEnvelope {
-                request_id: input.request_id.clone(),
-                namespace: ns.to_owned(),
-                function_name: target.name.clone(),
-                qualifier: target.qualifier.as_ref().map(ToString::to_string),
-                function_instance_id: Some(snapshot.instance_id),
-                payload: payload_str,
-                enqueued_at_ms: now_ms(),
-                attempt: 0,
-                first_attempt_ms: None,
-                failure: None,
-            };
-            self.async_queue.enqueue(envelope).await?;
-            return Ok(InvokeOutput::Accepted {
-                request_id: input.request_id,
-            });
+            return self
+                .enqueue_event(ns, target, input.request_id, &payload)
+                .await;
         }
 
         let slot = self.runtime.acquire_slot()?;
@@ -129,6 +112,39 @@ where
         let input = InvokeInput { payload, ..input };
         self.execute_snapshot(slot, ns, target, snapshot, code_bytes, input)
             .await
+    }
+
+    pub(crate) async fn enqueue_event(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        request_id: String,
+        payload: &[u8],
+    ) -> FunctionResult<InvokeOutput> {
+        if payload.len() > self.policy.max_payload_bytes {
+            return Err(FunctionError::RequestTooLarge(
+                "Event exceeds the function payload limit".into(),
+            ));
+        }
+        let snapshot = self.resolve(ns, target).await?;
+        let payload = std::str::from_utf8(payload)
+            .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
+            .to_owned();
+        self.async_queue
+            .enqueue(AsyncInvocationEnvelope {
+                request_id: request_id.clone(),
+                namespace: ns.to_owned(),
+                function_name: target.name.clone(),
+                qualifier: target.qualifier.as_ref().map(ToString::to_string),
+                function_instance_id: Some(snapshot.instance_id),
+                payload,
+                enqueued_at_ms: now_ms(),
+                attempt: 0,
+                first_attempt_ms: None,
+                failure: None,
+            })
+            .await?;
+        Ok(InvokeOutput::Accepted { request_id })
     }
 
     /// Invoke a previously resolved [`FunctionSnapshot`] so queue polling and handler execution

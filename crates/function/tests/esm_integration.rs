@@ -47,6 +47,9 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[path = "esm_integration/schedule.rs"]
+mod schedule;
+
 const REGION: &str = "us-east-1";
 const NS: &str = "acme";
 const ROLE: &str = "arn:aws:iam::acme:role/lambda-exec";
@@ -75,10 +78,11 @@ impl CodeBundleStore for NoopBundles {
     }
 }
 
-struct NoopAsyncQueue;
+#[derive(Default)]
+struct TestAsyncQueue(Option<tokio::sync::mpsc::UnboundedSender<AsyncInvocationEnvelope>>);
 
 #[async_trait]
-impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
+impl function::dlq::DeadLetterQueue for TestAsyncQueue {
     async fn enqueue_dead_letter(&self, _: &str, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
         Ok(())
     }
@@ -112,8 +116,11 @@ impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
 }
 
 #[async_trait]
-impl AsyncInvocationQueue for NoopAsyncQueue {
-    async fn enqueue(&self, _envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
+impl AsyncInvocationQueue for TestAsyncQueue {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        if let Some(deliveries) = &self.0 {
+            deliveries.send(envelope).unwrap();
+        }
         Ok(())
     }
 
@@ -377,7 +384,7 @@ fn setup() -> (
             store.clone(),
             NoopBundles,
             runtime,
-            Arc::new(NoopAsyncQueue),
+            Arc::new(TestAsyncQueue::default()),
         )
         .unwrap(),
     );

@@ -25,6 +25,7 @@ impl CommandCategory {
 /// Local (offline or direct utility) CLI commands handled outside `remote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalCommand {
+    Function,
     Completions,
     Context,
     Storage,
@@ -36,6 +37,7 @@ pub enum LocalCommand {
 #[cfg(test)]
 impl LocalCommand {
     pub const ALL: &'static [Self] = &[
+        Self::Function,
         Self::Completions,
         Self::Context,
         Self::Storage,
@@ -528,6 +530,15 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         dispatch: CommandDispatch::Local(LocalCommand::Storage),
     },
     CliCommandSpec {
+        name: "function",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Manage function schedule triggers through event source mappings",
+        usage_lines: crate::function_schedule::USAGE,
+        subcommands: &["schedule"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Local(LocalCommand::Function),
+    },
+    CliCommandSpec {
         name: "vault",
         category: CommandCategory::ClusterAdmin,
         summary: "Manage gamja-id secrets, unseal, login, and env-injected runs",
@@ -697,6 +708,7 @@ mod tests {
     fn all_enum_variants_are_listed_in_all_slices() {
         for &cmd in LocalCommand::ALL {
             match cmd {
+                LocalCommand::Function => {}
                 LocalCommand::Completions
                 | LocalCommand::Context
                 | LocalCommand::Storage
