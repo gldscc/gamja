@@ -28,7 +28,12 @@ pub fn parse_json_or_yaml(raw: &str) -> Result<Value> {
     if lines.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let (val, _) = parse_block(&lines, 0, lines[0].indent, 0)?;
+    let (val, next) = parse_block(&lines, 0, lines[0].indent, 0)?;
+    if next < lines.len() {
+        return Err(Error::InvalidArgument(
+            "unexpected trailing YAML content".into(),
+        ));
+    }
     Ok(val)
 }
 
@@ -183,10 +188,13 @@ fn parse_mapping(
     let mut map = Map::new();
     while idx < lines.len() && lines[idx].indent == base_indent && !is_seq_item(&lines[idx].text) {
         if let Some(rest) = lines[idx].text.strip_prefix("? ") {
-            let key = unquote_key(rest.trim()).ok_or_else(|| {
-                Error::InvalidArgument("invalid YAML explicit mapping key".into())
-            })?;
+            let key = parse_quoted_explicit_key(rest.trim())?;
             let next = idx + 1;
+            if next < lines.len() && lines[next].indent > base_indent {
+                return Err(Error::InvalidArgument(
+                    "unsupported multiline YAML explicit mapping key".into(),
+                ));
+            }
             if next < lines.len()
                 && lines[next].indent == base_indent
                 && (lines[next].text == ":" || lines[next].text.starts_with(": "))
@@ -292,6 +300,16 @@ fn split_key_value(line: &str) -> Result<Option<(String, Option<&str>)>> {
         }
     }
     Ok(None)
+}
+
+fn parse_quoted_explicit_key(raw: &str) -> Result<String> {
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        unquote_str(raw)
+    } else {
+        Err(Error::InvalidArgument(
+            "unsupported YAML explicit mapping key".into(),
+        ))
+    }
 }
 
 fn unquote_key(raw: &str) -> Option<String> {
@@ -516,5 +534,79 @@ mod emitter_tests {
         // Conforming parser rejects >1024-char implicit keys.
         let invalid_implicit = format!("\"{over_by_one}\": \"v\"\n");
         assert!(parse_json_or_yaml(&invalid_implicit).is_err());
+
+        // Verify emitted YAML with an independent YAML parser when available.
+        if let Some(parsed) = parse_with_independent_yaml_consumer(&yaml) {
+            assert_eq!(parsed, doc);
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_explicit_keys_and_trailing_content() {
+        let block_scalar_key = concat!("? |\n", "  multiline_key\n", ": value\n", "sibling: 1\n",);
+        assert!(parse_json_or_yaml(block_scalar_key).is_err());
+
+        let indented_continuation = concat!(
+            "? \"quoted_key\"\n",
+            "  continuation\n",
+            ": value\n",
+            "sibling: 1\n",
+        );
+        assert!(parse_json_or_yaml(indented_continuation).is_err());
+
+        let unquoted_explicit_key = concat!("? bare_key\n", ": value\n", "sibling: 1\n",);
+        assert!(parse_json_or_yaml(unquoted_explicit_key).is_err());
+
+        let trailing_indented = concat!("a: 1\n", "  stray: 2\n",);
+        assert!(parse_json_or_yaml(trailing_indented).is_err());
+    }
+
+    fn parse_with_independent_yaml_consumer(yaml: &str) -> Option<Value> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let candidates: &[(&str, &[&str])] = &[
+            (
+                "python3",
+                &[
+                    "-c",
+                    "import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))",
+                ],
+            ),
+            (
+                "ruby",
+                &[
+                    "-ryaml",
+                    "-rjson",
+                    "-e",
+                    "puts JSON.generate(YAML.safe_load(STDIN.read))",
+                ],
+            ),
+        ];
+
+        for &(bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(yaml.as_bytes());
+            }
+            let Ok(output) = child.wait_with_output() else {
+                continue;
+            };
+            if output.status.success() {
+                return Some(
+                    serde_json::from_slice(&output.stdout)
+                        .expect("independent YAML consumer emitted valid JSON"),
+                );
+            }
+        }
+        None
     }
 }
