@@ -3,7 +3,7 @@
 use crate::{
     catalog::TableMeta,
     exec::query,
-    expr::{EvalContext, EvalRow, eval_expr},
+    expr::{EvalContext, EvalRow, eval_expr, resolve_column_index},
     sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
@@ -122,6 +122,25 @@ impl<'a> PlainProjection<'a> {
             }
         }
         Self { columns, values }
+    }
+
+    pub(super) fn for_stream(
+        items: &'a [SelectItem],
+        input_columns: &[(Option<String>, String)],
+        input_types: &[RdbColumnType],
+    ) -> Self {
+        let mut projection = Self::new(items, input_columns, input_types);
+        for (column, source) in projection.columns.iter_mut().zip(&mut projection.values) {
+            if let ProjectionValue::Expr(Expr::Column { table, name }) = source
+                && let Some(idx) = resolve_column_index(input_columns, table.as_deref(), name)
+                && let Some(ty) = input_types.get(idx)
+            {
+                column.col_type = ty.clone();
+                column.type_oid = ty.pg_type_oid();
+                *source = ProjectionValue::Input(idx);
+            }
+        }
+        projection
     }
 
     pub(super) fn eval_row(

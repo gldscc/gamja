@@ -111,7 +111,7 @@ impl<'a> RowAccumulator<'a> {
         let eval_cols = table_eval_columns(spec.tbl, spec.alias);
         let projected = spec.stream_cap.as_ref().map(|cfg| {
             CappedProjection::new(
-                PlainProjection::new(cfg.projection, &eval_cols, &col_types),
+                PlainProjection::for_stream(cfg.projection, &eval_cols, &col_types),
                 cfg.cap,
                 spec.tx_id,
             )
@@ -209,7 +209,7 @@ impl<'a> RowAccumulator<'a> {
             };
             let values = projected.projection.eval_row(&row, &mut ctx)?;
             let bytes = estimate_row_bytes(None, &values);
-            if !projected.push_if_fits(values) {
+            if !projected.push_candidate(values) {
                 self.truncated = true;
                 return Ok(ControlFlow::Break(()));
             }

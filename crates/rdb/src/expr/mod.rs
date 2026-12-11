@@ -28,26 +28,34 @@ impl<'a> EvalRow<'a> {
     }
 
     pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        for ((tbl, name), val) in self.columns.iter().zip(self.values.iter()) {
-            if !name.eq_ignore_ascii_case(col) {
-                continue;
-            }
-            match (table, tbl) {
-                (Some(req), Some(actual)) if req.eq_ignore_ascii_case(actual) => {
-                    return Ok(val.clone());
-                }
-                (None, _) => return Ok(val.clone()),
-                _ => {}
-            }
-        }
-        Err(RdbError::undefined_column(format!(
-            "column \"{}\" does not exist",
-            match table {
-                Some(t) => format!("{t}.{col}"),
-                None => col.to_owned(),
-            }
-        )))
+        resolve_column_index(self.columns, table, col)
+            .and_then(|idx| self.values.get(idx))
+            .cloned()
+            .ok_or_else(|| {
+                RdbError::undefined_column(format!(
+                    "column \"{}\" does not exist",
+                    match table {
+                        Some(t) => format!("{t}.{col}"),
+                        None => col.to_owned(),
+                    }
+                ))
+            })
     }
+}
+
+pub(crate) fn resolve_column_index(
+    columns: &[(Option<String>, String)],
+    table: Option<&str>,
+    col: &str,
+) -> Option<usize> {
+    columns.iter().position(|(qualifier, name)| {
+        name.eq_ignore_ascii_case(col)
+            && table.is_none_or(|table| {
+                qualifier
+                    .as_deref()
+                    .is_some_and(|q| q.eq_ignore_ascii_case(table))
+            })
+    })
 }
 
 /// Evaluation context carrying bound `$N` parameters, session metadata, region, and outbox collector.

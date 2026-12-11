@@ -14,7 +14,7 @@ use contracts::{
     rdb::{
         MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, MAX_RDB_WIRE_FRAME_BYTES, RdbColumnType,
         RdbCommandTag, RdbErrorCode, RdbIsolationLevel, RdbPort, RdbResponse, RdbResultCap,
-        RdbSessionContext, RdbValue, encode_rdb_response,
+        RdbSessionContext, RdbValue, encode_rdb_response, rdb_query_result_frame_bytes,
     },
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     sqs::{self, SendMessageReq, SendMessageResp, SqsFuture, SqsPort},
@@ -1063,6 +1063,112 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
             .await
             .unwrap_err();
         assert_eq!(err.code, RdbErrorCode::InvalidTextRepresentation);
+    }
+}
+
+#[tokio::test]
+async fn byte_cap_allows_computed_metadata_to_shrink() {
+    let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    let sql = "SELECT CASE WHEN id = 1 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let full = fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    let first = fix
+        .engine
+        .execute_statement(&s, &format!("{sql} LIMIT 1"), &[])
+        .await
+        .unwrap();
+    let full_bytes = rdb_query_result_frame_bytes(&full);
+    assert_eq!(full.rows.len(), 2);
+    assert!(rdb_query_result_frame_bytes(&first) > full_bytes + 1);
+    let cap = Some(RdbResultCap {
+        max_rows: None,
+        max_bytes: Some(full_bytes),
+    });
+    let result = fix
+        .engine
+        .execute_statement_capped(&s, sql, &[], cap)
+        .await
+        .unwrap();
+    assert_eq!(result, full);
+    assert!(!result.truncated);
+
+    // Reverse the shapes so the last row grows the envelope. The scan can
+    // consider that row, then restore the fitting prefix's metadata.
+    let sql = "SELECT CASE WHEN id = 2 THEN ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[NULL]]]]] ELSE ARRAY[] END AS v FROM t ORDER BY id";
+    let first = fix
+        .engine
+        .execute_statement(&s, &format!("{sql} LIMIT 1"), &[])
+        .await
+        .unwrap();
+    let result = fix
+        .engine
+        .execute_statement_capped(&s, sql, &[], cap)
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert_eq!(result.rows, first.rows);
+    assert_eq!(result.columns, first.columns);
+    assert!(rdb_query_result_frame_bytes(&result) <= full_bytes);
+}
+
+#[tokio::test]
+async fn byte_capped_null_prefix_keeps_declared_bytea_type() {
+    let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    fix.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, body BYTEA)",
+            &[],
+        )
+        .await
+        .unwrap();
+    fix.engine
+        .execute_statement(
+            &s,
+            "INSERT INTO t VALUES (1, NULL), (2, $1)",
+            &[RdbValue::Bytea(vec![255; 1024])],
+        )
+        .await
+        .unwrap();
+
+    for sql in [
+        "SELECT body FROM t ORDER BY id",
+        "SELECT x.body AS body FROM t AS x ORDER BY x.id",
+    ] {
+        let mut prefix = fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+        assert_eq!(prefix.rows.len(), 2);
+        prefix.rows.truncate(1);
+        prefix.command_tag = RdbCommandTag::Select(1);
+        prefix.rows_affected = 1;
+        prefix.truncated = true;
+        let max_bytes = rdb_query_result_frame_bytes(&prefix);
+        let result = fix
+            .engine
+            .execute_statement_capped(
+                &s,
+                sql,
+                &[],
+                Some(RdbResultCap {
+                    max_rows: None,
+                    max_bytes: Some(max_bytes),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, prefix);
+        assert_eq!(result.rows[0].values, [RdbValue::Null]);
+        assert_eq!(result.columns[0].col_type, RdbColumnType::Bytea);
+        assert_eq!(
+            result.columns[0].type_oid,
+            RdbColumnType::Bytea.pg_type_oid()
+        );
     }
 }
 
