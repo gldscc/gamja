@@ -1206,13 +1206,14 @@ async fn console_user_space_branches_projections_and_autorag_isolation() -> Resu
     let fx = TenantClusterFixture::start().await?;
     fx.a.run_cases(
         r#"
-POST /console/api/user/branches | 403 | {"branch_id":"exp/x","scope":{"kind":"bucket","target":"bucket-b"}}
-POST /console/api/user/branches | 200 | {"branch_id":"exp/a-bucket","scope":{"kind":"bucket","target":"bucket-a"}} | {"status":"active"}
+POST /console/api/user/branches | 403 | {"branch_id":"tenant-a/x","scope":{"kind":"bucket","target":"bucket-b"}}
+POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/a-bucket","scope":{"kind":"bucket","target":"bucket-a"}} | {"status":"active"}
 POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/s3/b","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
 POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/oci/b","source":{"kind":"oci_repository_tag","repository":"team-b/app","reference":"latest"}}
 POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/s3/s","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":""},"rbac":{"owner_principal":"user-b","allowed_principals":[],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true}}
 POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-s3","export_path":"/s3/bucket-a","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":"ml/"},"mode":{"kind":"read_only"}} | {"copied_bytes":0}
-POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-oci","export_path":"/oci/a","source":{"kind":"oci_repository_tag","repository":"team-a/app","reference":"latest"},"mode":{"kind":"cow_branch_overlay","branch_id":"exp/oci-a"}}
+POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/oci-a","scope":{"kind":"namespace","target":"tenant-a"}} | {"status":"active"}
+POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-oci","export_path":"/oci/a","source":{"kind":"oci_repository_tag","repository":"team-a/app","reference":"latest"},"mode":{"kind":"cow_branch_overlay","branch_id":"tenant-a/oci-a"}}
 POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":"bucket-b","target_table":"team_a_rag"}
 POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":"bucket-a","target_table":"team_b_rag"}
 "#,
@@ -1263,7 +1264,7 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
                 .req_with_headers(
                     transport::http_client::Method::GET,
                     "/console/api/user/tables",
-                    &[(contracts::headers::BRANCH, "exp/a-bucket")],
+                    &[(contracts::headers::BRANCH, "tenant-a/a-bucket")],
                     None,
                 )
                 .await
@@ -1272,8 +1273,8 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
     );
     fx.b.run_cases(
         r#"
-POST /console/api/user/branches/diff | 403 | {"source_branch":"exp/a-bucket","target_branch":"main"}
-POST /console/api/user/branches/delete | 403 | {"branch_id":"exp/a-bucket"}
+POST /console/api/user/branches/diff | 403 | {"source_branch":"tenant-a/a-bucket","target_branch":"main"}
+POST /console/api/user/branches/delete | 403 | {"branch_id":"tenant-a/a-bucket"}
 POST /console/api/user/projections/proj-a-s3/delete | 403 | {}
 GET /console/api/user/autorag/rag-a | 403
 POST /console/api/user/autorag/rag-a/dlq/replay | 403 | {}
@@ -1298,9 +1299,10 @@ POST /console/api/admin/autorag/rag-adm/delete | 200 | {}
         .await;
     fx.a.run_cases(
         r#"
-POST /console/api/user/branches/delete | 200 | {"branch_id":"exp/a-bucket"}
+POST /console/api/user/branches/delete | 200 | {"branch_id":"tenant-a/a-bucket"}
 POST /console/api/user/projections/proj-a-s3/delete | 200 | {}
 POST /console/api/user/projections/proj-a-oci/delete | 200 | {}
+POST /console/api/user/branches/delete | 200 | {"branch_id":"tenant-a/oci-a"}
 POST /console/api/user/autorag/rag-a/delete | 200 | {}
 "#,
     )
@@ -1507,7 +1509,7 @@ async fn console_table_branch_and_as_of_routing_isolates_from_main() -> Result<(
         r#"
 POST /console/api/user/tables | 200 | {"name":"team_a_orders","partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"String"}}
 POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"main-v1"}}
-POST /console/api/user/branches | 200 | {"branch_id":"exp/1","scope":{"kind":"table","target":"team_a_orders"}} | {"status":"active"}
+POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/1","scope":{"kind":"table","target":"team_a_orders"}} | {"status":"active"}
 "#,
     )
     .await;
@@ -1538,20 +1540,20 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
     )
     .await;
 
-    // 3. Writes with `branch_name: "exp/1"` route via `__gamja_table_branch` and stay isolated from `main`.
+    // 3. Writes with `branch_name: "tenant-a/1"` route via `__gamja_table_branch` and stay isolated from `main`.
     fx.a.run_cases(
         r#"
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"branch-v2"},"branch_name":"exp/1"}
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o2","sk":"v1","status":"branch-only"},"branch_name":"exp/1"}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"branch-v2"},"branch_name":"tenant-a/1"}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o2","sk":"v1","status":"branch-only"},"branch_name":"tenant-a/1"}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1"} | {"count":0,"items":[]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","branch_name":"exp/1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v2"}]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"exp/1"} | {"count":1,"items":[{"pk":"o2","sk":"v1","status":"branch-only"}]}
-POST /console/api/user/tables/team_a_orders/items/update | 200 | {"key":{"pk":"o1","sk":"v1"},"updates":{"status":"branch-v3"},"branch_name":"exp/1"} | {"ok":true,"attributes":{"status":"branch-v3"}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","branch_name":"tenant-a/1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v2"}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"tenant-a/1"} | {"count":1,"items":[{"pk":"o2","sk":"v1","status":"branch-only"}]}
+POST /console/api/user/tables/team_a_orders/items/update | 200 | {"key":{"pk":"o1","sk":"v1"},"updates":{"status":"branch-v3"},"branch_name":"tenant-a/1"} | {"ok":true,"attributes":{"status":"branch-v3"}}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","as_of_ms":1700000000000} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
-POST /console/api/user/tables/team_a_orders/items/delete | 200 | {"key":{"pk":"o2","sk":"v1"},"branch_name":"exp/1"}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"exp/1"} | {"count":0,"items":[]}
+POST /console/api/user/tables/team_a_orders/items/delete | 200 | {"key":{"pk":"o2","sk":"v1"},"branch_name":"tenant-a/1"}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"tenant-a/1"} | {"count":0,"items":[]}
 "#,
     )
     .await;
@@ -1560,14 +1562,14 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
     let diff =
         fx.a.post_j(
             "/console/api/user/branches/diff",
-            r#"{"source_branch":"exp/1","target_branch":"main"}"#,
+            r#"{"source_branch":"tenant-a/1","target_branch":"main"}"#,
         )
         .await;
     assert!(!diff["entries"].as_array().unwrap().is_empty());
     let merge =
         fx.a.post_j(
             "/console/api/user/branches/merge",
-            r#"{"source_branch":"exp/1","target_branch":"main","strategy":"fail_on_conflict"}"#,
+            r#"{"source_branch":"tenant-a/1","target_branch":"main","strategy":"fail_on_conflict"}"#,
         )
         .await;
     assert_eq!(merge["merged_keys"], 1);
@@ -1583,7 +1585,7 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
         fx.a.req_with_headers(
             transport::http_client::Method::GET,
             "/console/api/user/tables",
-            &[(contracts::headers::BRANCH, "exp/1")],
+            &[(contracts::headers::BRANCH, "tenant-a/1")],
             None,
         )
         .await;
