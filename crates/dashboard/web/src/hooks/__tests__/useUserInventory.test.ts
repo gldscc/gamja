@@ -31,7 +31,11 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
-import { reportPreloadError, useUserInventory } from '@/hooks/useUserInventory';
+import {
+  loadUserTablesCatalog,
+  reportPreloadError,
+  useUserInventory,
+} from '@/hooks/useUserInventory';
 import { useBucketsView } from '@/views/user/useBucketsView';
 import { UserTablesView } from '@/views/user/UserTablesView';
 import { UserVolumesView } from '@/views/user/UserVolumesView';
@@ -707,5 +711,60 @@ describe('useUserInventory Quick Open preload error observability', () => {
         error: null,
       });
     });
+  });
+
+  it('preserves can_create capability in loadUserTablesCatalog while keeping Quick Open inventory array-only', async () => {
+    const tbl = {
+      name: 'docs_rag',
+      partition_key: { name: 'pk', kind: 'S' },
+      secondary_indexes: [],
+      vector_indexes: [],
+      sparse_indexes: [],
+      multi_vector_indexes: [],
+      partition_count: 1,
+      metrics: {
+        item_count: 0,
+        total_bytes: 0,
+        read_ops_total: 0,
+        write_ops_total: 0,
+        vector_queries_total: 0,
+        cdc_events_pending: 0,
+        captured_at_ms: 0,
+      },
+    } as unknown as TableOverviewView;
+
+    apiMocks.getUserTables.mockResolvedValueOnce({ tables: [tbl], can_create: true });
+    await expect(loadUserTablesCatalog()).resolves.toEqual({ tables: [tbl], canCreate: true });
+
+    apiMocks.getUserTables.mockResolvedValueOnce({ tables: [tbl], can_create: false });
+    await expect(loadUserTablesCatalog()).resolves.toEqual({ tables: [tbl], canCreate: false });
+
+    apiMocks.getUserTables.mockResolvedValueOnce({ tables: [tbl] });
+    await expect(loadUserTablesCatalog()).resolves.toEqual({ tables: [tbl], canCreate: false });
+
+    apiMocks.getUserTables.mockRejectedValueOnce(new ApiError(404, 'tables disabled'));
+    await expect(loadUserTablesCatalog()).resolves.toEqual({ tables: [], canCreate: false });
+
+    const err503 = new ApiError(503, 'table gateway down');
+    apiMocks.getUserTables.mockRejectedValueOnce(err503);
+    await expect(loadUserTablesCatalog()).rejects.toBe(err503);
+
+    apiMocks.getCatalog.mockResolvedValue({ buckets: [] });
+    apiMocks.getUserTables.mockResolvedValue({ tables: [tbl], can_create: false });
+    apiMocks.getShares.mockResolvedValue({ shares: [] });
+    apiMocks.getRegistry.mockResolvedValue({ items: [] });
+    apiMocks.getUserVolumes.mockResolvedValue({ volumes: [] });
+
+    const { result } = renderHook(() =>
+      useUserInventory({
+        phase: 'ready',
+        session: TEST_SESSION,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.inventoryState.tables.status).toBe('ready');
+    });
+    expect(result.current.inventory.tables).toEqual([tbl]);
   });
 });

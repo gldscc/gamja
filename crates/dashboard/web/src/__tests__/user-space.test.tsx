@@ -303,6 +303,88 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     expect(await screen.findByText('IvfRaBitQ4')).toBeInTheDocument();
   });
 
+  it('2a. UserTablesView: hides New table action when backend reports can_create=false and preserves inventory', async () => {
+    const onTablesLoaded = vi.fn();
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE], can_create: false });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={null}
+        onSelectTableName={vi.fn()}
+        onTablesLoaded={onTablesLoaded}
+      />,
+    );
+
+    expect(await screen.findByText('docs_rag')).toBeInTheDocument();
+    expect(onTablesLoaded).toHaveBeenCalledWith([SAMPLE_TABLE]);
+    expect(screen.queryByRole('button', { name: 'New table' })).not.toBeInTheDocument();
+  });
+
+  it('2b. UserTablesView: shows New table action when can_create=true and removes it on capability loss', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getUserTables)
+      .mockResolvedValueOnce({ tables: [SAMPLE_TABLE], can_create: true })
+      .mockResolvedValueOnce({ tables: [SAMPLE_TABLE], can_create: false });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={null}
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('docs_rag')).toBeInTheDocument();
+    const newTableBtn = screen.getByRole('button', { name: 'New table' });
+    await user.click(newTableBtn);
+    expect(await screen.findByText('Create Table')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByText('Create Table')).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'New table' })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText('docs_rag')).toBeInTheDocument();
+  });
+
+  it('2c. UserTablesView: fails closed on omitted can_create and initial load failure', async () => {
+    vi.mocked(api.getUserTables).mockResolvedValueOnce({ tables: [SAMPLE_TABLE] });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({});
+
+    const { unmount } = wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={null}
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('docs_rag')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New table' })).not.toBeInTheDocument();
+    unmount();
+
+    vi.mocked(api.getUserTables).mockRejectedValueOnce(new api.ApiError(503, 'table gateway down'));
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={null}
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(api.getUserTables).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('button', { name: 'New table' })).not.toBeInTheDocument();
+  });
+
   it('3. FilesView: mount snippet & file rename', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getShares).mockResolvedValue({

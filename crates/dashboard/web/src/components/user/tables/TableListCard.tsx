@@ -32,6 +32,7 @@ import type { Locale, TableOverviewView } from '@/lib/types';
 
 export interface TableListCardProps {
   tables: TableOverviewView[];
+  canCreateTable: boolean;
   loading: boolean;
   loadError: Error | null;
   loadedAt: number | null;
@@ -45,6 +46,7 @@ export interface TableListCardProps {
 
 export function TableListCard({
   tables,
+  canCreateTable,
   loading,
   loadError,
   loadedAt,
@@ -118,9 +120,11 @@ export function TableListCard({
                 className="pl-8 text-xs"
               />
             </div>
-            <Button variant="primary" size="sm" onClick={onOpenCreate} icon={Plus}>
-              {t('tables.new_table', undefined, locale)}
-            </Button>
+            {canCreateTable && (
+              <Button variant="primary" size="sm" onClick={onOpenCreate} icon={Plus}>
+                {t('tables.new_table', undefined, locale)}
+              </Button>
+            )}
             <Button variant="secondary" size="sm" onClick={() => void onRefresh()} disabled={loading} icon={RefreshCw}>
               {t('nav.refresh', undefined, locale)}
             </Button>
