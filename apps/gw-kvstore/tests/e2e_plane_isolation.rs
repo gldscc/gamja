@@ -8,11 +8,24 @@ mod common;
 
 use bytes::Bytes;
 use common::{
-    LiveKvStoreStack, PresignTokenParams, create_oidc_role_in_ns, generate_kvstore_auth_token,
-    mint_akia_key_in_ns,
+    LiveKvStoreStack, PresignTokenParams, RespTestClient, create_oidc_role_in_ns,
+    generate_kvstore_auth_token, mint_akia_key_in_ns,
+};
+use contracts::table::{
+    AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, CommitTransactReq,
+    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PrepareTransactReq,
+    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
+    TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+    UpdateItemResp, platform_specs::kvstore_pubsub_spec,
+};
+use gamja_gw_kvstore::{
+    KvGatewayConfig,
+    auth::{KvAuthVerifier, KvAuthVerifierConfig},
+    resp_server::{RespServer, RespServerConfig, RespServerLimits, serve_resp},
+    tls::RespTlsAcceptor,
 };
 use gateway_kit::{
-    PlaneBudgetLimitsWire, PlaneClass, PlaneIsolationLimitsWire,
+    PlaneBudgetLimitsWire, PlaneClass, PlaneIsolationLimitsWire, SecuritySyncTracker,
     http::{
         ClusterTlsReloader, ClusterTlsSlot,
         test_support::{SignedCall, attach_edge_request_id, h2_send, signed_h2_request},
@@ -21,8 +34,8 @@ use gateway_kit::{
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use kvstore::RespValue;
-use model::time::now_secs;
+use kvstore::{KvEngine, PubSubBroker, PubSubConfig, RespValue};
+use model::time::{SystemClock, now_secs};
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -845,6 +858,236 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
     assert_eq!(resp_client.cmd(&["QUIT"]).await, RespValue::ok());
     drop(resp_client);
     stack.shutdown().await;
+}
+
+/// Gate each real Pub/Sub PutItem at the table boundary, then forward it to the live agent.
+struct GatedPublishTable {
+    inner: Arc<dyn TablePort>,
+    entered: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl TablePort for GatedPublishTable {
+    fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let gate_closed = || model::Error::backend_message("publish test gate closed");
+        self.entered.send(release).map_err(|_| gate_closed())?;
+        wait.blocking_recv().map_err(|_| gate_closed())?;
+        self.inner.put_item(req)
+    }
+
+    fn get_item(&self, _: &GetItemReq) -> model::Result<GetItemResp> {
+        unreachable!()
+    }
+
+    fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+        unreachable!()
+    }
+
+    fn delete_item(&self, _: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+        unreachable!()
+    }
+
+    fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
+        unreachable!()
+    }
+
+    fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
+        unreachable!()
+    }
+
+    fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+        unreachable!()
+    }
+
+    fn transact_write(&self, _: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+        unreachable!()
+    }
+
+    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> model::Result<PrepareTransactResp> {
+        unreachable!()
+    }
+
+    fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
+        unreachable!()
+    }
+
+    fn abort_transact(&self, _: &AbortTransactReq) -> model::Result<()> {
+        unreachable!()
+    }
+
+    fn table_metrics(&self, _: TableId) -> model::Result<TableMetricsSnapshot> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
+    const PUBLISHES: usize = 2;
+    // If writes land on the shared blocking pool, they occupy every thread SigV4 needs.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(PUBLISHES)
+        .build()
+        .unwrap()
+        .block_on(Box::pin(async {
+            let stack = LiveKvStoreStack::start_with(|cfg| {
+                cfg.max_blocking_workers = PUBLISHES + 1;
+                cfg.plane_isolation = Some(PlaneIsolationLimitsWire {
+                    data: Some(PlaneBudgetLimitsWire {
+                        max_concurrent: Some(PUBLISHES),
+                        rate_limit_rps: Some(0),
+                        burst: Some(0),
+                    }),
+                    concurrency_retry_after_secs: Some(2),
+                    ..Default::default()
+                });
+            })
+            .await;
+            let policy = r#"{
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["kvstore:*"],
+                    "Resource": ["*"]
+                }]
+            }"#;
+            let (ak, sk) =
+                mint_akia_key_in_ns(&stack.id_authority, "pub-iso", "pub-iso-user", policy).await;
+            stack.sync_all_pods_authz();
+
+            let (tables, data_id) = stack.kvstore_data_table();
+            let pubsub_id = tables.ensure_table(&kvstore_pubsub_spec()).unwrap();
+            let table = Arc::clone(tables.tables());
+            let clock = Arc::new(SystemClock);
+            let engine = Arc::new(KvEngine::new(
+                data_id,
+                Arc::clone(&table),
+                clock.clone(),
+                None,
+            ));
+            let (entered, mut writes) = tokio::sync::mpsc::unbounded_channel();
+            let pubsub = PubSubBroker::new(
+                PubSubConfig::new("gated-publish", pubsub_id),
+                Arc::new(GatedPublishTable {
+                    inner: table,
+                    entered,
+                }),
+                clock,
+            );
+            let config = KvGatewayConfig::default();
+            let verifier = Arc::new(KvAuthVerifier::new(
+                KvAuthVerifierConfig {
+                    region: config.region,
+                    cluster: config.cluster.clone(),
+                    role_claim: config.authz.role_claim,
+                    max_clock_skew_secs: config.max_clock_skew_seconds,
+                    allow_loopback_plaintext_auth: true,
+                },
+                Arc::clone(stack.pod_a.authority().unwrap()),
+                Arc::new(SecuritySyncTracker::default()),
+            ));
+            let plane = stack.pod_a.plane();
+            let executors = stack.pod_a.executors();
+            assert_eq!(executors.data_workers(), PUBLISHES);
+            let server = RespServer::new(
+                engine,
+                pubsub,
+                verifier,
+                RespServerConfig {
+                    cluster: config.cluster,
+                    tls: RespTlsAcceptor::PlaintextLoopback,
+                    limits: RespServerLimits::new(
+                        config.preauth_memory_budget_bytes,
+                        config.max_pipeline_commands,
+                        config.max_pipeline_bytes,
+                        Duration::from_secs(config.handshake_timeout_seconds),
+                        Duration::from_secs(config.idle_timeout_seconds),
+                    ),
+                },
+                Arc::clone(plane),
+                Arc::clone(executors),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let resp_addr = listener.local_addr().unwrap();
+            let (stop, stopping) = tokio::sync::watch::channel(false);
+            let bound = Duration::from_secs(3);
+            let resp = tokio::spawn(serve_resp(listener, server, PUBLISHES + 1, bound, stopping));
+
+            let token = generate_kvstore_auth_token(&PresignTokenParams {
+                host_port: &resp_addr.to_string(),
+                region: "us-east-1",
+                service: "kvstore",
+                user: "u",
+                access_key: &ak,
+                secret_key: &sk,
+                session_token: None,
+                epoch_secs: now_secs(),
+                expires_secs: 600,
+            });
+            let mut clients = Vec::new();
+            for _ in 0..=PUBLISHES {
+                let mut client = RespTestClient::new(TcpStream::connect(resp_addr).await.unwrap());
+                assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+                clients.push(client);
+            }
+            let mut extra = clients.pop().unwrap();
+            for client in &mut clients {
+                client.write_cmd(&["PUBLISH", "isolation", "payload"]).await;
+            }
+            let mut release_writes = Vec::new();
+            for _ in &clients {
+                release_writes.push(
+                    tokio::time::timeout(bound, writes.recv())
+                        .await
+                        .expect("PUBLISH must enter its fan-out write")
+                        .unwrap(),
+                );
+            }
+            assert_eq!(plane.snapshot().data.inflight, PUBLISHES as u64);
+            let rejected =
+                tokio::time::timeout(bound, extra.cmd(&["PUBLISH", "isolation", "extra"]))
+                    .await
+                    .expect("PUBLISH over the Data budget must be rejected promptly");
+            assert_resp_throttled(&rejected, 2);
+
+            let create_body = json!({ "cluster_id": "publish-c1" }).to_string();
+            let created = tokio::time::timeout(
+                bound,
+                send_signed_h2(
+                    &edge_reloader(&stack),
+                    stack.pod_a.api_addr(),
+                    &ak,
+                    &sk,
+                    &SignedCall {
+                        method: Method::POST,
+                        path: "/v1/kvstore/clusters",
+                        service: "kvstore",
+                        region: "us-east-1",
+                        headers: &[("content-type", "application/json")],
+                        body: create_body.as_bytes(),
+                    },
+                ),
+            )
+            .await
+            .expect("signed HTTP Control must complete while PUBLISH writes are blocked");
+            assert_eq!(created.status(), StatusCode::CREATED);
+            assert_eq!(plane.snapshot().data.inflight, PUBLISHES as u64);
+
+            for release in release_writes {
+                release.send(()).unwrap();
+            }
+            for client in &mut clients {
+                let reply = tokio::time::timeout(bound, client.read_frame())
+                    .await
+                    .unwrap();
+                assert_eq!(reply, Some(RespValue::integer(0)));
+            }
+            assert_eq!(plane.snapshot().data.inflight, 0);
+            drop((clients, extra));
+            stop.send(true).unwrap();
+            resp.await.unwrap().unwrap();
+            stack.shutdown().await;
+        }));
 }
 
 #[tokio::test]

@@ -14,10 +14,23 @@ use contracts::table::{
     TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, encode_rpc_request,
     validate_item,
 };
-use kvstore::{KvEngine, RespValue, SessionState};
+use kvstore::{KvEngine, PubSubBroker, PubSubScope, RespValue, SessionState};
 use model::time::Clock;
 use model::{Error, Result};
 use parking_lot::{Mutex, RwLock};
+
+#[allow(dead_code)]
+pub async fn publish_on_test_worker(
+    broker: &PubSubBroker,
+    scope: &PubSubScope,
+    channel: &[u8],
+    payload: &[u8],
+) -> std::result::Result<i64, RespValue> {
+    let persist = broker.prepare_publish(scope, channel, payload).await?;
+    tokio::task::spawn_blocking(persist)
+        .await
+        .map_err(|err| RespValue::error(format!("test publish worker failed: {err}")))?
+}
 
 /// Deterministic test clock with millisecond precision (zero sleeps).
 pub struct MockClock {

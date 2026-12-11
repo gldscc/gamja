@@ -9,7 +9,7 @@ use super::{
 };
 use crate::plane::{classify_resp_plane, resp_rejection_value};
 use bytes::Bytes;
-use gateway_kit::plane::PlaneClass;
+use gateway_kit::plane::{PlaneClass, PlanePermit};
 use kvstore::{RespValue, RespVersion, encoded_len, engine::ERR_NOAUTH};
 use std::sync::Arc;
 use tokio::time::timeout_at;
@@ -181,7 +181,7 @@ async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAc
                 conn.push_frame(&RespValue::error("ERR invalid command frame"));
                 SessionAction::Continue
             }
-            PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd).await,
+            PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd, None).await,
             PipelineEntry::Fatal(_) => SessionAction::Close,
         };
     }
@@ -190,7 +190,7 @@ async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAc
         PipelineEntry::Command(cmd) => classify_resp_plane(cmd),
         PipelineEntry::Invalid | PipelineEntry::Fatal(_) => PlaneClass::default_unclassified(),
     };
-    let _permit = match conn.server.plane.try_acquire_post_auth(class) {
+    let permit = match conn.server.plane.try_acquire_post_auth(class) {
         Ok(permit) => permit,
         Err(rej) => {
             conn.push_frame(&resp_rejection_value(rej));
@@ -202,7 +202,7 @@ async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAc
             conn.push_frame(&RespValue::error("ERR invalid command frame"));
             SessionAction::Continue
         }
-        PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd).await,
+        PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd, Some(permit)).await,
         PipelineEntry::Fatal(_) => SessionAction::Close,
     }
 }
@@ -221,7 +221,11 @@ fn ping_reply(conn: &ConnState, args: &[Bytes]) -> RespValue {
     }
 }
 
-async fn dispatch_command(conn: &mut ConnState, cmd: &[Bytes]) -> SessionAction {
+async fn dispatch_command(
+    conn: &mut ConnState,
+    cmd: &[Bytes],
+    permit: Option<PlanePermit>,
+) -> SessionAction {
     let args = cmd.get(1..).unwrap_or(&[]);
     match classify_command(cmd) {
         None => conn.push_frame(&RespValue::error("ERR empty or invalid command")),
@@ -252,8 +256,10 @@ async fn dispatch_command(conn: &mut ConnState, cmd: &[Bytes]) -> SessionAction 
         Some(_) if resp2_subscribed(conn) => {
             conn.push_frame(&RespValue::error(ERR_SUBSCRIBED_CONTEXT));
         }
-        Some(CommandKind::Publish) => handle_publish(conn, args).await,
-        Some(CommandKind::Engine) => {
+        Some(CommandKind::Publish) if let Some(permit) = permit => {
+            handle_publish(conn, args, permit).await;
+        }
+        Some(CommandKind::Publish | CommandKind::Engine) => {
             conn.push_frame(&RespValue::error("ERR unexpected engine command state"));
         }
     }

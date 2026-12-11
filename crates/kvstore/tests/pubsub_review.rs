@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock};
+use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
 use contracts::table::{MAX_ITEM_BYTES, TableId};
 use kvstore::pubsub::{
     DisconnectReason, PubSubBroker, PubSubConfig, PubSubRow, PubSubScope, SubscriberHandle,
@@ -97,8 +97,7 @@ async fn late_visible_lower_sort_key_row_is_still_delivered() {
     // from another publisher is already visible and consumed.
     clock.advance_ms(100);
     let late = PubSubRow::build(&scope, "orders", b"late", T0 + 50, 7, "pod-c").unwrap();
-    writer
-        .publish(&scope, b"orders", b"early-visible")
+    publish_on_test_worker(&writer, &scope, b"orders", b"early-visible")
         .await
         .unwrap();
     assert_eq!(
@@ -135,7 +134,9 @@ async fn concurrent_publishes_from_two_pods_are_delivered_exactly_once() {
             expected.insert(payload.clone());
             let (pod, scope) = (Arc::clone(&pod), scope.clone());
             tasks.push(tokio::spawn(async move {
-                pod.publish(&scope, b"orders", &payload).await.unwrap();
+                publish_on_test_worker(&pod, &scope, b"orders", &payload)
+                    .await
+                    .unwrap();
             }));
         }
     }
@@ -164,8 +165,12 @@ async fn publisher_clock_skew_within_bound_is_delivered_once() {
     let mut sub = subscriber(&reader, b"orders").await;
     let scope = PubSubScope::new("tenant-a", "default");
 
-    ahead.publish(&scope, b"orders", b"ahead").await.unwrap();
-    behind.publish(&scope, b"orders", b"behind").await.unwrap();
+    publish_on_test_worker(&ahead, &scope, b"orders", b"ahead")
+        .await
+        .unwrap();
+    publish_on_test_worker(&behind, &scope, b"orders", b"behind")
+        .await
+        .unwrap();
     let got: BTreeSet<Bytes> = collect(&mut sub, 2).await.into_iter().collect();
     assert_eq!(
         got,
@@ -194,8 +199,7 @@ async fn rejected_publish_never_touches_or_evicts_subscribers() {
         .unwrap();
 
     let oversized = Bytes::from(vec![b'x'; MAX_ITEM_BYTES + 1]);
-    let err = broker
-        .publish(&scope, b"orders", &oversized)
+    let err = publish_on_test_worker(&broker, &scope, b"orders", &oversized)
         .await
         .unwrap_err();
     assert!(matches!(err, RespValue::SimpleError(_)), "{err:?}");
@@ -204,7 +208,9 @@ async fn rejected_publish_never_touches_or_evicts_subscribers() {
     assert!(sub.try_recv().is_err());
     assert_eq!(table.row_count(), 0);
 
-    let delivered = broker.publish(&scope, b"orders", b"ok").await.unwrap();
+    let delivered = publish_on_test_worker(&broker, &scope, b"orders", b"ok")
+        .await
+        .unwrap();
     assert_eq!(delivered, 1);
     assert_eq!(
         payload_of(&sub.recv().await.unwrap()),
@@ -252,12 +258,16 @@ async fn charge_boundary(pattern: bool, cap_delta: isize) -> (bool, bool) {
     } else {
         broker.subscribe(sub.id(), &target).await.unwrap();
     }
-    let delivered = broker.publish(&scope, b"orders", &payload).await.unwrap();
+    let delivered = publish_on_test_worker(&broker, &scope, b"orders", &payload)
+        .await
+        .unwrap();
     let fits = delivered == 1 && !sub.is_disconnected();
     if fits {
         assert_eq!(sub.queued_bytes(), charge, "charge must be exact");
     }
-    let second = broker.publish(&scope, b"orders", b"x").await.unwrap();
+    let second = publish_on_test_worker(&broker, &scope, b"orders", b"x")
+        .await
+        .unwrap();
     broker.shutdown().await;
     (fits, second == 1)
 }
@@ -350,7 +360,12 @@ async fn queued_payloads_never_retain_the_callers_request_buffer() {
     let request = Bytes::from(vec![b'r'; 1 << 20]);
     let arg = request.slice(4_096..4_112);
     let backing = request.as_ptr_range();
-    assert_eq!(broker.publish(&scope, b"orders", &arg).await.unwrap(), 2);
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"orders", &arg)
+            .await
+            .unwrap(),
+        2
+    );
     drop(request);
 
     for sub in [&mut exact, &mut pattern] {
@@ -384,8 +399,12 @@ async fn eviction_stays_visible_after_a_concurrent_idle_release() {
 
     // Overflow the 1-message queue: the slow-consumer eviction races the connection's
     // own unsubscribe + idle release, which observes `None` instead of an idle `Some(0)`.
-    broker.publish(&scope, b"orders", b"1").await.unwrap();
-    broker.publish(&scope, b"orders", b"2").await.unwrap();
+    publish_on_test_worker(&broker, &scope, b"orders", b"1")
+        .await
+        .unwrap();
+    publish_on_test_worker(&broker, &scope, b"orders", b"2")
+        .await
+        .unwrap();
     assert_eq!(broker.subscription_count(sub.id()).await, None);
     assert!(broker.unsubscribe(sub.id(), &[]).await.is_err());
     broker.disconnect(sub.id()).await;

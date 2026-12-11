@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock};
+use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
 use contracts::table::{AttributeValue, TableId};
 use kvstore::pubsub::{
     ATTR_CH, ATTR_PAYLOAD, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, MAX_SUBSCRIPTIONS_PER_CONN,
@@ -69,8 +69,7 @@ async fn local_exact_and_pattern_pubsub_and_resp2_vs_resp3_encoding() {
         Bytes::from_static(b">3\r\n$10\r\npsubscribe\r\n$8\r\norders.*\r\n:1\r\n")
     );
 
-    let delivered = broker
-        .publish(&scope, b"orders.created", b"{\"id\":42}")
+    let delivered = publish_on_test_worker(&broker, &scope, b"orders.created", b"{\"id\":42}")
         .await
         .unwrap();
     assert_eq!(delivered, 2);
@@ -212,8 +211,7 @@ async fn cross_pod_fanout_row_format_zero_local_echo_and_tenant_isolation() {
 
     // Advance 1ms and publish on Pod A.
     clock.advance_ms(1);
-    let delivered = pod_a
-        .publish(&scope_a, b"chat.room1", b"hello-world")
+    let delivered = publish_on_test_worker(&pod_a, &scope_a, b"chat.room1", b"hello-world")
         .await
         .unwrap();
     assert_eq!(delivered, 1);
@@ -330,8 +328,7 @@ async fn slow_subscriber_eviction_on_msg_cap_and_byte_cap_without_blocking_publi
 
     for i in 0..270u32 {
         let payload = Bytes::from(format!("m-{i}"));
-        broker_msgs
-            .publish(&scope, b"firehose", &payload)
+        publish_on_test_worker(&broker_msgs, &scope, b"firehose", &payload)
             .await
             .unwrap();
         let received = tokio::time::timeout(Duration::from_millis(200), fast.recv())
@@ -368,8 +365,7 @@ async fn slow_subscriber_eviction_on_msg_cap_and_byte_cap_without_blocking_publi
 
     let big_payload = Bytes::from(vec![b'x'; 20 * 1024]);
     for _ in 0..20 {
-        broker_bytes
-            .publish(&scope, b"blobs", &big_payload)
+        publish_on_test_worker(&broker_bytes, &scope, b"blobs", &big_payload)
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_millis(200), fast_b.recv())

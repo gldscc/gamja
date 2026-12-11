@@ -351,19 +351,19 @@ impl PubSubBroker {
             .unwrap_or_else(|_| Err(RespValue::error(ACTIVATION_TIMED_OUT_ERR)))
     }
 
-    /// Publish a message: validate the complete fan-out row first, then deliver locally
-    /// (microsecond fast path) and persist 1 short-TTL row to `_gamja.kvstore.pubsub`
-    /// for cross-pod fan-out. A rejected publish never touches subscriber queues.
+    /// Validate the fan-out row and deliver locally, then return the blocking write
+    /// for the caller to schedule. The write returns the local delivery count on success.
+    /// Validation errors leave subscriber queues untouched.
     ///
     /// The payload is copied exactly once into broker-owned compact storage shared by
     /// every local subscriber queue, so queued frames never retain the caller's (possibly
     /// much larger) request buffer.
-    pub async fn publish(
+    pub async fn prepare_publish(
         &self,
         scope: &PubSubScope,
         channel: &[u8],
         payload: &[u8],
-    ) -> Result<i64, RespValue> {
+    ) -> Result<impl FnOnce() -> Result<i64, RespValue> + Send + 'static, RespValue> {
         scope.validate()?;
         let channel_str = parse_single_name(channel, "channel")?;
         let row = PubSubRow::build(
@@ -379,11 +379,7 @@ impl PubSubBroker {
 
         let table = Arc::clone(&self.table);
         let table_id = self.config.pubsub_table_id;
-        tokio::task::spawn_blocking(move || row.put(table.as_ref(), table_id))
-            .await
-            .map_err(|_| RespValue::error("ERR pubsub fanout worker failed"))??;
-
-        Ok(delivered as i64)
+        Ok(move || row.put(table.as_ref(), table_id).map(|_| delivered as i64))
     }
 
     /// Deliver an event received from a remote pod to local subscribers (never writes back to DDB).

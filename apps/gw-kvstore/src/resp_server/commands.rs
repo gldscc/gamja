@@ -3,6 +3,7 @@
 
 use super::session::ConnState;
 use bytes::Bytes;
+use gateway_kit::plane::PlanePermit;
 use kvstore::{PubSubScope, RespValue, RespVersion, SubscriberHandle};
 
 pub(super) async fn handle_auth(conn: &mut ConnState, args: &[Bytes]) {
@@ -224,7 +225,7 @@ pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_
     conn.defer_behind_queued(res.unwrap_or_else(|err| vec![err]));
 }
 
-pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes]) {
+pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit: PlanePermit) {
     if args.len() != 2 {
         conn.push_frame(&RespValue::error(
             "ERR wrong number of arguments for 'PUBLISH' command",
@@ -232,8 +233,26 @@ pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes]) {
         return;
     }
     let scope = PubSubScope::new(&conn.session.namespace, &conn.session.cluster);
-    match conn.server.pubsub.publish(&scope, &args[0], &args[1]).await {
-        Ok(delivered) => conn.push_frame(&RespValue::integer(delivered)),
-        Err(err) => conn.push_frame(&err),
-    }
+    let persist = match conn
+        .server
+        .pubsub
+        .prepare_publish(&scope, &args[0], &args[1])
+        .await
+    {
+        Ok(persist) => persist,
+        Err(err) => {
+            conn.push_frame(&err);
+            return;
+        }
+    };
+    let reply = match conn
+        .server
+        .executors
+        .run_with_permit(permit.class(), permit, persist)
+        .await
+    {
+        Ok((result, _permit)) => result.map_or_else(|err| err, RespValue::integer),
+        Err(_) => RespValue::error("ERR pubsub fanout worker failed"),
+    };
+    conn.push_frame(&reply);
 }
