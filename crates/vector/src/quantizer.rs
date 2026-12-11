@@ -281,8 +281,12 @@ impl Int8ScalarQuantizer {
         Self { dim }
     }
 
-    fn quantize_affine_into(vec: &[f32], out_bytes: &mut Vec<u8>) -> (f32, f32, f32, f32) {
-        out_bytes.clear();
+    fn quantize_affine_into(vec: &[f32], out_bytes: &mut [u8]) -> (f32, f32, f32, f32) {
+        assert_eq!(
+            vec.len(),
+            out_bytes.len(),
+            "int8 quantize output length mismatch"
+        );
         if vec.is_empty() {
             return (0.0, 0.0, 0.0, 0.0);
         }
@@ -302,15 +306,14 @@ impl Int8ScalarQuantizer {
         };
         let offset = min + 127.0 * scale;
         let mut sum_q = 0i32;
-        out_bytes.reserve(vec.len());
         if scale == 0.0 {
-            out_bytes.resize(vec.len(), 0);
+            out_bytes.fill(0);
         } else {
             let inv_scale = 1.0 / scale;
-            for &v in vec {
+            for (&v, dst) in vec.iter().zip(out_bytes.iter_mut()) {
                 let q = ((v - offset) * inv_scale).round().clamp(-127.0, 127.0) as i8;
                 sum_q += q as i32;
-                out_bytes.push(q as u8);
+                *dst = q as u8;
             }
         }
         (min, scale, sum_q as f32, norm_sq)
@@ -333,9 +336,7 @@ impl Quantizer for Int8ScalarQuantizer {
 
     fn encode(&self, vec: &[f32], code_out: &mut [u8], meta_out: &mut [u8]) -> Result<()> {
         validate_encode_args(self.dim, self.code_bytes(), 16, vec, code_out, meta_out)?;
-        let mut tmp = Vec::with_capacity(self.dim);
-        let (min, scale, sum_q, norm_sq) = Self::quantize_affine_into(vec, &mut tmp);
-        code_out.copy_from_slice(&tmp);
+        let (min, scale, sum_q, norm_sq) = Self::quantize_affine_into(vec, code_out);
         meta_out[0..4].copy_from_slice(&min.to_le_bytes());
         meta_out[4..8].copy_from_slice(&scale.to_le_bytes());
         meta_out[8..12].copy_from_slice(&sum_q.to_le_bytes());
@@ -360,6 +361,7 @@ impl Quantizer for Int8ScalarQuantizer {
         }
         out.kind = Some(QuantizerKind::Int8Scalar);
         out.dim = self.dim;
+        out.i8_bytes.resize(self.dim, 0);
         let (min, scale, sum_q, norm_sq) = Self::quantize_affine_into(query, &mut out.i8_bytes);
         out.i8_offset = min + 127.0 * scale;
         out.i8_scale = scale;
