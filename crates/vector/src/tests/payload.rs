@@ -445,4 +445,135 @@ fn payload_index_incremental_updates_and_bounds_are_atomic() {
     ));
     assert_eq!(idx.total_docs(), 2);
     assert_eq!(idx.total_postings(), 5);
+
+    // Updating an existing document must account for shared terms: removing its
+    // posting for `a` cannot retire the dictionary entry while doc 2 owns one.
+    assert!(matches!(
+        idx.upsert_doc(
+            1,
+            &[
+                ("cat", PayloadValue::Keyword("music".into())),
+                ("tags", PayloadValue::TagSet(vec!["d".into(), "c".into()])),
+            ]
+        ),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+    // Adding only an existing term would exceed the global posting limit, even
+    // though the dictionary itself is still within bounds.
+    assert!(matches!(
+        idx.upsert_doc(
+            2,
+            &[
+                ("tags", PayloadValue::TagSet(vec!["c".into(), "a".into()])),
+                ("cat", PayloadValue::Keyword("music".into())),
+            ]
+        ),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(idx.total_docs(), 2);
+    assert_eq!(idx.total_postings(), 5);
+    assert_eq!(
+        idx.evaluate(&kw_eq("cat", "books"))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![1]
+    );
+    assert_eq!(
+        idx.evaluate(&kw_eq("cat", "music"))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![2]
+    );
+    assert_eq!(
+        idx.evaluate(&tags_all("tags", &["a"]))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        idx.evaluate(&tags_all("tags", &["c"]))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![1]
+    );
+    assert!(idx.evaluate(&tags_all("tags", &["d"])).unwrap().is_empty());
+
+    // At both limits, each sole-owner term retirement permits exactly one new
+    // term. Reorder the input fields and tags on each repeated update.
+    let mut retired = "c";
+    for added in ["d", "e", "c"] {
+        idx.upsert_doc(
+            1,
+            &[
+                ("tags", PayloadValue::TagSet(vec![added.into(), "a".into()])),
+                ("cat", PayloadValue::Keyword("books".into())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(idx.total_postings(), 5);
+        assert!(
+            idx.evaluate(&tags_all("tags", &[retired]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            idx.evaluate(&tags_all("tags", &[added, "a"]))
+                .unwrap()
+                .to_sorted_vec(),
+            vec![1]
+        );
+        assert_eq!(
+            idx.evaluate(&tags_all("tags", &["a"]))
+                .unwrap()
+                .to_sorted_vec(),
+            vec![1, 2]
+        );
+        retired = added;
+    }
+
+    // Duplicate inputs collapse to a single posting; an already canonicalized
+    // set is a no-op. Empty and omitted sets both remove all of the doc's tags.
+    for (tags, expected_postings) in [
+        (vec!["a".into(), "a".into()], 4),
+        (vec!["a".into()], 4),
+        (vec![], 3),
+        (vec!["d".into(), "a".into()], 5),
+    ] {
+        idx.upsert_doc(
+            1,
+            &[
+                ("cat", PayloadValue::Keyword("books".into())),
+                ("tags", PayloadValue::TagSet(tags)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(idx.total_postings(), expected_postings);
+    }
+    idx.upsert_doc(1, &[("cat", PayloadValue::Keyword("books".into()))])
+        .unwrap();
+    assert_eq!(idx.total_postings(), 3);
+    assert_eq!(
+        idx.evaluate(&tags_all("tags", &["a"]))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![2]
+    );
+    assert!(idx.evaluate(&tags_all("tags", &["d"])).unwrap().is_empty());
+    assert!(idx.remove_doc(1));
+    assert!(idx.remove_doc(2));
+    assert_eq!(idx.total_docs(), 0);
+    assert_eq!(idx.total_postings(), 0);
+    // Both dictionary slots must be free following the removals.
+    idx.upsert_doc(
+        3,
+        &[("tags", PayloadValue::TagSet(vec!["x".into(), "y".into()]))],
+    )
+    .unwrap();
+    assert_eq!(idx.total_postings(), 2);
+    assert_eq!(
+        idx.evaluate(&tags_all("tags", &["x", "y"]))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![3]
+    );
 }
