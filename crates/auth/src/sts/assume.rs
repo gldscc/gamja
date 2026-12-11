@@ -238,7 +238,7 @@ impl Authority {
         caller.check_quarantine(contracts::iam_actions::sts::ASSUME_ROLE)?;
         let validated = ValidatedAssumeRoleInput::from_assume_role(params)?;
 
-        if caller.chain_depth >= MAX_ROLE_CHAIN_DEPTH {
+        if caller.chain_depth() >= MAX_ROLE_CHAIN_DEPTH {
             return Err(Error::Unauthorized);
         }
 
@@ -260,7 +260,7 @@ impl Authority {
         role: RoleRecord,
     ) -> Result<AssumedRoleCredentials> {
         let effective_duration = validated.effective_duration(&role)?;
-        let caller_identity = caller.identity.as_deref();
+        let caller_identity = caller.payload.identity.as_ref();
         let mut inherited_tags = BTreeMap::new();
         let mut inherited_transitive = Vec::new();
         if let Some(cid) = caller_identity {
@@ -316,7 +316,7 @@ impl Authority {
                 now_secs,
                 request_tags: &merged.request,
                 external_id: validated.external_id,
-                email_verified: caller.email_verified,
+                email_verified: caller.email_verified(),
                 require_tag_session,
             },
         )?;
@@ -324,7 +324,7 @@ impl Authority {
         let mut next_identity = caller_identity.cloned().unwrap_or_else(|| Identity {
             provider: IdentityProvider::Local,
             issuer: "sts".to_owned(),
-            subject: caller.user_id.chars().take(256).collect(),
+            subject: caller.user_id().chars().take(256).collect(),
             ..Identity::default()
         });
         next_identity.tags = merged.merged;
@@ -335,7 +335,7 @@ impl Authority {
         let expires = now_secs
             .checked_add(effective_duration)
             .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
-        let next_depth = caller.chain_depth + 1;
+        let next_depth = caller.chain_depth() + 1;
         let credentials = self
             .persist_issued_credentials(Issued {
                 identity: next_identity,
@@ -347,7 +347,7 @@ impl Authority {
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 revocation_epoch: None,
-                email_verified: caller.email_verified,
+                email_verified: caller.email_verified(),
             })
             .await?;
 
@@ -377,9 +377,9 @@ impl Authority {
             )
             .await?;
         Ok(CallerIdentity {
-            account_id: session.account_id.clone(),
+            account_id: session.account_id().to_owned(),
             arn: session.caller_arn(),
-            user_id: session.user_id.clone(),
+            user_id: session.user_id().to_owned(),
         })
     }
 
@@ -1071,10 +1071,13 @@ mod tests {
             "static-secret-key-for-sts-caller-id-test",
         );
         auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
-            secret_key: ssk.into(), session_token: None, expires_at: None, principal: format!("static:{sak}"),
-            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
-            session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
-            account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None, cached_at: Instant::now(),
+            secret_key: contracts::SecretString::new(ssk), session_token: None, expires_at: None, principal: format!("static:{sak}"),
+            payload: Arc::new(crate::sts::SigningSessionPayload {
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
+                session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
+                account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
+            }),
+            cached_at: Instant::now(),
         }), auth.sts_cache.epoch());
         let gbody = b"Action=GetCallerIdentity&Version=2011-06-15";
         let gh = signed_sts_headers(sak, ssk, None, gbody);
@@ -1191,10 +1194,9 @@ mod tests {
             .await
             .unwrap()
             .expect("issued service STS session must be stored and resolvable");
-        assert_eq!(session.chain_depth, 0);
+        assert_eq!(session.chain_depth(), 0);
         let principal = session
-            .authz_principal
-            .as_ref()
+            .authz_principal()
             .expect("STS session must carry authz_principal");
 
         let allow_decision = auth
@@ -1260,8 +1262,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let narrow_principal = narrow_session.authz_principal.as_ref().unwrap();
-        let session_policy = narrow_session.session_policy_json.as_deref();
+        let narrow_principal = narrow_session.authz_principal().unwrap();
+        let session_policy = narrow_session.session_policy_json();
 
         let mut allow_narrow_req = crate::authz::AuthzRequest::new(
             "s3:GetObject",

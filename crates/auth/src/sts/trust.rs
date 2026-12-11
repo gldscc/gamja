@@ -98,7 +98,7 @@ pub(super) fn build_sigv4_trust_caller(
     source_identity: Option<&str>,
     request_tags: &BTreeMap<String, String>,
 ) -> Result<Principal> {
-    if let Some(p) = &caller.authz_principal {
+    if let Some(p) = caller.authz_principal() {
         let mut tags = p.tags().clone();
         for (k, v) in request_tags {
             if tags.len() < MAX_PRINCIPAL_TAGS || tags.contains_key(k) {
@@ -130,25 +130,25 @@ pub(super) fn build_sigv4_trust_caller(
             peer_node_id: None,
         });
     }
-    let ns = contracts::authz::normalize_account_to_namespace(&caller.account_id).to_owned();
-    let arn = if caller.role_arn.is_empty() {
+    let ns = contracts::authz::normalize_account_to_namespace(caller.account_id()).to_owned();
+    let arn = if caller.role_arn().is_empty() {
         format!("arn:gamja:iam::{ns}:static/{access}")
     } else {
         caller.caller_arn()
     };
     Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: if caller.role_arn.is_empty() {
+        kind: if caller.role_arn().is_empty() {
             PrincipalKind::StaticKey
         } else {
             PrincipalKind::RoleSession
         },
         arn,
         namespace: ns,
-        userid: caller.user_id.clone(),
-        role_name: parse_role_account_and_name(&caller.role_arn)
+        userid: caller.user_id().to_owned(),
+        role_name: parse_role_account_and_name(caller.role_arn())
             .1
             .map(str::to_owned),
-        role_session_name: caller.session_name.clone(),
+        role_session_name: caller.payload.session_name.clone(),
         source_identity: source_identity.map(str::to_owned),
         issuer: None,
         sub: None,

@@ -86,7 +86,7 @@ impl Authority {
         let cached = Arc::new(CachedSigningSession::from_static_key(
             CachedStaticKeyInput {
                 access_key: record.access_key.clone(),
-                secret_key: secret.as_str().to_owned(),
+                secret_key: contracts::SecretString::new(secret.as_str().to_owned()),
                 expires_at: record.expires_at,
                 principal: format!("static:{}", record.access_key),
                 role_arn: record.role_arn.clone().unwrap_or_default(),

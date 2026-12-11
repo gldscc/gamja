@@ -1,6 +1,6 @@
 //! STS credential types, signing sessions, token derivation, and issued-record persistence.
 
-use super::{CachedSigningSession, assume};
+use super::{CachedSigningSession, SigningSessionPayload, assume};
 use crate::{
     Authority,
     identity::{Identity, IdentityProvider},
@@ -35,60 +35,51 @@ pub struct SigningCredential {
 /// A signing identity and policy evaluated against one published authority view.
 pub struct SigningSession {
     pub credential: SigningCredential,
-    pub(super) inline_policy_json: Option<String>,
-    pub(super) session_policy_json: Option<String>,
-    pub(super) identity: Option<Arc<Identity>>,
-    pub(super) authz_principal: Option<contracts::authz::Principal>,
+    pub(super) payload: Arc<SigningSessionPayload>,
     pub(super) authorizer: Option<Arc<crate::authz::Authorizer>>,
     pub(super) quarantine: Arc<contracts::QuarantineSet>,
-    pub(crate) chain_depth: u8,
-    pub(crate) role_arn: String,
-    pub(crate) account_id: String,
-    pub(crate) user_id: String,
-    pub(crate) session_name: Option<String>,
-    pub(crate) email_verified: Option<bool>,
 }
 
 impl SigningSession {
     pub fn role_arn(&self) -> &str {
-        &self.role_arn
+        &self.payload.role_arn
     }
 
     pub fn account_id(&self) -> &str {
-        &self.account_id
+        &self.payload.account_id
     }
 
     pub fn user_id(&self) -> &str {
-        &self.user_id
+        &self.payload.user_id
     }
 
     pub fn chain_depth(&self) -> u8 {
-        self.chain_depth
+        self.payload.chain_depth
     }
 
     pub fn email_verified(&self) -> Option<bool> {
-        self.email_verified
+        self.payload.email_verified
     }
 
     pub fn inline_policy_json(&self) -> Option<&str> {
-        self.inline_policy_json.as_deref()
+        self.payload.inline_policy_json.as_deref()
     }
 
     pub fn session_policy_json(&self) -> Option<&str> {
-        self.session_policy_json.as_deref()
+        self.payload.session_policy_json.as_deref()
     }
 
     /// Return the resolved role-only [`contracts::authz::Principal`] if issued against `AuthzStore`.
     pub fn authz_principal(&self) -> Option<&contracts::authz::Principal> {
-        self.authz_principal.as_ref()
+        self.payload.authz_principal.as_ref()
     }
 
     pub fn caller_arn(&self) -> String {
         assume::build_caller_identity_arn(
-            &self.account_id,
-            &self.role_arn,
-            self.session_name.as_deref(),
-            &self.user_id,
+            &self.payload.account_id,
+            &self.payload.role_arn,
+            self.payload.session_name.as_deref(),
+            &self.payload.user_id,
         )
     }
 
@@ -96,10 +87,11 @@ impl SigningSession {
     pub fn is_quarantined(&self) -> bool {
         self.quarantine.is_quarantined(&self.credential.principal)
             || self
+                .payload
                 .identity
                 .as_ref()
                 .is_some_and(|id| self.quarantine.is_quarantined(&id.subject))
-            || self.quarantine.is_quarantined(&self.user_id)
+            || self.quarantine.is_quarantined(&self.payload.user_id)
     }
 
     /// Enforce wait-free quarantine on a SigV4 action; returns canonical quarantine error on denial.
@@ -124,15 +116,16 @@ impl SigningSession {
         {
             return Ok(false);
         }
-        let (Some(authorizer), Some(principal)) = (&self.authorizer, &self.authz_principal) else {
+        let (Some(authorizer), Some(principal)) = (&self.authorizer, &self.payload.authz_principal)
+        else {
             return Ok(false);
         };
         let mut req = crate::authz::AuthzRequest::new(action, resource);
-        req.email_verified = self.email_verified;
-        if let Some(inline) = &self.inline_policy_json {
+        req.email_verified = self.payload.email_verified;
+        if let Some(inline) = &self.payload.inline_policy_json {
             req = req.with_inline_policy(inline);
         }
-        if let Some(sp_json) = &self.session_policy_json {
+        if let Some(sp_json) = &self.payload.session_policy_json {
             req = req.with_session_policy(sp_json);
         }
         let decision = authorizer.authorize(principal, &req)?;
@@ -380,26 +373,18 @@ impl Authority {
     ) -> SigningSession {
         SigningSession {
             credential: SigningCredential {
-                secret_key: contracts::SecretString::new(cached.secret_key.clone()),
+                secret_key: cached.secret_key.clone(),
                 session_token: cached.session_token.clone(),
                 expires_at: cached.expires_at,
                 principal: cached.principal.clone(),
             },
-            inline_policy_json: cached.inline_policy_json.clone(),
-            session_policy_json: cached.session_policy_json.clone(),
-            identity: cached.identity.as_ref().map(Arc::clone),
-            authz_principal: cached.authz_principal.clone(),
             authorizer: cached
+                .payload
                 .authz_principal
                 .as_ref()
                 .map(|_| Arc::clone(&self.authorizer)),
+            payload: Arc::clone(&cached.payload),
             quarantine: Arc::clone(&self.quarantine),
-            chain_depth: cached.chain_depth,
-            role_arn: cached.role_arn.clone(),
-            account_id: cached.account_id.clone(),
-            user_id: cached.user_id.clone(),
-            session_name: cached.session_name.clone(),
-            email_verified: cached.email_verified,
         }
     }
 }

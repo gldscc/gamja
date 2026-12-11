@@ -31,7 +31,7 @@ const STS_SESSION_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct CachedStaticKeyInput {
     pub(crate) access_key: String,
-    pub(crate) secret_key: String,
+    pub(crate) secret_key: contracts::SecretString,
     pub(crate) expires_at: Option<u64>,
     pub(crate) principal: String,
     pub(crate) role_arn: String,
@@ -41,14 +41,12 @@ pub(crate) struct CachedStaticKeyInput {
     pub(crate) authz_principal: Option<contracts::authz::Principal>,
 }
 
-pub(crate) struct CachedSigningSession {
-    pub(crate) secret_key: String,
-    pub(crate) session_token: Option<String>,
-    pub(crate) expires_at: Option<u64>,
-    pub(crate) principal: String,
+/// Immutable non-secret session metadata and authorization payload shared via `Arc`
+/// between cached entries and [`super::SigningSession`] views on warm cache hits.
+pub(crate) struct SigningSessionPayload {
     pub(crate) inline_policy_json: Option<String>,
     pub(crate) session_policy_json: Option<String>,
-    pub(crate) identity: Option<Arc<Identity>>,
+    pub(crate) identity: Option<Identity>,
     pub(crate) authz_principal: Option<contracts::authz::Principal>,
     pub(crate) chain_depth: u8,
     pub(crate) role_arn: String,
@@ -56,6 +54,14 @@ pub(crate) struct CachedSigningSession {
     pub(crate) user_id: String,
     pub(crate) session_name: Option<String>,
     pub(crate) email_verified: Option<bool>,
+}
+
+pub(crate) struct CachedSigningSession {
+    pub(crate) secret_key: contracts::SecretString,
+    pub(crate) session_token: Option<String>,
+    pub(crate) expires_at: Option<u64>,
+    pub(crate) principal: String,
+    pub(crate) payload: Arc<SigningSessionPayload>,
     #[cfg(test)]
     pub(crate) cached_at: Instant,
 }
@@ -72,16 +78,18 @@ impl CachedSigningSession {
             session_token: None,
             expires_at: input.expires_at,
             principal: input.principal,
-            inline_policy_json: input.inline_policy_json,
-            session_policy_json: input.session_policy_json,
-            identity: Some(Arc::new(input.identity)),
-            authz_principal: input.authz_principal,
-            chain_depth: 0,
-            role_arn: input.role_arn,
-            account_id,
-            user_id,
-            session_name: None,
-            email_verified: None,
+            payload: Arc::new(SigningSessionPayload {
+                inline_policy_json: input.inline_policy_json,
+                session_policy_json: input.session_policy_json,
+                identity: Some(input.identity),
+                authz_principal: input.authz_principal,
+                chain_depth: 0,
+                role_arn: input.role_arn,
+                account_id,
+                user_id,
+                session_name: None,
+                email_verified: None,
+            }),
             #[cfg(test)]
             cached_at: Instant::now(),
         }
@@ -92,27 +100,29 @@ impl CachedSigningSession {
     /// inline structs, string allocations, and collection elements. Shared
     /// allocations are charged in full; allocator-specific metadata is excluded.
     fn retained_weight(&self, access: &str) -> usize {
+        let payload = &self.payload;
         let strings = [
-            Some(&self.secret_key),
             self.session_token.as_ref(),
             Some(&self.principal),
-            self.inline_policy_json.as_ref(),
-            self.session_policy_json.as_ref(),
-            Some(&self.role_arn),
-            Some(&self.account_id),
-            Some(&self.user_id),
-            self.session_name.as_ref(),
+            payload.inline_policy_json.as_ref(),
+            payload.session_policy_json.as_ref(),
+            Some(&payload.role_arn),
+            Some(&payload.account_id),
+            Some(&payload.user_id),
+            payload.session_name.as_ref(),
         ];
         let mut weight = size_of::<Self>()
+            + size_of::<SigningSessionPayload>()
             + size_of::<CachedSessionEntry>()
-            + 2 * (size_of::<String>() + access.len());
+            + 2 * (size_of::<String>() + access.len())
+            + self.secret_key.len();
         for string in strings.into_iter().flatten() {
             weight = weight.saturating_add(string.capacity());
         }
-        if let Some(identity) = &self.identity {
+        if let Some(identity) = &payload.identity {
             weight = weight.saturating_add(identity_weight(identity));
         }
-        if let Some(principal) = &self.authz_principal {
+        if let Some(principal) = &payload.authz_principal {
             weight = weight.saturating_add(principal_weight(principal));
         }
         weight
@@ -146,6 +156,7 @@ fn claims_weight(claims: &BTreeMap<String, Vec<String>>) -> usize {
 }
 
 fn identity_weight(identity: &Identity) -> usize {
+    // Inline size is already included in SigningSessionPayload.
     let strings = [
         Some(&identity.issuer),
         Some(&identity.subject),
@@ -156,9 +167,7 @@ fn identity_weight(identity: &Identity) -> usize {
     let mut bytes = strings
         .into_iter()
         .flatten()
-        .fold(size_of::<Identity>(), |bytes, s| {
-            bytes.saturating_add(s.capacity())
-        });
+        .fold(0usize, |bytes, s| bytes.saturating_add(s.capacity()));
     for list in [
         &identity.groups,
         &identity.roles,
@@ -293,7 +302,7 @@ impl StsSessionCache {
         let role_epochs = self.role_epochs.load();
         if !role_epochs.is_empty()
             && role_epochs
-                .get(&entry.session.role_arn)
+                .get(&entry.session.payload.role_arn)
                 .copied()
                 .unwrap_or(0)
                 != entry.role_gen
@@ -331,7 +340,7 @@ impl StsSessionCache {
         let role_gen = self
             .role_epochs
             .load()
-            .get(&session.role_arn)
+            .get(&session.payload.role_arn)
             .copied()
             .unwrap_or(0);
         let expires_at_ms = self.clock.now_ms().saturating_add(self.ttl_ms);
@@ -399,12 +408,12 @@ mod tests {
         }
     }
 
-    fn session(ak: &str, role: &str) -> CachedSigningSession {
-        CachedSigningSession {
-            secret_key: format!("s-{ak}"),
-            session_token: Some(format!("t-{ak}")),
-            expires_at: None,
-            principal: format!("p:{ak}"),
+    fn session_with_payload(
+        ak: &str,
+        role: &str,
+        configure: impl FnOnce(&mut SigningSessionPayload),
+    ) -> CachedSigningSession {
+        let mut payload = SigningSessionPayload {
             inline_policy_json: None,
             session_policy_json: None,
             identity: None,
@@ -415,8 +424,20 @@ mod tests {
             user_id: ak.into(),
             session_name: None,
             email_verified: None,
+        };
+        configure(&mut payload);
+        CachedSigningSession {
+            secret_key: contracts::SecretString::new(format!("s-{ak}")),
+            session_token: Some(format!("t-{ak}")),
+            expires_at: None,
+            principal: format!("p:{ak}"),
+            payload: Arc::new(payload),
             cached_at: Instant::now(),
         }
+    }
+
+    fn session(ak: &str, role: &str) -> CachedSigningSession {
+        session_with_payload(ak, role, |_| {})
     }
 
     fn payload_identity(size: usize) -> Identity {
@@ -469,21 +490,31 @@ mod tests {
         let count = 1024;
         for i in 0..count {
             let access = format!("ASIA{i:016X}");
-            let mut session = session(&access, role);
-            let base = session.retained_weight(&access);
+            let base = session(&access, role).retained_weight(&access);
             let inline = 12 * 1024 + i % 4 * 1024;
             let scoped = 4 * 1024 + i % 8 * 512;
-            session.inline_policy_json = Some("p".repeat(inline));
-            session.session_policy_json = Some("s".repeat(scoped));
-            let with_policies = session.retained_weight(&access);
+            let with_policies_session = session_with_payload(&access, role, |p| {
+                p.inline_policy_json = Some("p".repeat(inline));
+                p.session_policy_json = Some("s".repeat(scoped));
+            });
+            let with_policies = with_policies_session.retained_weight(&access);
             assert!(with_policies >= base + inline + scoped);
 
             let claim_size = 512 + i % 8 * 64;
             let identity = payload_identity(claim_size);
-            session.authz_principal = Some(payload_principal(&access, &identity));
-            let with_principal = session.retained_weight(&access);
+            let with_principal_session = session_with_payload(&access, role, |p| {
+                p.inline_policy_json = Some("p".repeat(inline));
+                p.session_policy_json = Some("s".repeat(scoped));
+                p.authz_principal = Some(payload_principal(&access, &identity));
+            });
+            let with_principal = with_principal_session.retained_weight(&access);
             assert!(with_principal >= with_policies + claim_size * 8);
-            session.identity = Some(Arc::new(identity));
+            let session = session_with_payload(&access, role, |p| {
+                p.inline_policy_json = Some("p".repeat(inline));
+                p.session_policy_json = Some("s".repeat(scoped));
+                p.authz_principal = Some(payload_principal(&access, &identity));
+                p.identity = Some(identity);
+            });
             assert!(session.retained_weight(&access) >= with_principal + claim_size * 8);
 
             cache.insert_if_epoch(&access, Arc::new(session), cache.epoch());
@@ -522,9 +553,10 @@ mod tests {
         assert_eq!(cache.capacity(), MAX_STS_SESSION_CACHE_CAPACITY);
         let shard_budget = STS_SESSION_CACHE_MAX_BYTES / cache.cache.shard_count();
         let access = "AKIA_BOUNDARY";
-        let mut exact = session(access, role);
-        let policy_size = shard_budget - exact.retained_weight(access);
-        exact.inline_policy_json = Some("p".repeat(policy_size));
+        let policy_size = shard_budget - session(access, role).retained_weight(access);
+        let exact = session_with_payload(access, role, |p| {
+            p.inline_policy_json = Some("p".repeat(policy_size));
+        });
         assert_eq!(exact.retained_weight(access), shard_budget);
         cache.insert_if_epoch(access, Arc::new(exact), cache.epoch());
         assert!(cache.get(access).is_some());
@@ -532,17 +564,19 @@ mod tests {
 
         // One byte over a shard's budget: do not disturb existing sessions.
         let other = "AKIA_OVERSIZED";
-        let mut oversized = session(other, role);
-        oversized.inline_policy_json =
-            Some("p".repeat(shard_budget - oversized.retained_weight(other) + 1));
+        let oversized_len = shard_budget - session(other, role).retained_weight(other) + 1;
+        let oversized = session_with_payload(other, role, |p| {
+            p.inline_policy_json = Some("p".repeat(oversized_len));
+        });
         cache.insert_if_epoch(other, Arc::new(oversized), cache.epoch());
         assert!(cache.get(other).is_none() && cache.get(access).is_some());
         assert_eq!(cache.cache.used_bytes(), shard_budget);
 
         // Replacing an existing key with an oversized session removes the
         // stale cached credential and reclaims its previous weight.
-        let mut oversized = session(access, role);
-        oversized.inline_policy_json = Some("p".repeat(policy_size + 1));
+        let oversized = session_with_payload(access, role, |p| {
+            p.inline_policy_json = Some("p".repeat(policy_size + 1));
+        });
         cache.insert_if_epoch(access, Arc::new(oversized), cache.epoch());
         assert!(cache.get(access).is_none());
         assert_eq!((cache.len(), cache.cache.used_bytes()), (0, 0));
@@ -603,7 +637,7 @@ mod tests {
                         } else {
                             &b[iter % b.len()]
                         };
-                        assert_eq!(c.get(ak).unwrap().user_id, *ak);
+                        assert_eq!(c.get(ak).unwrap().payload.user_id, *ak);
                     }
                 });
             }

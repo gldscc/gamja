@@ -8,7 +8,9 @@ pub(crate) mod trust;
 pub mod user;
 
 pub use assume::SigV4SessionError;
-pub(crate) use cache::{CachedSigningSession, CachedStaticKeyInput, StsSessionCache};
+pub(crate) use cache::{
+    CachedSigningSession, CachedStaticKeyInput, SigningSessionPayload, StsSessionCache,
+};
 pub(crate) use token::key;
 pub(super) use token::{Issued, validate_session_name};
 pub use token::{
@@ -418,25 +420,29 @@ impl Authority {
             Some(role) => trust::build_sts_authz_principal(access, &issued, role, true)?,
             None => build_inline_sts_principal(access, &issued)?,
         };
-        let (account_id, _) = assume::parse_role_account_and_name(&issued.role_arn);
+        let account_id = assume::parse_role_account_and_name(&issued.role_arn)
+            .0
+            .unwrap_or(DEFAULT_ACCOUNT_ID)
+            .to_owned();
+        let principal = issued.identity.principal(&issued.role_arn);
         let user_id = format!("{access}:{}", issued.session_name);
-        let inline_policy_json = issued.inline_policy_json.clone();
-        let session_policy_json = issued.session_policy_json.clone();
         let cached = Arc::new(CachedSigningSession {
-            secret_key: self.secret(access),
+            secret_key: contracts::SecretString::new(self.secret(access)),
             session_token: Some(self.token(access)),
             expires_at: Some(issued.expires),
-            principal: issued.identity.principal(&issued.role_arn),
-            inline_policy_json,
-            session_policy_json,
-            chain_depth: issued.chain_depth,
-            role_arn: issued.role_arn.clone(),
-            account_id: account_id.unwrap_or(DEFAULT_ACCOUNT_ID).to_owned(),
-            user_id,
-            session_name: Some(issued.session_name.clone()),
-            email_verified: issued.email_verified,
-            identity: Some(Arc::new(issued.identity)),
-            authz_principal: Some(authz_principal),
+            principal,
+            payload: Arc::new(SigningSessionPayload {
+                inline_policy_json: issued.inline_policy_json,
+                session_policy_json: issued.session_policy_json,
+                identity: Some(issued.identity),
+                authz_principal: Some(authz_principal),
+                chain_depth: issued.chain_depth,
+                role_arn: issued.role_arn,
+                account_id,
+                user_id,
+                session_name: Some(issued.session_name),
+                email_verified: issued.email_verified,
+            }),
             #[cfg(test)]
             cached_at: Instant::now(),
         });
@@ -690,6 +696,11 @@ mod tests {
         let s2 = auth.signing_session(&ak).await?.unwrap();
         assert_eq!(auth.records.inline_calls(), before_reads + 1);
         assert_eq!(s1.credential.secret_key, s2.credential.secret_key);
+        assert!(Arc::ptr_eq(&s1.payload, &s2.payload));
+        assert!(std::ptr::eq(
+            s1.authz_principal().unwrap(),
+            s2.authz_principal().unwrap()
+        ));
         use contracts::iam_actions::s3 as s3_actions;
         assert!(s2.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
 
@@ -732,6 +743,7 @@ mod tests {
         seed_writer_role(&auth, false);
         auth.sts_cache.invalidate_role(ROLE);
         let s3 = auth.signing_session(&ak).await?.unwrap();
+        assert!(!Arc::ptr_eq(&s1.payload, &s3.payload));
         assert!(
             auth.records.inline_calls() == before_reads + 2
                 && s3.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?
@@ -769,6 +781,135 @@ mod tests {
             assert!(auth.signing_session(&a).await?.is_some());
         }
         assert!(auth.sts_cache.len() <= cache::MAX_STS_SESSION_CACHE_CAPACITY);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signing_session_warm_hits_share_large_policies_claims_and_isolate_secrets()
+    -> Result<()> {
+        use contracts::iam_actions::s3 as s3_actions;
+
+        let store = Arc::new(CountingMemTable::default());
+        let auth = test_auth(Arc::clone(&store)).await;
+        let session_resources = (0..24)
+            .map(|i| format!(r#""arn:aws:s3:::finance/prefix-{i:02}/*""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let session_policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":["arn:aws:s3:::finance/*", {session_resources}]}}]}}"#
+        );
+        let inline_resources = (0..120)
+            .map(|i| format!(r#""arn:aws:s3:::finance/inline-{i:03}/*""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let inline_policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":["arn:aws:s3:::finance/*", {inline_resources}]}}]}}"#
+        );
+        let mut claims = std::collections::BTreeMap::new();
+        for idx in 0..4 {
+            claims.insert(format!("dept_{idx}"), vec!["v".repeat(1024); 4]);
+        }
+
+        // Role-backed session with a large session policy and large principal claims.
+        let role_ak = "ASIA00000000000000AA".to_owned();
+        let role_issued = Issued {
+            identity: Identity {
+                issuer: ISS.into(),
+                subject: "alice".into(),
+                claims: claims.clone(),
+                ..Default::default()
+            },
+            role_arn: ROLE.into(),
+            session_name: "sess-large".into(),
+            expires: crate::now()? + 600,
+            revoked: false,
+            inline_policy_json: None,
+            session_policy_json: Some(session_policy),
+            chain_depth: 0,
+            revocation_epoch: None,
+            email_verified: Some(true),
+        };
+        auth.records
+            .save(&key(&role_ak)?, &records::encode(&role_issued)?)?;
+
+        let before = auth.records.inline_calls();
+        let mut s1 = auth.signing_session(&role_ak).await?.unwrap();
+        let s2 = auth.signing_session(&role_ak).await?.unwrap();
+        let s3 = auth.signing_session(&role_ak).await?.unwrap();
+        assert_eq!(auth.records.inline_calls(), before + 1);
+
+        // Warm hits share the exact immutable payload allocation (policy JSON & Principal).
+        assert!(Arc::ptr_eq(&s1.payload, &s2.payload));
+        assert!(Arc::ptr_eq(&s1.payload, &s3.payload));
+        assert_eq!(Arc::strong_count(&s1.payload), 4); // cache + s1 + s2 + s3
+        assert_eq!(
+            s1.session_policy_json().unwrap().as_ptr(),
+            s2.session_policy_json().unwrap().as_ptr()
+        );
+        assert!(std::ptr::eq(
+            s1.authz_principal().unwrap(),
+            s2.authz_principal().unwrap()
+        ));
+        assert!(s2.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
+        assert!(!s2.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
+
+        // Secret redaction & per-session lifetime isolation: taking s1's secret does not
+        // affect s2 or authorization via the shared non-secret payload.
+        assert_eq!(
+            format!("{:?}", s1.credential.secret_key),
+            contracts::secret::REDACTED
+        );
+        assert_eq!(
+            format!("{}", s1.credential.secret_key),
+            contracts::secret::REDACTED
+        );
+        let taken = std::mem::take(&mut s1.credential.secret_key);
+        assert!(!taken.is_empty());
+        assert!(s1.credential.secret_key.is_empty());
+        assert_eq!(s2.credential.secret_key, taken);
+        assert!(s1.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
+
+        // Cache invalidation drops the cached entry while surviving sessions hold only
+        // the non-secret payload Arc.
+        drop(s3);
+        drop(s2);
+        assert_eq!(Arc::strong_count(&s1.payload), 2); // cache + s1
+        auth.sts_cache.invalidate_access(&role_ak);
+        assert_eq!(Arc::strong_count(&s1.payload), 1); // only s1
+
+        // Inline-policy session shares inline_policy_json pointer identity on warm hits.
+        let inline_ak = "ASIA00000000000000BB".to_owned();
+        let inline_issued = Issued {
+            identity: Identity {
+                issuer: ISS.into(),
+                subject: "bob".into(),
+                claims,
+                ..Default::default()
+            },
+            role_arn: ROLE.into(),
+            session_name: "sess-inline".into(),
+            expires: crate::now()? + 600,
+            revoked: false,
+            inline_policy_json: Some(inline_policy),
+            session_policy_json: None,
+            chain_depth: 0,
+            revocation_epoch: None,
+            email_verified: None,
+        };
+        auth.records
+            .save(&key(&inline_ak)?, &records::encode(&inline_issued)?)?;
+
+        let i1 = auth.signing_session(&inline_ak).await?.unwrap();
+        let i2 = auth.signing_session(&inline_ak).await?.unwrap();
+        assert!(Arc::ptr_eq(&i1.payload, &i2.payload));
+        assert_eq!(
+            i1.inline_policy_json().unwrap().as_ptr(),
+            i2.inline_policy_json().unwrap().as_ptr()
+        );
+        assert!(std::ptr::eq(
+            i1.authz_principal().unwrap(),
+            i2.authz_principal().unwrap()
+        ));
         Ok(())
     }
 
