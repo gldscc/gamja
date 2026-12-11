@@ -19,8 +19,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { t } from '@/lib/i18n';
-import type { BranchRef, BranchScopeKind, MergeStrategy } from '@/lib/types';
+import type { BranchRef, BranchScopeKind, MergeReport, MergeStrategy } from '@/lib/types';
 import { BranchCreateDialog } from './branches/BranchCreateDialog';
 import { BranchDiffDialog } from './branches/BranchDiffDialog';
 import { BranchListTable } from './branches/BranchListTable';
@@ -59,6 +60,8 @@ export function BranchPanel({
   const [mergeSource, setMergeSource] = React.useState<BranchRef | null>(null);
   const [mergeTarget, setMergeTarget] = React.useState('main');
   const [mergeStrategy, setMergeStrategy] = React.useState<MergeStrategy>('fail_on_conflict');
+  const [mergeConflictReport, setMergeConflictReport] = React.useState<MergeReport | null>(null);
+  const mergeReq = useLatestRequest();
   const [deleteTarget, setDeleteTarget] = React.useState<BranchRef | null>(null);
 
   const filtered = React.useMemo(
@@ -66,11 +69,21 @@ export function BranchPanel({
     [branches, scopeFilter],
   );
 
+  function closeMerge() {
+    mergeReq.invalidate();
+    setMergeSource(null);
+    setMergeConflictReport(null);
+  }
+
   async function handleMerge(event: React.FormEvent) {
     event.preventDefault();
-    if (!mergeSource) return;
-    const ok = await mergeBranch(mergeSource.branch_id, mergeTarget, mergeStrategy);
-    if (ok) setMergeSource(null);
+    if (!mergeSource || busy) return;
+    const token = mergeReq.begin();
+    setMergeConflictReport(null);
+    const outcome = await mergeBranch(mergeSource.branch_id, mergeTarget, mergeStrategy);
+    if (!mergeReq.isCurrent(token)) return;
+    if (outcome.kind === 'committed') closeMerge();
+    if (outcome.kind === 'conflict') setMergeConflictReport(outcome.report);
   }
 
   async function handleDelete() {
@@ -123,6 +136,8 @@ export function BranchPanel({
           void runDiff(b.branch_id, 'main');
         }}
         onMerge={(b) => {
+          mergeReq.invalidate();
+          setMergeConflictReport(null);
           setMergeSource(b);
           setMergeTarget('main');
           setMergeStrategy('fail_on_conflict');
@@ -158,10 +173,14 @@ export function BranchPanel({
         strategy={mergeStrategy}
         branches={branches}
         busy={busy}
-        onTargetChange={setMergeTarget}
+        conflictReport={mergeConflictReport}
+        onTargetChange={(target) => {
+          setMergeConflictReport(null);
+          setMergeTarget(target);
+        }}
         onStrategyChange={setMergeStrategy}
         onSubmit={handleMerge}
-        onClose={() => setMergeSource(null)}
+        onClose={closeMerge}
       />
 
       <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>

@@ -16,8 +16,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { t } from '@/lib/i18n';
-import type { BranchRef, MergeStrategy } from '@/lib/types';
+import type { BranchRef, MergeReport, MergeStrategy } from '@/lib/types';
 
 export interface BranchMergeDialogProps {
   source: BranchRef | null;
@@ -25,6 +33,7 @@ export interface BranchMergeDialogProps {
   strategy: MergeStrategy;
   branches: BranchRef[];
   busy: boolean;
+  conflictReport: MergeReport | null;
   onTargetChange: (target: string) => void;
   onStrategyChange: (strategy: MergeStrategy) => void;
   onSubmit: (event: React.FormEvent) => void;
@@ -37,6 +46,7 @@ export function BranchMergeDialog({
   strategy,
   branches,
   busy,
+  conflictReport,
   onTargetChange,
   onStrategyChange,
   onSubmit,
@@ -44,16 +54,16 @@ export function BranchMergeDialog({
 }: BranchMergeDialogProps) {
   return (
     <Dialog open={Boolean(source)} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-2xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
             {t('branches.merge')}: {source?.branch_id}
           </DialogTitle>
           <DialogDescription>{t('branches.merge_desc')}</DialogDescription>
         </DialogHeader>
-        <form onSubmit={onSubmit} className="space-y-3">
+        <form onSubmit={onSubmit} className="min-w-0 space-y-3">
           <FormField label={t('branches.target')} className="space-y-1">
-            <Select value={target} onValueChange={onTargetChange}>
+            <Select value={target} onValueChange={onTargetChange} disabled={busy}>
               <SelectTrigger aria-label={t('branches.merge_target')}>
                 <SelectValue />
               </SelectTrigger>
@@ -71,7 +81,11 @@ export function BranchMergeDialog({
           </FormField>
 
           <FormField label={t('branches.strategy')} className="space-y-1">
-            <Select value={strategy} onValueChange={(v) => onStrategyChange(v as MergeStrategy)}>
+            <Select
+              value={strategy}
+              onValueChange={(v) => onStrategyChange(v as MergeStrategy)}
+              disabled={busy}
+            >
               <SelectTrigger aria-label={t('branches.strategy')}>
                 <SelectValue />
               </SelectTrigger>
@@ -82,6 +96,8 @@ export function BranchMergeDialog({
               </SelectContent>
             </Select>
           </FormField>
+
+          {conflictReport && <MergeConflictDetails report={conflictReport} />}
 
           <DialogFooter>
             <Button type="button" variant="secondary" onClick={onClose}>
@@ -94,5 +110,49 @@ export function BranchMergeDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function MergeConflictDetails({ report }: { report: MergeReport }) {
+  return (
+    <div className="space-y-2 rounded-lg border border-warn/40 p-3">
+      <p role="alert" className="text-sm font-medium text-warn-strong">
+        {t('branches.merge_not_committed', {
+          source: report.source_branch,
+          target: report.target_branch,
+        })}
+      </p>
+      {report.conflicts.length > 0 && (
+        <div
+          className="max-h-48 overflow-auto rounded-md border border-line"
+          role="region"
+          aria-label={t('branches.merge_conflicts', { count: report.conflicts.length })}
+          tabIndex={0}
+        >
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('branches.col_key_hex')}</TableHead>
+                <TableHead>{t('branches.col_change')}</TableHead>
+                <TableHead>{t('branches.col_source_size')}</TableHead>
+                <TableHead>{t('branches.col_target_size')}</TableHead>
+                <TableHead>{t('branches.col_reason')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {report.conflicts.map((conflict) => (
+                <TableRow key={conflict.key_hex}>
+                  <TableCell className="break-all font-code text-xs">{conflict.key_hex}</TableCell>
+                  <TableCell className="font-code text-xs">{conflict.source_kind}</TableCell>
+                  <TableCell className="text-xs tabular-nums">{conflict.source_size ?? '-'}</TableCell>
+                  <TableCell className="text-xs tabular-nums">{conflict.target_size ?? '-'}</TableCell>
+                  <TableCell className="break-words text-xs">{conflict.reason}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+    </div>
   );
 }

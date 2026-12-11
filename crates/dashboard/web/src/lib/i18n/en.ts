@@ -692,6 +692,12 @@ export const en = {
   'branches.col_sizes': 'Sizes',
   'branches.merge_desc': 'Atomically merge overlay deltas into target branch.',
   'branches.merge_target': 'Merge target branch',
+  'branches.merge_not_committed':
+    'Merge of {source} into {target} was not committed. Choose a different target or strategy and retry.',
+  'branches.merge_conflicts': 'Merge conflicts ({count})',
+  'branches.col_source_size': 'Source size',
+  'branches.col_target_size': 'Target size',
+  'branches.col_reason': 'Reason',
   'branches.delete_branch_label': 'Delete branch {id}',
   'branches.pagination': 'Branches pagination',
   'branches.scope_filter': 'Branch scope filter',

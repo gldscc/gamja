@@ -15,6 +15,7 @@ import type {
   BranchDiffEntry,
   BranchRef,
   BranchScopeKind,
+  MergeReport,
   MergeStrategy,
 } from '@/lib/types';
 
@@ -25,6 +26,11 @@ export interface CreateBranchInput {
   scopeTarget: string;
   asOfRaw: string;
 }
+
+type MergeOutcome =
+  | { kind: 'committed' }
+  | { kind: 'conflict'; report: MergeReport }
+  | { kind: 'failed' };
 
 export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const { toast } = useToast();
@@ -102,8 +108,12 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   );
 
   const mergeBranch = React.useCallback(
-    async (sourceBranch: string, targetBranch: string, strategy: MergeStrategy): Promise<boolean> => {
-      if (busy) return false;
+    async (
+      sourceBranch: string,
+      targetBranch: string,
+      strategy: MergeStrategy,
+    ): Promise<MergeOutcome> => {
+      if (busy) return { kind: 'failed' };
       setBusy(true);
       try {
         const report = await mergeAdminBranch(
@@ -114,12 +124,16 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
           },
           csrfToken,
         );
+        // A successful HTTP response can report conflicts without committing the merge.
+        if (report.committed_generation == null) {
+          return { kind: 'conflict', report };
+        }
         toast(
           t('branches.toast_merged', { source: report.source_branch, target: report.target_branch }),
           'success',
         );
         await loadBranches();
-        return true;
+        return { kind: 'committed' };
       } catch (err) {
         toast(
           err instanceof ApiError
@@ -127,7 +141,7 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
             : t('branches.toast_merge_failed'),
           'error',
         );
-        return false;
+        return { kind: 'failed' };
       } finally {
         setBusy(false);
       }
