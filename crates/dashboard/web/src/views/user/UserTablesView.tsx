@@ -74,9 +74,8 @@ export function UserTablesView({
         setTablesUpdatedAt(Date.now());
         onTablesLoaded?.(list);
         // The endpoint is advisory display text: on failure keep the last known value.
-        const ep = epRes.ok ? epRes.value : null;
-        if (ep?.table || ep?.dynamodb) {
-          setTableEndpoint(ep.table || ep.dynamodb || '');
+        if (epRes.ok) {
+          setTableEndpoint(epRes.value.table?.trim() || epRes.value.dynamodb?.trim() || '');
         }
       },
       (err) => {
