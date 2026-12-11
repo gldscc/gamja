@@ -1456,24 +1456,56 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cold_sts_role_resolution_holds_blocking_permit_across_caller_drop() -> Result<()> {
+        struct GateGuard {
+            gate: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+        }
+        impl GateGuard {
+            fn release(&self) {
+                let mut released = self.gate.0.lock();
+                if !*released {
+                    *released = true;
+                    self.gate.1.notify_all();
+                }
+            }
+        }
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
         let store = Arc::new(RoleLookupProbeTable::default());
         let auth = probed_test_auth(Arc::clone(&store)).await;
         let initial_permits = auth.state_slots.available_permits();
         let ak = seed_issued(&auth, 0x33, "dave", crate::now()? + 600);
 
+        let async_thread = std::thread::current().id();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
         let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+        let gate_guard = GateGuard {
+            gate: Arc::clone(&gate),
+        };
         let gate_hook = Arc::clone(&gate);
 
         store.set_get_item_hook(Some(Arc::new(move |key_repr| {
             if key_repr.contains("role/data-writer") {
+                assert_ne!(
+                    std::thread::current().id(),
+                    async_thread,
+                    "cold STS role lookup must not execute on the async caller thread"
+                );
                 if let Some(tx) = entered_tx.lock().take() {
                     let _ = tx.send(());
                 }
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 let mut released = gate_hook.0.lock();
                 while !*released {
-                    gate_hook.1.wait(&mut released);
+                    if gate_hook.1.wait_until(&mut released, deadline).timed_out() {
+                        return Err(Error::conflict(
+                            "role-store lookup gate was not released before timeout",
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -1485,7 +1517,10 @@ mod tests {
                 "signing_session returned before role gate opened: {:?}",
                 res.map(|s| s.is_some())
             ),
-            res = entered_rx => res.expect("blocking worker entered role-store lookup"),
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("timed out waiting for blocking worker to enter role-store lookup")
+                    .expect("blocking worker entered role-store lookup");
+            }
         }
 
         // Cancel the async caller while the blocking worker is still inside resolve_role_by_arn.
@@ -1498,11 +1533,7 @@ mod tests {
         );
 
         // Unblock the role-store lookup and verify the permit is released upon completion.
-        {
-            let mut released = gate.0.lock();
-            *released = true;
-            gate.1.notify_all();
-        }
+        gate_guard.release();
         let all_permits = tokio::time::timeout(
             Duration::from_secs(5),
             auth.state_slots.acquire_many(initial_permits as u32),
