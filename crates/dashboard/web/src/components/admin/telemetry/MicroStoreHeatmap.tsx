@@ -1,79 +1,52 @@
 import { t } from '@/lib/i18n';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { latency, number, percent } from '@/lib/format';
+import { latency, number } from '@/lib/format';
 import type { AgentCardView, DeviceInfo } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import type { MicroStoreCell } from '../types';
 
-export interface HeatmapSlot {
-  slotIndex: number;
-  cell: MicroStoreCell | null;
-  device: DeviceInfo | null;
-  nodeId?: string;
-}
+const HEATMAP_SLOT_COUNT = 64;
+
+type DeviceMatch = { device: DeviceInfo; nodeId: string };
+
+export type HeatmapSlot = { slotIndex: number } & (
+  | { kind: 'empty' }
+  | { kind: 'telemetry-only'; cell: MicroStoreCell }
+  | ({ kind: 'device'; cell: MicroStoreCell } & DeviceMatch)
+);
 
 export function buildHeatmapSlots(
   microStores: MicroStoreCell[],
   agents: AgentCardView[],
-  fallbackDevices: DeviceInfo[],
 ): HeatmapSlot[] {
-  const deviceEntries: Array<{ device: DeviceInfo; nodeId?: string; latencyMs: number }> = [];
-  for (const agent of agents) {
-    for (const dev of agent.devices) {
-      deviceEntries.push({
-        device: dev,
-        nodeId: agent.node_id,
-        latencyMs: agent.p99_ms ?? 0,
-      });
+  const visibleCells = microStores.slice(0, HEATMAP_SLOT_COUNT);
+  const visibleIds = new Set(visibleCells.map((cell) => cell.id));
+  const matches = new Map<string, DeviceMatch | null>();
+
+  // telemetry_bands.rs emits node-only IDs or `node_id:disk-device_id`.
+  // Index only identities that will be shown; never pair independent snapshots by position.
+  if (visibleIds.size > 0) {
+    for (const agent of agents) {
+      for (const device of agent.devices) {
+        const id = `${agent.node_id}:disk-${device.id}`;
+        if (visibleIds.has(id)) {
+          // An ambiguous snapshot identity cannot safely identify a detail target.
+          matches.set(id, matches.has(id) ? null : { device, nodeId: agent.node_id });
+        }
+      }
     }
   }
-  if (deviceEntries.length === 0) {
-    for (const dev of fallbackDevices) {
-      deviceEntries.push({ device: dev, nodeId: undefined, latencyMs: 0 });
-    }
-  }
 
-  return Array.from({ length: 64 }, (_, idx) => {
-    const cell = microStores[idx] ?? null;
-    const devEntry = deviceEntries[idx] ?? null;
-
-    if (!cell && !devEntry) {
-      return { slotIndex: idx, cell: null, device: null };
+  return Array.from({ length: HEATMAP_SLOT_COUNT }, (_, slotIndex): HeatmapSlot => {
+    const cell = visibleCells[slotIndex];
+    if (!cell) {
+      return { slotIndex, kind: 'empty' };
     }
 
-    const syntheticDevice: DeviceInfo = devEntry?.device ?? {
-      id: idx,
-      uuid: cell?.id ?? `ms-${String(idx).padStart(2, '0')}`,
-      kind: 'micro_store',
-      state: (cell?.pressure_pct ?? 0) >= 85 ? 'degraded' : 'ready',
-      capacity_bytes: Math.max(cell?.memory_lease_bytes ?? 0, 1),
-      observed_capacity_bytes: Math.max(cell?.memory_lease_bytes ?? 0, 1),
-      committed_bytes: Math.round(
-        (Math.max(cell?.memory_lease_bytes ?? 0, 1) * Math.min(100, cell?.pressure_pct ?? 0)) / 100,
-      ),
-      pending_bytes: 0,
-      logical_sector_bytes: 4096,
-      physical_sector_bytes: 4096,
-    };
-
-    const resolvedCell: MicroStoreCell = cell ?? {
-      id: `${devEntry?.nodeId ? `${devEntry.nodeId}:` : ''}dev-${String(syntheticDevice.id).padStart(2, '0')}`,
-      latency_ms: devEntry?.latencyMs ?? 0,
-      pressure_pct: percent(syntheticDevice.committed_bytes, syntheticDevice.capacity_bytes),
-      in_flight_maintenance: [],
-      memory_lease_bytes: syntheticDevice.committed_bytes,
-    };
-
-    const derivedNodeId =
-      devEntry?.nodeId ??
-      (cell?.id.includes(':') ? cell.id.split(':')[0] : cell?.id);
-
-    return {
-      slotIndex: idx,
-      cell: resolvedCell,
-      device: syntheticDevice,
-      nodeId: derivedNodeId,
-    };
+    const match = matches.get(cell.id);
+    return match
+      ? { slotIndex, kind: 'device', cell, ...match }
+      : { slotIndex, kind: 'telemetry-only', cell };
   });
 }
 
@@ -95,9 +68,9 @@ export function MicroStoreHeatmap({
   onSelectSlot,
 }: {
   slots: HeatmapSlot[];
-  onSelectSlot: (device: DeviceInfo, nodeId?: string) => void;
+  onSelectSlot: (device: DeviceInfo, nodeId: string) => void;
 }) {
-  const activeCount = slots.filter((s) => s.cell !== null).length;
+  const activeCount = slots.filter((s) => s.kind !== 'empty').length;
 
   return (
     <div className="space-y-2.5">
@@ -120,7 +93,7 @@ export function MicroStoreHeatmap({
 
       <div className="grid grid-cols-8 gap-1.5" role="grid" aria-label={t('telemetry.heatmap')}>
         {slots.map((slot) => {
-          if (!slot.cell || !slot.device) {
+          if (slot.kind === 'empty') {
             return (
               <div
                 key={slot.slotIndex}
@@ -130,16 +103,23 @@ export function MicroStoreHeatmap({
             );
           }
           const cell = slot.cell;
-          const device = slot.device;
           return (
             <Tooltip key={slot.slotIndex}>
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  onClick={() => onSelectSlot(device, slot.nodeId)}
-                  aria-label={t('telemetry.inspect', { id: cell.id })}
+                  onClick={
+                    slot.kind === 'device'
+                      ? () => onSelectSlot(slot.device, slot.nodeId)
+                      : undefined
+                  }
+                  aria-disabled={slot.kind === 'telemetry-only' || undefined}
+                  aria-label={
+                    slot.kind === 'device' ? t('telemetry.inspect', { id: cell.id }) : cell.id
+                  }
                   className={cn(
-                    'aspect-square w-full rounded-md border transition-gamja-fast hover:scale-105 focus-visible:outline-2 focus-visible:outline-ink',
+                    'aspect-square w-full rounded-md border transition-gamja-fast focus-visible:outline-2 focus-visible:outline-ink',
+                    slot.kind === 'device' ? 'hover:scale-105' : 'cursor-default border-dashed',
                     cellColorClass(cell),
                   )}
                 />
