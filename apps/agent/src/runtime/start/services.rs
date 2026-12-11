@@ -15,7 +15,7 @@ use crate::{
     catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
-    table_runtime::{AgentAutoRagRpc, TableRuntimeConfig},
+    table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, TableRuntimeConfig},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -167,21 +167,6 @@ pub(super) fn init_data_services(
     let has_tls = storage.tls_tuple().is_some();
     let (block_admin, block_router, services) =
         attach_block_services(config, storage.pool_id, router, has_tls, services)?;
-    let branch_rpc = Arc::new(AgentBranchRpc::new(
-        Arc::clone(router),
-        catalog.clone(),
-        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-        Arc::clone(&table_router),
-        block_router.clone(),
-    ));
-    if storage.bootstrap_handle.is_none() {
-        let branch_reader: Arc<dyn crate::table_runtime::AutoRagBranchReader> = branch_rpc.clone();
-        table_router
-            .metadata_authority_engine()?
-            .auto_rag()
-            .attach_branch_reader(Arc::downgrade(&branch_reader));
-    }
-    let services = services.with_extension(&BranchRpcExtension::new(branch_rpc))?;
 
     Ok((
         DataServices {
@@ -507,9 +492,21 @@ pub(super) fn init_replication_and_shield(
 
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
-    let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    let auto_rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    let branch_rpc = Arc::new(AgentBranchRpc::new(
+        Arc::clone(&storage.microstore_router),
+        Arc::clone(&data.catalog),
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+        Arc::clone(&data.table_router),
+        Arc::clone(&auto_rag_rpc),
+        data.block_router.clone(),
+    ));
     if storage.bootstrap_handle.is_none() {
-        autorag_rpc.authority_engine()?;
+        let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
+        auto_rag_rpc
+            .authority_engine()?
+            .auto_rag()
+            .attach_branch_reader(Arc::downgrade(&branch_reader));
     }
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
@@ -545,7 +542,8 @@ pub(super) fn init_replication_and_shield(
 
     services = services
         .with_objects(object_services)
-        .with_extension(&AutoRagRpcExtension::new(autorag_rpc))?
+        .with_extension(&BranchRpcExtension::new(branch_rpc))?
+        .with_extension(&AutoRagRpcExtension::new(auto_rag_rpc))?
         .with_extension(&ShieldRpcExtension::new(shield_rpc))?
         .with_agent_admin(admin.clone());
 

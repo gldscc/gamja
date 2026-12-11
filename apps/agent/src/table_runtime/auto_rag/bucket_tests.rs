@@ -1572,7 +1572,7 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
         );
     }
 
-    let rpc = AgentAutoRagRpc::new(Arc::clone(&table_router));
+    let rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
 
     // Free-form create RPC MUST reject `bucket.` policy ID prefix.
     let bad_policy = AutoRagPolicy {
@@ -1600,7 +1600,7 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
     ));
 
     // Enable via RPC on K=4 router, backfill, switch provider across shards, swap, and drain-drop!
-    let auth_rt = table_router.metadata_authority_engine()?;
+    let auth_rt = rpc.authority_engine()?;
     let calls = Arc::new(AtomicUsize::new(0));
     auth_rt.auto_rag().attach_object_reader(reader);
     auth_rt
@@ -1614,6 +1614,7 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
         catalog,
         slab,
         Arc::clone(&table_router),
+        Arc::clone(&rpc),
         None,
     ));
     let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();

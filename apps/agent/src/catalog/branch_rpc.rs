@@ -5,7 +5,7 @@
 use super::{Catalog, MicroStoreBranchRouter};
 use crate::{
     runtime::microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
-    table_runtime::{AutoRagBranchReader, BranchGeneration, TableRuntime},
+    table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, BranchGeneration, TableRuntime},
 };
 use contracts::{
     block::{BlockBranchCloneResp, VolumeId},
@@ -28,6 +28,7 @@ pub struct AgentBranchRpc {
     branch_router: Arc<MicroStoreBranchRouter>,
     slab: Arc<dyn SlabPort>,
     table_router: Arc<MicroStoreTableRouter>,
+    auto_rag_rpc: Arc<AgentAutoRagRpc>,
     block_router: Option<Arc<MicroStoreBlockRouter>>,
 }
 
@@ -37,6 +38,7 @@ impl AgentBranchRpc {
         catalog: Arc<Catalog>,
         slab: Arc<dyn SlabPort>,
         table_router: Arc<MicroStoreTableRouter>,
+        auto_rag_rpc: Arc<AgentAutoRagRpc>,
         block_router: Option<Arc<MicroStoreBlockRouter>>,
     ) -> Self {
         let branch_router = Arc::new(MicroStoreBranchRouter::new(
@@ -48,6 +50,7 @@ impl AgentBranchRpc {
             branch_router,
             slab,
             table_router,
+            auto_rag_rpc,
             block_router,
         }
     }
@@ -77,8 +80,8 @@ impl AgentBranchRpc {
         } else {
             return Ok(None);
         };
-        self.table_router
-            .metadata_authority_engine()?
+        self.auto_rag_rpc
+            .authority_engine()?
             .auto_rag()
             .branch_generation(name, id, fork_as_of)
     }
