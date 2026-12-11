@@ -5,14 +5,19 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use contracts::table::{
-    AttributeValue, Item, KeyCondition, PutItemReq, QueryReq, ReturnValues,
-    platform_specs::FUNCTION_INVOCATIONS_TTL_ATTR,
+    AttributeValue, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq, TableKey,
+    TransactWriteAction, platform_specs::FUNCTION_INVOCATIONS_TTL_ATTR,
 };
 
-use super::{PlatformFunctionMetadataStore, service_error};
+use super::{
+    metadata::{FunctionKey, PlatformFunctionMetadataStore},
+    rows::not_found,
+    service_error,
+};
 use crate::{
     FunctionResult,
     invocations::InvocationRecordStore,
+    ports::Page,
     record::{InvocationRecord, InvocationSource, InvocationStatus},
 };
 
@@ -126,22 +131,78 @@ fn decode_record(item: &Item) -> FunctionResult<InvocationRecord> {
     })
 }
 
+impl PlatformFunctionMetadataStore {
+    pub(super) fn page_invocation_keys(
+        &self,
+        pk: &str,
+        max_items: usize,
+    ) -> FunctionResult<Page<TableKey>> {
+        let mut query = QueryReq {
+            table_id: self.invocations_table_id,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "#pk = :pk".into(),
+                expr_attr_names: [("#pk".into(), PK_ATTR.into())].into(),
+                expr_attr_values: [(":pk".into(), AttributeValue::S(pk.to_owned()))].into(),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            scan_index_forward: true,
+            limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),
+            exclusive_start_key: None,
+            consistent_read: true,
+        };
+        let mut items = Vec::new();
+        loop {
+            let page = self.client.tables().query(&query).map_err(service_error)?;
+            for item in page.items {
+                let Some(AttributeValue::S(sk)) = item.get(SK_ATTR) else {
+                    return Err(service_error("missing invocation sort key"));
+                };
+                if items.len() == max_items {
+                    return Ok(Page {
+                        items,
+                        has_more: true,
+                    });
+                }
+                items.push(TableKey {
+                    pk: KeyScalar::String(pk.to_owned()),
+                    sk: Some(KeyScalar::String(sk.clone())),
+                });
+            }
+            match page.last_evaluated_key {
+                Some(last_key) => query.exclusive_start_key = Some(last_key),
+                None => {
+                    return Ok(Page {
+                        items,
+                        has_more: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl InvocationRecordStore for PlatformFunctionMetadataStore {
     async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
+            let key = FunctionKey::new(&record.namespace, &record.function_name);
             let item = encode_record(&record);
-            store
-                .client
-                .tables()
-                .put_item(&PutItemReq {
+            let committed = store.transact(
+                vec![TransactWriteAction::Put {
                     table_id: store.invocations_table_id,
                     item,
                     condition: None,
-                    return_values: ReturnValues::None,
-                })
-                .map_err(service_error)?;
-            Ok(())
+                }],
+                store.functions.check_exists(key.parent(&store)),
+            )?;
+            if committed {
+                Ok(())
+            } else {
+                Err(not_found("Function", &record.function_name))
+            }
         })
         .await
     }

@@ -483,9 +483,8 @@ async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter
     let runtime = FakeRuntime::default();
     let async_queue = Arc::new(FakeAsyncQueue::default());
     let metrics = Arc::new(FunctionMetrics::new());
-    // Capacity 4 with a detached (undrained) receiver so it saturates deterministically.
-    let (writer, _held_rx) =
-        BoundedInvocationWriter::detached_for_test(4, 3600, Arc::clone(&metrics));
+    // Capacity 4 with a detached (undrained) writer so it saturates deterministically.
+    let writer = BoundedInvocationWriter::detached_for_test(4, 3600, Arc::clone(&metrics));
     let service = Arc::new(
         FunctionService::new(
             REGION,

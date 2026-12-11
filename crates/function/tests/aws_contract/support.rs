@@ -116,7 +116,14 @@ impl function::invocations::InvocationRecordStore for MemMetadata {
         &self,
         record: function::record::InvocationRecord,
     ) -> FunctionResult<()> {
-        self.0.lock().invocations.push(record);
+        let mut t = self.0.lock();
+        if !t
+            .functions
+            .contains_key(&key(&record.namespace, &record.function_name))
+        {
+            return Err(missing("function"));
+        }
+        t.invocations.push(record);
         Ok(())
     }
 
@@ -633,6 +640,8 @@ impl FunctionMetadataStore for MemMetadata {
             deleted_blob_keys.push(record.ok_or_else(|| missing("function"))?.code.blob_key);
             t.aliases.retain(|(f, _), _| *f != function);
             t.policies.retain(|(f, _), _| *f != function);
+            t.invocations
+                .retain(|r| !(r.namespace == ns && r.function_name == name));
             t.versions.retain(|(f, _), v| {
                 if *f == function {
                     deleted_blob_keys.push(v.code.blob_key.clone());

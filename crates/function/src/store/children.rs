@@ -144,10 +144,23 @@ impl PlatformFunctionMetadataStore {
             capacity - versions.items.len() - aliases.items.len() - configs.items.len(),
             |_| true,
         )?;
-        if versions.has_more || aliases.has_more || configs.has_more || policies.has_more {
+        let invocations = self.page_invocation_keys(
+            &key.child_partition,
+            capacity
+                - versions.items.len()
+                - aliases.items.len()
+                - configs.items.len()
+                - policies.items.len(),
+        )?;
+        if versions.has_more
+            || aliases.has_more
+            || configs.has_more
+            || policies.has_more
+            || invocations.has_more
+        {
             // A series of independent deletes cannot fulfill the one-commit port contract.
             return Err(FunctionError::ResourceConflict(format!(
-                "Delete published versions or aliases (or event invoke configs / policies) before deleting a function with more than {capacity} children"
+                "Delete published versions or aliases (or event invoke configs / policies / invocations) before deleting a function with more than {capacity} children"
             )));
         }
 
@@ -156,6 +169,7 @@ impl PlatformFunctionMetadataStore {
                 + aliases.items.len()
                 + configs.items.len()
                 + policies.items.len()
+                + invocations.items.len()
                 + 1,
         );
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
@@ -182,6 +196,13 @@ impl PlatformFunctionMetadataStore {
                 self.policies
                     .delete(key.policy(self, &policy.qualifier), None),
             );
+        }
+        for invocation_key in invocations.items {
+            actions.push(TransactWriteAction::Delete {
+                table_id: self.invocations_table_id,
+                key: invocation_key,
+                condition: None,
+            });
         }
         let intent = key.cleanup_intent(deleted_blob_keys, deleted_versions)?;
         actions.push(self.enqueue_cleanup(&intent)?);

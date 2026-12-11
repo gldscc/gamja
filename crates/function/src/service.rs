@@ -406,6 +406,11 @@ where
                 ));
             }
         };
+        let _delete_guard = if version.is_none() {
+            Some(self.invocation_writer.begin_delete(ns, &target.name).await)
+        } else {
+            None
+        };
         let deleted = self
             .metadata
             .delete_function(ns, &target.name, version)

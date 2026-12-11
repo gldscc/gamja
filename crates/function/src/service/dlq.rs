@@ -132,6 +132,12 @@ where
             .await
     }
 
+    /// Flush bounded pending invocation records up to `timeout` and release the writer's store
+    /// handle so backing tables/devices can close cleanly.
+    pub async fn shutdown_invocation_writer(&self, timeout: std::time::Duration) {
+        self.invocation_writer.shutdown(timeout).await;
+    }
+
     /// Single canonical failure routing authority for async and ESM function events:
     /// - If `on_failure_deliver` is `Some`, attempt delivery there first; if that fails (`false`),
     ///   fall back to the per-account default DLQ.

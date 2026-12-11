@@ -919,6 +919,7 @@ async fn invocation_records_persist_and_expire_by_ttl() {
     let tables = PlatformTableClient::new(sharded.clone(), sharded.clone());
     let table_id = tables.ensure_table(&function_invocations_spec()).unwrap();
     let store = PlatformFunctionMetadataStore::new(tables).unwrap();
+    store.create_function(record(NS, "ttl-fn")).await.unwrap();
 
     let digest = payload_digest(br#"{"secret":"do-not-store"}"#);
     assert_eq!(digest.len(), 64);
@@ -979,4 +980,140 @@ async fn invocation_records_persist_and_expire_by_ttl() {
         .await
         .unwrap();
     assert!(after.is_empty());
+}
+
+#[tokio::test]
+async fn delete_removes_invocations_and_blocks_resurrection() {
+    use function::{
+        invocations::{InvocationRecordStore, payload_digest},
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        service::RecordInvocationInput,
+    };
+    use std::time::Duration;
+
+    let (table, store) = metadata();
+    let objects = Arc::new(MemObjects::new());
+    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
+    let service = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            bundles,
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+
+    request(
+        &service,
+        Method::POST,
+        FUNCTIONS,
+        json!({
+            "FunctionName": "no-resurrect",
+            "Runtime": "nodejs22.x",
+            "Role": ROLE,
+            "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
+        }),
+        201,
+    )
+    .await;
+
+    // Seed both a directly persisted invocation row and a live service invocation.
+    store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "no-resurrect".into(),
+            request_id: "req-seeded".into(),
+            started_ms: 1_700_000_000_001,
+            status: InvocationStatus::Succeeded,
+            attempts: 1,
+            duration_ms: 5,
+            source: InvocationSource::Sync,
+            error_type: None,
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap();
+    request(
+        &service,
+        Method::POST,
+        "/2015-03-31/functions/no-resurrect/invocations",
+        json!({"ok": true}),
+        200,
+    )
+    .await;
+    // Queue another record immediately before delete to exercise the writer fence.
+    service.record_invocation(RecordInvocationInput {
+        namespace: NS,
+        function_name: "no-resurrect",
+        request_id: "req-queued-before-delete",
+        started_ms: 1_700_000_000_002,
+        duration_ms: 1,
+        status: InvocationStatus::Succeeded,
+        attempts: 1,
+        source: InvocationSource::Sync,
+        error_type: None,
+        payload: b"{}",
+    });
+
+    request(
+        &service,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/no-resurrect"),
+        Value::Null,
+        204,
+    )
+    .await;
+
+    // Late writer enqueue after delete must not resurrect any invocation row.
+    service.record_invocation(RecordInvocationInput {
+        namespace: NS,
+        function_name: "no-resurrect",
+        request_id: "req-late-after-delete",
+        started_ms: 1_700_000_000_003,
+        duration_ms: 1,
+        status: InvocationStatus::Succeeded,
+        attempts: 1,
+        source: InvocationSource::Sync,
+        error_type: None,
+        payload: b"{}",
+    });
+    service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+
+    // Direct store write for a deleted function fails closed with ResourceNotFound.
+    let late_store_err = store
+        .put_invocation_record(InvocationRecord {
+            namespace: NS.into(),
+            function_name: "no-resurrect".into(),
+            request_id: "req-direct-after-delete".into(),
+            started_ms: 1_700_000_000_004,
+            status: InvocationStatus::Failed,
+            attempts: 1,
+            duration_ms: 2,
+            source: InvocationSource::Async,
+            error_type: Some("Error".into()),
+            payload_digest: payload_digest(b"{}"),
+            ttl: 2_000_000_000,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(late_store_err, FunctionError::ResourceNotFound(_)));
+
+    let client = PlatformTableClient::from_unified(table.clone());
+    for spec in function_platform_table_specs() {
+        let id = client.ensure_table(&spec).unwrap();
+        assert_eq!(
+            table.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual in {}",
+            spec.name
+        );
+    }
+    assert_eq!(objects.len(), 0);
 }
