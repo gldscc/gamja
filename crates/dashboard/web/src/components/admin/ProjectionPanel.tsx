@@ -41,8 +41,9 @@ export function ProjectionPanel({
   const { toast } = useToast();
   const copyExportPath = useCopyProjectionExportPath();
   const { status, data, error, updatedAt, refreshing, reload } = useResource(
-    listAdminProjections,
-    [refreshSignal],
+    (options) => listAdminProjections(undefined, options),
+    [],
+    { pollKey: refreshSignal },
   );
   const metadataReady = status === 'ready' && !refreshing;
   const subject = t('projections.title');

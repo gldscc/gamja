@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { toError } from '@/lib/api';
-import { useLatestRequest } from './useLatestRequest';
+import { createPollingController, type PollingController } from '@/lib/polling';
 
 export type ResourceStatus = 'loading' | 'ready' | 'error';
 
@@ -33,6 +33,8 @@ export interface Resource<T> {
 export interface UseResourceOptions<T> {
   /** Identity of the loaded resource, separate from same-resource refresh deps. */
   key?: string;
+  /** Periodic same-resource refresh trigger. Ticks skip an active request. */
+  pollKey?: number;
   /**
    * Reconciles a freshly loaded snapshot with the current resource data when a
    * load succeeds (for example, to preserve streamed updates that arrived while
@@ -42,6 +44,15 @@ export interface UseResourceOptions<T> {
 }
 
 type ResourceSnapshot<T> = Omit<Resource<T>, 'scope' | 'reload' | 'mutate'>;
+type ResourceLoader<T> = (options: { signal: AbortSignal }) => Promise<T>;
+
+type CommittedResource<T> = {
+  scope: { key: string | undefined };
+  load: ResourceLoader<T>;
+  reconcile: UseResourceOptions<T>['reconcile'];
+  reload: Resource<T>['reload'];
+  controller: PollingController;
+};
 
 const INITIAL: ResourceSnapshot<never> = {
   status: 'loading',
@@ -52,18 +63,17 @@ const INITIAL: ResourceSnapshot<never> = {
 };
 
 /**
- * Latest-wins async resource that never hides failures: a failed load surfaces as
- * `status: 'error'` while preserving the previous data so views can render it as stale.
- * Built on `useLatestRequest` (the canonical stale-response guard); reloads whenever
- * `deps` change. Changing the optional resource key resets the snapshot rather
- * than carrying data and errors into a different identity.
+ * Async resource that never hides failures: an error preserves the previous data
+ * so views can render it as stale. The polling controller owns cancellation and
+ * response ordering: dependency changes and explicit reloads supersede, while
+ * periodic `pollKey` changes skip an active load. A resource key change resets
+ * the snapshot rather than carrying data and errors into a different identity.
  */
 export function useResource<T>(
-  load: () => Promise<T>,
+  load: ResourceLoader<T>,
   deps: React.DependencyList,
   options?: UseResourceOptions<T>,
 ): Resource<T> {
-  const req = useLatestRequest();
   // A key change starts a fresh resource before React commits the new scope.
   // Give each identity transition its own token, including A -> B -> A.
   const key = options?.key;
@@ -74,12 +84,7 @@ export function useResource<T>(
   const scope = state.scope.key === key ? state.scope : { key };
   const snap = state.scope === scope ? state.snap : INITIAL;
   if (state.scope !== scope) setState({ scope, snap });
-  const committed = React.useRef<{
-    scope: typeof scope;
-    load: typeof load;
-    reconcile: UseResourceOptions<T>['reconcile'];
-    reload: Resource<T>['reload'];
-  } | null>(null);
+  const committed = React.useRef<CommittedResource<T> | null>(null);
 
   const resourceScope = React.useMemo<ResourceScope>(
     () => ({
@@ -106,30 +111,8 @@ export function useResource<T>(
 
   const reload = React.useCallback(async () => {
     const active = committed.current;
-    if (active?.scope !== scope) return;
-    setSnap((prev) => (prev.refreshing ? prev : { ...prev, refreshing: true }));
-    await req.run(
-      active.load,
-      (value) => {
-        const reconcile = committed.current?.reconcile;
-        setSnap((prev) => ({
-          status: 'ready',
-          data: reconcile ? reconcile(prev.data, value) : value,
-          error: null,
-          updatedAt: Date.now(),
-          refreshing: false,
-        }));
-      },
-      (err) =>
-        setSnap((prev) => ({
-          status: 'error',
-          data: prev.data,
-          error: toError(err),
-          updatedAt: prev.updatedAt,
-          refreshing: false,
-        })),
-    );
-  }, [req, scope, setSnap]);
+    if (active?.scope === scope) await active.controller.run('supersede');
+  }, [scope]);
 
   const mutate = React.useCallback(
     (update: (prev: T | undefined) => T) => {
@@ -141,19 +124,69 @@ export function useResource<T>(
     [setSnap],
   );
 
-  // Only committed renders may redirect mutation invalidation or provide a
-  // loader/reconciler. An abandoned render must not retire the active scope.
+  // Keep one controller per committed scope, with the latest committed loader
+  // and reconciler. Render-only changes must not restart an active request.
   React.useLayoutEffect(() => {
-    committed.current = { scope, load, reconcile: options?.reconcile, reload };
-    return () => {
-      committed.current = null;
+    const active = committed.current;
+    if (active?.scope === scope) {
+      active.load = load;
+      active.reconcile = options?.reconcile;
+      return;
+    }
+
+    const next: CommittedResource<T> = {
+      scope,
+      load,
+      reconcile: options?.reconcile,
+      reload,
+      controller: createPollingController<T>({
+        fetcher: (signal) => {
+          setSnap((prev) => (prev.refreshing ? prev : { ...prev, refreshing: true }));
+          return next.load({ signal });
+        },
+        onSuccess: (value) => {
+          const reconcile = next.reconcile;
+          setSnap((prev) => ({
+            status: 'ready',
+            data: reconcile ? reconcile(prev.data, value) : value,
+            error: null,
+            updatedAt: Date.now(),
+            refreshing: false,
+          }));
+        },
+        onError: (err) =>
+          setSnap((prev) => ({
+            status: 'error',
+            data: prev.data,
+            error: toError(err),
+            updatedAt: prev.updatedAt,
+            refreshing: false,
+          })),
+      }),
     };
+    committed.current = next;
   });
+
+  React.useLayoutEffect(() => {
+    const active = committed.current;
+    return () => {
+      active?.controller.dispose();
+      if (committed.current === active) committed.current = null;
+    };
+  }, [scope]);
 
   React.useEffect(() => {
     void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- caller-provided deps drive reloads
   }, [reload, ...deps]);
+
+  const pollKey = options?.pollKey;
+  React.useEffect(() => {
+    const active = committed.current;
+    if (pollKey !== undefined && active?.scope === scope) {
+      void active.controller.run('single-flight');
+    }
+  }, [scope, pollKey]);
 
   return React.useMemo(
     () => ({ ...snap, scope: resourceScope, reload, mutate }),

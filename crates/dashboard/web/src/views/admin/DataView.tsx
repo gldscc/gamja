@@ -23,9 +23,9 @@ export function DataView({
 }: AdminViewsSharedProps) {
   const [tab, setTab] = React.useState<DataTab>('tables');
   const refreshKey = snapshot.captured_at_ms;
-  const nodeSnap = useResource(() => getSnapshot(), [refreshKey]);
-  const quotas = useResource(loadQuotas, [refreshKey]);
-  const ilmPolicies = useResource(loadIlmPolicies, [refreshKey]);
+  const nodeSnap = useResource(getSnapshot, [], { pollKey: refreshKey });
+  const quotas = useResource(loadQuotas, [], { pollKey: refreshKey });
+  const ilmPolicies = useResource(loadIlmPolicies, [], { pollKey: refreshKey });
 
   const refreshOps = React.useCallback(async () => {
     await Promise.all([nodeSnap.reload(), quotas.reload(), ilmPolicies.reload()]);

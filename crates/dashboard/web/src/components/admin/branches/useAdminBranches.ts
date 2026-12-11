@@ -45,7 +45,9 @@ type MergeOutcome =
 
 export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const { toast } = useToast();
-  const branchResource = useResource(listAdminBranches, [refreshSignal]);
+  const branchResource = useResource((options) => listAdminBranches(undefined, options), [], {
+    pollKey: refreshSignal,
+  });
   const { reload: loadBranches } = branchResource;
   const metadataReady = branchResource.status === 'ready' && !branchResource.refreshing;
   const [busy, setBusy] = React.useState(false);

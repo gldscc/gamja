@@ -29,8 +29,9 @@ import type { ClusterSnapshot } from '@/lib/types';
 
 export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
   const audit = useResource(
-    () => getAuditLog({ after_seq: 0, limit: 200 }),
-    [snapshot.captured_at_ms],
+    (options) => getAuditLog({ after_seq: 0, limit: 200 }, options),
+    [],
+    { pollKey: snapshot.captured_at_ms },
   );
   const auditEntries = React.useMemo(
     () => [...(audit.data?.entries ?? [])].reverse(),

@@ -6,6 +6,7 @@ import {
   rotateAdminScimToken,
   saveAdminExternalAuth,
   testAdminOidcDiscovery,
+  type RequestOptions,
 } from '@/lib/api';
 import type {
   AuthStatus,
@@ -123,8 +124,8 @@ export function rotateScimToken(csrfToken: string): Promise<ScimRotateTokenResp>
   return rotateAdminScimToken(csrfToken);
 }
 
-export async function loadQuotas(): Promise<TenantQuota[]> {
-  const res = await fetchJson<{ quotas: TenantQuota[] }>('/console/api/ops/quotas');
+export async function loadQuotas(options?: RequestOptions): Promise<TenantQuota[]> {
+  const res = await fetchJson<{ quotas: TenantQuota[] }>('/console/api/ops/quotas', options);
   return Array.isArray(res?.quotas) ? res.quotas : [];
 }
 
@@ -132,8 +133,8 @@ export function saveQuota(quota: TenantQuota, csrfToken: string): Promise<Tenant
   return jsonPost<TenantQuota>('/console/api/ops/quotas', quota, csrfToken);
 }
 
-export async function loadIlmPolicies(): Promise<IlmPolicy[]> {
-  const res = await fetchJson<{ policies: IlmPolicy[] }>('/console/api/ops/ilm');
+export async function loadIlmPolicies(options?: RequestOptions): Promise<IlmPolicy[]> {
+  const res = await fetchJson<{ policies: IlmPolicy[] }>('/console/api/ops/ilm', options);
   return Array.isArray(res?.policies) ? res.policies : [];
 }
 
@@ -141,8 +142,11 @@ export function saveIlmPolicy(policy: IlmPolicy, csrfToken: string): Promise<Ilm
   return jsonPost<IlmPolicy>('/console/api/ops/ilm', policy, csrfToken);
 }
 
-export async function loadBackupSchedules(): Promise<SnapshotSchedule[]> {
-  const res = await fetchJson<{ schedules: SnapshotSchedule[] }>('/console/api/ops/backups/schedules');
+export async function loadBackupSchedules(options?: RequestOptions): Promise<SnapshotSchedule[]> {
+  const res = await fetchJson<{ schedules: SnapshotSchedule[] }>(
+    '/console/api/ops/backups/schedules',
+    options,
+  );
   return Array.isArray(res?.schedules) ? res.schedules : [];
 }
 
