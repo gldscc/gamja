@@ -9,7 +9,6 @@ use super::{
     packer::{PackedStripe, StripePacker},
     store::{PlacementGeneration, SlabFabric},
     topology::{PlacementPlan, plan_placement_with_policy},
-    transport::ShardTransport,
     wal::MetaWal,
     writer::{
         StagedStripe, StripeDir, StripeRecord, StripeWriteFailure, write_packed_stripe_inner,
@@ -17,7 +16,7 @@ use super::{
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{ShardLoc, SlabId, SlabLoc},
+    slab::{SlabId, SlabLoc},
 };
 use model::Result;
 use parking_lot::Mutex;
@@ -33,117 +32,59 @@ pub(super) struct ReconciledOpenState {
     pub(super) retired_slabs: HashSet<SlabId>,
 }
 
-/// Reconcile physical local shards and replayed pending deletes against authoritative `MetaWal`
-/// publication before minting any new `SlabId`. Never marks a live slab abandoned and always
-/// advances `max_local_seq` past every replayed or on-disk slab carrying `replica_prefix`.
-#[allow(clippy::too_many_arguments)]
+/// Reconcile durable `OP_RESERVE_SLAB` allocations and replayed pending deletes against
+/// authoritative `MetaWal` publication before minting any new `SlabId`. Every reservation never
+/// resolved by publication or a deletion record is an abandoned slab whose complete attempted
+/// layout (every participating replica, not only local shards) is recovered from the WAL itself,
+/// so recovery never depends on a local-only physical shard scan. Always advances
+/// `max_local_seq` past every replayed, reserved, or pending slab carrying `replica_prefix`.
 pub(super) fn reconcile_on_open(
     replica_prefix: u32,
-    local_replica: ReplicaId,
-    has_wal: bool,
     wal_max_slab_id: u64,
+    reservations: HashMap<SlabId, Arc<SlabLoc>>,
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-    transport: &dyn ShardTransport,
 ) -> ReconciledOpenState {
-    let mut max_local_seq = if (wal_max_slab_id >> 32) as u32 == replica_prefix {
+    let local = |slab_id: SlabId| (slab_id.0 >> 32) as u32 == replica_prefix;
+    let mut max_local_seq = if local(SlabId(wal_max_slab_id)) {
         wal_max_slab_id as u32
     } else {
         0
     };
-    for rec in directory.snapshot_all_stripes() {
-        let slab_id = rec.header.slab_id;
-        if (slab_id.0 >> 32) as u32 == replica_prefix {
+    let pending_ids: HashSet<SlabId> = pending_deletes.lock().keys().copied().collect();
+    let records = directory.snapshot_all_stripes();
+    let observed = records
+        .iter()
+        .map(|rec| rec.header.slab_id)
+        .chain(pending_ids.iter().copied())
+        .chain(reservations.keys().copied());
+    for slab_id in observed {
+        if local(slab_id) {
             max_local_seq = max_local_seq.max(slab_id.0 as u32);
         }
     }
     let mut retired_slabs = HashSet::new();
-    let pending_ids: HashSet<SlabId> = pending_deletes.lock().keys().copied().collect();
     for &slab_id in &pending_ids {
-        if (slab_id.0 >> 32) as u32 == replica_prefix {
-            max_local_seq = max_local_seq.max(slab_id.0 as u32);
-        }
         retired_slabs.insert(slab_id);
         cas.seal_slab_for_delete(slab_id);
     }
-
     let mut abandoned_slabs = HashMap::new();
-    if let Ok(local_shards) = transport.list_local_shards() {
-        let mut uncommitted: HashMap<SlabId, Vec<(ReplicaId, u8)>> = HashMap::new();
-        for shard in local_shards {
-            if (shard.slab_id.0 >> 32) as u32 != replica_prefix {
-                continue;
-            }
-            max_local_seq = max_local_seq.max(shard.slab_id.0 as u32);
-            if has_wal
-                && directory.locate_arc(shard.slab_id).is_none()
-                && cas.slab_usage(shard.slab_id).is_none()
-                && !pending_ids.contains(&shard.slab_id)
-            {
-                uncommitted
-                    .entry(shard.slab_id)
-                    .or_default()
-                    .push((shard.replica, shard.shard_index));
-            }
+    for (slab_id, loc) in reservations {
+        if directory.locate_arc(slab_id).is_some()
+            || cas.slab_usage(slab_id).is_some()
+            || pending_ids.contains(&slab_id)
+        {
+            continue;
         }
-        for (slab_id, shards) in uncommitted {
-            let loc = reconstruct_uncommitted_slab_loc(transport, local_replica, slab_id, &shards);
-            abandoned_slabs.insert(slab_id, Arc::new(loc));
-            retired_slabs.insert(slab_id);
-            cas.seal_slab_for_delete(slab_id);
-        }
+        abandoned_slabs.insert(slab_id, loc);
+        retired_slabs.insert(slab_id);
+        cas.seal_slab_for_delete(slab_id);
     }
-
     ReconciledOpenState {
         max_local_seq,
         abandoned_slabs,
         retired_slabs,
-    }
-}
-
-fn reconstruct_uncommitted_slab_loc(
-    transport: &dyn ShardTransport,
-    local_replica: ReplicaId,
-    slab_id: SlabId,
-    discovered: &[(ReplicaId, u8)],
-) -> SlabLoc {
-    for &(replica, shard_index) in discovered {
-        if let Ok(hdr) = transport.read_local_segment_header(replica, slab_id, shard_index)
-            && hdr.slab_id == slab_id
-            && !hdr.location.primary_node.is_empty()
-            && !hdr.location.shards.is_empty()
-        {
-            let mut loc = hdr.location;
-            for &(rep, idx) in discovered {
-                if !loc
-                    .shards
-                    .iter()
-                    .any(|s| s.replica == rep.0 && s.index == idx)
-                {
-                    loc.shards.push(ShardLoc {
-                        index: idx,
-                        replica: rep.0,
-                        node: "local".into(),
-                    });
-                }
-            }
-            return loc;
-        }
-    }
-    let shards = discovered
-        .iter()
-        .map(|&(rep, idx)| ShardLoc {
-            index: idx,
-            replica: rep.0,
-            node: "local".into(),
-        })
-        .collect();
-    SlabLoc {
-        slab_id,
-        primary_node: "local".into(),
-        primary_replica: local_replica.0,
-        shards,
     }
 }
 
@@ -254,12 +195,28 @@ impl SlabFabric {
     ) -> Result<std::result::Result<StagedStripe, StripeWriteFailure>> {
         let remapped = remap_packed_stripe(packed, new_slab_id, plan.profile)?;
         self.validate_placement_generation(generation)?;
+        self.reserve_slab_layouts([plan])?;
         Ok(write_packed_stripe_inner(
             remapped,
             plan,
             epoch,
             &self.transport,
         ))
+    }
+
+    /// Canonical pre-I/O allocation fence: durably reserve every slab layout a shard append is
+    /// about to target before any transport I/O, failing closed (no append) if the reservation
+    /// cannot be made durable. Every fabric stripe write funnels through this gate.
+    pub(super) fn reserve_slab_layouts<'a>(
+        &self,
+        plans: impl IntoIterator<Item = &'a Arc<PlacementPlan>>,
+    ) -> Result<()> {
+        if let Some(wal) = &self.wal {
+            for plan in plans {
+                wal.reserve_slab_layout(&self.directory, &plan.location)?;
+            }
+        }
+        Ok(())
     }
 
     /// Record a slab that had transport I/O attempted (or staged stripes aborted before publication)

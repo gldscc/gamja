@@ -182,13 +182,13 @@ impl SlabFabric {
         let replica_prefix = replica_slab_prefix(local_replica);
         let reconciled = super::degrade::reconcile_on_open(
             replica_prefix,
-            local_replica,
-            wal.is_some(),
             max_slab_id,
+            wal.as_ref()
+                .map(MetaWal::unresolved_reservations)
+                .unwrap_or_default(),
             &directory,
             &cas,
             &pending_deletes,
-            transport.as_ref(),
         );
         let next_local_seq = Arc::new(AtomicU32::new(
             reconciled.max_local_seq.saturating_add(1).max(1),

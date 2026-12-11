@@ -416,6 +416,7 @@ impl SlabFabric {
                 }
             }
         }
+        self.reserve_slab_layouts(direct_batch.iter().map(|(_, plan)| plan))?;
         let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
         let mut new_stripes = Vec::with_capacity(
             outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),

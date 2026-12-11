@@ -787,6 +787,8 @@ struct ScriptedFaults {
     append_rules: Vec<(ReplicaId, Option<SlabId>, Option<u32>, AppendFault)>,
     fail_other_slabs_on: BTreeSet<(SlabId, ReplicaId)>,
     fail_deletes: BTreeSet<ReplicaId>,
+    /// Production-like inventory: `list_local_shards` reports only this replica's shards.
+    local_only: Option<ReplicaId>,
     on_delete_shard: Option<DeleteShardHook>,
     persisted_appends: Vec<(ReplicaId, SlabId, u32)>,
     persisted_then_unknown: usize,
@@ -930,7 +932,12 @@ impl ShardTransport for ScriptedFaultTransport {
     }
 
     fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
-        self.inner.list_local_shards()
+        let local_only = self.faults.lock().local_only;
+        let mut shards = self.inner.list_local_shards()?;
+        if let Some(local) = local_only {
+            shards.retain(|s| s.replica == local);
+        }
+        Ok(shards)
     }
 
     fn read_local_segment_header(
@@ -1712,9 +1719,15 @@ fn degraded_compaction_seals_compaction_packer_under_concurrent_reclamation() ->
     Ok(())
 }
 
+/// Distributed restart regression (#1075 review round 4): a failed local append forces a degraded
+/// remap onto remote-only replicas, publication and durable `OP_PENDING_DELETE_SLAB` persistence
+/// both fail on an exhausted `MetaWal`, and the restarted node's production-like transport lists
+/// only its own local shards. Recovery must come from durable `OP_RESERVE_SLAB` layouts covering
+/// every participating replica: no unresolved `SlabId` reuse, zero abandoned shards on any peer,
+/// and preserved live extents across two restarts.
 #[test]
-fn abandoned_slab_recovers_after_failed_delete_and_failed_pending_delete_wal_append() -> Result<()>
-{
+fn remote_only_abandoned_slabs_recover_from_durable_reservations_with_local_only_inventory()
+-> Result<()> {
     let dir = TempDir::new()?;
     let targets: Vec<ReplicaTarget> = (1..=4u8)
         .map(|i| {
@@ -1727,6 +1740,7 @@ fn abandoned_slab_recovers_after_failed_delete_and_failed_pending_delete_wal_app
             )
         })
         .collect();
+    let local = targets[0].replica;
     let cluster = open_disk_cluster(dir.path(), &targets)?;
     let store = crate::test_support::create_store(
         dir.path(),
@@ -1734,173 +1748,172 @@ fn abandoned_slab_recovers_after_failed_delete_and_failed_pending_delete_wal_app
         16 << 20,
         volume::Limits::for_memory_budget(8 << 20)?,
     )?;
-    let transport = Arc::new(ScriptedFaultTransport::new(Arc::clone(&cluster.transport)));
     let policy = placement_policy_from_record(&PlacementPolicyRecord {
-        policy_id: "failed-delete-and-wal-k4".into(),
+        policy_id: "reserved-remote-only-k4".into(),
         erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_2_1),
         required_zone: Some("zone-a".into()),
         ..PlacementPolicyRecord::default()
     })?;
-    let mut cfg = SlabConfig::new(targets.clone());
-    cfg.primary_hint = Some(targets[0].replica);
-    cfg.fault_tolerance = 1;
-    cfg.cache_budget_bytes = 0;
-    cfg.volume_store = Some(Arc::clone(&store));
-    cfg.meta_ring = Some(Arc::clone(&cluster.primary_ring));
-    cfg.placement_policy.store(Arc::new(policy.clone()));
+    let make_cfg = |ring: Arc<volume::block_container::RingWal>| {
+        let mut cfg = SlabConfig::new(targets.clone());
+        cfg.primary_hint = Some(local);
+        cfg.fault_tolerance = 1;
+        cfg.cache_budget_bytes = 0;
+        cfg.volume_store = Some(Arc::clone(&store));
+        cfg.meta_ring = Some(ring);
+        cfg.placement_policy.store(Arc::new(policy.clone()));
+        cfg
+    };
+    let local_only_transport = |inner: &Arc<BlockTransport>| {
+        let tx = Arc::new(ScriptedFaultTransport::new(Arc::clone(inner)));
+        tx.faults.lock().local_only = Some(local);
+        tx
+    };
 
-    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+    let transport = local_only_transport(&cluster.transport);
+    let fabric = Arc::new(SlabFabric::new(
+        make_cfg(Arc::clone(&cluster.primary_ring)),
+        Arc::clone(&transport) as Arc<dyn ShardTransport>,
+    )?);
 
-    // 1. Commit one live slab and seal it so it must survive every recovery pass untouched.
-    let payload_live = structured_data(951, SLAB_STRIPE_ALIGN_BYTES);
+    // 1. A live, sealed slab must survive every recovery pass untouched.
+    let payload_live = structured_data(961, SLAB_STRIPE_ALIGN_BYTES);
     let ptr_live = fabric.put(&payload_live)?;
     let live_slab = fabric.seal_active_slab()?;
-    assert_eq!(ptr_live.slab_id, live_slab);
 
-    let abandoned_slab = fabric.active_slab_id();
-    let abandoned_plan = plan_placement_with_policy(
-        abandoned_slab,
-        &targets,
+    // 2. The local append fails on slab A (remote appends succeed), the degraded remap places
+    // fresh slab B on remote replicas only, then MetaWal exhaustion fails both publication and
+    // the follow-up durable pending-delete append.
+    let slab_a = fabric.active_slab_id();
+    let plan_a = plan_placement_with_policy(slab_a, &targets, None, Some(local), 1, &policy)?;
+    assert!(
+        plan_a.location.shards.iter().any(|s| s.replica == local.0),
+        "slab A must include the local replica"
+    );
+    transport.faults.lock().append_rules.push((
+        local,
+        Some(slab_a),
         None,
-        Some(targets[0].replica),
-        1,
-        &policy,
-    )?;
-    let delete_fail_rep = ReplicaId(abandoned_plan.location.shards[0].replica);
-
-    // 2. Exhaust MetaWal ring space AND arm delete_shard failures so BOTH durable pending-delete
-    // persistence and shard deletion fail on the aborted write.
-    fill_wal_to_exhaustion(fabric.wal.as_ref().expect("MetaWal attached"))?;
-    transport.faults.lock().fail_deletes.insert(delete_fail_rep);
-
-    let payload_aborted = structured_data(952, SLAB_STRIPE_ALIGN_BYTES);
-    let err = fabric
-        .put(&payload_aborted)
-        .expect_err("write must fail on exhausted MetaWal ring");
+        AppendFault::FailBeforeWrite,
+    ));
+    let hook_fabric = Arc::clone(&fabric);
+    let mut filled = false;
+    let err = with_before_wal_commit_hook(
+        move || {
+            if !std::mem::replace(&mut filled, true) {
+                fill_wal_to_exhaustion(hook_fabric.wal.as_ref().expect("MetaWal attached"))
+                    .expect("fill MetaWal ring");
+            }
+        },
+        || fabric.put(&structured_data(962, SLAB_STRIPE_ALIGN_BYTES)),
+    )
+    .expect_err("publication must fail on the exhausted MetaWal ring");
     assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
-
-    // Durable intent failed before any physical delete ran, yet retirement ownership stays sealed.
     assert_eq!(
         fabric.pending_shard_delete_count(),
         0,
-        "OP_PENDING_DELETE_SLAB must have failed on the exhausted ring"
+        "durable pending-delete persistence must have failed"
     );
-    assert!(
-        fabric
-            .cas_index()
-            .slab_write_pins()
-            .pin(abandoned_slab)
-            .is_err(),
-        "abandoned slab must remain sealed for delete even after failed WAL append"
-    );
-    let abandoned_shards_before_restart: Vec<_> = cluster
+
+    let staged: Vec<LocalSlabShard> = cluster
         .transport
         .list_local_shards()?
         .into_iter()
-        .filter(|s| s.slab_id == abandoned_slab)
+        .filter(|s| s.slab_id != live_slab)
         .collect();
-    assert_eq!(
-        abandoned_shards_before_restart.len(),
-        3,
-        "all 3 uncommitted shards should remain on disk until durable pending-delete succeeds"
+    let abandoned: BTreeSet<SlabId> = staged.iter().map(|s| s.slab_id).collect();
+    assert!(abandoned.contains(&slab_a));
+    assert_eq!(abandoned.len(), 2, "slab A plus degraded remap slab B");
+    let slab_b = *abandoned.iter().find(|&&id| id != slab_a).expect("slab B");
+    assert!(
+        staged.iter().all(|s| s.replica != local),
+        "no staged shard may be locally discoverable: {staged:?}"
     );
-    assert_eq!(fabric.get(&ptr_live)?.as_ref(), payload_live.as_slice());
+    assert_eq!(
+        staged.iter().filter(|s| s.slab_id == slab_b).count(),
+        3,
+        "slab B is fully staged on remote replicas"
+    );
+    assert!(
+        transport
+            .list_local_shards()?
+            .iter()
+            .all(|s| s.slab_id == live_slab),
+        "production-like local inventory must not reveal either abandoned slab"
+    );
+    let max_abandoned = slab_a.0.max(slab_b.0);
+    let delete_fail_rep = staged
+        .iter()
+        .find(|s| s.slab_id == slab_b)
+        .map(|s| s.replica)
+        .expect("slab B shard");
 
-    // 3. Restart #1 with delete fault STILL armed: reopen must reconcile the uncommitted slab
-    // from physical shards against MetaWal publication, checkpoint the full ring, persist durable
-    // OP_PENDING_DELETE_SLAB, attempt deletion (hitting the delete fault), and NEVER reuse its ID.
     drop(fabric);
     drop(transport);
     drop(cluster.primary_ring);
     drop(cluster.transport);
 
-    let (reopened_transport1, primary_ring1) = reopen_disk_cluster(&cluster.paths, 0)?;
-    let faulty_reopen1 = Arc::new(ScriptedFaultTransport::new(Arc::clone(
-        &reopened_transport1,
-    )));
-    faulty_reopen1
+    // 3. Restart #1 (local-only inventory, one remote delete fault): reservations recover both
+    // remote-only slabs, persist complete-layout pending deletes, and fence the allocator.
+    let (reopened1, ring1) = reopen_disk_cluster(&cluster.paths, 0)?;
+    let transport1 = local_only_transport(&reopened1);
+    transport1
         .faults
         .lock()
         .fail_deletes
         .insert(delete_fail_rep);
-    let mut cfg1 = SlabConfig::new(targets.clone());
-    cfg1.primary_hint = Some(targets[0].replica);
-    cfg1.fault_tolerance = 1;
-    cfg1.cache_budget_bytes = 0;
-    cfg1.volume_store = Some(Arc::clone(&store));
-    cfg1.meta_ring = Some(primary_ring1);
-    cfg1.placement_policy.store(Arc::new(policy.clone()));
-
-    let restarted1 = SlabFabric::new(cfg1, Arc::clone(&faulty_reopen1) as Arc<dyn ShardTransport>)?;
-    assert!(
-        faulty_reopen1.faults.lock().failed_deletes >= 1,
-        "startup reconciliation must retry physical deletion for recovered abandoned slab"
-    );
-    assert_eq!(
-        restarted1.pending_shard_delete_count(),
-        1,
-        "recovered abandoned slab must now be durably queued in MetaWal"
-    );
-    assert!(
-        restarted1.active_slab_id().0 > abandoned_slab.0,
-        "startup must advance slab allocator past unresolved abandoned slab {:?}",
-        abandoned_slab
-    );
-    assert!(
-        restarted1
-            .cas_index()
-            .slab_write_pins()
-            .pin(abandoned_slab)
-            .is_err(),
-        "unresolved abandoned slab must remain sealed across restart"
-    );
-    let payload_after = structured_data(953, SLAB_STRIPE_ALIGN_BYTES);
+    let restarted1 = SlabFabric::new(
+        make_cfg(ring1),
+        Arc::clone(&transport1) as Arc<dyn ShardTransport>,
+    )?;
+    assert!(transport1.faults.lock().failed_deletes >= 1);
+    assert!(restarted1.pending_shard_delete_count() >= 1);
+    assert!(restarted1.active_slab_id().0 > max_abandoned);
+    for slab in [slab_a, slab_b] {
+        assert!(
+            restarted1.cas_index().slab_write_pins().pin(slab).is_err(),
+            "unresolved slab {slab:?} must stay sealed across restart"
+        );
+    }
+    let payload_after = structured_data(963, SLAB_STRIPE_ALIGN_BYTES);
     let ptr_after = restarted1.put(&payload_after)?;
     assert!(
-        ptr_after.slab_id.0 > abandoned_slab.0,
-        "new writes after restart must never reuse unresolved slab ID {:?}",
-        abandoned_slab
+        ptr_after.slab_id.0 > max_abandoned,
+        "new writes must never reuse an unresolved slab ID"
     );
     assert_eq!(restarted1.get(&ptr_live)?.as_ref(), payload_live.as_slice());
-
-    let pending_after_restart1: Vec<_> = reopened_transport1
+    let residual1: Vec<_> = reopened1
         .list_local_shards()?
         .into_iter()
-        .filter(|s| s.slab_id == abandoned_slab)
+        .filter(|s| abandoned.contains(&s.slab_id))
         .collect();
-    assert_eq!(pending_after_restart1.len(), 1);
-    assert_eq!(pending_after_restart1[0].replica, delete_fail_rep);
-
-    // 4. Restart #2 with delete fault cleared: pending delete drains cleanly to zero residue while
-    // preserving both pre-crash and post-recovery live extents.
+    assert!(
+        !residual1.is_empty() && residual1.iter().all(|s| s.replica == delete_fail_rep),
+        "only the faulted replica may retain abandoned shards: {residual1:?}"
+    );
     drop(restarted1);
-    drop(faulty_reopen1);
-    drop(reopened_transport1);
+    drop(transport1);
+    drop(reopened1);
 
-    let (reopened_transport2, primary_ring2) = reopen_disk_cluster(&cluster.paths, 0)?;
-    let mut cfg2 = SlabConfig::new(targets);
-    cfg2.primary_hint = Some(cfg2.targets[0].replica);
-    cfg2.fault_tolerance = 1;
-    cfg2.cache_budget_bytes = 0;
-    cfg2.volume_store = Some(store);
-    cfg2.meta_ring = Some(primary_ring2);
-    cfg2.placement_policy.store(Arc::new(policy));
-
+    // 4. Restart #2 without faults: zero abandoned shards on every peer, live extents preserved.
+    let (reopened2, ring2) = reopen_disk_cluster(&cluster.paths, 0)?;
+    let transport2 = local_only_transport(&reopened2);
     let restarted2 = SlabFabric::new(
-        cfg2,
-        Arc::clone(&reopened_transport2) as Arc<dyn ShardTransport>,
+        make_cfg(ring2),
+        Arc::clone(&transport2) as Arc<dyn ShardTransport>,
     )?;
     assert_eq!(restarted2.pending_shard_delete_count(), 0);
+    assert_eq!(restarted2.meta_wal_logged_slab_count(), 2);
     assert_eq!(restarted2.get(&ptr_live)?.as_ref(), payload_live.as_slice());
     assert_eq!(
         restarted2.get(&ptr_after)?.as_ref(),
         payload_after.as_slice()
     );
     let live_slabs = BTreeSet::from([live_slab, ptr_after.slab_id]);
-    for shard in reopened_transport2.list_local_shards()? {
+    for shard in reopened2.list_local_shards()? {
         assert!(
             live_slabs.contains(&shard.slab_id),
-            "expected zero residual abandoned shards after final restart; found {shard:?}"
+            "expected zero residual abandoned shards on every peer; found {shard:?}"
         );
     }
     Ok(())

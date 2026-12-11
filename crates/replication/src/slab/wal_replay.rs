@@ -5,8 +5,8 @@ use super::{
     cas::CasIndex,
     wal_codec::{
         OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE_TOKEN,
-        OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops, encode_pending_delete_slab,
-        encode_ptr_op, encode_stripe_record,
+        OP_RESERVE_SLAB, OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops,
+        encode_pending_delete_slab, encode_ptr_op, encode_slab_loc_op, encode_stripe_record,
     },
     writer::StripeDir,
 };
@@ -95,6 +95,33 @@ pub(super) struct ReplayOutcome {
     pub(super) logged_slabs: HashSet<SlabId>,
     pub(super) ckpt_chunks: u32,
     pub(super) max_slab_id: u64,
+    /// Durable `OP_RESERVE_SLAB` layouts never resolved by publication or deletion.
+    pub(super) reserved_slabs: HashMap<SlabId, Arc<SlabLoc>>,
+}
+
+/// Replay accumulator: publication set, allocation high-water mark, and unresolved reservations.
+#[derive(Default)]
+struct ReplayAcc {
+    logged_slabs: HashSet<SlabId>,
+    max_slab_id: u64,
+    reserved_slabs: HashMap<SlabId, Arc<SlabLoc>>,
+}
+
+impl ReplayAcc {
+    fn observe(&mut self, slab_id: SlabId) {
+        self.max_slab_id = self.max_slab_id.max(slab_id.0);
+    }
+
+    /// Publication or a durable deletion record supersedes an allocation reservation.
+    fn resolve(&mut self, slab_id: SlabId) {
+        self.observe(slab_id);
+        self.reserved_slabs.remove(&slab_id);
+    }
+
+    fn reserve(&mut self, loc: SlabLoc) {
+        self.observe(loc.slab_id);
+        self.reserved_slabs.insert(loc.slab_id, Arc::new(loc));
+    }
 }
 
 pub(super) fn replay_ring_and_checkpoint(
@@ -104,8 +131,7 @@ pub(super) fn replay_ring_and_checkpoint(
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
 ) -> Result<ReplayOutcome> {
-    let mut max_slab_id = 0u64;
-    let mut logged_slabs = HashSet::new();
+    let mut acc = ReplayAcc::default();
     let mut replayed_locations: HashMap<SlabId, Arc<SlabLoc>> = HashMap::new();
     let ring_ckpt_seq = ring.checkpoint_seq();
     let mut ckpt_seq = ring_ckpt_seq;
@@ -124,14 +150,7 @@ pub(super) fn replay_ring_and_checkpoint(
             ckpt_seq = head.checkpoint_seq;
             if let Some(bytes) = payload {
                 let ops = decode_wal_ops(&bytes, &mut replayed_locations)?;
-                apply_checkpoint_ops(
-                    ops,
-                    directory,
-                    cas,
-                    pending_deletes,
-                    &mut logged_slabs,
-                    &mut max_slab_id,
-                )?;
+                apply_checkpoint_ops(ops, directory, cas, pending_deletes, &mut acc)?;
             }
             checkpoint_loaded = true;
         }
@@ -150,27 +169,13 @@ pub(super) fn replay_ring_and_checkpoint(
                         .into(),
                 ));
             }
-            apply_checkpoint_ops(
-                ops,
-                directory,
-                cas,
-                pending_deletes,
-                &mut logged_slabs,
-                &mut max_slab_id,
-            )?;
+            apply_checkpoint_ops(ops, directory, cas, pending_deletes, &mut acc)?;
             checkpoint_loaded = true;
             continue;
         }
         applied_incremental = true;
         for op in ops {
-            apply_incremental_wal_op(
-                op,
-                directory,
-                cas,
-                pending_deletes,
-                &mut logged_slabs,
-                &mut max_slab_id,
-            )?;
+            apply_incremental_wal_op(op, directory, cas, pending_deletes, &mut acc)?;
         }
     }
 
@@ -181,9 +186,10 @@ pub(super) fn replay_ring_and_checkpoint(
 
     Ok(ReplayOutcome {
         last_seq: ring.last_seq(),
-        logged_slabs,
+        logged_slabs: acc.logged_slabs,
         ckpt_chunks,
-        max_slab_id,
+        max_slab_id: acc.max_slab_id,
+        reserved_slabs: acc.reserved_slabs,
     })
 }
 
@@ -202,8 +208,7 @@ fn apply_checkpoint_ops(
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-    logged_slabs: &mut HashSet<SlabId>,
-    max_slab_id: &mut u64,
+    acc: &mut ReplayAcc,
 ) -> Result<()> {
     let mut restore_entries: Vec<(ExtentPtr, u64)> = Vec::new();
     for op in ops {
@@ -211,27 +216,28 @@ fn apply_checkpoint_ops(
             WalOp::CheckpointBegin => {}
             WalOp::CheckpointStripe(record) => {
                 let slab_id = record.header.slab_id;
-                *max_slab_id = (*max_slab_id).max(slab_id.0);
-                logged_slabs.insert(slab_id);
+                acc.resolve(slab_id);
+                acc.logged_slabs.insert(slab_id);
                 directory.insert(record);
             }
             WalOp::RegisterSlabTotal(slab_id, total_bytes) => {
-                *max_slab_id = (*max_slab_id).max(slab_id.0);
+                acc.observe(slab_id);
                 if cas.slab_usage(slab_id).is_none() {
                     cas.register_slab_bytes(slab_id, total_bytes);
                 }
             }
             WalOp::RestoreLive(ptr, rc) => {
-                *max_slab_id = (*max_slab_id).max(ptr.slab_id.0);
+                acc.observe(ptr.slab_id);
                 restore_entries.push((ptr, rc));
             }
             WalOp::ReleaseToken(token) => {
                 cas.release_tokens.lock().insert(token);
             }
             WalOp::PendingDeleteSlab(loc) => {
-                *max_slab_id = (*max_slab_id).max(loc.slab_id.0);
+                acc.resolve(loc.slab_id);
                 pending_deletes.lock().insert(loc.slab_id, Arc::new(loc));
             }
+            WalOp::ReserveSlab(loc) => acc.reserve(loc),
             other => {
                 return Err(Error::Corruption(
                     format!("unexpected non-checkpoint op in MetaWal checkpoint: {other:?}").into(),
@@ -247,26 +253,25 @@ fn apply_incremental_wal_op(
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-    logged_slabs: &mut HashSet<SlabId>,
-    max_slab_id: &mut u64,
+    acc: &mut ReplayAcc,
 ) -> Result<()> {
     match op {
         WalOp::Stripe(record) => {
             let slab_id = record.header.slab_id;
-            *max_slab_id = (*max_slab_id).max(slab_id.0);
-            logged_slabs.insert(slab_id);
+            acc.resolve(slab_id);
+            acc.logged_slabs.insert(slab_id);
             let payload_bytes = u64::from(record.header.payload_bytes);
             directory.insert(record);
             cas.register_slab_bytes(slab_id, payload_bytes);
         }
         WalOp::CheckpointStripe(record) => {
             let slab_id = record.header.slab_id;
-            *max_slab_id = (*max_slab_id).max(slab_id.0);
-            logged_slabs.insert(slab_id);
+            acc.resolve(slab_id);
+            acc.logged_slabs.insert(slab_id);
             directory.insert(record);
         }
         WalOp::CommitLive(ptr, refs) => {
-            *max_slab_id = (*max_slab_id).max(ptr.slab_id.0);
+            acc.observe(ptr.slab_id);
             cas.insert_live(ptr, None, refs)?;
         }
         WalOp::Pin(cid, count) => {
@@ -276,13 +281,13 @@ fn apply_incremental_wal_op(
             cas.release(&ptr)?;
         }
         WalOp::RetireSlab(slab_id) => {
-            *max_slab_id = (*max_slab_id).max(slab_id.0);
-            logged_slabs.remove(&slab_id);
+            acc.observe(slab_id);
+            acc.logged_slabs.remove(&slab_id);
             let _ = directory.remove_slab(slab_id);
             cas.mark_slab_retired(slab_id);
         }
         WalOp::Relocated(old_ptr, new_ptr) => {
-            *max_slab_id = (*max_slab_id).max(new_ptr.slab_id.0);
+            acc.observe(new_ptr.slab_id);
             cas.commit_relocated(&old_ptr, new_ptr)?;
         }
         WalOp::ReleaseIdempotent(token, ptr) => {
@@ -294,13 +299,14 @@ fn apply_incremental_wal_op(
             cas.release_tokens.lock().insert(token);
         }
         WalOp::PendingDeleteSlab(loc) => {
-            *max_slab_id = (*max_slab_id).max(loc.slab_id.0);
+            acc.resolve(loc.slab_id);
             pending_deletes.lock().insert(loc.slab_id, Arc::new(loc));
         }
         WalOp::CompleteDeleteSlab(slab_id) => {
-            *max_slab_id = (*max_slab_id).max(slab_id.0);
+            acc.resolve(slab_id);
             pending_deletes.lock().remove(&slab_id);
         }
+        WalOp::ReserveSlab(loc) => acc.reserve(loc),
         WalOp::RestoreLive(_, _) | WalOp::RegisterSlabTotal(_, _) | WalOp::CheckpointBegin => {
             return Err(Error::Corruption(
                 "checkpoint-only op encountered in incremental MetaWal tail".into(),
@@ -392,6 +398,7 @@ pub(super) fn build_ring_snapshot(
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
+    reserved: &HashMap<SlabId, Arc<SlabLoc>>,
 ) -> Result<(HashSet<SlabId>, Option<Vec<u8>>)> {
     let stripes = directory.snapshot_all_stripes();
     let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
@@ -401,7 +408,8 @@ pub(super) fn build_ring_snapshot(
         + slab_totals.len()
         + live_entries.len()
         + release_tokens.len()
-        + pending.len();
+        + pending.len()
+        + reserved.len();
     let mut new_logged_slabs = HashSet::new();
     if content_ops == 0 {
         return Ok((new_logged_slabs, None));
@@ -411,7 +419,7 @@ pub(super) fn build_ring_snapshot(
         256 + stripes.len() * 320
             + live_entries.len() * 88
             + release_tokens.len() * 33
-            + pending.len() * 128,
+            + (pending.len() + reserved.len()) * 128,
     );
     w.write_u32_be(checked_op_count(total_ops)?);
     w.write_u8(OP_CHECKPOINT_BEGIN);
@@ -435,6 +443,9 @@ pub(super) fn build_ring_snapshot(
     }
     for loc in &pending {
         encode_pending_delete_slab(&mut w, loc)?;
+    }
+    for loc in reserved.values() {
+        encode_slab_loc_op(&mut w, OP_RESERVE_SLAB, loc)?;
     }
     Ok((new_logged_slabs, Some(w.into_bytes())))
 }
