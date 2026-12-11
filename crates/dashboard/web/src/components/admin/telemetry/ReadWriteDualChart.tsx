@@ -3,7 +3,12 @@ import * as React from 'react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { byteText, compact, timeLabel } from '@/lib/format';
 import type { ReadWritePoint, ReadWriteSeries } from '../types';
-import { buildLinearSeriesPath, buildLinearYTicks, type LinearChartBox } from './svgScale';
+import {
+  buildLinearSeriesPath,
+  buildLinearTimeAxis,
+  buildLinearYTicks,
+  type LinearChartBox,
+} from './svgScale';
 
 const CHART_BOX: LinearChartBox = {
   width: 560,
@@ -23,7 +28,6 @@ export function ReadWriteDualChart({
   const points: ReadWritePoint[] = series[range] ?? [];
 
   const { width: w, height: h, padLeft: padL, padRight: padR } = CHART_BOX;
-  const plotW = w - padL - padR;
 
   const maxVal = Math.max(
     1,
@@ -34,18 +38,26 @@ export function ReadWriteDualChart({
   );
   const useIops = points.some((p) => p.read_iops > 0 || p.write_iops > 0);
 
-  const readPath = buildLinearSeriesPath(points, (p) => (useIops ? p.read_iops : p.read_bps), maxVal, CHART_BOX);
-  const writePath = buildLinearSeriesPath(points, (p) => (useIops ? p.write_iops : p.write_bps), maxVal, CHART_BOX);
+  const timeAxis = buildLinearTimeAxis(points, CHART_BOX);
+  const readPath = buildLinearSeriesPath(
+    points,
+    (p) => (useIops ? p.read_iops : p.read_bps),
+    maxVal,
+    CHART_BOX,
+    timeAxis,
+  );
+  const writePath = buildLinearSeriesPath(
+    points,
+    (p) => (useIops ? p.write_iops : p.write_bps),
+    maxVal,
+    CHART_BOX,
+    timeAxis,
+  );
   const latest = points[points.length - 1];
 
   const yTicks = buildLinearYTicks(maxVal, CHART_BOX, (val) =>
     useIops ? compact(val) : byteText(val, true),
   );
-
-  const xLabels =
-    points.length >= 2
-      ? [points[0], points[Math.floor(points.length / 2)], points[points.length - 1]]
-      : [];
 
   return (
     <div className="space-y-3">
@@ -120,26 +132,17 @@ export function ReadWriteDualChart({
               </text>
             </g>
           ))}
-          {xLabels.map((pt, idx) => {
-            const x =
-              idx === 0
-                ? padL
-                : idx === 1
-                  ? padL + plotW / 2
-                  : padL + plotW;
-            const anchor = idx === 0 ? 'start' : idx === 1 ? 'middle' : 'end';
-            return (
-              <text
-                key={`${pt.ts_ms}-${idx}`}
-                x={x}
-                y={h - 6}
-                textAnchor={anchor}
-                className="fill-subtle tabular-nums text-2xs"
-              >
-                {timeLabel(pt.ts_ms)}
-              </text>
-            );
-          })}
+          {timeAxis.ticks.map((tick) => (
+            <text
+              key={tick.timestamp}
+              x={tick.x.toFixed(1)}
+              y={h - 6}
+              textAnchor={tick.anchor}
+              className="fill-subtle tabular-nums text-2xs"
+            >
+              {timeLabel(tick.timestamp)}
+            </text>
+          ))}
           {writePath && (
             <path
               d={writePath}

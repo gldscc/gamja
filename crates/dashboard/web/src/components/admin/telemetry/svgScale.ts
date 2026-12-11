@@ -36,26 +36,76 @@ export function coordsToLinePath(coords: SvgCoord[]): string {
     .join(' ');
 }
 
-export function buildLinearSeriesPath<T>(
-  points: T[],
+interface TimestampedPoint {
+  ts_ms: number;
+}
+
+interface LinearTimeTick {
+  timestamp: number;
+  x: number;
+  anchor: 'start' | 'middle' | 'end';
+}
+
+interface LinearTimeAxis {
+  x: (timestamp: number) => number;
+  ticks: LinearTimeTick[];
+}
+
+export function buildLinearTimeAxis(
+  points: readonly TimestampedPoint[],
+  box: LinearChartBox,
+): LinearTimeAxis {
+  let start = points[0]?.ts_ms ?? 0;
+  let end = start;
+  for (const { ts_ms } of points) {
+    start = Math.min(start, ts_ms);
+    end = Math.max(end, ts_ms);
+  }
+
+  const span = end - start;
+  const plotW = box.width - box.padLeft - box.padRight;
+  const x = (timestamp: number) =>
+    box.padLeft + (span === 0 ? 0.5 : (timestamp - start) / span) * plotW;
+  const tick = (timestamp: number, anchor: LinearTimeTick['anchor']): LinearTimeTick => ({
+    timestamp,
+    x: x(timestamp),
+    anchor,
+  });
+
+  if (points.length === 0) return { x, ticks: [] };
+  if (span === 0) return { x, ticks: [tick(start, 'middle')] };
+
+  // Choose an actual interior sample nearest the temporal midpoint.
+  const center = start + span / 2;
+  let midpoint: number | undefined;
+  for (const { ts_ms } of points) {
+    if (ts_ms <= start || ts_ms >= end) continue;
+    if (midpoint === undefined || Math.abs(ts_ms - center) <= Math.abs(midpoint - center)) {
+      midpoint = ts_ms;
+    }
+  }
+
+  const ticks = [tick(start, 'start')];
+  if (midpoint !== undefined) ticks.push(tick(midpoint, 'middle'));
+  ticks.push(tick(end, 'end'));
+  return { x, ticks };
+}
+
+export function buildLinearSeriesPath<T extends TimestampedPoint>(
+  points: readonly T[],
   getter: (point: T) => number,
   maxVal: number,
   box: LinearChartBox,
+  axis: LinearTimeAxis,
 ): string {
-  if (points.length === 0) return '';
-  const plotW = box.width - box.padLeft - box.padRight;
   const plotH = box.height - box.padTop - box.padBottom;
-  if (points.length === 1) {
-    const y = box.padTop + plotH - (getter(points[0]) / maxVal) * plotH;
-    return `M${box.padLeft},${y.toFixed(1)} L${box.padLeft + plotW},${y.toFixed(1)}`;
-  }
-  return points
-    .map((p, idx) => {
-      const x = box.padLeft + (idx / (points.length - 1)) * plotW;
-      const y = box.padTop + plotH - (Math.max(0, getter(p)) / maxVal) * plotH;
-      return `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const coords = points.map((p) => ({
+    x: axis.x(p.ts_ms),
+    y: box.padTop + plotH - (Math.max(0, getter(p)) / maxVal) * plotH,
+  }));
+  // A zero-length round-capped segment marks one sample without fabricating a time span.
+  if (coords.length === 1) coords.push(coords[0]);
+  return coordsToLinePath(coords);
 }
 
 export function buildLinearYTicks(
