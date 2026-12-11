@@ -66,11 +66,13 @@ impl MetricsSource for AgentMetricsSource {
 
     fn extra_openmetrics(&self) -> Option<String> {
         let dropped = self.live_events_ring.dropped_total();
-        Some(format!(
+        let mut metrics = format!(
             "# HELP {EVENTS_RING_DROPPED_TOTAL_METRIC} Total live trace CloudEvents dropped due to ring overflow.\n\
              # TYPE {EVENTS_RING_DROPPED_TOTAL_METRIC} counter\n\
              {EVENTS_RING_DROPPED_TOTAL_METRIC} {dropped}\n"
-        ))
+        );
+        metrics.push_str(&pool::approval::Runtime::table_kv_projection_openmetrics());
+        Some(metrics)
     }
 }
 

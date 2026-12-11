@@ -334,16 +334,23 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
     ];
     let (coord, followers) = attach(dir.path(), &replicas, 0, AuthorityTerm(1))?;
     let order = replicas[0].last_order();
-    let trips = Runtime::table_kv_projection_page_budget_trips_total();
+    let trips = || -> u64 {
+        Runtime::table_kv_projection_openmetrics()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("gamja_table_kv_projection_page_budget_trips_total ")
+            })
+            .expect("projection budget counter sample")
+            .parse()
+            .expect("numeric counter value")
+    };
+    let before = trips();
     let job = submit(&replicas[0], 1, encode(&[TableKvOp::Put(LEFT, b"ok")]))?;
     FORCE_PROJECTION_BUDGET_TRIP.set(true);
     replicas[0].dispatch_batch(Duration::ZERO)?;
     assert!(matches!(job.blocking_wait(), Err(Error::OutcomeUnknown(_))));
     assert!(replicas[0].last_order() > order);
-    assert_eq!(
-        Runtime::table_kv_projection_page_budget_trips_total(),
-        trips + 1
-    );
+    assert_eq!(trips(), before + 1);
     assert!(replicas[0].pool().raw_store().get(LEFT)?.is_none());
     coord.shutdown();
     drop(followers);

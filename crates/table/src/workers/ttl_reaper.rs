@@ -11,6 +11,7 @@ use crate::{
 };
 use contracts::table::{TableConflict, TableId, TableKey, TableSchema};
 use model::Result;
+use volume::AppendedPageBudgetExceeded;
 
 /// Micro-batch TTL expiration worker scanning `/ttl/` up to `now_secs` without full-table scans.
 pub struct TtlReaper<'a> {
@@ -49,7 +50,8 @@ impl<'a> TtlReaper<'a> {
         };
         self.engine.bridge.before_write(&ctx)?;
 
-        let max_per_tx = (self.engine.store.limits().write_limit().operations / 12).clamp(1, 64);
+        let mut chunk_limit =
+            (self.engine.store.limits().write_limit().operations / 12).clamp(1, 64);
         let max_bytes = (self.engine.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         let mut reaped = 0usize;
         let now_ms = (self.engine.now_ms)();
@@ -57,9 +59,21 @@ impl<'a> TtlReaper<'a> {
         let mut pos = 0usize;
         while pos < expired.len() {
             let chunk = &expired[pos..];
-            let (processed, count) = self.engine.execute_write_tx(table_id, &ctx, |tx| {
-                self.reap_chunk_tx(tx, table_id, chunk, max_per_tx, max_bytes, now_ms)
-            })?;
+            chunk_limit = chunk_limit.min(chunk.len());
+            let attempt = self.engine.execute_write_tx(table_id, &ctx, |tx| {
+                self.reap_chunk_tx(tx, table_id, chunk, chunk_limit, max_bytes, now_ms)
+            });
+            let (processed, count) = match attempt {
+                // Retry only a definite rejection from the shared approval page guard.
+                Err(error)
+                    if chunk_limit > 1
+                        && AppendedPageBudgetExceeded::from_error(&error).is_some() =>
+                {
+                    chunk_limit = chunk_limit.div_ceil(2);
+                    continue;
+                }
+                result => result?,
+            };
             reaped += count;
             self.engine
                 .bridge

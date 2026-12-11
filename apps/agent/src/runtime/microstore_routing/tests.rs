@@ -30,6 +30,8 @@ use std::{
 use tempfile::TempDir;
 use transport::TableSplitPort;
 
+mod page_budget;
+
 struct MultiDiskFixture {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,

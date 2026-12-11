@@ -17,6 +17,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
+use volume::AppendedPageBudgetExceeded;
 
 pub(super) const INVALID_CDC_SEQ: &str = "invalid cdc_seq metadata";
 pub(super) const INVALID_GSI_ACK: &str = "invalid gsi-applier CDC cursor";
@@ -141,7 +142,7 @@ impl<'a> GsiApplier<'a> {
         Ok(())
     }
 
-    /// Atomically materializes local GSI updates and advances the durable mandatory cursor.
+    /// Atomically materializes a prefix of local GSI updates and advances the durable cursor.
     /// CDC records are retained independently until the time-based reaper removes them.
     pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<usize> {
         if limit == 0 {
@@ -161,32 +162,43 @@ impl<'a> GsiApplier<'a> {
             limit.min(contracts::table::MAX_CDC_POLL_LIMIT),
         )?;
         drop(snap);
-        let Some(last_seq) = records.last().map(|r| r.sequence) else {
+        if records.is_empty() {
             return Ok(0);
-        };
-        let initial_ops = collapse_gsi_ops(&schema, &records)?;
+        }
         let ack_key = keys::meta_key(table_id, GSI_CURSOR_META)?;
         let ctx = WriteContext {
             table_id,
             kind: WriteOpKind::GsiApply,
         };
         self.engine.bridge.before_write(&ctx)?;
-        let applied = self.engine.execute_write_tx(table_id, &ctx, |tx| {
-            let _ = self.engine.get_table_schema_for_write(tx, table_id)?;
-            let latest_ack = read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
-            if last_seq <= latest_ack {
-                return Ok(0);
+        let mut prefix_limit = records.len();
+        let applied = loop {
+            let attempt = self.engine.execute_write_tx(table_id, &ctx, |tx| {
+                let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
+                let latest_ack = read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
+                let first_unacked = records.partition_point(|r| r.sequence <= latest_ack);
+                let pending = &records[first_unacked..];
+                let prefix = &pending[..pending.len().min(prefix_limit)];
+                let Some(last) = prefix.last() else {
+                    return Ok(0);
+                };
+                let ops = collapse_gsi_ops(&schema, prefix)?;
+                apply_collapsed_gsi_ops_tx(tx, ops)?;
+                tx.put(&ack_key, &last.sequence.to_be_bytes())?;
+                Ok(prefix.len())
+            });
+            match attempt {
+                // The durability path checks the complete frame, including the cursor
+                // and any COW preimages. A projection failure is OutcomeUnknown.
+                Err(error)
+                    if prefix_limit > 1
+                        && AppendedPageBudgetExceeded::from_error(&error).is_some() =>
+                {
+                    prefix_limit = prefix_limit.div_ceil(2);
+                }
+                result => break result?,
             }
-            let first_unacked = records.partition_point(|r| r.sequence <= latest_ack);
-            let ops = if latest_ack == cur_ack {
-                initial_ops
-            } else {
-                collapse_gsi_ops(&schema, &records[first_unacked..])?
-            };
-            apply_collapsed_gsi_ops_tx(tx, ops)?;
-            tx.put(&ack_key, &last_seq.to_be_bytes())?;
-            Ok(records.len() - first_unacked)
-        })?;
+        };
         if applied > 0 {
             self.engine
                 .bridge

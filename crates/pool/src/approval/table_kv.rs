@@ -31,9 +31,15 @@ const REPLICATED_PAGE_LIMIT: usize = MAX_WRITE_BYTES / PAGE_BYTES;
 static PROJECTION_PAGE_BUDGET_TRIPS: AtomicU64 = AtomicU64::new(0);
 
 impl super::Runtime {
-    /// Process-wide count of appended-page budget violations in approved TKV1 projection.
-    pub fn table_kv_projection_page_budget_trips_total() -> u64 {
-        PROJECTION_PAGE_BUDGET_TRIPS.load(Ordering::Relaxed)
+    /// OpenMetrics sample for appended-page budget violations in approved TKV1 projection.
+    pub fn table_kv_projection_openmetrics() -> String {
+        const METRIC: &str = "gamja_table_kv_projection_page_budget_trips_total";
+        let trips = PROJECTION_PAGE_BUDGET_TRIPS.load(Ordering::Relaxed);
+        format!(
+            "# HELP {METRIC} Total appended-page budget violations during approved table KV projection.\n\
+             # TYPE {METRIC} counter\n\
+             {METRIC} {trips}\n"
+        )
     }
 }
 
