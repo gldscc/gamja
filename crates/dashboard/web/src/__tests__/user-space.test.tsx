@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
+import type { FileListResponse } from '@/lib/types';
 import { computeSourceFingerprint, hashRange, resumableUpload } from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
 import { CredentialsView } from '@/views/user/CredentialsView';
@@ -35,6 +36,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getShares: vi.fn(),
     listFiles: vi.fn(),
     renameUserFile: vi.fn(),
+    mkdir: vi.fn(),
+    storageCommand: vi.fn(),
+    uploadFile: vi.fn(),
     getRegistry: vi.fn(),
     createUserRepository: vi.fn(),
     getUserVolumes: vi.fn(),
@@ -563,4 +567,392 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       expect.anything(),
     );
   });
+});
+
+describe('FilesView directory identity', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function listing(name: string, version = 'v1'): FileListResponse {
+    return {
+      entries: [
+        {
+          name,
+          kind: 'file',
+          size: 256,
+          modified_unix_seconds: 1700000000,
+          mode: 0o644,
+          uid: 1000,
+          gid: 1000,
+          version,
+          can_move: true,
+          can_delete: true,
+        },
+      ],
+      can_upload: true,
+      can_mkdir: true,
+    };
+  }
+
+  function renderDirectory() {
+    const onSelectShareId = vi.fn();
+    const view = (selectedShareId: string | null) => (
+      <FilesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedShareId={selectedShareId}
+        onSelectShareId={onSelectShareId}
+      />
+    );
+    const result = wrap(view('team-files'));
+    return {
+      ...result,
+      selectShare: (id: string | null) =>
+        result.rerender(
+          <TooltipProvider>
+            <NotificationProvider>{view(id)}</NotificationProvider>
+          </TooltipProvider>,
+        ),
+    };
+  }
+
+  function navigate(path: string) {
+    const input = screen.getByLabelText('Directory path');
+    fireEvent.change(input, { target: { value: path } });
+    fireEvent.submit(input.closest('form')!);
+  }
+
+  function expectNoRow(name: string) {
+    expect(screen.queryByText(name)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: `Download ${name}` })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: `Rename ${name}` })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: `Delete ${name}` })).not.toBeInTheDocument();
+  }
+
+  function expectDirectory(share: string, path: string, name: string, version: string) {
+    expect(screen.getByRole('button', { name: share })).toBeInTheDocument();
+    if (path) expect(screen.getByRole('button', { name: path })).toBeInTheDocument();
+    expect(screen.getByLabelText('Directory path')).toHaveValue(path);
+    const link = screen.getByRole('link', { name: `Download ${name}` });
+    const params = new URL(link.getAttribute('href')!, window.location.href).searchParams;
+    expect(Object.fromEntries(params)).toEqual({
+      share,
+      path: path ? `${path}/${name}` : name,
+      version,
+    });
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.listFiles).mockReset();
+    vi.mocked(api.renameUserFile).mockReset();
+    vi.mocked(api.mkdir).mockReset();
+    vi.mocked(api.storageCommand).mockReset();
+    vi.mocked(api.uploadFile).mockReset();
+    vi.mocked(api.getShares).mockResolvedValue({
+      shares: ['team-files', 'other-files'].map((id) => ({
+        id,
+        name: id,
+        host: 'nfs.gamja.local',
+        port: 2049,
+        read_only: false,
+      })),
+    });
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+  });
+
+  it('clears rows and permissions immediately and ignores out-of-order directory responses', async () => {
+    const alpha = deferred<FileListResponse>();
+    const beta = deferred<FileListResponse>();
+    const staleRefresh = deferred<FileListResponse>();
+    const refresh = deferred<FileListResponse>();
+    vi.mocked(api.listFiles)
+      .mockResolvedValueOnce(listing('root.txt'))
+      .mockReturnValueOnce(alpha.promise)
+      .mockReturnValueOnce(beta.promise)
+      .mockReturnValueOnce(staleRefresh.promise)
+      .mockReturnValueOnce(refresh.promise);
+    const { container } = renderDirectory();
+
+    await screen.findByText('root.txt');
+    expectDirectory('team-files', '', 'root.txt', 'v1');
+    const rootPicker = container.querySelector('input[type="file"]');
+    expect(rootPicker).toBeInTheDocument();
+
+    navigate('/alpha/');
+    expect(screen.getByRole('button', { name: 'alpha' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Directory path')).toHaveValue('alpha');
+    expectNoRow('root.txt');
+    expect(rootPicker).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
+
+    navigate('beta');
+    expect(screen.getByRole('button', { name: 'beta' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'alpha' })).not.toBeInTheDocument();
+    expectNoRow('root.txt');
+    await act(async () => beta.resolve(listing('beta.txt', 'v-beta')));
+    expectDirectory('team-files', 'beta', 'beta.txt', 'v-beta');
+    expect(screen.getByRole('button', { name: 'Rename beta.txt' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Delete beta.txt' })).toBeEnabled();
+
+    await act(async () => alpha.resolve(listing('alpha.txt')));
+    expectNoRow('alpha.txt');
+    expectDirectory('team-files', 'beta', 'beta.txt', 'v-beta');
+
+    // Normalizing an unchanged path is a refresh, not a new selection.
+    const betaPicker = container.querySelector('input[type="file"]');
+    navigate('/beta/');
+    expect(api.listFiles).toHaveBeenCalledTimes(4);
+    expect(api.listFiles).toHaveBeenLastCalledWith(
+      { share: 'team-files', path: 'beta', after: null, limit: 200 },
+      { csrf: 'csrf-user' },
+    );
+    expectDirectory('team-files', 'beta', 'beta.txt', 'v-beta');
+    expect(betaPicker).toBeInTheDocument();
+    navigate('beta');
+    expect(api.listFiles).toHaveBeenCalledTimes(5);
+    await act(async () => refresh.resolve(listing('beta.txt', 'v-refreshed')));
+    await act(async () => staleRefresh.resolve(listing('beta.txt', 'v-stale')));
+    expectDirectory('team-files', 'beta', 'beta.txt', 'v-refreshed');
+  });
+
+  it('resets nested path, open dialog and picker across share changes and deselection', async () => {
+    const other = deferred<FileListResponse>();
+    const root = deferred<FileListResponse>();
+    vi.mocked(api.listFiles)
+      .mockResolvedValueOnce(listing('root.txt'))
+      .mockResolvedValueOnce(listing('same.txt', 'v-team'))
+      .mockReturnValueOnce(other.promise)
+      .mockReturnValueOnce(root.promise);
+    const { container, selectShare } = renderDirectory();
+    await screen.findByText('root.txt');
+    navigate('nested');
+    await screen.findByText('same.txt');
+    expectDirectory('team-files', 'nested', 'same.txt', 'v-team');
+    const teamPicker = container.querySelector('input[type="file"]')!;
+    fireEvent.click(screen.getByRole('button', { name: 'Rename same.txt' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    selectShare('other-files');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Directory path')).toHaveValue('');
+    expect(screen.queryByRole('button', { name: 'nested' })).not.toBeInTheDocument();
+    expectNoRow('same.txt');
+    expect(teamPicker).not.toBeInTheDocument();
+    expect(api.listFiles).toHaveBeenLastCalledWith(
+      { share: 'other-files', path: '', after: null, limit: 200 },
+      { csrf: 'csrf-user' },
+    );
+
+    const readOnly = listing('same.txt', 'v-other');
+    readOnly.entries[0] = { ...readOnly.entries[0], can_move: false, can_delete: false };
+    await act(async () =>
+      other.resolve({ ...readOnly, read_only: true, can_upload: false, can_mkdir: false }),
+    );
+    expectDirectory('other-files', '', 'same.txt', 'v-other');
+    expect(screen.queryByRole('button', { name: 'Rename same.txt' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete same.txt' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
+
+    selectShare(null);
+    expectNoRow('same.txt');
+    selectShare('team-files');
+    expect(screen.getByLabelText('Directory path')).toHaveValue('');
+    expectNoRow('same.txt');
+    await act(async () => root.resolve(listing('new-root.txt')));
+    expectDirectory('team-files', '', 'new-root.txt', 'v1');
+    expect(container.querySelector('input[type="file"]')).not.toBe(teamPicker);
+    expect(api.renameUserFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps the active access-denied result and ignores a late failure from the previous share', async () => {
+    const stale = deferred<FileListResponse>();
+    vi.mocked(api.listFiles)
+      .mockResolvedValueOnce(listing('root.txt'))
+      .mockReturnValueOnce(stale.promise)
+      .mockRejectedValueOnce(new api.ApiError(403))
+      .mockResolvedValueOnce(listing('restored.txt'));
+    const { selectShare } = renderDirectory();
+    await screen.findByText('root.txt');
+    navigate('nested');
+    expectNoRow('root.txt');
+
+    selectShare('other-files');
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 403');
+    expect(screen.getByLabelText('Directory path')).toHaveValue('');
+    expectNoRow('root.txt');
+    expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
+
+    await act(async () => stale.reject(new api.ApiError(500)));
+    expect(screen.getByRole('alert')).toHaveTextContent('HTTP 403');
+    expect(screen.getByRole('alert')).not.toHaveTextContent('HTTP 500');
+    selectShare('team-files');
+    await screen.findByText('restored.txt');
+    expectDirectory('team-files', '', 'restored.txt', 'v1');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('ignores an old picker and delayed upload even after returning to the same directory', async () => {
+    const oldUpload = deferred<unknown>();
+    const newUpload = deferred<unknown>();
+    const revisit = deferred<FileListResponse>();
+    const refreshed = deferred<FileListResponse>();
+    vi.mocked(api.listFiles)
+      .mockResolvedValueOnce(listing('first-root.txt'))
+      .mockResolvedValueOnce(listing('nested.txt'))
+      .mockReturnValueOnce(revisit.promise)
+      .mockReturnValueOnce(refreshed.promise);
+    vi.mocked(api.uploadFile)
+      .mockReturnValueOnce(oldUpload.promise)
+      .mockReturnValueOnce(newUpload.promise);
+    const { container } = renderDirectory();
+    await screen.findByText('first-root.txt');
+    const oldPicker = container.querySelector('input[type="file"]')!;
+    const original = new File(['old'], 'old.txt');
+    fireEvent.change(oldPicker, { target: { files: [original] } });
+    expect(api.uploadFile).toHaveBeenCalledWith(
+      'team-files',
+      'old.txt',
+      original,
+      'csrf-user',
+      expect.objectContaining({ kind: 'files' }),
+    );
+
+    navigate('nested');
+    await screen.findByText('nested.txt');
+    navigate('');
+    expectNoRow('nested.txt');
+    expectNoRow('first-root.txt');
+    expect(oldPicker).not.toBeInTheDocument();
+    fireEvent.change(oldPicker, { target: { files: [new File(['late'], 'late.txt')] } });
+    expect(api.uploadFile).toHaveBeenCalledTimes(1);
+    await act(async () => revisit.resolve(listing('revisited.txt')));
+    const newPicker = container.querySelector('input[type="file"]')!;
+    const current = new File(['new'], 'new.txt');
+    fireEvent.change(newPicker, { target: { files: [current] } });
+    expect(api.uploadFile).toHaveBeenLastCalledWith(
+      'team-files',
+      'new.txt',
+      current,
+      'csrf-user',
+      expect.objectContaining({ kind: 'files' }),
+    );
+
+    await act(async () => oldUpload.resolve({ ok: true }));
+    expect(api.listFiles).toHaveBeenCalledTimes(3);
+    expectDirectory('team-files', '', 'revisited.txt', 'v1');
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
+    expect(screen.getByRole('progressbar', { name: 'Upload' })).toBeInTheDocument();
+
+    await act(async () => newUpload.resolve({ ok: true }));
+    expect(api.listFiles).toHaveBeenCalledTimes(4);
+    await act(async () => refreshed.resolve(listing('new.txt')));
+    expectDirectory('team-files', '', 'new.txt', 'v1');
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
+  });
+
+  it.each(['mkdir', 'rename', 'delete'] as const)(
+    'ignores a delayed %s completion without closing the next directory dialog',
+    async (operation) => {
+      const mutation = deferred<unknown>();
+      const currentMutation = deferred<unknown>();
+      const refresh = deferred<FileListResponse>();
+      const request =
+        operation === 'mkdir'
+          ? api.mkdir
+          : operation === 'rename'
+            ? api.renameUserFile
+            : api.storageCommand;
+      vi.mocked(request)
+        .mockReturnValueOnce(mutation.promise)
+        .mockReturnValueOnce(currentMutation.promise);
+      vi.mocked(api.listFiles)
+        .mockResolvedValueOnce(listing('root.txt'))
+        .mockResolvedValueOnce(listing('alpha.txt', 'v-alpha'))
+        .mockResolvedValueOnce(listing('beta.txt', 'v-beta'))
+        .mockReturnValueOnce(refresh.promise);
+      renderDirectory();
+      await screen.findByText('root.txt');
+      navigate('alpha');
+      await screen.findByText('alpha.txt');
+
+      function openDialog(name: string) {
+        const button =
+          operation === 'mkdir'
+            ? 'New folder'
+            : operation === 'rename'
+              ? `Rename ${name}`
+              : `Delete ${name}`;
+        fireEvent.click(screen.getByRole('button', { name: button }));
+        return within(screen.getByRole(operation === 'delete' ? 'alertdialog' : 'dialog'));
+      }
+
+      function submitDialog(dialog: ReturnType<typeof within>) {
+        if (operation === 'delete') {
+          fireEvent.click(dialog.getByRole('button', { name: 'Delete' }));
+        } else {
+          fireEvent.change(dialog.getByRole('textbox'), { target: { value: 'changed' } });
+          fireEvent.submit(dialog.getByRole('textbox').closest('form')!);
+        }
+      }
+
+      const alphaDialog = openDialog('alpha.txt');
+      submitDialog(alphaDialog);
+      if (operation === 'mkdir')
+        expect(api.mkdir).toHaveBeenCalledWith('team-files', 'alpha/changed', 'csrf-user', 'files');
+      if (operation === 'rename')
+        expect(api.renameUserFile).toHaveBeenCalledWith(
+          {
+            share: 'team-files',
+            path: 'alpha/alpha.txt',
+            target: 'alpha/changed',
+            version: 'v-alpha',
+          },
+          'csrf-user',
+        );
+      if (operation === 'delete')
+        expect(api.storageCommand).toHaveBeenCalledWith(
+          { operation: 'delete', share: 'team-files', path: 'alpha/alpha.txt', version: 'v-alpha' },
+          'csrf-user',
+          'files',
+        );
+      if (operation !== 'delete')
+        fireEvent.click(alphaDialog.getByRole('button', { name: 'Cancel' }));
+      navigate('beta');
+      await screen.findByText('beta.txt');
+      expectNoRow('alpha.txt');
+
+      expectDirectory('team-files', 'beta', 'beta.txt', 'v-beta');
+      const betaDialog = openDialog('beta.txt');
+      await act(async () => mutation.resolve({ ok: true }));
+      expect(api.listFiles).toHaveBeenCalledTimes(3);
+      expect(screen.getByText('beta.txt')).toBeInTheDocument();
+      expect(screen.getByLabelText('Directory path')).toHaveValue('beta');
+      expect(
+        screen.getByRole(operation === 'delete' ? 'alertdialog' : 'dialog'),
+      ).toBeInTheDocument();
+
+      submitDialog(betaDialog);
+      expect(request).toHaveBeenCalledTimes(2);
+      await act(async () => currentMutation.resolve({ ok: true }));
+      expect(api.listFiles).toHaveBeenCalledTimes(4);
+      expect(api.listFiles).toHaveBeenLastCalledWith(
+        { share: 'team-files', path: 'beta', after: null, limit: 200 },
+        { csrf: 'csrf-user' },
+      );
+      await act(async () => refresh.resolve(listing('updated.txt')));
+      expectDirectory('team-files', 'beta', 'updated.txt', 'v1');
+    },
+  );
 });

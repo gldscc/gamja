@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import type { BranchRequestOptions } from '@/lib/types';
+import { useRequestScope } from './useLatestRequest';
 
 /** Undefined is intentional latest on main; null is invalid and must never reach an API. */
 export type ValidatedBranchOptions = BranchRequestOptions | undefined | null;
@@ -22,32 +23,23 @@ export function useBranchRequestScope(
   asOfInput: string,
   prefix = '',
 ): BranchRequestScope {
-  const current = React.useRef<BranchRequestScope | null>(null);
-  const scope = React.useMemo<BranchRequestScope>(() => {
+  const scope = useRequestScope(JSON.stringify([target, branch, asOfInput, prefix]));
+  return React.useMemo<BranchRequestScope>(() => {
     const parsed = parseAsOfMs(asOfInput);
     const hasBranch = Boolean(branch && branch !== 'main');
-    const options: ValidatedBranchOptions = parsed.kind === 'invalid'
-      ? null
-      : hasBranch || parsed.kind === 'valid'
-        ? {
-            ...(hasBranch ? { branchName: branch } : {}),
-            ...(parsed.kind === 'valid' ? { asOfMs: parsed.value } : {}),
-          }
-        : undefined;
-    const selection: BranchRequestScope = {
-      key: JSON.stringify([target, branch, asOfInput, prefix]),
+    const options: ValidatedBranchOptions =
+      parsed.kind === 'invalid'
+        ? null
+        : hasBranch || parsed.kind === 'valid'
+          ? {
+              ...(hasBranch ? { branchName: branch } : {}),
+              ...(parsed.kind === 'valid' ? { asOfMs: parsed.value } : {}),
+            }
+          : undefined;
+    return {
+      key: scope.key,
       options,
-      optionsForDispatch: () => (current.current === selection ? options : null),
+      optionsForDispatch: () => (scope.isCurrent() ? options : null),
     };
-    return selection;
-  }, [target, branch, asOfInput, prefix]);
-
-  React.useLayoutEffect(() => {
-    current.current = scope;
-    return () => {
-      current.current = null;
-    };
-  }, [scope]);
-
-  return scope;
+  }, [scope, branch, asOfInput]);
 }

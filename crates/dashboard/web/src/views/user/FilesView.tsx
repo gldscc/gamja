@@ -4,7 +4,7 @@ import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards } from '@/components/user/files/ShareMountCards';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useLatestRequest, useRequestScope, type RequestScope } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   containerCommand,
@@ -42,8 +42,6 @@ export function FilesView({
   onSelectShareId,
   onSharesLoaded,
 }: FilesViewProps) {
-  const { toast } = useToast();
-
   const [shares, setShares] = React.useState<ShareInfo[]>([]);
   const [containers, setContainers] = React.useState<ContainerRecord[]>([]);
   const [canCreateShare, setCanCreateShare] = React.useState(false);
@@ -54,21 +52,7 @@ export function FilesView({
   const [sharesUpdatedAt, setSharesUpdatedAt] = React.useState<number | null>(null);
   const [usageError, setUsageError] = React.useState<Error | null>(null);
 
-  const [dirPath, setDirPath] = React.useState('');
-  const [pathInput, setPathInput] = React.useState('');
-  const [fileList, setFileList] = React.useState<FileListResponse | null>(null);
-  const [entryPage, setEntryPage] = React.useState(1);
-  const [loadingEntries, setLoadingEntries] = React.useState(false);
-
-  const [mkdirOpen, setMkdirOpen] = React.useState(false);
-  const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
-  const [uploadStatusText, setUploadStatusText] = React.useState('');
-  const [renameTarget, setRenameTarget] = React.useState<FileEntry | null>(null);
-  const [deleteEntryTarget, setDeleteEntryTarget] = React.useState<FileEntry | null>(null);
-
-  const uploadAbortRef = React.useRef<AbortController | null>(null);
   const sharesReq = useLatestRequest();
-  const dirReq = useLatestRequest();
 
   const loadShares = React.useCallback(async () => {
     const token = sharesReq.begin();
@@ -109,50 +93,157 @@ export function FilesView({
     }
   }, [sharesReq, csrfToken, onSharesLoaded]);
 
-  const loadDirectory = React.useCallback(
-    async (shareId: string, path: string) => {
-      setLoadingEntries(true);
-      await dirReq.run(
-        () => listFiles({ share: shareId, path, after: null, limit: 200 }, { csrf: csrfToken }),
-        (res) => {
-          setFileList(res);
-          setEntryPage(1);
-        },
-        (err) => {
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-            toast(t('files.access_denied', undefined, locale), 'error');
-          } else {
-            toast(t('files.list_failed', undefined, locale), 'error');
-          }
-          setFileList(null);
-        },
-        () => setLoadingEntries(false),
-      );
-    },
-    [csrfToken, dirReq, toast, locale],
-  );
-
   React.useEffect(() => {
     void loadShares();
   }, [loadShares]);
 
+  if (!selectedShareId) {
+    return (
+      <div className="space-y-4">
+        <ShareListPanel
+          shares={shares}
+          containers={containers}
+          canCreateShare={canCreateShare}
+          usage={usage}
+          loadingShares={loadingShares}
+          sharesError={sharesError}
+          sharesUpdatedAt={sharesUpdatedAt}
+          usageError={usageError}
+          csrfToken={csrfToken}
+          locale={locale}
+          onSelectShareId={onSelectShareId}
+          onRefresh={loadShares}
+        />
+      </div>
+    );
+  }
+
+  const share = shares.find((s) => s.id === selectedShareId) ?? {
+    id: selectedShareId,
+    name: selectedShareId,
+    host: 'localhost',
+    port: 2049,
+    read_only: false,
+  };
+
+  return (
+    <ShareDirectoryView
+      key={selectedShareId}
+      share={share}
+      csrfToken={csrfToken}
+      locale={locale}
+      davEndpoint={davEndpoint}
+      onBackToShares={() => onSelectShareId(null)}
+    />
+  );
+}
+
+interface ShareDirectoryViewProps {
+  share: ShareInfo;
+  csrfToken: string;
+  locale: Locale;
+  davEndpoint: string | null;
+  onBackToShares: () => void;
+}
+
+function ShareDirectoryView({
+  share,
+  csrfToken,
+  locale,
+  davEndpoint,
+  onBackToShares,
+}: ShareDirectoryViewProps) {
+  const [dirPath, setDirPath] = React.useState('');
+  const scope = useRequestScope(JSON.stringify([share.id, dirPath]));
+
+  return (
+    <div className="space-y-4">
+      {/* Rows, dialogs, pagination and native file picker belong to this visit only. */}
+      <DirectoryContents
+        key={scope.key}
+        scope={scope}
+        share={share}
+        dirPath={dirPath}
+        csrfToken={csrfToken}
+        locale={locale}
+        onBackToShares={onBackToShares}
+        onNavigatePath={setDirPath}
+      />
+      <ShareMountCards share={share} davEndpoint={davEndpoint} csrfToken={csrfToken} />
+    </div>
+  );
+}
+
+interface DirectoryContentsProps {
+  scope: RequestScope;
+  share: ShareInfo;
+  dirPath: string;
+  csrfToken: string;
+  locale: Locale;
+  onBackToShares: () => void;
+  onNavigatePath: (path: string) => void;
+}
+
+function DirectoryContents({
+  scope,
+  share,
+  dirPath,
+  csrfToken,
+  locale,
+  onBackToShares,
+  onNavigatePath,
+}: DirectoryContentsProps) {
+  const { toast } = useToast();
+  const selectedShareId = share.id;
+  const [pathInput, setPathInput] = React.useState(dirPath);
+  const [fileList, setFileList] = React.useState<FileListResponse | null>(null);
+  const [entryPage, setEntryPage] = React.useState(1);
+  const [loadingEntries, setLoadingEntries] = React.useState(true);
+  const [entriesError, setEntriesError] = React.useState<Error | null>(null);
+
+  const [mkdirOpen, setMkdirOpen] = React.useState(false);
+  const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
+  const [uploadStatusText, setUploadStatusText] = React.useState('');
+  const [renameTarget, setRenameTarget] = React.useState<FileEntry | null>(null);
+  const [deleteEntryTarget, setDeleteEntryTarget] = React.useState<FileEntry | null>(null);
+
+  const uploadAbortRef = React.useRef<AbortController | null>(null);
+  const dirReq = useLatestRequest();
+
+  const loadDirectory = React.useCallback(async () => {
+    if (!scope.isCurrent()) return;
+    setLoadingEntries(true);
+    await dirReq.run(
+      () =>
+        listFiles(
+          { share: selectedShareId, path: dirPath, after: null, limit: 200 },
+          { csrf: csrfToken },
+        ),
+      (res) => {
+        setFileList(res);
+        setEntryPage(1);
+        setEntriesError(null);
+      },
+      (err) => {
+        setFileList(null);
+        setEntriesError(toError(err));
+      },
+      () => setLoadingEntries(false),
+    );
+  }, [scope, selectedShareId, dirPath, csrfToken, dirReq]);
+
   React.useEffect(() => {
-    if (selectedShareId) {
-      setDirPath('');
-      setPathInput('');
-      void loadDirectory(selectedShareId, '');
-    } else {
-      dirReq.invalidate();
-      setLoadingEntries(false);
-      setFileList(null);
-    }
-  }, [selectedShareId, loadDirectory, dirReq]);
+    void loadDirectory();
+  }, [loadDirectory]);
 
   async function handleUploadFile(file: File) {
-    if (!selectedShareId) return;
+    if (!scope.isCurrent()) return;
     const maxBytes = fileList?.max_upload_bytes ?? 0;
     if (maxBytes > 0 && file.size > maxBytes) {
-      toast(t('files.upload_too_large', { name: file.name, max: byteText(maxBytes) }, locale), 'error');
+      toast(
+        t('files.upload_too_large', { name: file.name, max: byteText(maxBytes) }, locale),
+        'error',
+      );
       return;
     }
     const targetPath = dirPath ? `${dirPath}/${file.name}` : file.name;
@@ -185,7 +276,7 @@ export function FilesView({
         });
       }
       toast(t('user.upload_done', { name: file.name }, locale), 'success');
-      await loadDirectory(selectedShareId, dirPath);
+      await loadDirectory();
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         toast(t('files.upload_canceled', undefined, locale), 'warning');
@@ -202,44 +293,15 @@ export function FilesView({
   }
 
   function navigatePath(nextPath: string) {
-    if (!selectedShareId) return;
+    if (!scope.isCurrent()) return;
     const clean = nextPath.replace(/^\/+|\/+$/g, '');
-    setDirPath(clean);
     setPathInput(clean);
-    void loadDirectory(selectedShareId, clean);
+    if (clean === dirPath) void loadDirectory();
+    else onNavigatePath(clean);
   }
-
-  if (!selectedShareId) {
-    return (
-      <div className="space-y-4">
-        <ShareListPanel
-          shares={shares}
-          containers={containers}
-          canCreateShare={canCreateShare}
-          usage={usage}
-          loadingShares={loadingShares}
-          sharesError={sharesError}
-          sharesUpdatedAt={sharesUpdatedAt}
-          usageError={usageError}
-          csrfToken={csrfToken}
-          locale={locale}
-          onSelectShareId={onSelectShareId}
-          onRefresh={loadShares}
-        />
-      </div>
-    );
-  }
-
-  const share = shares.find((s) => s.id === selectedShareId) ?? {
-    id: selectedShareId,
-    name: selectedShareId,
-    host: 'localhost',
-    port: 2049,
-    read_only: false,
-  };
 
   return (
-    <div className="space-y-4">
+    <>
       <ShareDirectoryPanel
         share={share}
         selectedShareId={selectedShareId}
@@ -249,6 +311,7 @@ export function FilesView({
         onNavigatePath={navigatePath}
         fileList={fileList}
         loadingEntries={loadingEntries}
+        entriesError={entriesError}
         entryPage={entryPage}
         onEntryPageChange={setEntryPage}
         uploadProgress={uploadProgress}
@@ -256,14 +319,12 @@ export function FilesView({
         onUploadFile={handleUploadFile}
         onCancelUpload={() => uploadAbortRef.current?.abort()}
         locale={locale}
-        onBackToShares={() => onSelectShareId(null)}
+        onBackToShares={onBackToShares}
         onOpenMkdir={() => setMkdirOpen(true)}
-        onRefresh={() => loadDirectory(selectedShareId, dirPath)}
+        onRefresh={loadDirectory}
         onRenameEntry={setRenameTarget}
         onDeleteEntry={setDeleteEntryTarget}
       />
-
-      <ShareMountCards share={share} davEndpoint={davEndpoint} csrfToken={csrfToken} />
 
       <FileActionDialogs
         selectedShareId={selectedShareId}
@@ -276,8 +337,8 @@ export function FilesView({
         onRenameTargetChange={setRenameTarget}
         deleteEntryTarget={deleteEntryTarget}
         onDeleteEntryTargetChange={setDeleteEntryTarget}
-        onReloadDirectory={() => loadDirectory(selectedShareId, dirPath)}
+        onReloadDirectory={loadDirectory}
       />
-    </div>
+    </>
   );
 }
