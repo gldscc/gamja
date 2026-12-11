@@ -1167,12 +1167,81 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
     );
 
     // After sync_authz_epoch, CachedDataPlane also sees Deny.
-    let _ = gateway.sync_authz_epoch()?;
+    assert!(
+        gateway.sync_authz_epoch()?,
+        "sync_authz_epoch must not be suppressed after LiveControlPlane observed the newer policy epoch"
+    );
     assert!(
         !gateway
             .authorizer()
             .authorize_with_freshness(&principal, &req, VerificationFreshness::CachedDataPlane)?
             .is_allow()
+    );
+
+    // Role-state change + signing-session cache regression:
+    // Warm BOTH gateway and console signing-session caches while the role is enabled, then
+    // disable the role on console, run a LiveControlPlane authorization on gateway (which
+    // observes the new committed epoch), and prove that background sync STILL invalidates
+    // gateway's AND console's signing-session caches rather than consuming the notification.
+    let actor = ActorAuthority::root();
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_some()
+    );
+    assert!(
+        console
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_some()
+    );
+    console.authz_store().upsert_role(
+        &actor,
+        UpsertRoleInput {
+            namespace: "123456789012".into(),
+            name: "revocation-tester".into(),
+            description: Some("disabled".into()),
+            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+            attached_policies: vec![],
+            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: false,
+        },
+    )?;
+
+    // LiveControlPlane on gateway advances `local_authz_epochs` to the role-disable generation.
+    let _ = gateway.authorizer().authorize_with_freshness(
+        &principal,
+        &req,
+        VerificationFreshness::LiveControlPlane,
+    )?;
+
+    // Background sync MUST still observe the unapplied cache-invalidation boundary and clear
+    // `sts_cache` so the disabled role's cached signing session is immediately rejected.
+    assert!(
+        gateway.sync_authz_epoch()?,
+        "live authorization must not consume signing-session cache invalidation for role changes"
+    );
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_none(),
+        "gateway cached signing session must be invalidated after role disable + sync"
+    );
+    assert!(
+        console.sync_authz_epoch()?,
+        "local authz mutation must not consume console's own signing-session cache invalidation"
+    );
+    assert!(
+        console
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_none(),
+        "console cached signing session must be invalidated after local role disable + sync"
     );
     Ok(())
 }
@@ -1463,5 +1532,149 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
         "Authorizer::authorize_with_freshness(LiveControlPlane) must fail closed on quarantine table read error"
     );
     raw.set_fail_table_reads(None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() -> Result<()> {
+    use contracts::table::{
+        AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PutItemReq,
+        ReturnValues, TableKey, platform_specs::idp_directory_spec,
+    };
+    use std::collections::BTreeMap;
+
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+
+    // Seed auth state + STS session BEFORE `_gamja.idp.directory` exists.
+    let initial_console = build_authority(client.clone(), &idp).await;
+    seed_revocation_role(&initial_console);
+    let (identity, token_exp) = initial_console
+        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
+        .await?;
+    let sts_ak = initial_console
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name: "legacy-scim",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials
+        .access_key_id;
+
+    // Simulate a pre-upgrade `_gamja.idp.directory` table with an existing suspended user row
+    // that has NO `SCIM_LOOKUP#*` index entries and NO `SCIM_LOOKUP#META / INDEX_V1` marker.
+    let dir_spec = idp_directory_spec();
+    raw.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![dir_spec.clone()],
+    })?;
+    let dir_tid = client
+        .resolve_readonly(&dir_spec.name)?
+        .expect("idp directory tid");
+    let legacy_payload = serde_json::json!({
+        "tenant": "root",
+        "user_id": "u-legacy-1",
+        "email": "legacy@example.test",
+        "status": "suspended",
+        "external_id": "alice",
+        "user_name": "legacy-login",
+        "created_at_ms": 1000,
+        "updated_at_ms": 1000
+    })
+    .to_string();
+    raw.put_item(&PutItemReq {
+        table_id: dir_tid,
+        item: BTreeMap::from([
+            (
+                "pk".into(),
+                AttributeValue::S("USER#root#u-legacy-1".into()),
+            ),
+            ("sk".into(), AttributeValue::S("META".into())),
+            ("entity_kind".into(), AttributeValue::S("USER".into())),
+            (
+                "entity_sk".into(),
+                AttributeValue::S("root#u-legacy-1".into()),
+            ),
+            ("payload".into(), AttributeValue::S(legacy_payload)),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    // 1. Before backfill runs, a read-only gateway MUST fail closed when lookup index
+    //    completeness is not assured (never treat a missing lookup row as "active").
+    let mut ro_cfg = crate::Config::new("https://auth.example.test")?;
+    ro_cfg.network.allow_insecure_loopback = true;
+    ro_cfg.providers.oidc = Some(idp.oidc_config());
+    let ro_gateway = Authority::open_readonly(client.clone(), ro_cfg).await?;
+    assert!(
+        ro_gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await
+            .is_err(),
+        "LiveControlPlane must fail closed when SCIM lookup index completeness marker is absent"
+    );
+
+    // 2. Booting a writable credential authority (`Authority::new`) backfills all pre-existing
+    //    directory records and commits `SCIM_LOOKUP#META / INDEX_V1`.
+    let upgraded_console = build_authority(client.clone(), &idp).await;
+    raw.reset_query_audit();
+    assert!(
+        ro_gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_none(),
+        "after startup backfill, read-only gateway must reject pre-existing suspended user"
+    );
+    assert!(
+        upgraded_console
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_none(),
+        "after startup backfill, console must reject pre-existing suspended user"
+    );
+    assert_eq!(
+        raw.non_consistent_or_gsi_queries(),
+        0,
+        "backfilled live lookup must use only consistent base-table operations"
+    );
+
+    // 3. Delete the lookup row for an existing user and update the user with UNCHANGED lookup
+    //    keys (`active: false -> true -> false`): the update MUST repair missing index entries.
+    raw.delete_item(&DeleteItemReq {
+        table_id: dir_tid,
+        key: TableKey {
+            pk: KeyScalar::String("SCIM_LOOKUP#EXT#alice".into()),
+            sk: Some(KeyScalar::String("u-legacy-1".into())),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let (mut rec, rev) = upgraded_console
+        .idp_directory
+        .get_user("u-legacy-1")?
+        .expect("legacy user");
+    rec.active = false;
+    upgraded_console
+        .idp_directory
+        .update_user(&rec, rev.as_deref())?;
+
+    raw.reset_query_audit();
+    assert!(
+        ro_gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await?
+            .is_none(),
+        "updating a user with unchanged lookup keys must repair missing lookup index rows"
+    );
+    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
     Ok(())
 }

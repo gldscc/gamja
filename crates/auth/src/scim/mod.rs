@@ -14,6 +14,9 @@ pub(crate) use cache::ScimDirectoryCache;
 #[cfg(any(feature = "scim-admin", test))]
 pub(crate) use directory::matches_scim_user;
 pub(crate) use idp_store::IdpDirectoryStore;
+pub use idp_store::{
+    append_scim_lookup_actions, ensure_scim_lookup_index_ready, scim_lookup_pks_for,
+};
 pub use types::{
     DirectorySnapshot, ScimConfig, ScimEnrichment, ScimGroupMember, ScimGroupRecord,
     ScimTokenIssued, ScimTokenSummary, ScimUserRecord, ScimUserSummary,

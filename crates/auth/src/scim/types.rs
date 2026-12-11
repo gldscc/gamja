@@ -81,6 +81,8 @@ pub struct ScimUserRecord {
     pub groups: Vec<String>,
     #[serde(default)]
     pub roles: Vec<String>,
+    #[serde(default)]
+    pub revocation_gen: u64,
     pub updated_at: u64,
 }
 
@@ -183,10 +185,19 @@ pub struct ScimUserSummary {
 pub struct ScimEnrichment {
     pub user_id: String,
     pub active: bool,
+    pub revocation_gen: u64,
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub groups: Vec<String>,
     pub roles: Vec<String>,
+}
+
+impl ScimEnrichment {
+    /// True iff the user is active and has not crossed a durable per-user revocation generation
+    /// boundary since the STS credential was issued.
+    pub(crate) fn allows_sts_generation(&self, issued_gen: Option<u64>) -> bool {
+        self.active && self.revocation_gen <= issued_gen.unwrap_or(0)
+    }
 }
 
 #[cfg(any(feature = "scim-admin", test))]

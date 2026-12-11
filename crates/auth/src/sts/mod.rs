@@ -328,13 +328,17 @@ impl Authority {
         email_verified: Option<bool>,
     ) -> Result<(crate::identity::Identity, Principal, u64)> {
         let effective_duration = validated.effective_duration(role)?;
-        if identity.provider != crate::identity::IdentityProvider::Local
-            && self
+        if identity.provider != crate::identity::IdentityProvider::Local {
+            if self.is_unscoped_local_idp_user_live(&identity).await? {
+                return Err(Error::Unauthorized);
+            }
+            if self
                 .scim_enrichment_live(&identity)
                 .await?
                 .is_some_and(|s| !s.active)
-        {
-            return Err(Error::Unauthorized);
+            {
+                return Err(Error::Unauthorized);
+            }
         }
         let now_secs = crate::now()?;
         let expires = now_secs
@@ -379,6 +383,7 @@ impl Authority {
             session_policy_json: validated.policy_json.map(str::to_owned),
             chain_depth: 0,
             revocation_epoch: None,
+            user_revocation_gen: None,
             email_verified,
         })
         .await
@@ -418,14 +423,19 @@ impl Authority {
         let Some((issued, authz_role)) = self.load_signing_session_record(key).await? else {
             return Ok(None);
         };
-        if issued.identity.provider != crate::identity::IdentityProvider::Local
-            && self
+        if issued.identity.provider != crate::identity::IdentityProvider::Local {
+            if self.is_unscoped_local_idp_user(&issued.identity) {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            if self
                 .scim_enrichment(&issued.identity)
                 .await?
-                .is_some_and(|s| !s.active)
-        {
-            self.sts_cache.invalidate_access(access);
-            return Ok(None);
+                .is_some_and(|s| !s.allows_sts_generation(issued.user_revocation_gen))
+            {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
         }
         let cached = self.build_cached_sts_session(access, issued, authz_role.as_ref())?;
         self.sts_cache
@@ -588,9 +598,11 @@ impl Authority {
             return Ok(false);
         }
         let scim_active = if issued.identity.provider != crate::identity::IdentityProvider::Local {
-            self.scim_enrichment(&issued.identity)
-                .await?
-                .is_none_or(|s| s.active)
+            !self.is_unscoped_local_idp_user(&issued.identity)
+                && self
+                    .scim_enrichment(&issued.identity)
+                    .await?
+                    .is_none_or(|s| s.allows_sts_generation(issued.user_revocation_gen))
         } else {
             true
         };
@@ -693,6 +705,7 @@ mod tests {
             session_policy_json: None,
             chain_depth: 0,
             revocation_epoch: None,
+            user_revocation_gen: None,
             email_verified: None,
         };
         auth.records
@@ -846,6 +859,7 @@ mod tests {
             session_policy_json: Some(session_policy),
             chain_depth: 0,
             revocation_epoch: None,
+            user_revocation_gen: None,
             email_verified: Some(true),
         };
         auth.records
@@ -915,6 +929,7 @@ mod tests {
             session_policy_json: None,
             chain_depth: 0,
             revocation_epoch: None,
+            user_revocation_gen: None,
             email_verified: None,
         };
         auth.records

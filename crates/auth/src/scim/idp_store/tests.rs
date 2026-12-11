@@ -14,6 +14,7 @@ fn user(id: &str, name: &str) -> ScimUserRecord {
         active: true,
         groups: Vec::new(),
         roles: Vec::new(),
+        revocation_gen: 0,
         updated_at: 1,
     }
 }

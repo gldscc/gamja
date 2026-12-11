@@ -19,6 +19,9 @@ mod users;
 #[cfg(any(feature = "scim-admin", test))]
 use self::rows::{IdpGroupRow, IdpUserRow};
 use self::rows::{absent_condition, decode_payload, extract_rev, rev_condition};
+pub use self::rows::{
+    append_scim_lookup_actions, ensure_scim_lookup_index_ready, scim_lookup_pks_for,
+};
 #[cfg(any(feature = "scim-admin", test))]
 use super::types::ScimGroupRecord;
 use super::types::ScimTokenRecord;
@@ -32,7 +35,13 @@ use contracts::table::{
     TableKey, platform_specs::idp_directory_spec,
 };
 use model::{ChunkId, Error, Result};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const SCIM_TENANT: &str = "root";
 const SK_META: &str = "META";
@@ -48,6 +57,7 @@ const KIND_GROUP: &str = "GROUP";
 pub(crate) struct IdpDirectoryStore {
     tables: PlatformTableClient,
     table_id: OnceLock<TableId>,
+    lookup_index_ready: AtomicBool,
 }
 
 impl IdpDirectoryStore {
@@ -55,23 +65,47 @@ impl IdpDirectoryStore {
         Self {
             tables,
             table_id: OnceLock::new(),
+            lookup_index_ready: AtomicBool::new(false),
         }
     }
 
     fn table_id(&self) -> Result<TableId> {
-        if let Some(&tid) = self.table_id.get() {
-            return Ok(tid);
+        let tid = if let Some(&tid) = self.table_id.get() {
+            tid
+        } else {
+            let tid = self.tables.ensure_table(&idp_directory_spec())?;
+            let _ = self.table_id.set(tid);
+            tid
+        };
+        if !self.lookup_index_ready.load(Ordering::Acquire) {
+            ensure_scim_lookup_index_ready(self.tables.tables().as_ref(), tid)?;
+            self.lookup_index_ready.store(true, Ordering::Release);
         }
-        let tid = self.tables.ensure_table(&idp_directory_spec())?;
-        let _ = self.table_id.set(tid);
         Ok(tid)
+    }
+
+    /// Backfill `SCIM_LOOKUP#*` index rows and commit the completeness marker if
+    /// `_gamja.idp.directory` already exists (called on writable `Authority::new` boot).
+    pub(crate) fn ensure_scim_lookup_index_ready_if_present(&self) -> Result<()> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return Ok(());
+        };
+        ensure_scim_lookup_index_ready(self.tables.tables().as_ref(), tid)?;
+        self.lookup_index_ready.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn resolve_table_id_for_read(&self) -> Result<Option<TableId>> {
         if let Some(&tid) = self.table_id.get() {
             return Ok(Some(tid));
         }
-        let Some(tid) = self.tables.ensure_or_resolve(&idp_directory_spec())? else {
+        let spec = idp_directory_spec();
+        let resolved = match self.tables.resolve_readonly(&spec.name) {
+            Ok(opt) => opt,
+            Err(Error::InvalidArgument(_)) => self.tables.ensure_or_resolve(&spec)?,
+            Err(err) => return Err(err),
+        };
+        let Some(tid) = resolved else {
             return Ok(None);
         };
         let _ = self.table_id.set(tid);

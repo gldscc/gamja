@@ -119,6 +119,8 @@ pub struct UserRecord {
     pub scim_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scim_roles: Vec<String>,
+    #[serde(default)]
+    pub revocation_gen: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -200,7 +200,10 @@ impl OidcIdp {
         max_age_secs: Option<u64>,
     ) -> Result<OidcClaims> {
         let claims = self.verify_access_token(token)?;
-        if claims.sub.starts_with("spiffe://gamja.local/client/") {
+        if claims
+            .sub
+            .starts_with(auth::identity::LOCAL_IDP_CLIENT_SUBJECT_PREFIX)
+        {
             return Err(Error::Unauthorized);
         }
         if claims.token_use.as_deref() != Some(TOKEN_USE_ACCESS)
@@ -262,7 +265,10 @@ impl OidcIdp {
         let claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
             tenant,
-            sub: &format!("spiffe://gamja.local/client/{client_id}"),
+            sub: &format!(
+                "{}{client_id}",
+                auth::identity::LOCAL_IDP_CLIENT_SUBJECT_PREFIX
+            ),
             aud: client_id,
             token_use: TOKEN_USE_ACCESS,
             token_purpose: TOKEN_PURPOSE_CLIENT,

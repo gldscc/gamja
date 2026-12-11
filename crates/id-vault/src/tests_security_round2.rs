@@ -1005,11 +1005,12 @@ mod round2_tests {
         let ak_existing =
             exchange_web_identity_for_access_key(svc, role_arn, "carol-existing", &tok_1).await?;
 
-        // Simulate partial suspension: user status is durably committed to Suspended in
-        // `_gamja.idp.directory` BEFORE the multi-row credential revocation completes (e.g. crash
-        // or transient error between update_user_cas and revoke_sts_sessions_for_user).
+        // Simulate partial suspension: user status AND durable per-user revocation_gen are
+        // committed in `_gamja.idp.directory` BEFORE the multi-row credential revocation
+        // completes (e.g. crash between update_user_cas and revoke_stale_sts_sessions_for_user).
         svc.dir.update_user_cas("acme", "carol", |u| {
             u.status = crate::idp::types::UserStatus::Suspended;
+            u.revocation_gen = u.revocation_gen.saturating_add(1);
             Ok(())
         })?;
 
@@ -1026,19 +1027,31 @@ mod round2_tests {
             "authoritative suspension gate must reject un-revoked STS session under LiveControlPlane"
         );
 
-        // 2. Concurrent issuance using an already-issued, unexpired OIDC access token MUST fail closed.
+        // 2. Post-status-change issuance using an already-issued, unexpired OIDC access token MUST
+        //    fail closed.
         let concurrent_res =
             exchange_web_identity_for_access_key(svc, role_arn, "carol-race", &tok_concurrent)
                 .await;
         assert!(
             matches!(concurrent_res, Err(Error::Unauthorized)),
-            "concurrent STS issuance for a suspended user must fail closed with Unauthorized, got: {concurrent_res:?}"
+            "STS issuance for a suspended user must fail closed with Unauthorized, got: {concurrent_res:?}"
         );
 
-        // 3. Safe idempotent completion: re-running set_user_status(Suspended) completes credential
-        //    revocation and invalidates caches cleanly.
+        // 3. Reactivation recovery: reactivating carol AFTER an incomplete suspension MUST NOT
+        //    resurrect `ak_existing` (issued at gen 0 < current gen 1), while a freshly issued
+        //    session AFTER reactivation (at gen 1) succeeds cleanly.
         svc.dir
-            .set_user_status("acme", "carol", crate::idp::types::UserStatus::Suspended)?;
+            .set_user_status("acme", "carol", crate::idp::types::UserStatus::Active)?;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &ak_existing,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none(),
+            "reactivation must never resurrect pre-suspension credentials left un-revoked by partial suspension"
+        );
         assert!(
             svc.authority
                 .signing_session_with_freshness(
@@ -1046,8 +1059,684 @@ mod round2_tests {
                     auth::VerificationFreshness::CachedDataPlane,
                 )
                 .await?
+                .is_none(),
+            "reactivation must keep pre-suspension credentials permanently revoked on CachedDataPlane"
+        );
+        let ak_after_reactivate =
+            exchange_web_identity_for_access_key(svc, role_arn, "carol-reactivated", &tok_1)
+                .await?;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &ak_after_reactivate,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_some(),
+            "fresh credentials issued after reactivation must succeed"
+        );
+
+        // 4. Deterministic IN-FLIGHT issuance race (pre-check observes Active@gen=1, then suspension
+        //    + reactivation advance user to Active@gen=2 right BEFORE credential persistence commits):
+        //    post-persistence linearization MUST revoke the in-flight credential and fail closed,
+        //    AND even after reactivation the intercepted key must remain permanently unusable.
+        struct OnCredWriteIntercept {
+            inner: Arc<dyn contracts::table::TablePort>,
+            ensure: Arc<dyn contracts::table::PlatformTableEnsurePort>,
+            fired: std::sync::atomic::AtomicBool,
+            captured_ak: parking_lot::Mutex<Option<String>>,
+            hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl contracts::table::TablePort for OnCredWriteIntercept {
+            fn put_item(
+                &self,
+                req: &contracts::table::PutItemReq,
+            ) -> Result<contracts::table::PutItemResp> {
+                self.inner.put_item(req)
+            }
+            fn get_item(
+                &self,
+                req: &contracts::table::GetItemReq,
+            ) -> Result<contracts::table::GetItemResp> {
+                self.inner.get_item(req)
+            }
+            fn update_item(
+                &self,
+                req: &contracts::table::UpdateItemReq,
+            ) -> Result<contracts::table::UpdateItemResp> {
+                self.inner.update_item(req)
+            }
+            fn delete_item(
+                &self,
+                req: &contracts::table::DeleteItemReq,
+            ) -> Result<contracts::table::DeleteItemResp> {
+                self.inner.delete_item(req)
+            }
+            fn query(
+                &self,
+                req: &contracts::table::QueryReq,
+            ) -> Result<contracts::table::QueryResp> {
+                self.inner.query(req)
+            }
+            fn batch_get(
+                &self,
+                req: &contracts::table::BatchGetReq,
+            ) -> Result<contracts::table::BatchGetResp> {
+                self.inner.batch_get(req)
+            }
+            fn batch_write(
+                &self,
+                req: &contracts::table::BatchWriteReq,
+            ) -> Result<contracts::table::BatchWriteResp> {
+                self.inner.batch_write(req)
+            }
+            fn transact_write(
+                &self,
+                req: &contracts::table::TransactWriteReq,
+            ) -> Result<contracts::table::TransactWriteResp> {
+                let mut cred_ak = None;
+                for action in &req.items {
+                    if let contracts::table::TransactWriteAction::Put { item, .. } = action
+                        && let Some(AttributeValue::S(fk)) = item.get("full_key")
+                        && let Some(ak) = fk.strip_prefix("auth/v1/credential/")
+                    {
+                        cred_ak = Some(ak.to_owned());
+                    }
+                }
+                if let Some(ak) = cred_ak
+                    && !self.fired.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    *self.captured_ak.lock() = Some(ak);
+                    if let Some(hook) = self.hook.lock().take() {
+                        hook();
+                    }
+                }
+                self.inner.transact_write(req)
+            }
+            fn prepare_transact_item(
+                &self,
+                req: &contracts::table::PrepareTransactReq,
+            ) -> Result<contracts::table::PrepareTransactResp> {
+                self.inner.prepare_transact_item(req)
+            }
+            fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
+                self.inner.commit_transact(req)
+            }
+            fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
+                self.inner.abort_transact(req)
+            }
+            fn table_metrics(
+                &self,
+                table_id: contracts::table::TableId,
+            ) -> Result<contracts::table::TableMetricsSnapshot> {
+                self.inner.table_metrics(table_id)
+            }
+        }
+
+        impl contracts::table::PlatformTableEnsurePort for OnCredWriteIntercept {
+            fn ensure_platform_tables(
+                &self,
+                req: &contracts::table::EnsurePlatformTablesRequest,
+            ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+                self.ensure.ensure_platform_tables(req)
+            }
+        }
+
+        // Fire BOTH Suspend AND Reactivate while `issue_verified_web_identity` is in flight
+        // between its pre-check (`Active, gen=1`) and `create_counted`!
+        let dir_for_hook = svc.dir.clone();
+        let intercept = Arc::new(OnCredWriteIntercept {
+            inner: h.platform_tables.tables().clone(),
+            ensure: h.platform_tables.ensure().clone(),
+            fired: std::sync::atomic::AtomicBool::new(false),
+            captured_ak: parking_lot::Mutex::new(None),
+            hook: parking_lot::Mutex::new(Some(Box::new(move || {
+                dir_for_hook
+                    .set_user_status("acme", "carol", crate::idp::types::UserStatus::Suspended)
+                    .expect("in-flight suspend");
+                dir_for_hook
+                    .set_user_status("acme", "carol", crate::idp::types::UserStatus::Active)
+                    .expect("in-flight reactivate");
+            }))),
+        });
+        let racing_tables = contracts::table::PlatformTableClient::new(
+            Arc::clone(&intercept) as Arc<dyn contracts::table::TablePort>,
+            Arc::clone(&intercept) as Arc<dyn contracts::table::PlatformTableEnsurePort>,
+        );
+        let mut racing_cfg = auth::Config::new("https://id.gamja.test")?;
+        racing_cfg.authz.security_max_staleness_secs = 3600;
+        let racing_authority = auth::Authority::new(racing_tables, racing_cfg).await?;
+
+        let inflight_res = racing_authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: auth::identity::Identity {
+                    provider: auth::identity::IdentityProvider::Oidc,
+                    issuer: "https://id.gamja.test".into(),
+                    tenant: Some("acme".into()),
+                    subject: "carol".into(),
+                    email: Some("carol@acme.test".into()),
+                    ..Default::default()
+                },
+                token_exp: now_secs() + 3600,
+                email_verified: Some(true),
+                role_arn,
+                session_name: "carol-inflight-race",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await;
+        assert!(
+            matches!(inflight_res, Err(Error::Unauthorized)),
+            "in-flight issuance crossing suspension+reactivation must fail closed, got: {inflight_res:?}"
+        );
+        let leaked_ak = intercept
+            .captured_ak
+            .lock()
+            .clone()
+            .expect("intercepted in-flight access key");
+        // Even though carol is currently Active (gen=2), the intercepted key (gen=1) MUST be
+        // permanently rejected under both LiveControlPlane and CachedDataPlane.
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &leaked_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none(),
+            "in-flight credential must never be valid after reactivation under LiveControlPlane"
+        );
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &leaked_ak,
+                    auth::VerificationFreshness::CachedDataPlane,
+                )
+                .await?
+                .is_none(),
+            "in-flight credential must never be valid after reactivation under CachedDataPlane"
+        );
+
+        // 5. Crash-before-post-check simulation: even if a stale-generation credential row stays
+        //    `revoked = false` in `_gamja.auth.sessions` (e.g., process crash right after
+        //    `create_counted` before rollback revocation), the durable per-user `revocation_gen`
+        //    boundary MUST permanently reject it while carol is Active.
+        let sessions_tid = h
+            .platform_tables
+            .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())?;
+        let stale_ak = "ASIA1111111111111111";
+        let stale_payload = serde_json::to_vec(&json!({
+            "identity": {
+                "provider": "oidc",
+                "issuer": "https://id.gamja.test",
+                "tenant": "acme",
+                "subject": "carol",
+                "email": "carol@acme.test"
+            },
+            "role_arn": "arn:gamja:iam::123456789012:role/carol-role",
+            "wire_role": { "partition": "aws", "account": "123456789012" },
+            "session_name": "carol-crashed-inflight",
+            "expires": now_secs() + 900,
+            "revoked": false,
+            "user_revocation_gen": 1
+        }))
+        .expect("stale json");
+        let stale_rev = model::ChunkId::from_bytes(&stale_payload).0.to_vec();
+        h.platform_tables
+            .tables()
+            .put_item(&contracts::table::PutItemReq {
+                table_id: sessions_tid,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S("credential".into())),
+                    ("sk".into(), AttributeValue::S(stale_ak.into())),
+                    ("key_bucket".into(), AttributeValue::S("all".into())),
+                    (
+                        "full_key".into(),
+                        AttributeValue::S(format!("auth/v1/credential/{stale_ak}")),
+                    ),
+                    ("val".into(), AttributeValue::B(stale_payload)),
+                    ("rev".into(), AttributeValue::B(stale_rev)),
+                ]),
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })?;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    stale_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none(),
+            "stale-gen unrevoked credential must be rejected permanently under LiveControlPlane"
+        );
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    stale_ak,
+                    auth::VerificationFreshness::CachedDataPlane,
+                )
+                .await?
+                .is_none(),
+            "stale-gen unrevoked credential must be rejected permanently under CachedDataPlane"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idp_directory_writer_maintains_scim_lookup_index_for_root_users_and_updates()
+    -> Result<()> {
+        let h = open_vault(None).await?;
+        let svc = &h.svc;
+
+        // Provision a user in tenant "root" exclusively via the IdP `DirectoryService` API
+        // (NOT via SCIM).
+        svc.dir.create_user(&CreateUserReq {
+            tenant: "root".into(),
+            user_id: "idp-root-uid".into(),
+            email: "idp-root@example.test".into(),
+            password: Some("SuperSecret!1234".into()),
+            email_verified: true,
+            principal_tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+        })?;
+
+        let actor = ActorAuthority::root();
+        svc.authority.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "123456789012".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        svc.authority.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "123456789012".into(),
+                name: "idp-dir-role".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+        let role_arn = "arn:aws:iam::123456789012:role/idp-dir-role";
+
+        // Issue an external OIDC STS session matched ONLY by email (different subject from user_id).
+        let ext_ak = svc
+            .authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: auth::identity::Identity {
+                    provider: auth::identity::IdentityProvider::Oidc,
+                    issuer: "https://ext-idp.example.test".into(),
+                    subject: "ext-opaque-subject".into(),
+                    email: Some("idp-root@example.test".into()),
+                    ..Default::default()
+                },
+                token_exp: now_secs() + 3600,
+                email_verified: Some(true),
+                role_arn,
+                session_name: "idp-dir-live",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .credentials
+            .access_key_id;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &ext_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_some()
+        );
+
+        // Suspend the IdP-created user directly via `DirectoryService::update_user_cas` (without
+        // touching `_gamja.auth.sessions`): `LiveControlPlane` MUST immediately find the user
+        // via the `SCIM_LOOKUP#*` index maintained by `DirectoryService` and reject the session.
+        svc.dir.update_user_cas("root", "idp-root-uid", |u| {
+            u.status = crate::idp::types::UserStatus::Suspended;
+            Ok(())
+        })?;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &ext_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none(),
+            "IdP directory writer must maintain SCIM_LOOKUP#* index for LiveControlPlane status checks"
+        );
+
+        // Updating the user's email via `DirectoryService::update_user_cas` must remove the old
+        // lookup key and index the new email atomically.
+        svc.dir.update_user_cas("root", "idp-root-uid", |u| {
+            u.email = "idp-root-new@example.test".into();
+            Ok(())
+        })?;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &ext_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_some(),
+            "stale email lookup row must be removed when IdP directory updates user email"
+        );
+        let new_email_res = svc
+            .authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: auth::identity::Identity {
+                    provider: auth::identity::IdentityProvider::Oidc,
+                    issuer: "https://ext-idp.example.test".into(),
+                    subject: "ext-opaque-subject-2".into(),
+                    email: Some("idp-root-new@example.test".into()),
+                    ..Default::default()
+                },
+                token_exp: now_secs() + 3600,
+                email_verified: Some(true),
+                role_arn,
+                session_name: "idp-dir-new-email",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await;
+        assert!(
+            matches!(new_email_res, Err(Error::Unauthorized)),
+            "new email lookup row must immediately block suspended IdP user, got: {new_email_res:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_tenantless_local_idp_sessions_fail_closed_and_revoke_without_touching_other_tenants()
+    -> Result<()> {
+        let h = open_vault(None).await?;
+        let svc = &h.svc;
+
+        seed_user_and_client(
+            svc,
+            "acme",
+            "bob",
+            "bob@acme.test",
+            true,
+            "cli-acme",
+            BTreeMap::new(),
+        )?;
+        seed_user_and_client(
+            svc,
+            "beta",
+            "bob",
+            "bob@beta.test",
+            true,
+            "cli-beta",
+            BTreeMap::new(),
+        )?;
+
+        let actor = ActorAuthority::root();
+        svc.authority.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "123456789012".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        svc.authority.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "123456789012".into(),
+                name: "legacy-role".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+        let role_arn = "arn:aws:iam::123456789012:role/legacy-role";
+
+        // Issue post-change tenant-scoped sessions for acme/bob, beta/bob, plus an M2M client
+        // session and an external issuer session.
+        let (tok_acme, _) =
+            issue_interactive_token(svc, "acme", "bob", "cli-acme", BTreeMap::new()).await?;
+        let (tok_beta, _) =
+            issue_interactive_token(svc, "beta", "bob", "cli-beta", BTreeMap::new()).await?;
+        let acme_ak =
+            exchange_web_identity_for_access_key(svc, role_arn, "acme-bob", &tok_acme).await?;
+        let beta_ak =
+            exchange_web_identity_for_access_key(svc, role_arn, "beta-bob", &tok_beta).await?;
+
+        svc.dir.upsert_client(
+            OAuthClientRecord {
+                tenant: "beta".into(),
+                client_id: "m2m-bot".into(),
+                confidential: true,
+                client_secret_hash: None,
+                redirect_uris: Vec::new(),
+                allowed_scopes: vec!["openid".into()],
+                principal_tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                enabled: true,
+                revocation_webhook_url: None,
+                created_at_ms: now_ms(),
+            },
+            Some("ClientSecret!9876"),
+        )?;
+        let m2m_tok = svc
+            .idp
+            .client_credentials("beta", "m2m-bot", "ClientSecret!9876", "openid")?
+            .access_token;
+        let m2m_ak =
+            exchange_web_identity_for_access_key(svc, role_arn, "m2m-sess", &m2m_tok).await?;
+
+        let ext_ak = svc
+            .authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: auth::identity::Identity {
+                    provider: auth::identity::IdentityProvider::Oidc,
+                    issuer: "https://ext-idp.example.test".into(),
+                    subject: "bob".into(),
+                    ..Default::default()
+                },
+                token_exp: now_secs() + 3600,
+                email_verified: Some(true),
+                role_arn,
+                session_name: "ext-bob",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .credentials
+            .access_key_id;
+
+        // Seed a persisted pre-change tenant-less local IdP user session directly in
+        // `_gamja.auth.sessions` (exact pre-PR JSON shape: NO `"tenant"` field!).
+        let sessions_tid = h
+            .platform_tables
+            .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())?;
+        let seed_legacy = |ak: &str| -> Result<()> {
+            let payload = serde_json::to_vec(&json!({
+                "identity": {
+                    "provider": "oidc",
+                    "issuer": "https://id.gamja.test",
+                    "subject": "bob",
+                    "email": "bob@acme.test"
+                },
+                "role_arn": "arn:gamja:iam::123456789012:role/legacy-role",
+                "wire_role": { "partition": "aws", "account": "123456789012" },
+                "session_name": "legacy-bob",
+                "expires": now_secs() + 900,
+                "revoked": false
+            }))
+            .expect("legacy json");
+            let rev = model::ChunkId::from_bytes(&payload).0.to_vec();
+            h.platform_tables
+                .tables()
+                .put_item(&contracts::table::PutItemReq {
+                    table_id: sessions_tid,
+                    item: BTreeMap::from([
+                        ("pk".into(), AttributeValue::S("credential".into())),
+                        ("sk".into(), AttributeValue::S(ak.into())),
+                        ("key_bucket".into(), AttributeValue::S("all".into())),
+                        (
+                            "full_key".into(),
+                            AttributeValue::S(format!("auth/v1/credential/{ak}")),
+                        ),
+                        ("val".into(), AttributeValue::B(payload)),
+                        ("rev".into(), AttributeValue::B(rev)),
+                    ]),
+                    condition: None,
+                    return_values: contracts::table::ReturnValues::None,
+                })?;
+            Ok(())
+        };
+        let legacy_ak = "ASIA2222222222222222";
+        seed_legacy(legacy_ak)?;
+
+        // 1. Even on a read-only stateless gateway (`open_readonly`) that never called
+        //    `register_local_issuer` in memory, persisted `auth/local_idp_issuers` ensures
+        //    pre-change tenant-less local IdP user sessions fail closed immediately on both
+        //    LiveControlPlane and CachedDataPlane!
+        let mut ro_cfg = auth::Config::new("https://id.gamja.test")?;
+        ro_cfg.authz.security_max_staleness_secs = 3600;
+        let ro_gw = auth::Authority::open_readonly(h.platform_tables.clone(), ro_cfg).await?;
+        assert!(
+            ro_gw
+                .signing_session_with_freshness(
+                    legacy_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none(),
+            "read-only gateway must reject pre-change tenant-less local IdP session on LiveControlPlane"
+        );
+        assert!(
+            ro_gw
+                .signing_session_with_freshness(
+                    legacy_ak,
+                    auth::VerificationFreshness::CachedDataPlane,
+                )
+                .await?
+                .is_none(),
+            "read-only gateway must reject pre-change tenant-less local IdP session on CachedDataPlane"
+        );
+
+        // 2. Hard-cut transition `revoke_unscoped_local_idp_sessions` durably revokes ONLY the
+        //    legacy tenant-less user session, preserving acme/bob, beta/bob, M2M client, and
+        //    external issuer sessions.
+        let revoked_count = svc
+            .authority
+            .revoke_unscoped_local_idp_sessions(&svc.dir.issuer)?;
+        assert_eq!(revoked_count, 1);
+        for (label, ak) in [
+            ("acme/bob", &acme_ak),
+            ("beta/bob", &beta_ak),
+            ("m2m client", &m2m_ak),
+            ("external issuer", &ext_ak),
+        ] {
+            assert!(
+                ro_gw
+                    .signing_session_with_freshness(
+                        ak,
+                        auth::VerificationFreshness::LiveControlPlane,
+                    )
+                    .await?
+                    .is_some(),
+                "{label} must remain active after unscoped legacy session invalidation"
+            );
+        }
+
+        // 3. Suspending ("acme", "bob") also durably revokes any remaining legacy tenant-less
+        //    session for subject "bob" alongside ("acme", "bob"), without revoking ("beta", "bob"),
+        //    M2M client, or external issuer sessions.
+        let legacy_ak_2 = "ASIA3333333333333333";
+        seed_legacy(legacy_ak_2)?;
+        svc.dir
+            .set_user_status("acme", "bob", crate::idp::types::UserStatus::Suspended)?;
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &acme_ak,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
                 .is_none()
         );
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    legacy_ak_2,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none()
+        );
+        // Verify the legacy row itself was durably marked `revoked = true` in storage.
+        let row = h
+            .platform_tables
+            .tables()
+            .get_item(&contracts::table::GetItemReq {
+                table_id: sessions_tid,
+                key: contracts::table::TableKey {
+                    pk: contracts::table::KeyScalar::String("credential".into()),
+                    sk: Some(contracts::table::KeyScalar::String(legacy_ak_2.into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item
+            .expect("legacy row");
+        let AttributeValue::B(raw_val) = row.get("val").expect("val") else {
+            panic!("expected binary val");
+        };
+        let parsed: Value = serde_json::from_slice(raw_val).expect("json");
+        assert_eq!(parsed["revoked"], Value::Bool(true));
+
+        for (label, ak) in [
+            ("beta/bob", &beta_ak),
+            ("m2m client", &m2m_ak),
+            ("external issuer", &ext_ak),
+        ] {
+            assert!(
+                svc.authority
+                    .signing_session_with_freshness(
+                        ak,
+                        auth::VerificationFreshness::LiveControlPlane,
+                    )
+                    .await?
+                    .is_some(),
+                "{label} must remain active when acme/bob is suspended"
+            );
+        }
         Ok(())
     }
 

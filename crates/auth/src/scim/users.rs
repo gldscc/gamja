@@ -276,6 +276,7 @@ fn input_to_user_record(
         active: input.active,
         groups,
         roles,
+        revocation_gen: 0,
         updated_at,
     })
 }
@@ -379,6 +380,7 @@ mod tests {
             active: true,
             groups: groups.iter().map(|g| (*g).into()).collect(),
             roles: vec!["reader".into()],
+            revocation_gen: 0,
             updated_at: 0,
         }
     }

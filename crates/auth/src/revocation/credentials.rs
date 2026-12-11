@@ -268,6 +268,47 @@ impl Authority {
         ))
     }
 
+    /// Atomically mark a single `ASIA...` STS credential `revoked = true` alongside an
+    /// `auth/revocation_epoch` CAS bump (used when post-persistence issuance linearization detects
+    /// a concurrent user suspension or generation advance).
+    pub(crate) async fn revoke_sts_access_key_internal(&self, access: &str) -> Result<()> {
+        let key = sts_key(access)?;
+        let bumped = cas_mutate_authority(
+            self,
+            DEFAULT_CAS_RETRIES,
+            "STS issuance rollback revocation CAS contention",
+            || async {
+                let Some((mut issued, raw)) = self.json::<Issued>(key.clone()).await? else {
+                    return Ok(CasStep::Done(None));
+                };
+                if issued.revoked {
+                    return Ok(CasStep::Done(None));
+                }
+                issued.normalize_loaded_role()?;
+                issued.revoked = true;
+                let (epoch_mut, next) = self.load_epoch_mutation().await?;
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        AuthRecordMutation::put(
+                            key.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                            records::encode(&issued)?,
+                        ),
+                        epoch_mut,
+                    ],
+                    output: Some(next),
+                })
+            },
+        )
+        .await?;
+        if let Some(next) = bumped {
+            self.local_revocation_epoch
+                .fetch_max(next, Ordering::AcqRel);
+        }
+        self.apply_local_invalidation(LocalInvalidation::Access(access));
+        Ok(())
+    }
+
     /// Synchronously revoke every active `ASIA...` STS session minted by `issuer` for
     /// `(tenant, user_id)` and bump `auth/revocation_epoch` via CAS (called on `id-vault` user
     /// suspension after `UserStatus::Suspended` has been durably committed in `_gamja.idp.directory`).
@@ -276,15 +317,43 @@ impl Authority {
     /// 1. Bumps `auth/revocation_epoch` and invalidates local caches BEFORE scanning credential
     ///    rows so even a partial failure during the multi-row scan propagates an immediate cache
     ///    invalidation boundary and forces reloads through the authoritative suspended-user gate.
-    /// 2. Marks each matching `(IdentityProvider::Oidc, issuer, tenant, user_id)` session
-    ///    `revoked = true` + epoch bump atomically in one `TransactWrite`, preserving unrelated
-    ///    tenants, external issuers, and service identities.
+    /// 2. Marks each matching `(IdentityProvider::Oidc, issuer, tenant, user_id)` session (plus
+    ///    any pre-change unscoped local IdP user session for `(issuer, user_id)`) `revoked = true`
+    ///    alongside an epoch bump atomically in one `TransactWrite`, preserving unrelated tenants,
+    ///    external issuers, M2M clients, and service identities.
     /// 3. Always invalidates local caches on exit (including on error).
     pub fn revoke_sts_sessions_for_user(
         &self,
         issuer: &str,
         tenant: &str,
         user_id: &str,
+    ) -> Result<usize> {
+        self.revoke_sts_sessions_for_user_impl(issuer, tenant, user_id, None)
+    }
+
+    /// Synchronously revoke every active `ASIA...` STS session minted by `issuer` for
+    /// `(tenant, user_id)` whose `user_revocation_gen` is strictly below `min_valid_gen`, and
+    /// bump `auth/revocation_epoch` via CAS.
+    ///
+    /// Used on both suspension (with the newly incremented `revocation_gen`) and reactivation
+    /// recovery (cleaning up any leftover pre-suspension rows without touching sessions newly
+    /// issued at `min_valid_gen`).
+    pub fn revoke_stale_sts_sessions_for_user(
+        &self,
+        issuer: &str,
+        tenant: &str,
+        user_id: &str,
+        min_valid_gen: u64,
+    ) -> Result<usize> {
+        self.revoke_sts_sessions_for_user_impl(issuer, tenant, user_id, Some(min_valid_gen))
+    }
+
+    fn revoke_sts_sessions_for_user_impl(
+        &self,
+        issuer: &str,
+        tenant: &str,
+        user_id: &str,
+        min_valid_gen: Option<u64>,
     ) -> Result<usize> {
         let expected_issuer = issuer.trim_end_matches('/');
         if expected_issuer.is_empty() || tenant.is_empty() || user_id.is_empty() {
@@ -294,11 +363,12 @@ impl Authority {
         }
 
         // Establish the cross-instance invalidation boundary up front so any partial failure
-        // during the multi-row scan still forces peers to reload against the durable suspended
-        // user record in `_gamja.idp.directory`.
+        // during the multi-row scan still forces peers to reload against the durable user
+        // record (status + `revocation_gen`) in `_gamja.idp.directory`.
         self.bump_revocation_epoch()?;
 
-        let res = self.revoke_matching_user_sts_rows(expected_issuer, tenant, user_id);
+        let res =
+            self.revoke_matching_user_sts_rows(expected_issuer, tenant, user_id, min_valid_gen);
         self.apply_local_invalidation(LocalInvalidation::All);
         res
     }
@@ -308,6 +378,7 @@ impl Authority {
         expected_issuer: &str,
         tenant: &str,
         user_id: &str,
+        min_valid_gen: Option<u64>,
     ) -> Result<usize> {
         let max_items = self.config.limits.max_credentials as usize;
         let mut cursor = None;
@@ -332,11 +403,21 @@ impl Authority {
                             return Ok(CasStep::Done(None));
                         };
                         let mut issued: Issued = records::decode(&raw)?;
-                        let matches_user = issued.identity.provider == IdentityProvider::Oidc
+                        let same_issuer_and_subject = issued.identity.provider
+                            == IdentityProvider::Oidc
                             && issued.identity.issuer.trim_end_matches('/') == expected_issuer
-                            && issued.identity.tenant.as_deref() == Some(tenant)
-                            && issued.identity.subject == user_id;
-                        if issued.revoked || !matches_user {
+                            && issued.identity.subject == user_id
+                            && !issued.identity.is_local_idp_client();
+                        let matches_tenant = issued.identity.tenant.as_deref() == Some(tenant)
+                            || issued.identity.tenant.is_none();
+                        let below_gen = min_valid_gen.is_none_or(|min_gen| {
+                            issued.user_revocation_gen.unwrap_or(0) < min_gen
+                        });
+                        if issued.revoked
+                            || !same_issuer_and_subject
+                            || !matches_tenant
+                            || !below_gen
+                        {
                             return Ok(CasStep::Done(None));
                         }
                         issued.normalize_loaded_role()?;

@@ -92,20 +92,33 @@ impl CachedScimDirectory {
     }
 
     /// O(1) lookup by `external_id` -> `user_name` -> `email`, preserving exact matching and
-    /// active-status semantics of [`super::matches_scim_user`].
+    /// active-status semantics of [`super::matches_scim_user`], failing closed if any matching
+    /// record is inactive and preserving the highest `revocation_gen` across matches.
     pub(crate) fn enrichment(&self, identity: &Identity) -> Option<ScimEnrichment> {
-        let idx = self
-            .by_external_id
-            .get(identity.subject.as_str())
-            .or_else(|| self.by_user_name.get(identity.subject.as_str()))
-            .or_else(|| {
-                identity
-                    .email
-                    .as_deref()
-                    .and_then(|email| self.by_email.get(email))
-            })
-            .copied()?;
-        Some(self.enrichment_at(idx))
+        let candidates = [
+            self.by_external_id.get(identity.subject.as_str()).copied(),
+            self.by_user_name.get(identity.subject.as_str()).copied(),
+            identity
+                .email
+                .as_deref()
+                .and_then(|email| self.by_email.get(email).copied()),
+        ];
+        let mut best: Option<ScimEnrichment> = None;
+        for idx in candidates.into_iter().flatten() {
+            let enrichment = self.enrichment_at(idx);
+            if !enrichment.active {
+                return Some(enrichment);
+            }
+            match &mut best {
+                Some(current) => {
+                    if enrichment.revocation_gen > current.revocation_gen {
+                        current.revocation_gen = enrichment.revocation_gen;
+                    }
+                }
+                None => best = Some(enrichment),
+            }
+        }
+        best
     }
 
     fn enrichment_at(&self, idx: usize) -> ScimEnrichment {
@@ -115,6 +128,7 @@ impl CachedScimDirectory {
         ScimEnrichment {
             user_id: user.id.clone(),
             active: user.active,
+            revocation_gen: user.revocation_gen,
             display_name: user.display_name.clone(),
             email: user.email.clone(),
             groups: Vec::new(),
@@ -800,6 +814,7 @@ mod tests {
             active: true,
             groups: vec!["direct".into()],
             roles: vec!["r1".into()],
+            revocation_gen: 0,
             updated_at: 1,
         };
         let u2 = ScimUserRecord {
@@ -811,6 +826,7 @@ mod tests {
             active: true,
             groups: vec![],
             roles: vec![],
+            revocation_gen: 0,
             updated_at: 1,
         };
         let dir = CachedScimDirectory::build(7, vec![u1, u2], vec!["hash-a".into()]);

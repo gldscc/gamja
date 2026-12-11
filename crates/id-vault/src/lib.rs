@@ -148,7 +148,7 @@ impl IdVaultService {
         override_mail_sender: Option<Arc<dyn idp::MailSender>>,
         sync_tracker: Option<Arc<SecuritySyncTracker>>,
     ) -> Arc<Self> {
-        authority.register_local_issuer(&cfg.issuer);
+        let _ = authority.activate_local_idp_issuer(&cfg.issuer);
         let readiness_policy = ReadinessPolicy::for_provider(unseal.as_ref());
         let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
         let audit = Arc::new(AuditLog::new(store.clone()));

@@ -1,7 +1,7 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
 use crate::{
-    Config, ExternalAuthState, authz, cache, oidc, records, revocation, scim, sts,
+    Config, ExternalAuthState, authz, cache, oidc, records, scim, sts,
     table_store::{AuthTable, AuthTableKind},
 };
 use arc_swap::ArcSwap;
@@ -75,6 +75,7 @@ pub struct Authority {
     pub(crate) scim_cache: scim::ScimDirectoryCache,
     pub(crate) local_revocation_epoch: Arc<AtomicU64>,
     pub(crate) local_authz_epochs: Arc<authz::store::AuthzEpochTracker>,
+    pub(crate) applied_authz_epochs: authz::store::AuthzEpochTracker,
     closing: AtomicBool,
 }
 
@@ -86,7 +87,13 @@ impl Authority {
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
         sts::migrate_persisted_sts_roles(records.clone()).await?;
-        Self::assemble(tables, config, records, master, policy_gen).await
+        let auth = Self::assemble(tables, config, records, master, policy_gen).await?;
+        let idp_dir = Arc::clone(&auth.idp_directory);
+        auth.run_state_blocking("SCIM lookup index backfill worker failed", move || {
+            idp_dir.ensure_scim_lookup_index_ready_if_present()
+        })
+        .await?;
+        Ok(auth)
     }
 
     /// Stateless-gateway verifier boot: never writes `_gamja.auth.sessions` (no master/counter
@@ -215,21 +222,16 @@ impl Authority {
             scim_cache: scim::ScimDirectoryCache::new(),
             local_revocation_epoch,
             local_authz_epochs,
+            applied_authz_epochs: authz::store::AuthzEpochTracker::new(),
             closing: AtomicBool::new(false),
         });
         let (cur_policy_epoch, cur_resource_epoch) = this.authz_store.epoch_pair()?;
         this.local_authz_epochs
             .observe_pair(cur_policy_epoch, cur_resource_epoch);
+        this.applied_authz_epochs
+            .observe_pair(cur_policy_epoch, cur_resource_epoch);
         this.authz_store.verify_no_legacy_rbac_keys()?;
-        let initial_rev_epoch = {
-            let store = this.records.clone();
-            this.run_state_blocking("revocation epoch boot load failed", move || {
-                revocation::load_remote_epoch(&store)
-            })
-            .await?
-        };
-        this.local_revocation_epoch
-            .store(initial_rev_epoch, Ordering::Release);
+        this.hydrate_boot_revocation_state().await?;
         if !seed_workload_oidc.is_empty() {
             let store = Arc::clone(&this.idp_oidc);
             let allow_http = this.config.network.allow_insecure_loopback;
@@ -462,15 +464,6 @@ impl Authority {
         self.check_read_allowed(principal, owner)
     }
 
-    /// Register a trusted local issuer (such as `gamja-id`'s OIDC 1.0 IdP issuer URL)
-    /// so `Authorizer` Stage 1 always recognizes tokens issued by it.
-    pub fn register_local_issuer(&self, issuer: &str) {
-        let norm = issuer.trim().trim_end_matches('/');
-        if !norm.is_empty() {
-            self.trusted_local_issuers.write().insert(norm.to_owned());
-        }
-    }
-
     /// Read all federated Workload OIDC issuers from canonical `_gamja.idp.oidc`.
     pub async fn list_workload_oidc_issuers(
         &self,
@@ -512,18 +505,25 @@ impl Authority {
         self.authorizer.record_security_sync_at(now_ms);
     }
 
-    /// Poll `authz/v1/epoch` and invalidate compiled `EffectiveSet` cache if changed.
+    /// Poll `authz/v1/epoch` and invalidate compiled `EffectiveSet` and signing-session caches
+    /// whenever the committed authz generation has advanced past the last applied cache
+    /// invalidation boundary (even if live authorization or local CAS commits already observed
+    /// the newer committed epoch).
     ///
     /// Note: does NOT advance `Authorizer::last_security_sync_ms`; composite security sync
     /// records sync freshness only when quarantine, revocation epoch, and authz epoch all succeed.
     pub fn sync_authz_epoch(&self) -> Result<bool> {
         let (remote_policy, remote_resource) = self.authz_store.epoch_pair()?;
-        if self
-            .local_authz_epochs
-            .observe_pair(remote_policy, remote_resource)
-        {
+        self.local_authz_epochs
+            .observe_pair(remote_policy, remote_resource);
+        let (committed_policy, committed_resource) = self.local_authz_epochs.load_pair();
+        let (applied_policy, applied_resource) = self.applied_authz_epochs.load_pair();
+        if committed_policy > applied_policy || committed_resource > applied_resource {
             self.authorizer.invalidate_cache();
             self.sts_cache.invalidate_all();
+            let _ = self
+                .applied_authz_epochs
+                .observe_pair(committed_policy, committed_resource);
             return Ok(true);
         }
         Ok(false)

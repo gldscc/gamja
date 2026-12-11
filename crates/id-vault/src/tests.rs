@@ -210,7 +210,7 @@ pub(crate) struct TestVaultHandle {
     pub(crate) engine: Arc<TableEngine>,
     pub(crate) svc: Arc<IdVaultService>,
     pub(crate) mail: Arc<InMemoryMailSender>,
-    platform_tables: PlatformTableClient,
+    pub(crate) platform_tables: PlatformTableClient,
 }
 
 pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {

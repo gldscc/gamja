@@ -279,6 +279,14 @@ async fn activate_cluster_vault(
     })
     .await?;
 
+    let auth_boot = Arc::clone(&authority);
+    let issuer_boot = svc_cfg.issuer.clone();
+    tokio::task::spawn_blocking(move || auth_boot.activate_local_idp_issuer(&issuer_boot))
+        .await
+        .map_err(|_| {
+            model::Error::ResourceExhausted("id-vault local issuer activation task failed".into())
+        })??;
+
     let tp: Arc<dyn TablePort> = client;
     let vstore = VaultStore::new(tp, ids);
     let svc = IdVaultService::new_with_sync_tracker(

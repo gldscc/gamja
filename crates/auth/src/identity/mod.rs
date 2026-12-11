@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Canonical SPIFFE subject prefix for local `id-vault` OAuth 2.1 `client_credentials` M2M clients.
+pub const LOCAL_IDP_CLIENT_SUBJECT_PREFIX: &str = "spiffe://gamja.local/client/";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityProvider {
@@ -55,6 +58,10 @@ pub struct Identity {
     pub source_identity: Option<String>,
 }
 impl Identity {
+    pub fn is_local_idp_client(&self) -> bool {
+        self.subject.starts_with(LOCAL_IDP_CLIENT_SUBJECT_PREFIX)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.issuer.is_empty()
             || self.issuer.len() > 2048

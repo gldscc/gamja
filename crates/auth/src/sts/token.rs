@@ -181,6 +181,8 @@ pub(crate) struct Issued {
     #[serde(default)]
     pub(crate) revocation_epoch: Option<u64>,
     #[serde(default)]
+    pub(crate) user_revocation_gen: Option<u64>,
+    #[serde(default)]
     pub(super) email_verified: Option<bool>,
 }
 
@@ -217,6 +219,24 @@ impl Authority {
         let principal = issued.identity.principal(&issued.role_arn);
         issued.principal_id = Some(principal.clone());
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
+        let non_local = issued.identity.provider != crate::identity::IdentityProvider::Local;
+        let issued_gen = if non_local {
+            if self
+                .is_unscoped_local_idp_user_live(&issued.identity)
+                .await?
+            {
+                return Err(Error::Unauthorized);
+            }
+            let pre = self.scim_enrichment_live(&issued.identity).await?;
+            if pre.as_ref().is_some_and(|s| !s.active) {
+                return Err(Error::Unauthorized);
+            }
+            let rev_gen = pre.as_ref().map_or(0, |s| s.revocation_gen);
+            issued.user_revocation_gen = Some(rev_gen);
+            rev_gen
+        } else {
+            0
+        };
         let expires = issued.expires;
         self.create_counted(
             Kind::Credential,
@@ -225,7 +245,26 @@ impl Authority {
             self.config.limits.max_credentials,
         )
         .await?;
+        if non_local {
+            // Post-persistence linearization check: if a concurrent suspension or revocation
+            // generation advance committed while this issuance was in flight (even if followed by
+            // reactivation), immediately revoke the just-persisted credential and fail closed.
+            let post = self.scim_enrichment_live(&issued.identity).await;
+            let invalid = match &post {
+                Ok(Some(enrichment)) => !enrichment.allows_sts_generation(Some(issued_gen)),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if invalid {
+                let _ = self.revoke_sts_access_key_internal(&access).await;
+                return match post {
+                    Err(err) => Err(err),
+                    Ok(_) => Err(Error::Unauthorized),
+                };
+            }
+        }
         if expires <= crate::now()? {
+            let _ = self.revoke_sts_access_key_internal(&access).await;
             return Err(Error::Unauthorized);
         }
         Ok(TemporaryCredentials {
@@ -267,14 +306,19 @@ impl Authority {
         if issued.revoked {
             return Ok(None);
         }
-        if issued.identity.provider != crate::identity::IdentityProvider::Local
-            && self
+        if issued.identity.provider != crate::identity::IdentityProvider::Local {
+            if self.is_unscoped_local_idp_user(&issued.identity) {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            if self
                 .scim_enrichment(&issued.identity)
                 .await?
-                .is_some_and(|s| !s.active)
-        {
-            self.sts_cache.invalidate_access(access);
-            return Ok(None);
+                .is_some_and(|s| !s.allows_sts_generation(issued.user_revocation_gen))
+            {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
         }
         if let Some(inline_json) = issued.inline_policy_json.as_deref() {
             if issued.identity.provider == crate::identity::IdentityProvider::Local

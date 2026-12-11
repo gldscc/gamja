@@ -244,6 +244,7 @@ async fn issuance_and_both_caller_identity_accessors_share_sts_validation() {
         session_policy_json: None,
         chain_depth: 0,
         revocation_epoch: None,
+        user_revocation_gen: None,
         email_verified: None,
     };
     for (name, valid) in [

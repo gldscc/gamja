@@ -229,6 +229,7 @@ impl Authority {
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: 0,
                 revocation_epoch: None,
+                user_revocation_gen: None,
                 email_verified: None,
             })
             .await?;
@@ -339,15 +340,6 @@ impl Authority {
         next_identity.transitive_tag_keys = merged.transitive;
         next_identity.source_identity = final_source_identity;
         next_identity.validate()?;
-        if next_identity.provider != IdentityProvider::Local
-            && self
-                .scim_enrichment_live(&next_identity)
-                .await?
-                .is_some_and(|s| !s.active)
-        {
-            return Err(Error::Unauthorized);
-        }
-
         let expires = now_secs
             .checked_add(effective_duration)
             .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
@@ -365,6 +357,7 @@ impl Authority {
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 revocation_epoch: None,
+                user_revocation_gen: None,
                 email_verified: caller.email_verified(),
             })
             .await?;

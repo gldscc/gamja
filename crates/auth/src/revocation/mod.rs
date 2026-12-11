@@ -11,8 +11,11 @@
 //! [`ScimDirectoryCache`](crate::scim::ScimDirectoryCache).
 
 mod credentials;
+mod local_idp;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use local_idp::load_local_idp_issuers;
 
 use crate::{
     Authority,
@@ -122,6 +125,22 @@ impl Authority {
         }
     }
 
+    /// Load initial cluster revocation epoch and persisted local IdP issuers during boot.
+    pub(crate) async fn hydrate_boot_revocation_state(&self) -> Result<()> {
+        let store = self.records.clone();
+        let (rev_epoch, local_issuers) = self
+            .run_state_blocking("revocation epoch boot load failed", move || {
+                Ok((load_remote_epoch(&store)?, load_local_idp_issuers(&store)?))
+            })
+            .await?;
+        self.local_revocation_epoch
+            .store(rev_epoch, Ordering::Release);
+        if !local_issuers.is_empty() {
+            self.trusted_local_issuers.write().extend(local_issuers);
+        }
+        Ok(())
+    }
+
     /// Current locally observed revocation epoch.
     pub fn local_revocation_epoch(&self) -> u64 {
         self.local_revocation_epoch.load(Ordering::Acquire)
@@ -207,6 +226,7 @@ impl Authority {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    self.refresh_local_idp_issuers_from_store()?;
                     self.sts_cache.invalidate_all();
                     self.invalidate_scim_cache();
                     self.idp_oidc.invalidate();

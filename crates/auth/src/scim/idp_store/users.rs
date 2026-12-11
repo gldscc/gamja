@@ -3,7 +3,10 @@
 use super::{
     IdpDirectoryStore, KIND_USER, PK_SCIM_LOOKUP_EMAIL, PK_SCIM_LOOKUP_EXT, PK_SCIM_LOOKUP_UNAME,
     SCIM_TENANT, SK_META,
-    rows::{IdpUserRow, decode_payload, rev_condition, scim_enrichment_from_user, scim_lookup_pks},
+    rows::{
+        IdpUserRow, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK, append_scim_lookup_actions,
+        decode_payload, rev_condition, scim_enrichment_from_user, scim_lookup_pks,
+    },
 };
 use crate::{
     identity::Identity,
@@ -43,6 +46,7 @@ impl IdpDirectoryStore {
                 Ok(Some(ScimEnrichment {
                     user_id: identity.subject.clone(),
                     active: false,
+                    revocation_gen: 0,
                     display_name: None,
                     email: None,
                     groups: Vec::new(),
@@ -59,6 +63,7 @@ impl IdpDirectoryStore {
                 return Ok(Some(ScimEnrichment {
                     user_id: identity.subject.clone(),
                     active: false,
+                    revocation_gen: 0,
                     display_name: None,
                     email: None,
                     groups: Vec::new(),
@@ -67,6 +72,18 @@ impl IdpDirectoryStore {
             };
             let row: IdpUserRow = decode_payload(&item)?;
             return Ok(Some(scim_enrichment_from_user(&row.into_scim())));
+        }
+
+        // Fail closed unless the durable `SCIM_LOOKUP#*` index completeness marker has been
+        // committed for `_gamja.idp.directory`: a missing lookup row cannot otherwise prove
+        // that no matching suspended pre-existing directory user exists.
+        if self
+            .get_item(tid, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK)?
+            .is_none()
+        {
+            return Err(Error::backend_message(
+                "SCIM directory lookup index backfill incomplete; refusing unindexed live lookup",
+            ));
         }
 
         let mut candidate_ids = BTreeSet::new();
@@ -101,8 +118,13 @@ impl IdpDirectoryStore {
             if !enrichment.active {
                 return Ok(Some(enrichment));
             }
-            if active_match.is_none() {
-                active_match = Some(enrichment);
+            match &mut active_match {
+                Some(best) => {
+                    if enrichment.revocation_gen > best.revocation_gen {
+                        best.revocation_gen = enrichment.revocation_gen;
+                    }
+                }
+                None => active_match = Some(enrichment),
             }
         }
         Ok(active_match)
@@ -242,26 +264,7 @@ impl IdpDirectoryStore {
             item,
             condition,
         });
-        for lookup_pk in new_pks.difference(&old_pks) {
-            actions.push(TransactWriteAction::Put {
-                table_id: tid,
-                item: BTreeMap::from([
-                    ("pk".to_owned(), AttributeValue::S(lookup_pk.clone())),
-                    ("sk".to_owned(), AttributeValue::S(row.user_id.clone())),
-                ]),
-                condition: None,
-            });
-        }
-        for stale_pk in old_pks.difference(&new_pks) {
-            actions.push(TransactWriteAction::Delete {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String(stale_pk.clone()),
-                    sk: Some(KeyScalar::String(row.user_id.clone())),
-                },
-                condition: None,
-            });
-        }
+        append_scim_lookup_actions(tid, &row.user_id, &new_pks, &old_pks, &mut actions);
         self.tables.tables().transact_write(&TransactWriteReq {
             client_request_token: None,
             items: actions,

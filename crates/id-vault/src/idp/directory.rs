@@ -10,17 +10,26 @@ use crate::{
             TenantRecord, UserRecord, UserStatus, validate_principal_tags,
         },
     },
-    tables::{VaultStore, decode_payload, set_ttl},
+    tables::{VaultStore, decode_payload, encode_json_item, set_ttl},
 };
 use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::table::AttributeValue;
+use contracts::table::{
+    AttributeValue, ConditionExpr, MAX_PLATFORM_ITEM_BYTES, PutItemReq, ReturnValues,
+    TransactWriteAction, TransactWriteReq,
+};
 use model::{
     Error, Result,
     time::{now_ms, now_secs},
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const PK_TENANT_PREFIX: &str = "TENANT#";
 const PK_USER_PREFIX: &str = "USER#";
@@ -51,6 +60,7 @@ pub struct DirectoryService {
     pub keys: Arc<KeyHierarchy>,
     pub authority: Arc<Authority>,
     pub issuer: String,
+    lookup_index_ready: Arc<AtomicBool>,
 }
 
 impl DirectoryService {
@@ -65,7 +75,19 @@ impl DirectoryService {
             keys,
             authority,
             issuer: issuer.trim_end_matches('/').to_owned(),
+            lookup_index_ready: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn ensure_lookup_index_ready(&self) -> Result<()> {
+        if !self.lookup_index_ready.load(Ordering::Acquire) {
+            auth::scim::ensure_scim_lookup_index_ready(
+                self.store.table.as_ref(),
+                self.store.ids.idp_directory,
+            )?;
+            self.lookup_index_ready.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn upsert_tenant(
@@ -139,47 +161,93 @@ impl DirectoryService {
             display_name: None,
             scim_groups: Vec::new(),
             scim_roles: Vec::new(),
+            revocation_gen: 0,
         };
         self.put_user_if_absent(&user)?;
         Ok(user)
     }
 
-    pub fn put_user_if_absent(&self, user: &UserRecord) -> Result<()> {
+    fn put_user_transact(
+        &self,
+        user: &UserRecord,
+        prev: Option<&UserRecord>,
+        condition: Option<ConditionExpr>,
+    ) -> Result<()> {
         validate_principal_tags(&user.principal_tags)?;
+        self.ensure_lookup_index_ready()?;
+        let tid = self.store.ids.idp_directory;
         let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
         let entity_sk = format!("{}#{}", user.tenant, user.user_id);
         let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
-        self.store
-            .put_json_if_absent(self.store.ids.idp_directory, &pk, SK_META, user, |item| {
-                item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
-                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
-                if let Some(email_pk) = gsi_email {
-                    item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
-                }
-                item.insert(
-                    "updated_at_ms".to_owned(),
-                    AttributeValue::N(user.updated_at_ms.to_string()),
-                );
+        let item = encode_json_item(&pk, SK_META, user, |item| {
+            item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
+            item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
+            if let Some(email_pk) = gsi_email {
+                item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
+            }
+            item.insert(
+                "updated_at_ms".to_owned(),
+                AttributeValue::N(user.updated_at_ms.to_string()),
+            );
+        })?;
+        let check_req = PutItemReq {
+            table_id: tid,
+            item: item.clone(),
+            condition: condition.clone(),
+            return_values: ReturnValues::None,
+        };
+        check_req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+
+        let old_pks = prev
+            .map(|p| {
+                auth::scim::scim_lookup_pks_for(
+                    &p.tenant,
+                    &p.user_id,
+                    p.external_id.as_deref(),
+                    p.user_name.as_deref(),
+                    &p.email,
+                )
             })
+            .unwrap_or_default();
+        let new_pks = auth::scim::scim_lookup_pks_for(
+            &user.tenant,
+            &user.user_id,
+            user.external_id.as_deref(),
+            user.user_name.as_deref(),
+            &user.email,
+        );
+        let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
+        actions.push(TransactWriteAction::Put {
+            table_id: tid,
+            item,
+            condition,
+        });
+        auth::scim::append_scim_lookup_actions(
+            tid,
+            &user.user_id,
+            &new_pks,
+            &old_pks,
+            &mut actions,
+        );
+        self.store.table.transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: actions,
+        })?;
+        Ok(())
+    }
+
+    pub fn put_user_if_absent(&self, user: &UserRecord) -> Result<()> {
+        let cond = ConditionExpr {
+            expression: "attribute_not_exists(pk)".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        };
+        self.put_user_transact(user, None, Some(cond))
     }
 
     pub fn put_user(&self, user: &UserRecord) -> Result<()> {
-        validate_principal_tags(&user.principal_tags)?;
-        let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
-        let entity_sk = format!("{}#{}", user.tenant, user.user_id);
-        let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
-        self.store
-            .put_json(self.store.ids.idp_directory, &pk, SK_META, user, |item| {
-                item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
-                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
-                if let Some(email_pk) = gsi_email {
-                    item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
-                }
-                item.insert(
-                    "updated_at_ms".to_owned(),
-                    AttributeValue::N(user.updated_at_ms.to_string()),
-                );
-            })
+        let prev = self.get_user(&user.tenant, &user.user_id)?;
+        self.put_user_transact(user, prev.as_ref(), None)
     }
 
     pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
@@ -238,10 +306,11 @@ impl DirectoryService {
                 .store
                 .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
                 .ok_or(Error::NotFound)?;
+            let prev_snapshot = user.clone();
             let prev_updated = user.updated_at_ms;
             f(&mut user)?;
             user.updated_at_ms = now_ms().max(prev_updated.saturating_add(1));
-            match self.put_user_cas(&user, prev_updated, &raw_prev) {
+            match self.put_user_cas(&user, &prev_snapshot, prev_updated, &raw_prev) {
                 Ok(()) => return Ok(user),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
@@ -250,11 +319,13 @@ impl DirectoryService {
         Err(Error::Conflict("concurrent user update conflict".into()))
     }
 
-    fn put_user_cas(&self, user: &UserRecord, prev_updated: u64, prev_payload: &str) -> Result<()> {
-        validate_principal_tags(&user.principal_tags)?;
-        let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
-        let entity_sk = format!("{}#{}", user.tenant, user.user_id);
-        let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
+    fn put_user_cas(
+        &self,
+        user: &UserRecord,
+        prev: &UserRecord,
+        prev_updated: u64,
+        prev_payload: &str,
+    ) -> Result<()> {
         let mut expr_attr_values = BTreeMap::new();
         expr_attr_values.insert(
             ":prev".to_owned(),
@@ -264,29 +335,12 @@ impl DirectoryService {
             ":prev_payload".to_owned(),
             AttributeValue::S(prev_payload.to_owned()),
         );
-        let cond = contracts::table::ConditionExpr {
+        let cond = ConditionExpr {
             expression: "attribute_exists(pk) AND (updated_at_ms = :prev OR (attribute_not_exists(updated_at_ms) AND payload = :prev_payload))".to_owned(),
             expr_attr_names: BTreeMap::new(),
             expr_attr_values,
         };
-        self.store.put_json_if(
-            self.store.ids.idp_directory,
-            &pk,
-            SK_META,
-            user,
-            cond,
-            |item| {
-                item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
-                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
-                if let Some(email_pk) = gsi_email {
-                    item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
-                }
-                item.insert(
-                    "updated_at_ms".to_owned(),
-                    AttributeValue::N(user.updated_at_ms.to_string()),
-                );
-            },
-        )
+        self.put_user_transact(user, Some(prev), Some(cond))
     }
 
     /// Conditionally advance a passkey's signature counter using optimistic concurrency
@@ -327,11 +381,18 @@ impl DirectoryService {
     ) -> Result<UserRecord> {
         let updated = self.update_user_cas(tenant, user_id, |user| {
             user.status = status;
+            if status == UserStatus::Suspended {
+                user.revocation_gen = user.revocation_gen.saturating_add(1);
+            }
             Ok(())
         })?;
-        if status == UserStatus::Suspended {
-            self.authority
-                .revoke_sts_sessions_for_user(&self.issuer, tenant, user_id)?;
+        if status == UserStatus::Suspended || updated.revocation_gen > 0 {
+            self.authority.revoke_stale_sts_sessions_for_user(
+                &self.issuer,
+                tenant,
+                user_id,
+                updated.revocation_gen,
+            )?;
         }
         Ok(updated)
     }

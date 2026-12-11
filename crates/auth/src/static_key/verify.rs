@@ -58,14 +58,19 @@ impl Authority {
         };
 
         let is_local = resolved.record.owner_identity.provider == IdentityProvider::Local;
-        if !is_local
-            && self
+        if !is_local {
+            if self.is_unscoped_local_idp_user(&resolved.record.owner_identity) {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            if self
                 .scim_enrichment(&resolved.record.owner_identity)
                 .await?
                 .is_some_and(|s| !s.active)
-        {
-            self.sts_cache.invalidate_access(access);
-            return Ok(None);
+            {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
         }
 
         Ok(Some(self.cache_static_key_session(

@@ -147,13 +147,20 @@ impl Authority {
         if issued.revocation_epoch.is_some_and(|ep| ep < live_epoch) {
             return Ok(None);
         }
-        if issued.identity.provider != IdentityProvider::Local
-            && self
+        if issued.identity.provider != IdentityProvider::Local {
+            if self
+                .is_unscoped_local_idp_user_live(&issued.identity)
+                .await?
+            {
+                return Ok(None);
+            }
+            if self
                 .scim_enrichment_live(&issued.identity)
                 .await?
-                .is_some_and(|s| !s.active)
-        {
-            return Ok(None);
+                .is_some_and(|s| !s.allows_sts_generation(issued.user_revocation_gen))
+            {
+                return Ok(None);
+            }
         }
         let cached = self.build_cached_sts_session(access, issued, authz_role.as_ref())?;
         Ok(Some(self.signing_session_from_cached(&cached)))
@@ -183,13 +190,20 @@ impl Authority {
             return Ok(None);
         };
 
-        if resolved.record.owner_identity.provider != IdentityProvider::Local
-            && self
+        if resolved.record.owner_identity.provider != IdentityProvider::Local {
+            if self
+                .is_unscoped_local_idp_user_live(&resolved.record.owner_identity)
+                .await?
+            {
+                return Ok(None);
+            }
+            if self
                 .scim_enrichment_live(&resolved.record.owner_identity)
                 .await?
                 .is_some_and(|s| !s.active)
-        {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
         }
         Ok(Some(self.build_static_key_session_uncached(resolved)))
     }
