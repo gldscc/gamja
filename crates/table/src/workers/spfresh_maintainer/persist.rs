@@ -48,12 +48,12 @@ pub(super) struct PersistState {
     updated_cold_manifest: Option<ColdVectorManifest>,
     removed_cold_ptrs: Vec<ExtentPtr>,
     list_idx: usize,
-    del_list_idx: usize,
+    pub(super) del_list_idx: usize,
     kv_idx: usize,
     delta_idx: usize,
-    dir_written: bool,
-    bytes_added: u64,
-    bytes_removed: u64,
+    pub(super) dir_written: bool,
+    pub(super) bytes_added: u64,
+    pub(super) bytes_removed: u64,
     pub(super) extent_bytes_added: u64,
     pub(super) extent_bytes_removed: u64,
     pub(super) final_total_bytes: u64,
@@ -81,7 +81,7 @@ impl PersistState {
         }
     }
 
-    fn is_complete(&self, plan: &PersistPlan<'_>) -> bool {
+    pub(super) fn is_complete(&self, plan: &PersistPlan<'_>) -> bool {
         self.dir_written
             && self.list_idx == plan.outcome.updated_lists.len()
             && self.del_list_idx == plan.outcome.deleted_list_ids.len()
@@ -211,7 +211,7 @@ pub(super) fn clear_delta_keys(
     Ok(())
 }
 
-fn stage_tx_batch(
+pub(super) fn stage_tx_batch(
     tx: &mut TableWriteTx,
     target: &IndexTarget,
     plan: &PersistPlan<'_>,
@@ -223,11 +223,15 @@ fn stage_tx_batch(
     if stage_kv_ops(tx, plan, state)? {
         return Ok(false);
     }
-    let (budget_hit, invalidated_now) = stage_directory_and_manifest(tx, target, plan, state)?;
-    if budget_hit {
-        return Ok(invalidated_now);
+    let (dir_budget_hit, invalidated_now) = stage_directory(tx, target, plan, state)?;
+    if dir_budget_hit {
+        return Ok(false);
     }
-    if stage_remaining_deleted_lists(tx, target, plan, state)? {
+    let (del_budget_hit, removed_deleted_bytes) = stage_deleted_lists(tx, target, plan, state)?;
+    if invalidated_now || removed_deleted_bytes > 0 {
+        stage_manifest(tx, plan, state)?;
+    }
+    if del_budget_hit {
         return Ok(invalidated_now);
     }
     stage_delta_clears(tx, plan, state)?;
@@ -286,7 +290,7 @@ fn stage_kv_ops(
     Ok(false)
 }
 
-fn stage_directory_and_manifest(
+fn stage_directory(
     tx: &mut TableWriteTx,
     target: &IndexTarget,
     plan: &PersistPlan<'_>,
@@ -296,24 +300,10 @@ fn stage_directory_and_manifest(
         return Ok((false, false));
     }
     if tx.staged_len() > 0
-        && (tx.staged_tx_ops() + 8 >= plan.max_ops || tx.estimated_tkv1_bytes() >= plan.max_bytes)
+        && (tx.staged_tx_ops() + 8 >= plan.max_ops
+            || tx.estimated_tkv1_bytes() + 256 >= plan.max_bytes)
     {
         return Ok((true, false));
-    }
-
-    while state.del_list_idx < plan.outcome.deleted_list_ids.len()
-        && tx.staged_tx_ops() + 8 < plan.max_ops
-        && tx.estimated_tkv1_bytes() + 128 < plan.max_bytes
-    {
-        let old_b = store_io::delete_posting_list(
-            tx,
-            target.table_id,
-            target.vidx_id,
-            plan.outcome.deleted_list_ids[state.del_list_idx],
-        )?;
-        state.bytes_removed = state.bytes_removed.saturating_add(old_b);
-        state.extent_bytes_removed = state.extent_bytes_removed.saturating_add(old_b);
-        state.del_list_idx += 1;
     }
 
     if let Some(cold_m) = state.updated_cold_manifest.take() {
@@ -331,6 +321,15 @@ fn stage_directory_and_manifest(
     )?;
     state.bytes_removed = state.bytes_removed.saturating_add(old_dir_b);
     state.bytes_added = state.bytes_added.saturating_add(new_dir_b);
+    state.dir_written = true;
+    Ok((false, true))
+}
+
+fn stage_manifest(
+    tx: &mut TableWriteTx,
+    plan: &PersistPlan<'_>,
+    state: &mut PersistState,
+) -> Result<()> {
     state.final_total_bytes = plan
         .old_manifest
         .total_bytes
@@ -344,9 +343,7 @@ fn stage_directory_and_manifest(
         next_record_id: plan.next_record_id,
         next_record_version: plan.max_seen_version,
     };
-    tx.put(plan.manifest_key, &manifest.encode())?;
-    state.dir_written = true;
-    Ok((false, true))
+    tx.put(plan.manifest_key, &manifest.encode())
 }
 
 fn persist_cold_manifest(
@@ -369,18 +366,19 @@ fn persist_cold_manifest(
     Ok(())
 }
 
-fn stage_remaining_deleted_lists(
+fn stage_deleted_lists(
     tx: &mut TableWriteTx,
     target: &IndexTarget,
     plan: &PersistPlan<'_>,
     state: &mut PersistState,
-) -> Result<bool> {
+) -> Result<(bool, u64)> {
+    let mut removed_bytes = 0u64;
     while state.del_list_idx < plan.outcome.deleted_list_ids.len() {
         if tx.staged_len() > 0
             && (tx.staged_tx_ops() + 4 >= plan.max_ops
-                || tx.estimated_tkv1_bytes() >= plan.max_bytes)
+                || tx.estimated_tkv1_bytes() + 256 >= plan.max_bytes)
         {
-            return Ok(true);
+            return Ok((true, removed_bytes));
         }
         let old_b = store_io::delete_posting_list(
             tx,
@@ -388,10 +386,12 @@ fn stage_remaining_deleted_lists(
             target.vidx_id,
             plan.outcome.deleted_list_ids[state.del_list_idx],
         )?;
+        state.bytes_removed = state.bytes_removed.saturating_add(old_b);
         state.extent_bytes_removed = state.extent_bytes_removed.saturating_add(old_b);
+        removed_bytes = removed_bytes.saturating_add(old_b);
         state.del_list_idx += 1;
     }
-    Ok(false)
+    Ok((false, removed_bytes))
 }
 
 fn stage_delta_clears(
