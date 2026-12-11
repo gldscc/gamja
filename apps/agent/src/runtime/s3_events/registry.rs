@@ -7,7 +7,7 @@
 //!    notification rules, and enabled Auto-RAG policy prefixes without scanning platform tables.
 
 use crate::{catalog::Catalog, table_runtime::AgentAutoRagRpc};
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use contracts::{
     containers::{Directory, Kind},
     s3_events::{BucketNotificationConfig, FunctionNotificationRule, S3EventSubscriberLookup},
@@ -16,10 +16,11 @@ use contracts::{
         platform_specs::S3_NOTIFICATIONS_TABLE,
     },
 };
-use model::{DatasetId, Result};
+use model::{DatasetId, Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 /// Active subscriber configuration for one live S3 bucket dataset.
@@ -34,10 +35,6 @@ pub struct BucketSubscriberConfig {
 }
 
 impl BucketSubscriberConfig {
-    pub fn has_any_subscriber(&self) -> bool {
-        !self.function_rules.is_empty() || !self.auto_rag_prefixes.is_empty()
-    }
-
     pub fn matches_auto_rag_key(&self, key: &str) -> bool {
         self.auto_rag_prefixes
             .iter()
@@ -47,24 +44,40 @@ impl BucketSubscriberConfig {
 
 #[derive(Default)]
 struct RegistrySnapshot {
-    subscribed_names: HashMap<DatasetId, Arc<str>>,
+    auto_rag_by_bucket: HashMap<String, Vec<String>>,
     by_bucket: HashMap<String, BucketSubscriberConfig>,
 }
 
-/// Lightweight lock-free commit-time lookup handle with zero back-references to routers/shards
-/// (prevents `Arc` reference cycles during `AgentNode::shutdown()`).
+/// Commit-time lookup over live bucket identity and the hydrated subscriber configuration.
+
 pub struct S3EventSubscriberLookupView {
-    snapshot: Arc<ArcSwap<RegistrySnapshot>>,
+    catalog: Weak<Catalog>,
+    controller_enabled: bool,
+    snapshot: Arc<ArcSwapOption<RegistrySnapshot>>,
 }
 
 impl S3EventSubscriberLookup for S3EventSubscriberLookupView {
-    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Option<Arc<str>> {
-        self.snapshot.load().subscribed_names.get(&dataset).cloned()
+    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Result<Option<Arc<str>>> {
+        let catalog = self.catalog.upgrade().ok_or_else(registry_unavailable)?;
+        let Some(bucket) = catalog.active_bucket_name(dataset) else {
+            return Ok(None);
+        };
+        let snapshot = self.snapshot.load();
+        let snapshot = snapshot.as_ref().ok_or_else(registry_unavailable)?;
+        let subscribed = self.controller_enabled
+            || snapshot.auto_rag_by_bucket.contains_key(bucket.as_ref())
+            || snapshot
+                .by_bucket
+                .get(bucket.as_ref())
+                .is_some_and(|config| {
+                    config.dataset == dataset && !config.function_rules.is_empty()
+                });
+        Ok(subscribed.then_some(bucket))
     }
+}
 
-    fn current_principal(&self) -> Option<String> {
-        contracts::shield::current_caller_principal()
-    }
+fn registry_unavailable() -> Error {
+    Error::ResourceExhausted("S3 subscriber registry is unavailable".into())
 }
 
 /// Lock-free cached view of live buckets with active S3 function or Auto-RAG subscribers.
@@ -72,7 +85,9 @@ pub struct S3EventSubscriberRegistry {
     catalog: Arc<Catalog>,
     tables: PlatformTableClient,
     auto_rag: Arc<AgentAutoRagRpc>,
-    snapshot: Arc<ArcSwap<RegistrySnapshot>>,
+    controller_enabled: bool,
+    refresh_lock: Mutex<()>,
+    snapshot: Arc<ArcSwapOption<RegistrySnapshot>>,
 }
 
 impl S3EventSubscriberRegistry {
@@ -80,12 +95,15 @@ impl S3EventSubscriberRegistry {
         catalog: Arc<Catalog>,
         tables: PlatformTableClient,
         auto_rag: Arc<AgentAutoRagRpc>,
+        controller_enabled: bool,
     ) -> Self {
         Self {
             catalog,
             tables,
             auto_rag,
-            snapshot: Arc::new(ArcSwap::from_pointee(RegistrySnapshot::default())),
+            controller_enabled,
+            refresh_lock: Mutex::new(()),
+            snapshot: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -93,6 +111,8 @@ impl S3EventSubscriberRegistry {
     /// `MetadataStore`.
     pub fn lookup_view(&self) -> Arc<dyn S3EventSubscriberLookup> {
         Arc::new(S3EventSubscriberLookupView {
+            catalog: Arc::downgrade(&self.catalog),
+            controller_enabled: self.controller_enabled,
             snapshot: Arc::clone(&self.snapshot),
         })
     }
@@ -100,11 +120,24 @@ impl S3EventSubscriberRegistry {
     /// Refresh the cached subscriber snapshot from `Catalog`, `_gamja.s3.notifications` (via
     /// O(1) `TablePort::get_item` per live bucket), and enabled Auto-RAG policies.
     pub fn refresh(&self) -> Result<()> {
+        let _guard = self.refresh_lock.lock();
+        match self.load_snapshot() {
+            Ok(snapshot) => {
+                self.snapshot.store(Some(Arc::new(snapshot)));
+                Ok(())
+            }
+            Err(err) => {
+                self.snapshot.store(None);
+                Err(err)
+            }
+        }
+    }
+
+    fn load_snapshot(&self) -> Result<RegistrySnapshot> {
         let buckets = self.catalog.containers(Kind::Bucket)?;
         let notif_table_id = self.tables.resolve_readonly(S3_NOTIFICATIONS_TABLE)?;
         let auto_rag_by_bucket = self.load_enabled_auto_rag_prefixes()?;
 
-        let mut subscribed_names = HashMap::new();
         let mut by_bucket = HashMap::with_capacity(buckets.len());
 
         for bucket in buckets {
@@ -126,22 +159,36 @@ impl S3EventSubscriberRegistry {
                 function_rules,
                 auto_rag_prefixes,
             };
-            if cfg.has_any_subscriber() {
-                subscribed_names.insert(dataset, bucket_name);
-            }
             by_bucket.insert(bucket.name, cfg);
         }
 
-        self.snapshot.store(Arc::new(RegistrySnapshot {
-            subscribed_names,
+        Ok(RegistrySnapshot {
+            auto_rag_by_bucket,
             by_bucket,
-        }));
-        Ok(())
+        })
     }
 
     /// Look up the current bucket metadata and subscriber config for `bucket`.
-    pub fn bucket_config(&self, bucket: &str) -> Option<BucketSubscriberConfig> {
-        self.snapshot.load().by_bucket.get(bucket).cloned()
+    pub fn bucket_config(&self, bucket: &str) -> Result<Option<BucketSubscriberConfig>> {
+        let snapshot = self.snapshot.load();
+        let snapshot = snapshot.as_ref().ok_or_else(registry_unavailable)?;
+        Ok(snapshot.by_bucket.get(bucket).cloned())
+    }
+
+    pub fn lease_live_bucket(
+        &self,
+        bucket: &str,
+        dataset: DatasetId,
+    ) -> Result<Option<Box<dyn Send + Sync>>> {
+        match self.catalog.bucket(bucket) {
+            Ok(live_dataset) if live_dataset == dataset => match self.catalog.enter(dataset) {
+                Ok(lease) => Ok(Some(lease)),
+                Err(Error::NotFound) => Ok(None),
+                Err(err) => Err(err),
+            },
+            Ok(_) | Err(Error::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn load_bucket_function_rules(
@@ -163,22 +210,15 @@ impl S3EventSubscriberRegistry {
             return Ok(Vec::new());
         };
         let Some(AttributeValue::S(json)) = item.get("config_json") else {
-            return Ok(Vec::new());
+            return Err(Error::corruption(
+                "S3 notification row has no configuration",
+            ));
         };
-        match serde_json::from_str::<BucketNotificationConfig>(json) {
-            Ok(cfg) => Ok(cfg.function_configurations),
-            Err(err) => {
-                model::log::warn(
-                    "gamja-agent",
-                    "ignoring corrupted bucket notification JSON in subscriber registry",
-                    &[
-                        model::log::Field::str("bucket", bucket),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
-                Ok(Vec::new())
-            }
-        }
+        serde_json::from_str::<BucketNotificationConfig>(json)
+            .map(|cfg| cfg.function_configurations)
+            .map_err(|err| {
+                Error::corruption(format!("invalid S3 notification configuration: {err}"))
+            })
     }
 
     fn load_enabled_auto_rag_prefixes(&self) -> Result<HashMap<String, Vec<String>>> {

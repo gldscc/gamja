@@ -182,7 +182,8 @@ impl NamespacePublication for MetadataStore {
                             &tx,
                             &committed.object,
                             &request.application_metadata,
-                            contracts::s3_events::ObjectCreatedKind::Put,
+                            contracts::s3_events::publication_kind()
+                                .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put),
                         )?
                     } else {
                         None

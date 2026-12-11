@@ -97,16 +97,19 @@ pub(super) fn init_data_services(
     let platform_tables =
         contracts::table::PlatformTableClient::from_unified(Arc::clone(&table_router));
     let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
+    let controller_enabled = storage
+        .bootstrap_handle
+        .as_ref()
+        .and_then(|handle| handle.controller())
+        .is_some();
     let s3_event_registry = Arc::new(S3EventSubscriberRegistry::new(
         catalog.clone(),
         platform_tables.clone(),
         Arc::clone(&autorag_rpc),
+        controller_enabled,
     ));
-    let _ = s3_event_registry.refresh();
-    let subscriber_lookup = s3_event_registry.lookup_view();
-    for shard in router.shards().iter() {
-        shard.attach_s3_event_subscribers(Arc::clone(&subscriber_lookup));
-    }
+    s3_event_registry.refresh()?;
+    router.attach_s3_event_subscribers(s3_event_registry.lookup_view())?;
     let reg_on_notif = Arc::downgrade(&s3_event_registry);
     table_router.attach_s3_notifications_hook(Arc::new(move || {
         if let Some(reg) = reg_on_notif.upgrade() {
@@ -568,6 +571,11 @@ pub(super) fn init_replication_and_shield(
         Arc::clone(&auto_rag_rpc),
         lazy_authority,
         http_invoker,
+        storage
+            .bootstrap_handle
+            .as_ref()
+            .and_then(|handle| handle.controller())
+            .cloned(),
     ));
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 

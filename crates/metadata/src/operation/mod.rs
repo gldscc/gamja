@@ -164,7 +164,8 @@ impl MetadataStore {
                     &transaction,
                     &committed.object,
                     metadata,
-                    contracts::s3_events::ObjectCreatedKind::Put,
+                    contracts::s3_events::publication_kind()
+                        .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put),
                 )?
             } else {
                 None

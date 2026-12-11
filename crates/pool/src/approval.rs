@@ -204,9 +204,9 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         files.push((dataset, pool.filesystem_for_checkpoint(dataset)?));
                     }
                 }
-                Ok((files, memory))
+                Ok((files, memory, std::cell::RefCell::new(Vec::new())))
             },
-            |(files, _memory), tx, payload, record, decision| {
+            |(files, _memory, event_guards), tx, payload, record, decision| {
                 if !payload.belongs_to(&pool.store) {
                     return Err(Error::Conflict(
                         "approval checkpoint belongs to another Pool".into(),
@@ -225,7 +225,14 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         })?;
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
-                    object_approval::checkpoint(tx, pool, payload, record, decision)
+                    object_approval::checkpoint(
+                        tx,
+                        pool,
+                        payload,
+                        record,
+                        decision,
+                        &mut event_guards.borrow_mut(),
+                    )
                 } else if table_kv::matches(&decision) {
                     table_kv::checkpoint(tx, &pool.store, payload, record, decision)
                 } else if contracts::replication::is_shard_route(decision.mutation) {

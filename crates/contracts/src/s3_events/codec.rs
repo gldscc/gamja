@@ -3,19 +3,20 @@
 
 use super::{ObjectCreatedKind, ObjectRemovedKind, S3ObjectEvent, S3ObjectEventKind};
 use model::{
-    Error, Result,
+    DatasetId, Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
-const CODEC_VERSION: u16 = 1;
+const CODEC_VERSION: u16 = 2;
 const LABEL: &str = "S3ObjectEvent";
 const MAX_BUCKET_BYTES: usize = 256;
 const MAX_KEY_BYTES: usize = 4096;
 const MAX_VERSION_ID_BYTES: usize = 256;
 const MAX_ETAG_BYTES: usize = 256;
+pub const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 const MAX_PRINCIPAL_BYTES: usize = 512;
 
-fn event_kind_to_tag(kind: S3ObjectEventKind) -> u8 {
+pub(super) fn event_kind_to_tag(kind: S3ObjectEventKind) -> u8 {
     match kind {
         S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put) => 1,
         S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Copy) => 2,
@@ -25,7 +26,7 @@ fn event_kind_to_tag(kind: S3ObjectEventKind) -> u8 {
     }
 }
 
-fn tag_to_event_kind(tag: u8) -> Result<S3ObjectEventKind> {
+pub(super) fn tag_to_event_kind(tag: u8) -> Result<S3ObjectEventKind> {
     match tag {
         1 => Ok(S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put)),
         2 => Ok(S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Copy)),
@@ -88,6 +89,7 @@ pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
         hint,
         |w| {
             w.write_u64(event.seq, Endian::Big);
+            w.write_u64(event.dataset.0, Endian::Big);
             w.write_str_u16(&event.bucket, MAX_BUCKET_BYTES, "bucket", Endian::Big)?;
             w.write_str_u16(&event.key, MAX_KEY_BYTES, "key", Endian::Big)?;
             write_opt_str(
@@ -97,6 +99,12 @@ pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
                 "version_id",
             )?;
             write_opt_str(w, event.etag.as_deref(), MAX_ETAG_BYTES, "etag")?;
+            write_opt_str(
+                w,
+                event.content_type.as_deref(),
+                MAX_CONTENT_TYPE_BYTES,
+                "content_type",
+            )?;
             w.write_u64(event.size, Endian::Big);
             w.write_u8(event_kind_to_tag(event.event));
             w.write_str_u16(
@@ -121,6 +129,7 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
         LABEL,
     )?;
     let seq = r.read_u64(Endian::Big)?;
+    let dataset = DatasetId(r.read_u64(Endian::Big)?);
     let bucket = r.read_str_u16(MAX_BUCKET_BYTES, "bucket", Endian::Big)?;
     if bucket.is_empty() {
         return Err(Error::corruption("empty S3ObjectEvent bucket"));
@@ -131,6 +140,7 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
     }
     let version_id = read_opt_str(&mut r, MAX_VERSION_ID_BYTES, "version_id")?;
     let etag = read_opt_str(&mut r, MAX_ETAG_BYTES, "etag")?;
+    let content_type = read_opt_str(&mut r, MAX_CONTENT_TYPE_BYTES, "content_type")?;
     let size = r.read_u64(Endian::Big)?;
     let event = tag_to_event_kind(r.read_u8()?)?;
     let principal = r.read_str_u16(MAX_PRINCIPAL_BYTES, "principal", Endian::Big)?;
@@ -138,10 +148,12 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
     r.finish()?;
     Ok(S3ObjectEvent {
         seq,
+        dataset,
         bucket: bucket.to_owned(),
         key: key.to_owned(),
         version_id,
         etag,
+        content_type,
         size,
         event,
         principal: principal.to_owned(),
@@ -159,10 +171,12 @@ mod tests {
         let samples = [
             S3ObjectEvent {
                 seq: 1,
+                dataset: DatasetId(7),
                 bucket: "photos".into(),
                 key: "in/cat.jpg".into(),
                 version_id: None,
                 etag: Some("d41d8cd98f00b204e9800998ecf8427e".into()),
+                content_type: None,
                 size: 12_345,
                 event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put),
                 principal: "static:AKIA0000000000000001".into(),
@@ -170,10 +184,12 @@ mod tests {
             },
             S3ObjectEvent {
                 seq: 2,
+                dataset: DatasetId(7),
                 bucket: "archive".into(),
                 key: "reports/2026/q4.pdf".into(),
                 version_id: Some("v-42".into()),
                 etag: None,
+                content_type: None,
                 size: 0,
                 event: S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::Delete),
                 principal: "gamja:s3".into(),
@@ -181,10 +197,12 @@ mod tests {
             },
             S3ObjectEvent {
                 seq: u64::MAX,
+                dataset: DatasetId(7),
                 bucket: "ml-bucket".into(),
                 key: "nested/multi/part.bin".into(),
                 version_id: Some("v-99".into()),
                 etag: Some("abc123-4".into()),
+                content_type: None,
                 size: 5_000_000,
                 event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::CompleteMultipartUpload),
                 principal: "arn:gamja:iam::team-a:role/uploader".into(),
@@ -192,10 +210,12 @@ mod tests {
             },
             S3ObjectEvent {
                 seq: 4,
+                dataset: DatasetId(7),
                 bucket: "copy-bucket".into(),
                 key: "dst/item.txt".into(),
                 version_id: None,
                 etag: Some("deadbeef".into()),
+                content_type: None,
                 size: 77,
                 event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Copy),
                 principal: "gamja:s3".into(),
@@ -203,10 +223,12 @@ mod tests {
             },
             S3ObjectEvent {
                 seq: 5,
+                dataset: DatasetId(7),
                 bucket: "versioned".into(),
                 key: "gone.txt".into(),
                 version_id: Some("dm-1".into()),
                 etag: None,
+                content_type: None,
                 size: 0,
                 event: S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::DeleteMarkerCreated),
                 principal: "gamja:s3".into(),

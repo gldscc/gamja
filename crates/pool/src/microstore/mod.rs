@@ -25,7 +25,9 @@ use crate::{
     approval::{Owner, Runtime},
 };
 use arc_swap::ArcSwap;
-use contracts::{replication::ReplicaId, storage::KvDurabilityPort};
+use contracts::{
+    replication::ReplicaId, s3_events::S3EventSubscriberLookup, storage::KvDurabilityPort,
+};
 use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
 use provision::{OpenDiskMode, open_disk_shards};
@@ -37,7 +39,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -270,6 +272,7 @@ pub struct MicroStoreRouter {
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
     add_lock: Mutex<()>,
+    s3_event_subscribers: OnceLock<Arc<dyn S3EventSubscriberLookup>>,
 }
 
 impl MicroStoreRouter {
@@ -338,6 +341,7 @@ impl MicroStoreRouter {
             route_lock: Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             add_lock: Mutex::new(()),
+            s3_event_subscribers: OnceLock::new(),
         })
     }
 
@@ -447,6 +451,7 @@ impl MicroStoreRouter {
             route_lock: Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             add_lock: Mutex::new(()),
+            s3_event_subscribers: OnceLock::new(),
         })
     }
 
@@ -516,8 +521,37 @@ impl MicroStoreRouter {
             .map_err(|_| Error::OutcomeUnknown("micro-store route lock poisoned".into()))
     }
 
+    /// Install the hydrated lookup on every current and future shard before exposing it.
+    pub fn attach_s3_event_subscribers(
+        &self,
+        lookup: Arc<dyn S3EventSubscriberLookup>,
+    ) -> Result<()> {
+        let _add_guard = self
+            .add_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("micro-store add_disk lock poisoned".into()))?;
+        self.s3_event_subscribers
+            .set(Arc::clone(&lookup))
+            .map_err(|_| {
+                Error::conflict("micro-store S3 subscriber lookup is already installed")
+            })?;
+        for shard in &self.topology.load().shards {
+            shard.attach_s3_event_subscribers(Arc::clone(&lookup));
+        }
+        Ok(())
+    }
+
     /// Dynamically attach a new physical disk live without shutting down or blocking existing shards.
     pub fn add_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
+        self.add_disk_prepared(disk, |_| Ok(()))
+    }
+
+    /// Prepare node services for the new shard indices before making those shards routable.
+    pub fn add_disk_prepared(
+        &self,
+        disk: DiskSpec,
+        prepare: impl FnOnce(std::ops::Range<usize>) -> Result<()>,
+    ) -> Result<Vec<u32>> {
         validate_disk_spec(&disk)?;
         let _add_guard = self
             .add_lock
@@ -548,6 +582,11 @@ impl MicroStoreRouter {
         .into_iter()
         .map(Arc::new)
         .collect();
+        if let Some(lookup) = self.s3_event_subscribers.get() {
+            for shard in &new_shards {
+                shard.attach_s3_event_subscribers(Arc::clone(lookup));
+            }
+        }
         let added_ids: Vec<u32> = new_shards.iter().map(|s| s.shard_id).collect();
         let primary_rt = self.primary_shard().owner.runtime().clone();
         if let Some(coord) = primary_rt.quorum() {
@@ -576,9 +615,12 @@ impl MicroStoreRouter {
         let mut updated = (**current).clone();
         updated.dataset_routes.extend(discovered.datasets);
         updated.key_routes.extend(discovered.keys);
+        let first = updated.shards.len();
+        let mut disks = self.lock_disks()?;
+        prepare(first..first + new_shards.len())?;
         updated.shards.extend(new_shards);
 
-        self.lock_disks()?.insert(disk_id);
+        disks.insert(disk_id);
         self.topology.store(Arc::new(updated));
         self.next_shard_id
             .store(candidate_next_id, Ordering::Release);

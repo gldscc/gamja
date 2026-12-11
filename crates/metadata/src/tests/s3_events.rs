@@ -24,8 +24,8 @@ impl StaticSubscribers {
 }
 
 impl S3EventSubscriberLookup for StaticSubscribers {
-    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Option<Arc<str>> {
-        self.buckets.get(&dataset).cloned()
+    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Result<Option<Arc<str>>> {
+        Ok(self.buckets.get(&dataset).cloned())
     }
 
     fn current_principal(&self) -> Option<String> {

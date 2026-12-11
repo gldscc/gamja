@@ -35,6 +35,10 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+base64.workspace = true
+md-5.workspace = true
+s3 = { path = "../../crates/s3" }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 tempfile.workspace = true

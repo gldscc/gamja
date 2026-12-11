@@ -27,14 +27,34 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionInvocation {
     pub function_arn: String,
-    pub source_bucket_arn: String,
-    pub source_namespace: String,
+    source_bucket_arn: String,
+    source_namespace: String,
     pub payload_json: String,
+}
+
+impl FunctionInvocation {
+    pub(super) fn from_verified(
+        function_arn: String,
+        owner: &VerifiedBucketOwner,
+        payload_json: String,
+    ) -> Self {
+        Self {
+            function_arn,
+            source_bucket_arn: contracts::authz::Arn::s3_bucket(&owner.bucket).to_gamja_arn(),
+            source_namespace: owner.owner_namespace.clone(),
+            payload_json,
+        }
+    }
+
+    pub fn source_bucket_arn(&self) -> &str {
+        &self.source_bucket_arn
+    }
 }
 
 /// Verified live bucket ownership and generation binding for S3 -> Function trigger dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedBucketOwner {
+pub(super) struct VerifiedBucketOwner {
+    bucket: String,
     pub owner_namespace: String,
     pub bucket_generation: String,
 }
@@ -73,7 +93,7 @@ impl LazyReadonlyAuthority {
     }
 
     /// Return the cached read-only `Authority`, opening it once `_gamja.auth.sessions` exists.
-    pub fn get_if_initialized(&self) -> Result<Option<Arc<Authority>>> {
+    fn get_if_initialized(&self) -> Result<Option<Arc<Authority>>> {
         if let Some(auth) = self.cached.load_full() {
             return Ok(Some(auth));
         }
@@ -101,17 +121,12 @@ impl LazyReadonlyAuthority {
     }
 
     /// Resolve verified bucket owner namespace and generation binding matching `crates/s3` semantics.
-    pub fn resolve_verified_bucket(
+    pub(super) fn resolve_verified_bucket(
         &self,
         bucket: &str,
         live_id: &str,
     ) -> Result<VerifiedBucketOwner> {
-        let Some(authority) = self.get_if_initialized()? else {
-            return Ok(VerifiedBucketOwner {
-                owner_namespace: "root".to_owned(),
-                bucket_generation: live_id.to_owned(),
-            });
-        };
+        let authority = self.get_if_initialized()?.ok_or(Error::Unauthorized)?;
         let rec = authority
             .authorizer()
             .store()
@@ -121,6 +136,7 @@ impl LazyReadonlyAuthority {
             return Err(Error::Unauthorized);
         }
         Ok(VerifiedBucketOwner {
+            bucket: bucket.to_owned(),
             owner_namespace: rec.owner_namespace,
             bucket_generation: format!("{live_id}:{}", rec.generation),
         })

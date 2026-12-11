@@ -12,18 +12,17 @@ use super::{
 use crate::table_runtime::AgentAutoRagRpc;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
-    authz::Arn,
     s3_events::{
         EventRequestContext, FunctionS3EventInput, S3_EVENT_DISPATCH_BATCH_MAX,
         S3_EVENT_KEY_PREFIX, S3_EVENT_RETENTION_MS, S3_EVENT_SUBSCRIBER_AUTO_RAG,
-        S3_EVENT_SUBSCRIBER_FUNCTION, S3ObjectEvent, build_function_s3_event_record_json_from,
-        decode_s3_event_cursor_value, decode_s3_event_key, decode_s3_object_event,
-        encode_s3_event_cursor_key, encode_s3_event_cursor_value, encode_s3_event_key,
-        function_rule_matches,
+        S3_EVENT_SUBSCRIBER_CONTROLLER, S3_EVENT_SUBSCRIBER_FUNCTION, S3_EVENT_SUBSCRIBERS,
+        S3ObjectEvent, build_function_s3_event_record_json_from, decode_s3_event_cursor_value,
+        decode_s3_event_key, decode_s3_object_event, encode_s3_event_cursor_key,
+        encode_s3_event_cursor_value, encode_s3_event_key, function_rule_matches,
     },
     storage::KvBatchOp,
 };
-use gateway_kit::TaskSupervisor;
+use gateway_kit::{SupervisedWorker, TaskSupervisor};
 use model::{
     DatasetId, Error, Result,
     time::{Clock, SystemClock},
@@ -55,7 +54,6 @@ pub struct ShardDispatchReport {
 enum DeliveryOutcome {
     Delivered,
     Skipped,
-    Backpressured,
 }
 
 #[derive(Default)]
@@ -74,9 +72,10 @@ pub struct S3EventDispatcherRuntime {
     authority: Arc<LazyReadonlyAuthority>,
     function_invoker: ArcSwapOption<Arc<dyn FunctionEventInvoker>>,
     http_invoker: Option<Arc<HttpFunctionEventInvoker>>,
+    controller: Option<transport::ControllerClient>,
     metrics: Arc<S3EventDispatcherMetrics>,
     clock: ArcSwap<Arc<dyn Clock>>,
-    shard_locks: Vec<Mutex<()>>,
+    shard_locks: Mutex<Vec<Arc<Mutex<()>>>>,
 }
 
 impl S3EventDispatcherRuntime {
@@ -86,6 +85,7 @@ impl S3EventDispatcherRuntime {
         auto_rag_rpc: Arc<AgentAutoRagRpc>,
         authority: Arc<LazyReadonlyAuthority>,
         http_invoker: Option<Arc<HttpFunctionEventInvoker>>,
+        controller: Option<transport::ControllerClient>,
     ) -> Self {
         let function_invoker = ArcSwapOption::empty();
         if let Some(ref inv) = http_invoker {
@@ -93,7 +93,7 @@ impl S3EventDispatcherRuntime {
             function_invoker.store(Some(Arc::new(dyn_inv)));
         }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let shard_locks = (0..router.shards().len()).map(|_| Mutex::new(())).collect();
+        let shard_locks = Mutex::new(Vec::new());
         Self {
             router,
             registry,
@@ -101,6 +101,7 @@ impl S3EventDispatcherRuntime {
             authority,
             function_invoker,
             http_invoker,
+            controller,
             metrics: Arc::new(S3EventDispatcherMetrics::default()),
             clock: ArcSwap::from_pointee(clock),
             shard_locks,
@@ -142,33 +143,43 @@ impl S3EventDispatcherRuntime {
             Ok(())
         })?;
 
-        let shard_count = self.router.shards().len();
-        for shard_idx in 0..shard_count {
-            let rt = Arc::clone(self);
-            workers.spawn(format!("gamja-s3-evt-{shard_idx}"), move |signal| {
-                while !signal.is_stopped() {
-                    match rt.dispatch_shard_once(shard_idx) {
-                        Ok(report) if report.more_work => continue,
-                        Ok(_) => {
-                            let _ = signal.wait_timeout(IDLE_POLL_INTERVAL);
-                        }
-                        Err(err) => {
-                            model::log::warn(
-                                "gamja-agent",
-                                "s3 object-event shard dispatcher tick failed",
-                                &[
-                                    model::log::Field::usize("shard", shard_idx),
-                                    model::log::Field::display("error", &err),
-                                ],
-                            );
-                            let _ = signal.wait_timeout(IDLE_POLL_INTERVAL);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+        self.spawn_shard_workers(workers, 0..self.router.shards().len())
+    }
+
+    pub(crate) fn spawn_shard_workers(
+        self: &Arc<Self>,
+        supervisor: &TaskSupervisor,
+        indices: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let workers = indices
+            .map(|index| self.shard_worker(index))
+            .collect::<Result<Vec<_>>>()?;
+        for worker in workers {
+            supervisor.register(worker);
         }
         Ok(())
+    }
+
+    fn shard_worker(self: &Arc<Self>, shard_idx: usize) -> Result<SupervisedWorker> {
+        let rt = Arc::clone(self);
+        SupervisedWorker::spawn(format!("gamja-s3-evt-{shard_idx}"), move |signal| {
+            while !signal.is_stopped() {
+                match rt.dispatch_shard_once(shard_idx) {
+                    Ok(report) if report.more_work => continue,
+                    Ok(_) => {}
+                    Err(err) => model::log::warn(
+                        "gamja-agent",
+                        "s3 object-event shard dispatcher tick failed",
+                        &[
+                            model::log::Field::usize("shard", shard_idx),
+                            model::log::Field::display("error", &err),
+                        ],
+                    ),
+                }
+                let _ = signal.wait_timeout(IDLE_POLL_INTERVAL);
+            }
+            Ok(())
+        })
     }
 
     /// Drain all currently ready events across every healthy Primary shard until idle (tests).
@@ -193,18 +204,23 @@ impl S3EventDispatcherRuntime {
 
     /// Execute one bounded dispatch + cursor-commit + prune pass on `shard_idx`.
     pub fn dispatch_shard_once(&self, shard_idx: usize) -> Result<ShardDispatchReport> {
-        let Some(lock) = self.shard_locks.get(shard_idx) else {
-            return Ok(ShardDispatchReport::default());
-        };
-        let _shard_guard = lock.lock();
         let shards = self.router.shards();
         let Some(shard) = shards.get(shard_idx) else {
             return Ok(ShardDispatchReport::default());
         };
+        let lock = {
+            let mut locks = self.shard_locks.lock();
+            if locks.len() <= shard_idx {
+                locks.resize_with(shard_idx + 1, || Arc::new(Mutex::new(())));
+            }
+            Arc::clone(&locks[shard_idx])
+        };
+        let _shard_guard = lock.lock();
         if shard.is_fenced() || shard.is_draining() || shard.runtime().is_follower() {
             return Ok(ShardDispatchReport::default());
         }
 
+        shard.runtime().require_healthy()?;
         // CRITICAL: sample `safe_upper_bound()` BEFORE `snapshot()` so no in-flight commit with
         // `seq < safe_upper` can become visible after a cursor advances past it.
         let safe_upper = shard.s3_event_sequencer().safe_upper_bound();
@@ -213,38 +229,26 @@ impl S3EventDispatcherRuntime {
             return Ok(ShardDispatchReport::default());
         }
 
-        let cursor_fn = read_cursor(&snap, S3_EVENT_SUBSCRIBER_FUNCTION)?;
-        let cursor_rag = read_cursor(&snap, S3_EVENT_SUBSCRIBER_AUTO_RAG)?;
         let now_ms = self.clock.load().now_ms();
-
-        let fn_adv = self.advance_subscriber(
-            &snap,
-            cursor_fn,
-            safe_upper,
-            now_ms,
-            S3_EVENT_SUBSCRIBER_FUNCTION,
-        )?;
-        let rag_adv = self.advance_subscriber(
-            &snap,
-            cursor_rag,
-            safe_upper,
-            now_ms,
-            S3_EVENT_SUBSCRIBER_AUTO_RAG,
-        )?;
-
-        let min_cursor = fn_adv.new_cursor.min(rag_adv.new_cursor);
-        let (prune_keys, more_to_prune) = collect_prunable_keys(&snap, min_cursor)?;
-
-        let cursor_fn_changed = fn_adv.new_cursor > cursor_fn;
-        let cursor_rag_changed = rag_adv.new_cursor > cursor_rag;
-        if cursor_fn_changed || cursor_rag_changed || !prune_keys.is_empty() {
-            commit_cursors_and_prunes(
-                shard,
-                cursor_fn_changed.then_some(fn_adv.new_cursor),
-                cursor_rag_changed.then_some(rag_adv.new_cursor),
-                &prune_keys,
-            )?;
+        let mut advances = Vec::with_capacity(S3_EVENT_SUBSCRIBERS.len());
+        let mut updates = Vec::with_capacity(S3_EVENT_SUBSCRIBERS.len());
+        for subscriber in S3_EVENT_SUBSCRIBERS {
+            let cursor = read_cursor(&snap, subscriber)?;
+            let advance = self.advance_subscriber(&snap, cursor, safe_upper, now_ms, subscriber)?;
+            if advance.new_cursor > cursor {
+                updates.push((*subscriber, advance.new_cursor));
+            }
+            advances.push(advance);
         }
+        let min_cursor = advances
+            .iter()
+            .map(|advance| advance.new_cursor)
+            .min()
+            .unwrap_or(0);
+        let (prune_keys, more_to_prune) = collect_prunable_keys(&snap, min_cursor)?;
+        commit_cursors_and_prunes(shard, &updates, &prune_keys)?;
+        let fn_adv = &advances[0];
+        let rag_adv = &advances[1];
 
         if fn_adv.dispatched > 0 {
             self.metrics
@@ -278,7 +282,7 @@ impl S3EventDispatcherRuntime {
             expired_function: fn_adv.expired,
             expired_auto_rag: rag_adv.expired,
             pruned: prune_keys.len(),
-            more_work: fn_adv.hit_batch_cap || rag_adv.hit_batch_cap || more_to_prune,
+            more_work: advances.iter().any(|adv| adv.hit_batch_cap) || more_to_prune,
         })
     }
 
@@ -315,11 +319,7 @@ impl S3EventDispatcherRuntime {
                 adv.new_cursor = seq;
                 continue;
             }
-            let delivered = match subscriber {
-                S3_EVENT_SUBSCRIBER_FUNCTION => self.deliver_function_event(seq, &event),
-                S3_EVENT_SUBSCRIBER_AUTO_RAG => self.deliver_auto_rag_event(seq, &event),
-                _ => Ok(DeliveryOutcome::Skipped),
-            };
+            let delivered = self.deliver(subscriber, seq, &event);
             match delivered {
                 Ok(DeliveryOutcome::Delivered) => {
                     adv.dispatched += 1;
@@ -327,11 +327,6 @@ impl S3EventDispatcherRuntime {
                 }
                 Ok(DeliveryOutcome::Skipped) => {
                     adv.new_cursor = seq;
-                }
-                Ok(DeliveryOutcome::Backpressured) => {
-                    // Subscriber backpressured (e.g. Auto-RAG queue full): keep cursor unadvanced.
-                    processed_all = false;
-                    break;
                 }
                 Err(err) => {
                     match subscriber {
@@ -361,8 +356,34 @@ impl S3EventDispatcherRuntime {
         Ok(adv)
     }
 
+    fn deliver(
+        &self,
+        subscriber: &str,
+        seq: u64,
+        event: &S3ObjectEvent,
+    ) -> Result<DeliveryOutcome> {
+        let Some(_lease) = self
+            .registry
+            .lease_live_bucket(&event.bucket, event.dataset)?
+        else {
+            return Ok(DeliveryOutcome::Skipped);
+        };
+        match subscriber {
+            S3_EVENT_SUBSCRIBER_FUNCTION => self.deliver_function_event(seq, event),
+            S3_EVENT_SUBSCRIBER_AUTO_RAG => self.deliver_auto_rag_event(event),
+            S3_EVENT_SUBSCRIBER_CONTROLLER => {
+                let Some(controller) = &self.controller else {
+                    return Ok(DeliveryOutcome::Skipped);
+                };
+                controller.ingest_outbox_event(&event.to_cloud_event()?)?;
+                Ok(DeliveryOutcome::Delivered)
+            }
+            _ => Err(Error::corruption("unknown S3 outbox subscriber")),
+        }
+    }
+
     fn deliver_function_event(&self, seq: u64, event: &S3ObjectEvent) -> Result<DeliveryOutcome> {
-        let Some(cfg) = self.lookup_bucket_config(&event.bucket) else {
+        let Some(cfg) = self.lookup_bucket_config(event)? else {
             return Ok(DeliveryOutcome::Skipped);
         };
         if cfg.function_rules.is_empty() {
@@ -392,7 +413,6 @@ impl S3EventDispatcherRuntime {
         let invoker = self.function_invoker.load_full().ok_or_else(|| {
             Error::Conflict("s3_function_endpoint is not configured on this agent".into())
         })?;
-        let bucket_arn = Arn::s3_bucket(&cfg.bucket_name).to_gamja_arn();
         let ctx = EventRequestContext::generated(
             event.principal.clone(),
             String::new(),
@@ -419,37 +439,41 @@ impl S3EventDispatcherRuntime {
                 at_ms: event.at_ms,
                 seq,
             });
-            invoker.invoke(FunctionInvocation {
-                function_arn: rule.function_arn.clone(),
-                source_bucket_arn: bucket_arn.clone(),
-                source_namespace: verified.owner_namespace.clone(),
+            invoker.invoke(FunctionInvocation::from_verified(
+                rule.function_arn.clone(),
+                &verified,
                 payload_json,
-            })?;
+            ))?;
         }
         Ok(DeliveryOutcome::Delivered)
     }
 
-    fn deliver_auto_rag_event(&self, _seq: u64, event: &S3ObjectEvent) -> Result<DeliveryOutcome> {
-        let Some(cfg) = self.lookup_bucket_config(&event.bucket) else {
+    fn deliver_auto_rag_event(&self, event: &S3ObjectEvent) -> Result<DeliveryOutcome> {
+        let Some(cfg) = self.lookup_bucket_config(event)? else {
             return Ok(DeliveryOutcome::Skipped);
         };
         if !cfg.matches_auto_rag_key(&event.key) {
             return Ok(DeliveryOutcome::Skipped);
         }
-        let cloud_event = event.to_cloud_event(Some(cfg.dataset))?;
-        if self.auto_rag_rpc.enqueue_outbox_event(cloud_event)? {
-            Ok(DeliveryOutcome::Delivered)
-        } else {
-            Ok(DeliveryOutcome::Backpressured)
-        }
+        self.auto_rag_rpc
+            .process_outbox_event(event.to_cloud_event()?)?;
+        Ok(DeliveryOutcome::Delivered)
     }
 
-    fn lookup_bucket_config(&self, bucket: &str) -> Option<BucketSubscriberConfig> {
-        if let Some(cfg) = self.registry.bucket_config(bucket) {
-            return Some(cfg);
+    fn lookup_bucket_config(
+        &self,
+        event: &S3ObjectEvent,
+    ) -> Result<Option<BucketSubscriberConfig>> {
+        match self.registry.bucket_config(&event.bucket)? {
+            Some(config) if config.dataset == event.dataset => Ok(Some(config)),
+            _ => {
+                self.registry.refresh()?;
+                Ok(self
+                    .registry
+                    .bucket_config(&event.bucket)?
+                    .filter(|cfg| cfg.dataset == event.dataset))
+            }
         }
-        let _ = self.registry.refresh();
-        self.registry.bucket_config(bucket)
     }
 }
 
@@ -506,21 +530,21 @@ fn collect_prunable_keys(snap: &Snapshot, min_cursor: u64) -> Result<(Vec<Vec<u8
 
 fn commit_cursors_and_prunes(
     shard: &MicroStoreShard,
-    cursor_fn: Option<u64>,
-    cursor_rag: Option<u64>,
+    cursors: &[(&str, u64)],
     prune_keys: &[Vec<u8>],
 ) -> Result<()> {
-    let fn_key = encode_s3_event_cursor_key(S3_EVENT_SUBSCRIBER_FUNCTION);
-    let rag_key = encode_s3_event_cursor_key(S3_EVENT_SUBSCRIBER_AUTO_RAG);
-    let fn_val = cursor_fn.map(encode_s3_event_cursor_value);
-    let rag_val = cursor_rag.map(encode_s3_event_cursor_value);
-
-    let mut ops = Vec::with_capacity(prune_keys.len() + 2);
-    if let Some(ref bytes) = fn_val {
-        ops.push(KvBatchOp::Put(&fn_key, bytes));
-    }
-    if let Some(ref bytes) = rag_val {
-        ops.push(KvBatchOp::Put(&rag_key, bytes));
+    let cursor_rows: Vec<_> = cursors
+        .iter()
+        .map(|(subscriber, seq)| {
+            (
+                encode_s3_event_cursor_key(subscriber),
+                encode_s3_event_cursor_value(*seq),
+            )
+        })
+        .collect();
+    let mut ops = Vec::with_capacity(prune_keys.len() + cursor_rows.len());
+    for (key, value) in &cursor_rows {
+        ops.push(KvBatchOp::Put(key, value));
     }
     for key in prune_keys {
         ops.push(KvBatchOp::Delete(key));

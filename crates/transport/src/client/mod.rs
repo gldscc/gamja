@@ -282,6 +282,12 @@ impl Connection {
         {
             headers.insert(contracts::headers::PRINCIPAL, val);
         }
+        if let Some(kind) = contracts::s3_events::publication_kind() {
+            headers.insert(
+                contracts::headers::S3_PUBLICATION_KIND,
+                HeaderValue::from_static(kind.wire_name()),
+            );
+        }
         Ok(headers)
     }
 

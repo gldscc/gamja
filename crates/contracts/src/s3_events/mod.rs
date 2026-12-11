@@ -16,7 +16,7 @@ pub use notification::{
 use crate::branch::BRANCH_ENVELOPE_PREFIX;
 use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, sync::Arc};
 
 pub use crate::storage::{S3_EVENT_CURSOR_PREFIX, S3_EVENT_KEY_PREFIX};
 
@@ -26,9 +26,15 @@ pub const S3_EVENT_SUBSCRIBER_FUNCTION: &str = "function-trigger";
 /// Canonical per-shard dispatcher subscriber ID for S3 -> Auto-RAG ingestion.
 pub const S3_EVENT_SUBSCRIBER_AUTO_RAG: &str = "auto-rag";
 
+/// Subscriber for the Controller outbox used by webhook and SSE consumers.
+pub const S3_EVENT_SUBSCRIBER_CONTROLLER: &str = "controller";
+
 /// Canonical list of all per-shard S3 object-event dispatcher subscribers.
-pub const S3_EVENT_SUBSCRIBERS: &[&str] =
-    &[S3_EVENT_SUBSCRIBER_FUNCTION, S3_EVENT_SUBSCRIBER_AUTO_RAG];
+pub const S3_EVENT_SUBSCRIBERS: &[&str] = &[
+    S3_EVENT_SUBSCRIBER_FUNCTION,
+    S3_EVENT_SUBSCRIBER_AUTO_RAG,
+    S3_EVENT_SUBSCRIBER_CONTROLLER,
+];
 
 /// Maximum number of outbox events scanned and dispatched per batch per shard.
 pub const S3_EVENT_DISPATCH_BATCH_MAX: usize = 256;
@@ -45,6 +51,59 @@ pub enum ObjectCreatedKind {
     Put,
     Copy,
     CompleteMultipartUpload,
+}
+
+impl ObjectCreatedKind {
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Put => "put",
+            Self::Copy => "copy",
+            Self::CompleteMultipartUpload => "complete-multipart-upload",
+        }
+    }
+
+    pub fn from_wire_name(value: &str) -> Result<Self> {
+        match value {
+            "put" => Ok(Self::Put),
+            "copy" => Ok(Self::Copy),
+            "complete-multipart-upload" => Ok(Self::CompleteMultipartUpload),
+            _ => Err(Error::InvalidArgument("invalid S3 publication kind".into())),
+        }
+    }
+
+    pub fn tag(self) -> u8 {
+        codec::event_kind_to_tag(S3ObjectEventKind::ObjectCreated(self))
+    }
+
+    pub fn from_tag(tag: u8) -> Result<Self> {
+        match codec::tag_to_event_kind(tag)? {
+            S3ObjectEventKind::ObjectCreated(kind) => Ok(kind),
+            S3ObjectEventKind::ObjectRemoved(_) => {
+                Err(Error::corruption("expected S3 creation kind"))
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PUBLICATION_KIND: Cell<Option<ObjectCreatedKind>> = const { Cell::new(None) };
+}
+
+/// Capture the S3 operation at a trusted object publication boundary.
+pub fn publication_kind() -> Option<ObjectCreatedKind> {
+    PUBLICATION_KIND.get()
+}
+
+/// Carry the protocol's operation through synchronous object service delegation.
+pub fn with_publication_kind<T>(kind: Option<ObjectCreatedKind>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ObjectCreatedKind>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PUBLICATION_KIND.set(self.0);
+        }
+    }
+    let _restore = Restore(PUBLICATION_KIND.replace(kind));
+    f()
 }
 
 /// Specific `ObjectRemoved:*` mutation kind.
@@ -86,14 +145,24 @@ impl S3ObjectEventKind {
     }
 }
 
+/// Authenticated S3 source captured before approval and retained in the journal descriptor.
+#[derive(Debug)]
+pub struct S3EventPublicationSource {
+    pub kind: ObjectCreatedKind,
+    pub bucket: String,
+    pub principal: String,
+}
+
 /// Durable S3 object mutation record written atomically with the object publication record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct S3ObjectEvent {
     pub seq: u64,
+    pub dataset: DatasetId,
     pub bucket: String,
     pub key: String,
     pub version_id: Option<String>,
     pub etag: Option<String>,
+    pub content_type: Option<String>,
     pub size: u64,
     pub event: S3ObjectEventKind,
     pub principal: String,
@@ -103,14 +172,14 @@ pub struct S3ObjectEvent {
 impl S3ObjectEvent {
     /// Convert this durable S3 outbox event into a canonical `CloudEvent` for Auto-RAG ingestion.
     #[cfg(feature = "control")]
-    pub fn to_cloud_event(
-        &self,
-        dataset_id: Option<DatasetId>,
-    ) -> Result<crate::events::CloudEvent> {
+    pub fn to_cloud_event(&self) -> Result<crate::events::CloudEvent> {
         use crate::events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES, data_plane_events};
         use model::text::truncate_utf8_owned;
 
-        let event_id = format!("s3-evt-{:013}-{:06}", self.at_ms, self.seq);
+        let event_id = format!(
+            "s3-evt-{}-{:013}-{:06}",
+            self.dataset.0, self.at_ms, self.seq
+        );
         let subject = truncate_utf8_owned(
             &format!("{}/{}", self.bucket, self.key),
             MAX_EVENT_FIELD_BYTES,
@@ -121,9 +190,10 @@ impl S3ObjectEvent {
                 serde_json::json!({
                     "bucket": self.bucket,
                     "key": self.key,
-                    "dataset_id": dataset_id.map(|d| d.0),
+                    "dataset_id": self.dataset.0,
                     "size": self.size,
                     "etag": self.etag,
+                    "content_type": self.content_type,
                     "version_id": self.version_id,
                     "principal": self.principal,
                 }),
@@ -133,7 +203,7 @@ impl S3ObjectEvent {
                 serde_json::json!({
                     "bucket": self.bucket,
                     "key": self.key,
-                    "dataset_id": dataset_id.map(|d| d.0),
+                    "dataset_id": self.dataset.0,
                     "version_id": self.version_id,
                     "principal": self.principal,
                 }),
@@ -141,7 +211,7 @@ impl S3ObjectEvent {
         };
         let cloud_event = CloudEvent::new(
             event_id,
-            "gamja/agent",
+            "gamja/gw-s3",
             event_type,
             self.at_ms,
             subject,
@@ -217,11 +287,11 @@ pub fn decode_s3_event_cursor_value(raw: &[u8]) -> Result<u64> {
 /// Buckets returning `None` write zero `\x82s3evt/` keys on object mutations.
 pub trait S3EventSubscriberLookup: Send + Sync {
     /// Return the bucket name when `dataset` has at least one active S3 event subscriber.
-    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Option<Arc<str>>;
+    fn subscribed_bucket_name(&self, dataset: DatasetId) -> Result<Option<Arc<str>>>;
 
     /// Return the authenticated caller principal bound on the current thread, if any.
     fn current_principal(&self) -> Option<String> {
-        None
+        crate::shield::current_caller_principal()
     }
 }
 
@@ -229,7 +299,6 @@ pub trait S3EventSubscriberLookup: Send + Sync {
 struct SequencerState {
     next: u64,
     in_flight: BTreeSet<u64>,
-    checkpoint_in_flight: Vec<u64>,
 }
 
 /// Per-shard monotonic sequence allocator tracking in-flight uncommitted outbox writes.
@@ -249,7 +318,6 @@ impl S3EventSequencer {
             state: Mutex::new(SequencerState {
                 next: initial_next.max(1),
                 in_flight: BTreeSet::new(),
-                checkpoint_in_flight: Vec::new(),
             }),
         }
     }
@@ -264,35 +332,17 @@ impl S3EventSequencer {
 
     /// Allocate the next monotonic sequence number and hold it in-flight until the returned
     /// [`S3EventSeqGuard`] is dropped (strictly after the KV transaction commits or aborts).
-    pub fn allocate(self: &Arc<Self>) -> S3EventSeqGuard {
+    pub fn allocate(self: &Arc<Self>) -> Result<S3EventSeqGuard> {
         let mut g = self.state.lock();
         let seq = g.next;
-        g.next = seq.saturating_add(1);
+        g.next = seq
+            .checked_add(1)
+            .ok_or_else(|| Error::conflict("S3 outbox sequence exhausted"))?;
         g.in_flight.insert(seq);
-        S3EventSeqGuard {
+        Ok(S3EventSeqGuard {
             sequencer: Arc::clone(self),
             seq,
-        }
-    }
-
-    /// Allocate a sequence held in-flight for the current serialized approval checkpoint batch
-    /// until [`Self::release_checkpoint_in_flight`] is called after checkpoint commit/abort.
-    pub fn allocate_for_checkpoint(&self) -> u64 {
-        let mut g = self.state.lock();
-        let seq = g.next;
-        g.next = seq.saturating_add(1);
-        g.in_flight.insert(seq);
-        g.checkpoint_in_flight.push(seq);
-        seq
-    }
-
-    /// Release all in-flight sequences staged during the just-completed approval checkpoint batch.
-    pub fn release_checkpoint_in_flight(&self) {
-        let mut g = self.state.lock();
-        let pending = std::mem::take(&mut g.checkpoint_in_flight);
-        for seq in pending {
-            g.in_flight.remove(&seq);
-        }
+        })
     }
 
     /// Exclusive upper bound (`seq < upper`) guaranteed to contain no uncommitted in-flight writes.
@@ -350,8 +400,8 @@ mod tests {
     fn sequencer_blocks_safe_upper_bound_while_lower_seq_is_in_flight() {
         let seq = Arc::new(S3EventSequencer::new(1));
         assert_eq!(seq.safe_upper_bound(), 1);
-        let g1 = seq.allocate();
-        let g2 = seq.allocate();
+        let g1 = seq.allocate().unwrap();
+        let g2 = seq.allocate().unwrap();
         assert_eq!(g1.seq(), 1);
         assert_eq!(g2.seq(), 2);
         // Even if g2 commits before g1, safe_upper_bound stays at 1 until g1 drops.

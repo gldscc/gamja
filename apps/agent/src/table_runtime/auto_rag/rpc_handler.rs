@@ -320,17 +320,19 @@ impl AgentAutoRagRpc {
 
     /// Return a snapshot of enabled Auto-RAG `prefix_filter`s grouped by `source_bucket`.
     pub fn enabled_policy_prefixes(&self) -> Result<HashMap<String, Vec<String>>> {
-        let authority = match self.authority_engine() {
-            Ok(engine) => engine,
-            Err(_) => return Ok(HashMap::new()),
-        };
+        let authority = self.authority_engine()?;
         let matcher = self.load_or_refresh_matcher(&authority)?;
         Ok(matcher.by_bucket.clone())
     }
 
-    /// Enqueue a durable S3 outbox event into Auto-RAG, returning `Ok(false)` on queue-full
-    /// backpressure so the per-shard outbox dispatcher keeps its durable cursor unadvanced.
-    pub fn enqueue_outbox_event(&self, event: CloudEvent) -> Result<bool> {
+    /// Process a durable outbox event using the Auto-RAG authority's normal processing path.
+    pub fn process_outbox_event(&self, event: CloudEvent) -> Result<()> {
+        self.authority_engine()?
+            .auto_rag()
+            .process_outbox_event(event)
+    }
+
+    fn enqueue_event(&self, event: CloudEvent) -> Result<bool> {
         let authority = self.authority_engine()?;
         let matcher = self.load_or_refresh_matcher(&authority)?;
         if matcher.by_bucket.is_empty() {
@@ -355,7 +357,7 @@ impl AgentAutoRagRpc {
     }
 
     fn handle_event(&self, event: CloudEvent) -> Result<()> {
-        let _ = self.enqueue_outbox_event(event)?;
+        let _ = self.enqueue_event(event)?;
         Ok(())
     }
 }

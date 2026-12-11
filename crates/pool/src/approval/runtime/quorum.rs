@@ -61,6 +61,7 @@ impl Runtime {
                 "Tier 1 quorum coordinator is already attached".into(),
             ));
         }
+        self.bound.pool.metadata.reconcile_s3_event_sequence()?;
         *guard = QuorumMode::Primary(coordinator);
         Ok(())
     }
@@ -70,16 +71,20 @@ impl Runtime {
     pub fn replace_quorum(
         &self,
         coordinator: Arc<replication::QuorumCoordinator>,
-    ) -> Option<Arc<replication::QuorumCoordinator>> {
+    ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
+        self.require_healthy()?;
         let _retention = retention_change();
-        let Ok(mut guard) = self.quorum.write() else {
-            self.fenced.store(true, Ordering::Release);
-            return None;
-        };
-        match std::mem::replace(&mut *guard, QuorumMode::Primary(coordinator)) {
-            QuorumMode::Primary(old) => Some(old),
-            QuorumMode::Standalone | QuorumMode::Follower => None,
-        }
+        let mut guard = self
+            .quorum
+            .write()
+            .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))?;
+        self.bound.pool.metadata.reconcile_s3_event_sequence()?;
+        Ok(
+            match std::mem::replace(&mut *guard, QuorumMode::Primary(coordinator)) {
+                QuorumMode::Primary(old) => Some(old),
+                QuorumMode::Standalone | QuorumMode::Follower => None,
+            },
+        )
     }
 
     /// Builder-style variant of [`Self::attach_quorum`].

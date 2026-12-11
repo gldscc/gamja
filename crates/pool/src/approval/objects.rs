@@ -71,15 +71,7 @@ impl SharedObjects {
                 )?
                 .submit(&body, || Ok(1))?;
             match completion.blocking_wait_object() {
-                Ok(object) => {
-                    let metadata = &self.runtime.bound.pool.metadata;
-                    if metadata.has_s3_event_subscribers(dataset)
-                        && let model::ObjectReference::Blob(ref receipt) = object.info().reference
-                    {
-                        metadata.record_s3_event_principal(dataset, receipt.operation_id);
-                    }
-                    return Ok(object);
-                }
+                Ok(object) => return Ok(object),
                 Err(ref error) if attempt < 2 && crate::blob::gc::is_chunk_retired(error) => {
                     continue;
                 }

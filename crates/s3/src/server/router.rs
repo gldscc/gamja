@@ -90,7 +90,11 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let bucket = req.input.bucket.clone();
         let key = req.input.key.clone();
-        let res = crate::object::copy::copy(self, req).await?;
+        let res = super::with_publication_kind(
+            contracts::s3_events::ObjectCreatedKind::Copy,
+            crate::object::copy::copy(self, req),
+        )
+        .await?;
         let etag = res
             .output
             .copy_object_result

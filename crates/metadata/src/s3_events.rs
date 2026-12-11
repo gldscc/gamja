@@ -9,24 +9,18 @@ use contracts::{
     object_meta,
     s3_events::{
         DEFAULT_S3_EVENT_PRINCIPAL, ObjectCreatedKind, ObjectRemovedKind, S3_EVENT_CURSOR_PREFIX,
-        S3_EVENT_KEY_PREFIX, S3EventSeqGuard, S3EventSequencer, S3EventSubscriberLookup,
-        S3ObjectEvent, S3ObjectEventKind, decode_s3_event_cursor_value, decode_s3_event_key,
-        encode_s3_event_key, encode_s3_object_event, should_emit_s3_event_key,
+        S3_EVENT_KEY_PREFIX, S3EventPublicationSource, S3EventSeqGuard, S3EventSequencer,
+        S3EventSubscriberLookup, S3ObjectEvent, S3ObjectEventKind, decode_s3_event_cursor_value,
+        decode_s3_event_key, encode_s3_event_key, encode_s3_object_event, should_emit_s3_event_key,
     },
 };
-use model::{CommittedObject, DatasetId, OperationId, Result, cache::ShardedCache, time::now_ms};
+use model::{CommittedObject, DatasetId, Error, Result, time::now_ms};
 use std::sync::{Arc, OnceLock};
-
-const PRINCIPAL_CACHE_CAPACITY: usize = 16_384;
-const PRINCIPAL_CACHE_SHARDS: usize = 16;
 
 /// Per-`MetadataStore` durable S3 object-event outbox state.
 pub(crate) struct S3EventOutboxState {
     subscribers: OnceLock<Arc<dyn S3EventSubscriberLookup>>,
     sequencer: Arc<S3EventSequencer>,
-    /// Bounded `(dataset_id, operation_id) -> principal` handoff for approval-journal small PUTs
-    /// whose commit runs on the background checkpoint thread.
-    principals: ShardedCache<(u64, u128), String>,
 }
 
 impl S3EventOutboxState {
@@ -34,30 +28,11 @@ impl S3EventOutboxState {
         Self {
             subscribers: OnceLock::new(),
             sequencer: Arc::new(S3EventSequencer::new(initial_next_seq)),
-            principals: ShardedCache::with_shards(PRINCIPAL_CACHE_CAPACITY, PRINCIPAL_CACHE_SHARDS),
         }
     }
 
     pub(crate) fn recover_from_store(store: &volume::Store) -> Result<Self> {
-        let mut max_seq = 0u64;
-        let snapshot = store.snapshot()?;
-        if snapshot.may_contain_prefix(S3_EVENT_KEY_PREFIX) {
-            for entry in snapshot.scan_prefix_iter(S3_EVENT_KEY_PREFIX, volume::tree::MAX_SCAN) {
-                let (key, _) = entry?;
-                if let Some(seq) = decode_s3_event_key(&key) {
-                    max_seq = max_seq.max(seq);
-                }
-            }
-        }
-        if snapshot.may_contain_prefix(S3_EVENT_CURSOR_PREFIX) {
-            for entry in snapshot.scan_prefix_iter(S3_EVENT_CURSOR_PREFIX, 64) {
-                let (_, val) = entry?;
-                if let Ok(seq) = decode_s3_event_cursor_value(val.as_slice()) {
-                    max_seq = max_seq.max(seq);
-                }
-            }
-        }
-        Ok(Self::new(max_seq.saturating_add(1)))
+        Ok(Self::new(recover_next_sequence(store)?))
     }
 
     pub(crate) fn attach_subscribers(&self, lookup: Arc<dyn S3EventSubscriberLookup>) {
@@ -68,14 +43,11 @@ impl S3EventOutboxState {
         Arc::clone(&self.sequencer)
     }
 
-    #[inline]
-    pub(crate) fn subscribed_bucket(&self, dataset: DatasetId) -> Option<Arc<str>> {
-        self.subscribers.get()?.subscribed_bucket_name(dataset)
-    }
-
-    #[inline]
-    pub(crate) fn has_subscribers(&self, dataset: DatasetId) -> bool {
-        self.subscribed_bucket(dataset).is_some()
+    pub(crate) fn subscribed_bucket(&self, dataset: DatasetId) -> Result<Option<Arc<str>>> {
+        match self.subscribers.get() {
+            Some(lookup) => lookup.subscribed_bucket_name(dataset),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn current_principal(&self) -> String {
@@ -85,34 +57,55 @@ impl S3EventOutboxState {
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| DEFAULT_S3_EVENT_PRINCIPAL.to_owned())
     }
-
-    pub(crate) fn record_principal(
-        &self,
-        dataset: DatasetId,
-        operation_id: OperationId,
-        principal: String,
-    ) {
-        if !principal.is_empty() {
-            self.principals
-                .insert((dataset.0, operation_id.0), principal);
-        }
-    }
-
-    pub(crate) fn take_principal(&self, dataset: DatasetId, operation_id: OperationId) -> String {
-        self.principals
-            .remove(&(dataset.0, operation_id.0))
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| DEFAULT_S3_EVENT_PRINCIPAL.to_owned())
-    }
 }
 
-fn extract_etag(application_metadata: &[u8], content_hash: &[u8; 32]) -> Option<String> {
-    if let Ok(Some(meta)) = object_meta::decode(application_metadata)
-        && !meta.etag.is_empty()
-    {
-        return Some(meta.etag);
+fn recover_next_sequence(store: &volume::Store) -> Result<u64> {
+    let snapshot = store.snapshot()?;
+    let mut max_seq = 0u64;
+    let mut after = None;
+    loop {
+        let page = snapshot.scan_prefix(
+            S3_EVENT_KEY_PREFIX,
+            after.as_deref(),
+            volume::tree::MAX_SCAN,
+        )?;
+        let Some((key, _)) = page.entries.last() else {
+            break;
+        };
+        max_seq = decode_s3_event_key(key)
+            .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
+        if page.entries.len() < volume::tree::MAX_SCAN {
+            break;
+        }
+        after = Some(key.clone());
     }
-    Some(model::hex::encode(content_hash))
+    for entry in snapshot.scan_prefix_iter(S3_EVENT_CURSOR_PREFIX, 64) {
+        let (_, val) = entry?;
+        max_seq = max_seq.max(decode_s3_event_cursor_value(val.as_slice())?);
+    }
+    max_seq
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("S3 outbox sequence exhausted"))
+}
+
+fn object_event_metadata(
+    application_metadata: &[u8],
+    content_hash: &[u8; 32],
+) -> (Option<String>, Option<String>) {
+    let metadata = object_meta::decode(application_metadata).ok().flatten();
+    let (etag, content_type) = metadata
+        .map(|meta| {
+            let content_type = model::text::truncate_utf8_owned(
+                &meta.content_type,
+                contracts::s3_events::codec::MAX_CONTENT_TYPE_BYTES,
+            );
+            (Some(meta.etag), Some(content_type))
+        })
+        .unwrap_or_default();
+    let etag = etag
+        .filter(|etag| !etag.is_empty())
+        .or_else(|| Some(model::hex::encode(content_hash)));
+    (etag, content_type)
 }
 
 impl MetadataStore {
@@ -127,35 +120,46 @@ impl MetadataStore {
         self.s3_events.sequencer()
     }
 
-    /// Lock-free check whether `dataset` currently has at least one active S3 event subscriber.
-    #[inline]
-    pub fn has_s3_event_subscribers(&self, dataset: DatasetId) -> bool {
-        self.s3_events.has_subscribers(dataset)
+    /// Incorporate the durable outbox frontier before the runtime grants Primary authority.
+    pub fn reconcile_s3_event_sequence(&self) -> Result<()> {
+        let next = recover_next_sequence(&self.database.raw_store())?;
+        self.s3_events.sequencer.advance_at_least(next);
+        Ok(())
     }
 
-    /// Remember the caller principal for an approval-journal small PUT so the checkpoint thread
-    /// attributes the durable `\x82s3evt/` record to the originating principal.
-    pub fn record_s3_event_principal(&self, dataset: DatasetId, operation_id: OperationId) {
-        if let Some(principal) = self
-            .s3_events
-            .subscribers
-            .get()
-            .and_then(|s| s.current_principal())
-        {
-            self.s3_events
-                .record_principal(dataset, operation_id, principal);
+    /// Capture the source before submitting an object approval.
+    pub fn s3_event_publication_source(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<Option<S3EventPublicationSource>> {
+        self.capture_s3_created_source(
+            dataset,
+            key,
+            contracts::s3_events::publication_kind().unwrap_or(ObjectCreatedKind::Put),
+        )
+    }
+
+    fn capture_s3_created_source(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        kind: ObjectCreatedKind,
+    ) -> Result<Option<S3EventPublicationSource>> {
+        if !should_emit_s3_event_key(key) {
+            return Ok(None);
         }
+        Ok(self
+            .s3_events
+            .subscribed_bucket(dataset)?
+            .map(|bucket| S3EventPublicationSource {
+                kind,
+                bucket: bucket.to_string(),
+                principal: self.s3_events.current_principal(),
+            }))
     }
 
-    /// Release all in-flight sequences staged during the just-finished approval checkpoint batch.
-    pub fn release_checkpoint_s3_event_guards(&self) {
-        self.s3_events.sequencer.release_checkpoint_in_flight();
-    }
-
-    /// Stage a durable `ObjectCreated` event in `tx` when `dataset` has an active subscriber.
-    ///
-    /// Returns an [`S3EventSeqGuard`] that the caller MUST keep alive until `tx.commit()` or
-    /// `tx.commit_checked()` has returned.
+    /// Stage a durable event when the object's dataset has an active subscriber.
     pub(crate) fn stage_s3_created_event_in(
         &self,
         tx: &kv::WriteTransaction<'_>,
@@ -163,61 +167,50 @@ impl MetadataStore {
         application_metadata: &[u8],
         kind: ObjectCreatedKind,
     ) -> Result<Option<S3EventSeqGuard>> {
-        if !should_emit_s3_event_key(&object.key) {
-            return Ok(None);
-        }
-        let Some(bucket) = self.s3_events.subscribed_bucket(object.dataset_id) else {
+        let Some(source) = self.capture_s3_created_source(object.dataset_id, &object.key, kind)?
+        else {
             return Ok(None);
         };
-        let guard = self.s3_events.sequencer.allocate();
-        let event = S3ObjectEvent {
-            seq: guard.seq(),
-            bucket: bucket.as_ref().to_owned(),
-            key: object.key.clone(),
-            version_id: None,
-            etag: extract_etag(application_metadata, &object.receipt.content_hash.0),
-            size: object.receipt.logical_bytes,
-            event: S3ObjectEventKind::ObjectCreated(kind),
-            principal: self.s3_events.current_principal(),
-            at_ms: now_ms(),
-        };
-        let encoded_key = encode_s3_event_key(event.seq);
-        let encoded_val = encode_s3_object_event(&event)?;
-        tx.with_raw_kv(|raw| raw.put(&encoded_key, &encoded_val))?;
-        Ok(Some(guard))
+        self.stage_s3_creation(
+            tx,
+            &object.receipt,
+            &object.key,
+            application_metadata,
+            &source,
+        )
+        .map(Some)
     }
 
-    /// Stage a durable `ObjectCreated::Put` event inside a serialized approval checkpoint batch.
-    pub(crate) fn stage_checkpoint_s3_put_event_in(
+    /// Use the same event representation for synchronous publications and approval replay.
+    /// The caller retains the sequence guard until its transaction settles.
+    pub(crate) fn stage_s3_creation(
         &self,
         tx: &kv::WriteTransaction<'_>,
-        object: &model::ObjectInfo,
         receipt: &model::PreparedReceipt,
-    ) -> Result<()> {
-        if !should_emit_s3_event_key(&object.key) {
-            return Ok(());
-        }
-        let Some(bucket) = self.s3_events.subscribed_bucket(object.dataset_id) else {
-            return Ok(());
-        };
-        let seq = self.s3_events.sequencer.allocate_for_checkpoint();
-        let principal = self
-            .s3_events
-            .take_principal(object.dataset_id, receipt.operation_id);
-        let event = S3ObjectEvent {
-            seq,
-            bucket: bucket.as_ref().to_owned(),
-            key: object.key.clone(),
-            version_id: None,
-            etag: extract_etag(&object.application_metadata, &receipt.content_hash.0),
-            size: object.size,
-            event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put),
-            principal,
-            at_ms: now_ms(),
-        };
-        let encoded_key = encode_s3_event_key(event.seq);
-        let encoded_val = encode_s3_object_event(&event)?;
-        tx.with_raw_kv(|raw| raw.put(&encoded_key, &encoded_val))
+        key: &str,
+        application_metadata: &[u8],
+        source: &S3EventPublicationSource,
+    ) -> Result<S3EventSeqGuard> {
+        let guard = self.s3_events.sequencer.allocate()?;
+        let (etag, content_type) =
+            object_event_metadata(application_metadata, &receipt.content_hash.0);
+        stage_event(
+            tx,
+            S3ObjectEvent {
+                seq: guard.seq(),
+                dataset: receipt.dataset_id,
+                bucket: source.bucket.clone(),
+                key: key.to_owned(),
+                version_id: None,
+                etag,
+                content_type,
+                size: receipt.logical_bytes,
+                event: S3ObjectEventKind::ObjectCreated(source.kind),
+                principal: source.principal.clone(),
+                at_ms: now_ms(),
+            },
+        )?;
+        Ok(guard)
     }
 
     /// Stage a durable `ObjectRemoved` event in `tx` when `dataset` has an active subscriber.
@@ -234,24 +227,32 @@ impl MetadataStore {
         if !should_emit_s3_event_key(key) {
             return Ok(None);
         }
-        let Some(bucket) = self.s3_events.subscribed_bucket(dataset) else {
+        let Some(bucket) = self.s3_events.subscribed_bucket(dataset)? else {
             return Ok(None);
         };
-        let guard = self.s3_events.sequencer.allocate();
-        let event = S3ObjectEvent {
-            seq: guard.seq(),
-            bucket: bucket.as_ref().to_owned(),
-            key: key.to_owned(),
-            version_id: None,
-            etag: None,
-            size: 0,
-            event: S3ObjectEventKind::ObjectRemoved(kind),
-            principal: self.s3_events.current_principal(),
-            at_ms: now_ms(),
-        };
-        let encoded_key = encode_s3_event_key(event.seq);
-        let encoded_val = encode_s3_object_event(&event)?;
-        tx.with_raw_kv(|raw| raw.put(&encoded_key, &encoded_val))?;
+        let guard = self.s3_events.sequencer.allocate()?;
+        stage_event(
+            tx,
+            S3ObjectEvent {
+                seq: guard.seq(),
+                dataset,
+                bucket: bucket.as_ref().to_owned(),
+                key: key.to_owned(),
+                version_id: None,
+                etag: None,
+                content_type: None,
+                size: 0,
+                event: S3ObjectEventKind::ObjectRemoved(kind),
+                principal: self.s3_events.current_principal(),
+                at_ms: now_ms(),
+            },
+        )?;
         Ok(Some(guard))
     }
+}
+
+fn stage_event(tx: &kv::WriteTransaction<'_>, event: S3ObjectEvent) -> Result<()> {
+    let key = encode_s3_event_key(event.seq);
+    let value = encode_s3_object_event(&event)?;
+    tx.with_raw_kv(|raw| raw.put(&key, &value))
 }

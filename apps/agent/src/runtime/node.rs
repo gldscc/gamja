@@ -385,7 +385,12 @@ impl AgentNode {
 
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
     pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
-        let ids = self.data.microstore.add_disk(disk)?;
+        let ids = self.data.microstore.add_disk_prepared(disk, |indices| {
+            if let Some(dispatcher) = &self.data.s3_event_dispatcher {
+                dispatcher.spawn_shard_workers(&self.runtime.workers, indices)?;
+            }
+            Ok(())
+        })?;
         let shards = self.data.microstore.shards();
         for &id in &ids {
             if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
