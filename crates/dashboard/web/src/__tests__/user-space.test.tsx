@@ -977,8 +977,8 @@ describe('FilesView directory identity', () => {
     navigate('/beta/');
     expect(api.listFiles).toHaveBeenCalledTimes(4);
     expect(api.listFiles).toHaveBeenLastCalledWith(
-      { share: 'team-files', path: 'beta', after: null, limit: 200 },
-      { csrf: 'csrf-user' },
+      { share: 'team-files', path: 'beta', after: null, limit: api.FILE_LIST_PAGE_SIZE },
+      { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
     );
     expectDirectory('team-files', 'beta', 'beta.txt', 'v-beta');
     expect(betaPicker).toBeInTheDocument();
@@ -1013,8 +1013,8 @@ describe('FilesView directory identity', () => {
     expectNoRow('same.txt');
     expect(teamPicker).not.toBeInTheDocument();
     expect(api.listFiles).toHaveBeenLastCalledWith(
-      { share: 'other-files', path: '', after: null, limit: 200 },
-      { csrf: 'csrf-user' },
+      { share: 'other-files', path: '', after: null, limit: api.FILE_LIST_PAGE_SIZE },
+      { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
     );
 
     const readOnly = listing('same.txt', 'v-other');
@@ -1212,8 +1212,8 @@ describe('FilesView directory identity', () => {
       await act(async () => currentMutation.resolve({ ok: true }));
       expect(api.listFiles).toHaveBeenCalledTimes(4);
       expect(api.listFiles).toHaveBeenLastCalledWith(
-        { share: 'team-files', path: 'beta', after: null, limit: 200 },
-        { csrf: 'csrf-user' },
+        { share: 'team-files', path: 'beta', after: null, limit: api.FILE_LIST_PAGE_SIZE },
+        { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
       );
       await act(async () => refresh.resolve(listing('updated.txt')));
       expectDirectory('team-files', 'beta', 'updated.txt', 'v1');

@@ -469,8 +469,8 @@ describe('Server cursor pagination (#1343)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await screen.findByText('next.txt');
     expect(api.listFiles).toHaveBeenLastCalledWith(
-      { share: 'share-1', path: '', after: OPAQUE_CURSOR, limit: 20 },
-      expect.objectContaining({ csrf: 'csrf-user' }),
+      { share: 'share-1', path: '', after: OPAQUE_CURSOR, limit: api.FILE_LIST_PAGE_SIZE },
+      expect.objectContaining({ csrf: 'csrf-user', signal: expect.any(AbortSignal) }),
     );
     fireEvent.click(pageButton('Files pagination', 'Previous page'));
     await screen.findByText('No items on this page. More results may be available.');

@@ -288,7 +288,7 @@ it('dispatches FilesView uploads to the current directory and keeps cancel wired
   fireEvent.change(path, { target: { value: '/nested/folder/' } });
   fireEvent.submit(path.closest('form')!);
   await waitFor(() => expect(api.listFiles).toHaveBeenLastCalledWith(
-    { share: 'share', path: 'nested/folder', after: null, limit: 20 },
+    { share: 'share', path: 'nested/folder', after: null, limit: api.FILE_LIST_PAGE_SIZE },
     { csrf: 'csrf', signal: expect.any(AbortSignal) },
   ));
   const upload = await screen.findByRole('button', { name: 'Upload' });
