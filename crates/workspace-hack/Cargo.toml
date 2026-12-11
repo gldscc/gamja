@@ -84,6 +84,7 @@ rustix = { version = "1.1.6", features = ["alloc", "fs", "net", "std", "thread",
 rustls = { version = "0.23.46", default-features = false, features = ["log", "logging", "ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc", "ring", "std"] }
+schemars = { version = "1.2.1", features = ["derive", "schemars_derive", "std"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "serde_derive", "std"] }
 serde_core = { version = "1.0.229", features = ["alloc", "result", "std"] }
 serde_json = { version = "1.0.157", features = ["alloc", "std"] }

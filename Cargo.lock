@@ -6859,6 +6859,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
+ "schemars",
  "serde",
  "serde_core",
  "serde_derive",
