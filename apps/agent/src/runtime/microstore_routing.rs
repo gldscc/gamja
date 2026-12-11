@@ -6,6 +6,7 @@ mod object;
 mod platform_ids;
 mod table;
 mod table_batch;
+mod table_data_ports;
 mod table_ops;
 
 #[cfg(test)]
