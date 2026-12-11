@@ -47,6 +47,8 @@ pub struct ConsoleConfig {
     pub trusted_proxy_cidrs: Vec<String>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
+    #[serde(default = "default_function_region")]
+    pub function_region: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +99,7 @@ impl Default for ConsoleConfig {
             trusted_proxy_ips: origin.trusted_proxy_ips,
             trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             s3_endpoint: endpoints.s3_endpoint,
+            function_region: default_function_region(),
             table_endpoint: endpoints.table_endpoint,
             webdav_endpoint: endpoints.webdav_endpoint,
             nfs_public_host: endpoints.nfs_public_host,
@@ -259,6 +262,9 @@ impl ConsoleConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.function_region.is_empty() || self.function_region.len() > 64 {
+            return Err(Error::InvalidArgument("invalid Lambda region".into()));
+        }
         let _ = self.build_auth_config()?;
         self.origin_view().check_edge_origin(
             self.bind,
@@ -274,4 +280,8 @@ impl ConsoleConfig {
         self.base().validate(&BaseSpec::CONSOLE)?;
         validate_autopilot_settings(self.autopilot_url.as_deref())
     }
+}
+
+pub(crate) fn default_function_region() -> String {
+    "us-east-1".to_owned()
 }

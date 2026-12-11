@@ -526,7 +526,7 @@ async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter
 }
 
 #[tokio::test]
-async fn invoke_publishes_started_and_succeeded_cloudevents_to_ring_without_payload() {
+async fn invoke_publishes_lifecycle_events_without_runtime_controlled_metadata() {
     use contracts::events::{
         LiveEventRing, LiveEventsPollRequest, TraceCloudEvent, TraceEventPublisher, TraceEventType,
         payload_digest_sha256,
@@ -571,17 +571,24 @@ async fn invoke_publishes_started_and_succeeded_cloudevents_to_ring_without_payl
     let resp = h.send(request(Method::POST, INVOKE, body.clone())).await;
     assert_eq!(resp.status, 200);
 
+    let runtime_response = r#"{"errorType":"SensitivePrefix_abc123","errorMessage":"failure"}"#;
+    *h.runtime.next.lock() = Some(Ok(InvocationOutcome {
+        function_error: Some(FunctionErrorKind::Unhandled),
+        ..outcome(runtime_response, None)
+    }));
+    let failed = h.send(request(Method::POST, INVOKE, body.clone())).await;
+    assert_eq!(failed.body.as_ref(), runtime_response.as_bytes());
+
     let poll = ring.poll(&LiveEventsPollRequest {
         account: NS.to_owned(),
         namespace: NS.to_owned(),
         types_glob: Some("gamja.function.invocation.*".to_owned()),
         function_name: Some("fn".to_owned()),
-        after_seq: 0,
-        last_event_id: None,
+        after: None,
         limit: 10,
         tail_only: false,
     });
-    assert_eq!(poll.events.len(), 2);
+    assert_eq!(poll.events.len(), 4);
     assert_eq!(
         poll.events[0].event.event_type,
         TraceEventType::FunctionInvocationStarted
@@ -589,6 +596,14 @@ async fn invoke_publishes_started_and_succeeded_cloudevents_to_ring_without_payl
     assert_eq!(
         poll.events[1].event.event_type,
         TraceEventType::FunctionInvocationSucceeded
+    );
+    assert_eq!(
+        poll.events[3].event.event_type,
+        TraceEventType::FunctionInvocationFailed
+    );
+    assert_eq!(
+        poll.events[3].event.data.error_type.as_deref(),
+        Some("Unhandled")
     );
     let expected_digest = payload_digest_sha256(body.to_string().as_bytes());
     for entry in &poll.events {
@@ -599,5 +614,6 @@ async fn invoke_publishes_started_and_succeeded_cloudevents_to_ring_without_payl
         );
         let serialized = serde_json::to_string(&entry.event).unwrap();
         assert!(!serialized.contains("super-sensitive-payload"));
+        assert!(!serialized.contains("SensitivePrefix_abc123"));
     }
 }

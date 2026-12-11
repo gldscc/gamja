@@ -16,10 +16,11 @@ use crate::{
     user_ops::{ApiResult, UserApiError},
 };
 use auth::Authority;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use contracts::{
     authz::{Arn, normalize_account_to_namespace, parse_arn},
-    events::{LiveEventsPollRequest, LiveEventsPollResponse, TraceCloudEvent},
+    events::{LiveEventsCursor, LiveEventsPollRequest, LiveEventsPollResponse},
     iam_actions::lambda as lambda_actions,
 };
 use gateway_kit::security::SecuritySyncTracker;
@@ -42,22 +43,23 @@ use tokio::sync::{mpsc, watch};
 use transport::LiveEventsClient;
 
 pub(crate) const USER_EVENTS_STREAM_PATH: &str = "/console/api/user/events/stream";
-const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_BATCH_LIMIT: usize = 256;
 const SUBSCRIBER_CHANNEL_CAP: usize = 128;
 const MAX_USER_SSE_SUBSCRIBERS: usize = 128;
 const MAX_QUERY_PARAM_BYTES: usize = 256;
-const MAX_LAST_EVENT_ID_BYTES: usize = 128;
+const MAX_LAST_EVENT_ID_BYTES: usize = 8_000;
+type ResumePosition = BTreeMap<String, LiveEventsCursor>;
+type RingReplies = Vec<(String, LiveEventsPollResponse)>;
 
 /// Dependency-inverted fan-in source polling per-node agent event rings.
 pub(crate) trait UserEventsSource: Send + Sync + 'static {
     fn poll_all_nodes(
         &self,
         base_req: &LiveEventsPollRequest,
-        per_node_after_seq: &BTreeMap<String, u64>,
-    ) -> Result<Vec<(String, LiveEventsPollResponse)>>;
+        cursors: &ResumePosition,
+    ) -> Result<RingReplies>;
 }
 
 /// Production [`UserEventsSource`] backed by [`LiveEventsClient`] on the existing `:7000` channel.
@@ -75,9 +77,9 @@ impl UserEventsSource for AgentPoolEventsSource {
     fn poll_all_nodes(
         &self,
         base_req: &LiveEventsPollRequest,
-        per_node_after_seq: &BTreeMap<String, u64>,
-    ) -> Result<Vec<(String, LiveEventsPollResponse)>> {
-        self.client.poll_all_nodes(base_req, per_node_after_seq)
+        cursors: &ResumePosition,
+    ) -> Result<RingReplies> {
+        self.client.poll_all_nodes(base_req, cursors)
     }
 }
 
@@ -124,7 +126,7 @@ pub(crate) struct UserEventsStreamConfig {
 impl Default for UserEventsStreamConfig {
     fn default() -> Self {
         Self {
-            default_region: DEFAULT_REGION.to_owned(),
+            default_region: crate::config::default_function_region(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         }
@@ -298,7 +300,10 @@ impl UserRouterState {
             authz,
             self.stopping.clone(),
             Arc::clone(&self.active_sse_subscribers),
-            UserEventsStreamConfig::default(),
+            UserEventsStreamConfig {
+                default_region: self.function_region.clone(),
+                ..UserEventsStreamConfig::default()
+            },
         )
         .await
     }
@@ -315,21 +320,23 @@ pub(crate) async fn open_user_events_sse(
     active_subscribers: Arc<AtomicUsize>,
     cfg: UserEventsStreamConfig,
 ) -> ApiResult<Response<BoxBody>> {
-    if let Some(fn_name) = scope.function_name.as_deref() {
-        let fn_arn =
-            Arn::function(&cfg.default_region, &scope.namespace, fn_name, None).to_gamja_arn();
-        if !authz.authorize_get_function(&caller, &fn_arn).await? {
-            return Err(UserApiError::Forbidden(
-                "missing lambda:GetFunction permission for requested function",
-            ));
-        }
+    let function_arn = scope.function_name.as_deref().map(|name| {
+        Arn::function(&cfg.default_region, &scope.namespace, name, None).to_gamja_arn()
+    });
+    if let Some(arn) = &function_arn
+        && !authz.authorize_get_function(&caller, arn).await?
+    {
+        return Err(UserApiError::Forbidden(
+            "missing lambda:GetFunction permission for requested function",
+        ));
     }
 
     let guard = SubscriberGuard::try_acquire(active_subscribers)?;
-
-    // Initial ring poll before returning 200 OK: either resume from Last-Event-ID or anchor at tail.
-    let mut cursors = BTreeMap::<String, u64>::new();
-    let (initial_events, resync_id) = initial_ring_sync(&source, &scope, &mut cursors).await?;
+    let resume = scope.last_event_id.as_deref().and_then(decode_position);
+    let invalid_position = scope.last_event_id.is_some() && resume.is_none();
+    let req = scope.poll_request(resume.is_none());
+    let cursors = resume.unwrap_or_default();
+    let initial_replies = poll_source_blocking(Arc::clone(&source), req, cursors.clone()).await?;
 
     let (tx, rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAP);
     tokio::spawn(run_stream_forwarder(StreamForwarder {
@@ -340,8 +347,9 @@ pub(crate) async fn open_user_events_sse(
         tx,
         stopping,
         cursors,
-        initial_events,
-        resync_id,
+        initial_replies,
+        invalid_position,
+        function_arn,
         cfg,
     }));
 
@@ -352,52 +360,36 @@ pub(crate) async fn open_user_events_sse(
     Ok(sse_response(body))
 }
 
-async fn initial_ring_sync(
-    source: &Arc<dyn UserEventsSource>,
-    scope: &StreamScope,
-    cursors: &mut BTreeMap<String, u64>,
-) -> Result<(Vec<TraceCloudEvent>, Option<String>)> {
-    let req = LiveEventsPollRequest {
-        account: scope.account.clone(),
-        namespace: scope.namespace.clone(),
-        types_glob: scope.types_glob.clone(),
-        function_name: scope.function_name.clone(),
-        after_seq: 0,
-        last_event_id: scope.last_event_id.clone(),
-        limit: POLL_BATCH_LIMIT,
-        tail_only: scope.last_event_id.is_none(),
-    };
-    let replies = poll_source_blocking(Arc::clone(source), req, BTreeMap::new()).await?;
-    let mut resumed_any = false;
-    let mut ordered = Vec::new();
-    for (node_id, reply) in replies {
-        cursors.insert(node_id.clone(), reply.next_seq);
-        if reply.resumed_from_id {
-            resumed_any = true;
-            for item in reply.events {
-                ordered.push((
-                    item.event.time.clone(),
-                    node_id.clone(),
-                    item.seq,
-                    item.event,
-                ));
-            }
+impl StreamScope {
+    fn poll_request(&self, tail_only: bool) -> LiveEventsPollRequest {
+        LiveEventsPollRequest {
+            account: self.account.clone(),
+            namespace: self.namespace.clone(),
+            types_glob: self.types_glob.clone(),
+            function_name: self.function_name.clone(),
+            after: None,
+            limit: POLL_BATCH_LIMIT,
+            tail_only,
         }
     }
-    ordered.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-    let events = ordered.into_iter().map(|(_, _, _, ev)| ev).collect();
-    let resync_id = match (&scope.last_event_id, resumed_any) {
-        (Some(id), false) => Some(id.clone()),
-        _ => None,
-    };
-    Ok((events, resync_id))
+}
+
+fn encode_position(cursors: &ResumePosition) -> Option<String> {
+    let token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(cursors).ok()?);
+    (token.len() <= MAX_LAST_EVENT_ID_BYTES).then_some(token)
+}
+
+fn decode_position(token: &str) -> Option<ResumePosition> {
+    let position: ResumePosition =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token).ok()?).ok()?;
+    (!position.is_empty()).then_some(position)
 }
 
 async fn poll_source_blocking(
     source: Arc<dyn UserEventsSource>,
     req: LiveEventsPollRequest,
-    cursors: BTreeMap<String, u64>,
-) -> Result<Vec<(String, LiveEventsPollResponse)>> {
+    cursors: ResumePosition,
+) -> Result<RingReplies> {
     tokio::task::spawn_blocking(move || source.poll_all_nodes(&req, &cursors))
         .await
         .map_err(|_| Error::ResourceExhausted("live events fan-in task failed".into()))?
@@ -410,9 +402,10 @@ struct StreamForwarder {
     authz: Arc<dyn FunctionAuthzEvaluator>,
     tx: mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
     stopping: watch::Receiver<bool>,
-    cursors: BTreeMap<String, u64>,
-    initial_events: Vec<TraceCloudEvent>,
-    resync_id: Option<String>,
+    cursors: ResumePosition,
+    initial_replies: RingReplies,
+    invalid_position: bool,
+    function_arn: Option<String>,
     cfg: UserEventsStreamConfig,
 }
 
@@ -426,80 +419,93 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
     {
         return;
     }
-    if let Some(missed_id) = fwd.resync_id.take() {
-        let payload = serde_json::json!({
-            "reason": "last_event_id_not_found",
-            "last_event_id": missed_id,
-        });
-        let frame = Bytes::from(format!("event: resync\ndata: {payload}\n\n"));
-        if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
-            return;
-        }
-    }
-    let initial = std::mem::take(&mut fwd.initial_events);
-    if !deliver_authorized_batch(&mut fwd, initial).await {
+    let initial = std::mem::take(&mut fwd.initial_replies);
+    if !deliver_batch(&mut fwd, initial).await {
         return;
     }
 
-    let now = tokio::time::Instant::now();
-    let mut next_heartbeat = now + fwd.cfg.heartbeat_interval;
-    let mut next_poll = now + fwd.cfg.poll_interval;
-
+    let mut next_heartbeat = tokio::time::Instant::now() + fwd.cfg.heartbeat_interval;
     loop {
-        if *fwd.stopping.borrow() || fwd.tx.is_closed() {
-            break;
+        if *fwd.stopping.borrow() {
+            return;
         }
-        tokio::select! {
-            biased;
-            _ = fwd.stopping.changed() => break,
-            () = fwd.tx.closed() => break,
-            () = tokio::time::sleep_until(next_heartbeat) => {
-                if !send_or_stop(&fwd.tx, &mut fwd.stopping, Bytes::from_static(b": heartbeat\n\n")).await {
-                    break;
-                }
-                next_heartbeat += fwd.cfg.heartbeat_interval;
-            }
-            () = tokio::time::sleep_until(next_poll) => {
-                let req = LiveEventsPollRequest {
-                    account: fwd.scope.account.clone(),
-                    namespace: fwd.scope.namespace.clone(),
-                    types_glob: fwd.scope.types_glob.clone(),
-                    function_name: fwd.scope.function_name.clone(),
-                    after_seq: 0,
-                    last_event_id: None,
-                    limit: POLL_BATCH_LIMIT,
-                    tail_only: false,
-                };
-                let replies = match poll_source_blocking(
-                    Arc::clone(&fwd.source),
-                    req,
-                    fwd.cursors.clone(),
-                ).await {
-                    Ok(replies) => replies,
-                    Err(_) => break,
-                };
-                let mut ordered = Vec::new();
-                for (node_id, reply) in replies {
-                    fwd.cursors.insert(node_id.clone(), reply.next_seq);
-                    for item in reply.events {
-                        ordered.push((item.event.time.clone(), node_id.clone(), item.seq, item.event));
+        let source = Arc::clone(&fwd.source);
+        let req = fwd.scope.poll_request(false);
+        let cursors = fwd.cursors.clone();
+        let poll_interval = fwd.cfg.poll_interval;
+        let poll = async move {
+            tokio::time::sleep(poll_interval).await;
+            poll_source_blocking(source, req, cursors).await
+        };
+        tokio::pin!(poll);
+        let replies = loop {
+            tokio::select! {
+                biased;
+                _ = fwd.stopping.changed() => return,
+                () = fwd.tx.closed() => return,
+                () = tokio::time::sleep_until(next_heartbeat) => {
+                    if !send_or_stop(&fwd.tx, &mut fwd.stopping, Bytes::from_static(b": heartbeat\n\n")).await {
+                        return;
                     }
+                    next_heartbeat = tokio::time::Instant::now() + fwd.cfg.heartbeat_interval;
                 }
-                ordered.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-                let batch: Vec<TraceCloudEvent> =
-                    ordered.into_iter().map(|(_, _, _, ev)| ev).collect();
-                if !deliver_authorized_batch(&mut fwd, batch).await {
-                    break;
-                }
-                next_poll = tokio::time::Instant::now() + fwd.cfg.poll_interval;
+                result = &mut poll => match result {
+                    Ok(replies) => break replies,
+                    Err(_) => return,
+                },
             }
+        };
+        if !deliver_batch(&mut fwd, replies).await {
+            return;
         }
     }
 }
 
-async fn deliver_authorized_batch(fwd: &mut StreamForwarder, events: Vec<TraceCloudEvent>) -> bool {
-    for event in events {
-        // Defensive server-side account+namespace and query filter before IAM evaluation.
+async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool {
+    if std::mem::take(&mut fwd.invalid_position)
+        || replies.iter().any(|(_, reply)| reply.resume_gap)
+    {
+        let frame = Bytes::from_static(
+            b"event: resync\ndata: {\"reason\":\"resume_position_unavailable\"}\n\n",
+        );
+        if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
+            return false;
+        }
+    }
+
+    let mut ordered = Vec::new();
+    let mut next = Vec::with_capacity(replies.len());
+    for (node, reply) in replies {
+        fwd.cursors.insert(
+            node.clone(),
+            LiveEventsCursor {
+                ring_id: reply.ring_id.clone(),
+                seq: reply.start_after_seq,
+            },
+        );
+        next.push((
+            node.clone(),
+            LiveEventsCursor {
+                ring_id: reply.ring_id,
+                seq: reply.next_seq,
+            },
+        ));
+        let mut sort_time = String::new();
+        for item in reply.events {
+            // A clock regression must not put a higher sequence before a lower one on the same ring.
+            if item.event.time > sort_time {
+                sort_time.clone_from(&item.event.time);
+            }
+            ordered.push((sort_time.clone(), node.clone(), item.seq, item.event));
+        }
+    }
+    ordered.sort_unstable_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
+
+    for (_, node, seq, event) in ordered {
+        if let Some(cursor) = fwd.cursors.get_mut(&node) {
+            cursor.seq = seq;
+        }
+        // Recheck scope at the Console boundary before IAM evaluation.
         if !event.matches_filter(
             &fwd.scope.account,
             &fwd.scope.namespace,
@@ -508,23 +514,40 @@ async fn deliver_authorized_batch(fwd: &mut StreamForwarder, events: Vec<TraceCl
         ) {
             continue;
         }
-        let fn_arn = event.data.canonical_function_arn(&fwd.cfg.default_region);
-        match fwd.authz.authorize_get_function(&fwd.caller, &fn_arn).await {
+        let event_arn = event.data.canonical_function_arn(&fwd.cfg.default_region);
+        let arn = if let Some(filtered_arn) = &fwd.function_arn {
+            if !parse_arn(&event_arn).is_ok_and(|arn| {
+                let Some(name) = arn.resource.strip_prefix("function:") else {
+                    return false;
+                };
+                let name = name.split(':').next().unwrap_or_default();
+                Arn::function(&arn.region, &arn.namespace, name, None).to_gamja_arn()
+                    == *filtered_arn
+            }) {
+                continue;
+            }
+            filtered_arn
+        } else {
+            &event_arn
+        };
+        match fwd.authz.authorize_get_function(&fwd.caller, arn).await {
             Ok(true) => {}
-            // Fail closed: missing lambda:GetFunction or authz evaluation error ends the stream.
+            Ok(false) if fwd.function_arn.is_none() => continue,
             Ok(false) | Err(_) => return false,
         }
-        let Ok(json_line) = serde_json::to_string(&event) else {
+        let (Some(position), Ok(json_line)) =
+            (encode_position(&fwd.cursors), serde_json::to_string(&event))
+        else {
             return false;
         };
         let frame = Bytes::from(format!(
-            "id: {}\nevent: cloudevent\ndata: {json_line}\n\n",
-            event.id
+            "id: {position}\nevent: cloudevent\ndata: {json_line}\n\n",
         ));
         if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
             return false;
         }
     }
+    fwd.cursors.extend(next);
     true
 }
 
@@ -558,533 +581,4 @@ fn sse_response(body: BoxBody) -> Response<BoxBody> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::events::{LiveEventRing, TraceEventData, TraceEventType, payload_digest_sha256};
-    use http_body_util::BodyExt;
-    use std::collections::HashSet;
-
-    struct RingEventsSource {
-        rings: Vec<(String, Arc<LiveEventRing>)>,
-    }
-
-    impl UserEventsSource for RingEventsSource {
-        fn poll_all_nodes(
-            &self,
-            base_req: &LiveEventsPollRequest,
-            per_node_after_seq: &BTreeMap<String, u64>,
-        ) -> Result<Vec<(String, LiveEventsPollResponse)>> {
-            let mut out = Vec::with_capacity(self.rings.len());
-            for (node_id, ring) in &self.rings {
-                let mut req = base_req.clone();
-                if req.last_event_id.is_none() && !req.tail_only {
-                    req.after_seq = per_node_after_seq
-                        .get(node_id)
-                        .copied()
-                        .unwrap_or(base_req.after_seq);
-                }
-                out.push((node_id.clone(), ring.poll(&req)));
-            }
-            Ok(out)
-        }
-    }
-
-    struct StubAuthz {
-        allowed_arns: HashSet<String>,
-        force_error: bool,
-    }
-
-    impl FunctionAuthzEvaluator for StubAuthz {
-        fn authorize_get_function<'a>(
-            &'a self,
-            _caller: &'a UserHttpAuth,
-            function_arn: &'a str,
-        ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>> {
-            let err = self.force_error;
-            let allowed = self.allowed_arns.contains(function_arn);
-            Box::pin(async move {
-                if err {
-                    return Err(UserApiError::Core(Error::Unauthorized));
-                }
-                Ok(allowed)
-            })
-        }
-    }
-
-    fn test_caller() -> UserHttpAuth {
-        UserHttpAuth {
-            principal: "alice".to_owned(),
-            cookie: String::new(),
-            csrf_token: String::new(),
-            signing_access_key: None,
-            signing_credential: None,
-            authz_principal: None,
-        }
-    }
-
-    fn test_event(
-        id: &str,
-        account: &str,
-        ns: &str,
-        fn_name: &str,
-        ty: TraceEventType,
-    ) -> TraceCloudEvent {
-        let mut data = TraceEventData::for_function(account, ns, fn_name, ty.default_status());
-        data.region = Some("us-east-1".into());
-        data.invocation_id = Some(format!("req-{id}"));
-        data.payload_digest = Some(payload_digest_sha256(b"{\"secret\":\"hidden-value\"}"));
-        TraceCloudEvent::new_at(
-            id,
-            "/gamja/function",
-            ty,
-            "2026-01-02T03:04:05.000Z",
-            format!("{ns}/function/{fn_name}"),
-            data,
-        )
-    }
-
-    async fn next_frame_text(body: &mut BoxBody) -> Option<String> {
-        let frame = body.frame().await?.ok()?;
-        let data = frame.into_data().ok()?;
-        Some(String::from_utf8_lossy(&data).into_owned())
-    }
-
-    fn allow_arns(ns: &str, fns: &[&str]) -> Arc<dyn FunctionAuthzEvaluator> {
-        let allowed_arns = fns
-            .iter()
-            .map(|f| Arn::function("us-east-1", ns, f, None).to_gamja_arn())
-            .collect();
-        Arc::new(StubAuthz {
-            allowed_arns,
-            force_error: false,
-        })
-    }
-
-    #[tokio::test]
-    async fn live_invocation_events_stream_started_and_succeeded_within_one_second() {
-        let ring = Arc::new(LiveEventRing::new(64));
-        let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
-            rings: vec![("node-1".into(), Arc::clone(&ring))],
-        });
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: Some("gamja.function.invocation.*".into()),
-                function_name: Some("resize".into()),
-                last_event_id: None,
-            },
-            source,
-            allow_arns("acct-a", &["resize"]),
-            stop_rx,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig {
-                poll_interval: Duration::from_millis(20),
-                heartbeat_interval: Duration::from_secs(5),
-                ..UserEventsStreamConfig::default()
-            },
-        )
-        .await
-        .expect("stream opens");
-
-        assert_eq!(
-            resp.headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("text/event-stream; charset=utf-8")
-        );
-        let mut body = resp.into_body();
-        assert_eq!(
-            next_frame_text(&mut body).await.as_deref(),
-            Some(": connected\n\n")
-        );
-
-        let started_at = std::time::Instant::now();
-        ring.push(test_event(
-            "ev-start",
-            "acct-a",
-            "acct-a",
-            "resize",
-            TraceEventType::FunctionInvocationStarted,
-        ));
-        ring.push(test_event(
-            "ev-ok",
-            "acct-a",
-            "acct-a",
-            "resize",
-            TraceEventType::FunctionInvocationSucceeded,
-        ));
-
-        let f1 = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-            .await
-            .expect("started within 1s")
-            .expect("frame 1");
-        let f2 = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-            .await
-            .expect("succeeded within 1s")
-            .expect("frame 2");
-        assert!(started_at.elapsed() < Duration::from_secs(1));
-        assert!(f1.contains("id: ev-start"));
-        assert!(f1.contains("gamja.function.invocation.started"));
-        assert!(!f1.contains("hidden-value"));
-        assert!(f2.contains("id: ev-ok"));
-        assert!(f2.contains("gamja.function.invocation.succeeded"));
-        assert!(!f2.contains("hidden-value"));
-
-        let _ = stop_tx.send(true);
-    }
-
-    #[tokio::test]
-    async fn cross_account_and_namespace_events_are_never_delivered() {
-        let ring = Arc::new(LiveEventRing::new(64));
-        let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
-            rings: vec![("node-1".into(), Arc::clone(&ring))],
-        });
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: None,
-                last_event_id: None,
-            },
-            source,
-            allow_arns("acct-a", &["fn-a"]),
-            stop_rx,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig {
-                poll_interval: Duration::from_millis(15),
-                heartbeat_interval: Duration::from_secs(5),
-                ..UserEventsStreamConfig::default()
-            },
-        )
-        .await
-        .expect("stream opens");
-
-        let mut body = resp.into_body();
-        let _ = next_frame_text(&mut body).await;
-
-        ring.push(test_event(
-            "foreign-acct",
-            "acct-b",
-            "acct-b",
-            "fn-b",
-            TraceEventType::FunctionInvocationSucceeded,
-        ));
-        ring.push(test_event(
-            "foreign-ns",
-            "acct-a",
-            "ns-other",
-            "fn-a",
-            TraceEventType::FunctionInvocationSucceeded,
-        ));
-        ring.push(test_event(
-            "own-ok",
-            "acct-a",
-            "acct-a",
-            "fn-a",
-            TraceEventType::FunctionInvocationSucceeded,
-        ));
-
-        let f = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-            .await
-            .expect("own event arrives")
-            .expect("frame");
-        assert!(f.contains("id: own-ok"));
-        assert!(!f.contains("foreign-acct"));
-        assert!(!f.contains("foreign-ns"));
-
-        let _ = stop_tx.send(true);
-    }
-
-    #[tokio::test]
-    async fn missing_get_function_fails_closed_upfront_and_midstream() {
-        let ring = Arc::new(LiveEventRing::new(64));
-        let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
-            rings: vec![("node-1".into(), Arc::clone(&ring))],
-        });
-
-        // 1. Explicit ?function=secret without lambda:GetFunction fails upfront with 403.
-        let (_tx1, rx1) = watch::channel(false);
-        let err = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: Some("secret".into()),
-                last_event_id: None,
-            },
-            Arc::clone(&source),
-            allow_arns("acct-a", &["allowed"]),
-            rx1,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig::default(),
-        )
-        .await
-        .expect_err("must reject missing GetFunction upfront");
-        assert!(matches!(err, UserApiError::Forbidden(_)));
-
-        // 2. Unfiltered stream encounters matched function without GetFunction -> ends stream.
-        let (_tx2, rx2) = watch::channel(false);
-        let resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: None,
-                last_event_id: None,
-            },
-            Arc::clone(&source),
-            allow_arns("acct-a", &["allowed"]),
-            rx2,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig {
-                poll_interval: Duration::from_millis(15),
-                heartbeat_interval: Duration::from_secs(5),
-                ..UserEventsStreamConfig::default()
-            },
-        )
-        .await
-        .expect("stream opens");
-
-        let mut body = resp.into_body();
-        let _ = next_frame_text(&mut body).await;
-
-        ring.push(test_event(
-            "ev-allowed",
-            "acct-a",
-            "acct-a",
-            "allowed",
-            TraceEventType::FunctionInvocationSucceeded,
-        ));
-        ring.push(test_event(
-            "ev-secret",
-            "acct-a",
-            "acct-a",
-            "secret",
-            TraceEventType::FunctionInvocationSucceeded,
-        ));
-
-        let first = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-            .await
-            .expect("allowed frame")
-            .expect("some frame");
-        assert!(first.contains("id: ev-allowed"));
-
-        // Stream MUST end immediately without delivering ev-secret.
-        let closed = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-            .await
-            .expect("stream closes promptly");
-        assert!(
-            closed.is_none(),
-            "expected stream EOF after missing GetFunction, got {closed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn authz_error_fails_closed_and_ends_stream() {
-        let ring = Arc::new(LiveEventRing::new(64));
-        let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
-            rings: vec![("node-1".into(), Arc::clone(&ring))],
-        });
-        let (_tx, rx) = watch::channel(false);
-        let resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: None,
-                last_event_id: None,
-            },
-            source,
-            Arc::new(StubAuthz {
-                allowed_arns: HashSet::new(),
-                force_error: true,
-            }),
-            rx,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig {
-                poll_interval: Duration::from_millis(15),
-                heartbeat_interval: Duration::from_secs(5),
-                ..UserEventsStreamConfig::default()
-            },
-        )
-        .await
-        .expect("unfiltered stream opens");
-
-        let mut body = resp.into_body();
-        let _ = next_frame_text(&mut body).await;
-
-        ring.push(test_event(
-            "ev-err",
-            "acct-a",
-            "acct-a",
-            "fn-a",
-            TraceEventType::FunctionInvocationStarted,
-        ));
-
-        let closed = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-            .await
-            .expect("stream closes promptly on authz error");
-        assert!(closed.is_none());
-    }
-
-    #[tokio::test]
-    async fn last_event_id_resume_hit_and_miss() {
-        let ring = Arc::new(LiveEventRing::new(3));
-        for id in ["ev-1", "ev-2", "ev-3", "ev-4"] {
-            ring.push(test_event(
-                id,
-                "acct-a",
-                "acct-a",
-                "fn-a",
-                TraceEventType::FunctionInvocationSucceeded,
-            ));
-        }
-        // Retained in ring: ev-2, ev-3, ev-4 (ev-1 evicted).
-        let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
-            rings: vec![("node-1".into(), Arc::clone(&ring))],
-        });
-
-        // Hit on ev-2 -> replays ev-3 and ev-4 without resync.
-        let (tx1, rx1) = watch::channel(false);
-        let hit_resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: None,
-                last_event_id: Some("ev-2".into()),
-            },
-            Arc::clone(&source),
-            allow_arns("acct-a", &["fn-a"]),
-            rx1,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig {
-                poll_interval: Duration::from_millis(20),
-                heartbeat_interval: Duration::from_secs(5),
-                ..UserEventsStreamConfig::default()
-            },
-        )
-        .await
-        .expect("resume hit opens");
-        let mut hit_body = hit_resp.into_body();
-        assert_eq!(
-            next_frame_text(&mut hit_body).await.as_deref(),
-            Some(": connected\n\n")
-        );
-        let r1 = next_frame_text(&mut hit_body).await.expect("ev-3");
-        let r2 = next_frame_text(&mut hit_body).await.expect("ev-4");
-        assert!(r1.contains("id: ev-3"));
-        assert!(r2.contains("id: ev-4"));
-        let _ = tx1.send(true);
-
-        // Miss on evicted ev-1 -> emits event: resync and streams subsequent live ev-5.
-        let (tx2, rx2) = watch::channel(false);
-        let miss_resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: None,
-                last_event_id: Some("ev-1".into()),
-            },
-            Arc::clone(&source),
-            allow_arns("acct-a", &["fn-a"]),
-            rx2,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig {
-                poll_interval: Duration::from_millis(20),
-                heartbeat_interval: Duration::from_secs(5),
-                ..UserEventsStreamConfig::default()
-            },
-        )
-        .await
-        .expect("resume miss opens");
-        let mut miss_body = miss_resp.into_body();
-        assert_eq!(
-            next_frame_text(&mut miss_body).await.as_deref(),
-            Some(": connected\n\n")
-        );
-        let resync = next_frame_text(&mut miss_body).await.expect("resync frame");
-        assert!(resync.contains("event: resync"));
-        assert!(resync.contains("ev-1"));
-
-        ring.push(test_event(
-            "ev-5",
-            "acct-a",
-            "acct-a",
-            "fn-a",
-            TraceEventType::FunctionInvocationStarted,
-        ));
-        let live = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut miss_body))
-            .await
-            .expect("live ev-5")
-            .expect("frame");
-        assert!(live.contains("id: ev-5"));
-        let _ = tx2.send(true);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn heartbeat_cadence_is_one_second_with_paused_clock() {
-        let ring = Arc::new(LiveEventRing::new(16));
-        let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
-            rings: vec![("node-1".into(), Arc::clone(&ring))],
-        });
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let resp = open_user_events_sse(
-            test_caller(),
-            StreamScope {
-                account: "acct-a".into(),
-                namespace: "acct-a".into(),
-                types_glob: None,
-                function_name: None,
-                last_event_id: None,
-            },
-            source,
-            allow_arns("acct-a", &["fn-a"]),
-            stop_rx,
-            Arc::new(AtomicUsize::new(0)),
-            UserEventsStreamConfig::default(),
-        )
-        .await
-        .expect("stream opens");
-
-        let mut body = resp.into_body();
-        assert_eq!(
-            next_frame_text(&mut body).await.as_deref(),
-            Some(": connected\n\n")
-        );
-
-        // Before 1 s elapses, no heartbeat frame has been sent.
-        tokio::time::advance(Duration::from_millis(900)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), next_frame_text(&mut body))
-                .await
-                .is_err(),
-            "heartbeat fired before 1s"
-        );
-
-        // Crossing the 1 s mark emits the first heartbeat.
-        tokio::time::advance(Duration::from_millis(100)).await;
-        let hb1 = next_frame_text(&mut body).await.expect("heartbeat 1");
-        assert_eq!(hb1, ": heartbeat\n\n");
-
-        // Advancing another 1 s emits the second heartbeat.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let hb2 = next_frame_text(&mut body).await.expect("heartbeat 2");
-        assert_eq!(hb2, ": heartbeat\n\n");
-
-        let _ = stop_tx.send(true);
-    }
-}
+mod tests;

@@ -115,8 +115,7 @@ mod tests {
                 namespace: "ns-a".into(),
                 types_glob: None,
                 function_name: None,
-                after_seq: 0,
-                last_event_id: None,
+                after: None,
                 limit: 10,
                 tail_only: false,
             }))
@@ -137,8 +136,7 @@ mod tests {
                 namespace: "ns-a".into(),
                 types_glob: None,
                 function_name: None,
-                after_seq: 0,
-                last_event_id: None,
+                after: None,
                 limit: 10,
                 tail_only: false,
             }))

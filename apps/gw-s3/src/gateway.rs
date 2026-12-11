@@ -43,7 +43,7 @@ pub struct S3GatewayNode {
     #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
     outbox: Arc<S3OutboxEmitter>,
-    live_events_publisher: Arc<AsyncLiveEventPublisher>,
+    live_events_publisher: Option<Arc<AsyncLiveEventPublisher>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
 }
@@ -207,20 +207,21 @@ impl S3GatewayNode {
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
-        let live_events_publisher = pool
-            .live_events_client()?
-            .into_async_publisher(tokio::runtime::Handle::current());
-        s3_cfg.security.trace_event_publisher =
-            Some(Arc::clone(&live_events_publisher)
-                as Arc<dyn contracts::events::TraceEventPublisher>);
-        if let Some(ref endpoint) = config.function_endpoint {
+        let live_events_publisher = if let Some(ref endpoint) = config.function_endpoint {
+            let live_events_publisher = pool
+                .live_events_client()?
+                .into_async_publisher(tokio::runtime::Handle::current());
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,
                 authority.clone(),
                 cluster_tls.clone(),
+                live_events_publisher.clone(),
             )?;
             s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
-        }
+            Some(live_events_publisher)
+        } else {
+            None
+        };
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;
@@ -339,7 +340,9 @@ impl S3GatewayNode {
                     drop(gw);
                 }
                 capture_error(&mut err, auth.quiesce(remaining_drain(deadline)).await);
-                live_events_publisher.shutdown();
+                if let Some(publisher) = live_events_publisher {
+                    publisher.shutdown();
+                }
                 outbox.shutdown(remaining_drain(deadline)).await;
                 err.map_or(Ok(()), Err)
             },

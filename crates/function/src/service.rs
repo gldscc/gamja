@@ -18,7 +18,7 @@ mod version;
 
 pub use dlq::{FailureRouteOutcome, RecordInvocationInput};
 pub use event_invoke_config::EffectiveEventInvokeConfig;
-pub use events::{EsmBatchTracer, EsmEventInput, InvocationEventInput};
+pub use events::{EsmBatchTracer, EsmEventInput, InvocationEventInput, TraceFailure};
 pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncTarget};
 
 use crate::{

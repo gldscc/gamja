@@ -110,6 +110,7 @@ impl ConsoleUserNode {
             console_http,
             user_ops,
             cfg: core.router_cfg.clone(),
+            function_region: config.function_region.clone(),
             drain_timeout: core.drain_timeout,
             tls: core.tls.clone(),
         })

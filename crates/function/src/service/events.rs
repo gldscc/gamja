@@ -4,14 +4,47 @@ use super::{FailureRouteOutcome, FunctionService};
 use crate::{
     aws::validation::function_arn,
     esm::EventSourceMappingRecord,
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::{CodeBundleStore, FunctionErrorKind, FunctionMetadataStore, FunctionRuntime},
     record::AsyncInvocationEnvelope,
 };
 use contracts::events::{
     TraceCloudEvent, TraceEventData, TraceEventPublisher, TraceEventType, payload_digest_sha256,
-    sanitize_error_type,
 };
 use std::{sync::Arc, time::Instant};
+
+/// Runtime-owned failure classifications allowed in live function trace metadata.
+#[derive(Clone, Copy)]
+pub enum TraceFailure {
+    Unhandled,
+    RuntimeError,
+    ResourceNotFound,
+    EventAgeExceeded,
+    ResponseSizeTooLarge,
+    BatchFailureResponseError,
+    SqsDeleteBatchError,
+}
+
+impl From<FunctionErrorKind> for TraceFailure {
+    fn from(kind: FunctionErrorKind) -> Self {
+        match kind {
+            FunctionErrorKind::Unhandled => Self::Unhandled,
+        }
+    }
+}
+
+impl TraceFailure {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unhandled => "Unhandled",
+            Self::RuntimeError => "RuntimeError",
+            Self::ResourceNotFound => "ResourceNotFound",
+            Self::EventAgeExceeded => "EventAgeExceeded",
+            Self::ResponseSizeTooLarge => "Function.ResponseSizeTooLarge",
+            Self::BatchFailureResponseError => "BatchFailureResponseError",
+            Self::SqsDeleteBatchError => "SqsDeleteBatchError",
+        }
+    }
+}
 
 /// Metadata for one function invocation lifecycle CloudEvent.
 pub struct InvocationEventInput<'a> {
@@ -21,7 +54,7 @@ pub struct InvocationEventInput<'a> {
     pub request_id: &'a str,
     pub duration_ms: Option<u64>,
     pub attempt: Option<u32>,
-    pub error_type: Option<&'a str>,
+    pub error_type: Option<TraceFailure>,
     pub payload: &'a [u8],
 }
 
@@ -35,7 +68,7 @@ pub struct EsmEventInput<'a> {
     pub settled_count: Option<u32>,
     pub failed_count: Option<u32>,
     pub duration_ms: Option<u64>,
-    pub error_type: Option<&'a str>,
+    pub error_type: Option<TraceFailure>,
 }
 
 impl<M, C, R> FunctionService<M, C, R>
@@ -143,7 +176,7 @@ where
         &self,
         env: &AsyncInvocationEnvelope,
         duration_ms: u64,
-        error_type: &str,
+        error_type: TraceFailure,
     ) {
         self.publish_invocation_event(InvocationEventInput {
             event_type: TraceEventType::FunctionInvocationRetrying,
@@ -164,7 +197,7 @@ where
         routed: FailureRouteOutcome,
         duration_ms: u64,
         attempts: u32,
-        error_type: &str,
+        error_type: TraceFailure,
     ) {
         let event_type = match routed {
             FailureRouteOutcome::DeliveredToDefaultDlq => {
@@ -201,7 +234,7 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
-    pub fn failed(&self, error_type: &str) {
+    pub fn failed(&self, error_type: TraceFailure) {
         self.service.publish_esm_event(EsmEventInput {
             event_type: TraceEventType::EsmBatchFailed,
             namespace: &self.mapping.namespace,
@@ -257,7 +290,7 @@ fn build_invocation_event(region: &str, input: InvocationEventInput<'_>) -> Trac
     data.invocation_id = Some(input.request_id.to_owned());
     data.duration_ms = input.duration_ms;
     data.attempt = input.attempt;
-    data.error_type = input.error_type.map(sanitize_error_type);
+    data.error_type = input.error_type.map(|failure| failure.as_str().to_owned());
     data.payload_digest = Some(payload_digest_sha256(input.payload));
 
     let subject = format!("{}/function/{}", input.namespace, input.function_name);
@@ -279,7 +312,7 @@ fn build_esm_event(region: &str, input: EsmEventInput<'_>) -> TraceCloudEvent {
     data.settled_count = input.settled_count;
     data.failed_count = input.failed_count;
     data.duration_ms = input.duration_ms;
-    data.error_type = input.error_type.map(sanitize_error_type);
+    data.error_type = input.error_type.map(|failure| failure.as_str().to_owned());
 
     let subject = format!("{}/esm/{}", input.namespace, input.esm_uuid);
     TraceCloudEvent::new("/gamja/esm/sqs", input.event_type, subject, data)
@@ -301,7 +334,7 @@ mod tests {
                 request_id: "inv-42",
                 duration_ms: Some(15),
                 attempt: Some(1),
-                error_type: Some("BoomError: leaked=token\nstack"),
+                error_type: Some(TraceFailure::from(FunctionErrorKind::Unhandled)),
                 payload: secret_payload,
             },
         );
@@ -312,7 +345,7 @@ mod tests {
         );
         let raw = serde_json::to_string(&ev).expect("serialize");
         assert!(!raw.contains("sk_secret_999"));
-        assert!(!raw.contains("leaked=token"));
+        assert_eq!(ev.data.error_type.as_deref(), Some("Unhandled"));
 
         let esm = build_esm_event(
             "us-east-1",

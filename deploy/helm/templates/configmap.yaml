@@ -78,6 +78,7 @@ data:
     registry_endpoint = {{ .Values.registry.publicOrigin | quote }}
     {{- end }}
     drain_timeout_seconds = {{ int .Values.console.drainTimeoutSeconds }}
+    function_region = {{ .Values.function.region | quote }}
 
     [auth]
     {{- if .Values.auth.bootstrapAdminPasswordEnv }}

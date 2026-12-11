@@ -11,6 +11,7 @@ pub use wire::{
 
 use crate::{Gateway, authentication::authorize};
 use async_trait::async_trait;
+use contracts::events::{TraceCloudEvent, TraceEventData, TraceEventType, payload_digest_sha256};
 use model::{Result, time::now_ms};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use serde::{Deserialize, Serialize};
@@ -163,12 +164,14 @@ pub trait SqsEventDispatcher: Send + Sync {
 /// and validating destination permissions on `PutBucketNotificationConfiguration`.
 #[async_trait]
 pub trait FunctionEventDispatcher: Send + Sync {
+    /// Queue an invocation. Publish its trace only after the destination accepts it.
     async fn dispatch_s3_event(
         &self,
         function_arn: &str,
         source_bucket_arn: &str,
         source_namespace: &str,
         payload_json: String,
+        trace: Option<S3DispatchTrace>,
     ) -> std::result::Result<(), String>;
 
     async fn validate_s3_trigger(
@@ -380,126 +383,102 @@ pub(crate) async fn emit_object_event(
                 (size, e_tag.as_deref()),
                 (&verified.owner_namespace, ctx),
             );
-            let digest = contracts::events::payload_digest_sha256(body.as_bytes());
-            match fn_disp
+            let trace = S3DispatchTrace::new(
+                &verified.owner_namespace,
+                bucket,
+                event_name,
+                &rule.function_arn,
+                &ctx.request_id,
+                payload_digest_sha256(body.as_bytes()),
+            );
+            if let Err(err) = fn_disp
                 .dispatch_s3_event(
                     &rule.function_arn,
                     &bucket_arn,
                     &verified.owner_namespace,
                     body,
+                    trace,
                 )
                 .await
             {
-                Ok(()) => {
-                    if let Some(publisher) = &gateway.state.config.security.trace_event_publisher {
-                        publish_s3_dispatched_event(
-                            publisher.as_ref(),
-                            &verified.owner_namespace,
-                            bucket,
-                            event_name,
-                            &rule.function_arn,
-                            &ctx.request_id,
-                            digest,
-                        );
-                    }
-                }
-                Err(err) => {
-                    FUNCTION_NOTIFICATION_FAILURES.fetch_add(1, Ordering::Relaxed);
-                    model::log::warn(
-                        "s3",
-                        "function notification dispatch failed",
-                        &[
-                            model::log::Field::str("bucket", bucket),
-                            model::log::Field::str("function_arn", &rule.function_arn),
-                            model::log::Field::str("error", &err),
-                        ],
-                    );
-                }
+                FUNCTION_NOTIFICATION_FAILURES.fetch_add(1, Ordering::Relaxed);
+                model::log::warn(
+                    "s3",
+                    "function notification dispatch failed",
+                    &[
+                        model::log::Field::str("bucket", bucket),
+                        model::log::Field::str("function_arn", &rule.function_arn),
+                        model::log::Field::str("error", &err),
+                    ],
+                );
             }
         }
     }
 }
 
-fn publish_s3_dispatched_event(
-    publisher: &dyn contracts::events::TraceEventPublisher,
-    owner_namespace: &str,
-    bucket: &str,
-    s3_event_name: &str,
-    function_arn: &str,
-    request_id: &str,
-    payload_digest: String,
-) {
-    let (region, function_name, canonical_arn) = match contracts::authz::parse_arn(function_arn) {
-        Ok(arn) => {
-            let fn_name = arn
-                .resource
-                .strip_prefix("function:")
-                .unwrap_or(&arn.resource)
-                .split(':')
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            (arn.region.clone(), fn_name, arn.to_gamja_arn())
+/// Trace metadata prepared for a queued S3 notification.
+pub struct S3DispatchTrace(TraceEventData);
+
+impl S3DispatchTrace {
+    pub fn new(
+        owner_namespace: &str,
+        bucket: &str,
+        s3_event_name: &str,
+        function_arn: &str,
+        request_id: &str,
+        payload_digest: String,
+    ) -> Option<Self> {
+        let arn = contracts::authz::parse_arn(function_arn).ok()?;
+        let function_name = arn.resource.strip_prefix("function:")?.split(':').next()?;
+        if function_name.is_empty() {
+            return None;
         }
-        Err(_) => return,
-    };
-    if function_name.is_empty() {
-        return;
+        let mut data = TraceEventData::for_function(
+            owner_namespace,
+            owner_namespace,
+            function_name,
+            TraceEventType::S3EventDispatched.default_status(),
+        );
+        data.function_arn = Some(arn.to_gamja_arn());
+        data.region = Some(arn.region);
+        data.bucket = Some(bucket.to_owned());
+        data.s3_event_name = Some(s3_event_name.to_owned());
+        if !request_id.is_empty() {
+            data.invocation_id = Some(request_id.to_owned());
+        }
+        data.payload_digest = Some(payload_digest);
+        Some(Self(data))
     }
-    let mut data = contracts::events::TraceEventData::for_function(
-        owner_namespace,
-        owner_namespace,
-        &function_name,
-        contracts::events::TraceEventType::S3EventDispatched.default_status(),
-    );
-    data.region = Some(region);
-    data.function_arn = Some(canonical_arn);
-    data.bucket = Some(bucket.to_owned());
-    data.s3_event_name = Some(s3_event_name.to_owned());
-    if !request_id.is_empty() {
-        data.invocation_id = Some(request_id.to_owned());
+
+    /// Stamp the event when the Function gateway accepts the dispatch.
+    pub fn accepted(self) -> TraceCloudEvent {
+        let subject = format!("{}/function/{}", self.0.namespace, self.0.function_name);
+        TraceCloudEvent::new(
+            "/gamja/s3/events",
+            TraceEventType::S3EventDispatched,
+            subject,
+            self.0,
+        )
     }
-    data.payload_digest = Some(payload_digest);
-    let subject = format!("{owner_namespace}/function/{function_name}");
-    publisher.publish(contracts::events::TraceCloudEvent::new(
-        "/gamja/s3/events",
-        contracts::events::TraceEventType::S3EventDispatched,
-        subject,
-        data,
-    ));
 }
 
 #[cfg(test)]
 mod trace_event_tests {
     use super::*;
-    use contracts::events::{
-        TraceCloudEvent, TraceEventPublisher, TraceEventType, payload_digest_sha256,
-    };
-    use parking_lot::Mutex;
-
-    struct Capture(Mutex<Vec<TraceCloudEvent>>);
-    impl TraceEventPublisher for Capture {
-        fn publish(&self, event: TraceCloudEvent) {
-            self.0.lock().push(event);
-        }
-    }
 
     #[test]
     fn s3_dispatched_event_omits_object_bytes_and_secrets() {
-        let cap = Capture(Mutex::new(Vec::new()));
         let digest = payload_digest_sha256(b"secret-object-body");
-        publish_s3_dispatched_event(
-            &cap,
+        let ev = S3DispatchTrace::new(
             "acct-a",
             "photos",
             "s3:ObjectCreated:Put",
             "arn:aws:lambda:us-east-1:acct-a:function:thumb:v1",
             "req-1",
             digest.clone(),
-        );
-        let events = cap.0.lock();
-        assert_eq!(events.len(), 1);
-        let ev = &events[0];
+        )
+        .unwrap()
+        .accepted();
         ev.validate().expect("valid cloudevent");
         assert_eq!(ev.event_type, TraceEventType::S3EventDispatched);
         assert_eq!(ev.data.account, "acct-a");
@@ -511,7 +490,7 @@ mod trace_event_tests {
             Some("s3:ObjectCreated:Put")
         );
         assert_eq!(ev.data.payload_digest.as_deref(), Some(digest.as_str()));
-        let raw = serde_json::to_string(ev).expect("json");
+        let raw = serde_json::to_string(&ev).unwrap();
         assert!(!raw.contains("secret-object-body"));
     }
 }

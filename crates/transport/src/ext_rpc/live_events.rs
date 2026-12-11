@@ -8,10 +8,10 @@ use crate::{
     server::{ExtensionRbacPolicy, MultiplexRouter, RpcServiceExtension},
 };
 use contracts::events::{
-    DEFAULT_LIVE_EVENT_RING_CAPACITY, LiveEventsPollRequest, LiveEventsPollResponse,
-    LiveEventsRpcReq, LiveEventsRpcResp, MAX_LIVE_EVENTS_PUBLISH_BATCH, TraceCloudEvent,
-    TraceEventPublisher, decode_live_events_req, decode_live_events_resp, encode_live_events_req,
-    encode_live_events_resp,
+    DEFAULT_LIVE_EVENT_RING_CAPACITY, LiveEventsCursor, LiveEventsPollRequest,
+    LiveEventsPollResponse, LiveEventsRpcReq, LiveEventsRpcResp, MAX_LIVE_EVENTS_PUBLISH_BATCH,
+    TraceCloudEvent, TraceEventPublisher, decode_live_events_req, decode_live_events_resp,
+    encode_live_events_req, encode_live_events_resp,
 };
 use model::{BoundedRing, Error, Result, io::Class};
 use parking_lot::Mutex;
@@ -135,7 +135,7 @@ impl LiveEventsClient {
     pub fn poll_all_nodes(
         &self,
         base_req: &LiveEventsPollRequest,
-        per_node_after_seq: &BTreeMap<String, u64>,
+        cursors: &BTreeMap<String, LiveEventsCursor>,
     ) -> Result<Vec<(String, LiveEventsPollResponse)>> {
         let nodes = self.resolve_nodes()?;
         if nodes.is_empty() {
@@ -148,12 +148,7 @@ impl LiveEventsClient {
             .into_iter()
             .map(|(node_id, conn)| {
                 let mut req = base_req.clone();
-                if req.last_event_id.is_none() && !req.tail_only {
-                    req.after_seq = per_node_after_seq
-                        .get(&node_id)
-                        .copied()
-                        .unwrap_or(base_req.after_seq);
-                }
+                req.after = cursors.get(&node_id).cloned();
                 let body = encode_live_events_req(&LiveEventsRpcReq::Poll(req))?;
                 Ok((node_id, conn, body))
             })

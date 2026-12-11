@@ -1,7 +1,8 @@
 //! Synchronous and asynchronous (`InvocationType=Event`) invocation.
 
 use super::{
-    COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot, InvocationEventInput, RecordInvocationInput,
+    COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot, InvocationEventInput,
+    RecordInvocationInput, TraceFailure,
 };
 use crate::{
     aws::{
@@ -228,7 +229,7 @@ where
                     request_id: &req_id_for_record,
                     duration_ms: Some(duration_ms),
                     attempt: Some(1),
-                    error_type: Some(err.code()),
+                    error_type: Some(TraceFailure::RuntimeError),
                     payload: &req_payload_for_record,
                 });
                 self.record_invocation(RecordInvocationInput {
@@ -248,7 +249,8 @@ where
             }
         };
 
-        let (payload, function_error) = if outcome.payload.len() > max_payload {
+        let response_too_large = outcome.payload.len() > max_payload;
+        let (payload, function_error) = if response_too_large {
             let body = serde_json::json!({
                 "errorType": "Function.ResponseSizeTooLarge",
                 "errorMessage": format!(
@@ -279,7 +281,13 @@ where
             request_id: &req_id_for_record,
             duration_ms: Some(duration_ms),
             attempt: Some(1),
-            error_type: error_type.as_deref(),
+            error_type: function_error.map(|kind| {
+                if response_too_large {
+                    TraceFailure::ResponseSizeTooLarge
+                } else {
+                    TraceFailure::from(kind)
+                }
+            }),
             payload: &req_payload_for_record,
         });
         self.record_invocation(RecordInvocationInput {

@@ -431,21 +431,6 @@ pub fn payload_digest_sha256(payload: &[u8]) -> String {
     model::hex::encode(&sha256(payload))
 }
 
-/// Sanitize an error classification string into a short, secret-free identifier token.
-pub fn sanitize_error_type(raw: &str) -> String {
-    let token: String = raw
-        .chars()
-        .take_while(|c| !c.is_control() && !c.is_whitespace())
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
-        .take(96)
-        .collect();
-    if token.is_empty() {
-        "UnhandledError".to_owned()
-    } else {
-        token
-    }
-}
-
 fn format_rfc3339_ms_utc(unix_ms: u64) -> String {
     let secs = unix_ms / 1_000;
     let millis = unix_ms % 1_000;
@@ -535,8 +520,8 @@ mod tests {
         data.error_type = Some("Error: secret=abc\nstack trace".into());
         assert!(data.validate().is_err());
 
-        data.error_type = Some(sanitize_error_type("TimeoutError: secret=abc\nstack"));
-        assert_eq!(data.error_type.as_deref(), Some("TimeoutError:"));
+        data.error_type = Some("TimeoutError".into());
+        assert_eq!(data.error_type.as_deref(), Some("TimeoutError"));
         data.validate().expect("sanitized error_type validates");
     }
 

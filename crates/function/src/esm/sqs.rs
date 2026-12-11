@@ -10,6 +10,7 @@ use super::{
     record::{ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_OK, EventSourceMappingRecord},
     sqs_codec::{SqsWireMessage, build_sqs_event_payload, compute_deletable_messages},
 };
+use crate::service::TraceFailure;
 use crate::{
     FunctionError, FunctionResult, FunctionService,
     aws::{
@@ -273,20 +274,20 @@ where
                 function_error: Some(_),
                 ..
             }) => {
-                trace.failed("UnhandledError");
+                trace.failed(TraceFailure::Unhandled);
                 return PollOutcome::Error {
                     processing_result: "PROBLEM: Function returned an unhandled error".to_owned(),
                 };
             }
             Ok(_) => Bytes::new(),
             Err(FunctionError::ResourceNotFound(_)) => {
-                trace.failed("ResourceNotFound");
+                trace.failed(TraceFailure::ResourceNotFound);
                 return PollOutcome::Error {
                     processing_result: ESM_RESULT_FUNCTION_NOT_FOUND.to_owned(),
                 };
             }
             Err(err) => {
-                trace.failed(err.code());
+                trace.failed(TraceFailure::RuntimeError);
                 return PollOutcome::Error {
                     processing_result: format!(
                         "PROBLEM: Function invocation failed: {}",
@@ -304,7 +305,7 @@ where
         ) {
             Ok(list) => list,
             Err(problem) => {
-                trace.failed("BatchFailureResponseError");
+                trace.failed(TraceFailure::BatchFailureResponseError);
                 return PollOutcome::Error {
                     processing_result: problem,
                 };
@@ -316,7 +317,7 @@ where
                 .delete_batch(&queue_url, &mapping.event_source_arn, &creds, &to_delete)
                 .await
             {
-                trace.failed("SqsDeleteBatchError");
+                trace.failed(TraceFailure::SqsDeleteBatchError);
                 return PollOutcome::Error {
                     processing_result: problem,
                 };

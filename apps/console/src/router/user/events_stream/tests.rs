@@ -1,0 +1,587 @@
+use super::*;
+use contracts::events::{
+    LiveEventRing, TraceCloudEvent, TraceEventData, TraceEventType, payload_digest_sha256,
+};
+use http_body_util::BodyExt;
+use std::collections::HashSet;
+
+struct RingEventsSource {
+    rings: Vec<(String, Arc<LiveEventRing>)>,
+}
+
+impl UserEventsSource for RingEventsSource {
+    fn poll_all_nodes(
+        &self,
+        base_req: &LiveEventsPollRequest,
+        cursors: &ResumePosition,
+    ) -> Result<RingReplies> {
+        let mut out = Vec::with_capacity(self.rings.len());
+        for (node_id, ring) in &self.rings {
+            let mut req = base_req.clone();
+            req.after = cursors.get(node_id).cloned();
+            out.push((node_id.clone(), ring.poll(&req)));
+        }
+        Ok(out)
+    }
+}
+
+struct StubAuthz {
+    allowed_arns: HashSet<String>,
+    force_error: bool,
+}
+
+impl FunctionAuthzEvaluator for StubAuthz {
+    fn authorize_get_function<'a>(
+        &'a self,
+        _caller: &'a UserHttpAuth,
+        function_arn: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>> {
+        let err = self.force_error;
+        let allowed = self.allowed_arns.contains(function_arn);
+        Box::pin(async move {
+            if err {
+                return Err(UserApiError::Core(Error::Unauthorized));
+            }
+            Ok(allowed)
+        })
+    }
+}
+
+fn test_caller() -> UserHttpAuth {
+    UserHttpAuth {
+        principal: "alice".to_owned(),
+        cookie: String::new(),
+        csrf_token: String::new(),
+        signing_access_key: None,
+        signing_credential: None,
+        authz_principal: None,
+    }
+}
+
+fn test_event(
+    id: &str,
+    account: &str,
+    ns: &str,
+    fn_name: &str,
+    ty: TraceEventType,
+) -> TraceCloudEvent {
+    let mut data = TraceEventData::for_function(account, ns, fn_name, ty.default_status());
+    data.region = Some("us-east-1".into());
+    data.invocation_id = Some(format!("req-{id}"));
+    data.payload_digest = Some(payload_digest_sha256(b"{\"secret\":\"hidden-value\"}"));
+    TraceCloudEvent::new_at(
+        id,
+        "/gamja/function",
+        ty,
+        "2026-01-02T03:04:05.000Z",
+        format!("{ns}/function/{fn_name}"),
+        data,
+    )
+}
+
+async fn next_frame_text(body: &mut BoxBody) -> Option<String> {
+    let frame = body.frame().await?.ok()?;
+    let data = frame.into_data().ok()?;
+    Some(String::from_utf8_lossy(&data).into_owned())
+}
+
+fn allow_arns(ns: &str, fns: &[&str]) -> Arc<dyn FunctionAuthzEvaluator> {
+    let allowed_arns = fns
+        .iter()
+        .map(|f| Arn::function("us-east-1", ns, f, None).to_gamja_arn())
+        .collect();
+    Arc::new(StubAuthz {
+        allowed_arns,
+        force_error: false,
+    })
+}
+
+#[tokio::test]
+async fn live_invocation_events_stream_started_and_succeeded_within_one_second() {
+    let ring = Arc::new(LiveEventRing::new(64));
+    let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
+        rings: vec![("node-1".into(), Arc::clone(&ring))],
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let resp = open_user_events_sse(
+        test_caller(),
+        StreamScope {
+            account: "acct-a".into(),
+            namespace: "acct-a".into(),
+            types_glob: Some("gamja.function.invocation.*".into()),
+            function_name: Some("resize".into()),
+            last_event_id: None,
+        },
+        source,
+        allow_arns("acct-a", &["resize"]),
+        stop_rx,
+        Arc::new(AtomicUsize::new(0)),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_secs(5),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        resp.headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream; charset=utf-8")
+    );
+    let mut body = resp.into_body();
+    assert_eq!(
+        next_frame_text(&mut body).await.as_deref(),
+        Some(": connected\n\n")
+    );
+
+    let started_at = std::time::Instant::now();
+    ring.push(test_event(
+        "ev-start",
+        "acct-a",
+        "acct-a",
+        "resize",
+        TraceEventType::FunctionInvocationStarted,
+    ));
+    ring.push(test_event(
+        "ev-ok",
+        "acct-a",
+        "acct-a",
+        "resize",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+
+    let f1 = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    let f2 = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(started_at.elapsed() < Duration::from_secs(1));
+    assert!(f1.contains(r#""id":"ev-start""#));
+    assert!(f1.contains("gamja.function.invocation.started"));
+    assert!(!f1.contains("hidden-value"));
+    assert!(f2.contains(r#""id":"ev-ok""#));
+    assert!(f2.contains("gamja.function.invocation.succeeded"));
+    assert!(!f2.contains("hidden-value"));
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn cross_account_and_namespace_events_are_never_delivered() {
+    let ring = Arc::new(LiveEventRing::new(64));
+    let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
+        rings: vec![("node-1".into(), Arc::clone(&ring))],
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let resp = open_user_events_sse(
+        test_caller(),
+        StreamScope {
+            account: "acct-a".into(),
+            namespace: "acct-a".into(),
+            types_glob: None,
+            function_name: None,
+            last_event_id: None,
+        },
+        source,
+        allow_arns("acct-a", &["fn-a"]),
+        stop_rx,
+        Arc::new(AtomicUsize::new(0)),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(15),
+            heartbeat_interval: Duration::from_secs(5),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut body = resp.into_body();
+    let _ = next_frame_text(&mut body).await;
+
+    ring.push(test_event(
+        "foreign-acct",
+        "acct-b",
+        "acct-b",
+        "fn-b",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+    ring.push(test_event(
+        "foreign-ns",
+        "acct-a",
+        "ns-other",
+        "fn-a",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+    ring.push(test_event(
+        "own-ok",
+        "acct-a",
+        "acct-a",
+        "fn-a",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+
+    let f = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.contains(r#""id":"own-ok""#));
+    assert!(!f.contains("foreign-acct"));
+    assert!(!f.contains("foreign-ns"));
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn explicit_filter_rejects_and_unfiltered_stream_skips_iam_denials() {
+    let ring = Arc::new(LiveEventRing::new(64));
+    let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
+        rings: vec![("node-1".into(), Arc::clone(&ring))],
+    });
+
+    // 1. Explicit ?function=secret without lambda:GetFunction fails upfront with 403.
+    let (_tx1, rx1) = watch::channel(false);
+    let err = open_user_events_sse(
+        test_caller(),
+        StreamScope {
+            account: "acct-a".into(),
+            namespace: "acct-a".into(),
+            types_glob: None,
+            function_name: Some("secret".into()),
+            last_event_id: None,
+        },
+        Arc::clone(&source),
+        allow_arns("acct-a", &["allowed"]),
+        rx1,
+        Arc::new(AtomicUsize::new(0)),
+        UserEventsStreamConfig::default(),
+    )
+    .await
+    .expect_err("must reject missing GetFunction upfront");
+    assert!(matches!(err, UserApiError::Forbidden(_)));
+
+    // An unfiltered stream delivers allowed events across an ordinary IAM denial.
+    let (_tx2, rx2) = watch::channel(false);
+    let resp = open_user_events_sse(
+        test_caller(),
+        StreamScope {
+            account: "acct-a".into(),
+            namespace: "acct-a".into(),
+            types_glob: None,
+            function_name: None,
+            last_event_id: None,
+        },
+        Arc::clone(&source),
+        allow_arns("acct-a", &["allowed"]),
+        rx2,
+        Arc::new(AtomicUsize::new(0)),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(15),
+            heartbeat_interval: Duration::from_secs(5),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut body = resp.into_body();
+    let _ = next_frame_text(&mut body).await;
+
+    ring.push(test_event(
+        "ev-allowed",
+        "acct-a",
+        "acct-a",
+        "allowed",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+    ring.push(test_event(
+        "ev-secret",
+        "acct-a",
+        "acct-a",
+        "secret",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+
+    ring.push(test_event(
+        "ev-next",
+        "acct-a",
+        "acct-a",
+        "allowed",
+        TraceEventType::FunctionInvocationSucceeded,
+    ));
+
+    let first = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.contains(r#""id":"ev-allowed""#));
+
+    let next = read_frame(&mut body).await;
+    assert!(next.contains(r#""id":"ev-next""#));
+    assert!(!next.contains("ev-secret"));
+}
+
+#[tokio::test]
+async fn authz_error_fails_closed_and_ends_stream() {
+    let ring = Arc::new(LiveEventRing::new(64));
+    let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
+        rings: vec![("node-1".into(), Arc::clone(&ring))],
+    });
+    let (_tx, rx) = watch::channel(false);
+    let resp = open_user_events_sse(
+        test_caller(),
+        StreamScope {
+            account: "acct-a".into(),
+            namespace: "acct-a".into(),
+            types_glob: None,
+            function_name: None,
+            last_event_id: None,
+        },
+        source,
+        Arc::new(StubAuthz {
+            allowed_arns: HashSet::new(),
+            force_error: true,
+        }),
+        rx,
+        Arc::new(AtomicUsize::new(0)),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(15),
+            heartbeat_interval: Duration::from_secs(5),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut body = resp.into_body();
+    let _ = next_frame_text(&mut body).await;
+
+    ring.push(test_event(
+        "ev-err",
+        "acct-a",
+        "acct-a",
+        "fn-a",
+        TraceEventType::FunctionInvocationStarted,
+    ));
+
+    let closed = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
+        .await
+        .unwrap();
+    assert!(closed.is_none());
+}
+
+async fn read_frame(body: &mut BoxBody) -> String {
+    tokio::time::timeout(Duration::from_secs(1), next_frame_text(body))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn frame_position(frame: &str) -> String {
+    frame
+        .lines()
+        .find_map(|line| line.strip_prefix("id: "))
+        .unwrap()
+        .to_owned()
+}
+
+fn scope() -> StreamScope {
+    StreamScope {
+        account: "acct-a".into(),
+        namespace: "acct-a".into(),
+        types_glob: None,
+        function_name: None,
+        last_event_id: None,
+    }
+}
+
+async fn open_test_stream(
+    scope: StreamScope,
+    source: Arc<dyn UserEventsSource>,
+    authz: Arc<dyn FunctionAuthzEvaluator>,
+    cfg: UserEventsStreamConfig,
+) -> (watch::Sender<bool>, BoxBody) {
+    let (stop, stopping) = watch::channel(false);
+    let response = open_user_events_sse(
+        test_caller(),
+        scope,
+        source,
+        authz,
+        stopping,
+        Arc::new(AtomicUsize::new(0)),
+        cfg,
+    )
+    .await
+    .unwrap();
+    let mut body = response.into_body();
+    assert_eq!(read_frame(&mut body).await, ": connected\n\n");
+    (stop, body)
+}
+
+fn success(id: &str) -> TraceCloudEvent {
+    test_event(
+        id,
+        "acct-a",
+        "acct-a",
+        "fn-a",
+        TraceEventType::FunctionInvocationSucceeded,
+    )
+}
+
+#[tokio::test]
+async fn reconnect_replays_pending_events_from_every_ring() {
+    let a = Arc::new(LiveEventRing::new(4));
+    let b = Arc::new(LiveEventRing::new(4));
+    b.push(success("b-before-subscribe"));
+    let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
+        rings: vec![
+            ("node-a".into(), Arc::clone(&a)),
+            ("node-b".into(), Arc::clone(&b)),
+        ],
+    });
+    let authz = allow_arns("acct-a", &["fn-a"]);
+    let (stop, mut body) = open_test_stream(
+        scope(),
+        Arc::clone(&source),
+        Arc::clone(&authz),
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+
+    // The first poll can already have queued all three events when the client disconnects.
+    let first_seq = a.push(success("a-delivered"));
+    a.push(success("a-pending"));
+    b.push(success("b-pending"));
+    let frame = read_frame(&mut body).await;
+    assert!(frame.contains(r#""id":"a-delivered""#));
+    let position = frame_position(&frame);
+    drop(body);
+    drop(stop);
+
+    let (_stop, mut body) = open_test_stream(
+        StreamScope {
+            last_event_id: Some(position.clone()),
+            ..scope()
+        },
+        Arc::clone(&source),
+        Arc::clone(&authz),
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+    assert!(read_frame(&mut body).await.contains(r#""id":"a-pending""#));
+    assert!(read_frame(&mut body).await.contains(r#""id":"b-pending""#));
+
+    for _ in 0..a.capacity() {
+        a.push(success("a-new"));
+    }
+    assert!(a.latest_seq() - first_seq > a.capacity() as u64);
+    let (_stop, mut body) = open_test_stream(
+        StreamScope {
+            last_event_id: Some(position),
+            ..scope()
+        },
+        source,
+        authz,
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+    assert!(read_frame(&mut body).await.starts_with("event: resync"));
+    for _ in 0..a.capacity() {
+        assert!(read_frame(&mut body).await.contains(r#""id":"a-new""#));
+    }
+    assert!(read_frame(&mut body).await.contains(r#""id":"b-pending""#));
+}
+
+#[tokio::test]
+async fn explicit_function_checks_the_configured_lambda_region_at_open_and_delivery() {
+    let ring = Arc::new(LiveEventRing::new(16));
+    let source = Arc::new(RingEventsSource {
+        rings: vec![("node-a".into(), Arc::clone(&ring))],
+    });
+    let region = "eu-west-2";
+    let authz = Arc::new(StubAuthz {
+        allowed_arns: HashSet::from([Arn::function(region, "acct-a", "fn-a", None).to_gamja_arn()]),
+        force_error: false,
+    });
+    let (_stop, mut body) = open_test_stream(
+        StreamScope {
+            function_name: Some("fn-a".into()),
+            ..scope()
+        },
+        source,
+        authz,
+        UserEventsStreamConfig {
+            default_region: region.into(),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await;
+
+    ring.push(success("different-region"));
+    let mut event = success("matching-region");
+    event.data.region = Some(region.into());
+    event.data.function_arn =
+        Some(Arn::function(region, "acct-a", "fn-a", Some("v1")).to_gamja_arn());
+    ring.push(event);
+    assert!(
+        read_frame(&mut body)
+            .await
+            .contains(r#""id":"matching-region""#)
+    );
+}
+
+struct PendingPoll {
+    source: RingEventsSource,
+    entered: tokio::sync::Notify,
+    release: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl UserEventsSource for PendingPoll {
+    fn poll_all_nodes(
+        &self,
+        req: &LiveEventsPollRequest,
+        cursors: &ResumePosition,
+    ) -> Result<RingReplies> {
+        if !req.tail_only
+            && let Some(release) = self.release.lock().take()
+        {
+            self.entered.notify_one();
+            let _ = release.blocking_recv();
+        }
+        self.source.poll_all_nodes(req, cursors)
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_keeps_its_cadence_while_agent_poll_is_pending() {
+    let (release, receiver) = tokio::sync::oneshot::channel();
+    let source = Arc::new(PendingPoll {
+        source: RingEventsSource {
+            rings: vec![("node-a".into(), Arc::new(LiveEventRing::new(16)))],
+        },
+        entered: tokio::sync::Notify::new(),
+        release: parking_lot::Mutex::new(Some(receiver)),
+    });
+    let (_stop, mut body) = open_test_stream(
+        scope(),
+        source.clone(),
+        allow_arns("acct-a", &["fn-a"]),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(1),
+            heartbeat_interval: Duration::from_millis(50),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), source.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut body).await, ": heartbeat\n\n");
+    assert_eq!(read_frame(&mut body).await, ": heartbeat\n\n");
+    release.send(()).unwrap();
+}

@@ -9,13 +9,13 @@ pub use crate::secret::mask_secret;
 pub use cloudevent::{
     MAX_TRACE_ERROR_TYPE_BYTES, MAX_TRACE_FIELD_BYTES, NoopTraceEventPublisher, SHA256_HEX_LEN,
     TRACE_CLOUDEVENT_DATA_CONTENT_TYPE, TraceCloudEvent, TraceEventData, TraceEventPublisher,
-    TraceEventType, generate_trace_event_id, payload_digest_sha256, sanitize_error_type,
+    TraceEventType, generate_trace_event_id, payload_digest_sha256,
 };
 pub use live_ring::{
     DEFAULT_LIVE_EVENT_RING_CAPACITY, EVENTS_RING_DROPPED_TOTAL_METRIC, LiveEventRing,
-    LiveEventsPollRequest, LiveEventsPollResponse, LiveEventsRpcReq, LiveEventsRpcResp,
-    MAX_LIVE_EVENTS_POLL_LIMIT, MAX_LIVE_EVENTS_PUBLISH_BATCH, SequencedTraceEvent,
-    decode_live_events_req, decode_live_events_resp, encode_live_events_req,
+    LiveEventsCursor, LiveEventsPollRequest, LiveEventsPollResponse, LiveEventsRpcReq,
+    LiveEventsRpcResp, MAX_LIVE_EVENTS_POLL_LIMIT, MAX_LIVE_EVENTS_PUBLISH_BATCH,
+    SequencedTraceEvent, decode_live_events_req, decode_live_events_resp, encode_live_events_req,
     encode_live_events_resp,
 };
 pub use types::{
