@@ -59,7 +59,7 @@ impl UploadActivity for NoUploads {
     }
 }
 
-struct TestFixture {
+pub(crate) struct TestFixture {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
     slab: Arc<dyn SlabPort>,
@@ -74,7 +74,7 @@ impl Drop for TestFixture {
 }
 
 impl TestFixture {
-    fn open(shard_count: usize) -> Result<Self> {
+    pub(crate) fn open(shard_count: usize) -> Result<Self> {
         let dir = Arc::new(TempDir::new()?);
         drop(pool::Pool::create_image(
             dir.path().join("primary.img"),
@@ -154,7 +154,7 @@ impl TestFixture {
         )
     }
 
-    fn table_router(&self) -> Arc<MicroStoreTableRouter> {
+    pub(crate) fn table_router(&self) -> Arc<MicroStoreTableRouter> {
         Arc::new(MicroStoreTableRouter::new(
             Arc::clone(&self.router),
             TableRuntimeConfig::default(),
@@ -657,7 +657,7 @@ fn first_write_pinning_covers_share_block_import_and_table_paths() -> Result<()>
     Ok(())
 }
 
-struct CatalogAuthority(parking_lot::Mutex<Option<TableSchema>>);
+pub(crate) struct CatalogAuthority(pub(crate) parking_lot::Mutex<Option<TableSchema>>);
 
 impl CatalogAuthority {
     fn describe(&self, id: TableId) -> Result<TableSchema> {

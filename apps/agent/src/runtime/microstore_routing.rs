@@ -19,5 +19,7 @@ mod tests;
 
 pub use block::{MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreBlockStripeAdmin};
 pub use object::{MicroStoreObjectRouter, MicroStoreObjectScope};
+#[cfg(test)]
+pub(crate) use pinning_tests::{CatalogAuthority, TestFixture};
 pub use platform_ids::table_id_conflicts_total;
 pub use table::MicroStoreTableRouter;

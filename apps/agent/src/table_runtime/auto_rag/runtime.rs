@@ -76,6 +76,11 @@ struct PendingPolicies {
     max_object_bytes: u64,
 }
 
+pub(crate) enum UpsertPrecondition {
+    Any,
+    MustExist,
+}
+
 /// Agent-hosted P2 Auto-RAG coordinator wrapping `table::auto_rag::AutoRagWorker`.
 pub struct AutoRagRuntime {
     engine: TableEngine,
@@ -217,10 +222,20 @@ impl AutoRagRuntime {
 
     /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
     /// and any previously stored dense embedding secret when omitted or masked.
-    pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
+    pub(crate) fn upsert_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        precondition: UpsertPrecondition,
+    ) -> Result<()> {
         let mut epoch_guard = self.policy_gate.write();
+        let prev = self.get_policy(&policy.policy_id)?;
+        if matches!(precondition, UpsertPrecondition::MustExist) && prev.is_none() {
+            return Err(Error::Conflict(
+                "policy was deleted concurrently; retry".into(),
+            ));
+        }
         let mut next = policy.clone();
-        if let Some(prev) = self.get_policy(&next.policy_id)? {
+        if let Some(prev) = prev {
             next.created_at_ms = prev.created_at_ms;
             next.preserve_secrets_from(&prev);
         }

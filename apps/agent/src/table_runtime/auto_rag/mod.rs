@@ -10,6 +10,7 @@ mod tests;
 
 pub use reader::{AutoRagObjectReader, CatalogAutoRagObjectReader};
 pub use rpc_handler::AgentAutoRagRpc;
+pub(super) use runtime::UpsertPrecondition;
 pub use runtime::{AutoRagQueueStats, AutoRagRuntime};
 
 use std::time::Duration;

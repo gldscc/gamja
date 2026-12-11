@@ -1,3 +1,4 @@
+use super::UpsertPrecondition;
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
 use contracts::{
@@ -111,6 +112,9 @@ impl AutoRagTableTarget for WeakRouterTableTarget {
     }
 }
 
+#[cfg(test)]
+type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
+
 /// Typed `:7000` `AutoRagRpcHandler` anchoring all `AutoRagPolicy` metadata in one canonical
 /// replicated authority shard (`MicroStoreTableRouter::metadata_authority_engine`) while routing
 /// chunk indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
@@ -124,6 +128,8 @@ pub struct AgentAutoRagRpc {
     matcher: ArcSwapOption<PolicyMatcherSnapshot>,
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
+    #[cfg(test)]
+    after_policy_read: parking_lot::Mutex<Option<AfterPolicyRead>>,
 }
 
 impl AgentAutoRagRpc {
@@ -136,7 +142,14 @@ impl AgentAutoRagRpc {
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
+            #[cfg(test)]
+            after_policy_read: parking_lot::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_after_policy_read_hook(&self, hook: AfterPolicyRead) {
+        *self.after_policy_read.lock() = Some(hook);
     }
 
     /// Number of times the in-memory bucket-prefix matcher was refreshed from the authority shard.
@@ -333,16 +346,28 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
             AutoRagRpcReq::UpsertPolicy(policy) => {
                 validate_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
-                if !self.table_router.owns_local_ddl() {
+                let precondition = if self.table_router.owns_local_ddl() {
+                    UpsertPrecondition::Any
+                } else {
                     let is_existing = authority
                         .auto_rag()
                         .get_policy(&policy.policy_id)?
                         .is_some();
-                    if policy.enabled || !is_existing {
+                    if !policy.enabled && is_existing {
+                        UpsertPrecondition::MustExist
+                    } else {
                         self.validate_policy_target(&policy)?;
+                        UpsertPrecondition::Any
+                    }
+                };
+                #[cfg(test)]
+                {
+                    let hook = self.after_policy_read.lock().take();
+                    if let Some(hook) = hook {
+                        hook(self)?;
                     }
                 }
-                authority.upsert_auto_rag_policy(&policy)?;
+                authority.auto_rag().upsert_policy(&policy, precondition)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
@@ -357,7 +382,9 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
                 self.validate_policy_target(&policy)?;
-                authority.upsert_auto_rag_policy(&policy)?;
+                authority
+                    .auto_rag()
+                    .upsert_policy(&policy, UpsertPrecondition::Any)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }

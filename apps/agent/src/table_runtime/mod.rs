@@ -11,6 +11,7 @@ mod platform;
 mod split_ops;
 mod workers;
 
+use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
     AgentAutoRagRpc, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
     CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
@@ -226,7 +227,7 @@ impl TableRuntime {
     }
 
     pub fn upsert_auto_rag_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
-        self.auto_rag.upsert_policy(policy)
+        self.auto_rag.upsert_policy(policy, UpsertPrecondition::Any)
     }
 
     pub fn ensure_auto_rag_table(
