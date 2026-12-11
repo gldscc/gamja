@@ -99,14 +99,20 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
     let cpol = mk_pol("chunk-t", "kb", "docs/", "rag_chunks", 64, 12, None);
     let md = "# 감자 스토리지 아키텍처 🚀\n\n감자(Gamja)는 Rust 기반 분산 스토리지 엔진입니다. 서울역과 부산역 데이터를 안전하게 저장합니다.\n\n## FastCDC & Auto-RAG\n\n```rust\nfn main() { println!(\"hello 감자 🌍\"); }\n```\n\n한국어 토크나이저는 2-gram CJK 인덱싱을 통해 외부 API 비용 없이 검색을 지원합니다. 추가 문단으로 오버랩과 토큰 상한을 테스트합니다. 가나다라마바사아자차카타파하!";
     let cs = chunk_bytes(md.as_bytes(), Some("text/markdown"), "docs/arch.md", &cpol)?;
-    assert!(
-        cs.len() >= 2
-            && cs.iter().enumerate().all(|(i, c)| c.index == i
-                && !c.text.is_empty()
-                && md.is_char_boundary(c.byte_start)
-                && md.is_char_boundary(c.byte_end)
-                && approx_token_count(&c.text) > 0)
-    );
+    assert!(cs.len() >= 2);
+    for (i, c) in cs.iter().enumerate() {
+        assert_eq!(c.index, i);
+        assert!(!c.text.is_empty());
+        assert!(md.is_char_boundary(c.byte_start) && md.is_char_boundary(c.byte_end));
+        assert_eq!(&md[c.byte_start..c.byte_end], c.text);
+        let toks = approx_token_count(&c.text);
+        assert!((1..=cpol.chunk_tokens).contains(&toks));
+        if i > 0 && c.byte_start < cs[i - 1].byte_end {
+            assert!(
+                approx_token_count(&md[c.byte_start..cs[i - 1].byte_end]) <= cpol.chunk_overlap
+            );
+        }
+    }
     let jdoc = serde_json::to_string(&vec![
         json!("alpha-prefix"),
         json!({"id":1,"t":"서울 복구","b":"a ".repeat(40)}),
@@ -118,6 +124,15 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
     .unwrap();
     let jchunks = chunk_text(&jdoc, ContentFormat::Json, 48, 8);
     assert!(jchunks.len() >= 2);
+    for (i, c) in jchunks.iter().enumerate() {
+        assert_eq!(c.index, i);
+        assert_eq!(&jdoc[c.byte_start..c.byte_end], c.text);
+        let toks = approx_token_count(&c.text);
+        assert!((1..=48).contains(&toks));
+        if i > 0 && c.byte_start < jchunks[i - 1].byte_end {
+            assert!(approx_token_count(&jdoc[c.byte_start..jchunks[i - 1].byte_end]) <= 8);
+        }
+    }
     for needle in [
         "alpha-prefix",
         "서울 복구",
@@ -1019,6 +1034,25 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
         }),
     );
     let table_id = TableId(871);
+    let assert_replayed_vectors =
+        |engine: &crate::engine::TableEngine, indexed_chunks: u64| -> Result<()> {
+            // Hash-based mock embeddings can rank many chunks from one document first.
+            let top_k = usize::try_from(indexed_chunks).expect("fixture chunk count fits in usize");
+            let mut vec_q = hybrid_req(table_id, top_k);
+            vec_q.dense_index = Some("rag_vec".into());
+            vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
+            vec_q.consistent_read = true;
+            let hits = engine.hybrid_query(&vec_q)?;
+            assert_eq!(hits.items.len(), top_k);
+            for object_key in ["guides/payload-replay.md", "guides/chunks-replay.md"] {
+                let pk = KeyScalar::String(format!("rag#kb#{object_key}"));
+                assert!(
+                    hits.items.iter().any(|hit| hit.key.pk == pk),
+                    "missing dense index hit for {object_key}"
+                );
+            }
+            Ok(())
+        };
 
     // 1. Failing embedder: reject oversized unreplayable events fail-closed at admission,
     //    and durably persist accepted Put events (payload + source_chunks) with oversized metadata.
@@ -1183,24 +1217,7 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
                 .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/chunks-replay.md".into()))
         );
 
-        // Verify dense vectors were indexed into the vector index for both documents.
-        let mut vec_q = hybrid_req(table_id, 20);
-        vec_q.dense_index = Some("rag_vec".into());
-        vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
-        vec_q.consistent_read = true;
-        let vec_hits = engine.hybrid_query(&vec_q)?;
-        assert!(
-            vec_hits
-                .items
-                .iter()
-                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/payload-replay.md".into()))
-        );
-        assert!(
-            vec_hits
-                .items
-                .iter()
-                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/chunks-replay.md".into()))
-        );
+        assert_replayed_vectors(&engine, st.indexed_chunks)?;
     }
 
     // 3. Reopen again after replay: cleared DLQ and indexed vectors remain durable on disk.
@@ -1213,11 +1230,8 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
             .entries
             .is_empty()
     );
-    assert_eq!(worker.stats(pid)?.indexed_objects, 2);
-    let mut vec_q = hybrid_req(table_id, 20);
-    vec_q.dense_index = Some("rag_vec".into());
-    vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
-    vec_q.consistent_read = true;
-    assert!(engine.hybrid_query(&vec_q)?.items.len() >= 2);
+    let st = worker.stats(pid)?;
+    assert_eq!(st.indexed_objects, 2);
+    assert_replayed_vectors(&engine, st.indexed_chunks)?;
     Ok(())
 }

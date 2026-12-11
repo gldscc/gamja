@@ -7,9 +7,8 @@ mod split;
 use contracts::auto_rag::AutoRagPolicy;
 use markdown::segment_text;
 use model::{Error, Result};
-use split::{flush_unit_window, retain_overlap_units, split_to_token_units};
+use split::{TokenUnit, flush_unit_window, retain_overlap_units, token_units};
 use std::io::{self, Read};
-use vector::sparse::is_cjk;
 
 /// Detected document format guiding logical boundary splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,34 +99,7 @@ pub struct TextChunk {
 
 /// Estimate approximate token count for English, CJK/Korean, code, and emoji text.
 pub fn approx_token_count(text: &str) -> usize {
-    let mut tokens = 0usize;
-    let mut word_chars = 0usize;
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            if word_chars > 0 {
-                tokens = tokens.saturating_add(word_chars.div_ceil(4));
-                word_chars = 0;
-            }
-            tokens = tokens.saturating_add(1);
-        } else if ch.is_whitespace() {
-            if word_chars > 0 {
-                tokens = tokens.saturating_add(word_chars.div_ceil(4));
-                word_chars = 0;
-            }
-        } else if ch.is_alphanumeric() || ch == '_' {
-            word_chars = word_chars.saturating_add(1);
-        } else {
-            if word_chars > 0 {
-                tokens = tokens.saturating_add(word_chars.div_ceil(4));
-                word_chars = 0;
-            }
-            tokens = tokens.saturating_add(1);
-        }
-    }
-    if word_chars > 0 {
-        tokens = tokens.saturating_add(word_chars.div_ceil(4));
-    }
-    tokens
+    token_units(text, 0).map(|unit| unit.tokens).sum()
 }
 
 /// Check if raw bytes look like binary (NUL bytes or invalid UTF-8) rather than indexable text.
@@ -200,6 +172,42 @@ pub fn chunk_bytes(
     ))
 }
 
+fn fill_gap_units(
+    text: &str,
+    cur_units: &[TokenUnit],
+    next_start: usize,
+    chunk_tokens: usize,
+    gap_buf: &mut Vec<TokenUnit>,
+) -> usize {
+    gap_buf.clear();
+    let Some(last) = cur_units.last() else {
+        return 0;
+    };
+    if next_start <= last.end {
+        return 0;
+    }
+    let mut gap_toks = 0usize;
+    for unit in token_units(&text[last.end..next_start], last.end) {
+        gap_toks = gap_toks.saturating_add(unit.tokens);
+        gap_buf.push(unit);
+        if gap_toks > chunk_tokens {
+            gap_buf.clear();
+            return gap_toks;
+        }
+    }
+    gap_toks
+}
+
+#[cfg(test)]
+struct BufferSnapshot {
+    seg_len: usize,
+    seg_cap: usize,
+    cur_len: usize,
+    cur_cap: usize,
+    gap_len: usize,
+    gap_cap: usize,
+}
+
 /// Split UTF-8 `text` into format-aware overlapping chunks strictly on UTF-8 char boundaries.
 pub fn chunk_text(
     text: &str,
@@ -207,47 +215,130 @@ pub fn chunk_text(
     chunk_tokens: usize,
     chunk_overlap: usize,
 ) -> Vec<TextChunk> {
+    chunk_text_inner(
+        text,
+        format,
+        chunk_tokens,
+        chunk_overlap,
+        #[cfg(test)]
+        |_| {},
+    )
+}
+
+fn chunk_text_inner(
+    text: &str,
+    format: ContentFormat,
+    chunk_tokens: usize,
+    chunk_overlap: usize,
+    #[cfg(test)] mut observe_buffers: impl FnMut(BufferSnapshot),
+) -> Vec<TextChunk> {
     if text.trim().is_empty() || chunk_tokens == 0 {
         return Vec::new();
     }
     let overlap = chunk_overlap.min(chunk_tokens.saturating_sub(1));
     let spans = segment_text(text, format);
     let mut raw_windows: Vec<(usize, usize, String)> = Vec::new();
-    let mut cur_units: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur_units: Vec<TokenUnit> = Vec::with_capacity(chunk_tokens.min(4096));
     let mut cur_tokens = 0usize;
+    let mut seg_buf: Vec<TokenUnit> = Vec::with_capacity(chunk_tokens.saturating_add(1).min(4096));
+    let mut gap_buf: Vec<TokenUnit> = Vec::new();
 
     for (seg_start, seg_end) in spans {
         let seg = &text[seg_start..seg_end];
-        if seg.trim().is_empty() {
+        let mut seg_iter = token_units(seg, seg_start);
+        seg_buf.clear();
+        let mut seg_toks = 0usize;
+        let mut oversized = false;
+        for unit in seg_iter.by_ref() {
+            seg_toks = seg_toks.saturating_add(unit.tokens);
+            seg_buf.push(unit);
+            if seg_toks > chunk_tokens {
+                oversized = true;
+                break;
+            }
+        }
+        if seg_buf.is_empty() {
             continue;
         }
-        let seg_toks = approx_token_count(seg).max(1);
-        if seg_toks > chunk_tokens {
+        #[cfg(test)]
+        observe_buffers(BufferSnapshot {
+            seg_len: seg_buf.len(),
+            seg_cap: seg_buf.capacity(),
+            cur_len: cur_units.len(),
+            cur_cap: cur_units.capacity(),
+            gap_len: gap_buf.len(),
+            gap_cap: gap_buf.capacity(),
+        });
+
+        if oversized {
             if !cur_units.is_empty() {
                 flush_unit_window(text, &cur_units, &mut raw_windows);
-                cur_units = retain_overlap_units(&cur_units, overlap);
-                cur_tokens = cur_units.iter().map(|u| u.2).sum();
-            }
-            let sub_units = split_to_token_units(text, seg_start, seg_end);
-            for unit in sub_units {
-                if cur_tokens + unit.2 > chunk_tokens && !cur_units.is_empty() {
-                    flush_unit_window(text, &cur_units, &mut raw_windows);
-                    cur_units = retain_overlap_units(&cur_units, overlap);
-                    cur_tokens = cur_units.iter().map(|u| u.2).sum();
+                let first_unit = seg_buf[0];
+                let gap_toks = fill_gap_units(
+                    text,
+                    &cur_units,
+                    first_unit.start,
+                    chunk_tokens,
+                    &mut gap_buf,
+                );
+                let max_retained =
+                    chunk_tokens.saturating_sub(first_unit.tokens.saturating_add(gap_toks));
+                cur_tokens = retain_overlap_units(&mut cur_units, overlap, max_retained);
+                if !cur_units.is_empty() && !gap_buf.is_empty() {
+                    cur_tokens = cur_tokens.saturating_add(gap_toks);
+                    cur_units.append(&mut gap_buf);
                 }
-                cur_tokens = cur_tokens.saturating_add(unit.2);
+            }
+            for unit in seg_buf.drain(..).chain(seg_iter) {
+                if cur_tokens.saturating_add(unit.tokens) > chunk_tokens && !cur_units.is_empty() {
+                    flush_unit_window(text, &cur_units, &mut raw_windows);
+                    let max_retained = chunk_tokens.saturating_sub(unit.tokens);
+                    cur_tokens = retain_overlap_units(&mut cur_units, overlap, max_retained);
+                }
+                cur_tokens = cur_tokens.saturating_add(unit.tokens);
                 cur_units.push(unit);
+                #[cfg(test)]
+                observe_buffers(BufferSnapshot {
+                    seg_len: 0,
+                    seg_cap: 0,
+                    cur_len: cur_units.len(),
+                    cur_cap: cur_units.capacity(),
+                    gap_len: gap_buf.len(),
+                    gap_cap: gap_buf.capacity(),
+                });
             }
             continue;
         }
 
-        if cur_tokens + seg_toks > chunk_tokens && !cur_units.is_empty() {
+        let gap_toks = fill_gap_units(
+            text,
+            &cur_units,
+            seg_buf[0].start,
+            chunk_tokens,
+            &mut gap_buf,
+        );
+        if cur_tokens.saturating_add(gap_toks).saturating_add(seg_toks) > chunk_tokens
+            && !cur_units.is_empty()
+        {
             flush_unit_window(text, &cur_units, &mut raw_windows);
-            cur_units = retain_overlap_units(&cur_units, overlap);
-            cur_tokens = cur_units.iter().map(|u| u.2).sum();
+            let max_retained = chunk_tokens.saturating_sub(seg_toks.saturating_add(gap_toks));
+            cur_tokens = retain_overlap_units(&mut cur_units, overlap, max_retained);
+        }
+        if !cur_units.is_empty() && !gap_buf.is_empty() {
+            cur_tokens = cur_tokens.saturating_add(gap_toks);
+            cur_units.append(&mut gap_buf);
         }
         cur_tokens = cur_tokens.saturating_add(seg_toks);
-        cur_units.push((seg_start, seg_end, seg_toks));
+        cur_units.append(&mut seg_buf);
+        #[cfg(test)]
+        observe_buffers(BufferSnapshot {
+            seg_len: seg_buf.len(),
+            seg_cap: seg_buf.capacity(),
+            cur_len: cur_units.len(),
+            cur_cap: cur_units.capacity(),
+            gap_len: gap_buf.len(),
+            gap_cap: gap_buf.capacity(),
+        });
     }
 
     if !cur_units.is_empty() {
@@ -267,163 +358,5 @@ pub fn chunk_text(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ContentFormat, chunk_text};
-
-    #[test]
-    fn padded_chunk_offsets_match_returned_text() {
-        let expected = "café 한";
-        for (leading, trailing) in [
-            (" \t", "\r\n"),
-            ("\u{2003}", "\u{00a0}"),
-            (" \u{2003}", "\u{00a0}\t"),
-            ("", "\u{00a0}"),
-            ("\u{2003}", ""),
-            ("", ""),
-        ] {
-            let source = format!("{leading}{expected}{trailing}");
-            let chunks = chunk_text(&source, ContentFormat::PlainText, 16, 0);
-            assert_eq!(chunks.len(), 1);
-            let chunk = &chunks[0];
-            assert_eq!(chunk.text, expected);
-            let start = leading.len();
-            let end = start + expected.len();
-            assert_eq!(
-                (chunk.byte_start, chunk.byte_end),
-                (start, end),
-                "{source:?}"
-            );
-            assert_eq!(&source[chunk.byte_start..chunk.byte_end], chunk.text);
-        }
-    }
-
-    #[test]
-    fn separate_chunk_offsets_are_absolute_after_trimming() {
-        let first = "café 한";
-        let second = "東京";
-        let leading = "\t";
-        let between = "\u{2003}\n\n\u{00a0} ";
-        let source = format!("{leading}{first}{between}{second}\t");
-        let chunks = chunk_text(&source, ContentFormat::PlainText, 2, 0);
-        assert_eq!(chunks.len(), 2);
-        let second_start = leading.len() + first.len() + between.len();
-        for (chunk, (start, expected)) in chunks
-            .iter()
-            .zip([(leading.len(), first), (second_start, second)])
-        {
-            assert_eq!(chunk.text, expected);
-            assert_eq!(
-                (chunk.byte_start, chunk.byte_end),
-                (start, start + expected.len())
-            );
-            assert_eq!(&source[chunk.byte_start..chunk.byte_end], chunk.text);
-        }
-    }
-
-    #[test]
-    fn whitespace_only_input_produces_no_chunk() {
-        assert!(chunk_text(" \t\u{2003}\u{00a0}\n", ContentFormat::PlainText, 16, 0).is_empty());
-    }
-
-    #[test]
-    fn detect_content_format_is_case_insensitive_for_mime_and_extensions() {
-        assert_eq!(
-            ContentFormat::detect(Some("TEXT/MARKDOWN"), "docs/readme.txt"),
-            ContentFormat::Markdown
-        );
-        assert_eq!(
-            ContentFormat::detect(Some(" Text/X-Markdown ; charset=UTF-8 "), "docs/readme"),
-            ContentFormat::Markdown
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("APPLICATION/JSON"), "docs/data"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("Application/Problem+JSON; charset=utf-8"), "docs/err"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("Application/Ld+JsOn"), "docs/meta"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("TEXT/X-RUST; charset=utf-8"), "docs/snippet"),
-            ContentFormat::Code
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("Application/TypeScript"), "docs/app"),
-            ContentFormat::Code
-        );
-
-        // Extension detection is case-insensitive, including fallback from text/plain.
-        assert_eq!(
-            ContentFormat::detect(None, "docs/README.MD"),
-            ContentFormat::Markdown
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("TEXT/PLAIN"), "docs/guide.MdX"),
-            ContentFormat::Markdown
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "docs/notes.Markdown"),
-            ContentFormat::Markdown
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("application/octet-stream"), "data/payload.JSON"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "data/events.NdJson"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "src/LIB.RS"),
-            ContentFormat::Code
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "web/App.TSX"),
-            ContentFormat::Code
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "deploy/Values.YAML"),
-            ContentFormat::Code
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "scripts/Run.SH"),
-            ContentFormat::Code
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("TEXT/PLAIN"), "notes/plain.TXT"),
-            ContentFormat::PlainText
-        );
-        assert_eq!(
-            ContentFormat::detect(None, "notes/no_extension"),
-            ContentFormat::PlainText
-        );
-    }
-
-    #[test]
-    fn detect_content_format_handles_short_and_non_ascii_mime_safely() {
-        assert_eq!(
-            ContentFormat::detect(Some(""), "a.txt"),
-            ContentFormat::PlainText
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("   ; charset=utf-8"), "a.txt"),
-            ContentFormat::PlainText
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("+JSON"), "a.txt"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("한글+JSON"), "a.txt"),
-            ContentFormat::Json
-        );
-        assert_eq!(
-            ContentFormat::detect(Some("한글"), "a.txt"),
-            ContentFormat::PlainText
-        );
-    }
-}
+#[path = "chunker_tests.rs"]
+mod tests;
