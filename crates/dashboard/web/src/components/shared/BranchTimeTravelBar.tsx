@@ -33,12 +33,24 @@ export interface BranchTimeTravelBarProps {
   onAsOfInputChange: (val: string) => void;
 }
 
-export function parseAsOfMs(raw: string): number | null {
+export type ParsedAsOfMs =
+  | { kind: 'absent' }
+  | { kind: 'valid'; value: number }
+  | { kind: 'invalid'; message: string };
+
+const AS_OF_INVALID_MESSAGE = 'As-Of must be a positive integer epoch timestamp in milliseconds';
+
+export function parseAsOfMs(raw: string): ParsedAsOfMs {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  if (Number.isFinite(num) && num > 0) return Math.floor(num);
-  return null;
+  if (!trimmed) return { kind: 'absent' };
+  if (!/^\d+$/.test(trimmed)) {
+    return { kind: 'invalid', message: AS_OF_INVALID_MESSAGE };
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    return { kind: 'invalid', message: AS_OF_INVALID_MESSAGE };
+  }
+  return { kind: 'valid', value };
 }
 
 export function BranchTimeTravelBar({
@@ -71,19 +83,30 @@ export function BranchTimeTravelBar({
     void loadBranches();
   }, [loadBranches]);
 
+  const parsedBarAsOf = parseAsOfMs(asOfInput);
+  const barAsOfError = parsedBarAsOf.kind === 'invalid' ? parsedBarAsOf.message : null;
+  const parsedCreateAsOf = parseAsOfMs(createAsOf);
+  const createAsOfError = parsedCreateAsOf.kind === 'invalid' ? parsedCreateAsOf.message : null;
+
   async function handleCreateBranch(event: React.FormEvent) {
     event.preventDefault();
     const id = newBranchId.trim();
     if (!id || busy) return;
+    const parsedAsOf = parseAsOfMs(createAsOf);
+    if (parsedAsOf.kind === 'invalid') {
+      toast(parsedAsOf.message, 'error');
+      return;
+    }
     setBusy(true);
     try {
-      const asOfMs = parseAsOfMs(createAsOf);
       const created = await createUserBranch(
         {
           branch_id: id,
           ...(parentBranch && parentBranch !== 'main' ? { parent_branch: parentBranch } : {}),
           scope,
-          ...(asOfMs ? { as_of: { kind: 'timestamp_ms', value: asOfMs } } : {}),
+          ...(parsedAsOf.kind === 'valid'
+            ? { as_of: { kind: 'timestamp_ms', value: parsedAsOf.value } }
+            : {}),
         },
         csrfToken,
       );
@@ -145,6 +168,7 @@ export function BranchTimeTravelBar({
             onChange={(e) => onAsOfInputChange(e.target.value)}
             placeholder={t('branches.as_of_placeholder', undefined, locale)}
             aria-label={t('branches.as_of_aria', undefined, locale)}
+            aria-invalid={barAsOfError !== null}
             className="h-8 w-40 bg-white font-code text-xs tabular-nums"
           />
           {asOfInput.trim() && (
@@ -160,6 +184,11 @@ export function BranchTimeTravelBar({
             </Button>
           )}
         </div>
+        {barAsOfError && (
+          <p role="alert" className="text-xs text-danger-strong">
+            {barAsOfError}
+          </p>
+        )}
 
         <Button type="button" variant="secondary" size="sm" onClick={() => setCreateOpen(true)} icon={Plus}>
           {t('branches.new', undefined, locale)}
@@ -212,14 +241,25 @@ export function BranchTimeTravelBar({
                 value={createAsOf}
                 onChange={(e) => setCreateAsOf(e.target.value)}
                 placeholder={t('branches.as_of_placeholder', undefined, locale)}
+                aria-label={t('branches.as_of', undefined, locale)}
+                aria-invalid={createAsOfError !== null}
                 className="font-code text-xs tabular-nums"
               />
+              {createAsOfError && (
+                <p role="alert" className="text-xs text-danger-strong">
+                  {createAsOfError}
+                </p>
+              )}
             </div>
             <DialogFooter>
               <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
                 {t('op.cancel', undefined, locale)}
               </Button>
-              <Button type="submit" variant="primary" disabled={busy || !newBranchId.trim()}>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy || !newBranchId.trim() || createAsOfError !== null}
+              >
                 {t('user.create', undefined, locale)}
               </Button>
             </DialogFooter>

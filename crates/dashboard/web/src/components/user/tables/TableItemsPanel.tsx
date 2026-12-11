@@ -22,8 +22,9 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { formatTableKey } from '@/lib/format';
-import type { BranchRequestOptions, Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
+import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
 import { TableItemDialogs } from './TableItemDialogs';
 import { USER_TABLE_KEY_FORMAT, extractItemKey } from './tableUtils';
 
@@ -31,7 +32,7 @@ export interface TableItemsPanelProps {
   activeTable: TableOverviewView;
   csrfToken: string;
   locale: Locale;
-  branchRequestOptions?: BranchRequestOptions;
+  branchRequestOptions: ValidatedBranchOptions;
   items: TableItemRecord[];
   itemsLoading: boolean;
   itemMode: 'scan' | 'query' | 'get';
@@ -112,7 +113,7 @@ export function TableItemsPanel({
               variant="secondary"
               size="sm"
               onClick={() => void onRunQuery()}
-              disabled={itemsLoading}
+              disabled={itemsLoading || branchRequestOptions === null}
               icon={Play}
             >
               {t('tables.run', undefined, locale)}
@@ -132,6 +133,7 @@ export function TableItemsPanel({
                 setItemJson(JSON.stringify(seed, null, 2));
                 setItemEditorOpen(true);
               }}
+              disabled={branchRequestOptions === null}
               icon={Plus}
             >
               PutItem

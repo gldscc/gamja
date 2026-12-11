@@ -11,7 +11,8 @@ export interface UseBucketUploadsParams {
   selectedBucket: string | null;
   prefix: string;
   catalogPage: UserCatalogResponse | null;
-  onReloadObjects: (bucket: string, targetPrefix: string) => Promise<void>;
+  onReloadObjects: () => Promise<void>;
+  canDispatch: () => boolean;
 }
 
 export function useBucketUploads({
@@ -20,6 +21,7 @@ export function useBucketUploads({
   prefix,
   catalogPage,
   onReloadObjects,
+  canDispatch,
 }: UseBucketUploadsParams) {
   const { toast } = useToast();
   const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
@@ -27,8 +29,8 @@ export function useBucketUploads({
   const uploadAbortRef = React.useRef<AbortController | null>(null);
 
   async function performUpload(file: File, resumeSession?: UploadSession) {
-    if (!selectedBucket) return;
-    const maxBytes = catalogPage?.max_upload_bytes ?? 0;
+    if (!canDispatch() || !selectedBucket || !catalogPage) return;
+    const maxBytes = catalogPage.max_upload_bytes ?? 0;
     if (maxBytes > 0 && file.size > maxBytes) {
       toast(t('user.upload_too_large', { name: file.name, max: byteText(maxBytes) }), 'error');
       return;
@@ -42,7 +44,7 @@ export function useBucketUploads({
 
     try {
       const useResumable =
-        Boolean(resumeSession) || (catalogPage?.resumable && file.size > 8 * 1024 * 1024);
+        Boolean(resumeSession) || (catalogPage.resumable && file.size > 8 * 1024 * 1024);
       if (useResumable) {
         await resumableUpload(
           { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: targetKey },
@@ -67,7 +69,7 @@ export function useBucketUploads({
         });
       }
       toast(t('user.upload_done', { name: file.name }), 'success');
-      await onReloadObjects(selectedBucket, prefix);
+      await onReloadObjects();
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         toast(t('user.upload_aborted'), 'warning');
@@ -84,7 +86,7 @@ export function useBucketUploads({
   }
 
   async function handleDiscardUpload(session: UploadSession) {
-    if (!selectedBucket) return;
+    if (!canDispatch() || !selectedBucket || !catalogPage) return;
     try {
       await uploadCommand(
         { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: session.path },
@@ -92,7 +94,7 @@ export function useBucketUploads({
         { id: session.id },
       );
       toast(t('user.upload_discarded'), 'success');
-      await onReloadObjects(selectedBucket, prefix);
+      await onReloadObjects();
     } catch {
       toast(t('user.upload_discard_failed'), 'error');
     }

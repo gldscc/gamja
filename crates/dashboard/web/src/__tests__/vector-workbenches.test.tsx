@@ -818,6 +818,7 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
         activeTable={SAMPLE_TABLE}
         tableEndpoint="https://table.gamja.local"
         csrfToken="csrf-user"
+        branchRequestOptions={undefined}
       />,
     );
 
@@ -845,6 +846,7 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
             activeTable={otherTable}
             tableEndpoint="https://table.gamja.local"
             csrfToken="csrf-user"
+            branchRequestOptions={undefined}
           />
         </NotificationProvider>
       </TooltipProvider>,
@@ -894,6 +896,7 @@ describe.each(['admin', 'user'] as const)(
             activeTable={table}
             tableEndpoint="https://table.gamja.local"
             csrfToken="csrf-user"
+            branchRequestOptions={undefined}
           />,
         );
       }

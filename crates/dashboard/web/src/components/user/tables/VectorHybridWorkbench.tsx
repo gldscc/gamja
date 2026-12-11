@@ -7,7 +7,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import type { BranchRequestOptions, TableOverviewView } from '@/lib/types';
+import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
+import type { TableOverviewView } from '@/lib/types';
 import type { VectorMode } from './tableUtils';
 import { useVectorHybridWorkbench } from './useVectorHybridWorkbench';
 import { VectorQueryForm } from './VectorQueryForm';
@@ -18,7 +19,7 @@ export interface VectorHybridWorkbenchProps {
   activeTable: TableOverviewView;
   tableEndpoint: string;
   csrfToken: string;
-  branchRequestOptions?: BranchRequestOptions;
+  branchRequestOptions: ValidatedBranchOptions;
 }
 
 export function VectorHybridWorkbench({
@@ -85,6 +86,7 @@ export function VectorHybridWorkbench({
             topK={state.topK}
             onTopKChange={state.setTopK}
             vecBusy={state.vecBusy}
+            disabled={branchRequestOptions === null}
             onSubmit={state.handleRunVector}
           />
 

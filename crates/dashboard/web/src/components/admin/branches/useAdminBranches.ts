@@ -55,15 +55,21 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const createBranch = React.useCallback(
     async (input: CreateBranchInput): Promise<boolean> => {
       if (!input.branchId.trim() || !input.scopeTarget.trim() || busy || !metadataReady) return false;
+      const parsedAsOf = parseAsOfMs(input.asOfRaw);
+      if (parsedAsOf.kind === 'invalid') {
+        toast(parsedAsOf.message, 'error');
+        return false;
+      }
       setBusy(true);
       try {
-        const asOfMs = parseAsOfMs(input.asOfRaw);
         await createAdminBranch(
           {
             branch_id: input.branchId.trim(),
             ...(input.parentBranch !== 'main' ? { parent_branch: input.parentBranch } : {}),
             scope: { kind: input.scopeKind, target: input.scopeTarget.trim() },
-            ...(asOfMs !== null ? { as_of: { kind: 'timestamp_ms', value: asOfMs } } : {}),
+            ...(parsedAsOf.kind === 'valid'
+              ? { as_of: { kind: 'timestamp_ms', value: parsedAsOf.value } }
+              : {}),
           },
           csrfToken,
         );

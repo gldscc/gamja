@@ -1,11 +1,13 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
+import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { TableItemDialogs } from '@/components/user/tables/TableItemDialogs';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import type { BranchRef, MergeReport } from '@/lib/types';
+import type { BranchRef, HybridSearchResponse, MergeReport, UploadSession } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketsView } from '@/views/user/BucketsView';
 import { UserTablesView } from '@/views/user/UserTablesView';
@@ -32,6 +34,12 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserEndpoints: vi.fn(),
     queryUserTableItems: vi.fn(),
     putUserTableItem: vi.fn(),
+    updateUserTableItem: vi.fn(),
+    deleteUserTableItem: vi.fn(),
+    userHybridSearchTable: vi.fn(),
+    userMultiVecSearchTable: vi.fn(),
+    uploadFile: vi.fn(),
+    uploadCommand: vi.fn(),
   };
 });
 
@@ -735,4 +743,482 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
       ),
     );
   });
+});
+
+describe('Branch as-of validation and creation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('parseAsOfMs distinguishes absent, valid positive safe integers, and invalid inputs', () => {
+    expect(parseAsOfMs('')).toEqual({ kind: 'absent' });
+    expect(parseAsOfMs('   \t ')).toEqual({ kind: 'absent' });
+
+    expect(parseAsOfMs('1')).toEqual({ kind: 'valid', value: 1 });
+    expect(parseAsOfMs(' 1700000000500 ')).toEqual({ kind: 'valid', value: 1_700_000_000_500 });
+    expect(parseAsOfMs(String(Number.MAX_SAFE_INTEGER))).toEqual({
+      kind: 'valid',
+      value: Number.MAX_SAFE_INTEGER,
+    });
+
+    for (const invalid of [
+      '2026-01-01',
+      'yesterday',
+      '0',
+      '-1',
+      '+1700000000500',
+      '1700000000.5',
+      '1e12',
+      '0x10',
+      'NaN',
+      'Infinity',
+      '9007199254740992',
+    ]) {
+      const parsed = parseAsOfMs(invalid);
+      expect(parsed.kind, `expected "${invalid}" to be invalid`).toBe('invalid');
+      if (parsed.kind === 'invalid') {
+        expect(parsed.message).toMatch(/positive integer/i);
+      }
+    }
+  });
+
+  it('Admin creation rejects malformed as-of text and distinguishes blank vs valid timestamps', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listAdminBranches).mockResolvedValue([]);
+    vi.mocked(api.createAdminBranch).mockResolvedValue(SAMPLE_BRANCH);
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await screen.findByText('No COW branches created.');
+
+    // Malformed nonnumeric text blocks submission and explains why
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    let dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/bad-ts');
+    await user.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
+    const asOfInput = within(dlg).getByLabelText('As-Of (ms)');
+    await user.type(asOfInput, '2026-01-01');
+
+    expect(asOfInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(dlg).getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    fireEvent.submit(dlg.querySelector('form')!);
+    expect(api.createAdminBranch).not.toHaveBeenCalled();
+
+    // Clearing to blank intentionally omits as_of
+    await user.clear(asOfInput);
+    await user.type(asOfInput, '   ');
+    expect(within(dlg).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeEnabled();
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(1));
+    const [blankReq] = vi.mocked(api.createAdminBranch).mock.calls[0];
+    expect(blankReq).toEqual({
+      branch_id: 'exp/bad-ts',
+      scope: { kind: 'table', target: 'docs_rag' },
+    });
+    expect(blankReq).not.toHaveProperty('as_of');
+
+    // Valid positive safe-integer timestamp serializes as_of
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/pit-ts');
+    await user.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
+    await user.type(within(dlg).getByLabelText('As-Of (ms)'), '1700000000500');
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.createAdminBranch).mock.calls[1][0]).toEqual({
+      branch_id: 'exp/pit-ts',
+      scope: { kind: 'table', target: 'docs_rag' },
+      as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
+    });
+  });
+
+  it('User creation rejects malformed as-of text and distinguishes blank vs valid timestamps', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+    vi.mocked(api.createUserBranch).mockImplementation(async (req) => ({
+      ...SAMPLE_BRANCH,
+      branch_id: req.branch_id,
+      scope: req.scope,
+    }));
+
+    wrap(
+      <BranchTimeTravelBar
+        csrfToken="csrf-user"
+        locale="en"
+        scope={{ kind: 'bucket', target: 'ml-data' }}
+        selectedBranch="main"
+        onSelectBranch={vi.fn()}
+        asOfInput=""
+        onAsOfInputChange={vi.fn()}
+      />,
+    );
+
+    // Malformed nonnumeric text blocks submission and explains why
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    let dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/feature-1'), 'exp/user-bad');
+    const asOfInput = within(dlg).getByLabelText('As-Of (ms)');
+    await user.type(asOfInput, '2026-01-01');
+
+    expect(asOfInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(dlg).getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    fireEvent.submit(dlg.querySelector('form')!);
+    expect(api.createUserBranch).not.toHaveBeenCalled();
+
+    // Clearing to blank intentionally omits as_of
+    await user.clear(asOfInput);
+    expect(within(dlg).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createUserBranch).toHaveBeenCalledTimes(1));
+    const [blankReq] = vi.mocked(api.createUserBranch).mock.calls[0];
+    expect(blankReq).toEqual({
+      branch_id: 'exp/user-bad',
+      scope: { kind: 'bucket', target: 'ml-data' },
+    });
+    expect(blankReq).not.toHaveProperty('as_of');
+
+    // Valid positive safe-integer timestamp serializes as_of
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/feature-1'), 'exp/user-pit');
+    await user.type(within(dlg).getByLabelText('As-Of (ms)'), '1700000000500');
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createUserBranch).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.createUserBranch).mock.calls[1][0]).toEqual({
+      branch_id: 'exp/user-pit',
+      scope: { kind: 'bucket', target: 'ml-data' },
+      as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
+    });
+  });
+
+  it('User BucketsView and UserTablesView do not silently query latest on malformed as-of text', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getCatalog).mockResolvedValue({
+      buckets: ['ml-data'],
+      prefixes: [],
+      objects: [{ key: 'weights.bin', size: 512, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
+    });
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+
+    const bucketRender = wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('weights.bin')).toBeInTheDocument();
+    const callsAfterMount = vi.mocked(api.getCatalog).mock.calls.length;
+
+    const bucketAsOf = screen.getByLabelText('As-Of timestamp ms');
+    await user.type(bucketAsOf, 'not-a-date');
+    expect(bucketAsOf).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(vi.mocked(api.getCatalog).mock.calls.length).toBe(callsAfterMount);
+    bucketRender.unmount();
+
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE], can_create: true });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [{ pk: 'doc#1', sk: 'v1' }],
+      count: 1,
+      next_cursor: null,
+    });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('doc#1 / v1')).toBeInTheDocument();
+    const tableCallsAfterMount = vi.mocked(api.queryUserTableItems).mock.calls.length;
+
+    const tableAsOf = screen.getByLabelText('As-Of timestamp ms');
+    await user.type(tableAsOf, 'not-a-date');
+    expect(tableAsOf).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(vi.mocked(api.queryUserTableItems).mock.calls.length).toBe(tableCallsAfterMount);
+  });
+});
+
+
+describe('Browser request scopes reject invalid and superseded time-travel selections', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE], can_create: true });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [{ pk: 'doc#historical', sk: 'v1' }],
+      count: 1,
+      next_cursor: null,
+    });
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
+  });
+
+  function renderTable() {
+    return wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+  }
+
+  function renderBucket() {
+    return wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+  }
+
+  it('clears historical table rows and blocks both search APIs while the timestamp is invalid', async () => {
+    const user = userEvent.setup();
+    const searchResult = { table: 'docs_rag', table_id: 1, items: [], plan: null };
+    vi.mocked(api.listUserBranches).mockResolvedValue([SAMPLE_BRANCH]);
+    vi.mocked(api.userHybridSearchTable).mockResolvedValue(searchResult);
+    vi.mocked(api.userMultiVecSearchTable).mockResolvedValue(searchResult);
+
+    renderTable();
+    await screen.findByText('doc#historical / v1');
+    await user.click(screen.getByRole('combobox', { name: 'Select branch' }));
+    await user.click(await screen.findByRole('option', { name: SAMPLE_BRANCH.branch_id }));
+    const asOf = screen.getByLabelText('As-Of timestamp ms');
+    fireEvent.change(asOf, { target: { value: '1700000000500' } });
+    await waitFor(() => expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      'docs_rag', expect.objectContaining({ mode: 'scan' }), 'csrf-user',
+      { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+    ));
+    await screen.findByText('doc#historical / v1');
+    expect(screen.getByRole('button', { name: 'Edit item' })).toBeEnabled();
+
+    fireEvent.change(asOf, { target: { value: '1700000000500x' } });
+    expect(screen.queryByText('doc#historical / v1')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit item' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete item' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'PutItem' })).toBeDisabled();
+
+    await user.click(screen.getByRole('tab', { name: 'Vector & Hybrid' }));
+    let run = screen.getByRole('button', { name: 'Run Search' });
+    expect(run).toBeDisabled();
+    fireEvent.submit(run.closest('form')!);
+    expect(api.userHybridSearchTable).not.toHaveBeenCalled();
+
+    // Correcting the timestamp recovers the search and passes the historical options.
+    fireEvent.change(asOf, { target: { value: '1700000000500' } });
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.userHybridSearchTable).toHaveBeenCalledWith(
+      'docs_rag', expect.any(Object), 'csrf-user', { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.userMultiVecSearchTable).toHaveBeenCalledWith(
+      'docs_rag', expect.any(Object), 'csrf-user', { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+    );
+
+    fireEvent.change(asOf, { target: { value: 'invalid' } });
+    run = screen.getByRole('button', { name: 'Run Search' });
+    expect(run).toBeDisabled();
+    fireEvent.submit(run.closest('form')!);
+    expect(api.userMultiVecSearchTable).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a deferred search response across a valid-to-invalid timestamp change', async () => {
+    const user = userEvent.setup();
+    let complete!: (result: HybridSearchResponse) => void;
+    vi.mocked(api.userHybridSearchTable).mockImplementationOnce(
+      () => new Promise((resolve) => { complete = resolve; }),
+    );
+
+    renderTable();
+    await screen.findByText('doc#historical / v1');
+    const asOf = screen.getByLabelText('As-Of timestamp ms');
+    fireEvent.change(asOf, { target: { value: '1700000000500' } });
+    await user.click(screen.getByRole('tab', { name: 'Vector & Hybrid' }));
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.userHybridSearchTable).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(asOf, { target: { value: 'invalid' } });
+    await act(async () => complete({
+      table: 'docs_rag',
+      table_id: 1,
+      items: [{ key: { pk: { String: 'stale-hit' } }, score: 0.9 }],
+      plan: null,
+    }));
+    expect(screen.queryByText('stale-hit')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Run Search' })).toBeDisabled();
+  });
+
+  it.each(['put', 'update', 'delete'] as const)(
+    'blocks %s on an already-open table dialog after valid-to-invalid transition',
+    async (mode) => {
+      function dialog(options: { asOfMs: number } | null) {
+        return (
+          <TableItemDialogs
+            activeTable={SAMPLE_TABLE}
+            csrfToken="csrf-user"
+            locale="en"
+            branchRequestOptions={options}
+            editorOpen={mode !== 'delete'}
+            onEditorOpenChange={vi.fn()}
+            editorMode={mode === 'update' ? 'update' : 'put'}
+            editingKey={{ pk: 'doc#historical', sk: 'v1' }}
+            itemJson='{"pk":"doc#historical","sk":"v1"}'
+            onItemJsonChange={vi.fn()}
+            deleteTarget={mode === 'delete' ? { pk: 'doc#historical', sk: 'v1' } : null}
+            onDeleteTargetChange={vi.fn()}
+            onRunQuery={vi.fn().mockResolvedValue(undefined)}
+          />
+        );
+      }
+      const { rerender } = wrap(dialog({ asOfMs: 1700000000500 }));
+      const label = mode === 'delete' ? 'Delete' : 'Save Item';
+      expect(await screen.findByRole('button', { name: label })).toBeEnabled();
+
+      rerender(dialog(null));
+      const submit = screen.getByRole('button', { name: label });
+      expect(submit).toBeDisabled();
+      if (mode === 'delete') fireEvent.click(submit);
+      else fireEvent.submit(submit.closest('form')!);
+
+      expect(api.putUserTableItem).not.toHaveBeenCalled();
+      expect(api.updateUserTableItem).not.toHaveBeenCalled();
+      expect(api.deleteUserTableItem).not.toHaveBeenCalled();
+    },
+  );
+
+  it('clears a non-root catalog, its pending uploads, and row actions on invalid input', async () => {
+    const user = userEvent.setup();
+    const session: UploadSession = {
+      id: 'pending-1',
+      path: 'nested/pending.bin',
+      status: 'active',
+      part_bytes: 1024,
+      expires_at: 1700000001000,
+      source: { name: 'pending.bin', size: 512, modified: 0, fingerprint: 'fp', content_type: 'application/octet-stream' },
+    };
+    vi.mocked(api.getCatalog).mockImplementation(async (request) => {
+      if (request?.prefix === 'nested/') {
+        return {
+          objects: [{ key: 'nested/weights.bin', size: 512, modified_unix_seconds: 1, version: 'v1', can_delete: true }],
+          can_upload: true,
+          can_mkdir: true,
+          resumable: true,
+        };
+      }
+      return { buckets: ['ml-data'], prefixes: ['nested/'], objects: [] };
+    });
+    vi.mocked(api.uploadCommand).mockResolvedValue({ sessions: [session] });
+
+    renderBucket();
+    await user.click(await screen.findByRole('button', { name: 'nested/' }));
+    expect(await screen.findByText('weights.bin')).toBeInTheDocument();
+    expect(await screen.findByText('nested/pending.bin')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete nested/weights.bin' })).toBeEnabled();
+
+    const asOf = screen.getByLabelText('As-Of timestamp ms');
+    await user.click(screen.getByRole('button', { name: 'Delete nested/weights.bin' }));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    const calls = vi.mocked(api.getCatalog).mock.calls.length;
+    fireEvent.change(asOf, { target: { value: 'malformed' } });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(screen.queryByText('weights.bin')).not.toBeInTheDocument();
+    expect(screen.queryByText('nested/weights.bin')).not.toBeInTheDocument();
+    expect(screen.queryByText('nested/pending.bin')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete nested/weights.bin' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
+
+    const prefixInput = screen.getByLabelText('Key prefix');
+    fireEvent.change(prefixInput, { target: { value: 'other/' } });
+    fireEvent.submit(prefixInput.closest('form')!);
+    expect(screen.queryByText('nested/weights.bin')).not.toBeInTheDocument();
+    expect(screen.queryByText('weights.bin')).not.toBeInTheDocument();
+    expect(api.getCatalog).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each(['invalid', '1700000000500'])(
+    'a deferred upload completion cannot reload a superseded bucket selection (%s)',
+    async (nextAsOf) => {
+      let complete!: (result: unknown) => void;
+      vi.mocked(api.getCatalog).mockResolvedValue({
+        buckets: ['ml-data'],
+        objects: [{ key: 'visible.bin', size: 512, modified_unix_seconds: 1 }],
+        can_upload: true,
+      });
+      vi.mocked(api.uploadFile).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+      const { container } = renderBucket();
+      await screen.findByText('visible.bin');
+      fireEvent.change(container.querySelector('input[type="file"]')!, {
+        target: { files: [new File(['test'], 'upload.bin')] },
+      });
+      expect(api.uploadFile).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(screen.getByLabelText('As-Of timestamp ms'), { target: { value: nextAsOf } });
+      if (nextAsOf !== 'invalid') {
+        await waitFor(() => expect(api.getCatalog).toHaveBeenLastCalledWith(
+          expect.objectContaining({ bucket: 'ml-data' }),
+          { csrf: 'csrf-user', asOfMs: Number(nextAsOf) },
+        ));
+      }
+      const calls = vi.mocked(api.getCatalog).mock.calls.length;
+      await act(async () => complete({ ok: true }));
+      expect(await screen.findByText('upload.bin uploaded.')).toBeInTheDocument();
+      expect(api.getCatalog).toHaveBeenCalledTimes(calls);
+      if (nextAsOf === 'invalid') expect(screen.queryByText('visible.bin')).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(['invalid', '1700000000500'])(
+    'a deferred table mutation completion cannot reload a superseded table selection (%s)',
+    async (nextAsOf) => {
+      const user = userEvent.setup();
+      let complete!: (result: unknown) => void;
+      vi.mocked(api.putUserTableItem).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+      renderTable();
+      await screen.findByText('doc#historical / v1');
+      const asOf = screen.getByLabelText('As-Of timestamp ms');
+      await user.click(screen.getByRole('button', { name: 'PutItem' }));
+      const dlg = await screen.findByRole('dialog');
+      await user.click(within(dlg).getByRole('button', { name: 'Save Item' }));
+      expect(api.putUserTableItem).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(asOf, { target: { value: nextAsOf } });
+      if (nextAsOf !== 'invalid') {
+        await waitFor(() => expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+          'docs_rag', expect.objectContaining({ mode: 'scan' }), 'csrf-user',
+          { asOfMs: Number(nextAsOf) },
+        ));
+      }
+      const calls = vi.mocked(api.queryUserTableItems).mock.calls.length;
+      await act(async () => complete({ ok: true }));
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(calls);
+      if (nextAsOf === 'invalid') expect(screen.queryByText('doc#historical / v1')).not.toBeInTheDocument();
+    },
+  );
 });
