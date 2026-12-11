@@ -29,7 +29,7 @@ use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
 use runner::{
     ComposeContext, ComposeRunner, ContainerStatus, DEFAULT_CLI_IMAGE, DockerComposeRunner,
-    JoinTokenIssueParams, ProjectContainer, ProjectVolume,
+    JoinTokenIssueParams, ProjectVolume,
 };
 use serde::Serialize;
 use spec::{
@@ -49,11 +49,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Verified inventory of Docker volumes and containers belonging to a Compose project.
+/// Verified inventory of Docker volumes belonging to a Compose project.
 pub(crate) struct ProjectInventory {
     pub volumes: Vec<ProjectVolume>,
-    #[allow(dead_code)]
-    pub containers: Vec<ProjectContainer>,
 }
 
 /// Output summary printed by `gamja up` (zero tokens or secret passwords).
@@ -200,10 +198,7 @@ pub(crate) fn verify_project_ownership(
         }
     }
 
-    Ok(ProjectInventory {
-        volumes,
-        containers,
-    })
+    Ok(ProjectInventory { volumes })
 }
 
 pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary> {
