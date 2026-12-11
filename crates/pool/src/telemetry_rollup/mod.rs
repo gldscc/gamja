@@ -54,16 +54,25 @@ impl TelemetryRollupStore {
         }
     }
 
+    /// Items per transaction from worst-case costs. A single item is always
+    /// attempted: its actual charge is often below the worst case, and the
+    /// Store refuses an over-limit transaction before it can commit.
     pub(super) fn rollup_batch_limit(&self, item: WriteCost, overhead: WriteCost) -> usize {
         let limit = self.store.limits().write_limit();
         16usize
             .min(limit.operations.saturating_sub(overhead.operations) / item.operations)
             .min(limit.bytes.saturating_sub(overhead.bytes) / item.bytes)
+            .max(1)
     }
 
-    pub(super) fn merge_batch_limit(&self) -> usize {
-        // Both paths use the same bound; replay also charges checkpoint get/put.
-        self.rollup_batch_limit(downsample::merge_cost(), downsample::rollup_cost(2, 1))
+    /// Direct flushes charge only the merges; replay also charges checkpoint get/put.
+    pub(super) fn merge_batch_limit(&self, replay: bool) -> usize {
+        let overhead = if replay {
+            downsample::rollup_cost(2, 1)
+        } else {
+            WriteCost::default()
+        };
+        self.rollup_batch_limit(downsample::merge_cost(), overhead)
     }
 
     /// Cumulative number of spilled ring records rejected due to corrupt or unknown envelopes.

@@ -8,7 +8,7 @@ use super::{
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
-use volume::{Transaction, budget::WriteCost, fault::is_transient};
+use volume::{Snapshot, Transaction, budget::WriteCost, fault::is_transient};
 
 /// Durable per-parent accumulators of pruned source children, stored outside
 /// `{1m,5m,1h}/` and updated atomically in the same Store transaction that
@@ -321,8 +321,13 @@ impl TelemetryRollupStore {
 
     /// Stage missing historical baselines for `source -> parent` windows in
     /// individually affordable atomic transactions before mutating children.
+    /// Existence is checked in `snap`, so a caller already holding a scanning
+    /// view never admits a second one. A stale view is safe: parents created
+    /// since accounting began always carry a base, staging re-checks inside its
+    /// transaction, and mutations fail closed on an unstaged parent.
     pub(super) fn stage_historical_bases<'a>(
         &self,
+        snap: &Snapshot,
         source: RollupResolution,
         windows: impl IntoIterator<Item = (u64, &'a str)>,
     ) -> Result<()> {
@@ -333,10 +338,6 @@ impl TelemetryRollupStore {
         for (ts, metric) in windows {
             unique.insert((target.align_ts(ts), metric));
         }
-        if unique.is_empty() {
-            return Ok(());
-        }
-        let snap = self.store.snapshot()?;
         let mut missing: Vec<(u64, &'a str)> = Vec::new();
         for (start, metric) in unique {
             let window = Window {
@@ -350,17 +351,8 @@ impl TelemetryRollupStore {
                 missing.push((start, metric));
             }
         }
-        drop(snap);
-        if missing.is_empty() {
-            return Ok(());
-        }
         let batch_limit =
             self.rollup_batch_limit(base_init_cost(source, target), WriteCost::default());
-        if batch_limit == 0 {
-            return Err(Error::ResourceExhausted(
-                "telemetry rollup write limit too small for historical baseline".into(),
-            ));
-        }
         for chunk in missing.chunks(batch_limit) {
             self.write_rollup_tx(|tx| {
                 for &(start, metric) in chunk {
@@ -387,16 +379,19 @@ impl TelemetryRollupStore {
     ) -> Result<Option<usize>> {
         let batch_limit =
             self.rollup_batch_limit(recompute_cost(source, target), WriteCost::default());
-        if batch_limit == 0 {
-            return Ok(None);
-        }
+        // One read view serves both the scan and baseline staging.
+        let snap = match self.store.snapshot() {
+            Ok(snap) => snap,
+            Err(err) if is_transient(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let mut written = 0usize;
         let mut batch: Vec<(u64, String)> = Vec::with_capacity(batch_limit);
         let mut emit_window = |target_ts: u64, metrics: BTreeSet<String>| -> Result<()> {
             for metric in metrics {
                 batch.push((target_ts, metric));
                 if batch.len() == batch_limit {
-                    written += self.recompute_targets_nonblocking(source, target, &batch)?;
+                    written += self.recompute_targets_nonblocking(&snap, source, target, &batch)?;
                     batch.clear();
                 }
             }
@@ -407,7 +402,7 @@ impl TelemetryRollupStore {
         let mut window_start: Option<u64> = None;
         let mut metrics: BTreeSet<String> = BTreeSet::new();
         let result = self
-            .visit_resolution_rows(source, None, |ts, metric, _| {
+            .visit_resolution_rows(&snap, source, None, |ts, metric, _| {
                 let target_ts = target.align_ts(ts);
                 if is_expired(target, target_ts, now_ms) {
                     return Ok(true);
@@ -428,7 +423,7 @@ impl TelemetryRollupStore {
             })
             .and_then(|()| {
                 if !batch.is_empty() {
-                    written += self.recompute_targets_nonblocking(source, target, &batch)?;
+                    written += self.recompute_targets_nonblocking(&snap, source, target, &batch)?;
                 }
                 Ok(written)
             });
@@ -441,15 +436,18 @@ impl TelemetryRollupStore {
 
     fn recompute_targets_nonblocking(
         &self,
+        snap: &Snapshot,
         source: RollupResolution,
         target: RollupResolution,
         targets: &[(u64, String)],
     ) -> Result<usize> {
         self.stage_historical_bases(
+            snap,
             source,
             targets.iter().map(|(ts, metric)| (*ts, metric.as_str())),
         )?;
         self.stage_historical_bases(
+            snap,
             target,
             targets.iter().map(|(ts, metric)| (*ts, metric.as_str())),
         )?;
@@ -478,23 +476,23 @@ impl TelemetryRollupStore {
         };
         let prune_batch_limit =
             self.rollup_batch_limit(prune_cost(resolution), WriteCost::default());
-        if prune_batch_limit == 0 {
-            return Ok(0);
-        }
         let mut deleted = 0usize;
         let mut cursor: Option<Vec<u8>> = None;
         loop {
             let mut chunk: Vec<(u64, String, Vec<u8>)> = Vec::with_capacity(prune_batch_limit);
             let mut last_key: Option<Vec<u8>> = None;
-            match self.visit_resolution_rows(resolution, cursor.as_deref(), |ts, metric, _| {
-                if ts > cutoff_ms {
-                    return Ok(false);
-                }
-                let key = encode_rollup_key(resolution, ts, metric);
-                last_key = Some(key.clone());
-                chunk.push((ts, metric.to_owned(), key));
-                Ok(chunk.len() < prune_batch_limit)
-            }) {
+            let scan = self.store.snapshot().and_then(|snap| {
+                self.visit_resolution_rows(&snap, resolution, cursor.as_deref(), |ts, metric, _| {
+                    if ts > cutoff_ms {
+                        return Ok(false);
+                    }
+                    let key = encode_rollup_key(resolution, ts, metric);
+                    last_key = Some(key.clone());
+                    chunk.push((ts, metric.to_owned(), key));
+                    Ok(chunk.len() < prune_batch_limit)
+                })
+            });
+            match scan {
                 Ok(()) => {}
                 Err(err) if is_transient(&err) => break,
                 Err(err) => return Err(err),
@@ -509,10 +507,10 @@ impl TelemetryRollupStore {
                         !is_expired(parent_target, parent_target.align_ts(*ts), now_ms)
                     })
                     .map(|(ts, metric, _)| (*ts, metric.as_str()));
-                match self
-                    .stage_historical_bases(resolution, live_parents.clone())
-                    .and_then(|()| self.stage_historical_bases(parent_target, live_parents))
-                {
+                match self.store.snapshot().and_then(|snap| {
+                    self.stage_historical_bases(&snap, resolution, live_parents.clone())?;
+                    self.stage_historical_bases(&snap, parent_target, live_parents)
+                }) {
                     Ok(()) => {}
                     Err(err) if is_transient(&err) => break,
                     Err(err) => return Err(err),
