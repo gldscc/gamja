@@ -14,7 +14,7 @@ use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -309,29 +309,23 @@ impl AutoRagRuntime {
     }
 
     fn replay_all_dlq_policies(&self, limit: usize) -> Result<ReplayDlqReport> {
-        let entries = self.list_dlq(None)?;
-        let mut seen = BTreeSet::new();
+        let selector = self.zero_egress_worker();
+        let mut after_policy = None;
         let mut total = ReplayDlqReport::default();
-        for entry in entries {
-            if total.attempted >= limit {
+        while total.attempted < limit {
+            let Some(policy_id) = selector.next_dlq_policy(after_policy.as_deref())? else {
                 break;
-            }
-            if !seen.insert(entry.policy_id.clone()) {
-                continue;
-            }
-            let remaining = limit.saturating_sub(total.attempted);
-            if remaining == 0 {
-                break;
-            }
+            };
             let expected_epoch = *self.policy_gate.read();
-            let worker = match self.get_policy(&entry.policy_id)? {
+            let worker = match self.get_policy(&policy_id)? {
                 Some(policy) => self.worker_for_policy(&policy, expected_epoch)?,
                 None => self.zero_egress_worker(),
             };
-            let part = worker.replay_dlq(Some(&entry.policy_id), remaining)?;
-            total.attempted = total.attempted.saturating_add(part.attempted);
-            total.recovered = total.recovered.saturating_add(part.recovered);
-            total.still_failing = total.still_failing.saturating_add(part.still_failing);
+            let part = worker.replay_dlq(Some(&policy_id), limit - total.attempted)?;
+            total.attempted += part.attempted;
+            total.recovered += part.recovered;
+            total.still_failing += part.still_failing;
+            after_policy = Some(policy_id);
         }
         Ok(total)
     }

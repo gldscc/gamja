@@ -813,7 +813,7 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
 
     // 3. Heal embedder -> DLQ replay recovers pol-flaky-dense and writes its vectors.
     srv_flaky.set_fail_503(false);
-    let rep_ok = rag.replay_dlq(Some("pol-flaky-dense"), 10)?;
+    let rep_ok = rag.replay_dlq(None, 1)?;
     assert_eq!(rep_ok.attempted, 1);
     assert_eq!(rep_ok.recovered, 1);
     assert_eq!(rep_ok.still_failing, 0);

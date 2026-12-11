@@ -107,38 +107,42 @@ pub(crate) fn decode_slab_row_ptrs(raw: &[u8]) -> Result<Vec<ExtentPtr>> {
 }
 
 fn decode_slab_multi_ptrs(rest: &[u8]) -> Result<Vec<ExtentPtr>> {
-    if rest.len() < 2 {
-        return Err(Error::corruption("truncated ROW_TAG_SLAB_MULTI header"));
-    }
-    let count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-    if count == 0 {
-        return Err(Error::corruption("ROW_TAG_SLAB_MULTI requires >= 1 chunk"));
-    }
-    let mut offset = 2usize;
+    let (count, mut rest) = slab_multi_header(rest)?;
     let mut ptrs = Vec::with_capacity(count);
     for _ in 0..count {
-        if rest.len().saturating_sub(offset) < 5 {
-            return Err(Error::corruption(
-                "truncated ExtentPtr in ROW_TAG_SLAB_MULTI",
-            ));
-        }
-        let codec_byte = rest[offset + 4];
-        let ptr_len = if codec_byte == Codec::Delta as u8 {
-            PTR_DELTA_BYTES
-        } else {
-            PTR_INLINE_BYTES
-        };
-        let end = offset
-            .checked_add(ptr_len)
-            .filter(|&end| end <= rest.len())
-            .ok_or_else(|| Error::corruption("truncated ExtentPtr in ROW_TAG_SLAB_MULTI"))?;
-        ptrs.push(ExtentPtr::decode(&rest[offset..end])?);
-        offset = end;
+        let (ptr, tail) = take_slab_multi_ptr(rest)?;
+        ptrs.push(ptr);
+        rest = tail;
     }
-    if offset != rest.len() {
+    if !rest.is_empty() {
         return Err(Error::corruption("trailing bytes in ROW_TAG_SLAB_MULTI"));
     }
     Ok(ptrs)
+}
+
+fn slab_multi_header(rest: &[u8]) -> Result<(usize, &[u8])> {
+    let (header, rest) = rest
+        .split_first_chunk::<2>()
+        .ok_or_else(|| Error::corruption("truncated ROW_TAG_SLAB_MULTI header"))?;
+    let count = usize::from(u16::from_be_bytes(*header));
+    if count == 0 || !(count * PTR_INLINE_BYTES..=count * PTR_DELTA_BYTES).contains(&rest.len()) {
+        return Err(Error::corruption(
+            "invalid ROW_TAG_SLAB_MULTI pointer list length",
+        ));
+    }
+    Ok((count, rest))
+}
+
+fn take_slab_multi_ptr(rest: &[u8]) -> Result<(ExtentPtr, &[u8])> {
+    let ptr_len = if rest.get(4) == Some(&(Codec::Delta as u8)) {
+        PTR_DELTA_BYTES
+    } else {
+        PTR_INLINE_BYTES
+    };
+    let (ptr, tail) = rest
+        .split_at_checked(ptr_len)
+        .ok_or_else(|| Error::corruption("truncated ExtentPtr in ROW_TAG_SLAB_MULTI"))?;
+    Ok((ExtentPtr::decode(ptr)?, tail))
 }
 
 /// Schedules post-commit [`SlabPort::release_batch`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
@@ -332,6 +336,19 @@ pub(crate) fn decode_tagged_or_slab<'a>(
         ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => decode_slab_payload(slab, tag, rest),
         _ => Err(Error::corruption("unknown tag in stored payload")),
     }
+}
+
+/// Open the first verified extent of a tagged payload and report whether it is the whole frame.
+pub(crate) fn decode_tagged_payload_prefix<'a>(
+    slab: &dyn SlabPort,
+    raw: &'a [u8],
+) -> Result<(RawOrSlab<'a>, bool)> {
+    if let Some((&ROW_TAG_SLAB_MULTI, rest)) = raw.split_first() {
+        let (count, rest) = slab_multi_header(rest)?;
+        let (first, _) = take_slab_multi_ptr(rest)?;
+        return Ok((RawOrSlab::Slab(slab.get(&first)?), count == 1));
+    }
+    Ok((decode_tagged_or_slab(slab, raw)?, true))
 }
 
 /// Returns the logical item byte size from a stored row value without loading external payloads.
