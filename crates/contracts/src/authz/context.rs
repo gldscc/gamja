@@ -9,7 +9,6 @@ use super::{
     principal::Principal,
 };
 use model::{Error, Result, time::format_rfc3339_utc};
-use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -18,38 +17,12 @@ use std::{
     sync::Arc,
 };
 
+pub use super::trace::{Decision, DenyKind, DenyReason};
+
 /// Maximum number of policy documents permitted in a single [`EffectiveSet`].
 pub const MAX_EFFECTIVE_DOCS: usize = 64;
 /// Maximum total compiled statements permitted across an [`EffectiveSet`].
 pub const MAX_EFFECTIVE_STATEMENTS: usize = 4_096;
-
-/// Canonical authorization failure reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DenyReason {
-    Credential,
-    Quarantine,
-    Staleness,
-    ExplicitDeny,
-    ImplicitDeny,
-    AuthoringBoundary,
-    PermissionBoundary,
-    SessionPolicy,
-}
-
-/// Final authorization decision returned by [`super::eval::evaluate`] and [`super::eval::evaluate_trust_policy`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    Allow,
-    Deny(DenyReason),
-}
-
-impl Decision {
-    pub const fn is_allow(self) -> bool {
-        matches!(self, Self::Allow)
-    }
-}
 
 /// Pure, clock-injected authorization request context (never calls `SystemTime::now()`).
 #[derive(Clone, Debug)]

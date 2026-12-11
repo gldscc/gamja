@@ -243,6 +243,16 @@ impl Arn {
         Self::gamja("iam", "", ns, format!("role/{role}"))
     }
 
+    /// Construct a canonical IAM managed policy ARN (`arn:gamja:iam::<ns>:policy/<name>`).
+    pub fn iam_policy(ns: &str, name: &str) -> Self {
+        Self::gamja("iam", "", ns, format!("policy/{name}"))
+    }
+
+    /// Construct a canonical IAM namespace ARN (`arn:gamja:iam::<ns>:namespace/<ns>`).
+    pub fn iam_namespace(ns: &str) -> Self {
+        Self::gamja("iam", "", ns, format!("namespace/{ns}"))
+    }
+
     /// Construct a canonical STS assumed-role ARN (`arn:gamja:sts::<ns>:assumed-role/<role>/<session>`).
     pub fn sts_assumed_role(ns: &str, role: &str, session: &str) -> Self {
         Self::gamja("sts", "", ns, format!("assumed-role/{role}/{session}"))

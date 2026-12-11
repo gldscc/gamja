@@ -23,6 +23,8 @@ pub use crate::yaml;
 mod arn_kind_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trace_tests;
 
 pub use arn::{
     AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, S3ArnResource, arn_pattern_may_overlap_prefix,
@@ -36,8 +38,9 @@ pub use condition::{
     BaseOp, CidrBlock, CompiledCondition, CompiledConditionValue, ConditionKey, ConditionOp,
     ContextNeeds, SetQualifier,
 };
+pub use condition_eval::ConditionOutcome;
 pub use context::{
-    AuthzDoc, Decision, DenyReason, EffectiveSet, EffectiveSetInput, MAX_EFFECTIVE_DOCS,
+    AuthzDoc, Decision, DenyKind, DenyReason, EffectiveSet, EffectiveSetInput, MAX_EFFECTIVE_DOCS,
     MAX_EFFECTIVE_STATEMENTS, RequestContext,
 };
 pub use eval::{evaluate, evaluate_trust_policy, needs};
@@ -59,8 +62,9 @@ pub use quota::{
     validate_policy_name, validate_role_name,
 };
 pub use trace::{
-    EvalStage, MAX_TRACE_ENTRIES, NoTrace, Recorder, StageOutcome, StatementTraceEvent, TraceEntry,
-    Tracer,
+    ConditionTrace, EvalStage, EvalTrace, MAX_TRACE_ENTRIES, NoTrace, PolicySource,
+    PolicySourceTrace, Recorder, Redactable, Sensitivity, StageOutcome, StatementTrace,
+    StatementTraceEvent, Tracer, condition_key_sensitivity, format_condition_key,
 };
 pub use vars::{
     MAX_EXPANSIONS_PER_STMT, MAX_VARS_PER_STRING, TemplateContext, VarRef, VarTemplate,

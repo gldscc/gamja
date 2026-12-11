@@ -2,7 +2,7 @@
 
 use super::cache::MIN_EFFECTIVE_CACHE_BYTES;
 use contracts::authz::{
-    Arn, AuthzQuotas, Decision, LintReport, PolicyKind, Principal, Recorder,
+    Arn, AuthzQuotas, Decision, LintReport, PolicyKind, Principal,
     arn::normalize_account_to_namespace, compile_policy, lint_policy, parse_arn,
     validate_namespace, validate_policy_name,
 };
@@ -428,13 +428,6 @@ impl<'a> AuthzRequest<'a> {
         self.session_policy_json = Some(session_policy_json);
         self
     }
-}
-
-/// Response returned by `Authorizer::explain` and `POST /auth/v1/authz/explain`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExplainResult {
-    pub decision: Decision,
-    pub trace: Recorder,
 }
 
 /// Single capability check result returned by `Authorizer::capabilities`.

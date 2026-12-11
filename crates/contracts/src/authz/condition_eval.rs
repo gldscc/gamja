@@ -8,10 +8,12 @@ use super::{
     principal::Principal,
     vars::{MAX_EXPANSIONS_PER_STMT, ResolveOutcome, match_arn_tokens, match_tokens},
 };
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 /// Result of evaluating a single [`CompiledCondition`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConditionOutcome {
     Matched,
     NotMatched,

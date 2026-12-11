@@ -12,6 +12,8 @@ pub mod store;
 pub mod types;
 
 #[cfg(test)]
+mod deny_trace_tests;
+#[cfg(test)]
 mod passed_to_service_tests;
 #[cfg(test)]
 mod policy_lint_tests;
@@ -40,10 +42,10 @@ pub use store::{
 pub use types::{
     ActorAuthority, AuthzConfig, AuthzRequest, BucketOwnerRecord, BucketOwnerState,
     CapabilityResult, DEFAULT_DENIAL_EVENT_TTL_SECS, DEFAULT_EFFECTIVE_CACHE_BYTES,
-    DEFAULT_SECURITY_MAX_STALENESS_SECS, DEFAULT_SESSION_SECS, ExplainResult, LazyResourceContext,
-    LazyTagLoader, MAX_ATTACHED_POLICIES, MAX_AUTHZ_RECORD_BYTES, MAX_CAPABILITIES_BATCH,
-    MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord, MutateReply, NamespaceCounts,
-    NamespaceRecord, PageResult, PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord,
+    DEFAULT_SECURITY_MAX_STALENESS_SECS, DEFAULT_SESSION_SECS, LazyResourceContext, LazyTagLoader,
+    MAX_ATTACHED_POLICIES, MAX_AUTHZ_RECORD_BYTES, MAX_CAPABILITIES_BATCH, MAX_SESSION_SECS,
+    MIN_SESSION_SECS, ManagedPolicyRecord, MutateReply, NamespaceCounts, NamespaceRecord,
+    PageResult, PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord,
     UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput, UpsertRoleInput,
     is_shared_root_policy_name,
 };
