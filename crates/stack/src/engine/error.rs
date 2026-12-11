@@ -29,10 +29,6 @@ pub enum PlanError {
         addr: ResourceAddr,
         other: ResourceAddr,
     },
-    RetiringDependentDetach {
-        addr: ResourceAddr,
-        dependent: ResourceAddr,
-    },
 }
 
 impl PlanError {
@@ -42,8 +38,7 @@ impl PlanError {
             | Self::NotOwned { addr, .. }
             | Self::DataDependentDetach { addr, .. }
             | Self::RetainedDependentDetach { addr, .. }
-            | Self::PhysicalConflict { addr, .. }
-            | Self::RetiringDependentDetach { addr, .. } => addr,
+            | Self::PhysicalConflict { addr, .. } => addr,
         }
     }
 }
@@ -77,10 +72,6 @@ impl fmt::Display for PlanError {
             Self::PhysicalConflict { addr, other } => write!(
                 f,
                 "physical ownership collision between `{addr}` and `{other}`"
-            ),
-            Self::RetiringDependentDetach { addr, dependent } => write!(
-                f,
-                "cannot detach `{addr}` while retiring dependent `{dependent}` still uses it"
             ),
         }
     }

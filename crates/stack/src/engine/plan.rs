@@ -4,7 +4,8 @@ use crate::engine::digest::canonical_json_digest;
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{DriverError, EngineError, GraphError, PlanError};
 use crate::engine::graph::{
-    ResourceGraph, dependent_closure, old_dependency_edges, reverse_edges, reverse_waves,
+    PhysicalKey, ResourceGraph, dependent_closure, old_dependency_edges, reverse_edges,
+    reverse_waves,
 };
 use crate::engine::resume::project_pending;
 use crate::engine::state::{
@@ -12,7 +13,7 @@ use crate::engine::state::{
 };
 use crate::engine::types::{
     Change, ChangeAction, ChangeReason, DeletionPolicy, DependencyBinding, Digest, DriftReport,
-    FieldDiff, Live, PLAN_FORMAT_V1, Plan, PlanOptions, ReplaceStrategy, ResourceAddr,
+    FieldDiff, Live, PLAN_FORMAT_V1, PhysicalId, Plan, PlanOptions, ReplaceStrategy, ResourceAddr,
     ResourceNode,
 };
 use futures_util::stream::{self, StreamExt};
@@ -25,6 +26,7 @@ pub(crate) struct EvaluatedPlan {
     pub(crate) recovery: Vec<JournalEntry>,
     pub(crate) existing: BTreeMap<ResourceAddr, InventoryItem>,
     pub(crate) diffs: BTreeMap<ResourceAddr, FieldDiff>,
+    pub(crate) detach: Vec<Vec<Cleanup>>,
     pub(crate) cleanup: Vec<Vec<Cleanup>>,
 }
 
@@ -35,6 +37,8 @@ pub(crate) struct Cleanup {
     pub(crate) prune: Option<ChangeAction>,
 }
 
+type CleanupDigestKey<'a> = (&'a ResourceAddr, &'a PhysicalId, Option<ChangeAction>);
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanDigestInput<'a> {
@@ -44,6 +48,8 @@ struct PlanDigestInput<'a> {
     changes: &'a [Change],
     errors: &'a [PlanError],
     detach: &'a [Vec<ResourceAddr>],
+    detach_tasks: Vec<Vec<CleanupDigestKey<'a>>>,
+    cleanup_tasks: Vec<Vec<CleanupDigestKey<'a>>>,
     spec_digest: &'a Digest,
 }
 
@@ -131,7 +137,9 @@ pub(crate) async fn plan_with_record(
                 digest: Digest::default(),
                 physical: node.physical.clone(),
                 deletion: node.deletion,
-                deps: node.deps.clone(),
+                // Unowned live candidates must derive old detach edges strictly from observed
+                // live bindings, never from future desired dependencies.
+                deps: Vec::new(),
                 bindings: Vec::new(),
             });
             metadata.bindings = bindings.clone();
@@ -196,8 +204,50 @@ pub(crate) async fn plan_with_record(
             );
         }
     }
-    let old_edges = old_dependency_edges(&existing, &observations);
-    let detach = validate_detach(
+    // Retained inventory-only nodes can affect replacement or retirement safety if their live
+    // bindings drifted back to a retiring or replaced physical ID. Verify them live before
+    // computing detach/cleanup safety; fail closed if their live state cannot be established.
+    let verify_retained = !record.retiring.is_empty()
+        || changes
+            .values()
+            .any(|change| change.action == ChangeAction::Replace);
+    if verify_retained {
+        let retained_probes: Vec<_> = record
+            .inventory
+            .iter()
+            .filter(|(addr, item)| {
+                !graph.nodes().contains_key(*addr) && item.deletion == DeletionPolicy::Retain
+            })
+            .map(|(addr, item)| (item.probe(addr.clone()), item.clone()))
+            .collect();
+        let retained_described = stream::iter(retained_probes)
+            .map(|(node, item)| async move {
+                let live = observe(&node, Some(&item), false, drivers).await?;
+                Ok::<_, EngineError>((node.addr, live))
+            })
+            .buffer_unordered(concurrency.max(1))
+            .collect::<Vec<_>>()
+            .await;
+        for result in retained_described {
+            let (addr, mut live) = result?;
+            live.normalize_bindings();
+            match &live {
+                Live::Present { bindings, .. } => {
+                    if let Some(entry) = existing.get_mut(&addr) {
+                        entry.bindings = bindings.clone();
+                    }
+                }
+                Live::Absent => {
+                    if let Some(entry) = existing.get_mut(&addr) {
+                        entry.bindings.clear();
+                    }
+                }
+            }
+            observations.insert(addr, live);
+        }
+    }
+    let old_edges = old_dependency_edges(&existing, &record.retiring, &observations);
+    let detach_waves = validate_detach(
         graph,
         &record,
         &existing,
@@ -206,7 +256,24 @@ pub(crate) async fn plan_with_record(
         drivers,
         &mut errors,
     )?;
-    let cleanup = cleanup_waves(&record, &existing, &changes, &detach, drivers, &mut errors)?;
+    let cleanup = cleanup_waves(
+        &record,
+        &existing,
+        &changes,
+        &detach_waves,
+        drivers,
+        &mut errors,
+    )?;
+    let detach: Vec<Vec<ResourceAddr>> = detach_waves
+        .iter()
+        .map(|wave| {
+            wave.iter()
+                .map(|task| task.addr.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .collect();
     let changes: Vec<_> = changes.into_values().collect();
     errors.sort_by(|a, b| {
         a.addr()
@@ -214,6 +281,16 @@ pub(crate) async fn plan_with_record(
             .then_with(|| a.to_string().cmp(&b.to_string()))
     });
     errors.dedup();
+    fn digest_keys(waves: &[Vec<Cleanup>]) -> Vec<Vec<CleanupDigestKey<'_>>> {
+        waves
+            .iter()
+            .map(|wave| {
+                wave.iter()
+                    .map(|task| (&task.addr, &task.item.id, task.prune))
+                    .collect()
+            })
+            .collect()
+    }
     let plan_digest = canonical_json_digest(&PlanDigestInput {
         original,
         recovered: &record,
@@ -221,6 +298,8 @@ pub(crate) async fn plan_with_record(
         changes: &changes,
         errors: &errors,
         detach: &detach,
+        detach_tasks: digest_keys(&detach_waves),
+        cleanup_tasks: digest_keys(&cleanup),
         spec_digest: graph.spec_digest(),
     })?;
     let plan = Plan {
@@ -240,6 +319,7 @@ pub(crate) async fn plan_with_record(
         recovery: recovery.entries,
         existing,
         diffs,
+        detach: detach_waves,
         cleanup,
     })
 }
@@ -425,99 +505,14 @@ fn validate_detach(
     graph: &ResourceGraph,
     record: &DeploymentRecord,
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
-    old_edges: &BTreeMap<ResourceAddr, BTreeSet<ResourceAddr>>,
+    old_edges: &BTreeMap<PhysicalKey, BTreeSet<PhysicalKey>>,
     changes: &mut Changes,
     drivers: &DriverRegistry,
     errors: &mut Vec<PlanError>,
-) -> Result<Vec<Vec<ResourceAddr>>, EngineError> {
-    let reverse = reverse_edges(old_edges);
-    let mut to_detach = BTreeSet::new();
-    for change in changes
-        .values()
-        .filter(|c| c.action == ChangeAction::Replace)
-    {
-        let root = &change.addr;
-        if drivers.get(root.kind)?.replace_strategy() != ReplaceStrategy::DeleteBeforeCreate {
-            continue;
-        }
-        for dependent in dependent_closure(root, |addr| reverse.get(addr).into_iter().flatten()) {
-            let item = &existing[&dependent];
-            if dependent.kind.is_data_kind() {
-                errors.push(PlanError::DataDependentDetach {
-                    addr: root.clone(),
-                    dependent,
-                });
-            } else if item.deletion == DeletionPolicy::Retain
-                || graph
-                    .node(&dependent)
-                    .is_some_and(|node| node.deletion == DeletionPolicy::Retain)
-            {
-                errors.push(PlanError::RetainedDependentDetach {
-                    addr: root.clone(),
-                    dependent,
-                });
-            } else {
-                to_detach.insert(dependent);
-            }
-        }
-        check_retiring_dependencies(record, existing, root, errors);
-    }
-    for addr in &to_detach {
-        check_retiring_dependencies(record, existing, addr, errors);
-        if graph.nodes().contains_key(addr)
-            && let Some(change) = changes.get_mut(addr)
-        {
-            change.action = ChangeAction::Replace;
-            change.reason = ChangeReason::DependencyChanged;
-        }
-    }
-    // Validate both old detach and cleanup ordering before writes.
-    let selected: BTreeMap<_, _> = old_edges
-        .iter()
-        .filter(|(addr, _)| to_detach.contains(*addr))
-        .map(|(addr, deps)| (addr.clone(), deps.clone()))
-        .collect();
-    reverse_waves(&selected)
-        .ok_or_else(|| EngineError::Graph(GraphError::Cycle(selected.into_keys().collect())))
-}
-
-fn check_retiring_dependencies(
-    record: &DeploymentRecord,
-    existing: &BTreeMap<ResourceAddr, InventoryItem>,
-    root: &ResourceAddr,
-    errors: &mut Vec<PlanError>,
-) {
-    if let Some(item) = existing.get(root) {
-        for retirement in &record.retiring {
-            if retirement
-                .old
-                .bindings
-                .iter()
-                .any(|b| b.addr.kind == root.kind && b.id == item.id)
-            {
-                errors.push(PlanError::RetiringDependentDetach {
-                    addr: root.clone(),
-                    dependent: retirement.addr.clone(),
-                });
-            }
-        }
-    }
-}
-
-fn cleanup_waves(
-    record: &DeploymentRecord,
-    existing: &BTreeMap<ResourceAddr, InventoryItem>,
-    changes: &Changes,
-    detach: &[Vec<ResourceAddr>],
-    drivers: &DriverRegistry,
-    errors: &mut Vec<PlanError>,
 ) -> Result<Vec<Vec<Cleanup>>, EngineError> {
-    let detached: BTreeSet<_> = detach.iter().flatten().collect();
-    // Physical (kind, ID) keys allow a current pruned resource and one or more old
-    // replaced resources at the same logical address to participate in one ordering.
-    let mut tasks = BTreeMap::new();
+    let mut owners = BTreeMap::<PhysicalKey, Cleanup>::new();
     for retirement in &record.retiring {
-        tasks.insert(
+        owners.insert(
             (retirement.addr.kind, retirement.old.id.clone()),
             Cleanup {
                 addr: retirement.addr.clone(),
@@ -526,10 +521,127 @@ fn cleanup_waves(
             },
         );
     }
-    for change in changes.values() {
-        if detached.contains(&change.addr) {
+    for (addr, item) in existing {
+        let key = (addr.kind, item.id.clone());
+        if old_edges.contains_key(&key) {
+            owners.insert(
+                key,
+                Cleanup {
+                    addr: addr.clone(),
+                    item: item.clone(),
+                    prune: Some(ChangeAction::Delete),
+                },
+            );
+        }
+    }
+
+    let reverse = reverse_edges(old_edges);
+    let mut to_detach = BTreeSet::<PhysicalKey>::new();
+    for change in changes
+        .values()
+        .filter(|c| c.action == ChangeAction::Replace)
+    {
+        let root = &change.addr;
+        if drivers.get(root.kind)?.replace_strategy() != ReplaceStrategy::DeleteBeforeCreate {
             continue;
         }
+        let Some(root_item) = existing.get(root) else {
+            continue;
+        };
+        let root_key = (root.kind, root_item.id.clone());
+        for dependent_key in
+            dependent_closure(&root_key, |key| reverse.get(key).into_iter().flatten())
+        {
+            let Some(task) = owners.get(&dependent_key) else {
+                continue;
+            };
+            if task.addr.kind.is_data_kind() {
+                errors.push(PlanError::DataDependentDetach {
+                    addr: root.clone(),
+                    dependent: task.addr.clone(),
+                });
+            } else if task.prune.is_some()
+                && (task.item.deletion == DeletionPolicy::Retain
+                    || graph
+                        .node(&task.addr)
+                        .is_some_and(|node| node.deletion == DeletionPolicy::Retain))
+            {
+                errors.push(PlanError::RetainedDependentDetach {
+                    addr: root.clone(),
+                    dependent: task.addr.clone(),
+                });
+            } else {
+                to_detach.insert(dependent_key);
+            }
+        }
+    }
+
+    for key in &to_detach {
+        if let Some(task) = owners.get(key)
+            && task.prune.is_some()
+            && graph.nodes().contains_key(&task.addr)
+            && let Some(change) = changes.get_mut(&task.addr)
+        {
+            change.action = ChangeAction::Replace;
+            change.reason = ChangeReason::DependencyChanged;
+        }
+    }
+
+    // Validate both old detach (including eligible retiring identities) and cleanup ordering
+    // before any writes.
+    let selected: BTreeMap<_, _> = old_edges
+        .iter()
+        .filter(|(key, _)| to_detach.contains(*key))
+        .map(|(key, deps)| (key.clone(), deps.clone()))
+        .collect();
+    let waves = reverse_waves(&selected).ok_or_else(|| {
+        let cycle_addrs = selected
+            .keys()
+            .filter_map(|key| owners.get(key).map(|task| task.addr.clone()))
+            .collect();
+        EngineError::Graph(GraphError::Cycle(cycle_addrs))
+    })?;
+    Ok(waves
+        .into_iter()
+        .map(|wave| {
+            wave.into_iter()
+                .filter_map(|key| owners.remove(&key))
+                .collect()
+        })
+        .collect())
+}
+
+fn cleanup_waves(
+    record: &DeploymentRecord,
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    changes: &Changes,
+    detach: &[Vec<Cleanup>],
+    drivers: &DriverRegistry,
+    errors: &mut Vec<PlanError>,
+) -> Result<Vec<Vec<Cleanup>>, EngineError> {
+    let detached_keys: BTreeSet<PhysicalKey> = detach
+        .iter()
+        .flatten()
+        .map(|task| (task.addr.kind, task.item.id.clone()))
+        .collect();
+    // Physical (kind, ID) keys allow a current pruned resource and one or more old
+    // replaced resources at the same logical address to participate in one ordering.
+    let mut tasks = BTreeMap::new();
+    for retirement in &record.retiring {
+        let key = (retirement.addr.kind, retirement.old.id.clone());
+        if detached_keys.contains(&key) {
+            continue;
+        }
+        tasks.insert(
+            key,
+            Cleanup {
+                addr: retirement.addr.clone(),
+                item: retirement.old.clone(),
+                prune: None,
+            },
+        );
+    }
+    for change in changes.values() {
         let prune = match change.action {
             ChangeAction::Delete | ChangeAction::Orphan => Some(change.action),
             ChangeAction::Replace
@@ -541,8 +653,12 @@ fn cleanup_waves(
             _ => continue,
         };
         if let Some(item) = existing.get(&change.addr) {
+            let key = (change.addr.kind, item.id.clone());
+            if detached_keys.contains(&key) {
+                continue;
+            }
             tasks.insert(
-                (change.addr.kind, item.id.clone()),
+                key,
                 Cleanup {
                     addr: change.addr.clone(),
                     item: item.clone(),
@@ -579,17 +695,33 @@ fn cleanup_waves(
             }
         }
     }
-    let waves = reverse_waves(&edges).ok_or_else(|| {
-        EngineError::Graph(GraphError::Cycle(
+    if reverse_waves(&edges).is_none() {
+        return Err(EngineError::Graph(GraphError::Cycle(
             tasks.values().map(|t| t.addr.clone()).collect(),
-        ))
-    })?;
-    Ok(waves
+        )));
+    }
+    // Execute all live deletes and retirements before orphaning retained inventory entries
+    // so a failed delete never removes a retained dependent's inventory record prematurely.
+    let delete_edges: BTreeMap<_, _> = edges
+        .into_iter()
+        .filter(|(key, _)| tasks[key].prune != Some(ChangeAction::Orphan))
+        .collect();
+    let mut waves: Vec<Vec<Cleanup>> = reverse_waves(&delete_edges)
+        .ok_or_else(|| {
+            EngineError::Graph(GraphError::Cycle(
+                tasks.values().map(|t| t.addr.clone()).collect(),
+            ))
+        })?
         .into_iter()
         .map(|wave| {
             wave.into_iter()
                 .filter_map(|key| tasks.remove(&key))
                 .collect()
         })
-        .collect())
+        .collect();
+    let orphans: Vec<Cleanup> = tasks.into_values().collect();
+    if !orphans.is_empty() {
+        waves.push(orphans);
+    }
+    Ok(waves)
 }

@@ -6,10 +6,10 @@ use crate::engine::execute::{
     ExecContext, NodeExecInput, execute_node_change, execute_prune_item, execute_retirement,
 };
 use crate::engine::graph::ResourceGraph;
-use crate::engine::plan::{EvaluatedPlan, plan_with_record};
+use crate::engine::plan::{Cleanup, EvaluatedPlan, plan_with_record};
 use crate::engine::state::{StackStatePort, StackTarget};
 use crate::engine::types::{
-    ApplyOptions, ApplyReport, ChangeAction, DependencyBinding, FailedChange,
+    AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
@@ -72,6 +72,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         recovery,
         existing,
         mut diffs,
+        detach,
         cleanup,
     } = plan_with_record(graph, &original, ctx.drivers, concurrency).await?;
 
@@ -98,15 +99,18 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         ctx.journal(entry).await?;
     }
 
-    // Phase 0: detach the validated old dependency closure. The plan already declares
-    // each kept detached resource as Replace, and each removed one as Delete.
-    let detached: BTreeSet<_> = plan.detach.iter().flatten().cloned().collect();
-    for wave in plan.detach {
-        let (completed, failed) = run_wave(wave, concurrency, |addr| {
-            let item = existing[&addr].clone();
-            execute_prune_item(ctx, addr, ChangeAction::Delete, item)
-        })
-        .await?;
+    // Phase 0: detach the validated old dependency closure, including eligible retiring
+    // identities. The plan already declares each kept detached current resource as Replace,
+    // and each removed one as Delete.
+    let detached: BTreeSet<_> = detach
+        .iter()
+        .flatten()
+        .filter(|task| task.prune.is_some())
+        .map(|task| task.addr.clone())
+        .collect();
+    for wave in detach {
+        let (completed, failed) =
+            run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
         report.applied.extend(completed);
         if failed.is_some() {
             report.failed = failed;
@@ -177,13 +181,8 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     // Phase 2: prune removed nodes and retire superseded identities in one reverse
     // physical-dependency order. A failed or interrupted wave leaves retirement durable.
     for wave in cleanup {
-        let (completed, failed) = run_wave(wave, concurrency, |task| async move {
-            match task.prune {
-                Some(action) => execute_prune_item(ctx, task.addr, action, task.item).await,
-                None => execute_retirement(ctx, task.addr, task.item.id).await,
-            }
-        })
-        .await?;
+        let (completed, failed) =
+            run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
         report.applied.extend(completed);
         if failed.is_some() {
             report.failed = failed;
@@ -209,6 +208,16 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         report.generation = committed.generation;
     }
     Ok(report)
+}
+
+async fn execute_cleanup<S: StackStatePort + ?Sized>(
+    ctx: ExecContext<'_, S>,
+    task: Cleanup,
+) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
+    match task.prune {
+        Some(action) => execute_prune_item(ctx, task.addr, action, task.item).await,
+        None => execute_retirement(ctx, task.addr, task.item.id).await,
+    }
 }
 
 /// Stop scheduling on the first failure, but drain every already-dispatched task.

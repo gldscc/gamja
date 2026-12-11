@@ -3113,3 +3113,506 @@ async fn deferred_cleanup_checks_current_lease_after_dependent_journal_commit() 
     assert!(!f.cluster.live_resources().contains_key(&old_id));
     assert_eq!(f.cluster.total_mutations(), before + 3);
 }
+
+#[tokio::test]
+async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings() {
+    // 1. Unbound live trigger (and one bound only to an unrelated queue ID) must be adopted
+    // in place and rebound to the replacement queue without being deleted first.
+    for external_binding in [None, Some(PhysicalId::from("queue:unrelated"))] {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let old_q = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": false}),
+            vec![],
+            DeletionPolicy::Delete,
+        );
+        let new_q = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": true}),
+            vec![],
+            DeletionPolicy::Delete,
+        );
+        assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
+        let old_q_id = f.record().await.inventory[&old_q.addr].id.clone();
+
+        let mut trig = node(
+            ResourceKind::Trigger,
+            "trig",
+            json!({"batch": 10}),
+            vec![old_q.addr.clone()],
+            DeletionPolicy::Delete,
+        );
+        trig.adopt = true;
+        let live_trig_id: PhysicalId = "trigger:live-existing".into();
+        f.cluster.seed_live(
+            trig.addr.kind,
+            trig.physical.clone(),
+            live_trig_id.clone(),
+            json!({"batch": 10}),
+        );
+        if let Some(other_id) = external_binding {
+            f.cluster.seed_live(
+                ResourceKind::Queue,
+                "unrelated",
+                other_id.clone(),
+                json!({"fifo": false}),
+            );
+            f.cluster.bind_live(
+                &live_trig_id,
+                vec![stack::engine::DependencyBinding {
+                    addr: old_q.addr.clone(),
+                    id: other_id,
+                }],
+            );
+        }
+
+        let incoming = graph_from(vec![new_q.clone(), trig.clone()]);
+        let planned = f.plan(&incoming).await;
+        assert!(!planned.has_errors(), "{:?}", planned.errors);
+        assert!(
+            planned.detach.is_empty(),
+            "future dependency must not schedule unbound adoption candidate for detach: {:?}",
+            planned.detach
+        );
+        assert_eq!(
+            planned
+                .changes
+                .iter()
+                .find(|c| c.addr == trig.addr)
+                .expect("trig change")
+                .action,
+            ChangeAction::Adopt
+        );
+
+        f.cluster.clear_events();
+        f.apply_pinned(&incoming).await;
+        let rec = f.record().await;
+        assert_eq!(rec.inventory[&trig.addr].id, live_trig_id);
+        assert_eq!(f.cluster.create_count(&trig.addr), 0);
+        assert!(
+            !f.cluster
+                .events()
+                .iter()
+                .any(|e| e.op == FakeOp::Delete && e.id == live_trig_id),
+            "adopted trigger must not be deleted"
+        );
+        let live = f.cluster.live_resources();
+        assert_eq!(
+            live[&live_trig_id].bindings,
+            vec![stack::engine::DependencyBinding {
+                addr: old_q.addr.clone(),
+                id: rec.inventory[&old_q.addr].id.clone(),
+            }]
+        );
+        assert!(live.contains_key(&old_q_id) || rec.inventory[&old_q.addr].id != old_q_id);
+        assert_eq!(
+            live[&rec.inventory[&old_q.addr].id].observed,
+            json!({"fifo": true})
+        );
+    }
+
+    // 2. A live adoption candidate that IS genuinely bound to the replaced queue must be
+    // detached (deleted) before the queue is replaced, then recreated against the new queue.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let old_q = node(
+        ResourceKind::Queue,
+        "q",
+        json!({"fifo": false}),
+        vec![],
+        DeletionPolicy::Delete,
+    );
+    let new_q = node(
+        ResourceKind::Queue,
+        "q",
+        json!({"fifo": true}),
+        vec![],
+        DeletionPolicy::Delete,
+    );
+    assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
+    let old_q_id = f.record().await.inventory[&old_q.addr].id.clone();
+
+    let mut trig = node(
+        ResourceKind::Trigger,
+        "trig",
+        json!({"batch": 10}),
+        vec![old_q.addr.clone()],
+        DeletionPolicy::Delete,
+    );
+    trig.adopt = true;
+    let bound_trig_id: PhysicalId = "trigger:live-bound".into();
+    f.cluster.seed_live(
+        trig.addr.kind,
+        trig.physical.clone(),
+        bound_trig_id.clone(),
+        json!({"batch": 10}),
+    );
+    f.cluster.bind_live(
+        &bound_trig_id,
+        vec![stack::engine::DependencyBinding {
+            addr: old_q.addr.clone(),
+            id: old_q_id.clone(),
+        }],
+    );
+
+    let incoming = graph_from(vec![new_q, trig.clone()]);
+    let planned = f.plan(&incoming).await;
+    assert!(!planned.has_errors(), "{:?}", planned.errors);
+    assert_eq!(planned.detach, vec![vec![trig.addr.clone()]]);
+    assert_eq!(
+        planned
+            .changes
+            .iter()
+            .find(|c| c.addr == trig.addr)
+            .expect("trig change")
+            .action,
+        ChangeAction::Replace
+    );
+
+    f.cluster.clear_events();
+    f.apply_pinned(&incoming).await;
+    let events = f.cluster.events();
+    let del_trig = events
+        .iter()
+        .position(|e| e.op == FakeOp::Delete && e.id == bound_trig_id)
+        .expect("bound trigger deleted");
+    let del_q = events
+        .iter()
+        .position(|e| e.op == FakeOp::Delete && e.id == old_q_id)
+        .expect("old queue deleted");
+    assert!(del_trig < del_q);
+    let rec = f.record().await;
+    assert_ne!(rec.inventory[&trig.addr].id, bound_trig_id);
+    assert!(!f.cluster.live_resources().contains_key(&bound_trig_id));
+    assert_eq!(
+        f.cluster.live_resources()[&rec.inventory[&trig.addr].id].bindings,
+        vec![stack::engine::DependencyBinding {
+            addr: old_q.addr.clone(),
+            id: rec.inventory[&old_q.addr].id.clone(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacement() {
+    // Cover both crash-before-journal (pending ReplacementCreated recovery) and durable
+    // retirement-pending takeover when the incoming spec also replaces the queue.
+    for crash_before_journal in [true, false] {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let q_old = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": false}),
+            vec![],
+            DeletionPolicy::Delete,
+        );
+        let q_new = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": true}),
+            vec![],
+            DeletionPolicy::Delete,
+        );
+        let fn_v1 = node(
+            ResourceKind::Function,
+            "fn",
+            json!({"runtime": "v1"}),
+            vec![q_old.addr.clone()],
+            DeletionPolicy::Delete,
+        );
+        let fn_v2 = node(
+            ResourceKind::Function,
+            "fn",
+            json!({"runtime": "v2"}),
+            vec![q_old.addr.clone()],
+            DeletionPolicy::Delete,
+        );
+        assert!(
+            f.apply(&graph_from(vec![q_old.clone(), fn_v1.clone()]))
+                .await
+                .is_success()
+        );
+        let orig = f.record().await;
+        let q_old_id = orig.inventory[&q_old.addr].id.clone();
+        let fn_v1_id = orig.inventory[&fn_v1.addr].id.clone();
+
+        if crash_before_journal {
+            f.crash(&graph_from(vec![q_old.clone(), fn_v2.clone()]), 1)
+                .await;
+        } else {
+            f.cluster.fail_next_delete(fn_v1_id.clone());
+            let partial = f
+                .apply(&graph_from(vec![q_old.clone(), fn_v2.clone()]))
+                .await;
+            assert_eq!(partial.failed.expect("retirement failure").addr, fn_v1.addr);
+            assert_eq!(f.record().await.retiring.len(), 1);
+        }
+
+        // Next spec changes an immutable queue field while keeping fn_v2.
+        let takeover = graph_from(vec![q_new.clone(), fn_v2.clone()]);
+        let planned = f.plan(&takeover).await;
+        assert!(!planned.has_errors(), "{:?}", planned.errors);
+        assert_eq!(planned.detach, vec![vec![fn_v2.addr.clone()]]);
+
+        f.cluster.clear_events();
+        f.apply_pinned(&takeover).await;
+        let events = f.cluster.events();
+        let del_fn_v1 = events
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.id == fn_v1_id)
+            .expect("retiring function deleted");
+        let del_q = events
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.id == q_old_id)
+            .expect("old queue deleted");
+        assert!(del_fn_v1 < del_q);
+
+        let rec = f.record().await;
+        assert!(rec.retiring.is_empty());
+        assert!(rec.pending.is_empty());
+        let live = f.cluster.live_resources();
+        assert_eq!(live.len(), 2);
+        assert!(!live.contains_key(&fn_v1_id));
+        assert_eq!(
+            live[&rec.inventory[&q_new.addr].id].observed,
+            json!({"fifo": true})
+        );
+        assert_eq!(
+            live[&rec.inventory[&fn_v2.addr].id].bindings,
+            vec![stack::engine::DependencyBinding {
+                addr: q_new.addr.clone(),
+                id: rec.inventory[&q_new.addr].id.clone(),
+            }]
+        );
+        let follow_up = f.plan(&takeover).await;
+        assert!(!follow_up.has_changes() && !follow_up.has_errors());
+    }
+
+    // If the successor function no longer depends on the queue, only the retiring original
+    // function is retired before replacing the queue; the current successor stays untouched.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let q_old = node(
+        ResourceKind::Queue,
+        "q",
+        json!({"fifo": false}),
+        vec![],
+        DeletionPolicy::Delete,
+    );
+    let q_new = node(
+        ResourceKind::Queue,
+        "q",
+        json!({"fifo": true}),
+        vec![],
+        DeletionPolicy::Delete,
+    );
+    let fn_v1 = node(
+        ResourceKind::Function,
+        "fn",
+        json!({"runtime": "v1"}),
+        vec![q_old.addr.clone()],
+        DeletionPolicy::Delete,
+    );
+    let fn_v2_detached = node(
+        ResourceKind::Function,
+        "fn",
+        json!({"runtime": "v2"}),
+        vec![],
+        DeletionPolicy::Delete,
+    );
+    assert!(
+        f.apply(&graph_from(vec![q_old.clone(), fn_v1.clone()]))
+            .await
+            .is_success()
+    );
+    let fn_v1_id = f.record().await.inventory[&fn_v1.addr].id.clone();
+    f.cluster.fail_next_delete(fn_v1_id.clone());
+    let partial = f
+        .apply(&graph_from(vec![q_old.clone(), fn_v2_detached.clone()]))
+        .await;
+    assert_eq!(partial.failed.expect("retirement failure").addr, fn_v1.addr);
+    let fn_v2_id = f.record().await.inventory[&fn_v2_detached.addr].id.clone();
+    assert_ne!(fn_v2_id, fn_v1_id);
+
+    let takeover = graph_from(vec![q_new.clone(), fn_v2_detached.clone()]);
+    let planned = f.plan(&takeover).await;
+    assert!(!planned.has_errors(), "{:?}", planned.errors);
+    assert_eq!(
+        planned
+            .changes
+            .iter()
+            .find(|c| c.addr == fn_v2_detached.addr)
+            .expect("fn change")
+            .action,
+        ChangeAction::NoOp
+    );
+    f.apply_pinned(&takeover).await;
+    let rec = f.record().await;
+    assert!(rec.retiring.is_empty());
+    assert_eq!(rec.inventory[&fn_v2_detached.addr].id, fn_v2_id);
+    assert!(!f.cluster.live_resources().contains_key(&fn_v1_id));
+
+    // A retained dependent still bound to the retiring function still blocks replacing the queue.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let child_retain = node(
+        ResourceKind::Trigger,
+        "child",
+        json!({"batch": 1}),
+        vec![fn_v1.addr.clone()],
+        DeletionPolicy::Retain,
+    );
+    assert!(
+        f.apply(&graph_from(vec![
+            q_old.clone(),
+            fn_v1.clone(),
+            child_retain.clone()
+        ]))
+        .await
+        .is_success()
+    );
+    f.crash(
+        &graph_from(vec![
+            q_old.clone(),
+            fn_v2_detached.clone(),
+            child_retain.clone(),
+        ]),
+        1,
+    )
+    .await;
+    let blocked = f
+        .plan(&graph_from(vec![
+            q_new,
+            fn_v2_detached,
+            child_retain.clone(),
+        ]))
+        .await;
+    assert!(blocked.errors.iter().any(|e| matches!(
+        e,
+        PlanError::RetainedDependentDetach { addr, dependent }
+            if addr == &q_old.addr && dependent == &child_retain.addr
+    )));
+}
+
+#[tokio::test]
+async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsafe_retirement() {
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let (old, new, mut child) = replacement_pair();
+    child.deletion = DeletionPolicy::Retain;
+    assert!(
+        f.apply(&graph_from(vec![old.clone(), child.clone()]))
+            .await
+            .is_success()
+    );
+    let initial = f.record().await;
+    let old_id = initial.inventory[&old.addr].id.clone();
+    let child_id = initial.inventory[&child.addr].id.clone();
+
+    // Replace parent and rebind retained child to the successor, journaling both, then interrupt
+    // before retiring the old parent identity.
+    f.cluster.fail_next_delete(old_id.clone());
+    let partial = f.apply(&graph_from(vec![new.clone(), child.clone()])).await;
+    assert_eq!(partial.failed.expect("retire failure").addr, old.addr);
+    let after_rebind = f.record().await;
+    let new_id = after_rebind.inventory[&old.addr].id.clone();
+    assert_ne!(new_id, old_id);
+    assert!(after_rebind.pending.is_empty());
+    assert_eq!(after_rebind.retiring.len(), 1);
+    assert_eq!(after_rebind.inventory[&child.addr].bindings[0].id, new_id);
+
+    // Out-of-band drift rebinds the retained child back to the retiring parent ID.
+    f.cluster.bind_live(
+        &child_id,
+        vec![stack::engine::DependencyBinding {
+            addr: old.addr.clone(),
+            id: old_id.clone(),
+        }],
+    );
+
+    // Next spec removes the Retain node. Planning must verify the child's live binding instead of
+    // trusting the stale inventory entry, reject retirement, and preserve the child's inventory.
+    let incoming = graph_from(vec![new.clone()]);
+    let before = f.record().await;
+    let mutations = f.cluster.total_mutations();
+    let planned = f.plan(&incoming).await;
+    assert!(planned.errors.iter().any(|e| matches!(
+        e,
+        PlanError::RetainedDependentDetach { addr, dependent }
+            if addr == &old.addr && dependent == &child.addr
+    )));
+    assert!(matches!(
+        apply(
+            &target(),
+            &incoming,
+            f.state.as_ref(),
+            &f.drivers,
+            &ApplyOptions::default()
+        )
+        .await,
+        Err(EngineError::PlanErrors(_))
+    ));
+    assert_eq!(f.record().await, before);
+    assert_eq!(f.cluster.total_mutations(), mutations);
+    assert!(f.record().await.inventory.contains_key(&child.addr));
+
+    // Without a driver for the retained candidate's kind, safety cannot be established while
+    // retirement is pending: fail closed and preserve inventory.
+    let mut fn_only_drivers = DriverRegistry::new();
+    fn_only_drivers.register(f.drivers.get(ResourceKind::Function).unwrap().clone());
+    assert!(matches!(
+        plan(
+            &target(),
+            &incoming,
+            f.state.as_ref(),
+            &fn_only_drivers,
+            &PlanOptions::default()
+        )
+        .await,
+        Err(EngineError::MissingDriver(ResourceKind::Trigger))
+    ));
+    assert_eq!(f.record().await, before);
+
+    // Once the retained child is live-bound back to the successor, planning succeeds, and if
+    // retirement still fails (e.g. transient/TOCTOU delete error), the retained inventory entry
+    // must NOT be orphaned prematurely.
+    f.cluster.bind_live(
+        &child_id,
+        vec![stack::engine::DependencyBinding {
+            addr: old.addr.clone(),
+            id: new_id.clone(),
+        }],
+    );
+    let safe_plan = f.plan(&incoming).await;
+    assert!(!safe_plan.has_errors(), "{:?}", safe_plan.errors);
+    f.cluster.fail_next_delete(old_id.clone());
+    let failed_retire = apply(
+        &target(),
+        &incoming,
+        f.state.as_ref(),
+        &f.drivers,
+        &ApplyOptions::with_expected_plan(&safe_plan),
+    )
+    .await
+    .expect("retirement failure report");
+    assert_eq!(failed_retire.failed.expect("retire failed").addr, old.addr);
+    let mid = f.record().await;
+    assert!(
+        mid.inventory.contains_key(&child.addr),
+        "retained inventory must be preserved when retirement fails"
+    );
+    assert_eq!(mid.retiring.len(), 1);
+
+    // Final retry retires old_id first, then orphans child while keeping it live on new_id.
+    f.apply_pinned(&incoming).await;
+    let final_rec = f.record().await;
+    assert!(final_rec.retiring.is_empty());
+    assert!(!final_rec.inventory.contains_key(&child.addr));
+    let live = f.cluster.live_resources();
+    assert!(!live.contains_key(&old_id));
+    assert_eq!(live[&child_id].bindings[0].id, new_id);
+}

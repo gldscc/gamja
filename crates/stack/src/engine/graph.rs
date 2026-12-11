@@ -2,9 +2,11 @@
 
 use crate::engine::digest::canonical_json_digest;
 use crate::engine::error::GraphError;
-use crate::engine::state::InventoryItem;
-use crate::engine::types::{Digest, Live, ResourceAddr, ResourceNode};
+use crate::engine::state::{InventoryItem, Retirement};
+use crate::engine::types::{Digest, Live, PhysicalId, ResourceAddr, ResourceKind, ResourceNode};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) type PhysicalKey = (ResourceKind, PhysicalId);
 
 /// Validated, acyclic dependency graph of desired [`ResourceNode`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,32 +217,46 @@ pub(crate) fn reverse_waves<K: Clone + Ord>(
     (placed == edges.len()).then_some(waves)
 }
 
-/// Old dependency edges use physical observations as well as the last known
-/// inventory edges. Unknown retained resources are treated conservatively.
+/// Old physical dependency edges across both current live/unobserved inventory items and
+/// retiring physical identities. Observed bindings are keyed directly by `(kind, id)`,
+/// while recorded inventory `deps` map to the current non-absent physical identity at that
+/// logical address (never to future desired edges of an unowned adoption candidate).
 pub(crate) fn old_dependency_edges(
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    retiring: &[Retirement],
     observations: &BTreeMap<ResourceAddr, Live>,
-) -> BTreeMap<ResourceAddr, BTreeSet<ResourceAddr>> {
-    let ids: BTreeMap<_, _> = existing
-        .iter()
-        .map(|(addr, item)| ((addr.kind, item.id.clone()), addr))
-        .collect();
-    existing
+) -> BTreeMap<PhysicalKey, BTreeSet<PhysicalKey>> {
+    let live_keys: BTreeMap<&ResourceAddr, PhysicalKey> = existing
         .iter()
         .filter(|(addr, _)| !matches!(observations.get(*addr), Some(Live::Absent)))
-        .map(|(addr, item)| {
-            let deps = item
-                .deps
-                .iter()
-                .cloned()
-                .chain(item.bindings.iter().map(|binding| {
-                    ids.get(&(binding.addr.kind, binding.id.clone()))
-                        .map_or_else(|| binding.addr.clone(), |addr| (*addr).clone())
-                }))
-                .collect();
-            (addr.clone(), deps)
-        })
-        .collect()
+        .map(|(addr, item)| (addr, (addr.kind, item.id.clone())))
+        .collect();
+    let mut edges = BTreeMap::<PhysicalKey, BTreeSet<PhysicalKey>>::new();
+    for (addr, item) in existing {
+        let Some(key) = live_keys.get(addr).cloned() else {
+            continue;
+        };
+        let deps = item
+            .deps
+            .iter()
+            .filter_map(|dep| live_keys.get(dep).cloned())
+            .chain(
+                item.bindings
+                    .iter()
+                    .map(|binding| (binding.addr.kind, binding.id.clone())),
+            );
+        edges.entry(key).or_default().extend(deps);
+    }
+    for retirement in retiring {
+        let key = (retirement.addr.kind, retirement.old.id.clone());
+        let deps = retirement
+            .old
+            .bindings
+            .iter()
+            .map(|binding| (binding.addr.kind, binding.id.clone()));
+        edges.entry(key).or_default().extend(deps);
+    }
+    edges
 }
 
 pub(crate) fn reverse_edges<K: Clone + Ord>(
