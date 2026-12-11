@@ -1,6 +1,8 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useConsolePolling, type UseConsolePollingOptions } from '@/hooks/useConsolePolling';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
+import { useConsoleSession } from '@/hooks/useConsoleSession';
 import { useUserInventory } from '@/hooks/useUserInventory';
 import * as api from '@/lib/api';
 import { createPollingController, isAbortError } from '@/lib/polling';
@@ -28,11 +30,111 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
+// Model fetch's abort rejection, including browsers that omit signal.reason.
+function hangingFetch(_input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    const rejectAbort = () => reject(new DOMException('fetch aborted', 'AbortError'));
+    if (init?.signal?.aborted) rejectAbort();
+    else init?.signal?.addEventListener('abort', rejectAbort, { once: true });
+  });
+}
+
+describe('request deadlines in console lifecycle hooks', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(hangingFetch));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps superseded boot quiet but moves the current boot offline at its deadline', async () => {
+    const onSessionReady = vi.fn();
+    const { result } = renderHook(() => useConsoleSession({ onSessionReady }));
+    expect(result.current.phase).toBe('booting');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_999);
+      void result.current.boot();
+    });
+    // The previous boot was cancelled, not a failure of the new boot.
+    expect(result.current.phase).toBe('booting');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_999);
+    });
+    expect(result.current.phase).toBe('booting');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result.current.phase).toBe('offline');
+    expect(result.current.loginError).toBe('');
+    expect(onSessionReady).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])('moves boot offline when auth status times out after HTTP %s', async (status) => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status }));
+    const onSessionReady = vi.fn();
+    const { result } = renderHook(() => useConsoleSession({ onSessionReady }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(fetch).toHaveBeenCalledWith('/auth/status', expect.anything());
+    expect(result.current.phase).toBe('booting');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(result.current.phase).toBe('offline');
+    expect(onSessionReady).not.toHaveBeenCalled();
+  });
+
+  it('keeps explicit action reset idle but reports current request deadlines as errors', async () => {
+    const { result } = renderHook(() => useAsyncAction());
+    const onError = vi.fn();
+    const task = (signal: AbortSignal) => api.fetchJson('/test/action', { signal, timeoutMs: 250 });
+    let cancelled!: ReturnType<typeof result.current.run>;
+    act(() => {
+      cancelled = result.current.run(task, { onError });
+    });
+    expect(result.current.status).toBe('running');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(249);
+      result.current.reset();
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(await cancelled).toEqual({ ok: false, error: null, aborted: true });
+    expect(result.current.status).toBe('idle');
+    expect(onError).not.toHaveBeenCalled();
+
+    let timedOut!: ReturnType<typeof result.current.run>;
+    act(() => {
+      timedOut = result.current.run(task, { onError });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(249);
+    });
+    expect(result.current.status).toBe('running');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(await timedOut).toEqual({
+      ok: false, error: 'Request timed out after 250 ms', aborted: false,
+    });
+    expect(result.current.status).toBe('error');
+    expect(result.current.error).toBe('Request timed out after 250 ms');
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith(
+      expect.any(api.RequestTimeoutError), 'Request timed out after 250 ms',
+    );
+  });
+});
+
 describe('lib/polling helpers', () => {
   it('detects AbortError across DOMException and plain error-like objects', () => {
     expect(isAbortError(new DOMException('aborted', 'AbortError'))).toBe(true);
     expect(isAbortError({ name: 'AbortError' })).toBe(true);
     expect(isAbortError(new Error('network'))).toBe(false);
+    expect(isAbortError(new api.RequestTimeoutError(250))).toBe(false);
     expect(isAbortError(null)).toBe(false);
     expect(isAbortError('AbortError')).toBe(false);
   });
@@ -95,6 +197,7 @@ describe('hooks/useConsolePolling', () => {
     hiddenGetter?.mockRestore();
     hiddenGetter = null;
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it('skips admin polling when phase is not ready, session is non-admin, or workspace is user', async () => {
@@ -184,6 +287,71 @@ describe('hooks/useConsolePolling', () => {
     unmount();
   });
 
+  it.each([false, true])('marks admin poll deadline failures as errors (previous live data: %s)', async (previousLive) => {
+    vi.useFakeTimers();
+    hiddenGetter = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    vi.stubGlobal('fetch', vi.fn(hangingFetch));
+    const requestSnapshot = (options?: api.RequestOptions) =>
+      api.fetchJson<typeof FULL_CLUSTER_SNAPSHOT>('/console/api/cluster/snapshot', options);
+    if (previousLive) {
+      vi.mocked(api.getClusterSnapshot).mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT);
+    } else {
+      vi.mocked(api.getClusterSnapshot).mockImplementationOnce(requestSnapshot);
+    }
+
+    const onSessionExpired = vi.fn();
+    const { result } = renderHook(() =>
+      useConsolePolling({ phase: 'ready', session: ADMIN_SESSION, workspace: 'admin', onSessionExpired }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const previousSnapshot = result.current.clusterSnapshot;
+    const previousSync = result.current.adminSync;
+    expect(previousSync.status).toBe(previousLive ? 'live' : 'loading');
+
+    if (previousLive) {
+      vi.mocked(api.getClusterSnapshot).mockImplementationOnce(requestSnapshot);
+      act(() => {
+        void result.current.refreshAdminState();
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_999);
+    });
+    expect(result.current.adminSync).toBe(previousSync);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result.current.clusterSnapshot).toBe(previousSnapshot);
+    expect(result.current.adminSync).toEqual({
+      status: 'error',
+      updatedAt: previousSync.updatedAt,
+      error: expect.any(api.RequestTimeoutError),
+    });
+    expect(api.classifyLoadError(result.current.adminSync.error)).toBe('network');
+    expect(onSessionExpired).not.toHaveBeenCalled();
+
+    // A successful refresh recovers; explicit disposal of the next pending
+    // refresh must leave the recovered live state untouched.
+    await act(async () => {
+      await result.current.refreshAdminState();
+    });
+    const recoveredSync = result.current.adminSync;
+    expect(recoveredSync.status).toBe('live');
+    vi.mocked(api.getClusterSnapshot).mockImplementationOnce(requestSnapshot);
+    act(() => {
+      void result.current.refreshAdminState();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_999);
+      result.current.disposeAdminPolling();
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result.current.adminSync).toBe(recoveredSync);
+    expect(onSessionExpired).not.toHaveBeenCalled();
+  });
+
   it('tolerates partial telemetry/autopilot failures while still committing clusterSnapshot', async () => {
     vi.mocked(api.getOpsTelemetry).mockRejectedValue(new Error('telemetry offline'));
     vi.mocked(api.getAutopilotStatus).mockRejectedValue(new api.ApiError(503));
@@ -264,6 +432,45 @@ describe('hooks/useConsolePolling', () => {
       volumesErr,
     );
     warnSpy.mockRestore();
+  });
+
+  it('reports inventory preload deadlines but not cancelled preloads', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(hangingFetch));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const requestTables = (options?: api.RequestOptions) =>
+        api.fetchJson<{ tables: (typeof SAMPLE_TABLE)[] }>('/test/tables', options);
+      vi.mocked(api.getUserTables).mockImplementation(requestTables);
+      const { rerender } = renderHook(
+        ({ active }) => useUserInventory({
+          phase: active ? 'ready' : 'booting',
+          session: USER_SESSION,
+        }),
+        { initialProps: { active: true } },
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12_000);
+      });
+      expect(warnSpy).toHaveBeenCalledOnce();
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[console] Quick Open preload failed for tables:',
+        expect.any(api.RequestTimeoutError),
+      );
+
+      rerender({ active: false });
+      rerender({ active: true });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_999);
+      });
+      rerender({ active: false });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(warnSpy).toHaveBeenCalledOnce();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('supports disposeAdminPolling and clearAdminData lifecycle helpers', async () => {

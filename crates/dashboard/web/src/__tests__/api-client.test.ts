@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  RequestTimeoutError,
   askAutopilot,
   buildBranchHeaders,
+  classifyLoadError,
   copyUserObject,
   createUserRepository,
   fetchJson,
@@ -114,9 +116,9 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
       return Promise.reject(new DOMException('aborted', 'AbortError'));
     });
 
-    await expect(fetchJson('/console/api/slow', { signal: preAborted.signal })).rejects.toMatchObject({
-      name: 'AbortError',
-    });
+    await expect(fetchJson('/console/api/slow', { signal: preAborted.signal })).rejects.toBe(
+      preAborted.signal.reason,
+    );
 
     const liveController = new AbortController();
     let capturedSignal: AbortSignal | undefined;
@@ -136,20 +138,71 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
   });
 
-  it('aborts slow requests when timeoutMs expires', async () => {
+  it.each([false, true])('preserves the first abort reason at the deadline (deadline first: %s)', async (deadlineFirst) => {
     vi.useFakeTimers();
+    const external = new AbortController();
+    let requestSignal: AbortSignal | null | undefined;
     fetchMock.mockImplementationOnce((_input, init) => {
+      requestSignal = init?.signal;
       return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => {
-          reject(new DOMException('timed out', 'AbortError'));
-        });
+        requestSignal?.addEventListener('abort', () => {
+          reject(new DOMException('fetch aborted', 'AbortError'));
+        }, { once: true });
       });
     });
 
-    const pending = fetchJson('/console/api/hang', { timeoutMs: 250 });
-    const assertion = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
-    await vi.advanceTimersByTimeAsync(250);
+    const result = fetchJson('/console/api/hang', {
+      timeoutMs: 250,
+      signal: external.signal,
+    }).catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(requestSignal?.aborted).toBe(false);
+
+    // Make both aborts occur before the rejection has reached the request catch.
+    if (deadlineFirst) vi.advanceTimersByTime(1);
+    external.abort();
+    if (!deadlineFirst) vi.advanceTimersByTime(1);
+
+    const error = await result;
+    if (deadlineFirst) {
+      expect(error).toBeInstanceOf(RequestTimeoutError);
+      expect(error).toHaveProperty('message', 'Request timed out after 250 ms');
+      expect(classifyLoadError(error)).toBe('network');
+    } else {
+      expect(error).toBe(external.signal.reason);
+      expect(error).toHaveProperty('name', 'AbortError');
+    }
+    expect(requestSignal?.reason).toBe(error);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['json', 'text'] as const)('reports a deadline during %s response body consumption', async (responseType) => {
+    vi.useFakeTimers();
+    const external = new AbortController();
+    const readBody = vi.fn();
+    fetchMock.mockImplementationOnce(async (_input, init) => {
+      readBody.mockImplementation(() => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          // Body readers can lose the custom abort reason.
+          reject(new DOMException('body aborted', 'AbortError'));
+        }, { once: true });
+      }));
+      return { ok: true, status: 200, [responseType]: readBody } as unknown as Response;
+    });
+
+    const pending = request('/console/api/slow-body', {
+      responseType,
+      timeoutMs: 250,
+      signal: external.signal,
+    });
+    const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(readBody).toHaveBeenCalledOnce();
+    expect(external.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     await assertion;
+    expect(external.signal.aborted).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('jsonPost and jsonPut attach Content-Type, X-CSRF-Token, branch headers, and JSON body', async () => {
