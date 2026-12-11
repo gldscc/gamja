@@ -45,7 +45,7 @@ function pendingSession(id: string, path: string): UploadSession {
   return {
     id,
     path,
-    status: 'active',
+    status: 'open',
     part_bytes: 1024,
     expires_at: 1_900_000_000,
     source: { name: path, size: 4, modified: 0, fingerprint: 'abc', content_type: 'text/plain' },
@@ -439,7 +439,7 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
           {
             id: 'up-pending-1',
             path: 'big-model.bin',
-            status: 'active',
+            status: 'open',
             part_bytes: 1024,
             expires_at: 1_900_000_000,
             source: { name: 'big-model.bin', size: 2048, modified: 1_700_000_000, fingerprint: 'abc' },
@@ -721,5 +721,74 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
     expect(screen.getByText('1/1 active')).toBeInTheDocument();
     expect(screen.queryByText('111')).not.toBeInTheDocument();
     expect(screen.queryByText('No rules')).not.toBeInTheDocument();
+  });
+
+  it('refreshes both pending uploads and destination catalog when clicking Refresh on a completing upload row', async () => {
+    const user = userEvent.setup();
+    let published = false;
+    const completingSession: UploadSession = {
+      ...pendingSession('up-pub', 'weights.bin'),
+      status: 'completing',
+      expires_at: null,
+      source: {
+        name: 'weights.bin',
+        size: 2048,
+        modified: 1_700_000_000,
+        fingerprint: 'abc',
+        content_type: 'application/octet-stream',
+      },
+    };
+
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) => {
+      if (!params?.bucket) {
+        return { buckets: ['ml-data'], endpoint: null };
+      }
+      return {
+        prefixes: [],
+        objects: published
+          ? [{ key: 'weights.bin', size: 2048, modified_unix_seconds: 1_700_000_000 }]
+          : [],
+        next_cursor: null,
+        can_upload: true,
+        resumable: true,
+      };
+    });
+    vi.mocked(api.uploadCommand).mockImplementation(async () => ({
+      sessions: published ? [] : [completingSession],
+      next_cursor: null,
+    }));
+
+    wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    const refreshRowButton = await screen.findByRole('button', { name: 'Refresh weights.bin' });
+    const pendingRow = refreshRowButton.closest('tr')!;
+    expect(within(pendingRow).getByText('Publishing')).toBeInTheDocument();
+    expect(within(pendingRow).queryByRole('button', { name: 'Resume upload weights.bin' })).not.toBeInTheDocument();
+    expect(within(pendingRow).queryByRole('button', { name: 'Discard upload weights.bin' })).not.toBeInTheDocument();
+    expect(screen.getByText('No objects in this prefix.')).toBeInTheDocument();
+
+    // Backend finishes publication: list excludes done sessions, catalog now contains weights.bin.
+    published = true;
+    await user.click(refreshRowButton);
+
+    await waitFor(() => {
+      expect(screen.queryByText('Unfinished Uploads')).not.toBeInTheDocument();
+      expect(screen.queryByText('No objects in this prefix.')).not.toBeInTheDocument();
+      expect(screen.getByText('weights.bin')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('weights.bin uploaded.')).not.toBeInTheDocument();
+    const bucketCatalogCalls = vi
+      .mocked(api.getCatalog)
+      .mock.calls.filter(([params]) => params?.bucket === 'ml-data');
+    expect(bucketCatalogCalls.length).toBeGreaterThanOrEqual(2);
+    expect(api.uploadCommand).toHaveBeenCalledTimes(2);
   });
 });

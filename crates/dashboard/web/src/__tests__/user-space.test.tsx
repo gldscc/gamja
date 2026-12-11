@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { PendingUploadsCard } from '@/components/user/buckets/PendingUploadsCard';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
 import type {
@@ -12,7 +13,15 @@ import type {
   RegistryManifestDetail,
   TableOverviewView,
 } from '@/lib/types';
-import { computeSourceFingerprint, hashRange, resumableUpload } from '@/lib/upload';
+import {
+  computeSourceFingerprint,
+  describeUploadSessionPhase,
+  hashRange,
+  monitorUploadPublication,
+  resumableUpload,
+  UploadPublicationPendingError,
+  UploadSessionError,
+} from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { FilesView } from '@/views/user/FilesView';
@@ -779,7 +788,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
         session: {
           id: 'up-1',
           path: 'weights.bin',
-          status: 'active',
+          status: 'open',
           part_bytes: 1024 * 1024,
           expires_at: 1_900_000_000,
           source: fp,
@@ -791,7 +800,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
         session: {
           id: 'up-1',
           path: 'weights.bin',
-          status: 'active',
+          status: 'open',
           part_bytes: 1024 * 1024,
           expires_at: 1_900_000_000,
           source: fp,
@@ -805,7 +814,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
           path: 'weights.bin',
           status: 'completing',
           part_bytes: 1024 * 1024,
-          expires_at: 1_900_000_000,
+          expires_at: null,
           source: fp,
         },
         parts: [],
@@ -817,7 +826,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
           path: 'weights.bin',
           status: 'done',
           part_bytes: 1024 * 1024,
-          expires_at: 1_900_000_000,
+          expires_at: 1_900_000_500,
           source: fp,
         },
         parts: [],
@@ -830,6 +839,8 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       file,
     );
     expect(doneSess.id).toBe('up-1');
+    expect(doneSess.status).toBe('done');
+    expect(doneSess.expires_at).toBe(1_900_000_500);
     expect(api.sendUploadPart).toHaveBeenCalledTimes(2);
     expect(api.uploadCommand).toHaveBeenCalledWith(
       expect.anything(),
@@ -837,6 +848,387 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       expect.objectContaining({ id: 'up-1', sha256: expect.any(String) }),
       expect.anything(),
     );
+  });
+
+  it('8b. lib/upload.ts: resuming a completing upload with empty parts monitors publication without retransferring parts', async () => {
+    const file = new File([new Uint8Array(64).fill(7)], 'model.bin', {
+      type: 'application/octet-stream',
+      lastModified: 1700000000,
+    });
+    const fp = await computeSourceFingerprint(file);
+    const staleOpenSession = {
+      id: 'up-pub',
+      path: 'model.bin',
+      status: 'open' as const,
+      part_bytes: 1024 * 1024,
+      expires_at: 1_900_000_000,
+      source: fp,
+    };
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api.uploadCommand)
+        .mockResolvedValueOnce({
+          session: { ...staleOpenSession, status: 'completing', expires_at: null },
+          parts: [],
+          next_part: null,
+        })
+        .mockResolvedValueOnce({
+          session: { ...staleOpenSession, status: 'done', expires_at: 1_900_000_999 },
+          parts: [],
+          next_part: null,
+        });
+
+      const progress: Array<[number, string]> = [];
+      const promise = resumableUpload(
+        { csrf: 'csrf-user', kind: 'objects', share: 'ml-data', path: 'model.bin' },
+        file,
+        {
+          session: staleOpenSession,
+          pollIntervalMs: 1_000,
+          completionTimeoutMs: 5_000,
+          onProgress: (ratio, text) => progress.push([ratio, text]),
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      const terminal = await promise;
+
+      expect(terminal.status).toBe('done');
+      expect(terminal.expires_at).toBe(1_900_000_999);
+      expect(api.sendUploadPart).not.toHaveBeenCalled();
+      expect(
+        vi.mocked(api.uploadCommand).mock.calls.every(([, op]) => op === 'status'),
+      ).toBe(true);
+      expect(progress).toContainEqual([1, 'Verifying and publishing']);
+      expect(progress[progress.length - 1]).toEqual([1, 'Upload complete']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('8c. lib/upload.ts: exhaustively handles done, failed, aborting, and unexpected open transitions without part writes', async () => {
+    const file = new File([new Uint8Array(32).fill(9)], 'checkpoint.bin', {
+      type: 'application/octet-stream',
+      lastModified: 1700000001,
+    });
+    const fp = await computeSourceFingerprint(file);
+    const ctx = { csrf: 'csrf-user', kind: 'objects' as const, share: 'ml-data', path: 'checkpoint.bin' };
+    const baseSession = {
+      id: 'up-state',
+      path: 'checkpoint.bin',
+      status: 'open' as const,
+      part_bytes: 1024 * 1024,
+      expires_at: 1_900_000_000,
+      source: fp,
+    };
+
+    // Initial status already done -> returns authoritative terminal session, zero part writes
+    vi.mocked(api.uploadCommand).mockResolvedValueOnce({
+      session: { ...baseSession, status: 'done', expires_at: 1_900_001_111 },
+      parts: [],
+      next_part: null,
+    });
+    const alreadyDone = await resumableUpload(ctx, file, { session: baseSession });
+    expect(alreadyDone.status).toBe('done');
+    expect(alreadyDone.expires_at).toBe(1_900_001_111);
+    expect(api.sendUploadPart).not.toHaveBeenCalled();
+
+    // Initial status failed -> throws typed UploadSessionError('failed')
+    vi.mocked(api.uploadCommand).mockResolvedValueOnce({
+      session: { ...baseSession, status: 'failed', expires_at: null },
+      parts: [],
+      next_part: null,
+    });
+    await expect(resumableUpload(ctx, file, { session: baseSession })).rejects.toMatchObject({
+      name: 'UploadSessionError',
+      code: 'failed',
+      session: expect.objectContaining({ status: 'failed', expires_at: null }),
+    });
+    expect(api.sendUploadPart).not.toHaveBeenCalled();
+
+    // Initial status aborting -> throws typed UploadSessionError('aborting')
+    vi.mocked(api.uploadCommand).mockResolvedValueOnce({
+      session: { ...baseSession, status: 'aborting', expires_at: 1_900_000_222 },
+      parts: [],
+      next_part: null,
+    });
+    await expect(resumableUpload(ctx, file, { session: baseSession })).rejects.toMatchObject({
+      name: 'UploadSessionError',
+      code: 'aborting',
+      session: expect.objectContaining({ status: 'aborting' }),
+    });
+    expect(api.sendUploadPart).not.toHaveBeenCalled();
+
+    // Completing -> aborting / unexpected_open during publication monitoring
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api.uploadCommand)
+        .mockResolvedValueOnce({
+          session: { ...baseSession, status: 'completing', expires_at: null },
+          parts: [],
+          next_part: null,
+        })
+        .mockResolvedValueOnce({
+          session: { ...baseSession, status: 'open', expires_at: 1_900_000_333 },
+          parts: [],
+          next_part: null,
+        });
+
+      const monitorPromise = resumableUpload(ctx, file, {
+        session: baseSession,
+        pollIntervalMs: 500,
+        completionTimeoutMs: 2_000,
+      });
+      const caught = monitorPromise.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(500);
+      const err = await caught;
+      expect(err).toBeInstanceOf(UploadSessionError);
+      expect((err as UploadSessionError).code).toBe('unexpected_open');
+      expect(api.sendUploadPart).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('8d. lib/upload.ts: bounds extended completing polling and cancels promptly via AbortSignal', async () => {
+    const file = new File([new Uint8Array(16).fill(3)], 'slow.bin', {
+      type: 'application/octet-stream',
+      lastModified: 1700000002,
+    });
+    const fp = await computeSourceFingerprint(file);
+    const ctx = { csrf: 'csrf-user', kind: 'objects' as const, share: 'ml-data', path: 'slow.bin' };
+    const baseSession = {
+      id: 'up-slow',
+      path: 'slow.bin',
+      status: 'completing' as const,
+      part_bytes: 1024 * 1024,
+      expires_at: null,
+      source: fp,
+    };
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api.uploadCommand).mockResolvedValue({
+        session: baseSession,
+        parts: [],
+        next_part: null,
+      });
+
+      const pendingPromise = resumableUpload(ctx, file, {
+        session: baseSession,
+        pollIntervalMs: 1_000,
+        completionTimeoutMs: 2_500,
+      });
+      const pendingError = pendingPromise.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(3_000);
+      const err = await pendingError;
+      expect(err).toBeInstanceOf(UploadPublicationPendingError);
+      expect((err as UploadPublicationPendingError).session.status).toBe('completing');
+      expect(api.sendUploadPart).not.toHaveBeenCalled();
+
+      // Cancellation during poll sleep rejects immediately with AbortError
+      const controller = new AbortController();
+      const canceledPromise = resumableUpload(ctx, file, {
+        session: baseSession,
+        signal: controller.signal,
+        pollIntervalMs: 10_000,
+        completionTimeoutMs: 60_000,
+      });
+      const canceledError = canceledPromise.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(50);
+      controller.abort();
+      const abortErr = await canceledError;
+      expect(abortErr).toBeInstanceOf(DOMException);
+      expect((abortErr as DOMException).name).toBe('AbortError');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('8e. PendingUploadsCard: renders phase-specific status and actions for all five upload statuses', () => {
+    const source = {
+      name: 'weights.bin',
+      size: 2048,
+      modified: 1700000000,
+      fingerprint: 'a'.repeat(64),
+      content_type: 'application/octet-stream',
+    };
+    const sessions = (['open', 'completing', 'done', 'failed', 'aborting'] as const).map(
+      (status) => ({
+        id: `up-${status}`,
+        path: `${status}.bin`,
+        status,
+        part_bytes: 1024 * 1024,
+        expires_at: status === 'completing' || status === 'failed' ? null : 1_900_000_000,
+        source,
+      }),
+    );
+    const reload = vi.fn().mockResolvedValue(undefined);
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    wrap(
+      <PendingUploadsCard
+        resource={{
+          scope: { isCurrent: () => true, invalidate: vi.fn().mockResolvedValue(undefined) },
+          status: 'ready',
+          data: { sessions, next_cursor: null },
+          refreshing: false,
+          error: null,
+          updatedAt: Date.now(),
+          reload,
+          restart: vi.fn(),
+          mutate: vi.fn(),
+          navigation: {
+            page: 1,
+            hasNext: false,
+            hasPrevious: false,
+            canAdvance: false,
+            next: vi.fn(),
+            previous: vi.fn(),
+            first: vi.fn(),
+          },
+        }}
+        locale="en"
+        uploadBusy={false}
+        onRefresh={onRefresh}
+        onUploadFile={vi.fn().mockResolvedValue(undefined)}
+        onDiscardUpload={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    for (const status of ['open', 'completing', 'done', 'failed', 'aborting'] as const) {
+      const phase = describeUploadSessionPhase(status);
+      const row = screen.getByText(`${status}.bin`).closest('tr')!;
+      expect(within(row).getByText(phase.label)).toBeInTheDocument();
+      expect(Boolean(within(row).queryByRole('button', { name: `Resume upload ${status}.bin` }))).toBe(
+        phase.canResume,
+      );
+      expect(Boolean(within(row).queryByRole('button', { name: `Discard upload ${status}.bin` }))).toBe(
+        phase.canDiscard,
+      );
+      expect(Boolean(within(row).queryByRole('button', { name: `Refresh ${status}.bin` }))).toBe(
+        phase.canRefresh,
+      );
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh completing.bin' }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('8f. lib/upload.ts: enforces exact monitoring deadline without post-sleep overrun and classifies status RequestTimeoutError as pending', async () => {
+    const ctx = { csrf: 'csrf-user', kind: 'objects' as const, share: 'ml-data', path: 'slow.bin' };
+    const source = {
+      name: 'slow.bin',
+      size: 16,
+      modified: 1700000002,
+      fingerprint: 'b'.repeat(64),
+      content_type: 'application/octet-stream',
+    };
+    const initialSession = {
+      id: 'up-boundary',
+      path: 'slow.bin',
+      status: 'open' as const,
+      part_bytes: 1024 * 1024,
+      expires_at: 1_900_000_000,
+      source,
+    };
+    const authoritativeCompleting = {
+      ...initialSession,
+      status: 'completing' as const,
+      expires_at: null,
+    };
+
+    vi.useFakeTimers();
+    try {
+      // 1) When poll sleep consumes the entire remaining budget, stop at the deadline
+      // without issuing another status request with a fresh 12s timeout.
+      vi.mocked(api.uploadCommand).mockReset();
+      const observedTimeouts: number[] = [];
+      vi.mocked(api.uploadCommand).mockImplementation(async (_ctx, _op, _body, options) => {
+        observedTimeouts.push(options?.timeoutMs ?? -1);
+        return { session: authoritativeCompleting, parts: [], next_part: null };
+      });
+
+      const postSleepPromise = monitorUploadPublication(ctx, authoritativeCompleting, {
+        pollIntervalMs: 1_000,
+        completionTimeoutMs: 2_500,
+        waitBeforeFirstPoll: true,
+      });
+      const postSleepError = postSleepPromise.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(2_500);
+      const err1 = await postSleepError;
+      expect(err1).toBeInstanceOf(UploadPublicationPendingError);
+      expect((err1 as UploadPublicationPendingError).session).toEqual(authoritativeCompleting);
+      // Only polls at t=1000 (1500ms left) and t=2000 (500ms left); no poll at t=2500.
+      expect(observedTimeouts).toEqual([1_500, 500]);
+
+      // 2) A delayed status request at the remaining-budget boundary receives only the
+      // remaining budget as timeoutMs and converts RequestTimeoutError into pending,
+      // retaining the last authoritative session.
+      vi.mocked(api.uploadCommand).mockReset();
+      const boundaryTimeouts: number[] = [];
+      let callIndex = 0;
+      vi.mocked(api.uploadCommand).mockImplementation((_ctx, _op, _body, options) => {
+        callIndex += 1;
+        const timeoutMs = options?.timeoutMs ?? 12_000;
+        boundaryTimeouts.push(timeoutMs);
+        if (callIndex === 1) {
+          return new Promise((resolve) => {
+            setTimeout(
+              () => resolve({ session: authoritativeCompleting, parts: [], next_part: null }),
+              1_000,
+            );
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          setTimeout(() => reject(new api.RequestTimeoutError(timeoutMs)), timeoutMs);
+        });
+      });
+
+      const timeoutPromise = monitorUploadPublication(ctx, initialSession, {
+        pollIntervalMs: 1_000,
+        completionTimeoutMs: 2_500,
+        waitBeforeFirstPoll: false,
+      });
+      const timeoutError = timeoutPromise.catch((e) => e);
+      // t=0..1000 first status resolves; t=1000..2000 sleep; t=2000..2500 second status times out.
+      await vi.advanceTimersByTimeAsync(2_500);
+      const err2 = await timeoutError;
+      expect(err2).toBeInstanceOf(UploadPublicationPendingError);
+      expect((err2 as UploadPublicationPendingError).session).toEqual(authoritativeCompleting);
+      expect(boundaryTimeouts).toEqual([2_500, 500]);
+
+      // 3) Explicit caller cancellation during an in-flight status request stays AbortError.
+      vi.mocked(api.uploadCommand).mockReset();
+      const controller = new AbortController();
+      vi.mocked(api.uploadCommand).mockImplementation(
+        (_ctx, _op, _body, options) =>
+          new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => reject(options.signal?.reason ?? new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          }),
+      );
+
+      const cancelPromise = monitorUploadPublication(ctx, authoritativeCompleting, {
+        signal: controller.signal,
+        pollIntervalMs: 1_000,
+        completionTimeoutMs: 5_000,
+        waitBeforeFirstPoll: false,
+      });
+      const cancelError = cancelPromise.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(100);
+      controller.abort();
+      const err3 = await cancelError;
+      expect(err3).toBeInstanceOf(DOMException);
+      expect((err3 as DOMException).name).toBe('AbortError');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

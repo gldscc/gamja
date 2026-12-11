@@ -5,7 +5,12 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
 import * as api from '@/lib/api';
 import type { UploadSession } from '@/lib/types';
-import { resumableUpload, SourceMismatchError } from '@/lib/upload';
+import {
+  resumableUpload,
+  SourceMismatchError,
+  UploadPublicationPendingError,
+  UploadSessionError,
+} from '@/lib/upload';
 import { FilesView } from '@/views/user/FilesView';
 import { useBucketUploads } from '@/views/user/useBucketUploads';
 
@@ -28,7 +33,7 @@ const threshold = 8 * 1024 * 1024;
 const session: UploadSession = {
   id: 'pending-upload',
   path: 'original/report.txt',
-  status: 'active',
+  status: 'open',
   part_bytes: threshold,
   expires_at: 0,
   source: {
@@ -310,4 +315,46 @@ it('dispatches FilesView uploads to the current directory and keeps cancel wired
   expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
   expect(screen.getByText('Upload canceled.')).toBeInTheDocument();
   expect(api.listFiles).toHaveBeenCalledTimes(2);
+});
+
+it('presents truthful pending warning without false completion on UploadPublicationPendingError and reloads on UploadSessionError', async () => {
+  const onReloadObjects = vi.fn().mockResolvedValue(undefined);
+  const { result } = renderHook(
+    () =>
+      useBucketUploads({
+        csrfToken: 'csrf',
+        selectedBucket: 'ml-data',
+        prefix: '',
+        catalogPage: { objects: [], can_upload: true, resumable: true },
+        onReloadObjects,
+        canDispatch: () => true,
+      }),
+    { wrapper: NotificationProvider },
+  );
+
+  const file = mockFile(threshold + 1);
+  vi.mocked(resumableUpload).mockRejectedValueOnce(
+    new UploadPublicationPendingError({ ...session, status: 'completing', expires_at: null }),
+  );
+  await act(async () => result.current.performUpload(file, session));
+
+  expect(
+    screen.getByText('Publication is still in progress. Refresh later to verify completion.'),
+  ).toBeInTheDocument();
+  expect(screen.queryByText('report.txt uploaded.')).not.toBeInTheDocument();
+  expect(onReloadObjects).toHaveBeenCalledTimes(1);
+
+  vi.mocked(resumableUpload).mockRejectedValueOnce(
+    new UploadSessionError(
+      'failed',
+      { ...session, status: 'failed', expires_at: null },
+      'Publication failed. Refresh and review this upload.',
+    ),
+  );
+  await act(async () => result.current.performUpload(file, session));
+
+  expect(
+    screen.getByText('Publication failed. Refresh and review this upload.'),
+  ).toBeInTheDocument();
+  expect(onReloadObjects).toHaveBeenCalledTimes(2);
 });

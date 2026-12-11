@@ -5,7 +5,12 @@ import { uploadCommand, uploadFile, type UploadContext } from '@/lib/api';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, UploadSession } from '@/lib/types';
-import { resumableUpload, SourceMismatchError } from '@/lib/upload';
+import {
+  resumableUpload,
+  SourceMismatchError,
+  UploadPublicationPendingError,
+  UploadSessionError,
+} from '@/lib/upload';
 
 const RESUMABLE_THRESHOLD_BYTES = 8 * 1024 * 1024;
 
@@ -109,6 +114,12 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
             );
           } else if (err instanceof SourceMismatchError) {
             toast(err.message, 'error');
+          } else if (err instanceof UploadPublicationPendingError) {
+            toast(err.message, 'warning');
+            await onReload();
+          } else if (err instanceof UploadSessionError) {
+            toast(err.message, 'error');
+            await onReload();
           } else {
             toast(t(objects ? 'user.upload_failed' : 'files.upload_failed', name, locale), 'error');
           }
