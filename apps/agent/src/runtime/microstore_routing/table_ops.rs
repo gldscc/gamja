@@ -9,6 +9,7 @@ use crate::{
 };
 use contracts::{
     ObjectService,
+    branch::BranchSelector,
     table::{
         TableGeneration, TableId, TableName, TableSchema, TableSpec, TableTelemetrySummary,
         allocate_table_incarnation,
@@ -58,6 +59,18 @@ impl MicroStoreTableRouter {
     pub fn engine_for_key(&self, key: &[u8]) -> Result<Arc<TableRuntime>> {
         let shard = self.router.shard_for_key_healthy(key)?;
         self.resolve_shard_engine(&shard)
+    }
+
+    pub(crate) fn get_table_schema_on_shard(
+        &self,
+        shard: &pool::MicroStoreShard,
+        name: &TableName,
+        selector: &BranchSelector,
+    ) -> Result<TableSchema> {
+        self.resolve_shard_engine(shard)?
+            .engine()
+            .get_table_schema_by_name_selector(name, Some(selector))
+            .map(|schema| (*schema).clone())
     }
 
     /// Creates a name-bound table from `spec` with initial catalog [`TableGeneration`] metadata.

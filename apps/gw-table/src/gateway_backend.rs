@@ -2,6 +2,7 @@
 //! with an explicit O(1) bounded on-demand CLOCK cache for table schemas and directories.
 
 use crate::{
+    branch::BranchSchemaCache,
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     mapper::TableControlPlane,
@@ -33,6 +34,7 @@ pub struct LiveTableBackend {
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
     schema_refresh: SchemaRefreshCoalescer,
+    pub(crate) branch_schemas: BranchSchemaCache,
     region: String,
 }
 
@@ -54,6 +56,7 @@ impl LiveTableBackend {
             controller,
             pooled,
             region,
+            branch_schemas: BranchSchemaCache::new(cap.min(DEFAULT_LRU_CAP)),
             schema_refresh: SchemaRefreshCoalescer::new(
                 cap.min(DEFAULT_LRU_CAP),
                 SCHEMA_MISMATCH_REFRESH_COOLDOWN,
@@ -519,6 +522,10 @@ impl VectorGatewayBackend for LiveTableBackend {
 }
 
 #[cfg(test)]
+#[path = "gateway_backend_branch_tests.rs"]
+mod branch_schema_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{TestTablePort, impl_table_port, make_schema, split_dir};
@@ -526,7 +533,7 @@ mod tests {
         PollCdcReq, PollCdcResp, StreamConsumerPort, TableIdCatalog, TableSpec, VectorQueryReq,
         VectorQueryResp,
     };
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
     use transport::{
         AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
         start_multiplex_tls,
@@ -560,12 +567,12 @@ mod tests {
         (mat.cert_pem.into_bytes(), sc, sk, cc, ck)
     }
 
-    struct SchemaProbePort {
-        next_id: AtomicU64,
-        by_id_calls: AtomicUsize,
-        by_name_calls: AtomicUsize,
-        vector: bool,
-        last_vector_query: AtomicU64,
+    pub(super) struct SchemaProbePort {
+        pub(super) next_id: AtomicU64,
+        pub(super) by_id_calls: AtomicUsize,
+        pub(super) by_name_calls: AtomicUsize,
+        pub(super) vector_dimension: AtomicU16,
+        pub(super) last_vector_query: AtomicU64,
     }
 
     impl TestTablePort for SchemaProbePort {}
@@ -600,12 +607,13 @@ mod tests {
             self.by_name_calls.fetch_add(1, Ordering::AcqRel);
             let id = self.next_id.load(Ordering::Acquire);
             let mut schema = make_schema(id, name.as_str(), false, 10, 10);
-            if self.vector {
+            let dimension = self.vector_dimension.load(Ordering::Acquire);
+            if dimension > 0 {
                 use contracts::table::{DistanceMetric, QuantizationKind, VectorIndexSpec};
                 schema.vector_indexes.push(VectorIndexSpec {
                     name: "emb".into(),
                     vector_attr: "vec".into(),
-                    dimension: 2,
+                    dimension,
                     metric: DistanceMetric::Cosine,
                     quantization: QuantizationKind::Float32,
                     nlist: 4,
@@ -624,13 +632,20 @@ mod tests {
     fn live_probe_backend(
         port: &Arc<SchemaProbePort>,
     ) -> (LiveTableBackend, transport::ServerHandle) {
+        live_probe_backend_with_services(port, MultiplexServices::default())
+    }
+
+    pub(super) fn live_probe_backend_with_services(
+        port: &Arc<SchemaProbePort>,
+        services: MultiplexServices,
+    ) -> (LiveTableBackend, transport::ServerHandle) {
         let (ca, sc, sk, cc, ck) = test_mtls_pems();
         let srv = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 0,
             ))),
-            MultiplexServices::default().with_table(
+            services.with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone()),
             ),
@@ -656,7 +671,7 @@ mod tests {
             next_id: AtomicU64::new(11),
             by_id_calls: AtomicUsize::new(0),
             by_name_calls: AtomicUsize::new(0),
-            vector: false,
+            vector_dimension: AtomicU16::new(0),
             last_vector_query: AtomicU64::new(0),
         });
         let (backend, srv) = live_probe_backend(&port);
@@ -709,7 +724,7 @@ mod tests {
             next_id: AtomicU64::new(11),
             by_id_calls: AtomicUsize::new(0),
             by_name_calls: AtomicUsize::new(0),
-            vector: true,
+            vector_dimension: AtomicU16::new(2),
             last_vector_query: AtomicU64::new(0),
         });
         let (backend, srv) = live_probe_backend(&port);

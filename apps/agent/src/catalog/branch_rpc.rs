@@ -232,6 +232,9 @@ impl BranchRpcHandler for AgentBranchRpc {
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
+            BranchTableRpcReq::DescribeTable { ctx, table_name } => {
+                self.branch_router.describe_table(&ctx, &table_name)
+            }
         })
     }
 }

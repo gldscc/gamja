@@ -2,8 +2,8 @@
 
 use crate::error::{DynamoError, DynamoErrorCode};
 use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableScanPort,
-    TableSchema, TransactWriteReq,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableBranchContext, TableId,
+    TablePort, TableScanPort, TableSchema, TransactWriteReq,
 };
 use parking_lot::Mutex;
 use std::{collections::BTreeSet, sync::Arc};
@@ -59,6 +59,15 @@ pub trait PartitionExecutor: Send + Sync {
     fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         None
     }
+    fn resolve_branch_schema(
+        &self,
+        table_name: &str,
+        ctx: &TableBranchContext,
+    ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+        crate::branch::ensure_branch_port(self.branch_port())?
+            .describe_table_branch(table_name, ctx)
+    }
+
     fn invalidate_table(&self, _table_id: TableId) {}
     fn try_refresh_schema_on_mismatch(
         &self,

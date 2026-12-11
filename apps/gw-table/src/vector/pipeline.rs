@@ -114,10 +114,12 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
             Some(t) => t,
             None => require_table_name(body)?,
         };
-        let (schema, (req, decoded_hint)) =
-            crate::mapper::resolve_schema_and_extract(executor, table_name, |s| {
-                Q::decode(body, s)
-            })?;
+        let (schema, (req, decoded_hint)) = crate::mapper::resolve_schema_and_extract(
+            executor,
+            table_name,
+            branch_ctx.as_ref(),
+            |s| Q::decode(body, s),
+        )?;
         let rcu = read_cost_rcu(Q::consistent_read(&req), 4096 * Q::top_k(&req).max(1));
         admission.admit_read(schema.id, schema.throughput, rcu)?;
         let (resp, pushdown, active_schema) = match &branch_ctx {

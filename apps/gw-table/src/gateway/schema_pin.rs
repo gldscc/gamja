@@ -11,8 +11,8 @@ use crate::{
     error::{DynamoError, DynamoErrorCode},
 };
 use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableScanPort,
-    TableSchema,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableBranchContext, TableId,
+    TablePort, TableScanPort, TableSchema,
 };
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
@@ -22,10 +22,13 @@ struct PinnedEntry {
     authz_locked: bool,
 }
 
+type BranchSchemaKey = (Option<String>, Option<u64>, String);
+
 /// Request-scoped [`PartitionExecutor`] that pins resolved table schemas per request.
 pub(crate) struct PinnedSchemaExecutor {
     inner: Arc<dyn PartitionExecutor>,
     pinned: Mutex<BTreeMap<String, PinnedEntry>>,
+    pinned_branch: Mutex<BTreeMap<BranchSchemaKey, Arc<TableSchema>>>,
     max_entries: usize,
 }
 
@@ -34,6 +37,7 @@ impl PinnedSchemaExecutor {
         Self {
             inner,
             pinned: Mutex::new(BTreeMap::new()),
+            pinned_branch: Mutex::new(BTreeMap::new()),
             max_entries,
         }
     }
@@ -169,6 +173,26 @@ impl PartitionExecutor for PinnedSchemaExecutor {
 
     fn branch_port(&self) -> Option<&dyn TableBranchPort> {
         self.inner.branch_port()
+    }
+
+    fn resolve_branch_schema(
+        &self,
+        table_name: &str,
+        ctx: &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError> {
+        let key = (ctx.branch_name.clone(), ctx.as_of_ms, table_name.to_owned());
+        if let Some(schema) = self.pinned_branch.lock().get(&key).cloned() {
+            return Ok(schema);
+        }
+        let schema = self.inner.resolve_branch_schema(table_name, ctx)?;
+        let mut pinned = self.pinned_branch.lock();
+        if let Some(existing) = pinned.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        if pinned.len() < self.max_entries {
+            pinned.insert(key, Arc::clone(&schema));
+        }
+        Ok(schema)
     }
 
     fn invalidate_table(&self, table_id: TableId) {
@@ -425,7 +449,7 @@ mod tests {
             // Mapper tries to extract under pinned V1, fails ValidationException (missing `sk`),
             // calls try_refresh_schema_on_mismatch -> underlying backend updates to V2 for future
             // requests, but PinnedSchemaExecutor MUST fail closed and return Ok(None).
-            let res = resolve_schema_and_extract(&pinned, "orders", |schema| {
+            let res = resolve_schema_and_extract(&pinned, "orders", None, |schema| {
                 if schema.key_schema.partition_key.name == "pk" {
                     Err(DynamoError::validation("missing sort key 'sk'"))
                 } else {
@@ -493,7 +517,7 @@ mod tests {
         let keys = extract_for_table(TargetOp::PutItem, "events", &body, &pinned).unwrap();
         assert_eq!(keys, vec!["tenant-good".to_owned()]);
 
-        let (resolved, extracted) = resolve_schema_and_extract(&pinned, "events", |schema| {
+        let (resolved, extracted) = resolve_schema_and_extract(&pinned, "events", None, |schema| {
             let sk = schema.key_schema.sort_key.as_ref().map(|k| k.name.as_str());
             if sk == Some("sk_new") {
                 Ok("matched_v2")
