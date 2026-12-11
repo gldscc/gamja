@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 //! Static IAM route requirement table and `/auth/v1/authz/*` enforcement for `gamja-console`.
 
+#[cfg(feature = "admin")]
 use super::requirements_admin::ADMIN_ROUTES;
 use super::requirements_routes::SESSION_ROUTES;
 #[cfg(feature = "user")]
 use super::requirements_user::USER_ROUTES;
-#[cfg(feature = "admin")]
 use contracts::authz::Arn;
 use http::Method;
 use std::borrow::Cow;
