@@ -758,7 +758,7 @@ mod round2_tests {
         &xml[start..end]
     }
 
-    async fn assume_role_with_web_identity_ak(
+    async fn exchange_web_identity_for_access_key(
         svc: &IdVaultService,
         role_arn: &str,
         session_name: &str,
@@ -831,13 +831,13 @@ mod round2_tests {
         let (acme_tok, _) =
             issue_interactive_token(svc, "acme", "bob", "cli-acme", BTreeMap::new()).await?;
         let acme_ak =
-            assume_role_with_web_identity_ak(svc, role_arn, "acme-bob-sess", &acme_tok).await?;
+            exchange_web_identity_for_access_key(svc, role_arn, "acme-bob-sess", &acme_tok).await?;
 
         // 2. Real local IdP OIDC -> STS session for ("beta", "bob") (same subject, different tenant).
         let (beta_tok, _) =
             issue_interactive_token(svc, "beta", "bob", "cli-beta", BTreeMap::new()).await?;
         let beta_ak =
-            assume_role_with_web_identity_ak(svc, role_arn, "beta-bob-sess", &beta_tok).await?;
+            exchange_web_identity_for_access_key(svc, role_arn, "beta-bob-sess", &beta_tok).await?;
 
         // 3. External issuer OIDC STS session with the same subject "bob".
         let ext_ak = svc
@@ -1003,7 +1003,7 @@ mod round2_tests {
         let (tok_concurrent, _) =
             issue_interactive_token(svc, "acme", "carol", "cli-carol", BTreeMap::new()).await?;
         let ak_existing =
-            assume_role_with_web_identity_ak(svc, role_arn, "carol-existing", &tok_1).await?;
+            exchange_web_identity_for_access_key(svc, role_arn, "carol-existing", &tok_1).await?;
 
         // Simulate partial suspension: user status is durably committed to Suspended in
         // `_gamja.idp.directory` BEFORE the multi-row credential revocation completes (e.g. crash
@@ -1028,7 +1028,8 @@ mod round2_tests {
 
         // 2. Concurrent issuance using an already-issued, unexpired OIDC access token MUST fail closed.
         let concurrent_res =
-            assume_role_with_web_identity_ak(svc, role_arn, "carol-race", &tok_concurrent).await;
+            exchange_web_identity_for_access_key(svc, role_arn, "carol-race", &tok_concurrent)
+                .await;
         assert!(
             matches!(concurrent_res, Err(Error::Unauthorized)),
             "concurrent STS issuance for a suspended user must fail closed with Unauthorized, got: {concurrent_res:?}"
