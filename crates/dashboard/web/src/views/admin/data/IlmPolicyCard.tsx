@@ -6,6 +6,7 @@ import { StatusLabel } from '@/components/admin/StatusLabel';
 import { saveIlmPolicy } from '@/components/admin/adminApi';
 import type { IlmPolicy } from '@/components/admin/types';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -42,11 +43,7 @@ interface IlmPolicyCardProps {
   onSaved: () => Promise<void>;
 }
 
-export function IlmPolicyCard({
-  ilmPolicies,
-  csrfToken,
-  onSaved,
-}: IlmPolicyCardProps) {
+export function IlmPolicyCard({ ilmPolicies, csrfToken, onSaved }: IlmPolicyCardProps) {
   const { toast } = useToast();
   const [ilmPage, setIlmPage] = React.useState(1);
   const [ilmPageSize, setIlmPageSize] = React.useState(5);
@@ -136,9 +133,7 @@ export function IlmPolicyCard({
                         : '-';
                   return (
                     <TableRow key={pol.policy_id}>
-                      <TableCell className="font-code font-medium">
-                        {pol.policy_id}
-                      </TableCell>
+                      <TableCell className="font-code font-medium">{pol.policy_id}</TableCell>
                       <TableCell className="font-code text-xs">{pol.dataset}</TableCell>
                       <TableCell className="tabular-nums text-xs">
                         {actionLabel} ({rules.length})
@@ -173,61 +168,70 @@ export function IlmPolicyCard({
           </SheetHeader>
           <form onSubmit={handleSaveIlm} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('ilm.policy_id')}</label>
-                <Input
-                  required
-                  value={ilmPolicyId}
-                  onChange={(e) => setIlmPolicyId(e.target.value)}
-                  placeholder="logs-cold-tier"
-                  className="font-code"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('ilm.dataset_bucket')}</label>
-                <Input
-                  required
-                  value={ilmDataset}
-                  onChange={(e) => setIlmDataset(e.target.value)}
-                  placeholder="telemetry-bucket"
-                  className="font-code"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('ilm.prefix')}</label>
-                <Input
-                  value={ilmPrefix}
-                  onChange={(e) => setIlmPrefix(e.target.value)}
-                  placeholder="logs/"
-                  className="font-code"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">{t('common.action')}</label>
-                  <Select
-                    value={ilmAction}
-                    onValueChange={(v) => setIlmAction(v as 'transition_cold' | 'expire')}
-                  >
-                    <SelectTrigger aria-label={t('ilm.action_label')}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="transition_cold">TransitionCold</SelectItem>
-                      <SelectItem value="expire">Expire</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">{t('ilm.after_days')}</label>
+              <FormField label={t('ilm.policy_id')}>
+                {({ id }) => (
                   <Input
-                    type="number"
-                    min={1}
-                    value={ilmDays}
-                    onChange={(e) => setIlmDays(e.target.value)}
-                    className="font-code tabular-nums"
+                    id={id}
+                    required
+                    value={ilmPolicyId}
+                    onChange={(e) => setIlmPolicyId(e.target.value)}
+                    placeholder="logs-cold-tier"
+                    className="font-code"
                   />
-                </div>
+                )}
+              </FormField>
+              <FormField label={t('ilm.dataset_bucket')}>
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    required
+                    value={ilmDataset}
+                    onChange={(e) => setIlmDataset(e.target.value)}
+                    placeholder="telemetry-bucket"
+                    className="font-code"
+                  />
+                )}
+              </FormField>
+              <FormField label={t('ilm.prefix')}>
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    value={ilmPrefix}
+                    onChange={(e) => setIlmPrefix(e.target.value)}
+                    placeholder="logs/"
+                    className="font-code"
+                  />
+                )}
+              </FormField>
+              <div className="grid grid-cols-2 gap-3">
+                <FormField label={t('common.action')}>
+                  {(control) => (
+                    <Select
+                      value={ilmAction}
+                      onValueChange={(v) => setIlmAction(v as 'transition_cold' | 'expire')}
+                    >
+                      <SelectTrigger {...control}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="transition_cold">TransitionCold</SelectItem>
+                        <SelectItem value="expire">Expire</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  )}
+                </FormField>
+                <FormField label={t('ilm.after_days')}>
+                  {({ id }) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={1}
+                      value={ilmDays}
+                      onChange={(e) => setIlmDays(e.target.value)}
+                      className="font-code tabular-nums"
+                    />
+                  )}
+                </FormField>
               </div>
             </SheetBody>
             <SheetFooter>
