@@ -493,25 +493,12 @@ impl TableEngine {
                 .checked_add(raw_stride)
                 .filter(|&e| e <= raw_buf.len())
                 .ok_or_else(|| Error::corruption("cold raw vector slot out of bounds"))?;
-            decode_raw_slice_to_f32(
-                raw_encoding,
+            raw_encoding.decode_slice_to_f32(
                 &raw_buf[start..end],
                 &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
-            );
+            )?;
         }
         Ok(())
-    }
-}
-
-pub(crate) fn decode_raw_slice_to_f32(encoding: RawEncoding, raw: &[u8], out: &mut [f32]) {
-    match encoding {
-        RawEncoding::Float32 => {
-            let (chunks, _) = raw.as_chunks::<4>();
-            for (src, dst) in chunks.iter().zip(out.iter_mut()) {
-                *dst = f32::from_le_bytes(*src);
-            }
-        }
-        RawEncoding::Float16 => vector::f16::decode_f16_le(raw, out),
     }
 }
 

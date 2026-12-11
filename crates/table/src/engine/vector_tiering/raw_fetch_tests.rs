@@ -1,17 +1,22 @@
 use super::{ColdListExtent, ColdVectorManifest};
 use crate::{
     engine::{TableEngine, vector_search::LoadedSearchList},
+    keys,
     test_support::temp_store,
 };
 use bytes::Bytes;
-use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
+use contracts::{
+    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    table::TableId,
+};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
-use std::{collections::HashMap, io::Read, sync::Arc};
+use std::{collections::HashMap, io::Read, sync::Arc, time::Duration};
 use vector::{
     DistanceMetric, QuantizerKind, RawEncoding,
-    spfresh::{PostingList, PostingListId, SpfreshConfig},
+    spfresh::{CentroidDirectory, PostingList, PostingListId, SpfreshConfig},
 };
+use volume::KvOp;
 
 const DIM: usize = 2;
 const CHUNKS_PER_LIST: usize = 64;
@@ -134,6 +139,144 @@ fn fixture(encoding: RawEncoding) -> Fixture {
         manifest,
         meta,
     }
+}
+
+#[test]
+fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()> {
+    let (_dir, store) = temp_store("rerank-raw-round-trip.img", 32 << 20)?;
+    let (table_id, vidx_id) = (TableId(42), 1);
+    let inputs = [
+        [-0.0, 1.000_244_1],
+        [-2.0, f32::from_bits(0x3380_0000)],
+        [3.0, 4.0],
+    ];
+    let (hot_id, cold_id) = (1, 2);
+
+    for encoding in [RawEncoding::Float32, RawEncoding::Float16] {
+        let mut cfg = SpfreshConfig::new(DIM, DistanceMetric::L2, QuantizerKind::Float32);
+        cfg.raw_encoding = encoding;
+        let mut hot = PostingList::new(&cfg, hot_id, 1, vec![0.0; DIM]);
+        let mut cold = PostingList::new(&cfg, cold_id, 1, vec![0.0; DIM]);
+        for (slot, values) in inputs.iter().enumerate() {
+            hot.append_vector(10 + slot as u64, 1, 0, values)?;
+            cold.append_vector(20 + slot as u64, 1, 0, values)?;
+        }
+
+        let mut slab = ReadSlab::default();
+        let stride = encoding.bytes_per_vec(DIM);
+        let raw_ptrs: Vec<_> = cold
+            .raw_vecs
+            .chunks(CHUNK_VECS * stride)
+            .map(|chunk| slab.add_chunk(chunk.to_vec()))
+            .collect();
+        let manifest = ColdVectorManifest {
+            manifest_epoch: 1,
+            lists: [(
+                cold_id,
+                ColdListExtent {
+                    posting_ptr: ExtentPtr::zero(1),
+                    raw_chunk_vecs: CHUNK_VECS as u32,
+                    raw_ptrs: raw_ptrs.clone(),
+                },
+            )]
+            .into(),
+        };
+        store.commit_kv_ops(
+            &[
+                KvOp::Put(
+                    &keys::spfresh_dir_key(table_id, vidx_id)?,
+                    &CentroidDirectory::new(cfg)?.encode()?,
+                ),
+                KvOp::Put(
+                    &ColdVectorManifest::meta_key(table_id, vidx_id)?,
+                    &manifest.encode()?,
+                ),
+            ],
+            Duration::from_secs(5),
+        )?;
+        let slab = Arc::new(slab);
+        let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+        let cached = engine
+            .get_or_open_spfresh_index(&store.snapshot()?, table_id, vidx_id)?
+            .unwrap();
+
+        // Mix tiers and slots across the cold chunk boundary, with a partial final chunk.
+        let targets = [
+            (cold_id, 2, 22),
+            (hot_id, 1, 11),
+            (cold_id, 0, 20),
+            (hot_id, 0, 10),
+        ];
+        let mut expected = [[0; DIM]; 4];
+        for (dst, &(id, slot, _)) in expected.iter_mut().zip(&targets) {
+            let list = if id == hot_id { &hot } else { &cold };
+            let mut out = [0.0; DIM];
+            list.extract_raw_f32(slot, &mut out)?;
+            *dst = out.map(f32::to_bits);
+        }
+        assert_eq!(expected[2][0], (-0.0f32).to_bits());
+        assert_eq!(
+            expected[2][1],
+            match encoding {
+                RawEncoding::Float32 => inputs[0][1].to_bits(),
+                RawEncoding::Float16 => 1.0f32.to_bits(),
+            }
+        );
+
+        let hot_raw = std::mem::take(&mut hot.raw_vecs);
+        cold.raw_vecs.clear();
+        let mut meta = HashMap::from([
+            (
+                hot_id,
+                LoadedSearchList {
+                    list: Arc::new(hot),
+                    raw_stored: Some(hot_raw),
+                    hot_raw_vecs: None,
+                    is_cold: false,
+                    cold_raw_chunks: HashMap::new(),
+                },
+            ),
+            (
+                cold_id,
+                LoadedSearchList {
+                    list: Arc::new(cold),
+                    raw_stored: None,
+                    hot_raw_vecs: None,
+                    is_cold: true,
+                    cold_raw_chunks: HashMap::new(),
+                },
+            ),
+        ]);
+
+        let mut out = [[-99.0; DIM]; 4];
+        engine.fetch_raw_rerank_vectors(&cached, &mut meta, &targets, out.as_flattened_mut())?;
+        assert_eq!(out.map(|v| v.map(f32::to_bits)), expected);
+        assert_eq!(slab.batches.lock().as_slice(), &[raw_ptrs]);
+
+        let hot_raw = meta
+            .get_mut(&hot_id)
+            .unwrap()
+            .hot_raw_vecs
+            .as_mut()
+            .unwrap();
+        hot_raw.truncate(hot_raw.len() - 1);
+        let cold_tail = meta
+            .get_mut(&cold_id)
+            .unwrap()
+            .cold_raw_chunks
+            .get_mut(&1)
+            .unwrap();
+        cold_tail.truncate(cold_tail.len() - 1);
+        for target in [(hot_id, 2, 12), (cold_id, 2, 22)] {
+            let mut out = [-99.0; DIM];
+            assert!(matches!(
+                engine.fetch_raw_rerank_vectors(&cached, &mut meta, &[target], &mut out),
+                Err(Error::Corruption(_))
+            ));
+            assert_eq!(out, [-99.0; DIM]);
+        }
+    }
+    Ok(())
 }
 
 #[test]
