@@ -131,8 +131,7 @@ impl TableEngine {
         }
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime
-            .perf()
-            .record_cold_index_bytes(cold_changes);
+            .record_local_cold_index_bytes(cold_changes);
         let slab = Arc::clone(wtx.slab_port_arc());
         let ptrs = wtx.commit_slab_actions();
         self.apply_hybrid_deltas(&payload_deltas, &multivec_deltas);

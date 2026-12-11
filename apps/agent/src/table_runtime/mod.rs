@@ -206,9 +206,9 @@ impl TableRuntime {
             ensure_lock: parking_lot::Mutex::new(()),
         });
         let view_ref = Arc::downgrade(&view);
-        let observer: TableKvProjectObserver = Arc::new(move |keys| {
+        let observer: TableKvProjectObserver = Arc::new(move |ops| {
             if let Some(view) = view_ref.upgrade()
-                && let Err(err) = view.engine.refresh_projected_cold_index_bytes(keys)
+                && let Err(err) = view.engine.refresh_projected_cold_index_bytes(ops)
             {
                 model::log::warn(
                     "table",

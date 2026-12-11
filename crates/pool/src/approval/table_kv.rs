@@ -211,9 +211,7 @@ fn apply_ops_to_store(
         store.commit_kv_ops_checked(&guards, &kv_ops, Duration::from_secs(10))?
     };
     if applied && let Some(observer) = observer {
-        observer(&mut kv_ops.iter().map(|op| match *op {
-            KvOp::Put(key, _) | KvOp::Delete(key) => key,
-        }));
+        observer(&kv_ops);
     }
     Ok(applied)
 }

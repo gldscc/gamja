@@ -15,9 +15,74 @@ use crate::{
     keys::ColdManifestKind,
 };
 use contracts::{slab::SlabPort, table::TableId};
-use model::{Result, binary::read_u64_be, log};
-use std::sync::Arc;
-use volume::Store;
+use model::{Error, Result, binary::read_u64_be, log};
+use parking_lot::Mutex;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use volume::{KvOp, Store};
+
+/// Maximum number of individual manifest keys retained for deferred reconciliation
+/// before collapsing into a bounded full-reload flag.
+const MAX_PENDING_COLD_MANIFEST_RECONCILE: usize = 256;
+
+#[derive(Default)]
+struct PendingColdReconcile {
+    full_reload: bool,
+    keys: BTreeMap<Vec<u8>, (ColdManifestKind, u64)>,
+    generation: u64,
+}
+
+impl PendingColdReconcile {
+    fn is_pending(&self) -> bool {
+        self.full_reload || !self.keys.is_empty()
+    }
+
+    fn record_failed(&mut self, key: Vec<u8>, kind: ColdManifestKind, generation: u64) {
+        if self.full_reload {
+            return;
+        }
+        if self.keys.contains_key(&key) || self.keys.len() < MAX_PENDING_COLD_MANIFEST_RECONCILE {
+            self.keys.insert(key, (kind, generation));
+        } else {
+            self.full_reload = true;
+            self.keys.clear();
+        }
+    }
+
+    fn mark_full_reload(&mut self) {
+        self.full_reload = true;
+        self.keys.clear();
+    }
+}
+
+#[derive(Default)]
+struct ColdAccountingReconciler {
+    has_pending: AtomicBool,
+    state: Mutex<PendingColdReconcile>,
+}
+
+impl ColdAccountingReconciler {
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn sync_flag(&self, state: &PendingColdReconcile) {
+        self.has_pending
+            .store(state.is_pending(), Ordering::Release);
+    }
+}
+
+enum ProjectedManifestOp<'a> {
+    Put(ColdManifestKind, &'a [u8]),
+    Delete,
+}
 
 #[cfg(test)]
 pub(crate) fn test_slab_port_for_store(store: &Store) -> Arc<dyn SlabPort> {
@@ -34,6 +99,7 @@ pub(super) struct ColdTierRuntime {
     cold_cache: Arc<ColdPostingCache>,
     cold_sparse_cache: Arc<ColdSparseCache>,
     vector_perf: Arc<AtomicVectorPerfMetrics>,
+    reconcile: Arc<ColdAccountingReconciler>,
 }
 
 impl ColdTierRuntime {
@@ -43,18 +109,144 @@ impl ColdTierRuntime {
             cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
             cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
             vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
+            reconcile: Arc::new(ColdAccountingReconciler::default()),
         };
         runtime.reload_cold_index_bytes(store);
         runtime
     }
 
+    pub(super) fn record_local_cold_index_bytes(&self, changes: Vec<(Vec<u8>, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut state = self.reconcile.state.lock();
+        state.generation = state.generation.wrapping_add(1);
+        for (key, _) in &changes {
+            state.keys.remove(key);
+        }
+        self.reconcile.sync_flag(&state);
+        self.vector_perf.record_cold_index_bytes(changes);
+    }
+
     fn reload_cold_index_bytes(&self, store: &Store) {
-        if let Err(err) = seed_cold_index_bytes(store, self.slab_port.as_ref(), &self.vector_perf) {
+        let gen_before = self.reconcile.state.lock().generation;
+        match seed_cold_index_bytes(store, self.slab_port.as_ref()) {
+            Ok((entries, failed_keys, _)) => {
+                let mut state = self.reconcile.state.lock();
+                if state.generation == gen_before {
+                    self.vector_perf.replace_cold_index_bytes(entries);
+                    state.full_reload = false;
+                    state.keys.clear();
+                    for (key, kind) in failed_keys {
+                        state.record_failed(key, kind, gen_before);
+                    }
+                } else {
+                    state.mark_full_reload();
+                }
+                self.reconcile.sync_flag(&state);
+            }
+            Err(err) => {
+                log::warn(
+                    "table",
+                    "could not finish loading cold index accounting",
+                    &[log::Field::display("error", &err)],
+                );
+                let mut state = self.reconcile.state.lock();
+                state.mark_full_reload();
+                self.reconcile.sync_flag(&state);
+            }
+        }
+    }
+
+    pub(super) fn reconcile_if_pending(&self, store: &Store) {
+        if !self.reconcile.has_pending() {
+            return;
+        }
+        if let Err(err) = self.reconcile_pending(store) {
             log::warn(
                 "table",
-                "could not finish loading cold index accounting",
+                "could not reconcile pending cold index accounting",
                 &[log::Field::display("error", &err)],
             );
+        }
+    }
+
+    fn reconcile_pending(&self, store: &Store) -> Result<()> {
+        let (full_reload, gen_before, pending_keys) = {
+            let state = self.reconcile.state.lock();
+            if !state.is_pending() {
+                self.reconcile.sync_flag(&state);
+                return Ok(());
+            }
+            let keys = if state.full_reload {
+                Vec::new()
+            } else {
+                state
+                    .keys
+                    .iter()
+                    .map(|(key, &(kind, _))| (key.clone(), kind))
+                    .collect()
+            };
+            (state.full_reload, state.generation, keys)
+        };
+
+        if full_reload {
+            let (entries, failed_keys, first_err) =
+                seed_cold_index_bytes(store, self.slab_port.as_ref())?;
+            let mut state = self.reconcile.state.lock();
+            if state.generation == gen_before {
+                self.vector_perf.replace_cold_index_bytes(entries);
+                state.full_reload = false;
+                state.keys.clear();
+                for (key, kind) in failed_keys {
+                    state.record_failed(key, kind, gen_before);
+                }
+            } else {
+                state.mark_full_reload();
+            }
+            self.reconcile.sync_flag(&state);
+            return match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+
+        let snap = store.snapshot()?;
+        let slab = self.slab_port.as_ref();
+        let mut resolved = Vec::with_capacity(pending_keys.len());
+        let mut first_err: Option<Error> = None;
+        for (key, kind) in pending_keys {
+            match snap.get_with(&key, |raw| cold_manifest_bytes(kind, slab, raw)) {
+                Ok(bytes) => resolved.push((key, bytes.unwrap_or(0))),
+                Err(err) => {
+                    log::warn(
+                        "table",
+                        "could not reconcile pending cold manifest for index accounting",
+                        &[
+                            log::Field::debug("key", &key),
+                            log::Field::display("error", &err),
+                        ],
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        let mut state = self.reconcile.state.lock();
+        let mut changes = Vec::with_capacity(resolved.len());
+        for (key, bytes) in resolved {
+            if matches!(state.keys.get(&key), Some(&(_, recorded_gen)) if recorded_gen <= gen_before)
+            {
+                state.keys.remove(&key);
+                changes.push((key, bytes));
+            }
+        }
+        self.reconcile.sync_flag(&state);
+        self.vector_perf.record_cold_index_bytes(changes);
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -114,33 +306,85 @@ impl TableEngine {
     }
 
     /// Refresh the cold-byte gauge for manifest keys touched by committed replica projection.
-    pub fn refresh_projected_cold_index_bytes<'a>(
-        &self,
-        keys: impl Iterator<Item = &'a [u8]>,
-    ) -> Result<()> {
-        let mut manifests = keys
-            .filter_map(|key| ColdManifestKind::from_key(key).map(|kind| (key, kind)))
-            .peekable();
-        if manifests.peek().is_none() {
-            return Ok(());
-        }
-        let snap = self.store.snapshot()?;
-        let slab = self.cold_runtime.slab_port().as_ref();
-        let mut changes = Vec::new();
-        for (key, kind) in manifests {
-            match snap.get_with(key, |raw| cold_manifest_bytes(kind, slab, raw)) {
-                Ok(bytes) => changes.push((key.to_vec(), bytes.unwrap_or(0))),
-                Err(err) => log::warn(
-                    "table",
-                    "could not refresh projected cold manifest for index accounting",
-                    &[
-                        log::Field::debug("key", &key),
-                        log::Field::display("error", &err),
-                    ],
-                ),
+    ///
+    /// Committed deletes and inline puts update the gauge without acquiring a `Store` read view.
+    /// Any manifest whose refresh fails (for example, due to transient `ResourceExhausted`) is
+    /// retained in a bounded reconciliation set and retried on subsequent projections or metric
+    /// reads.
+    pub fn refresh_projected_cold_index_bytes(&self, ops: &[KvOp<'_>]) -> Result<()> {
+        let mut touched: Option<BTreeMap<&[u8], ProjectedManifestOp<'_>>> = None;
+        for op in ops {
+            match *op {
+                KvOp::Put(key, raw) => {
+                    if let Some(kind) = ColdManifestKind::from_key(key) {
+                        touched
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(key, ProjectedManifestOp::Put(kind, raw));
+                    }
+                }
+                KvOp::Delete(key) => {
+                    if ColdManifestKind::from_key(key).is_some() {
+                        touched
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(key, ProjectedManifestOp::Delete);
+                    }
+                }
             }
         }
-        self.cold_runtime.perf().record_cold_index_bytes(changes);
+        let Some(touched) = touched else {
+            if self.cold_runtime.reconcile.has_pending() {
+                self.cold_runtime.reconcile_pending(&self.store)?;
+            }
+            return Ok(());
+        };
+
+        let slab = self.cold_runtime.slab_port().as_ref();
+        let mut resolved = Vec::with_capacity(touched.len());
+        let mut failed = Vec::new();
+        let mut first_err: Option<Error> = None;
+        for (key, op) in touched {
+            match op {
+                ProjectedManifestOp::Delete => resolved.push((key.to_vec(), 0)),
+                ProjectedManifestOp::Put(kind, raw) => match cold_manifest_bytes(kind, slab, raw) {
+                    Ok(bytes) => resolved.push((key.to_vec(), bytes)),
+                    Err(err) => {
+                        log::warn(
+                            "table",
+                            "could not refresh projected cold manifest for index accounting",
+                            &[
+                                log::Field::debug("key", &key),
+                                log::Field::display("error", &err),
+                            ],
+                        );
+                        failed.push((key.to_vec(), kind));
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                },
+            }
+        }
+
+        {
+            let mut state = self.cold_runtime.reconcile.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            let current_gen = state.generation;
+            for (key, _) in &resolved {
+                state.keys.remove(key);
+            }
+            for (key, kind) in failed {
+                state.record_failed(key, kind, current_gen);
+            }
+            self.cold_runtime.reconcile.sync_flag(&state);
+            self.cold_runtime.perf().record_cold_index_bytes(resolved);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if self.cold_runtime.reconcile.has_pending() {
+            self.cold_runtime.reconcile_pending(&self.store)?;
+        }
         Ok(())
     }
 }
@@ -157,14 +401,18 @@ pub(super) fn cold_manifest_bytes(
     }
 }
 
-fn seed_cold_index_bytes(
-    store: &Store,
-    slab: &dyn SlabPort,
-    perf: &AtomicVectorPerfMetrics,
-) -> Result<()> {
+type SeedColdResult = (
+    Vec<(Vec<u8>, u64)>,
+    Vec<(Vec<u8>, ColdManifestKind)>,
+    Option<Error>,
+);
+
+fn seed_cold_index_bytes(store: &Store, slab: &dyn SlabPort) -> Result<SeedColdResult> {
     let snap = store.snapshot()?;
     let directory = table_directory_prefix()?;
     let mut entries = Vec::new();
+    let mut failed = Vec::new();
+    let mut first_err: Option<Error> = None;
     scan_snapshot_prefix(&snap, &directory, None, true, |key, _| {
         let table_id = TableId(read_u64_be(&key[directory.len()..])?);
         for kind in [ColdManifestKind::Dense, ColdManifestKind::Sparse] {
@@ -172,20 +420,242 @@ fn seed_cold_index_bytes(
             scan_snapshot_prefix(&snap, &prefix, None, true, |key, raw| {
                 match cold_manifest_bytes(kind, slab, raw) {
                     Ok(bytes) => entries.push((key.to_vec(), bytes)),
-                    Err(err) => log::warn(
-                        "table",
-                        "could not load cold manifest for index accounting",
-                        &[
-                            log::Field::debug("key", &key),
-                            log::Field::display("error", &err),
-                        ],
-                    ),
+                    Err(err) => {
+                        log::warn(
+                            "table",
+                            "could not load cold manifest for index accounting",
+                            &[
+                                log::Field::debug("key", &key),
+                                log::Field::display("error", &err),
+                            ],
+                        );
+                        failed.push((key.to_vec(), kind));
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
                 Ok(true)
             })?;
         }
         Ok(true)
     })?;
-    perf.replace_cold_index_bytes(entries);
-    Ok(())
+    Ok((entries, failed, first_err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{codec::ROW_TAG_SLAB, vector_tiering::ColdListExtent};
+    use bytes::Bytes;
+    use contracts::slab::{CompactReport, ExtentPtr};
+    use model::cdc::Sketch;
+    use std::{io::Read, time::Duration};
+    use tempfile::TempDir;
+    use volume::{Limits, device::Group};
+
+    struct FailingGetSlabPort {
+        inner: Arc<dyn SlabPort>,
+        fail_get: AtomicBool,
+    }
+
+    impl FailingGetSlabPort {
+        fn new(inner: Arc<dyn SlabPort>) -> Self {
+            Self {
+                inner,
+                fail_get: AtomicBool::new(false),
+            }
+        }
+
+        fn set_fail_get(&self, fail: bool) {
+            self.fail_get.store(fail, Ordering::Release);
+        }
+    }
+
+    impl SlabPort for FailingGetSlabPort {
+        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+            self.inner.put(raw)
+        }
+
+        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_batch(chunks)
+        }
+
+        fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_stream(input)
+        }
+
+        fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_aligned(raw, frame_bytes)
+        }
+
+        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+            self.inner.pin(ptr)
+        }
+
+        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+            if self.fail_get.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted(
+                    "injected transient slab read exhaustion".into(),
+                ));
+            }
+            self.inner.get(ptr)
+        }
+
+        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+            if self.fail_get.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted(
+                    "injected transient slab read exhaustion".into(),
+                ));
+            }
+            self.inner.get_batch(ptrs)
+        }
+
+        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+            self.inner.release(ptr)
+        }
+
+        fn compact(&self) -> Result<CompactReport> {
+            self.inner.compact()
+        }
+    }
+
+    fn open_test_store(max_read_views: usize) -> Result<(TempDir, Arc<Store>)> {
+        let dir = TempDir::new()?;
+        let limits = Limits {
+            max_read_views,
+            ..Limits::default()
+        };
+        let group = Group::create_image(dir.path().join("cold-runtime.img"), 16 << 20)?;
+        let store = Arc::new(Store::new(group, limits)?);
+        Ok((dir, store))
+    }
+
+    fn encode_manifest(raw_len: u32) -> Result<Vec<u8>> {
+        let mut ptr = ExtentPtr::ZERO_EXTENT;
+        ptr.raw_len = raw_len;
+        let manifest = ColdVectorManifest {
+            manifest_epoch: 1,
+            lists: BTreeMap::from([(
+                1,
+                ColdListExtent {
+                    posting_ptr: ptr,
+                    raw_chunk_vecs: 0,
+                    raw_ptrs: Vec::new(),
+                },
+            )]),
+        };
+        manifest.encode()
+    }
+
+    fn encode_slab_manifest(slab: &dyn SlabPort, raw_len: u32) -> Result<Vec<u8>> {
+        let manifest_bytes = encode_manifest(raw_len)?;
+        let ptr = slab.put(&manifest_bytes)?;
+        let mut raw = Vec::with_capacity(1 + 61);
+        raw.push(ROW_TAG_SLAB);
+        raw.extend_from_slice(&ptr.encode()?);
+        Ok(raw)
+    }
+
+    #[test]
+    fn committed_delete_updates_gauge_without_read_view_under_exhaustion() -> Result<()> {
+        let (_dir, store) = open_test_store(4)?;
+        let slab = test_slab_port_for_store(&store);
+        let engine = TableEngine::new(Arc::clone(&store), slab);
+        let key = ColdVectorManifest::meta_key(TableId(7), 1)?;
+        let raw = encode_manifest(4096)?;
+        store.commit_kv_ops(&[KvOp::Put(&key, &raw)], Duration::from_secs(5))?;
+        engine.refresh_projected_cold_index_bytes(&[KvOp::Put(&key, &raw)])?;
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 4096);
+
+        // Exhaust all Store read views so store.snapshot() returns ResourceExhausted.
+        let mut held = Vec::new();
+        while let Ok(snap) = store.snapshot() {
+            held.push(snap);
+        }
+        assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+
+        store.commit_kv_ops(&[KvOp::Delete(&key)], Duration::from_secs(5))?;
+        engine.refresh_projected_cold_index_bytes(&[KvOp::Delete(&key)])?;
+        assert_eq!(
+            engine.vector_perf_metrics().cold_lrc_segment_bytes,
+            0,
+            "committed delete must drop cold bytes without acquiring a read view"
+        );
+        drop(held);
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_put_refresh_is_retained_and_reconciled_after_transient_exhaustion() -> Result<()> {
+        let (_dir, store) = open_test_store(4)?;
+        let base_slab = test_slab_port_for_store(&store);
+        let slab = Arc::new(FailingGetSlabPort::new(base_slab));
+        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+
+        let key = ColdVectorManifest::meta_key(TableId(9), 1)?;
+        let raw = encode_slab_manifest(slab.as_ref(), 8192)?;
+        store.commit_kv_ops(&[KvOp::Put(&key, &raw)], Duration::from_secs(5))?;
+
+        // Inject transient slab read exhaustion when the projected Put arrives.
+        slab.set_fail_get(true);
+        assert!(matches!(
+            engine.refresh_projected_cold_index_bytes(&[KvOp::Put(&key, &raw)]),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(engine.cold_runtime.reconcile.has_pending());
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+
+        // Clearing read pressure lets metric reconciliation recover the exact bytes.
+        slab.set_fail_get(false);
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 8192);
+        assert!(!engine.cold_runtime.reconcile.has_pending());
+
+        // A subsequent Delete supersedes any failed Put without resurrecting stale bytes.
+        let raw2 = encode_slab_manifest(slab.as_ref(), 16384)?;
+        store.commit_kv_ops(&[KvOp::Put(&key, &raw2)], Duration::from_secs(5))?;
+        slab.set_fail_get(true);
+        assert!(matches!(
+            engine.refresh_projected_cold_index_bytes(&[KvOp::Put(&key, &raw2)]),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(engine.cold_runtime.reconcile.has_pending());
+
+        store.commit_kv_ops(&[KvOp::Delete(&key)], Duration::from_secs(5))?;
+        engine.refresh_projected_cold_index_bytes(&[KvOp::Delete(&key)])?;
+        assert!(!engine.cold_runtime.reconcile.has_pending());
+        slab.set_fail_get(false);
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_reconciliation_set_is_bounded_and_falls_back_to_full_reload() -> Result<()> {
+        let (_dir, store) = open_test_store(4)?;
+        let base_slab = test_slab_port_for_store(&store);
+        let slab = Arc::new(FailingGetSlabPort::new(base_slab));
+        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+
+        let raw = encode_slab_manifest(slab.as_ref(), 1024)?;
+        slab.set_fail_get(true);
+        for vidx_id in 0..=(MAX_PENDING_COLD_MANIFEST_RECONCILE as u32) {
+            let key = ColdVectorManifest::meta_key(TableId(11), vidx_id)?;
+            assert!(matches!(
+                engine.refresh_projected_cold_index_bytes(&[KvOp::Put(&key, &raw)]),
+                Err(Error::ResourceExhausted(_))
+            ));
+        }
+        {
+            let state = engine.cold_runtime.reconcile.state.lock();
+            assert!(state.full_reload);
+            assert!(state.keys.is_empty());
+        }
+
+        // Clearing read pressure runs the full reload and clears the pending flag.
+        slab.set_fail_get(false);
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+        assert!(!engine.cold_runtime.reconcile.has_pending());
+        Ok(())
+    }
 }

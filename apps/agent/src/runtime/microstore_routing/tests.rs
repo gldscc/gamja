@@ -276,16 +276,46 @@ fn projected_cold_manifest_delete_updates_open_follower_through_promotion() -> R
         .replicated_log()
         .commit_through(coordinator.committed_order())?;
 
-    // Start serving the follower after A is committed, then replay the drop into that same view.
+    // Exhaust follower read views before opening the shard engine so initial accounting hits
+    // transient ResourceExhausted, then verify it reconciles once read pressure clears.
     let follower_tables = open_tables(&follower);
     let f_shard = follower.router.shard_by_id(1).expect("routed table shard");
+    let exhaust_read_views = |store: &volume::Store| {
+        let mut held = Vec::new();
+        while let Ok(snap) = store.snapshot() {
+            held.push(snap);
+        }
+        assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+        held
+    };
+    let held = exhaust_read_views(&f_shard.raw_store());
     let f_view = follower_tables.resolve_shard_engine(&f_shard)?;
     let gauge = || f_view.engine().vector_perf_metrics().cold_lrc_segment_bytes;
-    assert_eq!(gauge(), a.segment_bytes);
+    assert_eq!(
+        gauge(),
+        0,
+        "initial reload is deferred while read views are exhausted"
+    );
+    drop(held);
+    assert_eq!(
+        gauge(),
+        a.segment_bytes,
+        "deferred initial reload must recover once read pressure clears"
+    );
+
+    // Exhaust read views again while projecting the delete: committed deletes must update
+    // the gauge immediately without acquiring a Store read view.
+    let held = exhaust_read_views(&f_shard.raw_store());
     p_view.delete_table(table_a)?;
     f_applier
         .replicated_log()
         .commit_through(coordinator.committed_order())?;
+    assert_eq!(
+        gauge(),
+        0,
+        "committed delete must update the open follower without acquiring a read view"
+    );
+    drop(held);
     let prefix = table_prefix(table_a)?;
     for shard in [primary.router.shard_by_id(1).unwrap(), f_shard] {
         assert!(

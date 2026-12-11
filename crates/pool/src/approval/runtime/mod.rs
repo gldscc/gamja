@@ -56,9 +56,8 @@ pub struct RoutedShardEntry<'a> {
 /// Callback installed on Shard 0's [`Runtime`] to project committed `GJS1` entries onto secondary shards.
 pub type ShardProjectHook = Arc<dyn Fn(u32, RoutedShardEntry<'_>) -> Result<()> + Send + Sync>;
 
-/// Observes the keys of a successful replicated table KV mutation after they become visible.
-pub type TableKvProjectObserver =
-    Arc<dyn for<'a> Fn(&mut dyn Iterator<Item = &'a [u8]>) + Send + Sync>;
+/// Observes the committed KV operations of a replicated table mutation after they become visible.
+pub type TableKvProjectObserver = Arc<dyn Fn(&[volume::KvOp<'_>]) + Send + Sync>;
 
 const QUORUM_LOCK_LEVEL: u8 = 5;
 const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
