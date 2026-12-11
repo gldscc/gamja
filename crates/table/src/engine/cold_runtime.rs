@@ -2,6 +2,7 @@
 
 use crate::{
     engine::{
+        TableEngine,
         codec::decode_raw_or_slab,
         hybrid::codec::ColdSparseManifest,
         schema_cache::table_directory_prefix,
@@ -37,19 +38,23 @@ pub(super) struct ColdTierRuntime {
 
 impl ColdTierRuntime {
     pub(super) fn new(store: &Store, slab_port: Arc<dyn SlabPort>) -> Self {
-        let vector_perf = Arc::new(AtomicVectorPerfMetrics::default());
-        if let Err(err) = seed_cold_index_bytes(store, slab_port.as_ref(), &vector_perf) {
+        let runtime = Self {
+            slab_port,
+            cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
+            cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
+            vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
+        };
+        runtime.reload_cold_index_bytes(store);
+        runtime
+    }
+
+    fn reload_cold_index_bytes(&self, store: &Store) {
+        if let Err(err) = seed_cold_index_bytes(store, self.slab_port.as_ref(), &self.vector_perf) {
             log::warn(
                 "table",
                 "could not finish loading cold index accounting",
                 &[log::Field::display("error", &err)],
             );
-        }
-        Self {
-            slab_port,
-            cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
-            cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
-            vector_perf,
         }
     }
 
@@ -102,6 +107,44 @@ impl ColdTierRuntime {
     }
 }
 
+impl TableEngine {
+    /// Reconcile the initial inventory while replica projection is excluded by the caller.
+    pub fn reload_cold_index_bytes(&self) {
+        self.cold_runtime.reload_cold_index_bytes(&self.store);
+    }
+
+    /// Refresh the cold-byte gauge for manifest keys touched by committed replica projection.
+    pub fn refresh_projected_cold_index_bytes<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<()> {
+        let mut manifests = keys
+            .filter_map(|key| ColdManifestKind::from_key(key).map(|kind| (key, kind)))
+            .peekable();
+        if manifests.peek().is_none() {
+            return Ok(());
+        }
+        let snap = self.store.snapshot()?;
+        let slab = self.cold_runtime.slab_port().as_ref();
+        let mut changes = Vec::new();
+        for (key, kind) in manifests {
+            match snap.get_with(key, |raw| cold_manifest_bytes(kind, slab, raw)) {
+                Ok(bytes) => changes.push((key.to_vec(), bytes.unwrap_or(0))),
+                Err(err) => log::warn(
+                    "table",
+                    "could not refresh projected cold manifest for index accounting",
+                    &[
+                        log::Field::debug("key", &key),
+                        log::Field::display("error", &err),
+                    ],
+                ),
+            }
+        }
+        self.cold_runtime.perf().record_cold_index_bytes(changes);
+        Ok(())
+    }
+}
+
 pub(super) fn cold_manifest_bytes(
     kind: ColdManifestKind,
     slab: &dyn SlabPort,
@@ -122,7 +165,7 @@ fn seed_cold_index_bytes(
     let snap = store.snapshot()?;
     let directory = table_directory_prefix()?;
     let mut entries = Vec::new();
-    let scan = scan_snapshot_prefix(&snap, &directory, None, true, |key, _| {
+    scan_snapshot_prefix(&snap, &directory, None, true, |key, _| {
         let table_id = TableId(read_u64_be(&key[directory.len()..])?);
         for kind in [ColdManifestKind::Dense, ColdManifestKind::Sparse] {
             let prefix = kind.prefix(table_id)?;
@@ -142,7 +185,7 @@ fn seed_cold_index_bytes(
             })?;
         }
         Ok(true)
-    });
-    perf.record_cold_index_bytes(entries);
-    scan
+    })?;
+    perf.replace_cold_index_bytes(entries);
+    Ok(())
 }

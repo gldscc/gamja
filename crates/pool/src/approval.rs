@@ -9,7 +9,7 @@ pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{
     Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, RoutedShardEntry,
-    Runtime, ShardProjectHook,
+    Runtime, ShardProjectHook, TableKvProjectObserver,
 };
 pub(crate) use table_kv::is_allowed_tkv1_kv_key;
 pub use volume::journal::approval::PendingStatus;
@@ -121,6 +121,7 @@ pub struct Shared<D, const SLOTS: usize> {
     pub files: files_approval::View,
     pub objects: object_approval::View,
     pub executor: Executor<Footprint, D, SLOTS>,
+    table_kv_observer: table_kv::ProjectObserverSlot,
 }
 
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
@@ -135,8 +136,11 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 payload,
                 record,
                 decision,
-                None,
-                u64::MAX,
+                ProjectionOptions {
+                    router: None,
+                    skip_routed_from: u64::MAX,
+                    table_kv_observer: None,
+                },
             )
         })?;
         if !journal.belongs_to(&pool.store) {
@@ -149,6 +153,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             files,
             objects,
             executor: Executor::new(journal)?,
+            table_kv_observer: parking_lot::RwLock::new(None),
         })
     }
 
@@ -169,8 +174,11 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             payload,
             record,
             decision,
-            router,
-            skip_routed_from,
+            ProjectionOptions {
+                router,
+                skip_routed_from,
+                table_kv_observer: Some(&self.table_kv_observer),
+            },
         )
     }
 
@@ -237,6 +245,12 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     }
 }
 
+struct ProjectionOptions<'a> {
+    router: Option<&'a ShardProjectHook>,
+    skip_routed_from: u64,
+    table_kv_observer: Option<&'a table_kv::ProjectObserverSlot>,
+}
+
 /// The single dispatch of a committed approval decision to the view that owns its kind.
 fn project_decision(
     (block, files, objects): (
@@ -248,16 +262,15 @@ fn project_decision(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-    router: Option<&ShardProjectHook>,
-    skip_routed_from: u64,
+    options: ProjectionOptions<'_>,
 ) -> Result<()> {
     if let Some((shard_id, inner_mutation)) =
         contracts::replication::decode_shard_route(decision.mutation)
     {
-        if decision.order >= skip_routed_from {
+        if decision.order >= options.skip_routed_from {
             return Ok(());
         }
-        let Some(hook) = router else {
+        let Some(hook) = options.router else {
             return Err(Error::Conflict(
                 format!(
                     "received routed Tier-1 entry for MicroStoreShard {shard_id} without an attached shard router"
@@ -299,7 +312,7 @@ fn project_decision(
     } else if object_approval::matches(&decision) {
         objects.project(payload, record, decision)
     } else if table_kv::matches(&decision) {
-        table_kv::project(store, payload, record, decision)
+        table_kv::project(store, payload, record, decision, options.table_kv_observer)
     } else {
         Err(unknown_decision())
     }

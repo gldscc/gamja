@@ -176,6 +176,13 @@ impl AtomicVectorPerfMetrics {
         }
     }
 
+    pub(super) fn replace_cold_index_bytes(&self, entries: Vec<(Vec<u8>, u64)>) {
+        *self.cold_index_bytes.lock() = entries
+            .into_iter()
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect();
+    }
+
     #[inline]
     pub(crate) fn record_item_hydration_read(&self) {
         self.item_hydration_reads_total.inc();

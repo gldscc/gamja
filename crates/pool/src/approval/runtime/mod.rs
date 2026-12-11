@@ -56,6 +56,10 @@ pub struct RoutedShardEntry<'a> {
 /// Callback installed on Shard 0's [`Runtime`] to project committed `GJS1` entries onto secondary shards.
 pub type ShardProjectHook = Arc<dyn Fn(u32, RoutedShardEntry<'_>) -> Result<()> + Send + Sync>;
 
+/// Observes the keys of a successful replicated table KV mutation after they become visible.
+pub type TableKvProjectObserver =
+    Arc<dyn for<'a> Fn(&mut dyn Iterator<Item = &'a [u8]>) + Send + Sync>;
+
 const QUORUM_LOCK_LEVEL: u8 = 5;
 const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 
@@ -146,6 +150,18 @@ impl Runtime {
         }
         self.project_through(next_order)?;
         Ok(())
+    }
+
+    /// Initialize and register the table view's observer while replicated table KV applies
+    /// are excluded, so a commit cannot be missed between the initial read and registration.
+    pub fn install_table_kv_project_observer(
+        &self,
+        observer: TableKvProjectObserver,
+        initialize: impl FnOnce(),
+    ) {
+        let mut slot = self.bound.shared.table_kv_observer.write();
+        initialize();
+        *slot = Some(observer);
     }
 
     fn fence_poisoned(&self, message: &'static str) -> Error {
