@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 
 /// Resolved Docker daemon target pinned once per lifecycle operation so lock acquisition,
 /// inventory checks, probes, and Compose mutations/teardown always address the same daemon
-/// regardless of `current_dir` changes or concurrent `docker context use` mutations.
+/// from the caller's working directory, even during concurrent `docker context use` mutations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PinnedDockerTarget {
     docker_config: Option<PathBuf>,
@@ -86,12 +86,9 @@ impl DockerComposeRunner {
         let docker_cert_path = env::var_os("DOCKER_CERT_PATH")
             .filter(|v| !v.is_empty())
             .map(|v| absolutize_path(Path::new(&v)));
-        let docker_host = env::var_os("DOCKER_HOST")
-            .filter(|v| !v.is_empty())
-            .map(resolve_docker_host)
-            .transpose()?;
+        let docker_host = env::var_os("DOCKER_HOST");
 
-        let docker_context = if docker_host.is_some() {
+        let docker_context = if docker_host.as_ref().is_some_and(|host| !host.is_empty()) {
             None
         } else {
             let mut cmd = self.docker_command();
@@ -136,13 +133,15 @@ impl DockerComposeRunner {
         }
         if let Some(host) = target.docker_host.as_ref() {
             cmd.env("DOCKER_HOST", host);
-            cmd.env_remove("DOCKER_CONTEXT");
-        } else if let Some(context) = target.docker_context.as_ref() {
+        } else {
             cmd.env_remove("DOCKER_HOST");
+        }
+        if let Some(context) = target.docker_context.as_ref() {
             cmd.env("DOCKER_CONTEXT", context);
+        } else {
+            cmd.env_remove("DOCKER_CONTEXT");
         }
         if let Some(ctx) = ctx {
-            cmd.current_dir(&ctx.compose_dir);
             // Keep the lock alive in Compose if the parent exits while Docker is mutating the project.
             if let Some(lock) = ctx.project_lock.as_ref() {
                 cmd.stdin(lock.try_clone()?);
@@ -186,40 +185,6 @@ impl DockerComposeRunner {
         }
         args
     }
-}
-
-fn resolve_docker_host(host: OsString) -> Result<OsString> {
-    #[cfg(unix)]
-    let socket = {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-        let endpoint = host.to_str().map_or_else(
-            || host.as_bytes().trim_ascii(),
-            |text| text.trim().as_bytes(),
-        );
-        endpoint.strip_prefix(b"unix://").map(OsStr::from_bytes)
-    };
-    #[cfg(not(unix))]
-    let socket = host
-        .to_str()
-        .and_then(|endpoint| endpoint.trim().strip_prefix("unix://"))
-        .map(std::ffi::OsStr::new);
-    let Some(socket) = socket else {
-        return Ok(host);
-    };
-    #[cfg(target_os = "linux")]
-    if socket.as_encoded_bytes().starts_with(b"@") {
-        // Linux abstract Unix sockets do not have filesystem paths.
-        return Ok(host);
-    }
-    let path = Path::new(socket);
-    if socket.is_empty() || path.is_absolute() {
-        return Ok(host);
-    }
-
-    // Resolve relative Unix sockets from the caller's directory, before Compose changes it.
-    let mut endpoint = OsString::from("unix://");
-    endpoint.push(env::current_dir()?.join(path));
-    Ok(endpoint)
 }
 
 pub(crate) fn lock_project_file(directory: &Path, daemon: &str, project: &str) -> Result<File> {

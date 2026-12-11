@@ -29,7 +29,8 @@ pub(crate) const DEFAULT_CLI_IMAGE: &str = "gamja-cli:local";
 /// Docker label binding containers and named volumes to a specific bootstrap `StackState::owner_id`.
 pub(crate) const BOOTSTRAP_OWNER_LABEL: &str = "io.gamja.bootstrap.owner";
 
-/// Resolved Compose invocation parameters shared across runner calls.
+/// Resolved Compose invocation parameters shared across runner calls. Paths are absolute
+/// because Docker runs from the caller's directory.
 #[derive(Clone, Debug)]
 pub struct ComposeContext {
     pub compose_dir: PathBuf,

@@ -361,7 +361,7 @@ fn validate_compose_dir(dir: &Path) -> Result<PathBuf> {
             format!("compose directory missing compose.yaml: {}", dir.display()).into(),
         ));
     }
-    Ok(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
+    Ok(dir.canonicalize().or_else(|_| std::path::absolute(dir))?)
 }
 
 fn search_ancestors_for_compose(start: &Path) -> Option<PathBuf> {

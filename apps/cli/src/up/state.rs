@@ -9,13 +9,16 @@ pub use dotenv::EnvFile;
 #[cfg(test)]
 pub(crate) use dotenv::interpolate_env_str;
 pub use endpoints::{StackEndpoints, derive_endpoints};
+use owned_files::StagedFileIdentity;
 pub use owned_files::purge_state_dir;
 pub(crate) use owned_files::{
     OWNER_OVERRIDE_FILE_NAME, discard_staged_file, owned_override_path, publish_owner_override,
     stage_owned_file, validate_owner_override_path,
 };
 #[cfg(test)]
-pub(crate) use owned_files::{publish_owner_override_with_hook, write_owner_override};
+pub(crate) use owned_files::{
+    publish_owner_override_with_hook, stage_owned_file_with_hooks, write_owner_override,
+};
 
 use super::{
     direct_tls::reconcile_direct_tls_material,
@@ -69,6 +72,9 @@ pub struct StackState {
     /// Exact relative path reserved for the in-flight TLS or Compose override write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_file: Option<String>,
+    /// Identity of the staging file captured from the handle returned by exclusive creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staged_file_identity: Option<StagedFileIdentity>,
 }
 
 impl StackState {
@@ -302,7 +308,7 @@ fn empty_env_file_path() -> PathBuf {
     #[cfg(unix)]
     return PathBuf::from("/dev/null");
     #[cfg(not(unix))]
-    return PathBuf::from("NUL");
+    return PathBuf::from(r"\\.\NUL");
 }
 
 /// Resolve `GAMJA_BOOTSTRAP_PASSWORD_FILE` consistently with Docker Compose (relative paths are

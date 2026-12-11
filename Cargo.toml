@@ -133,6 +133,8 @@ url = "2"
 # Exact pin: every rusty_v8 release bundles a different V8 engine and breaks its API.
 v8 = "=158.0.0"
 webpki-roots = "1.0.12"
+winapi-util = "0.1.11"
+windows-sys = "0.61"
 xmltree = "0.12"
 zeroize = "1"
 zstd = { version = "0.14.4", default-features = false }

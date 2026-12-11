@@ -22,6 +22,10 @@ tokio = { workspace = true, features = ["rt"] }
 zeroize.workspace = true
 zstd = { workspace = true, features = ["rust-backend"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }

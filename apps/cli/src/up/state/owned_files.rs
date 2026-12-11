@@ -3,24 +3,95 @@
 use super::{ENV_FILE_MODE, STATE_FILE_NAME, StackState, generate_owner_id};
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
 };
 
 pub(crate) const OWNER_OVERRIDE_FILE_NAME: &str = "compose.owner.yaml";
 
-/// Journal the exact temporary path before writing so retry and purge can recover a partial
-/// write. A randomly named, create-only sibling stays on the destination filesystem and avoids
-/// claiming any pre-existing directory or its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StagedFileIdentity {
+    device: u64,
+    file_id: u64,
+}
+
+impl StagedFileIdentity {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            file_id: metadata.ino(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_file(file: &File) -> Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    #[cfg(windows)]
+    fn from_file(file: &File) -> Result<Self> {
+        let info = winapi_util::file::information(file)?;
+        Ok(Self {
+            device: info.volume_serial_number(),
+            file_id: info.file_index(),
+        })
+    }
+
+    #[cfg(unix)]
+    fn matches(self, _path: &Path, metadata: &Metadata) -> Result<bool> {
+        Ok(self == Self::from_metadata(metadata))
+    }
+
+    #[cfg(windows)]
+    fn matches(self, path: &Path, _metadata: &Metadata) -> Result<bool> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        match OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => Ok(file.metadata()?.is_file() && self == Self::from_file(&file)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+/// Reserve a random sibling on the destination filesystem, then persist its identity from
+/// the exclusively created handle before writing bytes so retry and purge can recover it.
 pub(crate) fn stage_owned_file(
     state_dir: &Path,
     stack: &mut StackState,
     target: &Path,
     bytes: &[u8],
     mode: u32,
+) -> Result<PathBuf> {
+    stage_owned_file_with_hooks(
+        state_dir,
+        stack,
+        target,
+        mode,
+        |_| Ok(()),
+        |file| Ok(file.write_all(bytes)?),
+    )
+}
+
+pub(crate) fn stage_owned_file_with_hooks(
+    state_dir: &Path,
+    stack: &mut StackState,
+    target: &Path,
+    mode: u32,
+    after_reservation: impl FnOnce(&Path) -> Result<()>,
+    write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<PathBuf> {
     discard_staged_file(state_dir, stack)?;
     let staged = target.with_file_name(format!(".gamja-stage-{}", generate_owner_id()?));
@@ -29,14 +100,10 @@ pub(crate) fn stage_owned_file(
         .ok()
         .and_then(Path::to_str)
         .ok_or_else(|| Error::InvalidArgument("invalid bootstrap staging path".into()))?;
-    match fs::symlink_metadata(&staged) {
-        Ok(_) => return Err(staged_file_conflict(&staged)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-
     stack.staged_file = Some(rel.to_owned());
     stack.save(state_dir)?;
+    after_reservation(&staged)?;
+
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -47,13 +114,22 @@ pub(crate) fn stage_owned_file(
     let mut file = match opts.open(&staged) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            stack.staged_file = None;
+            stack.clear_staged_file();
             stack.save(state_dir)?;
-            return Err(staged_file_conflict(&staged));
+            return Err(Error::Conflict(
+                format!(
+                    "bootstrap staging path `{}` already exists",
+                    staged.display()
+                )
+                .into(),
+            ));
         }
         Err(err) => return Err(err.into()),
     };
-    file.write_all(bytes)?;
+    stack.staged_file_identity = Some(StagedFileIdentity::from_file(&file)?);
+    stack.save(state_dir)?;
+
+    write(&mut file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -65,23 +141,42 @@ pub(crate) fn stage_owned_file(
     Ok(staged)
 }
 
-fn staged_file_conflict(path: &Path) -> Error {
-    Error::Conflict(format!("bootstrap staging path `{}` already exists", path.display()).into())
+impl StackState {
+    fn clear_staged_file(&mut self) {
+        self.staged_file = None;
+        self.staged_file_identity = None;
+    }
 }
 
 pub(crate) fn discard_staged_file(state_dir: &Path, stack: &mut StackState) -> Result<()> {
-    if let Some(rel) = stack.staged_file.as_deref() {
-        remove_staged_file(state_dir, rel)?;
-        stack.staged_file = None;
-    }
+    remove_staged_file(state_dir, stack)?;
+    stack.clear_staged_file();
     Ok(())
 }
 
-fn remove_staged_file(state_dir: &Path, rel: &str) -> Result<bool> {
-    let Some((parent, removed)) = remove_owned_file_no_follow(state_dir, Path::new(rel))? else {
+fn remove_staged_file(state_dir: &Path, stack: &StackState) -> Result<bool> {
+    let Some(rel) = stack.staged_file.as_deref() else {
         return Ok(false);
     };
-    model::fs::sync_dir(&parent)?;
+    let result = remove_file_no_follow(state_dir, Path::new(rel), |path, metadata| {
+        if metadata.is_file()
+            && let Some(identity) = stack.staged_file_identity
+            && identity.matches(path, metadata)?
+        {
+            return Ok(true);
+        }
+        eprintln!(
+            "gamja: leaving bootstrap staging entry `{}` because ownership could not be proven",
+            path.display()
+        );
+        Ok(false)
+    })?;
+    let Some((parent, removed)) = result else {
+        return Ok(false);
+    };
+    if removed {
+        model::fs::sync_dir(&parent)?;
+    }
     Ok(removed)
 }
 
@@ -105,7 +200,7 @@ fn file_matches_sha256_no_follow(path: &Path, expected_hex: &str) -> Result<bool
 ///
 /// The first publication records the SHA-256 digest of the rendered override in
 /// `pending_owner_override_sha256` and uses an atomic create-only `hard_link` from the bootstrap
-/// staging directory so an interruption before publication can never let bootstrap overwrite or
+/// file so an interruption before publication can never let bootstrap overwrite or
 /// purge a user file placed at the reserved path.
 pub(crate) fn publish_owner_override(
     state_dir: &Path,
@@ -208,7 +303,7 @@ fn replace_owned_override(
 ) -> Result<()> {
     let staged = stage_owned_file(state_dir, stack, path, yaml.as_bytes(), ENV_FILE_MODE)?;
     model::fs::atomic_rename(&staged, path)?;
-    stack.staged_file = None;
+    discard_staged_file(state_dir, stack)?;
     stack.save(state_dir)
 }
 
@@ -298,9 +393,7 @@ pub fn purge_state_dir(state_dir: &Path, saved: &StackState) -> Result<bool> {
         removed_any = true;
     }
 
-    if let Some(rel) = saved.staged_file.as_deref() {
-        removed_any |= remove_staged_file(state_dir, rel)?;
-    }
+    removed_any |= remove_staged_file(state_dir, saved)?;
 
     if remove_owned_file_no_follow(state_dir, Path::new(STATE_FILE_NAME))?
         .is_some_and(|(_, removed)| removed)
@@ -321,6 +414,14 @@ pub fn purge_state_dir(state_dir: &Path, saved: &StackState) -> Result<bool> {
 /// intermediate directory or delete a symlinked target. Returns the parent and removal result
 /// when the target was an ordinary file or was already absent.
 fn remove_owned_file_no_follow(state_dir: &Path, rel: &Path) -> Result<Option<(PathBuf, bool)>> {
+    remove_file_no_follow(state_dir, rel, |_, metadata| Ok(metadata.is_file()))
+}
+
+fn remove_file_no_follow(
+    state_dir: &Path,
+    rel: &Path,
+    can_remove: impl FnOnce(&Path, &Metadata) -> Result<bool>,
+) -> Result<Option<(PathBuf, bool)>> {
     let mut components = Vec::new();
     for comp in rel.components() {
         match comp {
@@ -346,11 +447,11 @@ fn remove_owned_file_no_follow(state_dir: &Path, rel: &Path) -> Result<Option<(P
     let parent = cur.clone();
     cur.push(components[components.len() - 1]);
     match fs::symlink_metadata(&cur) {
-        Ok(meta) if meta.file_type().is_file() => {
+        Ok(meta) if can_remove(&cur, &meta)? => {
             fs::remove_file(&cur)?;
             Ok(Some((parent, true)))
         }
-        Ok(_) => Ok(None), // symlink or dir: do not delete
+        Ok(_) => Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Some((parent, false))),
         Err(err) => Err(err.into()),
     }

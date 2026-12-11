@@ -2258,6 +2258,7 @@ fn round2_finding5_purge_preserves_user_managed_credentials_and_never_follows_sy
             node_ids: BTreeMap::new(),
             pending_owner_override_sha256: None,
             staged_file: None,
+            staged_file_identity: None,
         };
         saved.save(&sym_state_dir).unwrap();
 
@@ -2895,23 +2896,51 @@ fn round4_finding1_storage_probe_retries_across_concurrent_commits() {
 #[cfg(unix)]
 #[test]
 fn round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::{
+        fs::PermissionsExt,
+        net::{SocketAddr, UnixListener, UnixStream},
+    };
 
+    fn socket_addr(host: &str) -> SocketAddr {
+        let path = host.strip_prefix("unix://").unwrap();
+        #[cfg(target_os = "linux")]
+        if let Some(name) = path.strip_prefix('@') {
+            use std::os::linux::net::SocketAddrExt;
+            return SocketAddr::from_abstract_name(name).unwrap();
+        }
+        SocketAddr::from_pathname(path).unwrap()
+    }
+
+    const TEST_NAME: &str = "up::tests::round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown";
     const CHILD_CASE: &str = "GAMJA_TEST_DOCKER_TARGET_CHILD";
-    if std::env::var_os(CHILD_CASE).is_none() {
-        for host in [None, Some("unix://relative/docker.sock")] {
-            let tmp = TempDir::new().unwrap();
-            let caller_cwd = tmp.path().join("caller");
-            let caller_cfg = caller_cwd.join("rel-docker-cfg");
-            fs::create_dir_all(&caller_cfg).unwrap();
-            model::fs::atomic_write(&caller_cfg.join("active-context"), b"ctx-a\n", None).unwrap();
+    if std::env::var_os("GAMJA_TEST_DOCKER_SOCKET_PROBE").is_some() {
+        let host = std::env::var("DOCKER_HOST").unwrap();
+        UnixStream::connect_addr(&socket_addr(&host)).unwrap();
+        return;
+    }
 
+    if std::env::var_os(CHILD_CASE).is_none() {
+        let tmp = TempDir::new_in("/tmp").unwrap();
+        let caller_cwd = tmp.path().join("caller".repeat(20));
+        let caller_cfg = caller_cwd.join("rel-docker-cfg");
+        fs::create_dir_all(&caller_cfg).unwrap();
+        assert!(caller_cwd.as_os_str().as_encoded_bytes().len() > 108);
+
+        let absolute_host = format!("unix://{}", tmp.path().join("docker.sock").display());
+        let hosts = [
+            None,
+            Some("unix://docker.sock"),
+            Some(absolute_host.as_str()),
+        ];
+        #[cfg(target_os = "linux")]
+        let abstract_host = format!("unix://@{}", tmp.path().file_name().unwrap().display());
+        #[cfg(target_os = "linux")]
+        let hosts = hosts.into_iter().chain([Some(abstract_host.as_str())]);
+        for host in hosts {
+            model::fs::atomic_write(&caller_cfg.join("active-context"), b"ctx-a\n", None).unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
-                .args([
-                    "--exact",
-                    "up::tests::round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown",
-                ])
+                .args(["--exact", TEST_NAME])
                 .current_dir(&caller_cwd)
                 .env(CHILD_CASE, tmp.path())
                 .env("DOCKER_CONFIG", "rel-docker-cfg")
@@ -2932,7 +2961,10 @@ fn round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teard
     }
 
     let root = PathBuf::from(std::env::var_os(CHILD_CASE).unwrap());
-    let caller_cfg = root.join("caller/rel-docker-cfg").canonicalize().unwrap();
+    let caller_cfg = Path::new("rel-docker-cfg").canonicalize().unwrap();
+    let expected_host = std::env::var("DOCKER_HOST").unwrap_or_default();
+    let _listener = (!expected_host.is_empty())
+        .then(|| UnixListener::bind_addr(&socket_addr(&expected_host)).unwrap());
     let compose_dir = root.join("compose-project");
     let wrong_cfg = compose_dir.join("rel-docker-cfg");
     fs::create_dir_all(&wrong_cfg).unwrap();
@@ -2940,10 +2972,14 @@ fn round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teard
     model::fs::atomic_write(&compose_dir.join("compose.yaml"), b"services: {}\n", None).unwrap();
 
     let log_file = root.join("docker.log");
+    model::fs::atomic_write(&log_file, b"", None).unwrap();
     let fake_docker = root.join("fake-docker.sh");
     let script = format!(
         r#"#!/bin/sh
 set -eu
+if [ -n "${{DOCKER_HOST:-}}" ]; then
+    GAMJA_TEST_DOCKER_SOCKET_PROBE=1 "{test_bin}" --exact "{TEST_NAME}" >&2
+fi
 printf '%s|%s|%s|%s\n' "${{DOCKER_CONFIG:-}}" "${{DOCKER_CONTEXT:-}}" "${{DOCKER_HOST:-}}" "$*" >> "{log}"
 case "$1" in
   context)
@@ -2978,24 +3014,32 @@ case "$1" in
 esac
 exit 0
 "#,
-        log = log_file.display()
+        log = log_file.display(),
+        test_bin = std::env::current_exe().unwrap().display(),
     );
     model::fs::atomic_write(&fake_docker, script.as_bytes(), Some(0o755)).unwrap();
     fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
 
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    let state_dir = state_dir.canonicalize().unwrap();
+    let env_file = state_dir.join(".env");
+    let override_file = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    model::fs::atomic_write(&env_file, b"", None).unwrap();
+    model::fs::atomic_write(&override_file, b"services: {}\n", None).unwrap();
+    let compose_dir = compose_dir.canonicalize().unwrap();
     let saved = StackState {
         owner_id: "0123456789abcdef0123456789abcdef".to_owned(),
         profile: StackProfile::Default,
         with: Vec::new(),
         compose_dir: compose_dir.clone(),
         project: "pin-target-proj".to_owned(),
-        owned_files: BTreeSet::new(),
+        owned_files: BTreeSet::from([OWNER_OVERRIDE_FILE_NAME.to_owned()]),
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
         staged_file: None,
+        staged_file_identity: None,
     };
     saved.save(&state_dir).unwrap();
 
@@ -3014,14 +3058,10 @@ exit 0
     let lines: Vec<&str> = log.lines().collect();
     assert!(lines.len() >= 5, "expected docker calls, got:\n{log}");
     let expected_cfg = caller_cfg.to_string_lossy();
-    let (expected_context, expected_host) = if std::env::var_os("DOCKER_HOST").is_some() {
-        let caller = caller_cfg.parent().unwrap();
-        (
-            "",
-            format!("unix://{}", caller.join("relative/docker.sock").display()),
-        )
+    let expected_context = if expected_host.is_empty() {
+        "ctx-a"
     } else {
-        ("ctx-a", String::new())
+        ""
     };
     let mut saw_context = false;
     let mut saw_info_id = false;
@@ -3061,6 +3101,13 @@ exit 0
                 cmd.contains(" down --volumes "),
                 "expected volume teardown: {line}"
             );
+            assert!(cmd.contains(&format!("--project-directory {}", compose_dir.display())));
+            assert!(cmd.contains(&format!("--env-file {}", env_file.display())));
+            assert!(cmd.contains(&format!(
+                "-f {}",
+                compose_dir.join("compose.yaml").display()
+            )));
+            assert!(cmd.contains(&format!("-f {}", override_file.display())));
             saw_compose_down = true;
         }
     }
@@ -3240,6 +3287,7 @@ fn round4_finding4_first_override_publish_is_create_only_with_proof() {
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
         staged_file: None,
+        staged_file_identity: None,
     };
     let yaml = "services:\n  gamja-agent:\n    labels:\n      io.gamja.bootstrap.owner: \"0123456789abcdef0123456789abcdef\"\n";
 
@@ -3346,6 +3394,142 @@ fn owned_files_preserves_preexisting_staging_directory_on_up_and_purge() {
 }
 
 #[test]
+fn owned_files_preserves_foreign_file_on_exclusive_staging_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path();
+    let target = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    let mut stack = staging_test_stack();
+    let mut conflict_path = None;
+    let result = state::stage_owned_file_with_hooks(
+        state_dir,
+        &mut stack,
+        &target,
+        state::ENV_FILE_MODE,
+        |staged| {
+            conflict_path = Some(staged.to_path_buf());
+            model::fs::atomic_write(staged, b"foreign bytes", None)
+        },
+        |_| panic!("exclusive creation must fail before writing"),
+    );
+    assert!(matches!(result, Err(Error::Conflict(_))));
+    let saved = StackState::load(state_dir).unwrap().unwrap();
+    assert!(saved.staged_file.is_none());
+    assert!(saved.staged_file_identity.is_none());
+    state::purge_state_dir(state_dir, &saved).unwrap();
+    assert_eq!(
+        model::fs::read_bounded(&conflict_path.unwrap(), 1024).unwrap(),
+        b"foreign bytes"
+    );
+}
+
+#[test]
+fn owned_files_retry_and_purge_require_staged_file_identity() {
+    use std::io::Write;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Interruption {
+        Reserved,
+        PartiallyWritten,
+        Renamed,
+    }
+
+    for purge in [false, true] {
+        for interruption in [
+            Interruption::Reserved,
+            Interruption::PartiallyWritten,
+            Interruption::Renamed,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state_dir = tmp.path();
+            let target = state_dir.join("publish-target");
+            let mut stack = staging_test_stack();
+            let result = state::stage_owned_file_with_hooks(
+                state_dir,
+                &mut stack,
+                &target,
+                state::ENV_FILE_MODE,
+                |_| {
+                    if interruption == Interruption::Reserved {
+                        return Err(Error::backend_message("interruption after reservation"));
+                    }
+                    Ok(())
+                },
+                |file| {
+                    let saved = StackState::load(state_dir).unwrap().unwrap();
+                    assert!(saved.staged_file_identity.is_some());
+                    assert_eq!(file.metadata().unwrap().len(), 0);
+                    if interruption == Interruption::PartiallyWritten {
+                        file.write_all(b"partial")?;
+                        return Err(Error::backend_message("interruption during staged write"));
+                    }
+                    file.write_all(b"bootstrap bytes")?;
+                    Ok(())
+                },
+            );
+
+            let mut saved = StackState::load(state_dir).unwrap().unwrap();
+            let staged = state_dir.join(saved.staged_file.as_deref().unwrap());
+            assert_eq!(
+                saved.staged_file_identity.is_some(),
+                interruption != Interruption::Reserved
+            );
+            if interruption == Interruption::Renamed {
+                assert_eq!(result.unwrap(), staged);
+                model::fs::atomic_rename(&staged, &target).unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+            if interruption != Interruption::PartiallyWritten {
+                model::fs::atomic_write(&staged, b"foreign bytes", None).unwrap();
+            } else {
+                assert_eq!(model::fs::read_bounded(&staged, 1024).unwrap(), b"partial");
+            }
+
+            if purge {
+                state::purge_state_dir(state_dir, &saved).unwrap();
+                assert!(StackState::load(state_dir).unwrap().is_none());
+            } else {
+                state::publish_owner_override(state_dir, &mut saved, "services: {}\n").unwrap();
+                let saved = StackState::load(state_dir).unwrap().unwrap();
+                assert!(saved.staged_file.is_none());
+                assert!(saved.staged_file_identity.is_none());
+            }
+
+            if interruption == Interruption::PartiallyWritten {
+                assert!(!staged.exists());
+            } else {
+                assert_eq!(
+                    model::fs::read_bounded(&staged, 1024).unwrap(),
+                    b"foreign bytes"
+                );
+            }
+            if interruption == Interruption::Renamed {
+                assert_eq!(
+                    model::fs::read_bounded(&target, 1024).unwrap(),
+                    b"bootstrap bytes"
+                );
+            }
+        }
+    }
+}
+
+fn staging_test_stack() -> StackState {
+    StackState {
+        owner_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        profile: StackProfile::Default,
+        with: Vec::new(),
+        compose_dir: repo_docker_dir(),
+        project: "staging-identity-test".to_owned(),
+        owned_files: BTreeSet::new(),
+        pending_direct_tls_files: BTreeSet::new(),
+        node_ids: BTreeMap::new(),
+        pending_owner_override_sha256: None,
+        staged_file: None,
+        staged_file_identity: None,
+    }
+}
+
+#[test]
 fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("direct-state");
@@ -3377,6 +3561,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         node_ids: effective_ids.clone(),
         pending_owner_override_sha256: None,
         staged_file: None,
+        staged_file_identity: None,
     };
 
     // Interrupt right after staging `tls.key` and BEFORE renaming it into `secrets/direct-tls/`.
