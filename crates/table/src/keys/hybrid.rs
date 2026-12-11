@@ -63,7 +63,7 @@ pub fn sparse_meta_key(table_id: TableId, sidx_id: u32) -> Result<Vec<u8>> {
 
 /// Returns `\x82tbl/<table_id_be>/meta/sparse_cold/<sidx_id_hex>`.
 pub fn sparse_cold_meta_key(table_id: TableId, sidx_id: u32) -> Result<Vec<u8>> {
-    meta_key(table_id, format!("sparse_cold/{sidx_id:08x}").as_bytes())
+    super::ColdManifestKind::Sparse.key(table_id, sidx_id)
 }
 
 /// Returns `\x82tbl/<table_id_be>/meta/sparse_doc/<sidx_id_be>/`.

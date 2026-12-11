@@ -1,10 +1,13 @@
 //! Sharded write-transaction execution and commit orchestration for [`TableEngine`].
 
 use super::{
-    TableWriteTx,
+    StagedValue, TableWriteTx,
     combiner::{CombinableOpResult, QueuedWriteTask},
 };
-use crate::engine::{TableEngine, WriteContext, WriteOpKind};
+use crate::{
+    engine::{TableEngine, WriteContext, WriteOpKind, cold_runtime::cold_manifest_bytes},
+    keys::ColdManifestKind,
+};
 use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::TableId,
@@ -98,6 +101,22 @@ impl TableEngine {
         let (payload_deltas, multivec_deltas) = wtx.take_hybrid_deltas();
         let touched_deltas = wtx.take_touched_vec_deltas();
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
+        let mut cold_changes = Vec::new();
+        for (key, entry) in &wtx.staged {
+            if let Some(kind) = ColdManifestKind::from_key(key) {
+                let bytes = match entry {
+                    StagedValue::Put {
+                        cold_manifest_bytes: Some(bytes),
+                        ..
+                    } => *bytes,
+                    StagedValue::Put { bytes, .. } => {
+                        cold_manifest_bytes(kind, wtx.slab_port(), bytes)?
+                    }
+                    StagedValue::Delete => 0,
+                };
+                cold_changes.push((key.clone(), bytes));
+            }
+        }
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {
@@ -113,6 +132,9 @@ impl TableEngine {
                 wtx.apply_to_store(&self.store, self.write_timeout)?;
             }
         }
+        // Write shards keep commits and accounting updates ordered for each manifest.
+        self.cold_runtime
+            .record_local_cold_index_bytes(cold_changes);
         let slab = Arc::clone(wtx.slab_port_arc());
         let ptrs = wtx.commit_slab_actions();
         self.apply_hybrid_deltas(&payload_deltas, &multivec_deltas);

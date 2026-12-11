@@ -11,7 +11,7 @@ impl TableWriteTx {
     /// Encodes all staged puts and deletes into a `TKV1` batch payload.
     pub fn encode_tkv1(&self) -> Result<Vec<u8>> {
         let ops = self.staged.iter().map(|(key, val)| match val {
-            StagedValue::Put(bytes) => TableKvOp::Put(key.as_slice(), bytes.as_slice()),
+            StagedValue::Put { bytes, .. } => TableKvOp::Put(key.as_slice(), bytes.as_slice()),
             StagedValue::Delete => TableKvOp::Delete(key.as_slice()),
         });
         encode_tkv1_ops(ops, self.estimated_bytes)
@@ -29,7 +29,7 @@ impl TableWriteTx {
             let mut ops = Vec::with_capacity(self.staged.len());
             for (key, val) in &self.staged {
                 match val {
-                    StagedValue::Put(bytes) => ops.push(KvOp::Put(key, bytes)),
+                    StagedValue::Put { bytes, .. } => ops.push(KvOp::Put(key, bytes)),
                     StagedValue::Delete => ops.push(KvOp::Delete(key)),
                 }
             }
@@ -49,7 +49,7 @@ impl TableWriteTx {
         store.transaction_wait(timeout, |tx| {
             for (key, val) in &self.staged {
                 match val {
-                    StagedValue::Put(bytes) => tx.put(key, bytes)?,
+                    StagedValue::Put { bytes, .. } => tx.put(key, bytes)?,
                     StagedValue::Delete => tx.delete(key)?,
                 }
             }
@@ -107,7 +107,7 @@ pub(super) fn entry_wire_len(key: &[u8], value: &StagedValue) -> usize {
 
 pub(super) fn entry_wire_len_parts(key_len: usize, value: &StagedValue) -> usize {
     match value {
-        StagedValue::Put(v) => 1 + 4 + key_len + 4 + v.len(),
+        StagedValue::Put { bytes, .. } => 1 + 4 + key_len + 4 + bytes.len(),
         StagedValue::Delete => 1 + 4 + key_len,
     }
 }

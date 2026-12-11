@@ -130,7 +130,7 @@ impl TableEngine {
     ) -> Self {
         let schema_catalog = SchemaCatalog::new();
         let vector_registry = VectorIndexRegistry::new();
-        let cold_runtime = ColdTierRuntime::new(slab_port);
+        let cold_runtime = ColdTierRuntime::new(&store, slab_port);
         let vector_maint_lock = Arc::clone(vector_registry.maint_lock_arc());
         let vector_perf = Arc::clone(cold_runtime.perf());
         #[cfg(test)]

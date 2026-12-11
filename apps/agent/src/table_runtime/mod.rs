@@ -46,7 +46,7 @@ use contracts::{
     },
 };
 use model::Result;
-use pool::approval::Runtime;
+use pool::approval::{Runtime, TableKvProjectObserver};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -193,24 +193,38 @@ impl TableRuntime {
             .with_partition_id(config.partition_id)?
             .with_cdc_retention_ms(config.cdc_retention_ms);
         let gsi_sink = make_gsi_sink(engine.clone());
-        let metrics = Arc::new(TableRuntimeMetrics::default());
-        metrics.refresh_inventory(&engine);
         let auto_rag = Arc::new(AutoRagRuntime::new(
             engine.clone(),
             config.auto_rag_queue_capacity,
         ));
-        Ok(Arc::new(Self {
+        let view = Arc::new(Self {
             store,
             engine,
             runtime,
             bridge,
-            metrics,
+            metrics: Arc::new(TableRuntimeMetrics::default()),
             config,
             gsi_sink,
             maintenance,
             auto_rag,
             ensure_lock: parking_lot::Mutex::new(()),
-        }))
+        });
+        let view_ref = Arc::downgrade(&view);
+        let observer: TableKvProjectObserver = Arc::new(move |ops| {
+            if let Some(view) = view_ref.upgrade()
+                && let Err(err) = view.engine.refresh_projected_cold_index_bytes(ops)
+            {
+                model::log::warn(
+                    "table",
+                    "could not refresh replicated cold index accounting",
+                    &[model::log::Field::display("error", &err)],
+                );
+            }
+        });
+        view.runtime
+            .install_table_kv_project_observer(observer, || view.engine.reload_cold_index_bytes());
+        view.metrics.refresh_inventory(&view.engine);
+        Ok(view)
     }
 
     pub fn auto_rag(&self) -> &Arc<AutoRagRuntime> {

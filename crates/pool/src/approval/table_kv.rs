@@ -1,5 +1,6 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
+use super::TableKvProjectObserver;
 use bytes::Bytes;
 use contracts::{
     storage::{Tkv1Decoder, is_authoritative_kv_key},
@@ -22,6 +23,8 @@ use volume::{
     },
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
 };
+
+pub(super) type ProjectObserverSlot = parking_lot::RwLock<Option<TableKvProjectObserver>>;
 
 pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
 const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
@@ -95,7 +98,7 @@ pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<bool> {
         return Ok(true);
     }
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation)
+    apply_ops_to_store(store, decoder, &reservation, None)
 }
 
 fn project_tkv1_decoder<'a>(
@@ -173,6 +176,7 @@ fn apply_ops_to_store(
     store: &Store,
     decoder: Tkv1Decoder<'_>,
     reservation: &ApplyReservation,
+    observer: Option<&TableKvProjectObserver>,
 ) -> Result<bool> {
     let count = decoder.operation_count();
     if count != reservation.count {
@@ -198,14 +202,18 @@ fn apply_ops_to_store(
     if count == 0 {
         return Ok(true);
     }
-    if !needs_cow {
-        if guards.is_empty() {
-            store.commit_kv_ops(&kv_ops, Duration::from_secs(10))?;
-            return Ok(true);
-        }
-        return store.commit_kv_ops_checked(&guards, &kv_ops, Duration::from_secs(10));
+    let applied = if needs_cow {
+        apply_cow_kv_ops_to_store(store, &guards, &kv_ops)?
+    } else if guards.is_empty() {
+        store.commit_kv_ops(&kv_ops, Duration::from_secs(10))?;
+        true
+    } else {
+        store.commit_kv_ops_checked(&guards, &kv_ops, Duration::from_secs(10))?
+    };
+    if applied && let Some(observer) = observer {
+        observer(&kv_ops);
     }
-    apply_cow_kv_ops_to_store(store, &guards, &kv_ops)
+    Ok(applied)
 }
 
 pub(crate) struct TableKvPreparedStage {
@@ -254,7 +262,7 @@ impl TableKvPreparedContext {
             ));
         }
         let decoder = project_tkv1_decoder(store, &self.payload, op_count)?;
-        let applied = apply_ops_to_store(store, decoder, &self.reservation)?;
+        let applied = apply_ops_to_store(store, decoder, &self.reservation, None)?;
         self.applied.store(applied, Ordering::Release);
         Ok(())
     }
@@ -316,6 +324,7 @@ pub(crate) fn project(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
+    observer: Option<&ProjectObserverSlot>,
 ) -> Result<()> {
     if !payload.belongs_to(store) {
         return Err(Error::Corruption(
@@ -336,7 +345,14 @@ pub(crate) fn project(
     payload.read(&mut raw)?;
     let decoder = project_tkv1_decoder(store, &raw, op_count)?;
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation).map(drop)
+    let observer = observer.map(ProjectObserverSlot::read);
+    apply_ops_to_store(
+        store,
+        decoder,
+        &reservation,
+        observer.as_deref().and_then(Option::as_ref),
+    )
+    .map(drop)
 }
 
 pub(crate) fn checkpoint<'store>(
@@ -584,7 +600,7 @@ mod tests {
                         Shard::open_embedded(container, Arc::clone(&store), 0, true)?,
                         Shard::open_embedded(container, Arc::clone(&store), 1, true)?,
                     ],
-                    |payload, record, decision| project(&store, payload, record, decision),
+                    |payload, record, decision| project(&store, payload, record, decision, None),
                 )
                 .map(drop),
             );

@@ -3,10 +3,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{
-            decode_raw_or_slab, decode_raw_or_slab_tx, encode_raw_or_slab_owned_tx,
-            release_slab_blob_tx,
-        },
+        codec::{decode_raw_or_slab, decode_raw_or_slab_tx, release_slab_blob_tx},
         hybrid::codec::{ColdSparseManifest, SparseIndexMeta, decode_sparse_bucket},
         store_io,
         vector_tiering::{ColdSealReport, approx_sparse_bucket_mem_bytes},
@@ -21,7 +18,7 @@ use contracts::{
 use model::{Error, Result, io};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 use vector::sparse::PostingList;
 use volume::Snapshot;
@@ -142,22 +139,17 @@ impl TableEngine {
         }
         drop(snap);
 
-        let replaced_bytes: u64 = replaced_ptrs.iter().map(|p| u64::from(p.raw_len)).sum();
-
         let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let cold_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
-        let encoded_manifest = ColdSparseManifest {
+        let manifest = ColdSparseManifest {
             manifest_epoch: next_epoch,
             buckets,
-        }
-        .encode()?;
+        };
         let sealed_lists = to_seal.len();
         let mut deleted_hot_bytes = 0u64;
 
         self.execute_write_tx(table_id, &ctx, |tx| {
-            let old_raw = tx.get(&cold_key)?;
-            let stored = encode_raw_or_slab_owned_tx(tx, encoded_manifest, old_raw.as_deref())?;
-            tx.put_owned(cold_key, stored)?;
+            tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
             for &bucket_id in &to_seal {
                 let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
                 if let Some(old_raw) = tx.get(&key)? {
@@ -184,13 +176,6 @@ impl TableEngine {
         let post_gen = self.store.generation()?;
         self.invalidate_sparse_index(table_id, sidx_id);
         let perf = self.cold_runtime.perf();
-        if sealed_bytes >= replaced_bytes {
-            perf.cold_lrc_segment_bytes
-                .fetch_add(sealed_bytes - replaced_bytes, Ordering::Relaxed);
-        } else {
-            perf.cold_lrc_segment_bytes
-                .fetch_sub(replaced_bytes - sealed_bytes, Ordering::Relaxed);
-        }
         if deleted_hot_bytes > 0 {
             perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
         }
@@ -262,9 +247,7 @@ pub(crate) fn remove_cold_bucket_tx(
         release_slab_blob_tx(tx, Some(&old_raw))?;
         tx.delete_owned(cold_key)?;
     } else {
-        let encoded = manifest.encode()?;
-        let stored = encode_raw_or_slab_owned_tx(tx, encoded, Some(&old_raw))?;
-        tx.put_owned(cold_key, stored)?;
+        tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
     }
     Ok(())
 }
