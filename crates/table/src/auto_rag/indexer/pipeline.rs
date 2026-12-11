@@ -4,12 +4,12 @@
 use super::{
     AutoRagIndexer, ChunkEmbedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
     batch::{ExistingItem, apply_batch_ops, build_chunk_write_ops, query_object_items},
-    object_partition_key,
+    chunk_sort_key, object_partition_key,
 };
 use crate::auto_rag::{
     chunker::{self, ContentFormat},
     diff::{self, SourceChunk},
-    schema::resolve_table_attrs,
+    schema::{ResolvedRagTableAttrs, resolve_table_attrs},
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
@@ -44,7 +44,7 @@ impl AutoRagIndexer<'_> {
         let existing_items = query_object_items(self.target, &schema, &pk)?;
 
         if diff_res.exact_match
-            && all_items_satisfy_mode(&existing_items, attrs.vec_attr_dim.as_ref())
+            && fast_path_matches_target(&req, &attrs, &pk, &source_chunks, &existing_items)
         {
             let chunk_item_keys = req
                 .prev_record
@@ -57,7 +57,7 @@ impl AutoRagIndexer<'_> {
             });
         }
 
-        let (by_sk, by_source_hash, by_chunk_hash) = index_existing_items(
+        let (by_sk, by_body) = index_existing_items(
             existing_items,
             &attrs.sk_attr,
             &attrs.body_attr,
@@ -66,12 +66,10 @@ impl AutoRagIndexer<'_> {
         let (mut planned, skipped_unchanged_chunks) = plan_chunks(ChunkPlanInput {
             req: &req,
             source_chunks: &source_chunks,
-            unchanged_flags: &diff_res.unchanged_flags,
-            by_source_hash: &by_source_hash,
-            by_chunk_hash: &by_chunk_hash,
+            by_body: &by_body,
             requires_dense_emb: attrs.vec_attr_dim.is_some(),
         });
-        drop((by_source_hash, by_chunk_hash));
+        drop(by_body);
         if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
             populate_missing_embeddings(
                 &mut planned,
@@ -178,9 +176,7 @@ fn build_chunk_record(
 struct ChunkPlanInput<'a, 'src> {
     req: &'a IndexObjectRequest<'a>,
     source_chunks: &'src [SourceChunk<'src>],
-    unchanged_flags: &'a [bool],
-    by_source_hash: &'a HashMap<String, Vec<CachedChunk>>,
-    by_chunk_hash: &'a HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
+    by_body: &'a HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
     requires_dense_emb: bool,
 }
 
@@ -190,20 +186,8 @@ fn plan_chunks<'src>(input: ChunkPlanInput<'_, 'src>) -> (Vec<PlannedChunk<'src>
     let mut planned = Vec::new();
     let mut skipped_unchanged_chunks = 0u64;
 
-    for (src, &is_unchanged) in input.source_chunks.iter().zip(input.unchanged_flags.iter()) {
+    for src in input.source_chunks {
         let src_hash = src.blake3_hex.as_str();
-        if is_unchanged && let Some(cached_list) = input.by_source_hash.get(&src.blake3_hex) {
-            for cached in cached_list {
-                skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
-                planned.push(PlannedChunk {
-                    text: Rc::clone(&cached.body),
-                    chunk_hash: Rc::clone(&cached.chunk_hash),
-                    source_chunk_hash: src_hash,
-                    cached_emb: cached.emb.clone(),
-                });
-            }
-            continue;
-        }
         if chunker::is_likely_binary(src.bytes) {
             continue;
         }
@@ -217,18 +201,18 @@ fn plan_chunks<'src>(input: ChunkPlanInput<'_, 'src>) -> (Vec<PlannedChunk<'src>
             req.policy.chunk_overlap,
         );
         for tc in chunks {
-            let ch_hash = diff::blake3_hex(tc.text.as_bytes());
-            let (chunk_hash, cached_emb) =
-                if let Some((hash, emb)) = input.by_chunk_hash.get_key_value(&ch_hash) {
+            let chunk_hash = Rc::new(diff::blake3_hex(tc.text.as_bytes()));
+            let (text, cached_emb) =
+                if let Some((cached_body, emb)) = input.by_body.get_key_value(&tc.text) {
                     if !input.requires_dense_emb || emb.is_some() {
                         skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
                     }
-                    (Rc::clone(hash), emb.clone())
+                    (Rc::clone(cached_body), emb.clone())
                 } else {
-                    (Rc::new(ch_hash), None)
+                    (Rc::new(tc.text), None)
                 };
             planned.push(PlannedChunk {
-                text: Rc::new(tc.text),
+                text,
                 chunk_hash,
                 source_chunk_hash: src_hash,
                 cached_emb,
@@ -238,27 +222,210 @@ fn plan_chunks<'src>(input: ChunkPlanInput<'_, 'src>) -> (Vec<PlannedChunk<'src>
     (planned, skipped_unchanged_chunks)
 }
 
-fn all_items_satisfy_mode(items: &[Item], vec_attr_dim: Option<&(String, usize)>) -> bool {
-    let Some((vec_attr, dim)) = vec_attr_dim else {
-        return true;
+fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs, writes_body: bool) -> usize {
+    let mut keys = [""; 10];
+    let mut count = 0usize;
+    let mut insert = |key: &'static str| {
+        if !keys[..count].contains(&key) {
+            keys[count] = key;
+            count += 1;
+        }
     };
-    items.iter().all(|item| {
-        matches!(
-            item.get(vec_attr),
-            Some(AttributeValue::V(v)) if v.len() == *dim
-        )
-    })
+    insert("bucket");
+    insert("object_key");
+    insert("policy_id");
+    insert("chunk_index");
+    insert("chunk_hash");
+    insert("source_chunk_hash");
+
+    let mut extra = 0usize;
+    let dyn_keys: [Option<&str>; 4] = [
+        Some(attrs.pk_attr.as_str()),
+        Some(attrs.sk_attr.as_str()),
+        writes_body.then_some(attrs.body_attr.as_str()),
+        attrs.vec_attr_dim.as_ref().map(|(attr, _)| attr.as_str()),
+    ];
+    for (idx, key) in dyn_keys.into_iter().enumerate() {
+        let Some(key) = key else { continue };
+        if keys[..count].contains(&key) {
+            continue;
+        }
+        if dyn_keys[..idx].contains(&Some(key)) {
+            continue;
+        }
+        extra += 1;
+    }
+    count + extra
 }
 
-struct CachedChunk {
-    chunk_hash: Rc<String>,
-    body: Rc<String>,
-    emb: Option<Rc<Vec<f32>>>,
+fn parse_chunk_slot(sk: &str, expected_keys: &[(String, String)]) -> Option<usize> {
+    let idx = sk.strip_prefix("chunk#")?.parse::<usize>().ok()?;
+    let (_, expected_sk) = expected_keys.get(idx)?;
+    (expected_sk == sk).then_some(idx)
+}
+
+fn is_canonical_usize(raw: &str, expected: usize) -> bool {
+    raw.bytes().all(|b| b.is_ascii_digit())
+        && (raw.len() == 1 || !raw.starts_with('0'))
+        && raw.parse::<usize>().ok() == Some(expected)
+}
+
+fn fast_path_matches_target(
+    req: &IndexObjectRequest<'_>,
+    attrs: &ResolvedRagTableAttrs,
+    pk: &str,
+    source_chunks: &[SourceChunk<'_>],
+    existing_items: &[Item],
+) -> bool {
+    let Some(prev) = req.prev_record else {
+        return source_chunks.is_empty() && existing_items.is_empty();
+    };
+    if prev.policy_id != req.policy.policy_id
+        || prev.bucket != req.bucket
+        || prev.object_key != req.object_key
+    {
+        return false;
+    }
+
+    let expected_len = prev.chunk_item_keys.len();
+    if expected_len == 0 {
+        return source_chunks.is_empty() && existing_items.is_empty();
+    }
+    if existing_items.len() != expected_len {
+        return false;
+    }
+    if !prev
+        .chunk_item_keys
+        .iter()
+        .enumerate()
+        .all(|(idx, (rec_pk, rec_sk))| rec_pk == pk && *rec_sk == chunk_sort_key(idx))
+    {
+        return false;
+    }
+
+    let writes_body = !attrs
+        .vec_attr_dim
+        .as_ref()
+        .is_some_and(|(attr, _)| attr == &attrs.body_attr);
+    let expected_attr_count = expected_item_attr_count(attrs, writes_body);
+    let payload_overrides = |attr: &str| {
+        (writes_body && attr == attrs.body_attr)
+            || attrs.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
+    };
+
+    let mut source_hashes_by_slot: Vec<Option<&str>> = vec![None; expected_len];
+    for item in existing_items {
+        if item.len() != expected_attr_count {
+            return false;
+        }
+        let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
+            return false;
+        };
+        let Some(idx) = parse_chunk_slot(sk, &prev.chunk_item_keys) else {
+            return false;
+        };
+        if source_hashes_by_slot[idx].is_some() {
+            return false;
+        }
+        if !payload_overrides(&attrs.pk_attr)
+            && !matches!(item.get(&attrs.pk_attr), Some(AttributeValue::S(v)) if v == pk)
+        {
+            return false;
+        }
+        if !payload_overrides("bucket")
+            && !matches!(item.get("bucket"), Some(AttributeValue::S(v)) if v == req.bucket)
+        {
+            return false;
+        }
+        if !payload_overrides("object_key")
+            && !matches!(item.get("object_key"), Some(AttributeValue::S(v)) if v == req.object_key)
+        {
+            return false;
+        }
+        if !payload_overrides("policy_id")
+            && !matches!(
+                item.get("policy_id"),
+                Some(AttributeValue::S(v)) if v == &req.policy.policy_id
+            )
+        {
+            return false;
+        }
+        if !payload_overrides("chunk_index")
+            && !matches!(
+                item.get("chunk_index"),
+                Some(AttributeValue::N(n)) if is_canonical_usize(n, idx)
+            )
+        {
+            return false;
+        }
+        if writes_body {
+            let Some(AttributeValue::S(body)) = item.get(&attrs.body_attr) else {
+                return false;
+            };
+            if body.trim().is_empty() {
+                return false;
+            }
+            if !payload_overrides("chunk_hash")
+                && !matches!(
+                    item.get("chunk_hash"),
+                    Some(AttributeValue::S(h)) if *h == diff::blake3_hex(body.as_bytes())
+                )
+            {
+                return false;
+            }
+        } else if !payload_overrides("chunk_hash")
+            && !matches!(item.get("chunk_hash"), Some(AttributeValue::S(h)) if !h.is_empty())
+        {
+            return false;
+        }
+        if let Some((vec_attr, dim)) = &attrs.vec_attr_dim
+            && !matches!(
+                item.get(vec_attr),
+                Some(AttributeValue::V(v)) if v.len() == *dim && v.iter().all(|x| x.is_finite())
+            )
+        {
+            return false;
+        }
+        let slot_src_hash = if !payload_overrides("source_chunk_hash") {
+            let Some(AttributeValue::S(h)) = item.get("source_chunk_hash") else {
+                return false;
+            };
+            h.as_str()
+        } else {
+            ""
+        };
+        source_hashes_by_slot[idx] = Some(slot_src_hash);
+    }
+
+    if !payload_overrides("source_chunk_hash") {
+        let mut slot_idx = 0usize;
+        for src in source_chunks {
+            let produces_chunks = !chunker::is_likely_binary(src.bytes)
+                && std::str::from_utf8(src.bytes).is_ok_and(|t| !t.trim().is_empty());
+            if !produces_chunks {
+                continue;
+            }
+            let mut matched = 0usize;
+            while slot_idx < expected_len
+                && source_hashes_by_slot[slot_idx] == Some(src.blake3_hex.as_str())
+            {
+                slot_idx += 1;
+                matched += 1;
+            }
+            if matched == 0 {
+                return false;
+            }
+        }
+        if slot_idx != expected_len {
+            return false;
+        }
+    }
+
+    true
 }
 
 type ExistingIndexMaps = (
     BTreeMap<String, ExistingItem>,
-    HashMap<String, Vec<CachedChunk>>,
     HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
 );
 
@@ -269,48 +436,37 @@ fn index_existing_items(
     vec_attr_dim: Option<&(String, usize)>,
 ) -> ExistingIndexMaps {
     let mut by_sk = BTreeMap::new();
-    let mut by_source_hash: HashMap<String, Vec<CachedChunk>> = HashMap::new();
-    let mut by_chunk_hash = HashMap::new();
+    let mut by_body: HashMap<Rc<String>, Option<Rc<Vec<f32>>>> = HashMap::new();
 
     for item in items {
         let Some(AttributeValue::S(sk)) = item.get(sk_attr) else {
             continue;
         };
         let sk = sk.clone();
-        let chunk_hash = match item.get("chunk_hash") {
-            Some(AttributeValue::S(h)) => Some(h.clone()),
-            _ => None,
-        };
-        let source_hash = match item.get("source_chunk_hash") {
-            Some(AttributeValue::S(h)) => Some(h.clone()),
-            _ => None,
-        };
         let existing = ExistingItem::new(item, body_attr, vec_attr_dim);
         if let Some(body) = &existing.body {
-            let chunk_hash =
-                Rc::new(chunk_hash.unwrap_or_else(|| diff::blake3_hex(body.as_bytes())));
             let emb = existing
                 .emb
                 .as_ref()
-                .filter(|v| vec_attr_dim.is_some_and(|(_, dim)| v.len() == *dim))
+                .filter(|v| {
+                    vec_attr_dim
+                        .is_some_and(|(_, dim)| v.len() == *dim && v.iter().all(|x| x.is_finite()))
+                })
                 .cloned();
-            if (vec_attr_dim.is_none() || emb.is_some())
-                && let Some(src_hash) = source_hash
-            {
-                by_source_hash
-                    .entry(src_hash)
-                    .or_default()
-                    .push(CachedChunk {
-                        chunk_hash: Rc::clone(&chunk_hash),
-                        body: Rc::clone(body),
-                        emb: emb.clone(),
-                    });
+            match by_body.entry(Rc::clone(body)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(emb);
+                }
+                Entry::Occupied(mut slot) => {
+                    if slot.get().is_none() && emb.is_some() {
+                        slot.insert(emb);
+                    }
+                }
             }
-            by_chunk_hash.entry(chunk_hash).or_insert(emb);
         }
         by_sk.insert(sk, existing);
     }
-    (by_sk, by_source_hash, by_chunk_hash)
+    (by_sk, by_body)
 }
 
 #[cfg(test)]
