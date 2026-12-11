@@ -229,14 +229,15 @@ fn authorize_traces_only_on_deny_and_reports_condition_explicit_and_implicit_den
         allow_stmt.conditions[0].result,
         ConditionOutcome::NotMatched
     );
-    // Denial CloudEvent includes the attached trace payload.
+    // Denial CloudEvent keeps its existing payload without attaching the raw trace.
     let ev_data = events
         .lock()
         .last()
         .expect("denial event emitted")
         .data
         .clone();
-    assert!(ev_data["trace"]["sources"].is_array());
+    assert_eq!(ev_data["reason"], json!("implicit_deny"));
+    assert!(ev_data.get("trace").is_none());
 
     // 3. Explicit deny path: names DenySecretPrefix and Identity source.
     let mut explicit_req = AuthzRequest::new(s3::GET_OBJECT, "arn:aws:s3:::data-bucket/secret/k");
@@ -724,6 +725,217 @@ async fn http_explain_hides_unreadable_policies_and_redacts_cross_account_condit
         assert!(src.get("statements").is_none());
     }
     assert!(!cross.to_string().contains("TopSecretRule"));
+
+    Ok(())
+}
+
+#[test]
+fn denial_cloudevent_sink_omits_trace_statements_and_same_account_values() -> Result<()> {
+    let tables = mem_tables();
+    let store = Arc::new(AuthzStore::new(tables, AuthzQuotas::default())?);
+    let root = ActorAuthority::root();
+    store.upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "acme".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+
+    let policy_json = json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "RequireCorporateIpAndTeamClaim",
+                "Effect": "Allow",
+                "Action": s3::GET_OBJECT,
+                "Resource": "arn:aws:s3:::corp-bucket/*",
+                "Condition": {
+                    "IpAddress": { "aws:SourceIp": "10.20.0.0/16" },
+                    "StringEquals": {
+                        "gamja:claim/department": "security-ops",
+                        "gamja:claim/token": "expected-bearer-token"
+                    }
+                }
+            },
+            {
+                "Sid": "ExplicitDenyRestrictedPrefix",
+                "Effect": "Deny",
+                "Action": s3::DELETE_OBJECT,
+                "Resource": "arn:aws:s3:::corp-bucket/restricted/*"
+            }
+        ]
+    })
+    .to_string();
+    store.upsert_policy(
+        &root,
+        UpsertPolicyInput {
+            namespace: "acme".into(),
+            name: "audit-sensitive".into(),
+            description: None,
+            policy_json,
+        },
+    )?;
+    store.upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "acme".into(),
+            name: "analyst".into(),
+            description: None,
+            trust_policy_json: trust_all(),
+            attached_policies: vec!["acme/audit-sensitive".into()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3_600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    let clock = Arc::new(MockClock::new(1_000_000));
+    let events: Arc<Mutex<Vec<CloudEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let denials = Arc::new(DenialEmitter::with_clock(
+        Duration::from_secs(60),
+        Some(Arc::new(move |ev| events_cb.lock().push(ev))),
+        clock.clone(),
+    ));
+    let authorizer = Authorizer::new(
+        store,
+        Arc::new(QuarantineSet::new()),
+        denials,
+        120_000,
+        1024 * 1024,
+    )
+    .with_clock(clock);
+
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::acme:assumed-role/analyst/sess-9".into(),
+        namespace: "acme".into(),
+        userid: "analyst:sess-9".into(),
+        role_name: Some("analyst".into()),
+        role_session_name: Some("sess-9".into()),
+        source_identity: None,
+        issuer: Some("https://idp.example.com".into()),
+        sub: Some("bob".into()),
+        aud: vec!["gamja".into()],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::from([
+            ("department".into(), vec!["finance-payroll".into()]),
+            ("token".into(), vec!["raw-secret-bearer-token".into()]),
+        ]),
+        auth_method: AuthMethod::SigV4,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })?;
+
+    let mut req = AuthzRequest::new(s3::GET_OBJECT, "arn:aws:s3:::corp-bucket/report.csv");
+    req.source_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4)));
+
+    let decision = authorizer.authorize(&principal, &req)?;
+    assert_eq!(decision.deny_kind(), Some(DenyKind::ImplicitDeny));
+    let internal_trace = decision
+        .trace()
+        .expect("internal deny result must retain EvalTrace");
+    let stmt = internal_trace.sources[0]
+        .statements
+        .iter()
+        .find(|s| s.sid.as_deref() == Some("RequireCorporateIpAndTeamClaim"))
+        .expect("internal trace retains evaluated statement");
+    assert!(stmt.conditions.iter().any(|c| {
+        c.key == "aws:SourceIp" && c.actual == Some(Redactable::SameAccount("10.20.3.4".into()))
+    }));
+    assert!(stmt.conditions.iter().any(|c| {
+        c.key == "gamja:claim/department"
+            && c.actual == Some(Redactable::SameAccount("finance-payroll".into()))
+    }));
+    assert!(
+        stmt.conditions
+            .iter()
+            .any(|c| { c.key == "gamja:claim/token" && c.actual == Some(Redactable::Redacted) })
+    );
+
+    let explicit_req = AuthzRequest::new(
+        s3::DELETE_OBJECT,
+        "arn:aws:s3:::corp-bucket/restricted/item",
+    );
+    let explicit_decision = authorizer.authorize(&principal, &explicit_req)?;
+    assert_eq!(explicit_decision.deny_kind(), Some(DenyKind::ExplicitDeny));
+    let explicit_trace = explicit_decision
+        .trace()
+        .expect("internal explicit deny must retain EvalTrace");
+    assert!(
+        explicit_trace.sources[0]
+            .statements
+            .iter()
+            .any(|s| s.sid.as_deref() == Some("ExplicitDenyRestrictedPrefix"))
+    );
+
+    let emitted = events.lock().clone();
+    assert_eq!(emitted.len(), 2);
+
+    let implicit_ev = &emitted[0];
+    assert_eq!(
+        implicit_ev.data,
+        json!({
+            "principal_arn": principal.arn(),
+            "namespace": "acme",
+            "role_name": "analyst",
+            "auth_method": "sigv4",
+            "action": s3::GET_OBJECT,
+            "resource": "arn:aws:s3:::corp-bucket/report.csv",
+            "reason": "implicit_deny",
+        })
+    );
+    let implicit_raw = serde_json::to_string(implicit_ev).unwrap();
+    for forbidden in [
+        "\"trace\"",
+        "RequireCorporateIpAndTeamClaim",
+        "audit-sensitive",
+        "10.20.3.4",
+        "finance-payroll",
+        "security-ops",
+        "expected-bearer-token",
+        "raw-secret-bearer-token",
+    ] {
+        assert!(
+            !implicit_raw.contains(forbidden),
+            "denial CloudEvent sink must not receive {forbidden}: {implicit_raw}"
+        );
+    }
+
+    let explicit_ev = &emitted[1];
+    assert_eq!(
+        explicit_ev.data,
+        json!({
+            "principal_arn": principal.arn(),
+            "namespace": "acme",
+            "role_name": "analyst",
+            "auth_method": "sigv4",
+            "action": s3::DELETE_OBJECT,
+            "resource": "arn:aws:s3:::corp-bucket/restricted/item",
+            "reason": "explicit_deny",
+        })
+    );
+    let explicit_raw = serde_json::to_string(explicit_ev).unwrap();
+    for forbidden in [
+        "\"trace\"",
+        "ExplicitDenyRestrictedPrefix",
+        "audit-sensitive",
+    ] {
+        assert!(
+            !explicit_raw.contains(forbidden),
+            "explicit denial CloudEvent sink must not receive {forbidden}: {explicit_raw}"
+        );
+    }
 
     Ok(())
 }

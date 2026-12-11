@@ -396,7 +396,6 @@ impl Recorder {
             return Some(idx);
         }
         if self.statement_count >= MAX_TRACE_ENTRIES {
-            self.truncated = true;
             return None;
         }
         let idx = self.sources.len();
@@ -409,6 +408,29 @@ impl Recorder {
         self.current_source = Some(idx);
         Some(idx)
     }
+
+    fn evict_one_non_deciding_statement(&mut self) -> bool {
+        for src_idx in (0..self.sources.len()).rev() {
+            if let Some(stmt_idx) = self.sources[src_idx]
+                .statements
+                .iter()
+                .rposition(|st| !(st.effect == Effect::Deny && st.outcome == StageOutcome::Denied))
+            {
+                self.sources[src_idx].statements.remove(stmt_idx);
+                self.statement_count -= 1;
+                if self.sources[src_idx].statements.is_empty() {
+                    self.sources.remove(src_idx);
+                    self.current_source = match self.current_source {
+                        Some(cur) if cur == src_idx => None,
+                        Some(cur) if cur > src_idx => Some(cur - 1),
+                        other => other,
+                    };
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl Tracer for Recorder {
@@ -420,7 +442,11 @@ impl Tracer for Recorder {
     }
 
     fn on_condition(&mut self, trace: ConditionTrace) {
-        if self.statement_count >= MAX_TRACE_ENTRIES {
+        // Keep conditions for the statement currently being evaluated even at the statement cap
+        // so a deciding explicit-deny statement beyond entry 2,000 retains its full condition trace.
+        // `record_statement` drains `pending_conditions` on every statement; the bound guards
+        // against unbounded growth if called directly without `record_statement`.
+        if self.pending_conditions.len() >= MAX_TRACE_ENTRIES {
             self.truncated = true;
             return;
         }
@@ -429,11 +455,16 @@ impl Tracer for Recorder {
 
     fn record_statement(&mut self, event: StatementTraceEvent<'_>) {
         let conditions = std::mem::take(&mut self.pending_conditions);
+        let is_deciding_explicit_deny =
+            event.effect == Effect::Deny && event.outcome == StageOutcome::Denied;
         if self.statement_count >= MAX_TRACE_ENTRIES {
             self.truncated = true;
-            return;
+            if !is_deciding_explicit_deny || !self.evict_one_non_deciding_statement() {
+                return;
+            }
         }
         let Some(idx) = self.ensure_source(event.source, event.policy_arn) else {
+            self.truncated = true;
             return;
         };
         self.sources[idx].statements.push(StatementTrace {

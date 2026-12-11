@@ -555,6 +555,155 @@ fn recorder_enforces_2000_statement_hard_cap_and_sets_truncated() {
 }
 
 #[test]
+fn recorder_preserves_deciding_explicit_deny_after_2000_non_matching_statements() {
+    let mut non_matching_deny_docs = Vec::new();
+    for idx in 0..20usize {
+        let stmts: Vec<String> = (0..100usize)
+            .map(|j| {
+                format!(
+                    r#"{{"Sid":"NoMatchDeny_{idx}_{j}","Effect":"Deny","Action":"{}","Resource":"arn:aws:s3:::unrelated-{idx}-{j}/*"}}"#,
+                    s3::GET_OBJECT
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{}]}}"#,
+            stmts.join(",")
+        );
+        non_matching_deny_docs.push(doc(
+            &Arn::iam_policy("acme", &format!("deny-filler-{idx}")).to_gamja_arn(),
+            "acme",
+            PolicyKind::Managed,
+            &json,
+        ));
+    }
+
+    let deciding_arn = Arn::iam_policy("acme", "late-explicit-deny").to_gamja_arn();
+    let deciding_doc = doc(
+        &deciding_arn,
+        "acme",
+        PolicyKind::Managed,
+        &format!(
+            r#"{{
+                "Version": "2012-10-17",
+                "Statement": [{{
+                    "Sid": "LateExplicitDeny",
+                    "Effect": "Deny",
+                    "Action": "{}",
+                    "Resource": "arn:aws:s3:::target/*",
+                    "Condition": {{
+                        "StringEquals": {{ "aws:PrincipalTag/env": "prod" }}
+                    }}
+                }}]
+            }}"#,
+            s3::GET_OBJECT
+        ),
+    );
+    let mut identity_docs = non_matching_deny_docs.clone();
+    identity_docs.push(deciding_doc);
+
+    let set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs,
+        ..Default::default()
+    })
+    .unwrap();
+    let p = role_principal(
+        "acme",
+        "bulk",
+        BTreeMap::from([("env".into(), "prod".into())]),
+    );
+    let ctx = RequestContext::new(
+        &p,
+        s3::GET_OBJECT,
+        "arn:aws:s3:::target/secret",
+        1_700_000_000,
+    );
+
+    let mut rec = Recorder::new();
+    let decision = evaluate(&set, &ctx, &mut rec);
+    assert_eq!(decision, Decision::Deny(DenyReason::EXPLICIT_DENY));
+    let trace = rec.into_eval_trace(decision);
+    assert!(trace.truncated);
+    assert_eq!(trace.deciding_stage, EvalStage::ExplicitDeny);
+    assert_eq!(
+        trace
+            .sources
+            .iter()
+            .map(|s| s.statements.len())
+            .sum::<usize>(),
+        MAX_TRACE_ENTRIES
+    );
+
+    let src = trace
+        .sources
+        .iter()
+        .find(|s| s.source == PolicySource::Identity && s.policy_arn == deciding_arn)
+        .expect("deciding explicit-deny source must be preserved within cap");
+    let stmt = src
+        .statements
+        .iter()
+        .find(|st| st.sid.as_deref() == Some("LateExplicitDeny"))
+        .expect("deciding explicit-deny statement must be preserved within cap");
+    assert_eq!(stmt.effect, Effect::Deny);
+    assert_eq!(stmt.outcome, StageOutcome::Denied);
+    assert!(stmt.action_match && stmt.resource_match);
+    assert_eq!(stmt.conditions.len(), 1);
+    assert_eq!(stmt.conditions[0].key, "aws:PrincipalTag/env");
+    assert_eq!(stmt.conditions[0].result, ConditionOutcome::Matched);
+
+    // Also verify when the deciding explicit deny lives in a later source (resource policy)
+    // after 2,000 non-matching identity deny statements.
+    let res_arn = "arn:gamja:s3:::target";
+    let res_deny_doc = doc(
+        res_arn,
+        "acme",
+        PolicyKind::Resource,
+        &format!(
+            r#"{{
+                "Version": "2012-10-17",
+                "Statement": [{{
+                    "Sid": "LateResourceDeny",
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": "{}",
+                    "Resource": "arn:aws:s3:::target/*"
+                }}]
+            }}"#,
+            s3::GET_OBJECT
+        ),
+    );
+    let set_res = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: non_matching_deny_docs,
+        resource_policy: Some(res_deny_doc),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut rec_res = Recorder::new();
+    let d_res = evaluate(&set_res, &ctx, &mut rec_res);
+    assert_eq!(d_res, Decision::Deny(DenyReason::EXPLICIT_DENY));
+    let trace_res = rec_res.into_eval_trace(d_res);
+    assert!(trace_res.truncated);
+    assert_eq!(
+        trace_res
+            .sources
+            .iter()
+            .map(|s| s.statements.len())
+            .sum::<usize>(),
+        MAX_TRACE_ENTRIES
+    );
+    let res_src = trace_res
+        .sources
+        .iter()
+        .find(|s| s.source == PolicySource::Resource && s.policy_arn == res_arn)
+        .expect("resource-policy explicit-deny source must be preserved within cap");
+    assert!(res_src.statements.iter().any(|st| {
+        st.sid.as_deref() == Some("LateResourceDeny")
+            && st.effect == Effect::Deny
+            && st.outcome == StageOutcome::Denied
+    }));
+}
+
+#[test]
 fn differential_no_trace_matches_recorder_across_full_fixture_corpus() {
     let p_acme = role_principal(
         "acme",
@@ -769,6 +918,169 @@ fn differential_no_trace_matches_recorder_across_full_fixture_corpus() {
         assert_eq!(d_fast, d_rec);
         assert_eq!(rec.into_eval_trace(d_rec).decision, d_fast);
     }
+
+    // Run the full existing evaluator corpus (unresolved vars, traversal, action/service aliases,
+    // boundaries, trust policies, peer policies, elasticache/kvstore) through both NoTrace and
+    // Recorder and assert each path preserves the expected decision.
+    super::tests::run_existing_evaluator_corpus_both_tracers();
+
+    // Explicit expected-decision checks for unresolved-variable conditions (Allow fails closed,
+    // Deny matches fail-closed) and action aliases under both NoTrace and Recorder.
+    let assert_both = |set: &EffectiveSet, ctx: &RequestContext<'_>, expected: Decision| {
+        let d_fast = evaluate(set, ctx, &mut NoTrace);
+        let mut rec = Recorder::new();
+        let d_rec = evaluate(set, ctx, &mut rec);
+        assert_eq!(d_fast, expected, "NoTrace mismatch for {}", ctx.action);
+        assert_eq!(d_rec, expected, "Recorder mismatch for {}", ctx.action);
+        assert_eq!(rec.into_eval_trace(d_rec).decision, expected);
+    };
+
+    let unresolved_cond_allow = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "arn:gamja:iam::acme:policy/unresolved-cond-allow",
+            "acme",
+            PolicyKind::Managed,
+            &format!(
+                r#"{{
+                    "Version": "2012-10-17",
+                    "Statement": [{{
+                        "Sid": "CondVarAllow",
+                        "Effect": "Allow",
+                        "Action": "{}",
+                        "Resource": "arn:aws:s3:::shared/*",
+                        "Condition": {{
+                            "StringEquals": {{ "aws:PrincipalTag/env": "${{aws:PrincipalTag/missing}}" }}
+                        }}
+                    }}]
+                }}"#,
+                s3::GET_OBJECT
+            ),
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+    let unresolved_cond_deny = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "arn:gamja:iam::acme:policy/unresolved-cond-deny",
+            "acme",
+            PolicyKind::Managed,
+            &format!(
+                r#"{{
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {{
+                            "Sid": "BroadAllow",
+                            "Effect": "Allow",
+                            "Action": "{}",
+                            "Resource": "arn:aws:s3:::shared/*"
+                        }},
+                        {{
+                            "Sid": "CondVarDeny",
+                            "Effect": "Deny",
+                            "Action": "{}",
+                            "Resource": "arn:aws:s3:::shared/*",
+                            "Condition": {{
+                                "StringEquals": {{ "aws:PrincipalTag/env": "${{aws:PrincipalTag/missing}}" }}
+                            }}
+                        }}
+                    ]
+                }}"#,
+                s3::GET_OBJECT,
+                s3::GET_OBJECT
+            ),
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+    let s3_ctx = RequestContext::new(
+        &p_acme,
+        s3::GET_OBJECT,
+        "arn:aws:s3:::shared/item",
+        1_750_000_000,
+    );
+    assert_both(
+        &unresolved_cond_allow,
+        &s3_ctx,
+        Decision::Deny(DenyReason::IMPLICIT_DENY),
+    );
+    assert_both(
+        &unresolved_cond_deny,
+        &s3_ctx,
+        Decision::Deny(DenyReason::EXPLICIT_DENY),
+    );
+
+    let alias_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "arn:gamja:iam::acme:policy/alias-eval",
+            "acme",
+            PolicyKind::Managed,
+            r#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Sid": "AllowEcrPull",
+                        "Effect": "Allow",
+                        "Action": "registry:Pull",
+                        "Resource": "arn:aws:ecr:us-east-1:acme:repository/app"
+                    },
+                    {
+                        "Sid": "AllowKvstoreConnect",
+                        "Effect": "Allow",
+                        "Action": ["elasticache:Connect", "elasticache:Describe*"],
+                        "Resource": "arn:aws:elasticache:us-east-1:acme:cluster:prod"
+                    },
+                    {
+                        "Sid": "DenyKvstoreDelete",
+                        "Effect": "Deny",
+                        "Action": "kvstore:DeleteCluster",
+                        "Resource": "arn:gamja:kvstore:us-east-1:acme:cluster:prod"
+                    }
+                ]
+            }"#,
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_both(
+        &alias_set,
+        &RequestContext::new(
+            &p_acme,
+            "registry:Pull",
+            "arn:gamja:registry:us-east-1:acme:repository/app",
+            1_750_000_000,
+        ),
+        Decision::Allow,
+    );
+    assert_both(
+        &alias_set,
+        &RequestContext::new(
+            &p_acme,
+            "kvstore:Connect",
+            "arn:gamja:kvstore:us-east-1:acme:cluster:prod",
+            1_750_000_000,
+        ),
+        Decision::Allow,
+    );
+    assert_both(
+        &alias_set,
+        &RequestContext::new(
+            &p_acme,
+            "kvstore:DescribeClusters",
+            "arn:gamja:kvstore:us-east-1:acme:cluster:prod",
+            1_750_000_000,
+        ),
+        Decision::Allow,
+    );
+    assert_both(
+        &alias_set,
+        &RequestContext::new(
+            &p_acme,
+            "elasticache:DeleteCluster",
+            "arn:aws:elasticache:us-east-1:acme:cluster:prod",
+            1_750_000_000,
+        ),
+        Decision::Deny(DenyReason::EXPLICIT_DENY),
+    );
 }
 
 #[test]

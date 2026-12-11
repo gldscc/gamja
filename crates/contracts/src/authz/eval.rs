@@ -126,17 +126,26 @@ pub fn evaluate<T: Tracer>(
                 &indexed.doc.authoring_namespace,
                 &action_lower,
                 req,
-                &mut boundary_cache,
+                if T::ENABLED {
+                    Some(&mut boundary_cache)
+                } else {
+                    None
+                },
                 tracer,
             ) {
                 has_allow = true;
+                if !T::ENABLED {
+                    break;
+                }
             } else {
                 blocked_by_authoring_boundary = true;
             }
         }
     }
 
-    if let Some(ref res_doc) = effective.resource_policy {
+    if (T::ENABLED || !has_allow)
+        && let Some(ref res_doc) = effective.resource_policy
+    {
         let scope = MatchScope {
             effect: Effect::Allow,
             source: PolicySource::Resource,
@@ -148,7 +157,11 @@ pub fn evaluate<T: Tracer>(
                 &res_doc.doc.authoring_namespace,
                 &action_lower,
                 req,
-                &mut boundary_cache,
+                if T::ENABLED {
+                    Some(&mut boundary_cache)
+                } else {
+                    None
+                },
                 tracer,
             ) {
                 has_allow = true;
@@ -213,18 +226,21 @@ pub fn evaluate<T: Tracer>(
     Decision::Allow
 }
 
+#[inline]
 fn check_authoring_boundary<'a, T: Tracer>(
     effective: &'a EffectiveSet,
     namespace: &'a str,
     action_lower: &str,
     req: &RequestContext<'_>,
-    cache: &mut Vec<(&'a str, bool)>,
+    cache: Option<&mut Vec<(&'a str, bool)>>,
     tracer: &mut T,
 ) -> bool {
     let Some(boundary) = effective.namespace_boundaries.get(namespace) else {
         return true;
     };
-    if let Some(&(_, allowed)) = cache.iter().find(|&&(ns, _)| ns == namespace) {
+    if let Some(ref entries) = cache
+        && let Some(&(_, allowed)) = entries.iter().find(|&&(ns, _)| ns == namespace)
+    {
         return allowed;
     }
     let scope = MatchScope {
@@ -240,7 +256,9 @@ fn check_authoring_boundary<'a, T: Tracer>(
             namespace,
         );
     }
-    cache.push((namespace, allowed));
+    if let Some(entries) = cache {
+        entries.push((namespace, allowed));
+    }
     allowed
 }
 
@@ -298,6 +316,7 @@ pub fn evaluate_trust_policy<T: Tracer>(
     Decision::Deny(DenyReason::IMPLICIT_DENY)
 }
 
+#[inline]
 fn find_matching_statement<'a, T: Tracer>(
     indexed: &'a IndexedDoc,
     action_lower: &str,
@@ -334,6 +353,7 @@ fn find_matching_statement<'a, T: Tracer>(
     None
 }
 
+#[inline]
 fn evaluate_statement<T: Tracer>(
     stmt: &CompiledStatement,
     action_lower: &str,

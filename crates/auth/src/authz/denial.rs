@@ -1,7 +1,7 @@
 //! Rate-limited `io.gamja.authz.denied` `CloudEvent` emission backed by `ShardedTtlClockCache`.
 
 use contracts::{
-    authz::{DenyKind, DenyReason, EvalTrace, Principal},
+    authz::{DenyKind, DenyReason, Principal},
     events::{CloudEvent, EventSeverity},
 };
 use model::{
@@ -41,8 +41,6 @@ struct AuthzDeniedData<'a> {
     action: &'a str,
     resource: &'a str,
     reason: DenyKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trace: Option<&'a EvalTrace>,
 }
 
 /// Rate-limited emitter for `io.gamja.authz.denied` audit CloudEvents.
@@ -93,7 +91,6 @@ impl DenialEmitter {
             action,
             resource,
             reason: reason.kind,
-            trace: reason.trace(),
         };
         let event_id = format!("authz-deny-{now_ms}-{seq}");
         if let Ok(event) = CloudEvent::from_typed(
