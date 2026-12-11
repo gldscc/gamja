@@ -590,6 +590,7 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
             retry_count: 3,
             failed_at_ms: SAMPLE_TS_MS - 5_000,
         }],
+        dlq_next_cursor: None,
     };
     let replay = AutoRagReplayReply {
         policy_id: "kb-docs-sync".to_owned(),

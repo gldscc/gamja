@@ -30,7 +30,7 @@ use crate::catalog::Catalog;
 use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
     ObjectService,
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply},
+    auto_rag::{AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply},
     replication::ReplicaGroupId,
     table::{
         AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
@@ -248,8 +248,13 @@ impl TableRuntime {
         self.auto_rag.list_policies_masked()
     }
 
-    pub fn list_auto_rag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        self.auto_rag.list_dlq(policy_id)
+    pub fn list_auto_rag_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
+        self.auto_rag.list_dlq(policy_id, limit, after)
     }
 
     pub fn auto_rag_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {

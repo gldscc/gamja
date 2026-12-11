@@ -9,9 +9,11 @@ use crate::{
             IndexObjectRequest, NoopEmbedder, PolicyRevisionSuperseded,
         },
         store::{
-            dlq_key, dlq_policy_prefix, encode_policy_inline, encode_stats_inline,
-            encode_tagged_dlq, encode_tagged_index, idx_key, idx_policy_prefix, load_idx_snap,
-            load_policy_snap, load_stats_snap, policy_key, read_tagged_dlq_snap, stats_key,
+            dlq_identity, dlq_key, dlq_policy_prefix, dlq_prefix, encode_policy_inline,
+            encode_stats_inline, encode_tagged_dlq, encode_tagged_index, idx_key,
+            idx_policy_prefix, list_dlq_page, list_policy_dlq_page, load_idx_snap,
+            load_policy_snap, load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap,
+            stats_key, validate_dlq_entry_key,
         },
     },
     engine::{
@@ -21,8 +23,9 @@ use crate::{
     },
 };
 use contracts::auto_rag::{
-    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
-    AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
+    AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
+    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE,
+    DocChunkIndexRecord,
     codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
 };
 #[cfg(test)]
@@ -195,32 +198,54 @@ impl AutoRagWorker {
         load_stats_snap(&snap, policy_id)
     }
 
-    /// List pending [`AutoRagDlqEntry`] items under `\x82rag_dlq/`.
-    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+    /// List one page of pending DLQ summaries in key order.
+    pub fn list_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
         let snap = self.engine.store().snapshot()?;
-        let slab = self.engine.slab_port().as_ref();
-        let prefix = match policy_id {
-            Some(pid) => dlq_policy_prefix(pid),
-            None => AUTO_RAG_DLQ_PREFIX.to_vec(),
-        };
-        let mut entries = Vec::new();
-        scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            let rec = read_tagged_dlq_snap(slab, v)?;
-            entries.push(rec.entry);
-            Ok(true)
-        })?;
-        Ok(entries)
+        list_dlq_page(
+            &snap,
+            self.engine.slab_port().as_ref(),
+            policy_id,
+            limit,
+            after,
+        )
     }
 
-    /// Fetch masked policy, cumulative stats, and pending DLQ entries for `policy_id`.
+    /// Read policy resources and a DLQ page from the same storage snapshot.
+    pub fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        list_policy_dlq_page(
+            &self.engine.store().snapshot()?,
+            self.engine.slab_port().as_ref(),
+            policy_id,
+            limit,
+            after,
+        )
+    }
+
+    /// Find the next policy with pending DLQ entries in key order.
+    pub fn next_dlq_policy(&self, after_policy: Option<&str>) -> Result<Option<String>> {
+        next_dlq_policy(&self.engine.store().snapshot()?, after_policy)
+    }
+
+    /// Fetch masked policy, cumulative stats, and the first page of pending DLQ entries.
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
         let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
         let stats = self.stats(policy_id)?;
-        let dlq_entries = self.list_dlq(Some(policy_id))?;
+        let page = self.list_dlq(Some(policy_id), DLQ_PAGE_SIZE, None)?;
         Ok(AutoRagStatusReply {
             policy: policy.masked(),
             stats,
-            dlq_entries,
+            dlq_entries: page.entries,
+            dlq_next_cursor: page.next_cursor,
         })
     }
 
@@ -315,65 +340,76 @@ impl AutoRagWorker {
         }
         io::with_class(io::Class::Background, || {
             let _guard = self.worker_lock.lock();
-            let snap = self.engine.store().snapshot()?;
-            let prefix = match policy_id {
-                Some(pid) => dlq_policy_prefix(pid),
-                None => AUTO_RAG_DLQ_PREFIX.to_vec(),
-            };
-            let mut pending: Vec<(Vec<u8>, AutoRagDlqRecord)> = Vec::new();
-            let slab = self.engine.slab_port().as_ref();
-            scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
-                if pending.len() >= limit {
-                    return Ok(false);
-                }
-                let rec = read_tagged_dlq_snap(slab, v)?;
-                if entry_id.is_none_or(|wanted| rec.entry.entry_id == wanted) {
-                    pending.push((k.to_vec(), rec));
-                }
-                Ok(true)
-            })?;
-            drop(snap);
-
-            if entry_id.is_some() && pending.is_empty() {
-                return Err(Error::NotFound);
-            }
-
             let mut report = ReplayDlqReport::default();
-            for (dlq_key, mut rec) in pending {
-                report.attempted += 1;
-                let Some(policy) = self.get_policy(&rec.entry.policy_id)? else {
-                    report.still_failing += 1;
-                    continue;
+            if let (Some(policy), Some(entry)) = (policy_id, entry_id) {
+                let key = dlq_key(policy, entry);
+                let raw = self
+                    .engine
+                    .store()
+                    .snapshot()?
+                    .get(&key)?
+                    .ok_or(Error::NotFound)?;
+                self.replay_record(&key, &raw, &mut report)?;
+                return Ok(report);
+            }
+            let prefix = dlq_prefix(policy_id);
+            let mut after = None;
+            while report.attempted < limit {
+                let count = if entry_id.is_some() {
+                    DLQ_PAGE_SIZE
+                } else {
+                    DLQ_PAGE_SIZE.min(limit - report.attempted)
                 };
-                match self.execute_policy_event(&policy, &rec.event) {
-                    Ok(success) => {
-                        report.recovered += 1;
-                        self.commit_success_and_clear_dlq(
-                            &policy,
-                            &rec.event,
-                            &success,
-                            Some(&dlq_key),
-                        )?;
-                    }
-                    Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
-                    Err(err) => {
-                        report.still_failing += 1;
-                        rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
-                        rec.entry.error = bound_dlq_error(&err.to_string());
-                        rec.entry.failed_at_ms = now_ms();
-                        let payload = encode_tagged_dlq(&rec)?;
-                        self.commit_dlq_failure(
-                            &rec.entry.policy_id,
-                            &dlq_key,
-                            payload,
-                            &rec.entry.error,
-                            false,
-                        )?;
+                let page = self.engine.store().snapshot()?.scan_prefix(
+                    &prefix,
+                    after.as_deref(),
+                    count,
+                )?;
+                for (key, raw) in &page.entries {
+                    if entry_id.is_none() || entry_id == Some(dlq_identity(key)?.1) {
+                        self.replay_record(key, raw, &mut report)?;
+                        if report.attempted == limit {
+                            break;
+                        }
                     }
                 }
+                after = page.next_cursor.clone();
+                if after.is_none() {
+                    break;
+                }
+            }
+            if entry_id.is_some() && report.attempted == 0 {
+                return Err(Error::NotFound);
             }
             Ok(report)
         })
+    }
+
+    fn replay_record(&self, key: &[u8], raw: &[u8], report: &mut ReplayDlqReport) -> Result<()> {
+        let (policy_id, _) = dlq_identity(key)?;
+        report.attempted += 1;
+        let Some(policy) = self.get_policy(policy_id)? else {
+            report.still_failing += 1;
+            return Ok(());
+        };
+        let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
+        validate_dlq_entry_key(key, &rec.entry)?;
+        match self.execute_policy_event(&policy, &rec.event) {
+            Ok(success) => {
+                self.commit_success_and_clear_dlq(&policy, &rec.event, &success, Some(key))?;
+                report.recovered += 1;
+            }
+            Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
+            Err(err) => {
+                rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
+                rec.entry.error = bound_dlq_error(&err.to_string());
+                rec.entry.failed_at_ms = now_ms();
+                let payload = encode_tagged_dlq(&rec)?;
+                self.commit_dlq_failure(policy_id, key, payload, &rec.entry.error, false)?;
+                report.still_failing += 1;
+            }
+        }
+        Ok(())
     }
 
     fn apply_event_to_policy(

@@ -303,6 +303,7 @@ export interface AutoRagStatusReply {
   policy: AutoRagPolicy;
   stats: AutoRagStats;
   dlq_entries: AutoRagDlqEntry[];
+  dlq_next_cursor?: string;
 }
 
 export interface CreateAutoRagPolicyRequest {

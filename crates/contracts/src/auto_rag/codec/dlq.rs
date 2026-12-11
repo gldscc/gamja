@@ -23,6 +23,7 @@ use model::{
 pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = &Magic::AutoRagDlqEntry.as_8();
 /// Sealed frame magic for [`AutoRagDlqRecord`] entries persisted under `\x82rag_dlq/`.
 pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = &Magic::AutoRagDlqRecord.as_8();
+const RECORD_LABEL: &str = "auto_rag dlq record";
 
 /// Combined dead-letter queue record persisted under `\x82rag_dlq/`, pairing the
 /// operator-visible [`AutoRagDlqEntry`] with the replayable [`AutoRagObjectEvent`].
@@ -296,15 +297,34 @@ pub fn encode_dlq_record_with_prefix(record: &AutoRagDlqRecord, prefix: &[u8]) -
     )
 }
 
-/// Decode a BLAKE3-sealed binary [`AutoRagDlqRecord`] frame. Rejects legacy JSON fail-closed.
-pub fn decode_dlq_record(bytes: &[u8]) -> Result<AutoRagDlqRecord> {
-    let mut r = open_sealed_frame(
+fn open_dlq_record(bytes: &[u8]) -> Result<BinaryReader<'_>> {
+    open_sealed_frame(
         bytes,
         AUTO_RAG_DLQ_RECORD_MAGIC,
         CODEC_VERSION,
         ENDIAN,
-        "auto_rag dlq record",
-    )?;
+        RECORD_LABEL,
+    )
+}
+
+/// Read the summary without decoding the event. A complete frame is seal-verified.
+/// A partial frame must come from an independently verified first extent.
+pub fn project_dlq_record_entry(bytes: &[u8], complete: bool) -> Result<AutoRagDlqEntry> {
+    let mut reader = if complete {
+        open_dlq_record(bytes)?
+    } else {
+        let mut reader = BinaryReader::new(bytes, RECORD_LABEL);
+        if reader.read_header(AUTO_RAG_DLQ_RECORD_MAGIC, ENDIAN)? != CODEC_VERSION {
+            return Err(Error::corruption("unsupported Auto-RAG DLQ record version"));
+        }
+        reader
+    };
+    read_dlq_entry_body(&mut reader)
+}
+
+/// Decode a BLAKE3-sealed binary [`AutoRagDlqRecord`] frame. Rejects legacy JSON fail-closed.
+pub fn decode_dlq_record(bytes: &[u8]) -> Result<AutoRagDlqRecord> {
+    let mut r = open_dlq_record(bytes)?;
     let entry = read_dlq_entry_body(&mut r)?;
     let event = read_object_event_body(&mut r)?;
     r.finish()?;

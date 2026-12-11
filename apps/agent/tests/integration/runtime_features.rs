@@ -7,7 +7,7 @@ use contracts::{
     ObjectService,
     agent::{AgentAdmin, MaintenanceKind},
     auto_rag::{
-        CreateAutoRagPolicyReq,
+        CreateAutoRagPolicyReq, DLQ_PAGE_SIZE,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -949,9 +949,11 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         Some("vf"),
     )?;
     assert!(wait_for(5, || rt
-        .list_auto_rag_dlq(Some("hybrid"))
-        .is_ok_and(|d| !d.is_empty())));
-    let dlq = rt.list_auto_rag_dlq(Some("hybrid"))?;
+        .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)
+        .is_ok_and(|page| !page.entries.is_empty())));
+    let dlq = rt
+        .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)?
+        .entries;
     assert!(
         dlq.len() == 1
             && dlq[0].object_key == "guides/fail.md"
@@ -961,7 +963,10 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     let rep = rt.replay_auto_rag_dlq(Some("hybrid"), 16)?;
     assert!(
         (rep.attempted, rep.recovered, rep.still_failing) == (1, 1, 0)
-            && rt.list_auto_rag_dlq(Some("hybrid"))?.is_empty()
+            && rt
+                .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)?
+                .entries
+                .is_empty()
     );
 
     stop.store(true, Ordering::Relaxed);
@@ -1075,12 +1080,14 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         dataset_hint_id: Some(ds.0),
     })?;
     assert!(wait_for(5, || rt
-        .list_auto_rag_dlq(Some("console-dlq-1"))
-        .is_ok_and(|d| d.len() == 1)));
-    let dlq_via_rpc = match rag_rpc.call(&AutoRagRpcReq::ListDlq {
-        policy_id: Some("console-dlq-1".into()),
+        .list_auto_rag_dlq(Some("console-dlq-1"), DLQ_PAGE_SIZE, None)
+        .is_ok_and(|page| page.entries.len() == 1)));
+    let dlq_via_rpc = match rag_rpc.call(&AutoRagRpcReq::ListPolicyDlq {
+        policy_id: "console-dlq-1".into(),
+        limit: None,
+        after: None,
     })? {
-        AutoRagRpcResp::Dlq(d) => d,
+        AutoRagRpcResp::PolicyDlq(reply) => reply.page.entries,
         other => panic!("unexpected autorag reply: {other:?}"),
     };
     assert_eq!(dlq_via_rpc.len(), 1);

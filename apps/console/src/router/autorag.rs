@@ -4,7 +4,7 @@
 use super::{
     AdminRouterState,
     catalog_codec::{
-        ReplayAutoRagDlqBody, parse_delete_policy_id, parse_dlq_get_policy_id,
+        ReplayAutoRagDlqBody, parse_delete_policy_id, parse_dlq_get_policy_id, parse_dlq_limit,
         parse_dlq_replay_policy_id,
     },
     codec::{parse_optional_json, parse_query, query_param, to_val},
@@ -35,17 +35,22 @@ impl AdminRouterState {
             (true, false, "/console/api/admin/autorag/dlq") => {
                 let params = parse_query(query);
                 let policy_id = query_param(&params, "policy_id");
-                let entries = autorag.list_dlq(policy_id)?;
-                Ok(serde_json::json!({ "entries": entries }))
+                let limit = parse_dlq_limit(&params)?;
+                let after = query_param(&params, "after");
+                to_val(autorag.list_dlq(policy_id, limit, after)?)
             }
             (true, false, p)
                 if p.starts_with("/console/api/admin/autorag/") && p.ends_with("/dlq") =>
             {
                 let policy_id = parse_dlq_get_policy_id(p, "/console/api/admin/autorag/")?;
-                let status = autorag.get_status(&policy_id)?;
+                let params = parse_query(query);
+                let limit = parse_dlq_limit(&params)?;
+                let after = query_param(&params, "after");
+                let page = autorag.list_dlq(Some(&policy_id), limit, after)?;
                 Ok(serde_json::json!({
                     "policy_id": policy_id,
-                    "entries": status.dlq_entries,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             (true, false, p) if p.starts_with("/console/api/admin/autorag/") => {

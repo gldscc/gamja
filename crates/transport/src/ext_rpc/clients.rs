@@ -7,7 +7,7 @@ use super::{
 use crate::client::Connection;
 use contracts::{
     auto_rag::{
-        AutoRagStatusReply,
+        AutoRagDlqPage, AutoRagStatusReply, DLQ_PAGE_SIZE,
         rpc::{
             AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
             MAX_AUTORAG_STATUS_BATCH, decode_autorag_rpc_resp, encode_autorag_rpc_req,
@@ -250,7 +250,7 @@ impl AutoRagClient {
             AutoRagRpcReq::GetStatuses { policy_ids } => {
                 self.get_statuses(policy_ids).map(AutoRagRpcResp::Statuses)
             }
-            AutoRagRpcReq::ListDlq { policy_id: None } => {
+            AutoRagRpcReq::ListAllDlq { limit, .. } => {
                 let pages = fanout_binary_call(
                     &self.target,
                     PATH_AUTORAG_READ,
@@ -258,18 +258,31 @@ impl AutoRagClient {
                     encode_autorag_rpc_req,
                     decode_autorag_rpc_resp,
                 )?;
-                let mut by_id = BTreeMap::new();
+                let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
+                let mut by_cursor = BTreeMap::new();
+                let mut has_more = false;
                 for page in pages {
-                    match page {
-                        AutoRagRpcResp::Dlq(items) => {
-                            for item in items {
-                                by_id.entry(item.entry_id.clone()).or_insert(item);
-                            }
+                    let AutoRagRpcResp::Dlq(page) = page else {
+                        return Err(unexpected_rpc_reply("Dlq"));
+                    };
+                    has_more |= page.next_cursor.is_some();
+                    for item in page.entries {
+                        by_cursor.entry(item.cursor()).or_insert(item);
+                        if by_cursor.len() > limit {
+                            by_cursor.pop_last();
+                            has_more = true;
                         }
-                        _ => return Err(unexpected_rpc_reply("Dlq")),
                     }
                 }
-                Ok(AutoRagRpcResp::Dlq(by_id.into_values().collect()))
+                // Every group resumes after the last entry emitted by the merged page.
+                let next_cursor = by_cursor
+                    .last_key_value()
+                    .filter(|_| has_more)
+                    .map(|(key, _)| key.clone());
+                Ok(AutoRagRpcResp::Dlq(AutoRagDlqPage {
+                    entries: by_cursor.into_values().collect(),
+                    next_cursor,
+                }))
             }
             AutoRagRpcReq::QueueStats => {
                 let pages = fanout_binary_call(
@@ -428,10 +441,9 @@ fn autorag_policy_key(policy_id: &str) -> Vec<u8> {
 
 fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
     match req {
-        AutoRagRpcReq::GetStatus { policy_id }
-        | AutoRagRpcReq::ListDlq {
-            policy_id: Some(policy_id),
-        } => (PATH_AUTORAG_READ, autorag_policy_key(policy_id)),
+        AutoRagRpcReq::GetStatus { policy_id } | AutoRagRpcReq::ListPolicyDlq { policy_id, .. } => {
+            (PATH_AUTORAG_READ, autorag_policy_key(policy_id))
+        }
         AutoRagRpcReq::UpsertPolicy(p) => (PATH_AUTORAG_ADMIN, autorag_policy_key(&p.policy_id)),
         AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
             (PATH_AUTORAG_ADMIN, autorag_policy_key(&policy.policy_id))
@@ -460,7 +472,7 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
         }
         AutoRagRpcReq::ListPolicies
         | AutoRagRpcReq::GetStatuses { .. }
-        | AutoRagRpcReq::ListDlq { policy_id: None }
+        | AutoRagRpcReq::ListAllDlq { .. }
         | AutoRagRpcReq::QueueStats => (PATH_AUTORAG_READ, Vec::new()),
         AutoRagRpcReq::ReplayDlq {
             policy_id: None, ..

@@ -2,7 +2,7 @@ use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::T
 use arc_swap::ArcSwapOption;
 use contracts::{
     auto_rag::{
-        AutoRagPolicy, AutoRagStatusReply,
+        AutoRagPolicy, AutoRagStatusReply, DLQ_PAGE_SIZE,
         rpc::{
             AutoRagDlqReplayReport, AutoRagQueueStats as WireQueueStats, AutoRagRpcReq,
             AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
@@ -290,18 +290,28 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     authority.auto_rag().status(id)
                 })
             }
-            AutoRagRpcReq::ListDlq { policy_id } => {
-                if let Some(pid) = policy_id.as_deref() {
-                    validate_policy_id(pid)?;
-                }
+            AutoRagRpcReq::ListAllDlq { limit, after } => {
                 let authority = self.authority_engine()?;
-                let mut entries = authority.auto_rag().list_dlq(policy_id.as_deref())?;
-                entries.sort_unstable_by(|a, b| {
-                    a.policy_id
-                        .cmp(&b.policy_id)
-                        .then_with(|| a.entry_id.cmp(&b.entry_id))
-                });
-                Ok(AutoRagRpcResp::Dlq(entries))
+                let page = authority.auto_rag().list_dlq(
+                    None,
+                    limit.unwrap_or(DLQ_PAGE_SIZE),
+                    after.as_deref(),
+                )?;
+                Ok(AutoRagRpcResp::Dlq(page))
+            }
+            AutoRagRpcReq::ListPolicyDlq {
+                policy_id,
+                limit,
+                after,
+            } => {
+                validate_policy_id(&policy_id)?;
+                let authority = self.authority_engine()?;
+                let reply = authority.auto_rag().list_policy_dlq(
+                    &policy_id,
+                    limit.unwrap_or(DLQ_PAGE_SIZE),
+                    after.as_deref(),
+                )?;
+                Ok(AutoRagRpcResp::PolicyDlq(reply))
             }
             AutoRagRpcReq::QueueStats => {
                 let authority = self.authority_engine()?;
@@ -404,6 +414,7 @@ mod tests {
             policy: req.into_policy(1)?,
             stats: Default::default(),
             dlq_entries: Vec::new(),
+            dlq_next_cursor: None,
         };
         let ids = ["gone".to_owned(), status.policy.policy_id.clone()];
         let read = |id: &str| {

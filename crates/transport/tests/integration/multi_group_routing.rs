@@ -738,6 +738,7 @@ impl RpcServiceExtension for GroupMockExtension {
                                 policy,
                                 stats: Default::default(),
                                 dlq_entries: Vec::new(),
+                                dlq_next_cursor: None,
                             })
                         })
                 };

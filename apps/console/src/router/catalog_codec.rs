@@ -152,6 +152,15 @@ pub(super) fn parse_dlq_replay_policy_id(path: &str, prefix: &str) -> model::Res
     Err(Error::NotFound)
 }
 
+pub(super) fn parse_dlq_limit(params: &BTreeMap<String, String>) -> model::Result<Option<usize>> {
+    query_param(params, "limit")
+        .map(|raw| {
+            raw.parse()
+                .map_err(|_| Error::InvalidArgument("invalid Auto-RAG DLQ limit".into()))
+        })
+        .transpose()
+}
+
 pub(super) fn parse_dlq_get_policy_id(path: &str, prefix: &str) -> model::Result<String> {
     if let Some(rest) = path.strip_prefix(prefix)
         && let Some(raw_id) = rest.strip_suffix("/dlq")

@@ -66,6 +66,51 @@ pub struct AutoRagDlqEntry {
     pub failed_at_ms: u64,
 }
 
+/// Maximum number of summaries in an Auto-RAG DLQ page.
+pub const DLQ_PAGE_SIZE: usize = 64;
+
+impl AutoRagDlqEntry {
+    /// Position in the DLQ key order used to resume a listing.
+    pub fn cursor(&self) -> String {
+        format!("{}/{}", self.policy_id, self.entry_id)
+    }
+}
+
+/// One page of DLQ summaries in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagDlqPage {
+    pub entries: Vec<AutoRagDlqEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Policy identity and resources used to authorize a policy-scoped DLQ page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagPolicySnapshot {
+    pub policy_id: String,
+    pub source_bucket: String,
+    pub prefix_filter: String,
+    pub target_table: String,
+}
+
+impl From<&AutoRagPolicy> for AutoRagPolicySnapshot {
+    fn from(policy: &AutoRagPolicy) -> Self {
+        Self {
+            policy_id: policy.policy_id.clone(),
+            source_bucket: policy.source_bucket.clone(),
+            prefix_filter: policy.prefix_filter.clone(),
+            target_table: policy.target_table.clone(),
+        }
+    }
+}
+
+/// Policy resources and DLQ summaries read from the same agent snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagPolicyDlqPage {
+    pub policy: AutoRagPolicySnapshot,
+    pub page: AutoRagDlqPage,
+}
+
 /// Combined policy, stats, and pending DLQ entries returned by Auto-RAG status queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +119,8 @@ pub struct AutoRagStatusReply {
     pub stats: AutoRagStats,
     #[serde(default)]
     pub dlq_entries: Vec<AutoRagDlqEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlq_next_cursor: Option<String>,
 }
 
 /// Object mutation kind consumed by the async Auto-RAG outbox worker.

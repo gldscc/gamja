@@ -13,6 +13,7 @@ mod stats;
 pub use dlq::{
     AUTO_RAG_DLQ_ENTRY_MAGIC, AUTO_RAG_DLQ_RECORD_MAGIC, AutoRagDlqRecord, decode_dlq_entry,
     decode_dlq_record, encode_dlq_entry, encode_dlq_record, encode_dlq_record_with_prefix,
+    project_dlq_record_entry,
 };
 pub use index::{
     AUTO_RAG_IDX_MAGIC, decode_chunk_index, encode_chunk_index, encode_chunk_index_with_prefix,
@@ -246,6 +247,27 @@ mod tests {
             encode_dlq_record,
             decode_dlq_record,
         )?;
+        let mut encoded = encode_dlq_record(&dlq_record)?;
+        assert_eq!(project_dlq_record_entry(&encoded, true)?, dlq_entry);
+        let prefix_len = encode_dlq_entry(&dlq_entry)?.len() - model::binary::BLAKE3_TRAILER_LEN;
+        assert_eq!(
+            project_dlq_record_entry(&encoded[..prefix_len], false)?,
+            dlq_entry
+        );
+        assert!(matches!(
+            project_dlq_record_entry(&encoded[..prefix_len - 1], false),
+            Err(Error::Corruption(_))
+        ));
+        encoded[prefix_len] ^= 1;
+        assert!(matches!(
+            project_dlq_record_entry(&encoded, true),
+            Err(Error::Corruption(_))
+        ));
+        encoded[AUTO_RAG_DLQ_RECORD_MAGIC.len()] ^= 1;
+        assert!(matches!(
+            project_dlq_record_entry(&encoded[..prefix_len], false),
+            Err(Error::Corruption(_))
+        ));
 
         let delete_rec = AutoRagDlqRecord {
             entry: dlq_entry,

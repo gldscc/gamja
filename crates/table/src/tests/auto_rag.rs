@@ -6,7 +6,10 @@ use crate::{
     test_support::{hybrid_req, temp_engine},
 };
 use contracts::{
-    auto_rag::{AUTO_RAG_DLQ_PREFIX, AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig},
+    auto_rag::{
+        AUTO_RAG_DLQ_PREFIX, AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE,
+        EmbedEndpointConfig,
+    },
     events::{CloudEvent, EventSeverity},
     table::{KeyScalar, TableId, VectorSearchPort},
 };
@@ -307,7 +310,11 @@ fn dlq_captures_embedder_failure_and_replay_recovers() -> Result<()> {
     assert!(
         !res[0].succeeded
             && res[0].dlq_entry_id.is_some()
-            && failing.list_dlq(Some("dlq-p"))?[0].object_key == "notes/inc.md"
+            && failing
+                .list_dlq(Some("dlq-p"), DLQ_PAGE_SIZE, None)?
+                .entries[0]
+                .object_key
+                == "notes/inc.md"
     );
     let mut dlq_raw = 0usize;
     crate::engine::store_io::scan_snapshot_prefix(
@@ -336,7 +343,10 @@ fn dlq_captures_embedder_failure_and_replay_recovers() -> Result<()> {
     assert_eq!((rep.attempted, rep.recovered, rep.still_failing), (1, 1, 0));
     let rs = healthy.stats("dlq-p")?;
     assert!(
-        healthy.list_dlq(Some("dlq-p"))?.is_empty()
+        healthy
+            .list_dlq(Some("dlq-p"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
             && rs.dlq_count == 0
             && rs.last_error.is_none()
             && rs.indexed_chunks >= 1
@@ -485,7 +495,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
         assert_eq!(store.generation()?, gen_before_worker_ops);
         let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
         let healthy = AutoRagWorker::new(engine, Arc::new(MockEmbedder::new(4, false)));
-        let dlq = healthy.list_dlq(Some(pid))?;
+        let dlq = healthy.list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?.entries;
         assert_eq!(dlq.len(), 1);
         assert_eq!(dlq[0].retry_count, 1);
         let st_before = healthy.stats(pid)?;
@@ -505,7 +515,12 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
     let store = crate::test_support::open_store(&img);
     assert_eq!(store.generation()?, gen_after_replay);
     let worker = AutoRagWorker::zero_egress(crate::engine::TableEngine::new_for_test(store));
-    assert!(worker.list_dlq(Some(pid))?.is_empty());
+    assert!(
+        worker
+            .list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     let st_after = worker.stats(pid)?;
     assert_eq!(
         (
@@ -674,14 +689,25 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
             .windows(AUTO_RAG_DLQ_PREFIX.len())
             .any(|w| w == AUTO_RAG_DLQ_PREFIX)
     );
-    assert_eq!(healthy.list_dlq(Some(&pol.policy_id))?.len(), 1);
+    assert_eq!(
+        healthy
+            .list_dlq(Some(&pol.policy_id), DLQ_PAGE_SIZE, None)?
+            .entries
+            .len(),
+        1
+    );
 
     // 3. DLQ replay commits recovery + DLQ clear through DurabilityBridge.
     bridge.reset();
     let replay = healthy.replay_dlq(Some(&pol.policy_id), 8)?;
     assert_eq!((replay.attempted, replay.recovered), (1, 1));
     assert!(bridge.commits.lock().len() >= 2);
-    assert!(healthy.list_dlq(Some(&pol.policy_id))?.is_empty());
+    assert!(
+        healthy
+            .list_dlq(Some(&pol.policy_id), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
 
     // 4. Fenced bridge rejects upsert_policy, delete_policy, and event DLQ/idx commits fail-closed.
     bridge.fenced.store(true, Ordering::Release);
@@ -720,7 +746,12 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
         ),
         Err(Error::OutcomeUnknown(_))
     ));
-    assert!(healthy.list_dlq(Some(&pol.policy_id))?.is_empty());
+    assert!(
+        healthy
+            .list_dlq(Some(&pol.policy_id), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
 
     // 5. Failing commit_kv_ops after staging fails closed without mutating Store.
     bridge.fenced.store(false, Ordering::Release);
@@ -907,7 +938,9 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
     let stats = conflict_worker.stats("pol-conflict")?;
     assert_eq!(stats.failed_events, 1);
     assert_eq!(stats.dlq_count, 1);
-    let dlq = conflict_worker.list_dlq(Some("pol-conflict"))?;
+    let dlq = conflict_worker
+        .list_dlq(Some("pol-conflict"), DLQ_PAGE_SIZE, None)?
+        .entries;
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].retry_count, 0);
 
@@ -916,7 +949,9 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
     assert_eq!(rep.attempted, 1);
     assert_eq!(rep.recovered, 0);
     assert_eq!(rep.still_failing, 1);
-    let dlq_after = conflict_worker.list_dlq(Some("pol-conflict"))?;
+    let dlq_after = conflict_worker
+        .list_dlq(Some("pol-conflict"), DLQ_PAGE_SIZE, None)?
+        .entries;
     assert_eq!(dlq_after.len(), 1);
     assert_eq!(dlq_after[0].retry_count, 1);
 
@@ -933,7 +968,9 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
         sup_rep,
         Err(ref err) if crate::auto_rag::PolicyRevisionSuperseded::is_err(err)
     ));
-    let dlq_final = superseded_worker.list_dlq(Some("pol-conflict"))?;
+    let dlq_final = superseded_worker
+        .list_dlq(Some("pol-conflict"), DLQ_PAGE_SIZE, None)?
+        .entries;
     assert_eq!(dlq_final.len(), 1);
     assert_eq!(dlq_final[0].retry_count, 1);
     Ok(())
@@ -1007,7 +1044,12 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
             failing.process_event_for_policy(&pol, &oversized_chunks_evt),
             Err(Error::InvalidArgument(_))
         ));
-        assert!(failing.list_dlq(Some(pid))?.is_empty());
+        assert!(
+            failing
+                .list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?
+                .entries
+                .is_empty()
+        );
 
         // Accepted Put event 1: slab-spilled (>4 KiB) payload + oversized non-essential metadata.
         let oversized_ct = format!("text/markdown; note={}", "x".repeat(900));
@@ -1055,7 +1097,13 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
             .expect("chunks event matched policy");
         assert!(!out2.succeeded && out2.dlq_entry_id.is_some());
 
-        assert_eq!(failing.list_dlq(Some(pid))?.len(), 2);
+        assert_eq!(
+            failing
+                .list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?
+                .entries
+                .len(),
+            2
+        );
         assert_eq!(failing.stats(pid)?.dlq_count, 2);
 
         let mut before_q = hybrid_req(table_id, 10);
@@ -1072,7 +1120,7 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
         let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
         let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
 
-        let dlq_before = healthy.list_dlq(Some(pid))?;
+        let dlq_before = healthy.list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?.entries;
         assert_eq!(dlq_before.len(), 2);
         assert_eq!(healthy.stats(pid)?.dlq_count, 2);
 
@@ -1081,7 +1129,12 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
             (report.attempted, report.recovered, report.still_failing),
             (2, 2, 0)
         );
-        assert!(healthy.list_dlq(Some(pid))?.is_empty());
+        assert!(
+            healthy
+                .list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?
+                .entries
+                .is_empty()
+        );
         let st = healthy.stats(pid)?;
         assert_eq!(st.dlq_count, 0);
         assert_eq!(st.indexed_objects, 2);
@@ -1137,7 +1190,12 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
     let store = crate::test_support::open_store(&img);
     let engine = crate::engine::TableEngine::new_for_test(store);
     let worker = AutoRagWorker::zero_egress(engine.clone());
-    assert!(worker.list_dlq(Some(pid))?.is_empty());
+    assert!(
+        worker
+            .list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     assert_eq!(worker.stats(pid)?.indexed_objects, 2);
     let mut vec_q = hybrid_req(table_id, 20);
     vec_q.dense_index = Some("rag_vec".into());
