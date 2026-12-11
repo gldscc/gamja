@@ -18,14 +18,12 @@ x-io-uring-security: &io-uring-security
 
 # Canonical cold-boot healthcheck policy for stateless gateways, consoles, edge, and id-vault.
 # During cold boot these services wait for `gamja-agent` and the credential authority before
-# binding `/readyz`, so `start_period` keeps them in `starting` across the cold-boot window while
-# `start_interval` promotes them to `healthy` promptly once ready.
+# binding `/readyz`, so `start_period` keeps them in `starting` across the cold-boot window.
 x-gateway-healthcheck: &gateway-healthcheck
   interval: 10s
   timeout: 3s
   retries: 3
   start_period: 120s
-  start_interval: 2s
 
 services:
   # ---------------------------------------------------------------------------
@@ -93,7 +91,6 @@ services:
       timeout: 3s
       retries: 3
       start_period: 15s
-      start_interval: 2s
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -139,7 +136,6 @@ services:
       timeout: 3s
       retries: 3
       start_period: 60s
-      start_interval: 2s
     stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
     restart: unless-stopped
 

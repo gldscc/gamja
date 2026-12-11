@@ -3,7 +3,7 @@
 mod staging;
 
 pub use staging::StagingJournal;
-pub(crate) use staging::replace_staged_file;
+pub(crate) use staging::{StagedWritePhase, replace_staged_file};
 #[cfg(test)]
 pub(crate) use staging::{stage_owned_file, stage_owned_file_with_hooks};
 
@@ -106,11 +106,35 @@ fn discard_staged_file_reporting_with_hook(
     if stack.staging.is_none() {
         return Ok(None);
     }
-    let outcome = remove_staged_dir_with_hook(state_dir, stack, true, before_remove)?;
-    stack.staging = None;
+    let outcome = remove_staged_dir_with_hook(state_dir, stack, before_remove)?;
+    let warning = finish_staging_cleanup(stack, outcome)?;
     if state_dir.join(STATE_FILE_NAME).is_file() {
         stack.save(state_dir)?;
     }
+    Ok(warning)
+}
+
+fn require_safe_publication_cleanup(
+    stack: &StackState,
+    outcome: StagingCleanup,
+) -> Result<StagingCleanup> {
+    if stack
+        .staging
+        .as_ref()
+        .is_some_and(|journal| journal.rename.is_some())
+        && let StagingCleanup::OwnershipLost(warning) = &outcome
+    {
+        return Err(Error::Conflict(warning.to_string().into()));
+    }
+    Ok(outcome)
+}
+
+fn finish_staging_cleanup(
+    stack: &mut StackState,
+    outcome: StagingCleanup,
+) -> Result<Option<StagingOwnershipLost>> {
+    let outcome = require_safe_publication_cleanup(stack, outcome)?;
+    stack.staging = None;
     Ok(match outcome {
         StagingCleanup::None => None,
         #[cfg(unix)]
@@ -222,7 +246,7 @@ pub(crate) fn publish_owner_override_with_hook(
 
     let staged = stage_owned_handle(state_dir, stack, &path, yaml.as_bytes(), ENV_FILE_MODE)?;
     let publication = staged.link_to(OWNER_OVERRIDE_FILE_NAME);
-    staged.cleanup(state_dir, stack, false)?;
+    staged.cleanup(state_dir, stack)?;
     match publication {
         Ok(()) => {
             stack
@@ -254,7 +278,7 @@ fn replace_owned_override(
         path,
         yaml.as_bytes(),
         ENV_FILE_MODE,
-        &mut |_, _| Ok(()),
+        &mut |_, _, _| Ok(()),
     )
 }
 
@@ -318,6 +342,20 @@ pub(crate) fn purge_state_dir_reporting_staging(
     let mut removed_any = false;
     let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
+    // Reconcile staging before removing any TLS targets used to prove publication.
+    let mut recovery = saved.clone();
+    let outcome = remove_staged_dir(state_dir, &mut recovery)?;
+    let warning = match require_safe_publication_cleanup(&recovery, outcome)? {
+        StagingCleanup::None => None,
+        #[cfg(unix)]
+        StagingCleanup::Cleaned { parent_dir } => {
+            removed_any = true;
+            record_ancestor_dirs(state_dir, &parent_dir, &mut parent_dirs);
+            None
+        }
+        StagingCleanup::OwnershipLost(warning) => Some(warning),
+    };
+
     for rel in saved.owned_files.union(&saved.pending_direct_tls_files) {
         if let Some((parent, removed)) = remove_owned_file_no_follow(state_dir, Path::new(rel))? {
             removed_any |= removed;
@@ -333,17 +371,6 @@ pub(crate) fn purge_state_dir_reporting_staging(
     {
         removed_any = true;
     }
-
-    let warning = match remove_staged_dir(state_dir, saved)? {
-        StagingCleanup::None => None,
-        #[cfg(unix)]
-        StagingCleanup::Cleaned { parent_dir } => {
-            removed_any = true;
-            record_ancestor_dirs(state_dir, &parent_dir, &mut parent_dirs);
-            None
-        }
-        StagingCleanup::OwnershipLost(warning) => Some(warning),
-    };
 
     if remove_owned_file_no_follow(state_dir, Path::new(STATE_FILE_NAME))?
         .is_some_and(|(_, removed)| removed)

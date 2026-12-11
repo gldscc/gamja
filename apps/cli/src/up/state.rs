@@ -10,8 +10,8 @@ pub use dotenv::EnvFile;
 pub(crate) use dotenv::interpolate_env_str;
 pub use endpoints::{StackEndpoints, derive_endpoints};
 pub(crate) use owned_files::{
-    OWNER_OVERRIDE_FILE_NAME, discard_staged_file, owned_override_path, publish_owner_override,
-    replace_staged_file, validate_owner_override_path,
+    OWNER_OVERRIDE_FILE_NAME, StagedWritePhase, discard_staged_file, owned_override_path,
+    publish_owner_override, replace_staged_file, validate_owner_override_path,
 };
 pub use owned_files::{StagingJournal, purge_state_dir};
 #[cfg(test)]

@@ -14,7 +14,7 @@ use spec::{
     InitTargetKind, OptionalService, StackProfile, compose_yaml_defines_service,
     discover_compose_dir, resolve_service_node_ids, validate_with_services,
 };
-use state::{EnvFile, redact_join_tokens, redact_sensitive_output};
+use state::{EnvFile, StagedWritePhase, redact_join_tokens, redact_sensitive_output};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -3868,29 +3868,100 @@ fn owned_files_normal_cleanup_removes_staging_directory_without_warning() {
 
 #[cfg(unix)]
 #[test]
-fn owned_files_live_rename_cleans_staging_without_warning() {
-    let tmp = TempDir::new().unwrap();
-    let state_dir = tmp.path();
-    let mut stack = staging_test_stack();
-    let target = state_dir.join("published");
-    let staged = state::stage_owned_file(
-        state_dir,
-        &mut stack,
-        &target,
-        b"bootstrap staged bytes",
-        state::ENV_FILE_MODE,
-    )
-    .unwrap();
-    model::fs::atomic_rename(&staged, &target).unwrap();
-    assert_eq!(
-        state::discard_staged_file_reporting(state_dir, &mut stack).unwrap(),
-        None
-    );
-    assert!(!staged.parent().unwrap().exists());
-    assert_eq!(
-        model::fs::read_bounded(&target, 1024).unwrap(),
-        b"bootstrap staged bytes"
-    );
+fn owned_files_published_tls_recovers_through_retry_down_and_fresh_up() {
+    for phase in [
+        StagedWritePhase::RenameSynced,
+        StagedWritePhase::BeforeCleanup,
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let root = state_dir.join("secrets/direct-tls");
+        let target = root.join("tls.key");
+        let workloads = enabled_workloads(StackProfile::Direct, &[]);
+        let node_ids: BTreeMap<_, _> = workloads
+            .iter()
+            .map(|workload| (workload.service.to_owned(), workload.node_id.to_owned()))
+            .collect();
+        let mut args = default_up_args(&state_dir, &repo_docker_dir());
+        args.profile = Some(StackProfile::Direct);
+        let mut stack = StackState {
+            profile: StackProfile::Direct,
+            compose_dir: repo_docker_dir(),
+            project: args.project.clone().unwrap(),
+            node_ids: node_ids.clone(),
+            ..staging_test_stack()
+        };
+        let mut staging_dir = None;
+        let interrupted = direct_tls::reconcile_direct_tls_with_hooks(
+            &state_dir,
+            &mut stack,
+            &EnvFile::default(),
+            &workloads,
+            &node_ids,
+            &mut |_| Ok(()),
+            &mut |actual_phase, staged, destination| {
+                if actual_phase == phase && destination == target {
+                    assert!(!staged.exists());
+                    staging_dir = staged.parent().map(Path::to_owned);
+                    return Err(Error::backend_message("interrupted after TLS rename"));
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            interrupted
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted after TLS rename")
+        );
+        let staging_dir = staging_dir.unwrap();
+        let persisted = StackState::load(&state_dir).unwrap().unwrap();
+        assert_eq!(
+            state_dir.join(&persisted.staging.as_ref().unwrap().dir),
+            staging_dir
+        );
+        let triplet = ["ca.crt", "tls.crt", "tls.key"].map(|name| root.join(name));
+        let snapshot = || {
+            triplet
+                .clone()
+                .map(|path| model::fs::read_bounded(&path, 16 * 1024).unwrap())
+        };
+        let published = snapshot();
+        let runner = FakeComposeRunner::new();
+
+        if phase == StagedWritePhase::BeforeCleanup {
+            // Purge must leave TLS and its journal intact if cleanup encounters a foreign entry.
+            let foreign = staging_dir.join("foreign");
+            model::fs::atomic_write(&foreign, b"keep", None).unwrap();
+            let error = execute_down(&runner, &purge_args(&args)).unwrap_err();
+            assert!(error.to_string().contains("unrelated entry"));
+            assert_eq!(snapshot(), published);
+            assert_eq!(
+                StackState::load(&state_dir).unwrap().unwrap().staging,
+                persisted.staging
+            );
+            assert_eq!(model::fs::read_bounded(&foreign, 16).unwrap(), b"keep");
+            fs::remove_file(foreign).unwrap();
+        }
+
+        assert_eq!(execute_up(&runner, &args).unwrap().profile, "direct");
+        assert_eq!(snapshot(), published);
+        assert!(!staging_dir.exists());
+        let recovered = StackState::load(&state_dir).unwrap().unwrap();
+        assert!(recovered.staging.is_none());
+        assert!(recovered.pending_direct_tls_files.is_empty());
+        let down = DownArgs {
+            purge: false,
+            volumes: false,
+            ..purge_args(&args)
+        };
+        execute_down(&runner, &down).unwrap();
+        assert_eq!(snapshot(), published);
+        execute_down(&runner, &purge_args(&args)).unwrap();
+        assert!(!root.exists());
+        assert_eq!(execute_up(&runner, &args).unwrap().profile, "direct");
+        assert!(triplet.iter().all(|path| path.is_file()));
+    }
 }
 
 #[cfg(unix)]
@@ -3990,7 +4061,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
     // Model a separate secrets mount by checking the paths before each rename.
     let mount = state_dir.join("secrets");
     fs::create_dir_all(&mount).unwrap();
-    let mut check_same_device_staging = |source: &Path, target: &Path| {
+    let check_same_device_staging = |source: &Path, target: &Path| {
         if source.starts_with(&mount) != target.starts_with(&mount) {
             return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices).into());
         }
@@ -4026,7 +4097,10 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         &workloads,
         &effective_ids,
         &mut |_| Ok(()),
-        &mut |staged, target| {
+        &mut |phase, staged, target| {
+            if phase != StagedWritePhase::BeforeRename {
+                return Ok(());
+            }
             if target.file_name().and_then(|n| n.to_str()) == Some("tls.key") {
                 staged_seen = Some(staged.to_path_buf());
                 return Err(Error::backend_message("simulated kill before leaf rename"));
@@ -4056,7 +4130,12 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         &workloads,
         &effective_ids,
         &mut |_| Ok(()),
-        &mut check_same_device_staging,
+        &mut |phase, staged, target| {
+            if phase == StagedWritePhase::BeforeRename {
+                check_same_device_staging(staged, target)?;
+            }
+            Ok(())
+        },
     )
     .unwrap();
     assert!(!staged_path.exists());
@@ -4368,10 +4447,10 @@ fn gateway_healthcheck_cold_boot_window_is_ssot_for_every_gateway() {
         .expect("retries must be an integer");
     let start_period_s =
         parse_compose_seconds(anchor.get("start_period").expect("missing start_period"));
-    let start_interval_s = parse_compose_seconds(
-        anchor
-            .get("start_interval")
-            .expect("missing start_interval"),
+    assert!(
+        !compose_raw
+            .lines()
+            .any(|line| line.trim_start().starts_with("start_interval:"))
     );
 
     assert_eq!(interval_s, 10);
@@ -4380,10 +4459,6 @@ fn gateway_healthcheck_cold_boot_window_is_ssot_for_every_gateway() {
     assert!(
         start_period_s >= 90,
         "gateway cold-boot start_period ({start_period_s}s) must cover agent + credential authority init"
-    );
-    assert!(
-        start_interval_s <= 5,
-        "gateway start_interval ({start_interval_s}s) must promote ready containers promptly"
     );
     assert!(
         start_period_s + retries * interval_s < args::DEFAULT_WAIT_TIMEOUT_SECS,
@@ -4457,12 +4532,6 @@ fn gateway_healthcheck_cold_boot_window_is_ssot_for_every_gateway() {
             .iter()
             .any(|l| l == &format!("start_period: {start_period_s}s")),
         "gamja-autopilot must match gateway start_period ({start_period_s}s), got {autopilot_hc:?}"
-    );
-    assert!(
-        autopilot_hc
-            .iter()
-            .any(|l| l == &format!("start_interval: {start_interval_s}s")),
-        "gamja-autopilot must match gateway start_interval ({start_interval_s}s), got {autopilot_hc:?}"
     );
 
     // 4. `gamja up` owner-override YAML never overrides `healthcheck:`, so `gamja up` and
