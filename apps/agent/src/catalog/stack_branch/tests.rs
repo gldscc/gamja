@@ -9,6 +9,10 @@ use crate::{
 use contracts::{
     ObjectService,
     branch::{AsOfPoint, BranchSelector},
+    branch_cow::{
+        BRANCH_ANCHOR_PREFIX, BRANCH_HIST_PREFIX, BRANCH_META_PREFIX, BRANCH_OBJ_PREFIX,
+        BRANCH_OVERLAY_PREFIX, BRANCH_PIN_PREFIX, BRANCH_STATE_PREFIX, BRANCH_TS_PREFIX,
+    },
     branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
     branch_stack::{
         CreateStackReq, ListStackReq, MemberService, MemberSpec, PageReq, STACK_SAGA_LEASE_MS,
@@ -932,16 +936,16 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
             .unwrap()
             .id;
 
-        let tbl_prefix = |tid: contracts::table::TableId| {
-            let mut p = Vec::with_capacity(13);
-            p.extend_from_slice(b"\x82tbl/");
-            p.extend_from_slice(&tid.0.to_be_bytes());
-            p
-        };
-        let p_stacks = tbl_prefix(stacks_tid);
-        let p_t1 = tbl_prefix(t1);
-        let p_t2 = tbl_prefix(t2);
-        let p_v1 = tbl_prefix(v1);
+        let p_stacks = table::keys::table_prefix(stacks_tid).unwrap();
+        let p_t1 = table::keys::table_prefix(t1).unwrap();
+        let p_t2 = table::keys::table_prefix(t2).unwrap();
+        let p_v1 = table::keys::table_prefix(v1).unwrap();
+
+        // Settle fixture object writes before measuring. Stack creation also drains
+        // the approval journal, and checkpointing can add pre-images under active retention.
+        for shard in fx.router.shards().iter() {
+            shard.owner.runtime().settle_all_pending_objects().unwrap();
+        }
 
         let before = fx.kv_key_set_across_all_shards();
         let created = fx
@@ -970,19 +974,23 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         let mut branch_hist = 0usize;
         let mut member_data_copies = 0usize;
         for k in after.difference(&before) {
-            if k.starts_with(b"\x82branch/")
-                || k.starts_with(b"\x82branch_pin/")
-                || k.starts_with(b"\x82branch_state/")
-                || k.starts_with(b"\x82branch_ts/")
-                || k.starts_with(b"\x82branch_anchor/")
+            if k.starts_with(BRANCH_META_PREFIX)
+                || k.starts_with(BRANCH_PIN_PREFIX)
+                || k.starts_with(BRANCH_STATE_PREFIX)
+                || k.starts_with(BRANCH_TS_PREFIX)
+                || k.starts_with(BRANCH_ANCHOR_PREFIX)
             {
                 branch_meta += 1;
             } else if k.starts_with(&p_stacks) {
                 stack_rows += 1;
-            } else if k.starts_with(b"\x82branch_hist/") {
+            } else if let Some(history_key) = k.strip_prefix(BRANCH_HIST_PREFIX) {
+                assert!(
+                    history_key.starts_with(&p_stacks),
+                    "stack creation wrote history outside the registry: {k:?}"
+                );
                 branch_hist += 1;
-            } else if k.starts_with(b"\x82branch_kv/")
-                || k.starts_with(b"\x82obj/")
+            } else if k.starts_with(BRANCH_OVERLAY_PREFIX)
+                || k.starts_with(BRANCH_OBJ_PREFIX)
                 || k.starts_with(&p_t1)
                 || k.starts_with(&p_t2)
                 || k.starts_with(&p_v1)
@@ -992,7 +1000,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         }
         let branch_core = after
             .difference(&before)
-            .filter(|k| k.starts_with(b"\x82branch/"))
+            .filter(|k| k.starts_with(BRANCH_META_PREFIX))
             .count();
         (
             branch_core,
@@ -1017,8 +1025,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         meta_s <= 35 && meta_l <= 35,
         "branch metadata keys must be O(members) <= 35 (small={meta_s}, large={meta_l})"
     );
-    // The retention baseline precedes registry insertion, so it also preserves the
-    // initial stack row and synchronous index pre-images if the registry shard participates.
+    // Retention on the registry shard preserves saga row, index, and counter pre-images.
     assert_eq!(
         hist_s, hist_l,
         "history must be independent of member data volume"
